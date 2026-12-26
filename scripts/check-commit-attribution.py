@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse a pull request that has a commit signed by an AI tool.
+"""Refuse a pull request that has a commit signed by an AI tool, or one that would close an issue.
 
 Reads the message of every commit that HEAD has and main does not. Commits on main
 stay as they are: some are signed, and published history is not rewritten.
@@ -8,11 +8,16 @@ A signature is a `Co-authored-by` line that names an AI tool, or a line that say
 change was generated with one. Claude is also a person's name, so `Claude Dupont` passes
 while `Claude`, `Claude Code` and `Claude Opus 5` do not; an address of the vendor is a
 signature whatever the name. Plain text that mentions a tool is not one.
+
+The forge closes an issue also for a commit that says `Closes #12` once it is on main; see
+closing_words.py.
 """
 import argparse
 import re
 import subprocess
 import sys
+
+from closing_words import closing_words
 
 CO_AUTHOR = re.compile(r"^\s*co-authored-by\s*:\s*(?P<name>[^<]*)(?:<(?P<email>[^>]*)>?)?", re.I)
 VENDOR_EMAIL = re.compile(r"[@.](?:anthropic|openai)\.com\s*$", re.I)
@@ -54,8 +59,12 @@ def main() -> int:
         ["git", "-C", args.root, "log", "-z", "--format=%h%n%s%n%B", f"{args.base}..HEAD", "--"],
         check=True, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace").stdout
     commits = [entry.split("\n", 2) for entry in log.split("\0") if entry]
-    signed = 0
+    signed = closing = 0
     for commit, subject, message in commits:
+        for words in closing_words(message):
+            closing += 1
+            print(f"::error title=Commit would close an issue::{commit} {subject}: {words}")
+            print(f"FAIL {commit} {subject}\n     {words}", file=sys.stderr)
         line = signature(message)
         if line:
             signed += 1
@@ -65,8 +74,14 @@ def main() -> int:
         print(f"FAILED: {signed} of {len(commits)} commits carry an AI signature. Make a new "
               "branch from main with the same changes and messages without these lines, and "
               "open the pull request from it. Do not force-push this one.", file=sys.stderr)
+    if closing:
+        print(f"FAILED: the commits would close an issue in {closing} places when they reach main. "
+              "Say `Refs #N`: an issue stays open until the fix was tried in a build. Make a new "
+              "branch from main with the same changes and corrected messages, and open the pull "
+              "request from it. Do not force-push this one.", file=sys.stderr)
+    if signed or closing:
         return 1
-    print(f"OK: none of {len(commits)} commits carries an AI signature.")
+    print(f"OK: none of {len(commits)} commits carries an AI signature or closes an issue.")
     return 0
 
 

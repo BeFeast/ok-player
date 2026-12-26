@@ -52,6 +52,17 @@ public sealed class JellyfinFilmPageTests : IDisposable
         Assert.Empty(Core.Requests("search"));
     }
 
+    [Fact]
+    public async Task Nothing_is_asked_about_a_film_while_the_server_has_not_answered_for_the_policy()
+    {
+        string film = await PlayedAsync();
+        Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
+        await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync);
+
+        Assert.Null(await ReadAsync(film));
+        NothingAsked();
+    }
+
     /// <summary>Holds the answer to an action until the test lets it go.</summary>
     private sealed class Held : IDisposable
     {

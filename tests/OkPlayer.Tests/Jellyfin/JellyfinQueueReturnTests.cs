@@ -199,6 +199,31 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             secret => Assert.DoesNotContain(secret, string.Join(' ', _player.Said.Concat(_app.Log))));
     });
 
+    /// <summary>The account is there, but it has no policy yet (#1673).</summary>
+    [Fact]
+    public Task A_title_waits_for_a_server_that_does_not_answer_for_the_policy() => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        _canPlay = false; // so that it still waits when the account is there
+        Start();
+        await SettledAsync();
+        Assert.Equal("Ada", _app.Service.User);
+        _canPlay = true;
+        var works = Server["visibility"];
+        Server["visibility"] = _ => FakeJellyfin.Error("Could not reach Jellyfin.");
+        await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync);
+        await SettledAsync();
+        Assert.StartsWith("Could not reach Jellyfin.", _return.Front!.Reason);
+        Assert.Contains("Your place is kept", _return.Front.Reason);
+        Assert.Empty(Server.Requests("prepareplaylist"));
+
+        Server["visibility"] = works;
+        _player.Choice++;
+        _return.Open(_film);
+        await SettledAsync();
+        Assert.Equal((Left, true), (_player.Loads.Single().Start, _player.Loads.Single().Paused));
+    });
+
     [Fact]
     public Task Nothing_is_asked_for_when_the_player_cannot_play_it() => Ui.RunAsync(async () =>
     {
@@ -994,6 +1019,58 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _return.Open(_film, keepPage: true, automatic: true);
         await SettledAsync();
         Assert.Single(_player.Loads);
+    });
+
+    /// <summary>The same when the account is there and the server was away for its policy (#1673).</summary>
+    [Fact]
+    public Task A_server_that_was_away_for_the_policy_is_asked_again_when_the_file_ends() => Ui.RunAsync(async () =>
+    {
+        const string last = "/films/last.mkv";
+        SaveSignIn();
+        var queue = _core.Take([File, _film, _later, last], 0, 0);
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, File, true);
+        _return.CameBack(queue);
+        await _app.Service.RestoreAsync();
+        await SettledAsync();
+        var works = Server["visibility"];
+        Server["visibility"] = _ => FakeJellyfin.Error("Could not reach Jellyfin.");
+        await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync);
+        await SettledAsync();
+        string next = _player.Queue!.AutoAdvanceOver(_return.CannotOpen)!;
+        Assert.True(_return.Waits(next), "It goes over a title that nobody has asked for.");
+
+        _player.Choice++;
+        _return.Open(next, keepPage: true, automatic: true); // it is still away
+        await SettledAsync();
+        Assert.Equal([last], _player.WentOn);
+
+        Server["visibility"] = works;
+        next = _player.Queue.AutoAdvanceOver(_return.CannotOpen)!;
+        Assert.True(_return.Waits(next));
+        _player.Choice++;
+        _return.Open(next, keepPage: true, automatic: true);
+        await SettledAsync();
+        Assert.Single(_player.Loads);
+    });
+
+    /// <summary>The server stays away while the private session begins and ends (#1673).</summary>
+    [Fact]
+    public Task A_title_that_waits_does_not_speak_of_a_private_session_that_is_over() => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        _canPlay = false; // so that it still waits when the account is there
+        Start();
+        await SettledAsync();
+        _canPlay = true;
+        Server["visibility"] = _ => FakeJellyfin.Error("Could not reach Jellyfin.");
+        foreach (bool on in new[] { true, false })
+        {
+            _app.Private = on;
+            _return.PrivateChanged(on);
+            await Assert.ThrowsAsync<JellyfinException>(_app.Service.PrivateChangedAsync);
+            await SettledAsync();
+        }
+        Assert.StartsWith("Could not reach Jellyfin.", _return.Front!.Reason);
     });
 
     [Fact]

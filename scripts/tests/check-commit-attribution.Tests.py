@@ -69,6 +69,32 @@ class Attribution(unittest.TestCase):
             with self.subTest(line):
                 self.assertEqual(self.verdict(line), 0)
 
+    def test_a_commit_that_would_close_an_issue_is_refused(self):
+        for line in (
+            "Closes #12",
+            "It fixes #12, as asked.",
+            "Resolved: #12",
+            "(close ok/player#12)",
+            "Fixed\n#12",
+            "Closes https://example.org/ok/player/issues/12",
+        ):
+            with self.subTest(line):
+                self.assertEqual(self.verdict(line), 1)
+                refused = self.check().stderr
+                self.assertIn("Refs #N", refused)
+                self.assertNotIn("AI signature", refused)
+
+    def test_a_commit_that_only_names_an_issue_passes(self):
+        for line in (
+            "Refs #12",
+            "The fix for #12 closes the window, see #13.",
+            "It closes 12 files and fixes the seek bar (#12).",
+            "The check refuses `Closes #12`.",
+            "Closes the dialog\n\nRefs #12",
+        ):
+            with self.subTest(line):
+                self.assertEqual(self.verdict(line), 0)
+
     def test_each_signed_commit_is_named_with_what_to_do(self):
         self.git("checkout", "-q", "-b", "work")
         first = self.commit("First\n\nCo-authored-by: Codex <x@example.org>")

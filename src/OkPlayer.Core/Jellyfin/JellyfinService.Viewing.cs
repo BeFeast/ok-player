@@ -64,6 +64,7 @@ public sealed partial class JellyfinService
     /// <summary>What happens to the place in a film, for the viewer.</summary>
     public string ReportingSummary =>
         isPrivate() ? "Private Session · No history or progress is saved."
+        : AwaitsServer ? "Progress sharing waits for your Jellyfin server."
         : _viewing is not { Available: true } ? "Direct Play · Progress sharing unavailable for this profile."
         : RevokePending ? "Sharing is paused. Retry saving before quitting or sharing may resume on your next launch."
         : !_viewing.Writable ? "Could not save viewing history for this profile."
