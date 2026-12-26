@@ -519,6 +519,58 @@ Scenario '6-queue' {
   }
 }
 
+# The sign-in is in clear text on disk only while yt-dlp runs with it. An update ends the player in the middle of that.
+Scenario '7-youtube' {
+  if ($env:OKP_UI_CHECK_STAND_IN -ne '1') { Skip 'a YouTube video over an update' 'It needs packages with a stand-in for YouTube.'; return }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  try {
+    Step 'Restart now ends the yt-dlp that has the sign-in and leaves no cookies' {
+      Stop-Player
+      $setup = Start-Process $OldSetup '--silent' -PassThru -Wait
+      Assert ($setup.ExitCode -eq 0) "Setup ended with $($setup.ExitCode)."
+      Set-Feed -WithNew
+      Save-YouTubeSignIn
+      Set-YouTubeAnswers $server
+      Save-YtDlp $server.Port 12000 -SignInFor 'uicheck0001' # it needs 12 s to say that it wants the sign-in, and 12 s with it
+      # Only the yt-dlp that came with the player gets the sign-in.
+      $own = Get-ChildItem (Split-Path $Installed) -Recurse -Filter yt-dlp.exe | Select-Object -First 1
+      Assert $own 'No yt-dlp came with the player.'
+      foreach ($file in 'yt-dlp.exe', 'stand-in.txt') { Move-Item (Join-Path $LocalData "tools\$file") (Join-Path $own.DirectoryName $file) -Force }
+      $signedIn = { @(Get-CimInstance Win32_Process -Filter "Name='yt-dlp.exe'" | Where-Object { $_.CommandLine -like '*--cookies*' }) }
+      $cookies = { @(Get-ChildItem (Join-Path $LocalData 'youtube-cookies') -File -ErrorAction Ignore) }
+      Start-Fresh
+      Set-Size $MainWindow 1280 800
+      $was = $Player.Id
+      $window = Open-Other 'YouTube'
+      $settings = Open-Settings 'About'
+      $button = Wait-For 'the button of the update' { Find-All '' 'Button' $settings | Where-Object { $_.Current.AutomationId -eq 'RestartNowButton' -and $_.Current.IsEnabled } | Select-Object -First 1 } 240
+      Write-Line "  the button says '$($button.Current.Name)'"
+      $start = [Diagnostics.ProcessStartInfo]::new($App); $start.UseShellExecute = $false
+      $start.ArgumentList.Add('https://www.youtube.com/watch?v=uicheck0001')
+      Assert ([Diagnostics.Process]::Start($start).WaitForExit(20000)) 'The second start did not end.'
+      Wait-For 'yt-dlp with the sign-in' { @(& $signedIn).Count -gt 0 } 40 | Out-Null
+      Save-Picture 'the video is looked up' -Screen
+      Assert (@(& $cookies).Count -eq 1) "There are $(@(& $cookies).Count) files of cookies."
+      $watch = [Diagnostics.Stopwatch]::StartNew()
+      try { Press $button } catch { Write-Line "  the answer to the press did not come: $($_.Exception.InnerException.Message)" }
+      while ((Get-Process -Id $was -ErrorAction Ignore) -and $watch.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 20 }
+      # At once: the new version removes what it finds when it starts.
+      $left = @(& $cookies); $text = ($left | ForEach-Object { "$($_.Length) bytes" }) -join ', '
+      $runs = @(Get-Process yt-dlp -ErrorAction Ignore).Count
+      Write-Line "  the old version ended after $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) s; yt-dlp that run: $runs; files of cookies: $($left.Count) $text"
+      Assert (-not (Get-Process -Id $was -ErrorAction Ignore)) 'The old version has not ended.'
+      Adopt-Player 'the player after the restart' 180 $was
+      $is = (Get-Item $Installed).VersionInfo.ProductVersion
+      Assert ($is -like "$NewVersion*") "It is $is and not $NewVersion."
+      Save-Picture 'the new version'
+      Write-Line "  after the start of the new version: yt-dlp that run: $(@(Get-Process yt-dlp -ErrorAction Ignore).Count); files of cookies: $(@(& $cookies).Count)"
+      Assert ($left.Count -eq 0) 'The cookies were left on disk.'
+      Assert ($runs -eq 0) 'yt-dlp went on without the player.'
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
+}
+
 Copy-Item $served (Join-Path $Out 'served.txt') -ErrorAction Ignore
 Stop-Process $FeedServer -Force -ErrorAction Ignore
 $counts = $Journal | Group-Object Result -NoElement | ForEach-Object { "$($_.Count) $($_.Name)" }
