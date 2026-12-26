@@ -1057,6 +1057,16 @@ impl Catalogue {
         self.copies = copies;
     }
 
+    /// History proved the title is gone. Its earlier Recent or Resume row must
+    /// not put it back in the same reply through Home.
+    pub(super) fn withdraw_title(&mut self, id: &str) {
+        self.copies.remove(id);
+        for page in self.pages.values_mut() {
+            page.rows.retain(|row| row["id"] != id);
+            page.identities.remove(id);
+        }
+    }
+
     /// The server does not list this title any more.
     pub(super) fn forget_copy(&mut self, id: &str) {
         self.copies.remove(id);

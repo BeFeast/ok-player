@@ -310,6 +310,7 @@ fn quick_connect_preserves_device_identity_and_projects_only_catalogue_fields() 
         body(CODE),
         body(r#"{"Authenticated":true}"#),
         body(LOGIN),
+        body(&json!({"Id":Uuid::from_u128(33)}).to_string()),
         body(&episode.to_string()),
         (204, vec![]),
     ]);
@@ -359,9 +360,10 @@ fn quick_connect_preserves_device_identity_and_projects_only_catalogue_fields() 
             .starts_with("POST /jf/Users/AuthenticateWithQuickConnect ")
     );
     assert_eq!(requests[3].body, json!({"Secret":"private-secret"}));
-    assert!(requests[4].line.starts_with("GET /jf/UserItems/Resume?"));
-    assert!(requests[4].line.contains("mediaTypes=Video"));
-    assert!(requests[5].line.starts_with("POST /jf/Sessions/Logout "));
+    assert!(requests[4].line.starts_with("GET /jf/Users/Me "));
+    assert!(requests[5].line.starts_with("GET /jf/UserItems/Resume?"));
+    assert!(requests[5].line.contains("mediaTypes=Video"));
+    assert!(requests[6].line.starts_with("POST /jf/Sessions/Logout "));
     for req in &requests[4..] {
         assert_eq!(
             req.auth,
@@ -423,6 +425,7 @@ fn quick_connect_survives_a_transient_poll_failure_without_reposting_credentials
         (503, vec![]),
         body(r#"{"Authenticated":true}"#),
         body(LOGIN),
+        body(&json!({"Id":Uuid::from_u128(33)}).to_string()),
     ]);
     let mut client = Jellyfin::default();
     let code = request(&mut client, json!({"action":"connect","server":address}));
@@ -1048,5 +1051,50 @@ fn no_stream_is_asked_for_before_the_server_says_that_the_title_is_there() {
             let info = format!("/Items/{ID}/PlaybackInfo ");
             assert!(calls[2].line.contains(&info), "{}", calls[2].line);
         }
+    }
+}
+
+#[test]
+fn closed_title_has_a_terminal_tv_reply() {
+    assert_eq!(super::refusal(&Failure::NotListed)["policyRefusal"], true);
+    assert_eq!(
+        super::refusal(&Failure::AccountClosed)["policyRefusal"],
+        true
+    );
+    assert_ne!(super::refusal(&Failure::Unavailable)["policyRefusal"], true);
+}
+
+#[test]
+fn closed_image_alone_does_not_expire_the_account() {
+    let (address, calls) = serve(vec![(401, vec![])]);
+    let server = Server::new(&address).unwrap();
+    assert!(
+        !server
+            .image("/Items/1/Images/Primary", false)
+            .unwrap_err()
+            .expired()
+    );
+    calls.join().unwrap();
+}
+
+#[test]
+fn closed_accounts_do_not_get_password_or_pairing_retry_advice() {
+    for status in [401, 403] {
+        let (url, calls) = serve(vec![
+            (status, vec![]),
+            body(CODE),
+            body(r#"{"Authenticated":true}"#),
+            body(LOGIN),
+            (status, vec![]),
+        ]);
+        let mut client = Jellyfin::default();
+        let failed = login(&mut client, &url);
+        assert!(failed["error"].as_str().unwrap().contains("account"));
+        request(&mut client, json!({"action":"connect","server":url}));
+        let failed = request(&mut client, json!({"action":"poll"}));
+        assert_eq!(failed["error"], Failure::AccountClosed.message());
+        assert_eq!(failed["expired"], false);
+        assert!(failed["user"].is_null());
+        assert!(calls.join().unwrap()[4].line.contains("/Users/Me"));
     }
 }

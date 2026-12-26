@@ -126,8 +126,6 @@ pub(super) struct Libraries {
     folders: HashMap<(Uuid, Uuid), Folder>,
     /// The folders that each folder lists, all under the library that comes first.
     inside: HashMap<(Uuid, Uuid), HashMap<Listing, Listed>>,
-    /// The libraries that the server has refused, and not opened again since.
-    shut: HashSet<Uuid>,
     /// What refusals have closed for the window and for phones since [`Libraries::take_refused`].
     refused: HashSet<(Uuid, Uuid)>,
 }
@@ -337,10 +335,14 @@ impl Libraries {
     /// can be reached only through it. A library stays on the list: the content policy issued it,
     /// and the server is asked again when it is opened. The caller closes the rest: see
     /// [`super::Jellyfin::close_refused`].
-    pub(super) fn refuse(&mut self, parent: Uuid) {
-        if self.folders.contains_key(&(parent, parent)) {
-            self.shut.insert(parent);
+    pub(super) fn refuse(&mut self, parent: Uuid, policy: &Visibility) {
+        for id in policy.take_revoked().into_iter().chain([parent]) {
+            policy.forget_root(id);
+            self.refuse_folder(id);
         }
+    }
+
+    fn refuse_folder(&mut self, parent: Uuid) {
         let keys = self.folders.keys().filter(|(_, folder)| *folder == parent);
         let roots: Vec<_> = keys.map(|(root, _)| *root).collect();
         for root in roots {
@@ -358,15 +360,12 @@ impl Libraries {
                 .any(|listed| listed == child.1)
     }
 
-    /// Ask for a library that was refused before. What is to be continued in it the server tells
-    /// also when it is closed.
-    pub(super) fn try_shut(&mut self, server: &Server, root: Uuid) -> Result<(), Failure> {
-        if self.shut.contains(&root) {
-            let parent = root.simple().to_string();
-            let one = [("parentId", parent.as_str()), ("limit", "1")];
-            server.get("/Items", &one)?;
-            self.shut.remove(&root);
-        }
+    /// Resume names films even in closed libraries. Probe the root before listing them.
+    pub(super) fn check_library(server: &Server, root: Uuid) -> Result<(), Failure> {
+        let parent = root.simple().to_string();
+        let reply = server.get("/Items", &[("parentId", &parent), ("limit", "1")])?;
+        reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+        server.visibility()?.retry_absent();
         Ok(())
     }
 
@@ -481,7 +480,8 @@ impl Libraries {
                 ("fields", "Tags,CustomRating,ParentId"),
             ],
         )?;
-        self.shut.remove(&root);
+
+        visibility.retry_absent();
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let rows = &rows[..rows.len().min(MAX_SERIES)];
         visibility.prepare(server, rows)?;
@@ -600,14 +600,14 @@ impl Libraries {
         let page = match page {
             Err(Failure::Denied) => {
                 // Retire the grants even if a later request reaches the core before the shell has
-                // removed the now-inaccessible rows. The other folders were not refused.
-                self.refuse(parent);
+                // removed the now-inaccessible rows. Include siblings revoked by account policy.
+                self.refuse(parent, visibility);
                 return Ok(refusal());
             }
             other => other?,
         };
         if root == parent {
-            self.shut.remove(&root);
+            visibility.retry_absent();
         }
         let rows = page["Items"]
             .as_array()

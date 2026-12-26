@@ -210,6 +210,8 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         && first_row(query) == host.bad_page.load(Ordering::SeqCst)
     {
         (bad as u16, String::new(), NOT_PERMITTED.to_vec())
+    } else if route.ends_with("/Ancestors") && host.refused.lock().unwrap().contains(MOVIES) {
+        (404, String::new(), Vec::new())
     } else if host.refuses(query) {
         (401, String::new(), NOT_PERMITTED.to_vec())
     } else if host.away.load(Ordering::SeqCst)
@@ -328,6 +330,11 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
     } else if route.ends_with("/UserItems/Resume") {
         let started = |item: &Value| item["UserData"]["PlaybackPositionTicks"] != 0;
         items.into_iter().filter(started).collect()
+    } else if let Some(item) = items
+        .iter()
+        .find(|item| route.ends_with(&format!("/Items/{}", id(item))))
+    {
+        return item.clone();
     } else if route.ends_with("/Items") && query.contains("ids=") {
         items
             .into_iter()

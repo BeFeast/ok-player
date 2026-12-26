@@ -29,6 +29,7 @@ final class RemoteTests: XCTestCase {
     private var actions: [String] = []
     private var plays: [[String: Any]] = []
     private var refusals = 0
+    private var policyReply: TVReply?
     private var onRefusal: () async -> Void = {}
     private var rows: [String: TVRow] = [
         "film": TVRow(id: "film", title: "Last Local", kind: "Movie", year: 2025),
@@ -48,6 +49,7 @@ final class RemoteTests: XCTestCase {
                 return TVReply(items: [row])
             case "tvplay":
                 plays.append(request)
+                if let policyReply { return policyReply }
                 if refusals > 0 {
                     refusals -= 1
                     await onRefusal()
@@ -240,6 +242,21 @@ final class RemoteTests: XCTestCase {
         await session.signOut()
         session.setAsleep(false)
         XCTAssertNil(session.presentation)
+    }
+
+    func testClosedTitleAfterSleepStopsAtTheFirstRefusal() async throws {
+        let session = await makeSession()
+        _ = await choose(session, "film")
+        let shown = try XCTUnwrap(session.presentation)
+        session.setAsleep(true)
+        session.setAsleep(false)
+        session.retryPause = .milliseconds(5)
+        session.retryLimit = .milliseconds(100)
+        policyReply = try JSONDecoder().decode(TVReply.self, from: Data(#"{"error":"Closed","policyRefusal":true}"#.utf8))
+        let url = await session.stream(shown)
+        XCTAssertNil(url)
+        XCTAssertEqual(plays.count, 1)
+        XCTAssertEqual(session.remoteState().message, "Closed")
     }
 
     func testAServerThatStaysAwayAfterSleepIsReportedInTime() async throws {

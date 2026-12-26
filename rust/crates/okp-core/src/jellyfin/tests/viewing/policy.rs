@@ -409,7 +409,10 @@ fn a_film_the_policy_hides_is_not_opened_by_its_id() {
         assert!(early["error"].is_string(), "no policy yet: {early}");
         request(&mut client, policy(dir.path(), false, false));
         let reply = request(&mut client, ask);
-        assert_eq!(reply, json!({"error":NOT_LISTED,"expired":false}));
+        assert_eq!(
+            reply,
+            json!({"error":NOT_LISTED,"expired":false,"policyRefusal":true})
+        );
         assert_eq!(calls.join().unwrap().len(), 3);
     }
 }

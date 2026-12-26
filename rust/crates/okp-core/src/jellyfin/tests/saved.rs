@@ -676,3 +676,113 @@ fn a_saved_row_goes_on_when_a_library_is_refused() {
     assert!(DirectStream::open(stream).is_some());
     assert_eq!(calls.join().unwrap().len(), 6);
 }
+
+#[test]
+fn closed_hours_do_not_make_a_saved_row_skippable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, calls) = serve_with_headers(vec![
+        (200, account(), ""),
+        (200, page("cut"), ""),
+        (403, vec![], ""),
+        (200, playback_info("cut"), ""),
+        (403, vec![], ""),
+        (200, playback_info("cut"), ""),
+        (206, vec![1], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let profile = request(&mut client, policy(&dir, false))["playlistProfile"].clone();
+    let pin = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"cut"});
+    let batch = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":[pin]}),
+    );
+    let stream = batch["playlistStreams"][0].as_str().unwrap();
+    assert!(DirectStream::open(stream).is_none());
+    assert!(!is_unavailable_playlist_stream(stream));
+    assert_eq!(
+        saved_open_failure(stream).unwrap().message,
+        Failure::AccountClosed.message()
+    );
+    // The schedule can also close between PlaybackInfo and the first range.
+    assert!(DirectStream::open(stream).is_none());
+    assert!(!is_unavailable_playlist_stream(stream));
+    assert_eq!(
+        saved_open_failure(stream).unwrap().message,
+        Failure::AccountClosed.message()
+    );
+    assert!(DirectStream::open(stream).is_some());
+    assert!(saved_open_failure(stream).is_none());
+    assert!(calls.join().unwrap()[2].line.contains("PlaybackInfo"));
+}
+
+#[test]
+fn closed_hours_return_the_queue_with_the_next_good_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, calls) = serve(vec![
+        (200, account()),
+        (200, item_page()),
+        (200, playback_info("cut")),
+        (403, vec![]),
+        body(r#"{"Items":[]}"#),
+        body(&json!({"Id":ID,"Name":"A Night at Sea","Type":"Movie"}).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, policy(&dir, false));
+    request(&mut client, json!({"action":"resume"}));
+    let queued = request(&mut client, json!({"action":"enqueue","id":ID}))["queued"].clone();
+    assert_eq!(queued[0]["id"], ID);
+    let mut settings = policy(&dir, false);
+    settings["libraries"] = true.into();
+    assert_eq!(
+        request(&mut client, settings.clone())["error"],
+        Failure::AccountClosed.message()
+    );
+    let refused = request(&mut client, json!({"action":"play","lookup":true,"id":ID}));
+    assert_eq!(refused["error"], Failure::AccountClosed.message());
+    assert!(!refused.to_string().contains("Night at Sea"));
+    assert_eq!(request(&mut client, settings)["queued"], queued);
+    calls.join().unwrap();
+}
+
+#[test]
+fn closed_library_in_a_mixed_saved_list_only_hides_its_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Uuid::from_u128(42);
+    let other = Uuid::from_u128(43);
+    let mut rows: Value = serde_json::from_slice(&page("cut")).unwrap();
+    let mut copy = rows["Items"][0].clone();
+    copy["Id"] = json!(other);
+    rows["Items"].as_array_mut().unwrap().push(copy);
+    let views = json!({"Items":[{"Id":root,"Type":"CollectionFolder","Name":"Films"}]});
+    let (address, calls) = serve(vec![
+        (200, account()),
+        body(&views.to_string()),
+        body(&rows.to_string()),
+        (404, vec![]),
+        body(&views["Items"].to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = policy(&dir, false);
+    settings["show_adult"] = false.into();
+    settings["private_libraries"] = json!([Uuid::from_u128(5)]);
+    let profile = request(&mut client, settings)["playlistProfile"].clone();
+    let pin = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"cut"});
+    let mut next = pin.clone();
+    next["item"] = json!(other);
+    let batch = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":[pin,next]}),
+    );
+    let streams = batch["playlistStreams"].as_array().expect("mixed list");
+    let closed = streams[0].as_str().unwrap();
+    assert!(is_unavailable_playlist_stream(closed));
+    assert_eq!(direct_play_title(closed), None);
+    assert_eq!(
+        direct_play_title(streams[1].as_str().unwrap()).as_deref(),
+        Some("A Night at Sea")
+    );
+    calls.join().unwrap();
+}

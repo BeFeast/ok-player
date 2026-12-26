@@ -22,6 +22,27 @@ pub(super) struct Entry {
 pub(super) struct Queue(Vec<Entry>);
 
 impl Queue {
+    pub(super) fn recheck(&mut self, server: &Server) -> Result<(), Failure> {
+        let policy = server.visibility()?;
+        let mut allowed = HashSet::new();
+        for entry in &self.0 {
+            let id = Uuid::parse_str(&entry.id).map_err(|_| Failure::InvalidRequest)?;
+            match server
+                .item(id)
+                .and_then(|row| super::allowed(server, &policy, id, &row))
+            {
+                Ok(_) => {
+                    allowed.insert(id);
+                }
+                Err(Failure::NotListed) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.0
+            .retain(|entry| Uuid::parse_str(&entry.id).is_ok_and(|id| allowed.contains(&id)));
+        Ok(())
+    }
+
     pub(super) fn entries(&self) -> &[Entry] {
         &self.0
     }

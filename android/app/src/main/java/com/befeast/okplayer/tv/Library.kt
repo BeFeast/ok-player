@@ -37,6 +37,7 @@ data class Reply(
     val error: String? = null,
     val expired: Boolean = false,
     val accessDenied: Boolean = false,
+    val policyRefusal: Boolean = false,
     /** What the core has closed with the folder that the server refused. */
     val closed: List<ClosedFolder> = emptyList(),
     val code: String? = null,
@@ -61,6 +62,7 @@ data class Reply(
                 error = json.text("error"),
                 expired = json.optBoolean("expired"),
                 accessDenied = json.optBoolean("accessDenied"),
+                policyRefusal = json.optBoolean("policyRefusal"),
                 closed = json.optJSONArray("closed")?.objects().orEmpty()
                     .map { ClosedFolder(it.getString("root"), it.getString("id")) },
                 code = json.text("code"),

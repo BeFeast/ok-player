@@ -394,6 +394,28 @@ class SessionTest {
     }
 
     @Test
+    fun aClosedTitleAfterSleepStopsAtTheFirstRefusal() = runTest {
+        val core = FakeCore(this)
+        val session = core.session
+        session.pair()
+        session.present(FakeCore.FILM)
+        val film = session.presentation!!
+        session.stream(film)
+        session.attach(FakeTransport(30.0), film)
+        session.showing(film)
+        session.leave()
+        session.comeBack()
+        var asked = 0
+        core.replies["tvplay"] = {
+            asked++
+            Reply.parse("""{"error":"Closed","policyRefusal":true}""")
+        }
+        assertNull(session.stream(film))
+        assertEquals(1, asked)
+        assertEquals("Closed", session.error)
+    }
+
+    @Test
     fun aFilmThatComesBackWaitsForTheNetworkButNotForLong() = runTest {
         val core = FakeCore(this)
         val session = core.session

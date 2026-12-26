@@ -772,7 +772,9 @@ impl MpvEngine {
                     // that callback without a title.
                     if let Some(title) = okp_core::jellyfin::direct_play_title(&url) {
                         options.push(("force-media-title", title));
-                    } else if !okp_core::jellyfin::is_unavailable_playlist_stream(&url) {
+                    } else if !okp_core::jellyfin::is_unavailable_playlist_stream(&url)
+                        && !okp_core::jellyfin::is_saved_playlist_stream(&url)
+                    {
                         return Err("Open this video again from the Jellyfin library.".into());
                     }
                     options.extend_from_slice(&self.jellyfin_options);

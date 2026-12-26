@@ -81,11 +81,18 @@ pub(crate) fn apply_endfile_error_with_marker(
     ended_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> Option<String> {
-    let diagnostic = okp_core::playback_failure::diagnose_mpv_failure(
-        error,
-        diagnostic_messages,
-        configured_codec_environment(),
-    );
+    let diagnostic = state
+        .borrow()
+        .current_url
+        .as_deref()
+        .and_then(okp_core::jellyfin::saved_open_failure)
+        .unwrap_or_else(|| {
+            okp_core::playback_failure::diagnose_mpv_failure(
+                error,
+                diagnostic_messages,
+                configured_codec_environment(),
+            )
+        });
     let fatal_marker = (diagnostic.kind
         == okp_core::playback_failure::PlaybackFailureKind::MissingCodec)
         .then(|| {
@@ -1240,6 +1247,7 @@ fn load_media_url_source(
     if okp_core::jellyfin::is_direct_play(url)
         && okp_core::jellyfin::direct_play_title(url).is_none()
         && !okp_core::jellyfin::is_unavailable_playlist_stream(url)
+        && !okp_core::jellyfin::is_saved_playlist_stream(url)
     {
         history_open_refused(state, source);
         set_load_failure(

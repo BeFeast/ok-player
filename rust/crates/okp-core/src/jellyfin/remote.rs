@@ -71,7 +71,7 @@ impl Jellyfin {
             let mut rows = Vec::new();
             let mut missing = None;
             for &root in &within {
-                let open = me.libraries.try_shut(server, root);
+                let open = Libraries::check_library(server, root);
                 let page = open.and_then(|()| {
                     catalogue(server, policy, Some(root), true, None, true, &me.viewing)
                 });
@@ -120,7 +120,7 @@ impl Jellyfin {
             let (page, _) = match within {
                 Some(root) => {
                     if matches!(page, Err(Failure::Denied)) {
-                        me.libraries.refuse(root);
+                        me.libraries.refuse(root, policy);
                     }
                     page?
                 }
@@ -360,7 +360,7 @@ impl Jellyfin {
         answer: Result<T, Failure>,
     ) -> Result<Result<T, Failure>, Failure> {
         match &answer {
-            Err(Failure::Denied) => self.libraries.refuse(root),
+            Err(Failure::Denied) => self.libraries.refuse(root, &*server.visibility()?),
             // It hangs. It is not asked for anything else now, and what was found is shown.
             Err(Failure::Unavailable) if turn_is_over() => {}
             // When it is away, the others would not answer either.
@@ -382,6 +382,7 @@ impl Jellyfin {
         match self.scope {
             Scope::Configured => {}
             // The policy did not get through. The account is still signed in.
+            Scope::Closed if self.held_queue.is_some() => return Err(Failure::AccountClosed.into()),
             Scope::Closed => return Err(Failure::Unavailable.into()),
             _ => return Err(RemoteFailure::SignedOut),
         }

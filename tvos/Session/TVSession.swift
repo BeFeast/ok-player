@@ -19,6 +19,7 @@ struct TVReply: Decodable {
     var error: String?
     var expired: Bool?
     var accessDenied: Bool?
+    var policyRefusal: Bool?
     var closed: [TVClosedFolder]?
     var code: String?
     var user: String?
@@ -53,6 +54,7 @@ final class TVSession {
     private(set) var code: String?
     private(set) var status: String?
     private(set) var error: String?
+    private(set) var streamRefusal: String?
     private(set) var warning: String?
     private(set) var saved = false
     private(set) var libraries: [TVItem] = []
@@ -551,13 +553,13 @@ extension TVSession {
         let play: [String: Any] = [
             "action": "tvplay", "id": video.id, "start": place, "hdr": showsHDR(), "safe": safe,
         ]
-        // Right after sleep the network may not be back yet. The core's reply does not tell
-        // that from a refusal that stays, so only the time ends the attempts.
+        // The network can take a while to return after sleep.
+        streamRefusal = nil
         let patient = holds
         let deadline = ContinuousClock.now + retryLimit
         var reply = await send(play)
         while patient, reply.error != nil, reply.expired != true, reply.accessDenied != true,
-              .now + retryPause < deadline {
+              reply.policyRefusal != true, .now + retryPause < deadline {
             do { try await Task.sleep(for: retryPause) } catch { return nil }
             guard presentation?.id == request.id, streamOwner == request.id, !asleep else { return nil }
             reply = await send(play)
@@ -570,6 +572,7 @@ extension TVSession {
             return nil
         }
         guard reply.error == nil, let url = TVStream.manifest(reply.stream) else {
+            if reply.policyRefusal == true { streamRefusal = reply.error }
             reportFailure(request, at: .openStream)
             return nil
         }

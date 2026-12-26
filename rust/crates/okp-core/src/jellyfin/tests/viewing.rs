@@ -893,6 +893,7 @@ fn home_saves_an_early_pause_before_the_periodic_checkpoint() {
         (206, vec![0], PROBE),
         (200, br#"{"Items":[]}"#.to_vec(), ""),
         (200, rows, ""),
+        (200, unplayed.to_string().into_bytes(), ""),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &url);
@@ -1358,4 +1359,35 @@ fn a_song_of_a_saved_row_has_no_place_and_says_so_quietly() {
         json!({})
     );
     calls.join().unwrap();
+}
+
+#[test]
+fn closed_local_history_does_not_trust_a_name_from_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, item_page(), ""),
+        (200, original(&["cut"]), ""),
+        (206, vec![0], PROBE),
+        (200, br#"{"Items":[]}"#.to_vec(), ""),
+        (200, page(), ""),
+        (404, vec![], ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"recent","browse":true}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    assert_eq!(
+        request(&mut client, observe(&play["stream"], 1200.0, false))["saved"],
+        true
+    );
+    let reply = request(&mut client, json!({"action":"history"}));
+    assert_eq!(reply["items"], json!([]), "{reply}");
+    assert!(!reply.to_string().contains("Night at Sea"));
+    assert!(
+        calls.join().unwrap()[6]
+            .line
+            .contains(&format!("/Items/{ID} "))
+    );
 }

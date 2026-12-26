@@ -237,6 +237,7 @@ impl Viewing {
         &self,
         server: &Server,
         visibility: &Visibility,
+        mut withdrawn: impl FnMut(Uuid),
     ) -> Result<Value, Failure> {
         let profile = self.pages().ok_or(Failure::InvalidRequest)?;
         let mut result = Vec::new();
@@ -319,9 +320,24 @@ impl Viewing {
                 if let Some(id) = uuid(row, "Id")
                     && chunk.contains(&id)
                     && seen.insert(id)
-                    && let Some(item) = profile.project(row, visibility, id)
                 {
-                    result.push(item);
+                    if !visibility.permits(row) {
+                        withdrawn(id);
+                        continue;
+                    }
+                    // An ids query returns names even outside the account's libraries.
+                    let current = match server.item(id) {
+                        Err(Failure::NotListed) => {
+                            withdrawn(id);
+                            continue;
+                        }
+                        other => other?,
+                    };
+                    if uuid(&current, "Id") == Some(id)
+                        && let Some(item) = profile.project(&current, visibility, id)
+                    {
+                        result.push(item);
+                    }
                 }
             }
         }

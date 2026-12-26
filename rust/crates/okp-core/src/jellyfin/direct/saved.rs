@@ -63,9 +63,7 @@ pub(in crate::jellyfin) struct Album {
 /// lookup and membership policy as History. Never follow a server-provided URL.
 fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, Failure> {
     let policy = server.visibility()?;
-    if ids.iter().any(|id| !policy.not_denied(*id)) {
-        return Err(Failure::Denied);
-    }
+    policy.retry_absent();
     let mut seen = HashSet::new();
     let ids: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
     let mut result = HashMap::new();
@@ -93,8 +91,16 @@ fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, F
         policy.prepare(server, &rows)?;
         for mut row in rows.drain(..) {
             let id = Uuid::parse_str(field(&row, "Id")?).map_err(|_| Failure::InvalidReply)?;
-            if !chunk.contains(&id) || !policy.permits(&row) || row["IsFolder"] == true {
+            if !chunk.contains(&id) || row["IsFolder"] == true {
                 return Err(Failure::Denied);
+            }
+            if !policy.permits(&row) {
+                // A closed library hides this occurrence, never the other pins.
+                // Explicit local content filters still reject a forged playlist.
+                if !policy.eligible(&row) {
+                    return Err(Failure::Denied);
+                }
+                continue;
             }
             if !policy.permits_poster(&row) {
                 row["ImageTags"] = Value::Null;
@@ -222,6 +228,7 @@ struct Ticket {
     artwork: Option<Arc<Value>>,
     music: bool,
     state: State,
+    open_error: Option<&'static str>,
     server: Weak<Server>,
     scope: Weak<()>,
 }
@@ -243,8 +250,24 @@ pub fn is_saved_playlist_stream(location: &str) -> bool {
 /// Only a live, unresolved occurrence may be skipped by automatic advance.
 pub fn is_unavailable_playlist_stream(location: &str) -> bool {
     is_direct_play(location)
-        && (ticket(location).is_some_and(|t| t.state == State::Unavailable)
+        && (ticket(location)
+            .is_some_and(|t| t.state == State::Unavailable && t.open_error.is_none())
             || super::is_resume_placeholder(location))
+}
+
+/// A failed decoder request that should stop automatic advance.
+pub fn saved_open_failure(
+    location: &str,
+) -> Option<crate::playback_failure::PlaybackFailureDiagnostic> {
+    use crate::playback_failure::PlaybackFailureDiagnostic;
+    if !is_direct_play(location) {
+        return None;
+    }
+    let reason = ticket(location)?.open_error?;
+    Some(PlaybackFailureDiagnostic {
+        message: reason.into(),
+        ..PlaybackFailureDiagnostic::application(reason)
+    })
 }
 
 pub(super) fn title(location: &str) -> Option<String> {
@@ -268,8 +291,7 @@ struct Match<'a> {
     suffix: String,
 }
 
-/// Only a well-formed omission is retryable. An explicitly denied row,
-/// unsupported original or malformed reply still rejects the entire request.
+/// A missing or inaccessible row keeps its pin. Malformed originals still reject the request.
 fn resolve<'a>(row: Option<&'a Value>, edition: &str) -> Result<Option<Match<'a>>, Failure> {
     let Some(row) = row else { return Ok(None) };
     let title = field(row, "Name")?;
@@ -417,6 +439,7 @@ impl Playlists {
                 },
                 music,
                 state,
+                open_error: None,
                 server: Arc::downgrade(server),
                 scope: Arc::downgrade(&batch.scope),
             };
@@ -532,32 +555,40 @@ pub(in crate::jellyfin) fn follow(
 /// Runs on the decoder worker. Reuse Direct Play's exact PlaybackInfo,
 /// stream and range checks, without creating viewing/reporting grants.
 pub(super) fn open(location: &str) -> Option<Pending> {
-    let opened = reopen(location);
-    if opened.is_none() {
-        // The server may drop an item or only its pinned edition after Play.
-        // Mark the row unavailable so automatic advance skips it instead of
-        // stopping the queue, and Retry rechecks access from scratch.
-        if let Some(entry) = registry().get_mut(location) {
-            entry.withdraw();
+    let error = match reopen(location) {
+        Ok(entry) => return Some(entry),
+        Err(error) => error,
+    };
+    if let Some(entry) = registry().get_mut(location) {
+        match error {
+            Failure::NotListed | Failure::NoDirectPlay | Failure::DiscImage | Failure::Denied => {
+                entry.withdraw();
+                entry.open_error = None;
+            }
+            _ => entry.open_error = Some(error.message()),
         }
     }
-    opened
+    None
 }
 
-fn reopen(location: &str) -> Option<Pending> {
-    let mut ticket = ticket(location)?;
-    let server = ticket.server.upgrade()?;
+fn reopen(location: &str) -> Result<Pending, Failure> {
+    let mut ticket = ticket(location).ok_or(Failure::InvalidRequest)?;
+    let server = ticket.server.upgrade().ok_or(Failure::Expired)?;
+    ticket.open_error = None;
     if ticket.state != State::Ready {
         // The placeholder grants no access. Even after a successful retry,
         // prove membership and the exact edition again on the next open.
         if ticket.state == State::Restored {
-            registry().get_mut(location)?.withdraw();
+            registry()
+                .get_mut(location)
+                .ok_or(Failure::InvalidRequest)?
+                .withdraw();
         }
         let item = ticket.pin.item;
-        let rows = visible_rows(&server, &[item]).ok()?;
-        let found = resolve(rows.get(&item), &ticket.pin.edition).ok()??;
+        let rows = visible_rows(&server, &[item])?;
+        let found = resolve(rows.get(&item), &ticket.pin.edition)?.ok_or(Failure::NotListed)?;
         if ticket.scope.strong_count() == 0 || server.stopped() {
-            return None;
+            return Err(Failure::InvalidRequest);
         }
         ticket.pin = Pin::new(item, &ticket.pin.edition, found.title);
         ticket.music = found.music;
@@ -574,8 +605,7 @@ fn reopen(location: &str) -> Option<Pending> {
     let reply = if ticket.music {
         music
             // No folder gave it out: the scope of its batch is the grant, below.
-            .prepare(&server, Uuid::nil(), pin.item, &row, Some(&pin.edition))
-            .ok()?
+            .prepare(&server, Uuid::nil(), pin.item, &row, Some(&pin.edition))?
     } else {
         prepare(
             &server,
@@ -585,21 +615,24 @@ fn reopen(location: &str) -> Option<Pending> {
             None,
             &mut handoff,
             &mut Default::default(),
-        )
-        .ok()?
+        )?
     };
-    let mut entry = pending().remove(reply["stream"].as_str()?)?;
+    let mut entry = pending()
+        .remove(reply["stream"].as_str().ok_or(Failure::InvalidReply)?)
+        .ok_or(Failure::InvalidRequest)?;
     if entry.source.version != pin.edition || ticket.scope.strong_count() == 0 || server.stopped() {
-        return None;
+        return Err(Failure::InvalidRequest);
     }
     if ticket.state != State::Ready {
         ticket.state = State::Restored;
-        *registry().get_mut(location)? = ticket.clone();
     }
+    *registry()
+        .get_mut(location)
+        .ok_or(Failure::InvalidRequest)? = ticket.clone();
     entry.source.grant = if ticket.music {
         Grant::Music(ticket.scope)
     } else {
         Grant::SavedVideo(ticket.scope)
     };
-    Some(entry)
+    Ok(entry)
 }

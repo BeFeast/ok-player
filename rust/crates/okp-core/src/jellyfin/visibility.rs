@@ -24,6 +24,9 @@ pub(super) struct Visibility {
     // Cached proofs never outlive this policy. Never hold a lock during I/O.
     // Some(root) proves a specific physical collection. None records denial.
     membership: RwLock<HashMap<Uuid, Option<Uuid>>>,
+    // Unlike invalid ancestry, a server 404 may change when a library reopens.
+    absent: RwLock<HashSet<Uuid>>,
+    revoked: RwLock<HashSet<Uuid>>,
 }
 
 fn explicit(value: &str) -> bool {
@@ -191,7 +194,7 @@ impl Visibility {
         !labelled(row)
     }
 
-    fn eligible(&self, row: &Value) -> bool {
+    pub(super) fn eligible(&self, row: &Value) -> bool {
         let folder = row["IsFolder"] == true
             || matches!(row["Type"].as_str(), Some("Folder" | "MusicAlbum"));
         !self.closed
@@ -334,6 +337,48 @@ impl Visibility {
         })
     }
 
+    pub(super) fn account_libraries(&self, policy: &Value) {
+        if policy["EnableAllFolders"] != false {
+            return;
+        }
+        let Some(ids) = policy["EnabledFolders"].as_array() else {
+            return;
+        };
+        let Some(enabled) = ids
+            .iter()
+            .map(|id| Uuid::parse_str(id.as_str()?).ok())
+            .collect::<Option<HashSet<_>>>()
+        else {
+            return;
+        };
+        if let Ok(mut revoked) = self.revoked.write() {
+            revoked.extend(self.physical.difference(&enabled).copied());
+        }
+    }
+
+    pub(super) fn take_revoked(&self) -> HashSet<Uuid> {
+        self.revoked
+            .write()
+            .map(|mut roots| std::mem::take(&mut *roots))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn forget_root(&self, root: Uuid) {
+        if let Ok(mut known) = self.membership.write() {
+            known.retain(|_, parent| *parent != Some(root));
+        }
+    }
+
+    pub(super) fn retry_absent(&self) {
+        if let Ok(mut absent) = self.absent.write()
+            && let Ok(mut known) = self.membership.write()
+        {
+            for id in absent.drain() {
+                known.remove(&id);
+            }
+        }
+    }
+
     fn check(&self, server: &Server, item: Uuid) -> Result<(), Failure> {
         if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
             return Err(Failure::InvalidRequest);
@@ -341,6 +386,14 @@ impl Visibility {
         let path = format!("/Items/{}/Ancestors", item.simple());
         match server.get(&path, &[]) {
             Ok(reply) => self.remember(item, self.public_ancestry(item, &reply)),
+            Err(Failure::NotListed) => {
+                self.remember(item, None);
+                if let Ok(mut absent) = self.absent.write()
+                    && absent.len() < MAX_ENTRIES
+                {
+                    absent.insert(item);
+                }
+            }
             Err(Failure::Denied | Failure::InvalidReply) => self.remember(item, None),
             Err(error) => return Err(error),
         }

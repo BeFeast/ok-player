@@ -1553,3 +1553,50 @@ fn shows_beside_a_library_that_hangs(patience: std::time::Duration) -> usize {
     }
     found.found.len()
 }
+
+#[test]
+fn closed_siblings_are_retired_from_the_same_account_reply() {
+    let login_reply = json!({"User":{"Name":"Ada","Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false,"EnabledFolders":[Uuid::from_u128(3)]}},"AccessToken":"private-token"});
+    let (address, calls) = serve(vec![
+        body(&login_reply.to_string()),
+        page(vec![
+            root(1, "First", "movies"),
+            root(2, "Second", "movies"),
+            root(3, "Third", "movies"),
+        ]),
+        refusal(),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let reply = children(&mut client, 1, 1, 0);
+    let closed = reply["closed"].as_array().unwrap();
+    assert_eq!(closed.len(), 2);
+    assert!(
+        closed
+            .iter()
+            .any(|folder| folder["root"] == format!("{:032x}", 2))
+    );
+    calls.join().unwrap();
+}
+
+#[test]
+fn closed_ancestry_is_checked_again_after_reopening() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Films", "movies")]),
+        page(vec![node(8, "Film", "Movie")]),
+        (404, vec![]),
+        page(vec![]),
+        page(vec![node(8, "Film", "Movie")]),
+        body(&json!([root(1, "Films", "movies")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let browse = json!({"action":"recent","browse":true});
+    assert_eq!(request(&mut client, browse.clone())["items"], json!([]));
+    children(&mut client, 1, 1, 0);
+    assert_eq!(request(&mut client, browse)["items"][0]["title"], "Film");
+    calls.join().unwrap();
+}

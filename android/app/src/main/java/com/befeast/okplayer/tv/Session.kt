@@ -359,7 +359,7 @@ class Session(
         val reply = if (request.returning) askUntilTheNetworkIsBack(request, ::ask) else ask()
         if (presentation !== request) return null
         request.copied = reply.copied
-        if (reply.expired || reply.accessDenied) {
+        if (reply.expired || reply.accessDenied || reply.policyRefusal) {
             closeVideo(request)
             // Only this video is closed to the account, not the list that it is in.
             if (reply.expired) accept(reply, epoch) else error = reply.error
@@ -375,7 +375,7 @@ class Session(
         withTimeoutOrNull(RETURN_MS) {
             while (presentation === request) {
                 last = ask()
-                if (last.error == null || last.expired || last.accessDenied) break
+                if (last.error == null || last.expired || last.accessDenied || last.policyRefusal) break
                 delay(1_000)
             }
         }
