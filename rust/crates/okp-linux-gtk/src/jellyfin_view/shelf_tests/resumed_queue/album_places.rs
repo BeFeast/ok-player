@@ -700,3 +700,29 @@ fn a_waiting_queue_title_keeps_the_library_chosen_after_an_outage() {
         );
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn closed_policy_reason_reaches_the_viewer_and_phone() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        server.host.away.store(true, Ordering::SeqCst);
+        let reason = "Outside the allowed hours.";
+        player.library.policy_error.replace(Some(reason.into()));
+        let heard = Rc::new(RefCell::new(String::new()));
+        let reply = Rc::clone(&heard);
+        let phone = PhonePlay::new(
+            || true,
+            move |message| *reply.borrow_mut() = message.to_owned(),
+        );
+        player
+            .library
+            .open_video(FILM.into(), None, VideoStart::Beginning, Some(phone));
+        player.settle();
+        assert_eq!(heard.borrow().as_str(), reason);
+        assert_eq!(player.library.notice.text().as_str(), reason);
+    });
+}

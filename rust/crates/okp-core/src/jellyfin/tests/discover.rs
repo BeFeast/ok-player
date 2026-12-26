@@ -426,7 +426,7 @@ fn discover_filters_by_remaining_time_and_keeps_genres_and_server_order() {
 }
 
 #[test]
-fn backdrop_is_local_to_the_current_catalogue_and_expires_with_the_session() {
+fn backdrop_is_local_to_the_catalogue_and_cannot_expire_the_session() {
     let image = |height| {
         let mut bytes = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut bytes)
@@ -443,7 +443,7 @@ fn backdrop_is_local_to_the_current_catalogue_and_expires_with_the_session() {
         (200, jpeg.clone()),
         (200, image(1081)),
         (401, vec![]),
-        body(LOGIN),
+        (200, jpeg.clone()),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -457,9 +457,11 @@ fn backdrop_is_local_to_the_current_catalogue_and_expires_with_the_session() {
         STANDARD.encode(&jpeg)
     );
     assert_eq!(request(&mut client, backdrop.clone()), json!({"images":{}}));
-    assert_eq!(request(&mut client, backdrop.clone())["expired"], true);
-    login(&mut client, &address);
-    assert!(request(&mut client, backdrop)["error"].is_string());
+    assert_eq!(request(&mut client, backdrop.clone()), json!({"images":{}}));
+    assert_eq!(
+        request(&mut client, backdrop)["images"][ID],
+        STANDARD.encode(&jpeg)
+    );
     let calls = calls.join().unwrap();
     assert!(
         calls[2]

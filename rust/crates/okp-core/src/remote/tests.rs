@@ -1781,7 +1781,7 @@ fn an_account_outside_its_hours_loses_nothing_by_a_search_of_the_phone() {
         let answer = player.get(list, &token);
         assert_eq!(answer.status, 503, "{list}");
         let message = answer.json()["error"]["message"].to_string();
-        assert!(message.contains("at the moment"), "{list}: {message}");
+        assert!(message.contains("allowed hours"), "{list}: {message}");
     }
     let row = json!({"action":"row","id":hex(11)});
     assert!(window(&mut client.lock().unwrap(), row)["error"].is_null());
@@ -2292,4 +2292,11 @@ fn a_player_without_youtube_volume_or_windows_says_so_and_refuses_nothing_loudly
     assert!(player.shell.commands.lock().unwrap().is_empty());
     player.post("/v1/command", &token, &json!({"id":"d","action":"pause"}));
     assert_eq!(*player.shell.commands.lock().unwrap(), [Command::Pause]);
+}
+
+#[test]
+fn narrow_1667_continue_asks_resume_first_for_an_open_library() {
+    let (client, calls) = library(&[], vec![root(1, "Films", "movies")], vec![page(vec![], 0)]);
+    let _ = client.lock().unwrap().remote_continue();
+    assert!(calls.join().unwrap()[2].line.contains("/UserItems/Resume"));
 }

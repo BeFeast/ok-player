@@ -47,6 +47,9 @@ fn restore_validates_identity_and_reapplies_visibility_for_both_login_methods() 
             body(r#"{"Items":[]}"#),
             (204, vec![]),
         ]);
+        if quick {
+            replies.insert(3, body(ME));
+        }
         let (url, calls) = serve(replies);
         let mut first = Jellyfin::default();
         let reply = if quick {
@@ -86,16 +89,17 @@ fn restore_validates_identity_and_reapplies_visibility_for_both_login_methods() 
 
         let calls = calls.join().unwrap();
         let login = if quick { 2 } else { 0 };
-        let public = &calls[login + 1];
+        let verified = login + usize::from(quick);
+        let public = &calls[verified + 1];
         assert!(public.line.starts_with("GET /jf/System/Info/Public "));
         assert!(!public.auth.contains("Token="));
-        let me = &calls[login + 2];
+        let me = &calls[verified + 2];
         assert!(me.line.starts_with("GET /jf/Users/Me "));
         assert_eq!(
             me.auth,
             format!("{}, Token=\"private-token\"", calls[login].auth)
         );
-        assert!(calls[login + 3].line.starts_with("GET /jf/UserViews?"));
+        assert!(calls[verified + 3].line.starts_with("GET /jf/UserViews?"));
         assert!(
             calls
                 .last()

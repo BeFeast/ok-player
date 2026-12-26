@@ -278,10 +278,19 @@ fn a_place_cleared_while_the_policy_is_on_its_way_is_not_written_again() {
 
 #[test]
 fn a_server_that_is_away_for_a_moment_costs_no_place() {
+    temporary_policy_failure(503);
+}
+
+#[test]
+fn narrow_1667_closed_hours_cost_no_place() {
+    temporary_policy_failure(403);
+}
+
+fn temporary_policy_failure(status: u16) {
     let dir = tempfile::tempdir().unwrap();
     let mut answers = opened();
     answers.extend([
-        (503, vec![], ""), // the policy does not get through
+        (status, vec![], ""), // the policy does not get through
         rows(&json!([])),
         (503, vec![], ""), // nor the question about the film
         rows(&json!([])),  // the policy once more
@@ -294,7 +303,12 @@ fn a_server_that_is_away_for_a_moment_costs_no_place() {
     for at in [2400.0, 2401.0] {
         let waits = request(&mut client, observe(&stream, at, false));
         assert_eq!(waits["watching"], true, "{waits}");
-        assert!(waits["error"].is_string(), "{waits}");
+        let reason = if status == 403 && at == 2400.0 {
+            Failure::AccountClosed
+        } else {
+            Failure::Unavailable
+        };
+        assert_eq!(waits["error"], reason.message(), "{waits}");
         assert_eq!(kept(dir.path()), [1200.0]);
         request(&mut client, policy(dir.path(), false, false));
     }
@@ -329,6 +343,7 @@ fn a_saved_row_ends_with_its_policy_and_a_library_film_does_not() {
         rows(&json!([row])),
         (200, original(&["edit"]), ""),
         rows(&json!([row])),
+        all_folders(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &url);
@@ -409,7 +424,10 @@ fn a_film_the_policy_hides_is_not_opened_by_its_id() {
         assert!(early["error"].is_string(), "no policy yet: {early}");
         request(&mut client, policy(dir.path(), false, false));
         let reply = request(&mut client, ask);
-        assert_eq!(reply, json!({"error":NOT_LISTED,"expired":false}));
+        assert_eq!(
+            reply,
+            json!({"error":NOT_LISTED,"expired":false,"policyRefusal":true})
+        );
         assert_eq!(calls.join().unwrap().len(), 3);
     }
 }

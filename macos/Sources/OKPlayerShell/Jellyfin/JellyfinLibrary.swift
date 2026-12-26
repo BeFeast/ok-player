@@ -79,11 +79,17 @@ struct JellyfinClosedFolder: Decodable, Hashable {
     let root, id: String
 }
 
+private struct PlaylistPolicyFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 struct JellyfinReply: Decodable {
     var error: String?
     var expired: Bool?
     var serverChanged: Bool?
     var otherProfile: Bool?
+    var policyRefusal: Bool?
     var code, user: String?
     var server, credential: String?
     var quickConnectURL: URL?
@@ -922,6 +928,7 @@ final class JellyfinLibrary {
     }
 
     private func policyApplied(_ reply: JellyfinReply, showsAdult: Bool, roots: Set<String>) {
+        if let restored = reply.queued { queued = restored }
         preferenceProfile = privateSession ? nil : reply.preferenceProfile
         viewingAvailable = !privateSession && reply.viewing == true
         playlistProfile = viewingAvailable ? reply.playlistProfile : nil
@@ -2706,6 +2713,9 @@ extension JellyfinLibrary {
         if reply.expired == true { expireSignIn() }
         try Task.checkCancellation()
         if reply.otherProfile == true { throw SavedPlaylistQueue.Failure.otherProfile }
+        if let message = reply.error, reply.policyRefusal == true || policyOwed {
+            throw PlaylistPolicyFailure(message: message)
+        }
         guard reply.error == nil, reply.expired != true, pendingQueueChanges == 0,
               !playingQueued else { throw SavedPlaylistQueue.Failure.jellyfin }
         return reply

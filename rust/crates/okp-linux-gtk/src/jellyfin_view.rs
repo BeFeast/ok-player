@@ -3748,7 +3748,7 @@ impl LibrarySurface {
                 }
             };
             if let Some(error) = reply["error"].as_str() {
-                failed(error);
+                failed(me.policy_error.borrow().as_deref().unwrap_or(error));
                 return;
             }
             // Several editions: Direct Play the first one the server lists.
@@ -3863,8 +3863,10 @@ impl LibrarySurface {
             me.returning.take();
             let Some(fresh) = reply["stream"].as_str() else {
                 me.tell(
-                    reply["error"]
-                        .as_str()
+                    me.policy_error
+                        .borrow()
+                        .as_deref()
+                        .or_else(|| reply["error"].as_str())
                         .unwrap_or("Could not open the original file from Jellyfin."),
                 );
                 return;

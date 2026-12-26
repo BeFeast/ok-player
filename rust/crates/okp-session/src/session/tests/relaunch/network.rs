@@ -101,7 +101,17 @@ fn spawn_mock_jellyfin(responses: Vec<Value>) -> (String, std::thread::JoinHandl
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let worker = std::thread::spawn(move || {
-        for payload in responses {
+        let mut viewer = Value::Null;
+        for payload in responses.into_iter().flat_map(|reply| {
+            if reply["User"]["Id"].is_string() {
+                viewer = json!({"Id":reply["User"]["Id"],"Policy":{"EnableAllFolders":true}});
+            }
+            let policy = reply["Items"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+                .then(|| viewer.clone());
+            std::iter::once(reply).chain(policy)
+        }) {
             let (mut socket, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&socket);
             let mut size = 0usize;
@@ -1672,4 +1682,39 @@ fn an_authorizer_is_asked_whenever_it_arrives_during_the_relaunch() {
             step * 250
         );
     }
+}
+
+#[test]
+fn review_1667_two_failed_retries_leave_the_restored_document() {
+    let (saved, address, server) = SavedJellyfinQueue::new(vec![
+        login_reply(USER_A, "ViewerA", "tok-2"),
+        json!({"Items":[]}),
+    ]);
+    let (session, engine) = session_at(saved.root());
+    session.set_jellyfin_authorizer(Some(saved.signed_in(&address)));
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| !playlist(&session).items.is_empty()));
+    assert_refused_with_local_row(&session, &engine, &saved.local);
+    server.join().unwrap();
+    for _ in 0..2 {
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Jump { index: 0 },
+        });
+        let item = lock(&session.shared.state)
+            .machine
+            .machine()
+            .snapshot()
+            .source
+            .clone();
+        let Some(PlaylistItem::Url(url)) = item else {
+            panic!("expected a saved row")
+        };
+        assert!(okp_core::jellyfin::DirectStream::open(&url).is_none());
+        fail(&session, &engine);
+    }
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    drop(session);
+    assert_eq!(saved_jellyfin_items(saved.root()), vec![ITEM_A.to_owned()]);
 }

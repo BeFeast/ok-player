@@ -50,7 +50,10 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 use visibility::Visibility;
 
-pub use direct::saved::{is_saved_playlist_stream, is_unavailable_playlist_stream};
+pub use direct::saved::{
+    is_saved_playlist_stream, is_unavailable_playlist_stream, saved_account_closed,
+    saved_open_failure,
+};
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening,
     direct_play_title, discard_music_stream, initial_tracks, is_direct_play, is_resume_placeholder,
@@ -317,7 +320,14 @@ impl Action {
 
 /// How a shell is told of a failure. Never the server's own words.
 fn refusal(error: &Failure) -> Value {
-    json!({"error": error.message(), "expired": error.expired()})
+    let mut reply = json!({"error": error.message(), "expired": error.expired()});
+    if matches!(
+        error,
+        Failure::AccountClosed | Failure::NotListed | Failure::Denied
+    ) {
+        reply["policyRefusal"] = true.into();
+    }
+    reply
 }
 
 struct PairingCode {
@@ -396,6 +406,9 @@ pub struct Jellyfin {
     libraries: libraries::Libraries,
     viewing: viewing::Viewing,
     queue: queue::Queue,
+    // Unreachable until a successful policy rechecks every pin.
+    held_queue: Option<queue::Queue>,
+    policy_refused: bool,
     saved: direct::saved::Playlists,
     comparison: Option<identity::Comparison>,
     page_focus: Option<focus::FocusLease>,
@@ -551,7 +564,7 @@ impl Jellyfin {
                 let Session::Pairing { server, .. } = std::mem::take(&mut self.session) else {
                     return Err(Failure::InvalidRequest);
                 };
-                self.authorize(*server, login)
+                self.authorize(*server, login, true)
             }
             Action::Login {
                 server,
@@ -572,7 +585,7 @@ impl Jellyfin {
                         "Username":username.trim(), "Pw":password,
                     })),
                 )?;
-                self.authorize(server, reply)
+                self.authorize(server, reply, false)
             }
             Action::Restore {
                 server,
@@ -600,6 +613,15 @@ impl Jellyfin {
                 let Session::Ready(server) = &self.session else {
                     return Err(Failure::Expired);
                 };
+                if (self.held_queue.is_some() || self.policy_refused)
+                    && !matches!(action, Action::Visibility { .. } | Action::Observe(_))
+                {
+                    return Err(if self.policy_refused {
+                        Failure::AccountClosed
+                    } else {
+                        Failure::Unavailable
+                    });
+                }
                 if matches!(self.scope, Scope::AwaitingPolicy)
                     && !matches!(action, Action::Visibility { .. })
                 {
@@ -615,8 +637,14 @@ impl Jellyfin {
                         viewing,
                         libraries,
                     } => {
+                        self.policy_refused = false;
+                        self.out_of_hours = None;
+                        if self.viewing.private != private_session {
+                            self.held_queue = None;
+                            self.queue = queue::Queue::default();
+                        }
                         self.viewing.hold(private_session);
-                        self.queue = queue::Queue::default();
+                        let prior = std::mem::take(&mut self.queue);
                         self.saved = direct::saved::Playlists::default();
                         self.comparison = None;
                         self.catalogue = Catalogue::default();
@@ -632,8 +660,19 @@ impl Jellyfin {
                             self.scope = Scope::Closed;
                         }
                         server.set_visibility(Visibility::closed())?;
-                        let policy =
-                            Visibility::load(server, show_adult, private_libraries, libraries)?;
+                        let policy = match Visibility::load(
+                            server,
+                            show_adult,
+                            private_libraries,
+                            libraries,
+                        ) {
+                            Err(Failure::AccountClosed) => {
+                                self.policy_refused = true;
+                                self.held_queue.get_or_insert(prior);
+                                return Err(Failure::AccountClosed);
+                            }
+                            other => other?,
+                        };
                         let mut reply = self.viewing.configure(viewing, private_session);
                         if let Some(profile) = self.viewing.playlist_profile(&policy) {
                             reply["playlistProfile"] = profile.into();
@@ -645,6 +684,16 @@ impl Jellyfin {
                             reply["libraries"] = self.libraries.load(&policy);
                         }
                         server.set_visibility(policy)?;
+                        if let Some(mut held) = self.held_queue.take() {
+                            if let Err(error) = held.recheck(server) {
+                                self.policy_refused = matches!(error, Failure::AccountClosed);
+                                self.held_queue = Some(held);
+                                server.set_visibility(Visibility::closed())?;
+                                return Err(error);
+                            }
+                            self.queue = held;
+                            reply["queued"] = self.queue.rows();
+                        }
                         self.scope = Scope::Configured;
                         return Ok(reply);
                     }
@@ -730,7 +779,11 @@ impl Jellyfin {
                     Action::History => (
                         Shelf::History,
                         true,
-                        self.viewing.history(server, visibility)?,
+                        self.viewing.history(server, visibility, |item| {
+                            let id = item.simple().to_string();
+                            self.catalogue.withdraw_title(&id);
+                            self.remote.catalogue.withdraw_title(&id);
+                        })?,
                         std::collections::HashMap::new(),
                     ),
                     Action::Following { id } => (
@@ -871,6 +924,8 @@ impl Jellyfin {
                             // one is known to allow it.
                             let answer = if self.viewing.settled() {
                                 direct::saved::allows(server, item)
+                            } else if self.policy_refused {
+                                Err(Failure::AccountClosed)
                             } else {
                                 Err(Failure::Unavailable) // it did not get through yet
                             };
@@ -1168,8 +1223,30 @@ impl Jellyfin {
         }
     }
 
-    fn authorize(&mut self, mut server: Server, login: Value) -> Result<Value, Failure> {
+    fn authorize(
+        &mut self,
+        mut server: Server,
+        login: Value,
+        quick_connect: bool,
+    ) -> Result<Value, Failure> {
         server.authorize(field(&login, "AccessToken")?)?;
+        if login["User"]["Policy"]["IsDisabled"] == true {
+            let _ = server.post("/Sessions/Logout", None);
+            return Err(Failure::AccountClosed);
+        }
+        // Quick Connect may issue a token even to a disabled account.
+        if quick_connect {
+            server.user = login["User"]["Id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok());
+            if matches!(
+                server.account(),
+                Err(Failure::Expired | Failure::AccountClosed)
+            ) {
+                let _ = server.post("/Sessions/Logout", None);
+                return Err(Failure::AccountClosed);
+            }
+        }
         let credential = credential::Credential::from_login(&server, &login);
         self.activate(server, &login, credential, Scope::Legacy)
     }
@@ -1209,6 +1286,8 @@ impl Jellyfin {
         self.credential = None;
         self.viewing.reset();
         self.queue = queue::Queue::default();
+        self.held_queue = None;
+        self.policy_refused = false;
         self.saved = direct::saved::Playlists::default();
         self.comparison = None;
         self.page_preview = None;
@@ -1315,6 +1394,7 @@ fn title(
     item: Uuid,
     private: bool,
 ) -> Result<Value, Failure> {
+    visibility.retry_absent();
     let reply = server.get(
         "/Items",
         &[
@@ -1371,6 +1451,7 @@ fn catalogue(
     ),
     Failure,
 > {
+    visibility.retry_absent();
     let limit = PAGE_SIZE.to_string();
     let mut params = vec![
         ("limit", limit.as_str()),
@@ -1462,6 +1543,7 @@ fn movies(
     ),
     Failure,
 > {
+    visibility.retry_absent();
     let limit = PAGE_SIZE as u32;
     if !offset.is_multiple_of(limit)
         || offset > i32::MAX as u32 - limit

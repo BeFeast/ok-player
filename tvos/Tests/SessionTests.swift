@@ -303,6 +303,16 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(session.entries, [movie])
     }
 
+    @MainActor func testASecondFailureHasItsOwnReason() async throws {
+        var answer = TVReply(error: "Access denied", accessDenied: true)
+        let session = try await twoLibraries { _ in answer }
+        let films = session.libraries[1]
+        await session.open([films])
+        answer = TVReply(error: "Offline")
+        await session.open([films])
+        XCTAssertEqual(session.error, "Offline")
+    }
+
     @MainActor func testARefusalFurtherDownALibraryClosesItsPage() async throws {
         let session = try await twoLibraries { offset in
             offset == 0 ? TVReply(entries: [], nextOffset: 36) : TVReply(error: "Access denied", accessDenied: true)

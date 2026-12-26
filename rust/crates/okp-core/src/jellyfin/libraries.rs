@@ -337,7 +337,8 @@ impl Libraries {
     /// can be reached only through it. A library stays on the list: the content policy issued it,
     /// and the server is asked again when it is opened. The caller closes the rest: see
     /// [`super::Jellyfin::close_refused`].
-    pub(super) fn refuse(&mut self, parent: Uuid) {
+    pub(super) fn refuse(&mut self, parent: Uuid, policy: &Visibility) {
+        policy.forget_root(parent);
         if self.folders.contains_key(&(parent, parent)) {
             self.shut.insert(parent);
         }
@@ -482,6 +483,7 @@ impl Libraries {
             ],
         )?;
         self.shut.remove(&root);
+        visibility.retry_absent();
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let rows = &rows[..rows.len().min(MAX_SERIES)];
         visibility.prepare(server, rows)?;
@@ -601,13 +603,14 @@ impl Libraries {
             Err(Failure::Denied) => {
                 // Retire the grants even if a later request reaches the core before the shell has
                 // removed the now-inaccessible rows. The other folders were not refused.
-                self.refuse(parent);
+                self.refuse(parent, visibility);
                 return Ok(refusal());
             }
             other => other?,
         };
         if root == parent {
             self.shut.remove(&root);
+            visibility.retry_absent();
         }
         let rows = page["Items"]
             .as_array()

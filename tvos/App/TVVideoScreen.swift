@@ -139,7 +139,7 @@ struct TVVideoScreen: View {
         let url = await session.stream(request, safe: safe)
         guard !Task.isCancelled, !session.asleep, session.presentation?.id == request.id else { return }
         guard let url else {
-            failure = TVPlayback.FailureStage.openStream.message
+            failure = session.streamRefusal ?? TVPlayback.FailureStage.openStream.message
             session.releaseStream(request)
             return
         }

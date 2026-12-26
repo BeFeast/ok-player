@@ -789,6 +789,20 @@ fn a_newer_open_drops_an_open_being_read_before_it_is_carried_out() {
 
 #[test]
 fn saved_queue_skips_a_missing_edition_but_keeps_its_exact_retry_row() {
+    check_saved_queue(false, false);
+}
+
+#[test]
+fn closed_hours_stop_auto_advance_on_the_saved_row() {
+    check_saved_queue(true, false);
+}
+
+#[test]
+fn guard_1667_closed_hours_stop_a_restored_row() {
+    check_saved_queue(true, true);
+}
+
+fn check_saved_queue(closed: bool, restored: bool) {
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -798,11 +812,30 @@ fn saved_queue_skips_a_missing_edition_but_keeps_its_exact_retry_row() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let worker = std::thread::spawn(move || {
-        for payload in [
+        let mut responses = vec![(
+            200,
             json!({"User":{"Id":"00000000000000000000000000000001","Name":"Viewer"},
                 "ServerId":"00000000000000000000000000000002","AccessToken":"test-token"}),
-            json!({"Items":[]}),
-        ] {
+        )];
+        if restored {
+            responses.push((200, json!({"Items":[]})));
+            let source =
+                json!({"Id":"cut","Protocol":"File","Container":"mkv","SupportsDirectPlay":true});
+            responses.push((200, json!({"Items":[{"Id":"00000000000000000000000000000003","Name":"Film","Type":"Movie","MediaSources":[source]}]})));
+            responses.push((200, json!({"MediaSources":[source]})));
+            responses.push((206, json!(1)));
+            responses.push((403, json!({})));
+        } else if closed {
+            responses.push((200,json!({"Items":[{"Id":"00000000000000000000000000000003","Name":"Film","Type":"Movie","MediaSources":[{"Id":"cut","Protocol":"File","Container":"mkv"}]}]})));
+            responses.push((
+                200,
+                json!({"Id":"00000000000000000000000000000001","Policy":{"EnableAllFolders":true}}),
+            ));
+            responses.push((403, json!({})));
+        } else {
+            responses.push((200, json!({"Items":[]})));
+        }
+        for (status, payload) in responses {
             let (mut socket, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&socket);
             let mut size = 0;
@@ -815,10 +848,14 @@ fn saved_queue_skips_a_missing_edition_but_keeps_its_exact_retry_row() {
                 }
             }
             reader.read_exact(&mut vec![0; size]).unwrap();
+            if status == 206 {
+                socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2097155\r\nETag: \"one\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1").unwrap();
+                continue;
+            }
             let body = payload.to_string();
             write!(
                 socket,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
@@ -838,9 +875,16 @@ fn saved_queue_skips_a_missing_edition_but_keeps_its_exact_retry_row() {
         .clone();
     let pin = json!({"kind":"jellyfin","profile":profile,"item":"00000000000000000000000000000003","edition":"cut"});
     let prepared = request(json!({"action":"prepareplaylist","sources":[pin,pin]}));
-    worker.join().unwrap();
     let ticket =
         |i: usize| PlaylistItem::Url(prepared["playlistStreams"][i].as_str().unwrap().to_owned());
+    if restored {
+        let PlaylistItem::Url(url) = ticket(0) else {
+            unreachable!()
+        };
+        assert!(okp_core::jellyfin::is_unavailable_playlist_stream(&url));
+        assert!(okp_core::jellyfin::DirectStream::open(&url).is_some());
+        assert!(!okp_core::jellyfin::is_unavailable_playlist_stream(&url));
+    }
     let first = absolute("/media/current.mkv");
     let items = [first.clone(), ticket(0), ticket(1), first.clone()];
     let mut playlist = quiet();
@@ -853,6 +897,27 @@ fn saved_queue_skips_a_missing_edition_but_keeps_its_exact_retry_row() {
         panic!("local start failed")
     };
     playlist.opened_with(open, &accepted());
+    if closed {
+        playlist.end_of_file();
+        let steps = playlist.poll(Some(&first));
+        let [Background::Open(next)] = steps.as_slice() else {
+            panic!("expected first saved row")
+        };
+        playlist.opened_with(next.clone(), &accepted());
+        let PlaylistItem::Url(url) = ticket(0) else {
+            unreachable!()
+        };
+        assert!(okp_core::jellyfin::DirectStream::open(&url).is_none());
+        assert_eq!(
+            okp_core::jellyfin::is_unavailable_playlist_stream(&url),
+            restored
+        );
+        assert!(!playlist.skips_failed_load(&ticket(0)));
+        assert_eq!(playlist.list.current_index(), Some(1));
+        worker.join().unwrap();
+        return;
+    }
+    worker.join().unwrap();
     let view = playlist.queue_view(None);
     assert_eq!(view.rows[3].state, crate::queue::QueueRowState::Next);
     let row = serde_json::to_value(&view.rows[1]).unwrap();
