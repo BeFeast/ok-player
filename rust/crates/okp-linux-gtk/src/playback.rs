@@ -1010,8 +1010,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
             .remote
             .private_switched(enabled, state.source_generation);
         // As in the shared session, a link that is still being checked belongs to the time before.
-        state.window_open_serial = state.window_open_serial.wrapping_add(1);
-        state.links_void_before = state.window_open_serial;
+        state.private_switches += 1;
     }
     state.private_session = enabled;
     state.remote.set_private(enabled);

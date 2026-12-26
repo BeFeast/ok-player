@@ -58,8 +58,14 @@ impl Waits {
 #[derive(Clone, Debug)]
 pub(crate) struct Chosen {
     row: PlaylistItem,
-    /// `chosen_open_serial` then: whatever the viewer opens later wins.
-    serial: u64,
+    /// Whatever the viewer chooses later wins.
+    choice: Choice,
+}
+
+impl Chosen {
+    pub(crate) fn is_last(&self, state: &PlayerState) -> bool {
+        state.last_choice.is_last(self.choice)
+    }
 }
 
 /// The restored item moves on, so Retry after a broken source does not go back to its start.
@@ -293,6 +299,9 @@ pub(crate) fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<
 /// Open the page `row`, the current one of the queue, and play it from `place`. `chosen`: the
 /// viewer asked for it. Otherwise its saved copy failed, and it goes on from the network.
 fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, chosen: bool) {
+    if chosen {
+        crate::playlist_ops::choose(state);
+    }
     {
         let mut state = state.borrow_mut();
         state.next_launch_directives = Some(LaunchDirectives {
@@ -316,9 +325,6 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
         }
         _ => false,
     };
-    if copy {
-        note_window_open(state);
-    }
     let private = {
         let state = state.borrow();
         // A public video that the viewer tries again is public, whatever follows it.
@@ -1015,7 +1021,7 @@ pub(crate) fn opens_later(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
         let state = state.borrow();
         let chosen = Chosen {
             row: PlaylistItem::Url(url.to_owned()),
-            serial: state.chosen_open_serial,
+            choice: state.last_choice.last(),
         };
         (state.library.upgrade(), chosen)
     };
@@ -1153,7 +1159,7 @@ pub(crate) fn answered(
         let answered = state
             .queue_resume
             .answered(asked, streams, state.playlist.list())?;
-        let chosen = chosen.filter(|chosen| chosen.serial == state.chosen_open_serial);
+        let chosen = chosen.filter(|chosen| chosen.is_last(state));
         let mut plays = None;
         for (row, stream) in answered.rows {
             let (PlaylistItem::Url(old), PlaylistItem::Url(new)) = (&row, &stream) else {
@@ -1188,7 +1194,7 @@ pub(crate) fn answered(
         let items = state.playlist.list().items();
         items.iter().position(|item| *item == chosen)?
     };
-    jump_playlist_index(state, index)
+    crate::playlist_ops::opens_late(state, || jump_playlist_index(state, index))
         .then(|| address(chosen))
         .flatten()
 }
