@@ -60,6 +60,14 @@ final class TVSession {
     private(set) var entries: [TVItem] = []
     private(set) var nextOffset: Int?
     private(set) var returnFocusID: String?
+    private struct FolderChoice {
+        let id: String
+        let index: Int
+        let pages: Int
+    }
+    private var choices: [[String]: FolderChoice] = [:]
+    private var pages = 0
+
     /// Whether `entries` are what the server listed for `path`.
     private var loaded = false
     /// What refusals have closed since the libraries were loaded, until it is listed again. The core
@@ -205,10 +213,13 @@ final class TVSession {
         entries = []
         nextOffset = nil
         loaded = false
-        forgetRefusals()
+        resetNavigation()
     }
 
-    private func forgetRefusals() {
+    private func resetNavigation() {
+        choices = [:]
+        returnFocusID = nil
+        pages = 0
         refused = []
         policy &+= 1
     }
@@ -232,7 +243,7 @@ final class TVSession {
         entries = []
         nextOffset = nil
         loaded = false
-        forgetRefusals()
+        resetNavigation()
         let result = await send([
             "action": "visibility", "private_libraries": privateLibraries,
             "show_adult": false, "libraries": true,
@@ -262,7 +273,33 @@ final class TVSession {
     }
 
     func open(_ destination: [TVItem], offset: Int = 0) async {
-        _ = await load(destination, offset: offset)
+        returnFocusID = nil
+        if loaded, destination.dropLast().elementsEqual(path), let child = destination.last,
+           let index = entries.firstIndex(of: child) {
+            choices[path.map(\.id)] = FolderChoice(id: child.id, index: index, pages: pages)
+        }
+        guard await load(destination, offset: offset) else { return }
+
+        // A refusal can land us several levels above the requested folder.
+        let current = path.map(\.id)
+        let choice = choices[current]
+        choices = choices.filter { $0.key.count < current.count && current.starts(with: $0.key) }
+        guard let choice, loaded else { return }
+
+        // Back reloads page one. Follow fresh cursors only as far as the old list.
+        // A refused child already restored the parent's rows and error in goBack.
+        while error == nil, pages < choice.pages, let next = nextOffset, next > 0,
+              !entries.contains(where: { $0.id == choice.id }) {
+            guard await load(path, offset: next), path.map(\.id) == current else { return }
+        }
+        let selectable = entries.indices.filter { entries[$0].folder || entries[$0].video != nil }
+        let target = selectable.first { entries[$0].id == choice.id }
+            ?? selectable.min { abs($0 - choice.index) < abs($1 - choice.index) }
+        returnFocusID = target.map { entries[$0].id }
+    }
+
+    func didFocusEntry(_ id: String) {
+        if returnFocusID == id { returnFocusID = nil }
     }
 
     /// Returns whether nothing else was asked for in the meantime.
@@ -298,6 +335,7 @@ final class TVSession {
         refused.subtract(([parent] + page).map { TVClosedFolder(root: root.id, id: $0.id) })
         var seen = Set(entries.map(\.id))
         entries.append(contentsOf: page.filter { seen.insert($0.id).inserted })
+        pages = offset == 0 ? 1 : pages + 1
         nextOffset = reply.nextOffset
         loaded = true
         return true
