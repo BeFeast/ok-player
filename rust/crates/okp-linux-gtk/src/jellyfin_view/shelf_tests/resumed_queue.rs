@@ -489,6 +489,8 @@ fn retry_of_a_restored_film_plays_when_it_has_played() {
                 let at = |time: f64| (time - left).abs() < 5.0;
                 playback.paused != played && playback.time_pos.is_some_and(at)
             });
+            player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+            player.poll();
             assert_eq!(player.state.borrow().history.is_held(), !played);
         }
     });
