@@ -351,7 +351,6 @@ final class HistoryPosters: @unchecked Sendable {
                 retryAfter.removeObject(forKey: key as NSString)
                 guard let directory, Self.fileType(directory) == .typeDirectory else { return }
                 unlink(directory.appendingPathComponent(key + ".png").path)
-                unlink(directory.appendingPathComponent(key + ".none").path)
             }
         }
     }

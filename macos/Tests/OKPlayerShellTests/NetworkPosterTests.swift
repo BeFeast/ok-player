@@ -337,6 +337,17 @@ final class NetworkPosterTests: XCTestCase {
 
     // MARK: the next try
 
+    /// Whether the next try comes, within five seconds.
+    private func waits(_ posters: HistoryPosters, _ film: String) async -> Bool {
+        let wait = Task { await posters.waitForNextTry(film) }
+        let end = Task {
+            try await Task.sleep(for: .seconds(5))
+            wait.cancel()
+        }
+        defer { end.cancel() }
+        return await wait.value
+    }
+
     /// Every end of an attempt without a picture gives the next one a time to come.
     func testAnAttemptThatNeverReachesTheFilmIsPutOffToo() async throws {
         let server = Server(), film = try film("server/a.mkv")
@@ -379,8 +390,8 @@ final class NetworkPosterTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(150))
         _ = await width(history, film)
         XCTAssertNil(history.nextTry(film))
-        let waits = await history.waitForNextTry(film)
-        XCTAssertFalse(waits)
+        let came = await waits(history, film)
+        XCTAssertFalse(came)
         XCTAssertEqual(server.asked.count, 2)
     }
 
@@ -391,8 +402,8 @@ final class NetworkPosterTests: XCTestCase {
         server.answers(.unanswered)
         _ = await width(posters, film, retry: true)
         server.answers(.picture(Self.picture()))
-        let waits = await posters.waitForNextTry(film)
-        XCTAssertTrue(waits)
+        let came = await waits(posters, film)
+        XCTAssertTrue(came)
         let made = await width(posters, film)
         XCTAssertEqual(made, 16)
     }
@@ -403,8 +414,8 @@ final class NetworkPosterTests: XCTestCase {
         _ = await width(posters, film)
         try await Task.sleep(for: .milliseconds(500))
         let start = Date()
-        let waits = await posters.waitForNextTry(film)
-        XCTAssertTrue(waits)
+        let came = await waits(posters, film)
+        XCTAssertTrue(came)
         XCTAssertGreaterThan(Date().timeIntervalSince(start), 0.35)
     }
 
