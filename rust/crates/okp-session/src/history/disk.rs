@@ -344,7 +344,7 @@ struct Place {
     names: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Place {
     fn new(path: PathBuf, file_system: &[u8], mount: u64) -> Self {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -364,7 +364,48 @@ impl Volumes {
         Self::parse(&std::fs::read("/proc/self/mountinfo").unwrap_or_default())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// What the kernel remembers of its mounts: with `MNT_NOWAIT` no disk is asked.
+    #[cfg(target_os = "macos")]
+    fn of_this_system() -> Self {
+        use std::os::unix::ffi::OsStringExt;
+
+        let text = |field: &[libc::c_char]| -> Vec<u8> {
+            let bytes = field.iter().map(|byte| byte.cast_unsigned());
+            bytes.take_while(|byte| *byte != 0).collect()
+        };
+        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        // A few more: another one may be mounted in between.
+        let room = usize::try_from(count).unwrap_or(0) + 8;
+        let mut mounts = Vec::<libc::statfs>::with_capacity(room);
+        let size = libc::c_int::try_from(room * size_of::<libc::statfs>()).unwrap_or(0);
+        // The kernel fills no more than fits into `size`, and says how many it has filled.
+        let filled = unsafe { libc::getfsstat(mounts.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+        unsafe { mounts.set_len(usize::try_from(filled).unwrap_or(0).min(room)) };
+        Self::mounted_at(mounts.iter().map(|mount| {
+            let place = PathBuf::from(OsString::from_vec(text(&mount.f_mntonname)));
+            // Two numbers of 32 bits. A share that is mounted again gets another pair.
+            let number = unsafe { std::mem::transmute::<libc::fsid_t, u64>(mount.f_fsid) };
+            (place, text(&mount.f_fstypename), number)
+        }))
+    }
+
+    /// macOS shows the volume with the viewer's files as a part of the system's: what is mounted
+    /// on it can be reached by a path with that volume in front and without it.
+    #[cfg(target_os = "macos")]
+    fn mounted_at(mounts: impl Iterator<Item = (PathBuf, Vec<u8>, u64)>) -> Self {
+        let mut places = Vec::new();
+        for (path, file_system, number) in mounts {
+            if let Ok(plain) = path.strip_prefix("/System/Volumes/Data")
+                && plain != Path::new("")
+            {
+                places.push(Place::new(Path::new("/").join(plain), &file_system, number));
+            }
+            places.push(Place::new(path, &file_system, number));
+        }
+        Self(places)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn of_this_system() -> Self {
         Self::default()
     }
@@ -431,7 +472,7 @@ impl Volumes {
                 place.path.join(share)
             };
         }
-        // Without a table: a drive or a share on Windows, and what macOS mounts.
+        // Without a table: a drive or a share on Windows, and macOS when it does not give one.
         let names = if path.starts_with("/Volumes") { 3 } else { 1 };
         path.components().take(names).collect()
     }
@@ -507,7 +548,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use std::cell::RefCell;
@@ -677,6 +718,69 @@ mod tests {
         assert_eq!(questions.take(), []);
     }
 
+    /// #1674: a share that is mounted outside of `/Volumes` counted as the internal disk.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_volume_is_one_of_its_own_wherever_macos_has_mounted_it() {
+        // On every Mac, and on another device than the system.
+        assert_eq!(volume_of(Path::new("/dev/null")).0, Path::new("/dev"));
+        assert_eq!(volume_of(Path::new("/etc/hosts")).0, Path::new("/"));
+
+        let kind = |name: &str| name.as_bytes().to_vec();
+        let volumes = Volumes::mounted_at(
+            [
+                ("/", kind("apfs"), 1),
+                ("/System/Volumes/Data", kind("apfs"), 2),
+                ("/System/Volumes/Data/home", kind("autofs"), 3),
+                ("/Users/me/Films", kind("smbfs"), 4),
+                ("/System/Volumes/Data/Users/me/Shows", kind("nfs"), 5),
+                ("/Volumes/USB", kind("exfat"), 6),
+            ]
+            .map(|(path, kind, number)| (PathBuf::from(path), kind, number))
+            .into_iter(),
+        );
+        for (path, place, number) in [
+            ("/Users/me/Movies/a.mkv", "/", 1),
+            ("/Users/me/Films/a.mkv", "/Users/me/Films", 4),
+            ("/Users/me/Films and more/a.mkv", "/", 1),
+            ("/Users/me/Shows/a.mkv", "/Users/me/Shows", 5),
+            (
+                "/System/Volumes/Data/Users/me/b.mkv",
+                "/System/Volumes/Data",
+                2,
+            ),
+            ("/home/nas/a.mkv", "/home/nas", 3),
+            ("/Volumes/USB/a.mkv", "/Volumes/USB", 6),
+        ] {
+            let volume = volumes.volume(Path::new(path));
+            assert_eq!(volume, (PathBuf::from(place), number), "{path}");
+        }
+
+        // While it is silent the internal disk answers.
+        let (hang, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let look = move |path: &PathBuf| {
+            if path.starts_with("/Users/me/Films") {
+                let _ = lock(&wait).recv();
+            }
+        };
+        let questions = DiskQuestions::with_volumes(look, move || volumes.clone());
+        let (wake, woken) = mpsc::channel();
+        questions.set_waker(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let ask = ["/Users/me/Films/a.mkv", "/Users/me/Movies/b.mkv"]
+            .map(|path| (path.to_owned(), Some(PathBuf::from(path)), path.into()));
+        questions.ask(ask);
+        woken.recv_timeout(PATIENCE).expect("the internal disk");
+        assert_eq!(
+            questions.take(),
+            [("/Users/me/Movies/b.mkv".to_owned(), ())]
+        );
+        drop(hang);
+        assert!(questions.settle(PATIENCE));
+    }
+
     #[test]
     fn a_wait_for_all_ends_with_the_last_answer_or_at_its_limit() {
         let disk = disk();
@@ -704,6 +808,7 @@ mod tests {
         assert!(!questions.awaits("bad"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_table_of_the_kernel_names_the_volume_of_a_path() {
         let table = "22 1 8:2 / / rw - ext4 /dev/sda2 rw\n\

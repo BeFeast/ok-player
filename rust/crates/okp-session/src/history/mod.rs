@@ -1554,15 +1554,19 @@ impl SessionHistory {
                     return HistoryActionResult::Unchanged {};
                 }
                 let (from, to) = (source.to_item(), to.to_item());
-                if !matches!(&to, PlaylistItem::Local(path) if path.is_file()) {
-                    return HistoryActionResult::Failed {
-                        message: "The chosen file is not there.".to_owned(),
-                    };
-                }
+                let failed = |message: &str| HistoryActionResult::Failed {
+                    message: message.to_owned(),
+                };
+                let PlaylistItem::Local(chosen) = &to else {
+                    return failed("The chosen file is not there.");
+                };
                 if !okp_core::media_formats::is_media(to.history_key()) {
-                    return HistoryActionResult::Failed {
-                        message: "The chosen file is not a video or audio file.".to_owned(),
-                    };
+                    return failed("The chosen file is not a video or audio file.");
+                }
+                match self.missing.is_chosen_there(chosen.clone()) {
+                    Some(true) => {}
+                    Some(false) => return failed("The chosen file is not there."),
+                    None => return failed("The disk of the chosen file did not answer."),
                 }
                 self.collect(queue);
                 let active = self.current.as_ref().is_some_and(|c| c.source == from);
@@ -1586,11 +1590,18 @@ impl SessionHistory {
                     .map(|source| source.to_item().history_key())
                     .collect();
                 keys.retain(|key| confirmed.contains(key));
-                let Some(gone) = self.missing.confirm(keys) else {
+                let Some(missing::LastLook { gone, in_doubt }) = self.missing.confirm(keys) else {
                     return HistoryActionResult::Failed {
                         message: "the disk did not answer in time; nothing was removed".to_owned(),
                     };
                 };
+                if gone.is_empty() && in_doubt {
+                    return HistoryActionResult::Failed {
+                        message:
+                            "their disk is not connected or cannot be read; nothing was removed"
+                                .to_owned(),
+                    };
+                }
                 self.collect(queue);
                 let active = self.current.as_ref().map(|current| current.source.clone());
                 let writer = self.writer.as_ref();

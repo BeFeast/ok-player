@@ -52,11 +52,29 @@ final class PosterDecodes: @unchecked Sendable {
         lane(place).files.async { work(place) }
     }
 
-    /// The volume of `path` by its names alone, which asks no disk: one below `/Volumes`, or
-    /// the one the system is on. The session tells them apart in the same way.
-    @Sendable static func volume(of path: String) -> String {
+    /// The volume of `path`, wherever it is mounted. The session tells them apart in the same way.
+    @Sendable static func volume(of path: String) -> String { volume(of: path, mounts: mounts()) }
+
+    /// By names alone, which asks no disk: one of `mounts`, one below `/Volumes`, or the one the system is on.
+    static func volume(of path: String, mounts: [String]) -> String {
+        // The volume with the viewer's files is shown as a part of the system's.
+        let files = "/System/Volumes/Data"
+        let places = mounts.map { $0.hasPrefix(files + "/") ? String($0.dropFirst(files.count)) : $0 }
+        let mounted = places.filter { $0 != "/" && $0 != files && (path == $0 || path.hasPrefix($0 + "/")) }
+        if let place = mounted.max(by: { $0.utf8.count < $1.utf8.count }) { return place }
         let names = path.split(separator: "/")
         return names.first == "Volumes" ? "/" + names.prefix(2).joined(separator: "/") : "/"
+    }
+
+    /// What the kernel remembers of its mounts: with `MNT_NOWAIT` no disk is asked.
+    static func mounts() -> [String] {
+        let room = Int(max(0, getfsstat(nil, 0, MNT_NOWAIT))) + 8 // another one may be mounted in between
+        let found: [statfs] = Array(unsafeUninitializedCapacity: room) { mounts, count in
+            count = Int(max(0, getfsstat(mounts.baseAddress, Int32(room * MemoryLayout<statfs>.stride), MNT_NOWAIT)))
+        }
+        return found.map { mount in
+            withUnsafeBytes(of: mount.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }
     }
 
     /// Read a video. Two at a time do, whatever the volumes, but one that has not come back for

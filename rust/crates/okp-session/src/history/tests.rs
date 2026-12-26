@@ -2434,6 +2434,104 @@ fn a_late_answer_from_the_disk_removes_nothing() {
     assert_eq!(harness.saved(film).map(|entry| entry.position), Some(30.0));
 }
 
+/// #1674: Find File looks at the chosen file with the session locked. Its drive may stop to answer
+/// just then, or fail, and that is no word about the file.
+#[test]
+fn find_file_waits_for_a_silent_drive_no_longer_than_a_clean_up() {
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    fn disk(file: &Path) -> Option<bool> {
+        if file.starts_with("/silent") {
+            let deadline = Instant::now() + crate::WAIT_LIMIT;
+            while !RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        (!file.starts_with("/failing")).then(|| !file.starts_with("/gone"))
+    }
+
+    let root = unique_temp_dir("okp-session-history-find-file");
+    let film = "/media/old/film.mkv";
+    seed(root.path(), &[(film, 30.0, 100.0)]);
+    let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
+    history.missing.look_at_chosen = disk;
+    let harness = Harness::with_history(history, root.path());
+    let find = |to: &str| {
+        harness.act(HistoryAction::Relocate {
+            source: MediaSource::local(Path::new(film)),
+            to: MediaSource::local(Path::new(to)),
+        })
+    };
+    let failed = |message: &str| HistoryActionResult::Failed {
+        message: message.to_owned(),
+    };
+    let silent = failed("The disk of the chosen file did not answer.");
+    // Twice: the first look still hangs, and the next one is not refused for that.
+    for _ in 0..2 {
+        assert_eq!(find("/silent/film.mkv"), silent);
+        assert!(!RELEASED.load(Ordering::Acquire));
+    }
+    assert_eq!(find("/failing/film.mkv"), silent);
+    assert_eq!(
+        find("/gone/film.mkv"),
+        failed("The chosen file is not there.")
+    );
+    let text = failed("The chosen file is not a video or audio file.");
+    assert_eq!(find("/silent/notes.txt"), text, "told by its name alone");
+    assert_eq!(harness.saved(film).map(|entry| entry.position), Some(30.0));
+
+    // A file on another drive is found meanwhile.
+    assert_eq!(find("/new/film.mkv"), HistoryActionResult::Done {});
+    let moved = harness.saved("/new/film.mkv").map(|entry| entry.position);
+    assert_eq!((harness.saved(film).is_none(), moved), (true, Some(30.0)));
+    RELEASED.store(true, Ordering::Release);
+}
+
+/// #1674: the drive went away or failed between the question and the answer. Its files are not back.
+#[test]
+fn a_clean_up_says_that_the_files_are_back_only_when_they_are() {
+    fn disk(key: &str) -> Option<missing::Verdict> {
+        match key {
+            _ if key.contains("/away/") => Some(missing::Verdict::Offline),
+            _ if key.contains("/failing/") => None,
+            _ if key.contains("/gone/") => Some(missing::Verdict::Gone),
+            _ => Some(missing::Verdict::Present),
+        }
+    }
+
+    let root = unique_temp_dir("okp-session-history-in-doubt");
+    let [away, failing, gone, back] =
+        ["/away", "/failing", "/gone", "/back"].map(|folder| format!("/media{folder}/film.mkv"));
+    let films = [&away, &failing, &gone, &back].map(|film| (film.as_str(), 30.0, 100.0));
+    seed(root.path(), &films);
+    let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
+    history.missing = MissingFiles::with_check(disk);
+    let harness = Harness::with_history(history, root.path());
+    let remove = |films: &[&String]| {
+        harness.act(HistoryAction::RemoveMissing {
+            sources: films
+                .iter()
+                .map(|film| MediaSource::local(Path::new(film)))
+                .collect(),
+        })
+    };
+    let kept = HistoryActionResult::Failed {
+        message: "their disk is not connected or cannot be read; nothing was removed".to_owned(),
+    };
+    assert_eq!(remove(&[&back]), HistoryActionResult::Unchanged {});
+    for films in [&[&away][..], &[&failing], &[&back, &away]] {
+        assert_eq!(remove(films), kept, "{films:?}");
+    }
+    assert_eq!(remove(&[&away, &gone, &back]), HistoryActionResult::Done {});
+    for (film, stays) in [
+        (&away, true),
+        (&failing, true),
+        (&gone, false),
+        (&back, true),
+    ] {
+        assert_eq!(harness.saved(film).is_some(), stays, "{film}");
+    }
+}
+
 /// The drive of one film does not answer. History opens and is searched all the same, with every
 /// row as it was, and what the drive says later changes its row.
 #[test]

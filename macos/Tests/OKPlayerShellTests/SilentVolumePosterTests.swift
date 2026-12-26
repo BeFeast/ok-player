@@ -190,4 +190,15 @@ final class SilentVolumePosterTests: XCTestCase {
             XCTAssertEqual(PosterDecodes.volume(of: path), root, path)
         }
     }
+
+    /// A share in the viewer's own folder is no part of the internal disk (#1674).
+    func testAVolumeIsOneOfItsOwnWhereverItIsMounted() {
+        XCTAssertEqual(PosterDecodes.volume(of: "/dev/null"), "/dev", "mounted on every Mac")
+        let mounts = ["/", "/System/Volumes/Data", "/Users/me/Films", "/System/Volumes/Data/Users/me/Shows", "/Volumes/USB"]
+        for (path, root) in [("/Users/me/Movies/a.mkv", "/"), ("/Users/me/Films/a.mkv", "/Users/me/Films"),
+                             ("/Users/me/Films and more/a.mkv", "/"), ("/Users/me/Shows/a.mkv", "/Users/me/Shows"),
+                             ("/Volumes/USB/a.mkv", "/Volumes/USB"), ("/Volumes/Away/a.mkv", "/Volumes/Away")] {
+            XCTAssertEqual(PosterDecodes.volume(of: path, mounts: mounts), root, path)
+        }
+    }
 }

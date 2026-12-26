@@ -1645,9 +1645,10 @@ counted as missing. In doubt a file is offline: also when its folder is empty bu
 hidden files, as an unmounted volume leaves it.
 `remove_missing {sources}` takes the entries the user confirmed, checks them again
 for one second at most, and removes those still gone in one write; when the disk
-does not answer it fails and removes nothing.
+does not answer it fails and removes nothing. It also fails when none is gone and
+the disk of one is not connected or gives an error; `unchanged` means that all are back.
 `relocate {source, to}` moves an entry, with its position and bookmarks, to the
-local video or audio file `to`; an entry `to` already has is merged, keeping the furthest
+local video or audio file `to`, which it looks at for one second at most; an entry `to` already has is merged, keeping the furthest
 progress.
 
 Both queries accept an optional `remote` array from the active authenticated
