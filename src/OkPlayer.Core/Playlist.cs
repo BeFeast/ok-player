@@ -132,6 +132,10 @@ public sealed class Playlist
     public string? Next() { var n = PeekNext; if (n is not null) SetCurrent(n); return n; }
     public string? Prev() { var p = PeekPrev; if (p is not null) SetCurrent(p); return p; }
 
+    /// <summary>What has been put in with <see cref="QueueInsert"/> since somebody asks for it by setting a list here, and
+    /// whether it was to play next.</summary>
+    internal List<(string Path, bool Next)>? Inserted { get; set; }
+
     /// <summary>Add media to the queue, either at the end or immediately after the current item. Existing
     /// entries selected for Play Next move to that slot; Append skips entries that are already queued.</summary>
     public int? QueueInsert(string current, IEnumerable<string> additions, QueueInsertMode mode)
@@ -187,6 +191,7 @@ public sealed class Playlist
             RebuildOrder();
         else
             _order = order;
+        Inserted?.AddRange(selected.ConvertAll(path => (path, mode == QueueInsertMode.PlayNext)));
         return selected.Count;
     }
 
@@ -350,6 +355,10 @@ public sealed class Playlist
         if (index < 0)
             return false;
         _items[index] = to;
+        if (Inserted is { } inserted)
+            for (int i = 0; i < inserted.Count; i++)
+                if (SamePath(inserted[i].Path, from))
+                    inserted[i] = (to, inserted[i].Next);
         return true;
     }
 

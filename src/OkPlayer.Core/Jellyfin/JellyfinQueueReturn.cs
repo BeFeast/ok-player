@@ -330,6 +330,7 @@ public sealed class JellyfinQueueReturn(
     /// <param name="parks">It opens in the other lane. A title that waits is parked then, and stays on disk.</param>
     public void Leave(bool parks)
     {
+        KeepLook();
         if (Front is { } front)
         {
             if (parks)
@@ -343,6 +344,15 @@ public sealed class JellyfinQueueReturn(
         _lastPlayed = null;
         if (!parks && !_pageOpens && IsPage(player.Shown))
             DropPage(); // one that is parked stays
+    }
+
+    /// <summary>The Jellyfin film of the queue that is put away was opened again after the private session: it comes back as
+    /// the viewer leaves it now, as it does at its new place. In a session it cannot open.</summary>
+    private void KeepLook()
+    {
+        if (!resume.InPrivate && player.Active && player.Shown is { } shown && _opened.ContainsKey(shown)
+            && resume.PutAway is { } away && RowOf(away.Source) == RowOf(shown) && player.Left is { Look: not null } left)
+            away.LooksLike(left);
     }
 
     /// <summary>This one was parked, and something else took its place.</summary>
@@ -490,6 +500,8 @@ public sealed class JellyfinQueueReturn(
     /// after it.</summary>
     public void PrivateChanged(bool privateSession)
     {
+        if (privateSession)
+            KeepLook(); // while it is still the location that plays
         // The new policy ends every location. A title that plays from one closes now, at the place it has now: the server
         // may take its time, and what is watched meanwhile is private.
         if (privateSession && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))

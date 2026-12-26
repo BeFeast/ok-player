@@ -2134,7 +2134,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public Task A_Jellyfin_film_that_is_watched_on_after_the_session_waits_where_it_was_left(bool chosen) => Ui.RunAsync(async () =>
+    [InlineData(false, true)]
+    public Task A_Jellyfin_film_that_is_watched_on_after_the_session_waits_where_it_was_left(bool chosen, bool again = false) => Ui.RunAsync(async () =>
     {
         SaveSignIn();
         var waiting = _core.Take([_film, File], 0, Left);
@@ -2157,15 +2158,30 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.NotEqual(_film, _player.Shown);
         _return.Plays(Left, 7200);
         _return.Plays(3000, 7200);
+        _player.Left = Loop;
         if (chosen)
         {
             Assert.True(_return.ChosenAnew(MediaLane.Video)); // it is the same queue
             Assert.Equal((null, false), (Resume.PutAway, Resume.Guest));
             return;
         }
+        if (again) // another session begins while it plays, and something else plays in that
+        {
+            SetPrivate(true);
+            await _app.Service.PrivateChangedAsync();
+            await SettledAsync();
+            _player.Left = null;
+            _player.Opens(File, _player.Queue!);
+            _return.Plays(10, 600);
+            SetPrivate(false);
+            await _app.Service.PrivateChangedAsync();
+            await SettledAsync();
+        }
         _player.Closes();
         Assert.Equal(3000, _return.Front!.Position);
         Assert.Equal(2, _player.Queue!.Items.Count);
+        await SettledAsync();
+        Assert.Equal((Loop.Look, Loop.ByHand), (_player.LoadedWith!.Look, _player.LoadedWith.ByHand)); // and as it was left
     });
 
     /// <summary>What was chosen in the session opens after it, over the queue that plays on, and then the account goes with the
