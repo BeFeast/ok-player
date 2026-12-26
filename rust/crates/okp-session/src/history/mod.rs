@@ -346,7 +346,7 @@ impl SessionHistory {
         current.awaiting_play = false;
         current.last_saved = now;
         // To play it is a choice of its own, newer than the one that took it out of History.
-        if !current.was_removed {
+        if !current.was_removed && !current.passed_private && !private_session {
             self.store.played_after_removal(&current.source);
         }
         if !current.loaded {
@@ -398,11 +398,17 @@ impl SessionHistory {
         if let Some(current) = &mut self.current {
             current.held = false;
         }
+        if let Some(behind) = &mut self.behind_refusal {
+            behind.held = false;
+        }
     }
 
+    /// Also when something else was refused at once: the engine still has what waits.
     pub(crate) fn is_held(&self) -> bool {
-        let current = self.current.as_ref();
-        current.is_some_and(|item| item.awaiting_play && item.held)
+        match &self.current {
+            Some(current) => current.awaiting_play && current.held,
+            None => self.behind_refusal.as_ref().is_some_and(OpenedAs::was_held),
+        }
     }
 
     pub(crate) fn awaiting_play(&self) -> bool {
@@ -725,6 +731,12 @@ impl SessionHistory {
                     current.choices.merge(choice);
                 }
                 return;
+            }
+            // It is newer than what is carried to the load.
+            if !current.loaded && !current.choices.is_empty() {
+                current.choices.merge(choice.clone());
+                let applied = current.file_choices.get_or_insert_default();
+                applied.merge(choice.clone());
             }
             self.store
                 .record_source_preferences(&current.source, choice, self.private_session);

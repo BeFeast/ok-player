@@ -837,9 +837,9 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
     }
     // Unless it could not be asked for at all: the engine still has the row that waits.
-    if held && !automatic && state.borrow().source_generation != source_before {
+    if held && !(automatic && loaded) && state.borrow().source_generation != source_before {
         play_chosen_media(state);
-    } else if held && automatic && loaded {
+    } else if held && loaded {
         state.borrow_mut().history.holds_for_play();
     }
     if loaded && !subtitles.is_empty() {

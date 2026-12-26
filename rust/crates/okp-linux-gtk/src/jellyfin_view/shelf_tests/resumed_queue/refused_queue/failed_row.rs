@@ -297,6 +297,51 @@ fn what_takes_the_place_of_a_waiting_row_waits_as_it_did() {
     });
 }
 
+/// The one that takes the place of a waiting row cannot be opened at all.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_failure_in_the_place_of_a_waiting_row_leaves_only_the_pause_of_the_viewer() {
+    on_gtk_thread(|| {
+        for paused in [false, true] {
+            for away in [false, true] {
+                let queue = Queue::of([REFUSED, SECOND, THIRD]);
+                let state = &queue.player.state;
+                state.borrow_mut().playlist.set_auto_advance(false);
+                if paused {
+                    crate::playback::toggle_play_pause(state);
+                    let is_paused = || queue.player.playback().paused;
+                    queue.player.until("it is paused", is_paused);
+                }
+                queue.refuse();
+                queue.is_loaded(true);
+                // They follow the row that waits, the page first.
+                let file = queue.player.folder.join("a file.wav");
+                fs::write(&file, wav(LENGTH as u32)).unwrap();
+                queue.add_next(PlaylistItem::Local(file.clone()));
+                queue.add_next(PlaylistItem::Url(PAGE.to_owned()));
+                queue.without_yt_dlp();
+                if away {
+                    queue.player.open_local("film.mkv");
+                    queue.player.until("the engine left the row", || {
+                        queue.player.playback().time_pos.is_none()
+                    });
+                    refuse(&queue.server, &[MUSIC, RECORDS]);
+                    queue.player.library.open_root(RECORDS);
+                    queue.player.settle();
+                    queue.player.return_to_film();
+                } else {
+                    state.borrow_mut().playlist.set_auto_advance(true);
+                    crate::playlist_ops::advance_playlist_on_eof(state);
+                }
+                assert_eq!(queue.current().as_deref(), Some(PAGE), "{away}");
+                assert!(crate::playlist_ops::navigate_playlist(state, 1));
+                assert!(queue.player.plays(&file));
+                queue.is_loaded(paused);
+            }
+        }
+    });
+}
+
 /// A second library is refused while a song waits, and nothing is left to follow it.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]

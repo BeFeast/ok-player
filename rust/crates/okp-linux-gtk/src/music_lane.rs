@@ -409,6 +409,7 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     let first_shown = row_is_new && state.borrow().private_session;
     let unnamed = first_shown || state.borrow().remote.parks_unnamed();
     let opened_as = state.borrow_mut().parked_opened_as.take();
+    let was_held = opened_as.as_ref().is_some_and(OpenedAs::was_held);
     let choices = std::mem::take(&mut state.borrow_mut().parked_choices);
     let outgoing = park_loaded(state);
     let Some(incoming) = state.borrow_mut().lanes.swap(outgoing) else {
@@ -445,7 +446,6 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
             if state.private_session {
                 state.playlist.keep_private(); // the session shows it from now on
             }
-            let was_held = opened_as.as_ref().is_some_and(OpenedAs::was_held);
             if let Some(mut opened) = opened_as {
                 if state.playlist.is_private() {
                     opened.in_private_queue();
@@ -468,7 +468,9 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
             }
         }
         drop_withdrawn_album(&mut state.borrow_mut());
-        set_paused(state, paused);
+        // The row did not open, and the pause that the player had set for it ends with it.
+        let failed = was_held && !state.borrow().history.is_held();
+        set_paused(state, paused && !failed);
         log_lane(state, "swap");
         return true;
     }

@@ -3053,9 +3053,16 @@ fn an_open_of_the_waiting_row_ends_the_wait() {
             .playback_preferences_for_source(&film)
             .is_none()
     );
-    history.observe(loaded(), &mut queue, now);
+    // The viewer thinks again before it has loaded.
+    let slower = Preferences {
+        speed: Some(1.25),
+        ..Preferences::default()
+    };
+    history.record_choice(slower.clone(), now);
+    let applied = history.observe(loaded(), &mut queue, now).apply;
+    assert_eq!(applied, Some(slower.clone()));
     let stored = history.store().playback_preferences_for_source(&film);
-    assert_eq!(stored, Some(faster));
+    assert_eq!(stored, Some(slower));
 }
 
 /// #1655: the viewer turns a private session on and off while a row waits for Play.
@@ -3101,6 +3108,21 @@ fn what_a_private_session_chose_for_a_waiting_row_is_told_to_nobody() {
             assert_eq!(stored, of_the_viewer.filter(|_| clicked), "{chosen_before}");
         }
     }
+}
+
+/// Something else is refused at once, so the engine still has what waits, in the player's own pause.
+#[test]
+fn what_waits_is_held_also_behind_a_refusal() {
+    let song = PlaylistItem::Local("/media/song.flac".into());
+    let other = PlaylistItem::Local("/media/other.flac".into());
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    history.open_dispatched(song, true, HistoryOpenIntent::QueueAdvance);
+    assert!(!history.is_held());
+    history.hold_for_play();
+    history.open_dispatched(other, false, HistoryOpenIntent::Explicit);
+    assert!(history.is_held());
+    history.release_hold();
+    assert!(!history.is_held(), "the viewer has pressed Pause");
 }
 
 /// The queue is of a private session that is over, and a row of it waits.
@@ -3161,7 +3183,9 @@ fn play_after_a_removal_is_a_new_choice_of_what_waited() {
             history.defer_restored_open(); // it goes on waiting
             history.play_restored(&mut queue, now);
             let marks = history.store().marks(&film);
-            assert_eq!((marks.removed, marks.private), (removed_before, private));
+            // What is played in private says nothing about what the viewer removed.
+            let removed = removed_before || private;
+            assert_eq!((marks.removed, marks.private), (removed, private));
         }
     }
 }
