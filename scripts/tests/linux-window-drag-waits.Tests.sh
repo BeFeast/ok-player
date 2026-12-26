@@ -44,6 +44,12 @@ stop() {
   player=""
 }
 
+# A film that is on its way: Home is gone already, and the engine has nothing yet.
+start "echo '$no_home'"
+until grep -q part=welcome "$log"; do sleep 0.05; done
+film_is_in_front "$log" && fail "nothing is loaded, and it was taken for the film"
+stop
+
 # The film comes late: first there is only Home, then the engine has the film behind it.
 gate="$TEST_ROOT/gate"
 mkfifo "$gate"
@@ -64,9 +70,11 @@ stop
 
 # The player ends before it is ready. The check stops at once and shows what the player said last.
 start "echo '$home'; echo 'libmpv: no video output'; exit 3"
+from=$SECONDS
 if (wait_until "the film is in front" "$log" film_is_in_front "$log") 2>"$TEST_ROOT/said"; then
   fail "a player that has ended was taken for ready"
 fi
+((SECONDS - from < 15)) || fail "it waited to the end for a player that has ended"
 grep -q 'did not get to this point: the film is in front' "$TEST_ROOT/said" || fail "no reason given"
 grep -q 'libmpv: no video output' "$TEST_ROOT/said" || fail "the last words are missing"
 stop
