@@ -1009,10 +1009,19 @@ impl ResumeQueue {
     // Check the entire list before probing just the current occurrence (when
     // local). Earlier and future entries may live on disconnected volumes.
     fn fingerprint(&self, slot: Slot) -> io::Result<Option<Fingerprint>> {
-        let current = self
-            .entries
-            .get(self.index)
-            .ok_or(ErrorKind::InvalidInput)?;
+        self.check(slot)?;
+        let Some(file) = self.current_path() else {
+            return Ok(None);
+        };
+        let found = Fingerprint::of(file)?.ok_or(ErrorKind::InvalidInput)?;
+        Ok(Some(found))
+    }
+
+    /// Whether the queue may be written down and read again. Asks no disk.
+    fn check(&self, slot: Slot) -> io::Result<()> {
+        if self.index >= self.entries.len() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         // Whoever reads another document would open the page, or drop it with the queue.
         if (slot == Slot::YouTube) != self.current_is_youtube()
             || self.entries.len() > MAX_ENTRIES
@@ -1064,13 +1073,19 @@ impl ResumeQueue {
             }
             remaining -= len;
         }
-        let Entry::Local(current_path) = current else {
-            return Ok(None);
-        };
+        Ok(())
+    }
+}
+
+impl Fingerprint {
+    /// `None` when there is something else than a regular file.
+    fn of(path: &Path) -> io::Result<Option<Self>> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let (_, meta) = open_regular(current_path)?.ok_or(ErrorKind::InvalidInput)?;
-        Ok(Some(Fingerprint {
+        let Some((_, meta)) = open_regular(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             size: meta.len(),
             modified: meta.modified()?,
             #[cfg(unix)]
@@ -1444,7 +1459,7 @@ pub fn waiting(config_dir: &Path, slot: Slot) -> io::Result<Option<WaitingQueue>
 
 impl WaitingQueue {
     /// `None` for a document that nobody can use: it is damaged, or its current file is gone or
-    /// another one. An error when the disk does not say so.
+    /// another one. An error when the disk of that file cannot say so.
     pub fn read(self) -> io::Result<Option<ResumeQueue>> {
         match read_bytes(self.0, &self.1)? {
             Some(bytes) => parse(&bytes, self.2),
@@ -1453,23 +1468,31 @@ impl WaitingQueue {
     }
 }
 
-/// Whether the disk has failed, rather than said something about the file.
-fn disk_failed(error: &io::Error) -> bool {
-    // A share whose server does not answer. Windows counts these as a file that is not there.
-    const BAD_NETPATH: i32 = 53;
-    const BAD_NET_NAME: i32 = 67;
-    if cfg!(windows) && matches!(error.raw_os_error(), Some(BAD_NETPATH | BAD_NET_NAME)) {
-        return true;
+/// Whether this error of the current file says that it is not there. Any other one says only that
+/// its disk cannot be asked now, and the document stays for the next launch.
+fn says_gone(error: &io::Error, path: &Path) -> bool {
+    if cfg!(windows) {
+        let root = || {
+            path.ancestors()
+                .last()
+                .is_some_and(|root| root.metadata().is_ok())
+        };
+        windows_says_gone(error.raw_os_error(), root)
+    } else {
+        error.kind() == ErrorKind::NotFound
     }
-    !matches!(
-        error.kind(),
-        ErrorKind::NotFound
-            | ErrorKind::NotADirectory
-            | ErrorKind::IsADirectory
-            | ErrorKind::PermissionDenied
-            | ErrorKind::InvalidInput
-            | ErrorKind::InvalidData
-    )
+}
+
+/// By the number: the standard library calls a server that does not answer, a share that is not
+/// there and a drive that is not connected "not found" as well.
+fn windows_says_gone(code: Option<i32>, root_is_there: impl FnOnce() -> bool) -> bool {
+    const FILE_NOT_FOUND: i32 = 2;
+    const PATH_NOT_FOUND: i32 = 3;
+    match code {
+        Some(FILE_NOT_FOUND) => true,
+        Some(PATH_NOT_FOUND) => root_is_there(), // or the whole drive is away
+        _ => false,
+    }
 }
 
 fn read_bytes(file: File, meta: &fs::Metadata) -> io::Result<Option<Vec<u8>>> {
@@ -1482,21 +1505,28 @@ fn read_bytes(file: File, meta: &fs::Metadata) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn parse(bytes: &[u8], slot: Slot) -> io::Result<Option<ResumeQueue>> {
-    parse_with(bytes, |queue| queue.fingerprint(slot))
+    parse_with(bytes, slot, Fingerprint::of)
 }
 
 /// `ask` asks for the current file, and may take as long as its disk does.
 fn parse_with(
     bytes: &[u8],
-    ask: impl FnOnce(&ResumeQueue) -> io::Result<Option<Fingerprint>>,
+    slot: Slot,
+    ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>>,
 ) -> io::Result<Option<ResumeQueue>> {
     let Some((queue, current)) = decode(bytes) else {
         return Ok(None);
     };
-    match ask(&queue) {
-        Ok(found) => Ok((found == current).then_some(queue)),
-        Err(error) if disk_failed(&error) => Err(error),
-        Err(_) => Ok(None),
+    if queue.check(slot).is_err() {
+        return Ok(None);
+    }
+    let Some(file) = queue.current_path() else {
+        return Ok(current.is_none().then_some(queue));
+    };
+    match ask(file) {
+        Ok(found) => Ok((found.is_some() && found == current).then_some(queue)),
+        Err(error) if says_gone(&error, file) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -2599,26 +2629,50 @@ pub(crate) mod tests {
         let queue = fixture(dir.path());
         save(dir.path(), &queue).unwrap();
         let bytes = fs::read(dir.path().join(STATE)).unwrap();
-        let answer = |error: io::Error| parse_with(&bytes, |_| Err(error));
-        for failed in [
-            ErrorKind::TimedOut,
-            ErrorKind::HostUnreachable,
-            ErrorKind::NetworkUnreachable,
-            ErrorKind::StaleNetworkFileHandle,
-            ErrorKind::Other,
-        ] {
-            assert!(answer(failed.into()).is_err(), "{failed:?}");
-        }
+        let answer = |error: io::Error| parse_with(&bytes, Slot::Shared, |_| Err(error));
         #[cfg(unix)]
-        for code in [libc::EIO, libc::EHOSTDOWN, libc::ETIMEDOUT, libc::ENXIO] {
-            assert!(answer(io::Error::from_raw_os_error(code)).is_err());
+        for code in [
+            libc::EHOSTDOWN,
+            libc::EIO,
+            libc::ESTALE,
+            libc::ETIMEDOUT,
+            libc::EACCES,
+        ] {
+            assert!(
+                answer(io::Error::from_raw_os_error(code)).is_err(),
+                "{code}"
+            );
         }
         #[cfg(windows)]
-        for code in [21, 53, 64, 67, 1231] {
-            assert!(answer(io::Error::from_raw_os_error(code)).is_err());
+        for code in [5, 15, 21, 53, 64, 67, 121, 1231, 1232] {
+            assert!(
+                answer(io::Error::from_raw_os_error(code)).is_err(),
+                "{code}"
+            );
         }
-        for said in [ErrorKind::NotFound, ErrorKind::InvalidInput] {
-            assert_eq!(answer(said.into()).unwrap(), None, "{said:?}");
+        assert_eq!(answer(io::Error::from_raw_os_error(2)).unwrap(), None);
+        assert_eq!(
+            parse_with(&bytes, Slot::Shared, |_| Ok(None)).unwrap(),
+            None
+        );
+
+        // The document is bad, whatever the disk says: nobody asks it.
+        let mut bad: Value = serde_json::from_slice(&bytes).unwrap();
+        bad["position"] = json!(-1.0);
+        let bad = bad.to_string();
+        let read = parse_with(bad.as_bytes(), Slot::Shared, |_| panic!("asked"));
+        assert_eq!(read.unwrap(), None);
+    }
+
+    #[test]
+    fn windows_says_that_a_file_is_gone_with_two_numbers_only() {
+        for root in [true, false] {
+            assert!(windows_says_gone(Some(2), || root));
+            assert_eq!(windows_says_gone(Some(3), || root), root);
+            for code in [5, 15, 21, 53, 64, 67, 121, 1231, 1232] {
+                assert!(!windows_says_gone(Some(code), || root), "{code}");
+            }
+            assert!(!windows_says_gone(None, || root));
         }
     }
 
