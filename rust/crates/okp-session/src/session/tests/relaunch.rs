@@ -789,6 +789,33 @@ fn relaunch_a_quit_before_the_restored_film_loads_keeps_the_queue_and_its_place(
     }
 }
 
+/// #1678: the player is started without the drive of the last film and closed again.
+#[cfg(unix)]
+#[test]
+fn relaunch_a_launch_without_the_drive_leaves_the_queue_for_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let [drive, away] = ["drive", "away"].map(|name| dir.path().join(name));
+    fs::create_dir(&drive).unwrap();
+    let queue = fixture(&drive);
+    queue_resume::save(dir.path(), &queue).unwrap();
+    fs::rename(&drive, &away).unwrap();
+    fs::create_dir(&drive).unwrap();
+    let (session, _) = session_at(dir.path());
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
+    assert_eq!(session.snapshot().status, Status::Idle);
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    drop(session);
+    fs::remove_dir(&drive).unwrap();
+    fs::rename(&away, &drive).unwrap();
+    let (session, _) = session_at(dir.path());
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    assert_eq!(playlist(&session).items.len(), queue.entries.len());
+}
+
 /// What the viewer did meanwhile counts, not the place it was to start at.
 #[test]
 fn relaunch_a_restored_film_that_loads_is_replaced_or_forgotten_is_not_saved_as_it_was() {
@@ -796,20 +823,21 @@ fn relaunch_a_restored_film_that_loads_is_replaced_or_forgotten_is_not_saved_as_
     let queue = fixture(dir.path());
     let other = MediaSource::local(queue.entries[4].local_path().unwrap());
     let history = |action| Command::History { action };
-    let commands = [
-        history(HistoryAction::Clear {}),
-        history(HistoryAction::Remove {
+    let cases = [
+        vec![history(HistoryAction::Clear {})],
+        vec![history(HistoryAction::Remove {
             source: other.clone(),
-        }),
-        Command::Close {},
-        resume(false),
-        private(true),
-        Command::Playlist {
+        })],
+        vec![Command::Close {}],
+        vec![resume(false)],
+        vec![private(true)],
+        vec![private(true), private(false)],
+        vec![Command::Playlist {
             action: PlaylistAction::OpenTitle {
                 source: other,
                 resume_from: None,
             },
-        },
+        }],
     ];
     let quit = |session: Session| {
         session.dispatch(&Command::CloseForQuit {
@@ -836,11 +864,13 @@ fn relaunch_a_restored_film_that_loads_is_replaced_or_forgotten_is_not_saved_as_
     assert!(wait_for(|| session.snapshot().status != Status::Opening));
     assert!(wait_for(|| session.snapshot().time_pos == Some(120.0)));
     assert_eq!(quit(session).expect("the queue").position, 120.0);
-    for command in commands {
+    for commands in cases {
         let (session, _) = opening();
-        session.dispatch(&command);
+        for command in &commands {
+            session.dispatch(command);
+        }
         let saved = place(quit(session));
-        assert_ne!(saved, place(Some(queue.clone())), "{command:?}");
+        assert_ne!(saved, place(Some(queue.clone())), "{commands:?}");
         // The settings are kept on disk.
         let _ = fs::remove_file(dir.path().join("settings.json"));
     }

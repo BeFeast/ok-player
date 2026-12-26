@@ -675,7 +675,7 @@ where
 }
 
 /// What was known of the current file at the quit.
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum Current {
     Seen(Fingerprint),
@@ -689,13 +689,14 @@ enum Unknown {
     NoAnswer,
 }
 
-// As in local_catalog, Unix file identity catches a replacement even when
+// As in local_catalog, the time of the last change of a Unix file catches a replacement even when
 // size and modification time match. No media scan or content hashing.
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Fingerprint {
     size: u64,
     modified: SystemTime,
+    // Device, inode, and the seconds and nanoseconds of the last change.
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
     #[cfg(windows)]
@@ -1036,23 +1037,30 @@ impl ResumeQueue {
         let Some(file) = self.current_path() else {
             return Ok(None);
         };
+        // Whether an error says that the file is gone is asked of the same disk.
+        let look = |path: &Path| {
+            ask(path).map_err(|error| {
+                let gone = says_gone(&error, path);
+                (error, gone)
+            })
+        };
         let answer = if let Some(wait) = wait {
             let (send, receive) = mpsc::channel();
             let path = file.to_owned();
             // It may never end, and nobody waits for it then.
             std::thread::Builder::new()
                 .name("queue-current".into())
-                .spawn(move || send.send(ask(&path)))?;
+                .spawn(move || send.send(look(&path)))?;
             receive
                 .recv_timeout(wait)
-                .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+                .unwrap_or_else(|_| Err((ErrorKind::TimedOut.into(), false)))
         } else {
-            ask(file)
+            look(file)
         };
         match answer {
             Ok(Some(found)) => Ok(Some(Current::Seen(found))),
             Ok(None) => Err(ErrorKind::InvalidInput.into()),
-            Err(error) if says_gone(&error, file) => Err(error),
+            Err((error, true)) => Err(error),
             Err(_) => Ok(Some(Current::Unknown(Unknown::NoAnswer))),
         }
     }
@@ -1157,6 +1165,19 @@ pub mod silent_disk {
 }
 
 impl Fingerprint {
+    /// Whether this is the file of `then`. A drive that is plugged in again can be another device,
+    /// and exFAT and FAT number their files anew each time, so neither number counts.
+    fn is_still(&self, then: &Self) -> bool {
+        #[cfg(unix)]
+        let same = {
+            let changed = |it: &Self| (it.identity.2, it.identity.3);
+            changed(self) == changed(then)
+        };
+        #[cfg(windows)]
+        let same = self.created == then.created;
+        same && self.size == then.size && self.modified == then.modified
+    }
+
     /// `None` when there is something else than a regular file.
     pub(crate) fn of(path: &Path) -> io::Result<Option<Self>> {
         #[cfg(any(test, feature = "loopback-fixtures"))]
@@ -1595,7 +1616,8 @@ impl WaitingQueue {
 }
 
 /// Whether this error of the current file says that it is not there. Any other one says only that
-/// its disk cannot be asked now, and the document stays for the next launch.
+/// its disk cannot be asked now, or is not connected, and the document stays for the next launch.
+/// It may ask that disk once more.
 fn says_gone(error: &io::Error, path: &Path) -> bool {
     if cfg!(windows) {
         let root = || {
@@ -1605,7 +1627,8 @@ fn says_gone(error: &io::Error, path: &Path) -> bool {
         };
         windows_says_gone(error.raw_os_error(), root)
     } else {
-        error.kind() == ErrorKind::NotFound
+        matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+            && crate::drive::is_there(path)
     }
 }
 
@@ -1652,7 +1675,7 @@ fn parse_with(
     match ask(file) {
         Ok(found) => {
             let same = match (found, current) {
-                (Some(found), Some(Current::Seen(then))) => found == then,
+                (Some(found), Some(Current::Seen(then))) => found.is_still(&then),
                 (Some(_), Some(Current::Unknown(_))) => true,
                 _ => false,
             };
@@ -2853,6 +2876,81 @@ pub(crate) mod tests {
         let gone = |_: &Path| Err(io::Error::from_raw_os_error(2));
         assert!(prepare_with(&config, Slot::Shared, &queue, wait, gone).is_err());
         assert!(prepare_with(&config, Slot::Shared, &queue, wait, |_| Ok(None)).is_err());
+    }
+
+    /// #1678: a drive that is not connected leaves nothing, or the empty folder it was mounted at.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_is_away_costs_no_queue_and_one_without_the_film_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile");
+        let [drive, away] = ["drive", "away"].map(|name| dir.path().join(name));
+        fs::create_dir(&drive).unwrap();
+        let film = drive.join("film.mkv");
+        fs::write(&film, b"film").unwrap();
+        fs::write(drive.join("other.mkv"), b"other").unwrap();
+        let local = |path: PathBuf| ResumeQueue {
+            entries: vec![Entry::Local(path)],
+            index: 0,
+            position: 77.0,
+            playback: None,
+        };
+        let queue = local(film.clone());
+        let unplug = || {
+            fs::rename(&drive, &away).unwrap();
+            fs::create_dir(&drive).unwrap();
+        };
+        let plug_in = || {
+            fs::remove_dir(&drive).unwrap();
+            fs::rename(&away, &drive).unwrap();
+        };
+
+        // It is away at the launch.
+        save(&config, &queue).unwrap();
+        unplug();
+        let (document, stored) = claim(&config).unwrap().unwrap();
+        assert!(stored.read().is_err());
+        drop(document);
+        plug_in();
+        assert_eq!(take(&config).unwrap(), Some(queue.clone()));
+
+        // It is pulled out while the film plays, with a limit and without one.
+        for wait in [None, Some(Duration::from_secs(20))] {
+            unplug();
+            let prepared = prepare_with(&config, Slot::Shared, &queue, wait, Fingerprint::of);
+            prepared.unwrap().commit().unwrap();
+            plug_in();
+            assert_eq!(take(&config).unwrap(), Some(queue.clone()));
+        }
+        for path in ["/Volumes/okp-not-there/a.mkv", "/run/media/okp/none/a.mkv"] {
+            assert!(prepare(&config, &local(path.into())).is_ok());
+        }
+
+        // The drive is there, and the film is not on it.
+        save(&config, &queue).unwrap();
+        fs::remove_file(&film).unwrap();
+        assert!(prepare(&config, &queue).is_err());
+        assert_eq!(take(&config).unwrap(), None);
+        assert_eq!(take(&config).unwrap(), None);
+    }
+
+    /// #1678: the numbers a drive and its files get when it is plugged in are no part of the film.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_with_other_numbers_holds_the_same_film() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile");
+        let queue = fixture(dir.path());
+        for (at, same) in [(0, true), (1, true), (2, false), (3, false)] {
+            save(&config, &queue).unwrap();
+            let path = config.join(STATE);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let number = &mut document["current"]["identity"][at];
+            *number = (number.as_i64().unwrap() + 1).into();
+            fs::write(&path, document.to_string()).unwrap();
+            assert_eq!(take(&config).unwrap().is_some(), same, "{at}");
+        }
     }
 
     #[test]
