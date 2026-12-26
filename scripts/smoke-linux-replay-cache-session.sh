@@ -12,6 +12,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export OKP_SMOKE_WAIT="$ROOT/scripts/smoke-wait.sh" # for the session below
 BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-replay-cache-session-smoke}"
 if [[ "$BINARY" == */* ]]; then
@@ -72,6 +73,7 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
+source "$OKP_SMOKE_WAIT"
 BINARY="$1"
 OUT_DIR="$2"
 
@@ -123,10 +125,7 @@ with open(sys.argv[2], "w") as port:
 server.serve_forever()
 PY
 server_pid=$!
-for _ in $(seq 1 40); do
-  [[ -s "$OUT_DIR/http-port" ]] && break
-  sleep 0.1
-done
+smoke_wait_server "$server_pid" "$OUT_DIR/http-port"
 URL="http://127.0.0.1:$(cat "$OUT_DIR/http-port")/clip.mp4"
 echo "$URL" >"$OUT_DIR/url"
 

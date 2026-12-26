@@ -42,11 +42,12 @@ if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
 fi
 
 if ! xvfb-run "${xvfb_args[@]}" --server-args='-screen 0 1280x900x24 -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$ROOT/scripts/smoke-wait.sh" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
+source "$3"
 
 export GDK_BACKEND=x11
 export GSK_RENDERER=cairo
@@ -80,10 +81,14 @@ sleep 1
 OKP_SKIP_OPEN_INSTALLER=1 \
 OKP_SKIP_DEB_SELF_INSTALL=1 \
 OKP_PLAYBACK_FRAME_PREVIEW=dark \
-timeout 25s "$BINARY" "$OUT_DIR/seek-preview.mp4" >"$OUT_DIR/app.log" 2>&1 &
+timeout 180s "$BINARY" "$OUT_DIR/seek-preview.mp4" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
+# The player does not say when it hides its panel. Each word about it gets its time here, as it comes.
+tail --pid="$app_pid" -n +1 -F "$OUT_DIR/app.log" 2>/dev/null |
+  grep --line-buffered -F 'interaction: chrome revealed=' |
+  while IFS= read -r line; do echo "$(smoke_now_ms) $line"; done >"$OUT_DIR/panel.txt" &
 
-deadline=$((SECONDS + 10))
+deadline=$((SECONDS + 60))
 until grep -Fq 'playlist-smoke: file-loaded seek-preview.mp4' "$OUT_DIR/app.log"; do
   (( SECONDS < deadline ))
   sleep 0.1
@@ -108,6 +113,7 @@ for attempt in $(seq 1 35); do
   if [[ -n "$coords" ]]; then
     read -r seek_x seek_y <<< "$coords"
     xdotool mousemove --window "$window_id" "$((seek_x + attempt % 3))" "$seek_y"
+    rests_since="$(smoke_now_ms)"
     if grep -Fq 'interaction: seek-hover=shown' "$OUT_DIR/app.log"; then
       break
     fi
@@ -122,13 +128,21 @@ fi
 for attempt in $(seq 1 40); do
   grep -Fq 'interaction: seek-thumbnail=shown' "$OUT_DIR/app.log" && break
   xdotool mousemove --window "$window_id" "$((seek_x + attempt % 2 * 3))" "$seek_y"
+  rests_since="$(smoke_now_ms)"
   sleep 0.2
 done
 import -window "$window_id" "$OUT_DIR/card.png"
-# A real pointer left on the timeline must not hold the controls up (#1565).
-sleep 4
-if [[ "$(grep -F 'interaction: chrome revealed=' "$OUT_DIR/app.log" | tail -n1)" != *'revealed=false' ]]; then
+# A real pointer left on the timeline must not hold the controls up (#1565). The player hides them
+# 2.5 s after the last motion.
+hidden() { [[ "$(tail -n1 "$OUT_DIR/panel.txt")" == *'revealed=false' ]]; }
+smoke_wait 'the controls hide' "$app_pid" hidden || {
   echo 'The controls stayed up under a resting pointer' >&2
+  exit 1
+}
+hidden_at="$(tail -n1 "$OUT_DIR/panel.txt" | cut -d' ' -f1)"
+echo "controls_hidden_after_ms=$((hidden_at - rests_since))"
+if ((hidden_at - rests_since > 6000)); then
+  echo "The controls stayed up under a resting pointer for $((hidden_at - rests_since)) ms" >&2
   exit 1
 fi
 

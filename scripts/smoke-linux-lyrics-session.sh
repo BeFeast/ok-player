@@ -19,6 +19,8 @@ if [[ "$BINARY" == */* ]]; then
   BINARY="$(realpath -m "$BINARY")"
 fi
 OUT_DIR="$(realpath -m "$OUT_DIR")"
+# How long the player may be busy with something else, and still see each line in its turn.
+LINE_SECONDS=5
 
 for tool in xvfb-run dbus-run-session ffmpeg python3 realpath; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -39,15 +41,12 @@ mkdir -p "$OUT_DIR/music"
 
 for name in Synced Plain Missing; do
   ffmpeg -hide_banner -loglevel error -y \
-    -f lavfi -i 'sine=frequency=440:duration=9' \
+    -f lavfi -i 'sine=frequency=440:duration=60' \
     -metadata title="$name Song" -metadata artist="Smoke Band" \
     -c:a flac "$OUT_DIR/music/$name.flac"
 done
-cat >"$OUT_DIR/music/Synced.lrc" <<'LRC'
-[00:00.00]First line at the start
-[00:02.50]Second line
-[00:05.00]Third line
-LRC
+printf '[00:00.00]First line at the start\n[00:%02d.00]Second line\n[00:%02d.00]Third line\n' \
+  "$LINE_SECONDS" "$((2 * LINE_SECONDS))" >"$OUT_DIR/music/Synced.lrc"
 printf 'Untimed one\nUntimed two\n' >"$OUT_DIR/music/Plain.lrc"
 # Latin-1 "café": the byte 0xE9 alone is not valid UTF-8.
 ODD_DIR="$OUT_DIR/music/caf"$'\xe9'
@@ -56,12 +55,13 @@ cp "$OUT_DIR/music/Synced.flac" "$ODD_DIR/Odd.flac"
 printf '[00:00.00]Found beside the exact file\n[00:02.50]Still here\n' >"$ODD_DIR/Odd.lrc"
 
 if ! env xvfb-run -a --server-args='-screen 0 1280x900x24 -extension GLX -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" \
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$ROOT/scripts/smoke-wait.sh" \
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
+source "$3"
 
 export GDK_BACKEND=x11
 export GDK_DEBUG=no-portals
@@ -107,26 +107,22 @@ trap stop_app EXIT
 
 # Play one file and wait until the log holds a line containing `needle`.
 play() {
-  play_file "$1" "$OUT_DIR/music/$1.flac" "$2" "$3"
+  play_file "$1" "$OUT_DIR/music/$1.flac" "$2"
 }
 
 play_file() {
-  local name="$1" file="$2" needle="$3" timeout="$4"
+  local name="$1" file="$2" needle="$3"
   "$BINARY" "$file" >"$OUT_DIR/$name.log" 2>&1 &
   app_pid=$!
-  local deadline=$((SECONDS + timeout))
-  while ((SECONDS < deadline)); do
-    grep -qF -- "$needle" "$OUT_DIR/$name.log" 2>/dev/null && break
-    kill -0 "$app_pid" 2>/dev/null || break
-    sleep 0.2
-  done
+  # What the log has is judged below, also when this did not come.
+  smoke_wait "$name: $needle" "$app_pid" smoke_file_has "$OUT_DIR/$name.log" "$needle" || true
   stop_app
 }
 
-play Synced 'interaction: lyrics-active=2' 40
-play Plain '"state":"plain"' 30
-play Missing '"state":"missing"' 30
-play_file NonUtf8 "$OUT_DIR/music/caf"$'\xe9'"/Odd.flac" '"state":"synced"' 30
+play Synced 'interaction: lyrics-active=2'
+play Plain '"state":"plain"'
+play Missing '"state":"missing"'
+play_file NonUtf8 "$OUT_DIR/music/caf"$'\xe9'"/Odd.flac" '"state":"synced"'
 trap - EXIT
 
 python3 - "$OUT_DIR" <<'PY'

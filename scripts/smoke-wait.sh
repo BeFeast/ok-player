@@ -7,6 +7,9 @@
 #                                    after OKP_SMOKE_LIMIT seconds (120). "" for PID: no process.
 smoke_wait() {
   local what="$1" pid="$2" limit="${OKP_SMOKE_LIMIT:-120}"
+  if [[ -n "${OKP_SMOKE_WITHIN:-}" ]] && ((OKP_SMOKE_WITHIN < limit)); then
+    limit="$OKP_SMOKE_WITHIN"
+  fi
   shift 2
   local deadline=$((SECONDS + limit))
   while true; do
@@ -23,6 +26,25 @@ smoke_wait() {
     fi
     sleep 0.1
   done
+}
+
+# within SECONDS COMMAND...: the waits of COMMAND have this limit. For what follows an action of the
+# viewer: there the long limit would pass a player that answers far too late.
+within() {
+  local OKP_SMOKE_WITHIN="$1"
+  shift
+  "$@"
+}
+
+# smoke_wait_server PID FILE: until the check's own server has written its port. It has nothing to
+# do with the player, and a limit made short for the player is not for it.
+smoke_wait_server() {
+  OKP_SMOKE_LIMIT=60 smoke_wait "the port of the check's own server" "$1" smoke_file_is_filled "$2"
+}
+
+smoke_now_ms() {
+  local micro="${EPOCHREALTIME/[.,]/}"
+  echo "$((micro / 1000))"
 }
 
 smoke_file_has() {

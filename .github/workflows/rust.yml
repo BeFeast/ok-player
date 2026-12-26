@@ -104,9 +104,6 @@ jobs:
       - name: Night GUI QA driver policy tests
         run: ./scripts/tests/ok-player-night-gui-qa.Tests.sh
 
-      - name: Linux window regression smoke runner policy tests
-        run: ./scripts/tests/linux-window-regression-smokes.Tests.sh
-
       - name: Window-geometry compact verdict waits for a settled record
         run: ./scripts/tests/window-geometry-compact-settle.Tests.sh
 
@@ -166,6 +163,9 @@ jobs:
           # dbus backs the mock-portal file-reveal tests; xvfb, xfwm4 and xdotool back the
           # display-backed toast and window-geometry smokes.
           sudo apt-get install -y build-essential pkg-config libwayland-dev wayland-protocols libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick
+
+      - name: Linux window regression smoke runner policy tests
+        run: ./scripts/tests/linux-window-regression-smokes.Tests.sh
 
       # Named one by one rather than globbed: a suite CI never reaches looks exactly like
       # a suite with nothing to say (#720). It runs after the dependency step because it

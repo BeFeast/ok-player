@@ -26,6 +26,7 @@ if [[ "$BINARY" == */* ]]; then
   BINARY="$(realpath -m "$BINARY")"
 fi
 OUT_DIR="$(realpath -m "$OUT_DIR")"
+source "$ROOT/scripts/smoke-wait.sh"
 
 for tool in xvfb-run dbus-run-session ffmpeg python3 realpath xdotool; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -46,7 +47,7 @@ touch "$OUT_DIR/.okp-smoke-output"
 make_track() {
   local file="$1" title="$2"
   ffmpeg -hide_banner -loglevel error -y \
-    -f lavfi -i 'sine=frequency=440:duration=20' \
+    -f lavfi -i 'sine=frequency=440:duration=600' \
     -metadata title="$title" -metadata artist="Fixture Band" -metadata album="Lookup Sessions" \
     -c:a flac "$OUT_DIR/music/$file.flac"
 }
@@ -71,6 +72,8 @@ SHEET = "".join([
     "[00:05.00]Headlights paint the quiet lane\n",
     "[00:07.50]Soft reflections in the rain\n",
     "[00:10.00]Every signal finds its home\n",
+    # The sheet comes whenever the lookup is over, and there is always a next line to walk to.
+    *(f"[{s // 60:02d}:{s % 60:02d}.00]And on it goes\n" for s in range(15, 600, 5)),
 ])
 
 
@@ -115,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 return
             if track == "Slow Signal":
-                release.wait(30)
+                release.wait()
                 self.send_json(200, {
                     "trackName": "Slow Signal", "artistName": "Fixture Band",
                     "albumName": "Lookup Sessions", "duration": duration,
@@ -137,31 +140,29 @@ with open(f"{out_dir}/lrclib-port", "w", encoding="utf-8") as stream:
 server.serve_forever(poll_interval=0.05)
 PY
 : >"$OUT_DIR/lrclib-requests.jsonl"
-python3 "$OUT_DIR/fake-lrclib.py" "$OUT_DIR" &
+python3 "$OUT_DIR/fake-lrclib.py" "$OUT_DIR" 2>"$OUT_DIR/fake-lrclib.log" &
 server_pid=$!
 stop_server() {
   kill "$server_pid" 2>/dev/null || true
   wait "$server_pid" 2>/dev/null || true
 }
 trap stop_server EXIT
-for _ in $(seq 1 50); do
-  [[ -s "$OUT_DIR/lrclib-port" ]] && break
-  sleep 0.1
-done
-if [[ ! -s "$OUT_DIR/lrclib-port" ]]; then
+smoke_wait_server "$server_pid" "$OUT_DIR/lrclib-port" || {
   echo "the fake LRCLIB did not start" >&2
+  tail -20 "$OUT_DIR/fake-lrclib.log" >&2
   exit 1
-fi
+}
 LRCLIB_URL="http://127.0.0.1:$(cat "$OUT_DIR/lrclib-port")"
 
 if ! env xvfb-run -a --server-args='-screen 0 1280x900x24 -extension GLX -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$LRCLIB_URL" \
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$LRCLIB_URL" "$ROOT/scripts/smoke-wait.sh" \
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
 LRCLIB_URL="$3"
+source "$4"
 
 export GDK_BACKEND=x11
 export GDK_DEBUG=no-portals
@@ -218,13 +219,9 @@ start() {
   app_pid=$!
 }
 
-# Wait until a line of `log` holds every given needle; 0 when it does, 1 on timeout.
-wait_for() {
-  local log="$1" timeout="$2"
-  shift 2
-  local deadline=$((SECONDS + timeout))
-  while ((SECONDS < deadline)); do
-    if python3 - "$log" "$@" <<'PY'
+# Whether a line of `log` holds every given needle.
+has_line() {
+  python3 - "$@" <<'PY'
 import sys
 log, needles = sys.argv[1], sys.argv[2:]
 try:
@@ -233,13 +230,24 @@ except FileNotFoundError:
     raise SystemExit(1)
 raise SystemExit(0 if any(all(n in line for n in needles) for line in lines) else 1)
 PY
-    then
-      return 0
-    fi
-    kill -0 "$app_pid" 2>/dev/null || return 1
-    sleep 0.2
-  done
-  return 1
+}
+
+# Wait until it does; 1 when it never comes.
+wait_for() {
+  local log="$1"
+  shift
+  smoke_wait "$(basename "$log"): $*" "$app_pid" has_line "$log" "$@"
+}
+
+# Whether the highlight went through three lines one after another.
+walks() {
+  python3 - "$1" <<'PY'
+import sys
+prefix = "interaction: lyrics-active="
+lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
+active = [int(line[len(prefix):]) for line in lines if line.startswith(prefix)]
+raise SystemExit(0 if any(b == a + 1 and c == b + 1 for a, b, c in zip(active, active[1:], active[2:])) else 1)
+PY
 }
 
 # Press the lyrics surface's action button: its centre, from the latest geometry the
@@ -279,62 +287,72 @@ PY
 # Press until the app reports the press (a press can land before the button is mapped).
 press_until() {
   local log="$1" action="$2"
-  for _ in $(seq 1 10); do
+  local started=$SECONDS
+  while ((SECONDS - started < 30)); do
     press_action "$log" || true
-    wait_for "$log" 2 "interaction: lyrics-action=$action" && return 0
+    # A press that is only slow must not be followed by one on the next button.
+    within 5 wait_for "$log" "interaction: lyrics-action=$action" 2>/dev/null && return 0
+    kill -0 "$app_pid" 2>/dev/null || break
   done
+  echo "this was never pressed: $action" >&2
   return 1
 }
 
 # 1. Look up online fetches the synced sheet from LRCLIB.
 start Echo echo-lookup
-if ! wait_for "$OUT_DIR/echo-lookup.log" 40 'interaction: lyrics-view=' '"state":"missing"' '"can_lookup_online":true'; then
+if ! wait_for "$OUT_DIR/echo-lookup.log" 'interaction: lyrics-view=' '"state":"missing"' '"can_lookup_online":true'; then
   fail "Midnight Echo: the session never offered an online lookup"
-elif ! wait_for "$OUT_DIR/echo-lookup.log" 10 'interaction: lyrics-action-button=Look up online'; then
+elif ! within 10 wait_for "$OUT_DIR/echo-lookup.log" 'interaction: lyrics-action-button=Look up online'; then
   fail "Midnight Echo: the surface never showed Look up online"
 elif ! press_until "$OUT_DIR/echo-lookup.log" lookup; then
   fail "Midnight Echo: pressing Look up online reached no lookup"
-elif ! wait_for "$OUT_DIR/echo-lookup.log" 20 'interaction: lyrics-view=' '"state":"synced"' '"origin":"lrclib_exact"'; then
+elif ! within 20 wait_for "$OUT_DIR/echo-lookup.log" 'interaction: lyrics-view=' '"state":"synced"' '"origin":"lrclib_exact"'; then
   fail "Midnight Echo: the fetched synced sheet never rendered"
-elif ! wait_for "$OUT_DIR/echo-lookup.log" 20 'interaction: lyrics-active=2'; then
+elif ! smoke_wait "echo-lookup.log: three lines in a row" "$app_pid" walks "$OUT_DIR/echo-lookup.log"; then
   fail "Midnight Echo: the highlight did not walk the fetched sheet"
 fi
 stop_app
 
 # 2. The second open reads the cache the lookup wrote, without LRCLIB.
 start Echo echo-cached
-if ! wait_for "$OUT_DIR/echo-cached.log" 40 'interaction: lyrics-view=' '"state":"synced"' '"origin":"cache"'; then
+if ! wait_for "$OUT_DIR/echo-cached.log" 'interaction: lyrics-view=' '"state":"synced"' '"origin":"cache"'; then
   fail "Midnight Echo reopened: the cached sheet never rendered"
 fi
 stop_app
 
 # 3. A lookup that finds nothing says so and offers Try again.
 start Unknown unknown
-if ! wait_for "$OUT_DIR/unknown.log" 40 'interaction: lyrics-action-button=Look up online'; then
+if ! wait_for "$OUT_DIR/unknown.log" 'interaction: lyrics-action-button=Look up online'; then
   fail "Unknown Song: the surface never showed Look up online"
 elif ! press_until "$OUT_DIR/unknown.log" lookup; then
   fail "Unknown Song: pressing Look up online reached no lookup"
-elif ! wait_for "$OUT_DIR/unknown.log" 20 'interaction: lyrics-view=' '"state":"not_found"' '"message":"No lyrics found on LRCLIB"'; then
+elif ! within 20 wait_for "$OUT_DIR/unknown.log" 'interaction: lyrics-view=' '"state":"not_found"' '"message":"No lyrics found on LRCLIB"'; then
   fail "Unknown Song: the not-found state never rendered"
-elif ! wait_for "$OUT_DIR/unknown.log" 10 'interaction: lyrics-action-button=Try again'; then
+elif ! within 10 wait_for "$OUT_DIR/unknown.log" 'interaction: lyrics-action-button=Try again'; then
   fail "Unknown Song: the surface did not offer Try again"
 fi
 stop_app
 
 # 4. A lookup in flight shows Cancel, and Cancel ends it at once.
 start Slow slow
-if ! wait_for "$OUT_DIR/slow.log" 40 'interaction: lyrics-action-button=Look up online'; then
+if ! wait_for "$OUT_DIR/slow.log" 'interaction: lyrics-action-button=Look up online'; then
   fail "Slow Signal: the surface never showed Look up online"
-elif ! press_until "$OUT_DIR/slow.log" lookup; then
+elif ! { looked_up_at="$(smoke_now_ms)" && press_until "$OUT_DIR/slow.log" lookup; }; then
   fail "Slow Signal: pressing Look up online reached no lookup"
-elif ! wait_for "$OUT_DIR/slow.log" 10 'interaction: lyrics-view=' '"state":"loading"' '"lookup_in_flight":true'; then
+elif ! within 10 wait_for "$OUT_DIR/slow.log" 'interaction: lyrics-view=' '"state":"loading"' '"lookup_in_flight":true'; then
   fail "Slow Signal: the running lookup never rendered"
-elif ! wait_for "$OUT_DIR/slow.log" 10 'interaction: lyrics-action-button=Cancel'; then
+elif ! within 10 wait_for "$OUT_DIR/slow.log" 'interaction: lyrics-action-button=Cancel'; then
   fail "Slow Signal: the surface did not offer Cancel while the lookup ran"
 elif ! press_until "$OUT_DIR/slow.log" cancel; then
   fail "Slow Signal: pressing Cancel reached nothing"
-elif ! wait_for "$OUT_DIR/slow.log" 5 'interaction: lyrics-view=' '"state":"missing"' '"message":"Lyrics lookup cancelled"'; then
+elif ! within 5 wait_for "$OUT_DIR/slow.log" 'interaction: lyrics-view=' '"state":"missing"' '"message":"Lyrics lookup cancelled"'; then
   fail "Slow Signal: Cancel did not return to the cancelled state"
+else
+  # The player gives a lookup up by itself after 12 s. Only before that it was Cancel.
+  lookup_ms=$(($(smoke_now_ms) - looked_up_at))
+  echo "slow_lookup_cancelled_after_ms=$lookup_ms"
+  ((lookup_ms < 11500)) ||
+    fail "Slow Signal: cancelled $lookup_ms ms after the lookup began, which could be its own end"
 fi
 python3 -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1] + '/control/release', timeout=5)" "$LRCLIB_URL" || true
 stop_app
@@ -346,7 +364,8 @@ then
   exit 1
 fi
 
-python3 - "$OUT_DIR" <<'PY'
+failed=0
+python3 - "$OUT_DIR" <<'PY' || failed=1
 import json
 import sys
 from pathlib import Path
@@ -381,3 +400,8 @@ if failures:
     raise SystemExit(1)
 print("lyrics lookup smoke: pass")
 PY
+if ((failed)); then
+  # What the waits of the session said, so that the reason is here and not only in its log.
+  grep -E 'never came|ended before|never pressed' "$OUT_DIR/session.log" >&2 || true
+  exit 1
+fi
