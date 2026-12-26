@@ -890,6 +890,102 @@ fn retry_of_a_local_file_keeps_up_next_only_as_a_jump() {
     }
 }
 
+fn open_one(source: &MediaSource) -> Command {
+    Command::Open {
+        source: source.clone(),
+        resume_from: None,
+        audio_track: None,
+        subtitle_track: None,
+    }
+}
+
+/// #1678: a film that was opened alone does not load. Retry opened it with its whole folder, and
+/// the next file of it played when the film was over.
+#[test]
+fn retry_of_a_file_that_is_alone_leaves_it_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let film = MediaSource::local(queue.entries[2].local_path().unwrap());
+    let (session, engine) = session_at(dir.path());
+    let rows = |session: &Session| playlist(session).items.len();
+    let settled = |session: &Session| {
+        assert!(wait_for(|| !lock(&session.shared.state)
+            .playlist
+            .is_reading()));
+    };
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::OpenTitle {
+            source: film.clone(),
+            resume_from: None,
+        },
+    });
+    for _ in 0..2 {
+        engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+        assert!(wait_for(|| session.snapshot().status == Status::Ended));
+        let opened = session.dispatch(&open_one(&film));
+        assert!(matches!(opened, DispatchResult::Accepted { .. }));
+        assert_eq!(session.snapshot().source.as_ref(), Some(&film));
+        settled(&session);
+        assert_eq!(rows(&session), 1);
+    }
+    report_loaded(&session, &engine);
+    engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    session.snapshot();
+    assert_eq!(session.snapshot().source.as_ref(), Some(&film));
+
+    // It has not failed now. An open of the file is no Retry, and takes its folder along.
+    session.dispatch(&open_one(&film));
+    settled(&session);
+    assert_eq!(rows(&session), 6);
+}
+
+/// The file was opened with its folder, and failed before that was read, or another one is asked for.
+#[test]
+fn an_open_after_a_failure_that_is_no_retry_still_takes_the_folder_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let [film, other] =
+        [2, 3].map(|row| MediaSource::local(queue.entries[row].local_path().unwrap()));
+    let from = |seconds| Command::Open {
+        source: film.clone(),
+        resume_from: Some(seconds),
+        audio_track: None,
+        subtitle_track: None,
+    };
+    for next in [open_one(&other), from(5.0)] {
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::OpenTitle {
+                source: film.clone(),
+                resume_from: None,
+            },
+        });
+        engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+        assert!(wait_for(|| session.snapshot().status == Status::Ended));
+        session.dispatch(&next);
+        assert!(wait_for(|| playlist(&session).items.len() == 6), "{next:?}");
+    }
+    let (session, _engine) = session_at(dir.path());
+    let mut state = lock(&session.shared.state);
+    let engine = &*session.shared.engine;
+    state.dispatch_player_with_resume(engine, &open_one(&film), false);
+    assert!(state.playlist.is_reading());
+    state.end_failed = true;
+    assert!(state.retry_alone(&open_one(&film)).is_none());
+
+    // An address has no folder, and its open does more than play a row.
+    let clip = MediaSource {
+        kind: SourceKind::Url,
+        location: "https://example.org/clip.mp4".into(),
+        path_bytes: None,
+    };
+    state.dispatch_player_with_resume(engine, &open_one(&clip), false);
+    state.end_failed = true;
+    assert_eq!(state.playlist.list().len(), 1);
+    assert!(state.retry_alone(&open_one(&clip)).is_none());
+}
+
 /// #1673: the address of a Jellyfin title ends with the content policy it was given under. Up Next
 /// stops at that title and says so. It does not go on to the one behind it.
 #[test]

@@ -1410,6 +1410,8 @@ impl Session {
         }
         let engine = &*self.shared.engine;
         let mut state = lock(&self.shared.state);
+        let again = state.retry_alone(command);
+        let command = again.as_ref().unwrap_or(command);
         let page = state.page_to_play(command);
         let result = match command.route() {
             _ if page.is_some() => state.play_page(engine, page.unwrap_or_default()),
