@@ -7154,7 +7154,8 @@ Scenario 'private-tracks' {
   $one, $two = foreach ($number in 1, 2) { Join-Path $folder "Lighthouse S01E0$number.mkv" }
   foreach ($file in $one, $two) { Copy-Item (Get-FilmPath $Films[0]) $file -Force }
   $all = { "the sound '$(Get-Tracks 'Audio')', the subtitles '$(Get-Tracks 'Subtitles')'" }
-  # The first episode has a card on Home, and it is opened by that in a private session.
+  # The first episode leads Home. Its button chooses it: 'Resume', or 'Return to video' while it plays. The way back from a
+  # song is another button.
   $begin = {
     New-Profile
     Start-Player
@@ -7164,7 +7165,7 @@ Scenario 'private-tracks' {
     Step-Forward 2
     Close-Media
     Switch-PrivateTo $true
-    Press (Find 'Lighthouse S01E01*' 'Button' $MainWindow)
+    Press (Find 'Resume, Lighthouse S01E01' 'Button' $MainWindow)
     Find 'Lighthouse S01E01*' 'Text' $MainWindow -Seconds 15 | Out-Null
     Start-Sleep -Seconds 3
   }
@@ -7187,7 +7188,7 @@ Scenario 'private-tracks' {
     & $choose
     Switch-PrivateTo $false -Playing
     Open-HomePage
-    Press (Find 'Lighthouse S01E01*' 'Button' $MainWindow)
+    Press (Find 'Return to video, Lighthouse S01E01' 'Button' $MainWindow)
     Start-Sleep -Seconds 1
     $second = & $next
     Write-Line "  the next episode: $second"
@@ -7205,7 +7206,7 @@ Scenario 'private-tracks' {
     Switch-PrivateTo $false -Playing
     & $choose
     Open-HomePage
-    Press (Find 'Lighthouse S01E01*' 'Button' $MainWindow)
+    Press (Find 'Return to video, Lighthouse S01E01' 'Button' $MainWindow)
     Start-Sleep -Seconds 1
     $second = & $next
     Write-Line "  the next episode: $second"
@@ -7224,7 +7225,7 @@ Scenario 'private-tracks' {
     $onHome = Test-Shown 'Pick up where you left off*' 'Text' $MainWindow
     Switch-PrivateTo $false -Playing:(-not $onHome)
     if (-not $onHome) { Open-HomePage }
-    Press (Find 'Lighthouse S01E01*' 'Button' $MainWindow)
+    Press (Find 'Resume, Lighthouse S01E01' 'Button' $MainWindow)
     Find 'Lighthouse S01E01*' 'Text' $MainWindow -Seconds 15 | Out-Null
     Start-Sleep -Seconds 3
     $again = & $all
