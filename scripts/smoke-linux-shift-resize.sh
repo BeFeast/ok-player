@@ -16,11 +16,12 @@ status=0
 env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run -a --server-args='-screen 0 1600x1000x24 -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE' || status=$?
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$ROOT/scripts/smoke-wait.sh" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE' || status=$?
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
+source "$3"
 export GDK_BACKEND=x11
 export GTK_USE_PORTAL=0
 export NO_AT_BRIDGE=1
@@ -76,7 +77,7 @@ geometry() {
 # frame; a size that never changes is returned as it is.
 next_geometry() {
   local size
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 $((${OKP_SMOKE_LIMIT:-120} * 20))); do
     size="$(geometry)"
     [[ "$size" == "$1 $2" ]] || break
     sleep 0.05
@@ -91,7 +92,13 @@ sleep 0.2
 xdotool keydown Shift_L
 sleep 0.1
 xdotool mousedown 1
-sleep 0.2
+# The player measures from where the pointer is when it takes the press. A move that comes before
+# that is not part of the resize.
+smoke_wait "the player takes the corner (resize session begin)" "$app_pid" \
+  smoke_file_has "$OUT_DIR/app.log" 'resize session begin ' || {
+  xdotool mouseup 1
+  exit 1
+}
 
 previous_w=$start_w
 previous_h=$start_h
