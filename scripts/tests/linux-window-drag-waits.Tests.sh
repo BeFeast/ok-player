@@ -107,7 +107,9 @@ pull_until_moved window 80 80 || fail "a window that follows late was given up"
 (($(wc -l <"$steps") >= follows_from)) || fail "the pull ended before the window moved"
 follows_from=100000
 : >"$steps"
-OKP_MOVE_LIMIT_MS=1000 pull_until_moved window 80 80 && fail "a window that never moved was taken for moved"
+sleep() { :; } # all its steps, and in no time
+pull_until_moved window 80 80 && fail "a window that never moved was taken for moved"
+unset -f sleep
 
 # It follows, and too late: on the eighth step, of a tenth of a second each.
 follows_from=8
