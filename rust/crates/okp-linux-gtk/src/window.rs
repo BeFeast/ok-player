@@ -4508,11 +4508,13 @@ mod tests {
             };
             remember_loaded_url(&state, "https://example.com/film.mp4".to_owned());
             assert!(observe_initial_window_fit(&state, Some(dimensions)));
-            assert!(take_window_fit_when_placed(&window, &bounds, &state).is_none());
+            assert!(take_window_fit_when_placed(&window, &bounds, &state, false).is_none());
             window.present();
             settle_main_loop(20);
-            assert!(take_window_fit_when_placed(&window, &bounds, &state).is_some());
-            assert!(take_window_fit_when_placed(&window, &bounds, &state).is_none());
+            let covered = true;
+            assert!(take_window_fit_when_placed(&window, &bounds, &state, covered).is_none());
+            assert!(take_window_fit_when_placed(&window, &bounds, &state, false).is_some());
+            assert!(take_window_fit_when_placed(&window, &bounds, &state, false).is_none());
             window.destroy();
         });
     }

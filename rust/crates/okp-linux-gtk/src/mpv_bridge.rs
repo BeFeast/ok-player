@@ -2090,10 +2090,16 @@ pub(crate) fn connect_state_poll(
         // already-visible toplevel with compositor context. Wayland may publish desktop-wide
         // configure bounds before its output-enter event; retain the one-shot request until the
         // bounds can be tied to one monitor instead of consuming a spanning fit. Fullscreen and
-        // maximized loads still consume their deliberate no-resize skip immediately.
+        // maximized loads still consume their deliberate no-resize skip immediately. A page in front
+        // of the media keeps its size: the fit comes with the media.
         if source_loaded
             && env::var_os("OKP_WINDOW_SIZE").is_none()
-            && let Some(request) = take_window_fit_when_placed(&window, &window_bounds, &state)
+            && let Some(request) = take_window_fit_when_placed(
+                &window,
+                &window_bounds,
+                &state,
+                empty_surface.is_browsing_overlay(),
+            )
         {
             fit_player_window_to_video(
                 &window,
@@ -2668,17 +2674,18 @@ pub(crate) fn take_initial_window_fit(
     state.initial_window_fit.take(source_generation)
 }
 
-/// The first fit of the source that is open, once the window is on a monitor. Until then it
-/// stays pending; a fullscreen or maximized window uses it up without a resize.
+/// The first fit of the source that is open, once the window is on a monitor and no browse page
+/// covers the source. Until then it stays pending; a fullscreen or maximized window uses it up without a resize.
 pub(crate) fn take_window_fit_when_placed(
     window: &gtk::ApplicationWindow,
     window_bounds: &RefCell<Option<PlayerWindowBounds>>,
     state: &Rc<RefCell<PlayerState>>,
+    covered: bool,
 ) -> Option<window_fit::InitialFitRequest> {
     let placed = window.is_fullscreen()
         || window.is_maximized()
         || player_window_fit_area_available(window, window_bounds);
-    (window.is_mapped() && placed)
+    (window.is_mapped() && placed && !covered)
         .then(|| take_initial_window_fit(state))
         .flatten()
 }

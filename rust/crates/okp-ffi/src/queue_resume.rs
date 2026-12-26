@@ -89,6 +89,10 @@ enum Request {
     Cancel,
     DiscardUnread,
     LeaveUnread,
+    /// The file is in the Recycle Bin: it leaves the queue on disk, and the rest of it stays.
+    FileLeft {
+        path: PathBuf,
+    },
     OpenedFilm {
         stream: String,
     },
@@ -205,6 +209,7 @@ impl State {
             Request::Cancel => shell.cancel(),
             Request::DiscardUnread => shell.discard_unread(),
             Request::LeaveUnread => shell.leave_unread(),
+            Request::FileLeft { path } => shell.file_left(&path),
             Request::OpenedFilm { stream } => shell.opened_film(&stream),
             Request::PageOpens { opens } => shell.page_opens(opens),
             Request::PagePlays => shell.page_plays(),
@@ -340,7 +345,12 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 ///   screen again and waits. A quit before it has loaded keeps this place.
 /// - `cancel`: something else was opened or closed.
 /// - `leaveUnread`: something was chosen that may open nothing. A queue still being read
-///   does not come back in this process; one that waits for its account stays on disk.
+///   does not come back in this process. It stays on disk until something opens, as one that
+///   waits for its account does.
+/// - `fileLeft` (`path`): this file went to the Recycle Bin. A queue on disk that was not shown,
+///   or that waits, loses only its rows. The shell then sends neither `discardUnread` nor
+///   `discardKept` for the entry that leaves History with it. A shell that does not know this
+///   request sends those, and the whole queue goes, as before.
 /// - `openedFilm` (`stream`): this film was opened from the library. A quit can name it also
 ///   when a later request has withdrawn its address while it plays on.
 /// - `pageOpens` (`opens`): the shell opens the YouTube page that waits, from true until the
