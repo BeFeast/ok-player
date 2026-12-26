@@ -1573,11 +1573,13 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal([Page, File], _core.Kept!.Value.Items);
     }
 
-    /// <summary>The viewer has changed the queue, or chose another one with the same video in the session.</summary>
+    /// <summary>The queue was changed in the session, or another one with the same video was chosen there. What the viewer
+    /// does afterwards does not change that.</summary>
     [Theory]
     [InlineData("added to")]
     [InlineData("in another order")]
     [InlineData("a playlist")]
+    [InlineData("added to, and later too")]
     public void Another_queue_with_the_waiting_video_stays_as_it_is_and_private(string queue)
     {
         var waiting = _core.Take([Page, File, "/films/last.mkv"], 0, Left);
@@ -1594,11 +1596,13 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             _return.Open(Page);
         }
         _return.Plays(300, 600);
-        SetPrivate(false);
-        if (queue == "added to")
-            _player.Queue!.QueueInsert(Page, ["/films/added.mkv"], QueueInsertMode.Append);
+        if (queue.StartsWith("added to", StringComparison.Ordinal))
+            _player.Queue!.QueueInsert(Page, ["/films/private.mkv"], QueueInsertMode.Append);
         else if (queue == "in another order")
             _player.Queue!.Reorder(1, 2);
+        SetPrivate(false);
+        if (queue == "added to, and later too")
+            _player.Queue!.QueueInsert(Page, ["/films/added.mkv"], QueueInsertMode.Append);
         Playlist before = _player.Queue!;
         string[] entries = [.. before.Items];
 
@@ -1609,12 +1613,140 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.True(Resume.OpensFromPrivate(inQueue: true));
         Assert.NotNull(Resume.PutAway);
         _player.Closes(); // the one that waited, with what the viewer has done to it since the session
-        Assert.Equal(queue switch
+        string[] later = queue == "added to, and later too" ? ["/films/added.mkv"] : [];
+        Assert.Equal([Page, File, "/films/last.mkv", .. later], _player.Queue!.Items);
+    }
+
+    /// <summary>A step of the viewer after the session makes no other queue of it.</summary>
+    [Theory]
+    [InlineData("added to")]
+    [InlineData("next")]
+    [InlineData("in another order")]
+    [InlineData("taken out of")]
+    [InlineData("cleared")]
+    [InlineData("the one of the session taken out")]
+    public void The_queue_of_a_waiting_video_is_like_any_other_also_when_the_viewer_has_changed_it_since(string queue)
+    {
+        const string Last = "/films/last.mkv", Added = "/films/added.mkv", Private = "/films/private.mkv";
+        var waiting = _core.Take([Page, File, Last], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, Page, false);
+        _return.CameBack(waiting);
+        SetPrivate(true);
+        _return.Open(Page);
+        _return.Plays(300, 600);
+        Playlist front = _player.Queue!;
+        if (queue == "the one of the session taken out")
+            front.QueueInsert(Page, [Private], QueueInsertMode.Append);
+        SetPrivate(false);
+        string[] left;
+        switch (queue)
         {
-            "added to" => [Page, File, "/films/last.mkv", "/films/added.mkv"],
-            "in another order" => [Page, "/films/last.mkv", File],
-            _ => new[] { Page, File, "/films/last.mkv" },
-        }, _player.Queue!.Items);
+            case "added to":
+                front.QueueInsert(Page, [Added], QueueInsertMode.Append);
+                left = [Page, File, Last, Added];
+                break;
+            case "next":
+                front.QueueInsert(Page, [Added], QueueInsertMode.PlayNext);
+                left = [Page, Added, File, Last];
+                break;
+            case "in another order":
+                Assert.True(front.Reorder(1, 2));
+                left = [Page, Last, File];
+                break;
+            case "taken out of":
+                Assert.True(front.Remove(1));
+                left = [Page, Last];
+                break;
+            case "cleared":
+                Assert.True(front.ClearQueue());
+                left = [Page];
+                break;
+            default:
+                Assert.True(front.Remove(3));
+                left = [Page, File, Last];
+                break;
+        }
+
+        Assert.True(_return.ChosenAnew(MediaLane.Video));
+
+        Assert.Same(front, _player.Queue);
+        Assert.Equal(left, front.Items);
+        Assert.Null(Resume.PutAway);
+        Assert.Equal((false, false), (Resume.Withheld, Resume.Guest));
+        Assert.False(Resume.OpensFromPrivate(inQueue: true));
+        Assert.Equal(left, Quit()!.Value.Items);
+    }
+
+    /// <summary>Whatever a session and the viewer after it do to the queue: once it is like any other, nothing of the session is
+    /// in it, and without a step in the session it always is. OKP_RANDOM_CHOSEN = "seed count" tries more of them.</summary>
+    [Fact]
+    public void A_queue_that_is_chosen_again_never_shows_what_a_session_has_put_into_it()
+    {
+        int[] wanted = [.. (Environment.GetEnvironmentVariable("OKP_RANDOM_CHOSEN") ?? "1 300").Split(' ').Select(int.Parse)];
+        var random = new Random(wanted[0]);
+        int released = 0, withSession = 0;
+        for (int turn = 0; turn < wanted[1]; turn++)
+        {
+            using var one = new JellyfinQueueReturnTests();
+            (bool given, bool touched) = one.Chosen(random, turn);
+            released += given ? 1 : 0;
+            withSession += given && touched ? 1 : 0;
+        }
+        Assert.InRange(released, wanted[1] / 10, wanted[1]);
+        Assert.InRange(withSession, 1, wanted[1]); // it can be, when the viewer has taken out what the session put in
+    }
+
+    private (bool Released, bool Touched) Chosen(Random random, int turn)
+    {
+        string[] rows = [Page, .. Enumerable.Range(0, random.Next(5)).Select(i => $"/films/{(char)('a' + i)}.mkv")];
+        int added = 0;
+        var waiting = _core.Take(rows, 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, Page, false);
+        _return.CameBack(waiting);
+        SetPrivate(true);
+        _return.Open(Page);
+        _return.Plays(300, 600);
+        Playlist front = _player.Queue!;
+        var steps = new List<string>();
+        bool Steps(int count, string folder)
+        {
+            bool any = false;
+            for (; count > 0; count--)
+            {
+                int at = random.Next(front.Count), to = random.Next(front.Count), kind = random.Next(folder == "/films/" ? 6 : 5);
+                string file = $"{folder}{++added}.mkv";
+                bool done = kind switch
+                {
+                    0 => front.QueueInsert(Page, [file], QueueInsertMode.Append) is not null,
+                    1 => front.QueueInsert(Page, [file], QueueInsertMode.PlayNext) is not null,
+                    2 => at != to && front.Reorder(at, to),
+                    3 or 5 => front.Items[at] != Page && front.Remove(at),
+                    _ => random.Next(4) == 0 && front.ClearQueue(),
+                };
+                any |= done;
+                if (done)
+                    steps.Add($"{folder} {kind} {at} {to}");
+            }
+            return any;
+        }
+        bool touched = random.Next(3) > 0 && Steps(random.Next(1, 4), "/private/");
+        SetPrivate(false);
+        Steps(random.Next(7), "/films/");
+
+        bool given = _return.ChosenAnew(MediaLane.Video);
+
+        string what = $"turn {turn}: {string.Join("; ", steps)} -> {string.Join(' ', front.Items)}";
+        Assert.True(given || touched, what);
+        if (given)
+        {
+            Assert.False(front.Items.Any(item => item.StartsWith("/private/", StringComparison.Ordinal)), what);
+            Assert.False(Quit()!.Value.Items.Any(item => item.StartsWith("/private/", StringComparison.Ordinal)), what);
+        }
+        else if (Resume.PutAway?.Queue is { } kept)
+        {
+            Assert.False(kept.Items.Any(item => item.StartsWith("/private/", StringComparison.Ordinal)), what);
+        }
+        return (given, touched);
     }
 
     /// <summary>The viewer has cleared Up Next around it, or opened it alone in the session.</summary>

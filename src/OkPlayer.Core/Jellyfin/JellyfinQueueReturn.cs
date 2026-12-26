@@ -706,13 +706,15 @@ public sealed class JellyfinQueueReturn(
     /// queue is one like any other then when it holds nothing else, as on Linux, or only the folder of the file, which opening
     /// the file would list again. A longer one may hold more of the session: it stays private, and the next start does not
     /// bring it back. When what is in front had waited with its queue before the session, that one stays put away, unless it is
-    /// the queue in front, also when the viewer has taken everything else out of it.</summary>
+    /// the queue in front, also when the viewer has taken everything else out of it, or has changed it since the session in any
+    /// other way.</summary>
     /// <param name="lane">The one in front.</param>
     /// <returns>Whether the queue is one like any other.</returns>
     public bool ChosenAnew(MediaLane lane)
     {
         if (resume.InPrivate || resume.Across)
             return false;
+        BringOver(); // what the viewer has done since the session makes no other queue of it, and what the session did does
         if (player.Active && resume.PutAway is { } before && before.Lane == lane
             && player.Shown is { } shown && RowOf(before.Source) == RowOf(shown))
         {
