@@ -156,6 +156,24 @@ class SessionTest {
     }
 
     @Test
+    fun aPageThatWasNotReadIsReadAgainAfterARefusal() = runTest {
+        var offline = true
+        val core = twoLibraries(this) { parent, _ -> if (parent == "shows") denied else Reply() }
+        val children = core.replies.getValue("children")
+        core.replies["children"] = { request ->
+            if (offline && request.getString("parent") == "movies") Reply(error = "Offline") else children(request)
+        }
+        core.session.pair()
+        assertEquals("Offline", core.session.error)
+        offline = false
+        core.session.open(listOf(shows))
+        assertEquals(listOf("movies 0", "shows 0", "movies 0"), core.asked())
+        assertEquals(listOf(FakeCore.MOVIES), core.session.path)
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+        assertEquals("Access denied", core.session.error)
+    }
+
+    @Test
     fun whatTheCoreClosedWithAFolderGoesToo() = runTest {
         val core = twoLibraries(this) { parent, _ ->
             if (parent == "shows") Reply(entries = listOf(series))
