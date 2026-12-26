@@ -103,6 +103,20 @@ impl<Q: Send + 'static, T: Send + 'static> DiskQuestions<Q, T> {
         Self::with_volumes(look, Volumes::of_this_system)
     }
 
+    /// The volumes are those mounted at `places`, whatever this system has there.
+    #[cfg(test)]
+    pub(super) fn with_places(
+        look: impl Fn(&Q) -> T + Send + Sync + 'static,
+        places: &[&str],
+    ) -> Self {
+        let place = |path: &&str| Place {
+            path: PathBuf::from(path),
+            names: 0,
+        };
+        let volumes = Volumes(places.iter().map(place).collect());
+        Self::with_volumes(look, move || volumes.clone())
+    }
+
     fn with_volumes(
         look: impl Fn(&Q) -> T + Send + Sync + 'static,
         volumes: impl Fn() -> Volumes + Send + Sync + 'static,

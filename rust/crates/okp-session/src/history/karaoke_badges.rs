@@ -34,21 +34,18 @@ impl KaraokeBadges {
     /// `cache_dir` is the session cache root (the karaoke cache lives under it); without one
     /// no row ever shows the badge. `waker` is called when there are answers.
     pub(crate) fn new(cache_dir: Option<PathBuf>, waker: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self::with_check(
-            cache_dir.map(|cache_dir| {
-                let cache = KaraokeCache::new(&cache_dir);
-                move |media: &PathBuf| cache.has(media)
-            }),
-            waker,
-        )
+        let questions = cache_dir.map(|cache_dir| {
+            let cache = KaraokeCache::new(&cache_dir);
+            DiskQuestions::new(move |media: &PathBuf| cache.has(media))
+        });
+        Self::asking(questions, waker)
     }
 
-    fn with_check(
-        check: Option<impl Fn(&PathBuf) -> bool + Send + Sync + 'static>,
+    fn asking(
+        questions: Option<DiskQuestions<PathBuf, bool>>,
         waker: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let worker = check.map(|check| {
-            let questions = DiskQuestions::new(check);
+        let worker = questions.map(|questions| {
             questions.set_waker(waker);
             Worker {
                 known: Mutex::default(),
@@ -271,16 +268,17 @@ mod tests {
     fn a_silent_drive_keeps_no_badge_of_the_others_back() {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let held = Mutex::new(held);
-        let silent = "/Volumes/okp-silent/song.mp3";
-        let index = KaraokeBadges::with_check(
-            Some(move |media: &PathBuf| {
+        let silent = "/okp-silent/song.mp3";
+        let questions = DiskQuestions::with_places(
+            move |media: &PathBuf| {
                 if media == Path::new(silent) {
                     let _ = lock(&held).recv_timeout(crate::WAIT_LIMIT);
                 }
                 true
-            }),
-            Arc::new(|| {}),
+            },
+            &["/", "/okp-silent"],
         );
+        let index = KaraokeBadges::asking(Some(questions), Arc::new(|| {}));
         let rows = || {
             shelf(vec![
                 entry(silent, SourceKind::Local),

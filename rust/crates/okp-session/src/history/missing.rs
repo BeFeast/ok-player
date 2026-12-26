@@ -54,8 +54,19 @@ impl MissingFiles {
     }
 
     pub(super) fn with_check(check: Check) -> Self {
+        Self::asking(DiskQuestions::new(move |key: &String| check(key)), check)
+    }
+
+    /// Volumes are mounted at `places` and nowhere else.
+    #[cfg(test)]
+    pub(super) fn with_places(check: Check, places: &[&str]) -> Self {
+        let questions = DiskQuestions::with_places(move |key: &String| check(key), places);
+        Self::asking(questions, check)
+    }
+
+    fn asking(questions: DiskQuestions<String, Option<Verdict>>, check: Check) -> Self {
         Self {
-            questions: DiskQuestions::new(move |key: &String| check(key)),
+            questions,
             known: Mutex::default(),
             confirming: Arc::default(),
             news: News::default(),

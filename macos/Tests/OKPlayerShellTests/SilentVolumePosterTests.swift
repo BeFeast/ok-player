@@ -10,7 +10,7 @@ final class SilentVolumePosterTests: XCTestCase {
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        for name in ["nas", "disk", "home"] {
+        for name in ["usb", "disk", "home"] {
             try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true)
         }
     }
@@ -32,13 +32,13 @@ final class SilentVolumePosterTests: XCTestCase {
         return file.path
     }
 
-    /// Whatever is asked of `nas` waits until the test is over.
+    /// Whatever is asked of `usb` waits until the test is over.
     private func posters(urls: URL? = nil, silentFile: Bool = false, silentDecoder: Bool = false, patience: TimeInterval = 5,
                          waits: @escaping @Sendable () -> Void) -> HistoryPosters {
-        let nas = root.appendingPathComponent("nas").path, disk = root.appendingPathComponent("disk").path
+        let usb = root.appendingPathComponent("usb").path, disk = root.appendingPathComponent("disk").path
         let release = release
         let wait: @Sendable (String) -> Void = { path in
-            guard path.hasPrefix(nas) else { return }
+            guard path.hasPrefix(usb) else { return }
             waits()
             _ = release.wait(timeout: .now() + 20)
         }
@@ -49,7 +49,7 @@ final class SilentVolumePosterTests: XCTestCase {
             if silentFile { wait(path) }
             return HistoryPosters.fingerprint(path)
         }, volume: { path in
-            [nas, disk].first { path.hasPrefix($0 + "/") } ?? "/"
+            [usb, disk].first { path.hasPrefix($0 + "/") } ?? "/"
         }, patience: patience)
     }
 
@@ -76,7 +76,7 @@ final class SilentVolumePosterTests: XCTestCase {
         let waiting = expectation(description: "the silent volume is asked")
         waiting.assertForOverFulfill = false
         let posters = posters(silentFile: true) { waiting.fulfill() }
-        await check(posters, silent: [try film("nas/a.mkv"), try film("nas/b.mkv")], film: try film("disk/c.mkv"),
+        await check(posters, silent: [try film("usb/a.mkv"), try film("usb/b.mkv")], film: try film("disk/c.mkv"),
                     waiting: waiting)
     }
 
@@ -85,7 +85,7 @@ final class SilentVolumePosterTests: XCTestCase {
         waiting.expectedFulfillmentCount = 2
         waiting.assertForOverFulfill = false
         let posters = posters(silentDecoder: true, patience: 0.5) { waiting.fulfill() }
-        let silent = try ["nas/a.mkv", "nas/b.mkv", "nas/c.mkv"].map(film)
+        let silent = try ["usb/a.mkv", "usb/b.mkv", "usb/c.mkv"].map(film)
         await check(posters, silent: silent, film: try film("disk/d.mkv"), waiting: waiting)
     }
 
@@ -110,6 +110,56 @@ final class SilentVolumePosterTests: XCTestCase {
         XCTAssertEqual(most, 2)
     }
 
+    /// Two decoders are at work, and three pictures wait for a place. `change` comes meanwhile.
+    private func decoded(after change: (HistoryPosters, [String], [Task<Int?, Never>]) -> Void) async throws
+        -> (films: [String], decoded: [String], widths: [Int?]) {
+        let lock = NSLock(), release = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var asked: [String] = []
+        let busy = expectation(description: "both decoders are at work")
+        busy.expectedFulfillmentCount = 2
+        busy.assertForOverFulfill = false
+        let disk = root.appendingPathComponent("disk").path
+        let posters = HistoryPosters(decoder: { path, _ in
+            lock.withLock { asked.append(path) }
+            busy.fulfill()
+            _ = release.wait(timeout: .now() + 20)
+            return Self.picture()
+        }, volume: { $0.hasPrefix(disk) ? disk : "/" })
+        func ask(_ films: [String]) -> [Task<Int?, Never>] {
+            films.map { film in Task { await posters.image(path: film, duration: 0, privateSession: false)?.width } }
+        }
+        let first = ask([try film("home/a.mkv"), try film("home/b.mkv")])
+        await fulfillment(of: [busy], timeout: 5)
+        let films = try ["disk/c.mkv", "disk/d.mkv"].map(film)
+        let later = ask(films)
+        // They have found nothing saved and wait for a place now.
+        try await Task.sleep(nanoseconds: 200_000_000)
+        change(posters, films, later)
+        for _ in 0..<40 { release.signal() }
+        for task in first { _ = await task.value }
+        var widths: [Int?] = []
+        for task in later { widths.append(await task.value) }
+        return (films, lock.withLock { asked.filter { $0.hasPrefix(disk) }.sorted() }, widths)
+    }
+
+    func testAVideoIsNotReadOnceNobodyWaitsForItsPicture() async throws {
+        let shown = try await decoded { _, _, _ in }
+        XCTAssertEqual(shown.decoded, shown.films)
+        XCTAssertEqual(shown.widths, [16, 16])
+        let inPrivate = try await decoded { posters, _, _ in posters.setPrivate(true) }
+        XCTAssertEqual(inPrivate.decoded, [], "a private session has begun")
+        let cleared = try await decoded { posters, _, _ in posters.clear() }
+        XCTAssertEqual(cleared.decoded, [], "History was cleared")
+        let scrolled = try await decoded { _, _, tasks in tasks[0].cancel() }
+        XCTAssertEqual(scrolled.decoded, [scrolled.films[1]])
+    }
+
+    func testARemovedRowTakesOnlyItsOwnPictureAway() async throws {
+        let result = try await decoded { posters, films, _ in posters.evict(path: films[0]) }
+        XCTAssertEqual(result.decoded, [result.films[1]])
+        XCTAssertEqual(result.widths, [nil, 16])
+    }
+
     func testAPictureOfAnOnlineVideoDoesNotWaitForASilentVolume() async throws {
         let waiting = expectation(description: "the silent volume is asked")
         waiting.assertForOverFulfill = false
@@ -119,7 +169,7 @@ final class SilentVolumePosterTests: XCTestCase {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try XCTUnwrap(NSBitmapImageRep(cgImage: Self.picture()).representation(using: .png, properties: [:])).write(to: file)
         held = 40
-        let silent = try film("nas/a.mkv")
+        let silent = try film("usb/a.mkv")
         let stuck = Task { await posters.image(path: silent, duration: 0, privateSession: false) }
         await fulfillment(of: [waiting], timeout: 5)
         let shown = expectation(description: "the picture of the page")
