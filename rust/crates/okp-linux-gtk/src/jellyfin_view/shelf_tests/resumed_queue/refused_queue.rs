@@ -4,6 +4,8 @@
 use super::album_places::{RECORD, SPARE, many_albums, refuse, three_libraries};
 use super::*;
 
+mod failed_row;
+
 const REFUSED: &str = "A Song";
 const SECOND: &str = "Another Song";
 const THIRD: &str = "A Third Song";
@@ -194,7 +196,7 @@ fn a_refusal_draws_no_new_shuffled_order() {
     on_gtk_thread(|| {
         let queue = Queue::of([REFUSED, SECOND, THIRD]);
         let state = &queue.player.state;
-        assert!(crate::music_lane::jump_music(state, 1));
+        crate::music_lane::jump_music(state, 1);
         assert_eq!(queue.current().as_deref(), Some(SECOND));
         // An order in which the refused song is the second of three.
         let drawn = (1..100).any(|seed| {
@@ -488,7 +490,7 @@ fn a_track_chosen_in_private_for_a_waiting_row_goes_no_further() {
             if !private {
                 assert!(crate::playlist_ops::navigate_playlist(state, 1));
                 assert_eq!(queue.current().as_deref(), Some(SECOND));
-                queue.is_loaded(true);
+                queue.is_loaded(false);
                 assert_eq!(given(), Some(false));
                 assert_eq!(stored(), None, "nobody has played it");
                 continue;

@@ -2894,7 +2894,7 @@ pub(crate) fn connect_video_clicks(
         match action {
             video_click::ClickAction::Ignore => {}
             video_click::ClickAction::TogglePlayPause => {
-                if !with_mpv(&click_state, Mpv::cycle_pause) {
+                if !crate::playback::switch_pause(&click_state) {
                     arbiter.set(video_click::ClickArbiter::new());
                     return;
                 }
@@ -2910,7 +2910,7 @@ pub(crate) fn connect_video_clicks(
                 if action == video_click::ClickAction::UndoPlayPauseAndToggleFullscreen {
                     // The arbiter already consumed the first click. Never retry a
                     // toggle or block fullscreen if the undo cannot be submitted.
-                    let sent = with_mpv(&click_state, Mpv::cycle_pause);
+                    let sent = crate::playback::switch_pause(&click_state);
                     if debug {
                         if sent {
                             eprintln!("interaction: video-double-click-undo-play-pause");

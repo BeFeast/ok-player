@@ -1091,7 +1091,7 @@ fn chosen_anew(state: &mut PlayerState) {
 }
 
 /// Where a public open of `row` starts: what History has, or the beginning.
-fn place_in_history(state: &PlayerState, row: &PlaylistItem) -> f64 {
+pub(crate) fn place_in_history(state: &PlayerState, row: &PlaylistItem) -> f64 {
     let resumes = state.settings.resume_enabled();
     let history = &state.history;
     let place = history.restore_for_open(&history_source(row), false, resumes);

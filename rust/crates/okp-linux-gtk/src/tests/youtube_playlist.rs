@@ -382,6 +382,28 @@ fn a_removed_video_stays_out_when_a_queue_comes_to_the_page_that_begins_with_it(
     assert!(!state.borrow().history.is_source_suppressed(&video));
 }
 
+/// #1657: nobody opened the first video of the page from elsewhere.
+#[test]
+fn the_first_video_of_a_page_in_the_music_queue_stays_music() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    let song = root.path().join("song.flac");
+    fs::write(&song, []).unwrap();
+    let rows = vec![
+        PlaylistItem::Local(song),
+        PlaylistItem::Url(PAGE.to_owned()),
+    ];
+    let music = okp_core::media_lanes::MediaLane::Music;
+    assert!(crate::music_lane::start_lane(&state, music, rows, 0, 0.0));
+    assert!(advance_playlist_on_eof(&state));
+    settle(&state);
+    let first = PlaylistItem::Url("https://www.youtube.com/watch?v=fixture0001".to_owned());
+    assert_eq!(current_history_source(&state.borrow()), Some(first));
+    let state = state.borrow();
+    assert_eq!(state.lanes.active(), music);
+    assert!(state.lanes.parked().is_none());
+}
+
 /// #1641: a song is played before the page is read.
 #[test]
 fn the_first_video_of_a_page_that_comes_back_from_under_a_song_opens_as_the_page_did() {

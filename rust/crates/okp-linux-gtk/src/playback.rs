@@ -34,8 +34,14 @@ pub(crate) fn with_mpv(
 
 pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
     if !crate::queue_resume::play_page(state, None) {
-        with_mpv(state, |mpv| mpv.cycle_pause());
+        switch_pause(state);
     }
+}
+
+/// The viewer pauses, or ends a pause, and the pause is theirs from now on.
+pub(crate) fn switch_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
+    state.borrow_mut().history.release_hold();
+    with_mpv(state, Mpv::cycle_pause)
 }
 
 pub(crate) fn has_loaded_media(state: &Rc<RefCell<PlayerState>>) -> bool {

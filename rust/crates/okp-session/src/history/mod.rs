@@ -144,6 +144,8 @@ struct Current {
     /// It was loaded paused and by nobody's choice, as the queue of the last start is. It is no
     /// view, and nothing is stored about it, until the viewer presses Play.
     awaiting_play: bool,
+    /// The player has paused it for that, and not the viewer.
+    held: bool,
     /// What the viewer has chosen for it before that.
     choices: Preferences,
     /// A private session has begun since it opened. What is chosen from then on is told to nobody.
@@ -186,11 +188,25 @@ pub struct OpenedAs {
     reached: bool,
     /// It waited for the viewer to press Play.
     awaits_play: bool,
+    /// The pause in which it waited was the player's own.
+    held: bool,
     /// What the viewer has chosen for it before that, which is stored nowhere.
     choices: Preferences,
 }
 
 impl OpenedAs {
+    /// It waited for the viewer to press Play.
+    #[must_use]
+    pub fn awaited_play(&self) -> bool {
+        self.awaits_play
+    }
+
+    /// It waited in a pause of the player's own.
+    #[must_use]
+    pub fn was_held(&self) -> bool {
+        self.awaits_play && self.held
+    }
+
     /// Its queue is one of a private session by now: that it came to the source ends nothing.
     pub fn in_private_queue(&mut self) {
         self.reached = false;
@@ -204,6 +220,7 @@ impl Current {
             intent: self.intent,
             reached: self.reached,
             awaits_play: self.awaiting_play,
+            held: self.held,
             choices: self.choices.clone(),
         }
     }
@@ -357,6 +374,24 @@ impl SessionHistory {
         self.current.as_ref().is_some_and(|item| {
             item.awaiting_play && item.loaded && !item.passed_private && !item.choices.is_empty()
         })
+    }
+
+    pub(crate) fn hold_for_play(&mut self) {
+        if let Some(current) = &mut self.current {
+            current.awaiting_play = true;
+            current.held = true;
+        }
+    }
+
+    pub(crate) fn release_hold(&mut self) {
+        if let Some(current) = &mut self.current {
+            current.held = false;
+        }
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        let current = self.current.as_ref();
+        current.is_some_and(|item| item.awaiting_play && item.held)
     }
 
     pub(crate) fn awaiting_play(&self) -> bool {
@@ -575,6 +610,7 @@ impl SessionHistory {
             source,
             loaded: false,
             awaiting_play: false,
+            held: false,
             choices,
             passed_private: self.private_session,
             duration: None,
@@ -610,6 +646,7 @@ impl SessionHistory {
             current.intent = opened.intent;
             current.reached = opened.reached && !self.private_session;
             current.awaiting_play = opened.awaits_play;
+            current.held = opened.held;
             if !self.private_session && !opened.choices.is_empty() {
                 current.choices = opened.choices.clone();
                 let applied = current.file_choices.get_or_insert_default();
