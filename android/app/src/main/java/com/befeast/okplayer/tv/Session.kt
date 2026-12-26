@@ -72,8 +72,10 @@ class Session(
     var nextOffset by mutableStateOf<Int?>(null); private set
     /** Whether the page on screen is what the server listed. */
     private var loaded = false
-    /** Folders that the server refused under this policy. */
-    private var refused = emptySet<ClosedFolder>()
+    /** Overlapping loads share the page from before the first choice. */
+    private var returnPage: Page? = null
+    /** The core may reject a later request without repeating the original refusal. */
+    private val refused = mutableMapOf<ClosedFolder, String>()
     private var policy = 0
     var address by mutableStateOf("")
     var allowHttp by mutableStateOf(false)
@@ -183,7 +185,8 @@ class Session(
         entries = emptyList()
         nextOffset = null
         loaded = false
-        refused = emptySet()
+        returnPage = null
+        refused.clear()
         policy += 1
     }
 
@@ -238,7 +241,8 @@ class Session(
         val parent = destination.last()
         if (root !in libraries || !parent.folder) return false
         val asked = policy
-        val previous = Page(path, entries, nextOffset, loaded)
+        val previous = returnPage ?: Page(path, entries, nextOffset, loaded)
+        returnPage = previous
         val current = begin("Loading ${parent.title}…")
         path = destination
         if (offset == 0) entries = emptyList()
@@ -250,18 +254,23 @@ class Session(
                 "music" to (root.collection?.lowercase() == "music"),
             ),
         )
-        val denied = reply.accessDenied && !reply.expired
-        if (denied && asked == policy) refused = refused + reply.closed + ClosedFolder(root.id, parent.id)
+        val folder = ClosedFolder(root.id, parent.id)
+        if (asked == policy && reply.accessDenied && !reply.expired && reply.error != null) {
+            for (closed in reply.closed + folder) refused[closed] = reply.error
+        }
+        if (current != epoch) return false
+        returnPage = null
         if (!accept(reply, current)) {
-            if (current != epoch) return false
-            return !denied || goBack(previous, reply.error)
+            val message = refused[folder] ?: return true
+            error = message
+            return goBack(previous, message)
         }
         val page = reply.entries
         if (page == null) {
             error = "Jellyfin did not return the folder contents."
             return true
         }
-        refused = refused - (page + parent).map { ClosedFolder(root.id, it.id) }.toSet()
+        for (item in page + parent) refused.remove(ClosedFolder(root.id, item.id))
         entries = (entries + page).distinctBy(Item::id)
         nextOffset = reply.nextOffset
         loaded = true
@@ -272,7 +281,7 @@ class Session(
      * The server refused a folder. Only what the core has closed with it goes. The viewer is again
      * where they chose it, and the library is asked for again when it is opened.
      */
-    private suspend fun goBack(page: Page, message: String?): Boolean {
+    private suspend fun goBack(page: Page, message: String): Boolean {
         val root = page.path.firstOrNull()?.id
         fun gone(item: Item) = root != null && ClosedFolder(root, item.id) in refused
         val open = page.path.takeWhile { !gone(it) }
