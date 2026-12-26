@@ -241,6 +241,42 @@ fn a_row_that_waited_and_did_not_open_leaves_only_the_pause_of_the_viewer() {
     });
 }
 
+/// The same for a page that is looked up while it waits, and is not found.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_page_that_is_not_found_leaves_only_the_pause_of_the_viewer() {
+    on_gtk_thread(|| {
+        for paused in [false, true] {
+            let queue = Queue::of([REFUSED, SECOND, THIRD]);
+            let state = &queue.player.state;
+            let file = queue.add_short();
+            queue.add_next(PlaylistItem::Url(PAGE.to_owned()));
+            let finds_nothing = queue.player.folder.join("yt-dlp");
+            okp_test_fixtures::write_executable(&finds_nothing, "#!/bin/sh\nexit 1\n");
+            {
+                let mut state = state.borrow_mut();
+                let mode = okp_core::url_resolver::UrlResolverMode::Executable;
+                let path = Some(finds_nothing.to_string_lossy().into_owned());
+                state.url_resolver.configure(mode, path, None).unwrap();
+                state.playlist.set_auto_advance(false);
+            }
+            if paused {
+                crate::playback::toggle_play_pause(state);
+                let is_paused = || queue.player.playback().paused;
+                queue.player.until("it is paused", is_paused);
+            }
+            queue.refuse();
+            assert_eq!(queue.current().as_deref(), Some(PAGE));
+            assert_eq!(state.borrow().history.is_held(), !paused);
+            queue.player.until("the page is not found", || {
+                crate::playlist_ops::poll_url_resolution(state);
+                state.borrow().media_load_state == network_media::MediaLoadState::Failed
+            });
+            queue.next_is(&file, paused);
+        }
+    });
+}
+
 /// The row waits, and the viewer goes on with Next instead of Play.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
