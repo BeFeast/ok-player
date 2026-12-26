@@ -13,7 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Called when there is something to take.
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -22,6 +22,37 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 const MOST_LINKS: usize = 40;
 /// How often a question goes on to another volume before it is asked where it is.
 const MOST_MOVES: u8 = 8;
+
+/// How far apart two reports of changed answers are at least.
+const REPORT_EVERY: Duration = Duration::from_millis(300);
+
+/// Whether an answer has changed that nobody was told about. A drive that is back answers for a
+/// thousand files one by one, and a shell that hears of a change asks for all of its rows again.
+#[derive(Debug, Default)]
+pub(super) struct News(Mutex<(bool, Option<Instant>)>);
+
+impl News {
+    pub(super) fn add(&self) {
+        lock(&self.0).0 = true;
+    }
+
+    /// True when there is something to report `now`: once for all that has changed since.
+    pub(super) fn take(&self, now: Instant) -> bool {
+        let mut news = lock(&self.0);
+        let soon = news.1.is_some_and(|last| now < last + REPORT_EVERY);
+        if !news.0 || soon {
+            return false;
+        }
+        *news = (false, Some(now));
+        true
+    }
+
+    /// When the change that waits can be reported.
+    pub(super) fn due(&self) -> Option<Instant> {
+        let news = lock(&self.0);
+        news.0.then_some(news.1? + REPORT_EVERY)
+    }
+}
 
 /// `Q` is what is asked about a file and `T` the answer.
 pub struct DiskQuestions<Q, T> {

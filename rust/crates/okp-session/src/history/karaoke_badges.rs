@@ -3,62 +3,58 @@
 //!
 //! The badge is derived from the karaoke cache, never stored in the history file. A query
 //! must not touch the disk for it (shells query history on their UI thread), so it answers
-//! from what a background thread last found and hands that thread the rows to check again.
+//! from what the disk last said and only asks it about the rows again, each volume on a thread
+//! of its own.
 //! When a check changes an answer (a job finished, the file changed, the cache was cleared)
 //! the session reports `history_changed`, and the shell's next query shows it.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::time::Instant;
 
 use okp_core::karaoke::KaraokeCache;
 
+use super::disk::{DiskQuestions, News};
 use super::wire::{HistoryEntry, HistoryQueryResult};
 use crate::protocol::SourceKind;
 
-type Known = Arc<Mutex<HashMap<String, bool>>>;
-
-/// The badge answers and the thread that keeps them current.
+/// The badge answers and what keeps them current.
 pub(crate) struct KaraokeBadges {
     worker: Option<Worker>,
 }
 
 struct Worker {
-    known: Known,
-    requests: Sender<Vec<String>>,
-    changed: Arc<AtomicBool>,
+    known: Mutex<HashMap<String, bool>>,
+    questions: DiskQuestions<PathBuf, bool>,
+    news: News,
 }
 
 impl KaraokeBadges {
     /// `cache_dir` is the session cache root (the karaoke cache lives under it); without one
-    /// no row ever shows the badge. `waker` is called when an answer changes.
+    /// no row ever shows the badge. `waker` is called when there are answers.
     pub(crate) fn new(cache_dir: Option<PathBuf>, waker: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let worker = cache_dir.and_then(|cache_dir| {
-            let known = Known::default();
-            let changed = Arc::new(AtomicBool::new(false));
-            let (requests, inbox) = mpsc::channel();
-            let thread_known = Arc::clone(&known);
-            let thread_changed = Arc::clone(&changed);
-            thread::Builder::new()
-                .name("okp-session-karaoke-badges".to_owned())
-                .spawn(move || {
-                    run(
-                        &KaraokeCache::new(&cache_dir),
-                        &inbox,
-                        &thread_known,
-                        &thread_changed,
-                        &*waker,
-                    );
-                })
-                .ok()
-                .map(|_| Worker {
-                    known,
-                    requests,
-                    changed,
-                })
+        Self::with_check(
+            cache_dir.map(|cache_dir| {
+                let cache = KaraokeCache::new(&cache_dir);
+                move |media: &PathBuf| cache.has(media)
+            }),
+            waker,
+        )
+    }
+
+    fn with_check(
+        check: Option<impl Fn(&PathBuf) -> bool + Send + Sync + 'static>,
+        waker: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let worker = check.map(|check| {
+            let questions = DiskQuestions::new(check);
+            questions.set_waker(waker);
+            Worker {
+                known: Mutex::default(),
+                questions,
+                news: News::default(),
+            }
         });
         Self { worker }
     }
@@ -79,56 +75,46 @@ impl KaraokeBadges {
             | HistoryQueryResult::Missing { .. }
             | HistoryQueryResult::LibraryMarks { .. } => return,
         };
-        let known = lock(&worker.known);
+        let known = worker.take_answers();
         let mut check = Vec::with_capacity(entries.len());
         for entry in entries {
             if entry.source.kind != SourceKind::Local || entry.available == Some(false) {
                 continue;
             }
-            if known.get(&entry.source.location) == Some(&true) {
+            let path = &entry.source.location;
+            if known.get(path) == Some(&true) {
                 entry.karaoke = Some(true);
             }
-            check.push(entry.source.location.clone());
+            check.push((path.clone(), Some(path.into()), path.into()));
         }
         drop(known);
-        if !check.is_empty() {
-            let _ = worker.requests.send(check);
-        }
+        worker.questions.ask(check);
     }
 
-    /// True once after a background check changed an answer.
-    pub(crate) fn take_changed(&self) -> bool {
-        self.worker
-            .as_ref()
-            .is_some_and(|worker| worker.changed.swap(false, Ordering::AcqRel))
+    /// True once after background checks changed answers, and not again right away.
+    pub(crate) fn take_changed(&self, now: Instant) -> bool {
+        self.worker.as_ref().is_some_and(|worker| {
+            drop(worker.take_answers());
+            worker.news.take(now)
+        })
+    }
+
+    /// When [`Self::take_changed`] is worth asking again.
+    pub(crate) fn next_report(&self) -> Option<Instant> {
+        self.worker.as_ref()?.news.due()
     }
 }
 
-fn run(
-    cache: &KaraokeCache,
-    inbox: &Receiver<Vec<String>>,
-    known: &Known,
-    changed: &AtomicBool,
-    waker: &(dyn Fn() + Send + Sync),
-) {
-    while let Ok(first) = inbox.recv() {
-        // Queries that arrived meanwhile ask for the same rows; check each path once.
-        let mut paths = first;
-        while let Ok(more) = inbox.try_recv() {
-            paths.extend(more);
+impl Worker {
+    /// What is known, with what the disk has said since.
+    fn take_answers(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+        let mut known = lock(&self.known);
+        for (path, ready) in self.questions.take() {
+            if known.insert(path, ready).unwrap_or(false) != ready {
+                self.news.add();
+            }
         }
-        paths.sort();
-        paths.dedup();
-        let mut any = false;
-        for path in paths {
-            let ready = cache.has(Path::new(&path));
-            let previous = lock(known).insert(path, ready);
-            any |= previous.unwrap_or(false) != ready;
-        }
-        if any {
-            changed.store(true, Ordering::Release);
-            waker();
-        }
+        known
     }
 }
 
@@ -141,7 +127,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, SystemTime};
 
     use okp_core::karaoke::cache_key;
 
@@ -257,14 +246,16 @@ mod tests {
             ])
         };
 
+        let now = Instant::now();
+        let later = now + Duration::from_secs(3600);
         settle(&index, rows, &[None, None, None, None]);
-        assert!(!index.take_changed(), "an absent result is no change");
+        assert!(!index.take_changed(now), "an absent result is no change");
 
         cache_result(&cache, &media);
         settle(&index, rows, &[Some(true), None, None, None]);
         assert!(woken.load(Ordering::Acquire));
-        assert!(index.take_changed());
-        assert!(!index.take_changed());
+        assert!(index.take_changed(now));
+        assert!(!index.take_changed(later));
 
         // The same path with another modification time is another file: no badge.
         let file = fs::File::options().write(true).open(&media).unwrap();
@@ -272,7 +263,33 @@ mod tests {
             .unwrap();
         drop(file);
         settle(&index, rows, &[None, None, None, None]);
-        assert!(index.take_changed());
+        assert!(index.take_changed(later));
+    }
+
+    /// The drive of one song does not answer. The others have their badges all the same.
+    #[test]
+    fn a_silent_drive_keeps_no_badge_of_the_others_back() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let silent = "/Volumes/okp-silent/song.mp3";
+        let index = KaraokeBadges::with_check(
+            Some(move |media: &PathBuf| {
+                if media == Path::new(silent) {
+                    let _ = lock(&held).recv_timeout(crate::WAIT_LIMIT);
+                }
+                true
+            }),
+            Arc::new(|| {}),
+        );
+        let rows = || {
+            shelf(vec![
+                entry(silent, SourceKind::Local),
+                entry("/music/song.mp3", SourceKind::Local),
+            ])
+        };
+        settle(&index, rows, &[None, Some(true)]);
+        drop(release);
+        settle(&index, rows, &[Some(true), Some(true)]);
     }
 
     #[test]
@@ -281,6 +298,6 @@ mod tests {
         let mut result = shelf(vec![entry("/music/song.mp3", SourceKind::Local)]);
         index.annotate(&mut result);
         assert_eq!(badges(&result), vec![None]);
-        assert!(!index.take_changed());
+        assert!(!index.take_changed(Instant::now()));
     }
 }

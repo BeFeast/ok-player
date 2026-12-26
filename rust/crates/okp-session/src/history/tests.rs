@@ -1482,6 +1482,12 @@ fn history_windows_keep_the_same_prefix_and_report_missing_rows() {
             answer => panic!("unexpected history window: {answer:?}"),
         }
     };
+    // The disk is asked in the background.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while page("", 1).0[0].available.is_none() {
+        assert!(Instant::now() < deadline, "the missing file is not marked");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let (first, end) = page("", 1);
     assert!(end.is_empty());
     assert_eq!(first[0].source.location, paths[0].to_str().unwrap());
@@ -2285,9 +2291,17 @@ fn missing_files_can_be_found_or_removed_together_and_offline_ones_stay() {
             && entry.offline.is_none()
             && entry.source.location != offline
     }));
-    let all = listed(false);
-    let away = all.iter().find(|e| e.source.location == offline).unwrap();
-    assert_eq!((away.available, away.offline), (Some(false), Some(true)));
+    // Its drive has a thread of its own.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let all = listed(false);
+        let away = all.iter().find(|e| e.source.location == offline).unwrap();
+        if (away.available, away.offline) == (Some(false), Some(true)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not offline: {away:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     assert!(matches!(
         harness.act(HistoryAction::Relocate {
@@ -2349,13 +2363,13 @@ fn missing_files_can_be_found_or_removed_together_and_offline_ones_stay() {
 fn a_late_answer_from_the_disk_removes_nothing() {
     static RELEASED: AtomicBool = AtomicBool::new(false);
     static ANSWERED: AtomicBool = AtomicBool::new(false);
-    fn sleeping_disk(_: &str) -> missing::Verdict {
+    fn sleeping_disk(_: &str) -> Option<missing::Verdict> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
         ANSWERED.store(true, Ordering::Release);
-        missing::Verdict::Gone
+        Some(missing::Verdict::Gone)
     }
 
     let root = unique_temp_dir("okp-session-history-late-disk");
@@ -2382,7 +2396,7 @@ fn a_late_answer_from_the_disk_removes_nothing() {
         panic!("unexpected timeline")
     };
     let row = &sections[0].entries[0];
-    assert_eq!((row.available, row.offline), (Some(false), Some(true)));
+    assert_eq!((row.available, row.offline), (None, None));
 
     let asked = Instant::now();
     let reply = harness.act(HistoryAction::RemoveMissing {
@@ -2418,6 +2432,183 @@ fn a_late_answer_from_the_disk_removes_nothing() {
         hidden: true,
     });
     assert_eq!(harness.saved(film).map(|entry| entry.position), Some(30.0));
+}
+
+/// The drive of one film does not answer. History opens and is searched all the same, with every
+/// row as it was, and what the drive says later changes its row.
+#[test]
+fn history_does_not_wait_for_a_silent_drive() {
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    const SILENT: &str = "/Volumes/okp-silent/evening.mkv";
+    fn disk(key: &str) -> Option<missing::Verdict> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while key == SILENT && !RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Some(missing::Verdict::Gone)
+    }
+
+    let root = unique_temp_dir("okp-session-history-silent-drive");
+    // Asked about after the silent one, which would hold a common thread up.
+    let near = "/private/okp-nobody/morning.mkv";
+    seed(root.path(), &[(SILENT, 30.0, 100.0), (near, 40.0, 100.0)]);
+    let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
+    history.missing = MissingFiles::with_check(disk);
+    let harness = Harness::with_history(history, root.path());
+    let timeline = |search: &str| HistoryQuery::Timeline {
+        search: search.to_owned(),
+        utc_offset_seconds: 0,
+        limit: 20,
+        category: None,
+        remote: Vec::new(),
+        missing: false,
+    };
+    let window = |search: &str| HistoryQuery::PageWindow {
+        search: search.to_owned(),
+        utc_offset_seconds: 0,
+        limit: 20,
+    };
+    // Whether the film can be opened and where, as far as the page says.
+    let film = |query: HistoryQuery, location: &str| {
+        let asked = Instant::now();
+        let answer = harness
+            .session
+            .query(&crate::protocol::Query::History { query });
+        assert!(asked.elapsed() < Duration::from_secs(5), "the page waited");
+        let crate::protocol::QueryResult::History {
+            result: HistoryQueryResult::Page { sections, .. },
+        } = answer
+        else {
+            panic!("unexpected page: {answer:?}")
+        };
+        let mut rows = sections.iter().flat_map(|section| &section.entries);
+        let row = rows.find(|row| row.source.location == location);
+        let row = row.unwrap_or_else(|| panic!("{location} is not listed: {sections:?}"));
+        (row.available, row.resume_from)
+    };
+    for query in [
+        timeline(""),
+        timeline("evening"),
+        window(""),
+        window("evening"),
+    ] {
+        assert_eq!(film(query, SILENT), (None, Some(30.0)));
+    }
+
+    let changes = |what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let _ = harness.session.snapshot();
+            if harness.history_events().contains(&HistoryEvent::Changed {}) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    // Another drive answers meanwhile.
+    changes("the other drive waits for the silent one");
+    for query in [timeline(""), window("")] {
+        assert_eq!(film(query.clone(), near), (Some(false), None));
+        assert_eq!(film(query, SILENT), (None, Some(30.0)));
+    }
+
+    // So soon after the last report this one waits, and nothing but the session itself brings it.
+    let (wake, woken) = std::sync::mpsc::channel();
+    harness.session.set_wakeup(Some(Box::new(move || {
+        let _ = wake.send(());
+    })));
+    harness.history_events();
+    RELEASED.store(true, Ordering::Release);
+    loop {
+        let heard = woken.recv_timeout(Duration::from_secs(10));
+        heard.expect("nobody heard what the drive has said");
+        if harness.history_events().contains(&HistoryEvent::Changed {}) {
+            break;
+        }
+    }
+    for query in [timeline(""), window("")] {
+        assert_eq!(film(query, SILENT), (Some(false), None));
+    }
+}
+
+/// A film that was gone is back, and plays or was found by the viewer. Its row says so, although its
+/// drive has not answered yet.
+#[test]
+fn a_film_that_plays_or_was_found_is_not_missing_in_history() {
+    static SILENT: AtomicBool = AtomicBool::new(false);
+    fn disk(_: &str) -> Option<missing::Verdict> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while SILENT.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Some(missing::Verdict::Gone)
+    }
+
+    let root = unique_temp_dir("okp-session-history-back");
+    let film = root.path().join("back.mkv");
+    let (film, old) = (film.to_str().unwrap(), "/Users/okp-nobody/old.mkv");
+    seed(root.path(), &[(film, 30.0, 100.0), (old, 60.0, 100.0)]);
+    let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
+    history.missing = MissingFiles::with_check(disk);
+    let harness = Harness::with_history(history, root.path());
+    // Each of the two asks the disk itself.
+    let available = |timeline: bool| {
+        let query = if timeline {
+            HistoryQuery::Timeline {
+                search: String::new(),
+                utc_offset_seconds: 0,
+                limit: 20,
+                category: None,
+                remote: Vec::new(),
+                missing: false,
+            }
+        } else {
+            HistoryQuery::PageWindow {
+                search: String::new(),
+                utc_offset_seconds: 0,
+                limit: 20,
+            }
+        };
+        match harness
+            .session
+            .query(&crate::protocol::Query::History { query })
+        {
+            crate::protocol::QueryResult::History {
+                result: HistoryQueryResult::Page { sections, .. },
+            } => {
+                let mut rows = sections.iter().flat_map(|section| &section.entries);
+                let row = rows.find(|row| row.source.location == film);
+                row.expect("the film is listed").available
+            }
+            answer => panic!("unexpected page: {answer:?}"),
+        }
+    };
+    let gone = |timeline| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while available(timeline).is_none() {
+            assert!(Instant::now() < deadline, "not marked, timeline {timeline}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        SILENT.store(true, Ordering::Release);
+    };
+    for timeline in [true, false] {
+        gone(timeline);
+        harness.open(film);
+        harness.load(100.0, Vec::new());
+        assert_eq!(available(timeline), None, "timeline {timeline}");
+        SILENT.store(false, Ordering::Release);
+    }
+    fs::write(film, b"media").unwrap();
+    gone(true);
+    let source = |path: &str| local(Path::new(path));
+    let found = harness.act(HistoryAction::Relocate {
+        source: source(old),
+        to: source(film),
+    });
+    assert_eq!(found, HistoryActionResult::Done {});
+    assert_eq!(available(true), None, "Find File");
+    SILENT.store(false, Ordering::Release);
 }
 
 fn local(path: &Path) -> MediaSource {

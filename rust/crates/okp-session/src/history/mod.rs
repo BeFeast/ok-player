@@ -349,8 +349,13 @@ impl SessionHistory {
     }
 
     /// True once after a background check found a file gone or back.
-    pub(crate) fn take_missing_changed(&mut self) -> bool {
-        self.store.take_file_answers() | self.missing.take_changed()
+    pub(crate) fn take_missing_changed(&mut self, now: Instant) -> bool {
+        self.store.take_file_answers() | self.missing.take_changed(now)
+    }
+
+    /// When the next change of that kind can be told, if one waits.
+    pub(crate) fn next_missing_report(&self) -> Option<Instant> {
+        self.missing.next_report()
     }
 
     /// Only check this profile's saved copies when History itself couldn't
@@ -859,6 +864,7 @@ impl SessionHistory {
         };
         if loaded && !current.loaded {
             current.loaded = true;
+            self.missing.is_there(&current.source.history_key());
             current.last_saved = now;
             followed.apply = current.file_choices.take();
             // Restore tracks and geometry immediately. Even a late EOF must
@@ -1432,6 +1438,9 @@ impl SessionHistory {
                 let moved = self.store.relocate_with(&from, &to, active, |document| {
                     writer.map_or(Ok(()), |writer| writer.write_now(document))
                 });
+                if matches!(moved, Ok(true)) {
+                    self.missing.is_there(&to.history_key());
+                }
                 self.saved_edit(moved, queue)
             }
             HistoryAction::RemoveMissing { sources } => {
@@ -1734,21 +1743,15 @@ impl SessionHistory {
                     feed.timeline(search, *category, limit)
                 };
                 let now_local = local_datetime(now, *offset);
-                let mut unavailable = Vec::new();
-                let mut entries = Vec::with_capacity(timeline.rows.len());
-                for row in timeline.rows {
-                    let available = !*missing
-                        && (row.remote_id.is_some()
-                            || store::is_history_path_listable(&row.item.path));
-                    if !available {
-                        unavailable.push(row.item.path.clone());
-                    }
-                    entries.push(self.activity_entry(row, now_local, *offset, available));
-                }
                 if !*missing {
-                    self.missing.request(unavailable);
+                    let local = timeline.rows.iter().filter(|row| row.remote_id.is_none());
+                    self.missing.request(local.map(|row| row.item.path.clone()));
                 }
-                let entries = entries.into_iter();
+                let entries = timeline.rows.into_iter().map(|row| {
+                    let available = !*missing
+                        && (row.remote_id.is_some() || self.missing.is_available(&row.item.path));
+                    self.activity_entry(row, now_local, *offset, available)
+                });
                 self.page(entries, now_local, *offset, timeline.more, timeline.filters)
             }
             HistoryQuery::WelcomeShelf {
@@ -1779,7 +1782,12 @@ impl SessionHistory {
             } => {
                 let now_local = local_datetime(now, *utc_offset_seconds);
                 let (rows, has_more) = if let HistoryQuery::PageWindow { limit, .. } = query {
-                    self.store.page_rows(search, Some((*limit).max(1) as usize))
+                    let limit = Some((*limit).max(1) as usize);
+                    let available = |key: &str| self.missing.is_available(key);
+                    let (rows, has_more) = self.store.page_rows(search, limit, available);
+                    self.missing
+                        .request(rows.iter().map(|row| row.item.path.clone()));
+                    (rows, has_more)
                 } else {
                     let rows = self
                         .store
