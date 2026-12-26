@@ -114,7 +114,7 @@ public class YouTubeResolverTests
             return new ToolOutput(1, "", "ERROR: [youtube] x: Sign in to confirm you're not a bot");
         }, Soon, limit: TimeSpan.FromMilliseconds(50));
         var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link()));
-        Assert.Equal((YouTubeErrorKind.TimedOut, 1), (error.Kind, runs)); // no run starts after it
+        Assert.Equal((YouTubeErrorKind.BotCheck, 1), (error.Kind, runs)); // no run starts after it, and what YouTube said counts
     }
 
     [Theory]

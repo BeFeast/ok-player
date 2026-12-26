@@ -211,6 +211,8 @@ public sealed class YouTubeResolver
             {
                 refusal = ex;
             }
+            // YouTube has answered already, and the viewer is told that, with what signing in can do about it.
+            catch (YouTubeResolveException ex) when (ex.Kind == YouTubeErrorKind.TimedOut) { }
         }
         return await ResolveSignedInAsync(tools, link, refusal.Kind, access, clock, cancellation).ConfigureAwait(false);
     }

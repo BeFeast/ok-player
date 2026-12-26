@@ -1619,6 +1619,32 @@ public class YouTubeSignInResolveTests
         Assert.Equal(1, runs[2].Count(argument => argument == "--js-runtimes"));
     }
 
+    /// <summary>#1686: the time of the lookup is up once YouTube has refused. Not signed in, the viewer still gets the refusal
+    /// and the offer. With a sign-in that did not get its turn it is only a matter of time: signing in is not what helps.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)] // no time is left even to begin
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_refusal_is_not_forgotten_when_the_other_clients_run_out_of_time(bool signedIn, bool over)
+    {
+        int runs = 0;
+        var resolver = new YouTubeResolver(() => [new YouTubeToolset("yt-dlp.exe", null, Own: true)], async (_, _, _, _) =>
+        {
+            if (++runs > 1)
+                throw new TimeoutException();
+            if (over)
+                await Task.Delay(100);
+            return await Refuse(BotCheck);
+        }, Soon, null, new FakeSignIn(signedIn ? SignInSamples.SignedIn() : null), over ? TimeSpan.FromMilliseconds(50) : null);
+
+        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link(), privateSession: false));
+
+        Assert.Equal(signedIn ? (YouTubeErrorKind.TimedOut, YouTubeSignInOffer.Unavailable)
+            : (YouTubeErrorKind.BotCheck, YouTubeSignInOffer.Offered), (error.Kind, error.Offer));
+        Assert.Equal(over ? 1 : signedIn ? 3 : 2, runs);
+    }
+
     [Fact]
     public async Task A_run_that_was_called_off_does_not_start()
     {
