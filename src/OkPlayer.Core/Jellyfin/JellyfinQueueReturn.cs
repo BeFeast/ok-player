@@ -41,8 +41,9 @@ public interface IQueueReturnPlayer
     /// <summary>Open the YouTube video in front, which came back, with its queue.</summary>
     void PlayPage(string page, double position);
 
-    /// <summary>What opens next goes on as it was left, not with what was chosen by hand in the queue so far.</summary>
-    void Resumes(FilmLeft left);
+    /// <summary>What was chosen by hand in a private session goes on no more: see <see cref="FilmTracks.DropSession"/>.</summary>
+    /// <returns>What does.</returns>
+    HandTracks DropSession(HandTracks? before);
 
     /// <summary>The queue in front, whose title waits, as it would be parked.</summary>
     ParkedLane Waiting(WaitingTitle title);
@@ -168,14 +169,16 @@ public sealed class JellyfinQueueReturn(
     public bool PlaysPage(string address, bool fromStart = false, bool inQueue = false)
     {
         BringOver();
-        // While something of a private session that is over is still open, its queue is put away.
-        if (!(inQueue && resume.Guest) && !resume.InPrivate && resume.PutAway is { } away && away.Source == address && Front is null && !LooksUpPage)
+        // While something of a private session that is over is still open, its queue is put away. That may be this video, which
+        // YouTube has not answered for yet, or another title that only waits.
+        if (!resume.InPrivate && resume.PutAway is { } away && away.Source == address
+            && (!inQueue || (!resume.Guest && Front is null && !LooksUpPage)))
             PutInFront(away);
         if (Front is not { IsPage: true } page || page.Row != address)
         {
             // An entry of the queue that plays on after a private session, as in Load.
             if (!resume.InPrivate && resume.PutAway is { } put && put.Source == address)
-                player.Resumes(new(put.Look, put.ByHand));
+                player.DropSession(put.ByHand);
             return false;
         }
         PlayPage(page.Row, fromStart ? 0 : page.Position);
@@ -726,7 +729,10 @@ public sealed class JellyfinQueueReturn(
             }
             if (alone)
                 resume.QueueReturned(withheld: false);
-            return !resume.Guest;
+            if (resume.Guest)
+                return false;
+            player.DropSession(before.ByHand);
+            return true;
         }
         // It is null while the folder is still being listed.
         if (player.Queue is not { Count: 1 } && !(resume.Guest && player.Queue is null or { OfFolder: true }))
@@ -737,8 +743,15 @@ public sealed class JellyfinQueueReturn(
             resume.QueueOpened(privateSession: false);
         if (resume.PutAway is null)
             Follow(null);
+        player.DropSession(null);
         return true;
     }
+
+    /// <summary>What is parked, as it is to open when the viewer chooses it outside of a private session. The one that waited
+    /// before the session has what it had then.</summary>
+    public ParkedLane AsBefore(ParkedLane parked) =>
+        !resume.InPrivate && resume.PutAway is { } away && RowOf(away.Source) == RowOf(parked.Source)
+            ? parked.LeftLike(new(away.Look, away.ByHand)) : parked;
 
     /// <summary>The queue in front has the entries of this one, in the same order. A title may have a location by now.</summary>
     private bool IsInFront(ParkedLane before) =>
@@ -1084,10 +1097,13 @@ public sealed class JellyfinQueueReturn(
         var playback = (titles.Find(stream) ?? new JellyfinPlayback(stream, WaitingName, 0) { FromPlaylist = true })
             with { Start = start };
         _left.Remove(stream, out FilmLeft? left);
-        // Opened again after a private session: with what it had before that, also when that is nothing. What the viewer has
-        // chosen by hand in the session is still there for the next entries of its queue.
+        // Opened again after a private session: with what it had before that, and what the viewer has chosen by hand since.
         if (left is null && !resume.InPrivate && resume.PutAway is { } away && RowOf(away.Source) == RowOf(stream))
-            left = new(away.Look, away.ByHand);
+        {
+            HandTracks byHand = player.DropSession(away.ByHand);
+            if (away.Look is not null)
+                left = new(away.Look, byHand);
+        }
         bool loads = player.Load(playback, paused, keepPage, left);
         if (left is not null)
             _left[stream] = left; // it may still fail

@@ -86,6 +86,14 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
     /// <summary>The film it holds was watched on elsewhere, and was left like this.</summary>
     internal void LooksLike(FilmLeft left) => (_look, _byHand) = (left.Look, left.ByHand);
 
+    /// <summary>The same, with the film left like this.</summary>
+    internal ParkedLane LeftLike(FilmLeft left)
+    {
+        ParkedLane same = With(queue, Position);
+        same.LooksLike(left);
+        return same;
+    }
+
     /// <summary>The same with a queue of its own, which changes to this one do not reach.</summary>
     internal ParkedLane Copy(double? position)
     {

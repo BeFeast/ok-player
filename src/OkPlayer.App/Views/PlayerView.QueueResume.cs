@@ -212,11 +212,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             _resume.Clear();
     }
 
-    void IQueueReturnPlayer.Resumes(FilmLeft left)
-    {
-        _filmTracks.Resumes(left);
-        _lookAgain = left.Look; // OpenMedia takes it next
-    }
+    HandTracks IQueueReturnPlayer.DropSession(HandTracks? before) => _filmTracks.DropSession(before);
 
     void IQueueReturnPlayer.PlayPage(string page, double position)
     {

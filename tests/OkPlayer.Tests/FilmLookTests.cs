@@ -41,6 +41,67 @@ public sealed class FilmLookTests
         Assert.Empty(new TrackChoice().Among([1], [1]));
     }
 
+    private static readonly MediaTrack[] Two = [new(1), new(2)];
+
+    /// <summary>What was chosen before the private session and after it goes on in the queue. What was chosen in it does so
+    /// until the viewer goes on outside of it.</summary>
+    [Fact]
+    public void Only_what_was_chosen_in_a_private_session_ends_with_it()
+    {
+        _tracks.ChoseAudio(2, Two);
+        _tracks.Private = true;
+        _tracks.ChoseSubtitle(-1, Two);
+        _tracks.ChoseSubtitle(2, Two, second: true);
+        _tracks.Private = false;
+        static (int?, int?, int?) Numbers(HandTracks chosen) => (chosen.Audio?.Number, chosen.Subtitle?.Number, chosen.SecondSubtitle?.Number);
+        Assert.Equal((2, -1, 2), Numbers(_tracks.ByHand));
+        HandTracks before = new(Subtitle: new(1, Two));
+        Assert.Equal((2, null, null), Numbers(_tracks.ByHand.Outside()));
+        Assert.Equal((2, 1, null), Numbers(_tracks.ByHand.Outside(before)));
+        _tracks.ChoseSubtitle(-1, Two);
+        Assert.Equal((2, -1, null), Numbers(_tracks.DropSession(before)));
+        Assert.Equal((2, -1, null), Numbers(_tracks.ByHand));
+    }
+
+    /// <summary>A film that a song has parked in the session. The way back brings it as it was, also after the session. When the
+    /// viewer chooses the film itself, it is opened anew.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_film_parked_in_a_private_session_opens_anew_without_what_was_chosen_in_it(bool anew)
+    {
+        _tracks.ChoseAudio(2, Two);
+        _tracks.Private = true;
+        _tracks.ChoseSubtitle(-1, Two);
+        _tracks.Private = false;
+        var look = new FilmLook { Speed = 1.5, Subtitle = -1, SubtitleDelay = 0.5, OfSession = true };
+        var parked = new ParkedLane(MediaLane.Video, "/a.mkv", null) { Look = look, ByHand = _tracks.ByHand };
+        var open = _tracks.Next(new(1, 1), recorded: true, inQueue: false, parked.Look, parked, anew: anew);
+        Assert.Equal((anew ? null : look, anew ? new TrackChoice(1, 1) : look.OfFilm), (open.Look, open.Choice));
+        Assert.Equal((2, anew ? null : -1), (open.ByHand.Audio!.Number, open.ByHand.Subtitle?.Number));
+
+        // One that was left like this outside of a session keeps it.
+        look = look with { OfSession = false };
+        Assert.Equal(look, _tracks.Next(new(), recorded: false, inQueue: false, look, parked, anew: anew).Look);
+    }
+
+    /// <summary>It was brought back in the session and did not load. Retry has what it was to have, and an open after the
+    /// session does not.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_film_that_did_not_load_in_a_private_session_opens_anew_without_what_it_was_to_have(bool anew)
+    {
+        _tracks.Private = true;
+        _tracks.ChoseSubtitle(-1, Two);
+        var look = new FilmLook { Speed = 1.5, Subtitle = -1, OfSession = true };
+        var parked = new ParkedLane(MediaLane.Video, "/a.mkv", null) { Look = look, ByHand = _tracks.ByHand };
+        _tracks.Opens(_tracks.Next(new(), recorded: false, inQueue: false, parked.Look, parked));
+        _tracks.Private = false;
+        var open = _tracks.Next(new(), recorded: false, inQueue: false, same: true, anew: anew);
+        Assert.Equal((anew ? null : look, anew ? null : -1), (open.Look, open.ByHand.Subtitle?.Number));
+    }
+
     [Fact]
     public void A_launch_comes_before_History_which_may_be_read_late()
     {

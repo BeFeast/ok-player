@@ -409,6 +409,21 @@ public sealed class QueueChangesTests
         Assert.True(since.TookOut(_kept));
     }
 
+    /// <summary>What plays stands in the queue twice, and the viewer clears the rest. The session has taken out what waits,
+    /// which stands between the two.</summary>
+    [Theory]
+    [InlineData(1, "v a", null)]
+    [InlineData(0, "a v", "a")]
+    public void Of_two_entries_of_what_plays_the_one_that_plays_is_left(int plays, string expected, string? before)
+    {
+        Playlist kept = Playlist.Restore(["a", "v", "a", "b"], 1, [], RepeatMode.Off);
+        Playlist live = Playlist.Restore(["a", "a", "b"], plays, [], RepeatMode.Off);
+        var since = new QueueChanges(live, row => row);
+        Assert.True(live.ClearQueue());
+        Playlist changed = since.Onto(kept)!;
+        Assert.Equal((expected, "v", before), (Show(changed), changed.Current, changed.PeekPrev));
+    }
+
     /// <summary>The session took out one of two, and the viewer the other one.</summary>
     [Fact]
     public void Both_entries_of_a_name_go_when_the_viewer_takes_out_the_last_one()

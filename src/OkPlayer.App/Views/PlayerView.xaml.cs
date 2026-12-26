@@ -1760,7 +1760,7 @@ public sealed partial class PlayerView : UserControl
     /// position, no recents). Session-scoped — resets off on restart. Existing recents stay visible.</summary>
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
-        _history.Private = PrivateModeToggle.IsChecked;
+        _history.Private = _filmTracks.Private = PrivateModeToggle.IsChecked;
         MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // first: the lock screen names what plays
         _posters.PrivateChanged();
         _queueReturn.PrivateChanged(_history.Private);
@@ -2797,11 +2797,12 @@ public sealed partial class PlayerView : UserControl
             var before = _history.Get(pathOrUrl);
             bool inQueue = _queueStep
                 || (OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(pathOrUrl) && _playlist?.Contains(pathOrUrl) == true);
+            OkPlayer.Core.ParkedLane? back = _returningAnew ?? _returning;
             OkPlayer.Core.FilmOpen film = _filmTracks.Next(
                 new OkPlayer.Core.TrackChoice(tracks.Audio, tracks.Subtitle).Or(new(before?.AudioId, before?.SubtitleId)),
-                recorded: before is { AudioId: not null } or { SubtitleId: not null }, inQueue, _lookAgain ?? _returning?.Look, _returning,
-                same: OkPlayer.Core.HomeLead.IsSameMedia(pathOrUrl, _currentPath));
-            _lookAgain = null;
+                recorded: before is { AudioId: not null } or { SubtitleId: not null }, inQueue, _lookAgain ?? back?.Look, back,
+                same: OkPlayer.Core.HomeLead.IsSameMedia(pathOrUrl, _currentPath),
+                anew: !_history.Private && (_returning is null ? !inQueue : _returningAnew is not null));
             OkPlayer.Core.FilmLook? look = film.Look;
             App.Karaoke.Leave();   // before the engine is told
             _opens.Begin();        // from here on, events of the outgoing file that still wait are stale

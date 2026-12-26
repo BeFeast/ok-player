@@ -12,6 +12,7 @@ public sealed partial class PlayerView
 {
     private readonly MediaLanes _lanes = new();
     private ParkedLane? _returning; // OpenMedia is bringing it back
+    private ParkedLane? _returningAnew; // the same as it opens then, when the viewer chose it outside of a private session
     private int _parkedChosenAt; // QueueResume.PrivateSwitches when the viewer chose what was on its way back
 
     /// <summary>The queue in front as it is left. Null when nothing is open, or when it has played to its end: the last
@@ -53,7 +54,7 @@ public sealed partial class PlayerView
             Guest = _queueResume.Guest,
             Private = _history.IsFromPrivate(path),
             Reached = _history.IsReached(path),
-            Look = LookNow(),
+            Look = LookNow() is { } look ? look with { OfSession = _history.Private || _history.IsFromPrivate(path) } : null,
         };
     }
 
@@ -159,9 +160,9 @@ public sealed partial class PlayerView
         bool paused = Vm.IsPaused;
         if (parked.Paused)
             Vm.Pause(); // the engine takes commands in order: before the file is there, so that it never starts
-        _returning = parked;
+        (_returning, _returningAnew) = (parked, chosen && !across && !_history.Private ? _queueReturn.AsBefore(parked) : null);
         try { OpenMedia(source, fromStart: parked.Position is not null); }
-        finally { _returning = null; }
+        finally { (_returning, _returningAnew) = (null, null); }
         if (_lanes.Parked == parked)
         {
             if (!paused)

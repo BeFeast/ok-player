@@ -1444,6 +1444,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     private void Private(bool on)
     {
         _app.Private = on;
+        if (_player.Tracks is { } tracks)
+            tracks.Private = on;
         _return.PrivateChanged(on);
     }
 
@@ -2215,7 +2217,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _return.Open(player.Queue!.Items[0]);
         await SettledAsync();
         Assert.True(player.Active);
-        Assert.Equal((look, (HandTracks?)null), (player.LoadedWith!.Look, player.LoadedWith.ByHand));
+        Assert.Equal(looked ? new FilmLeft(look, new()) : null, player.LoadedWith);
         if (looked)
             player.Left = player.Left! with { Look = look }; // with its delay, as the engine has it
         player.Closes();
@@ -2250,6 +2252,127 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _history.Opened(File, byViewer: false);
         _history.Record(File, 100, 600, subtitleId: _player.LoadTracks(null));
         Assert.Equal(1, _history.Get(File)!.SubtitleId);
+    }
+
+    /// <summary>What plays was chosen in the session, and tracks in it. After the session the viewer chooses it once more, and its
+    /// queue goes on.</summary>
+    [Theory]
+    [InlineData(false)] // the folder of a file
+    [InlineData(true)] // the video that waited, with its queue
+    public void Tracks_chosen_in_the_session_end_when_the_viewer_goes_on_outside_of_it(bool waited)
+    {
+        var tracks = _player.Tracks = new FilmTracks();
+        StartInAVideo();
+        Playlist queue = _player.Queue!;
+        if (!waited)
+            _player.Closes();
+        Private(true);
+        if (waited)
+        {
+            _player.Opens(Page, queue);
+        }
+        else
+        {
+            queue = new Playlist(["/films/one.mkv", File], "/films/one.mkv", sort: false) { OfFolder = true };
+            _player.Opens("/films/one.mkv", queue);
+            _return.QueueOpened(MediaLane.Video);
+        }
+        _player.LoadTracks(null);
+        tracks.ChoseAudio(1, [new(1)]);
+        tracks.ChoseSubtitle(-1, [new(1), new(2)]);
+        Private(false);
+        tracks.ChoseSubtitle(2, [new(1), new(2)], second: true); // since then
+        Assert.True(_return.ChosenAnew(MediaLane.Video));
+        Assert.Equal((null, null, 2), (tracks.ByHand.Audio?.Number, tracks.ByHand.Subtitle?.Number, tracks.ByHand.SecondSubtitle?.Number));
+        _player.Opens(File, queue);
+        _history.Opened(File, byViewer: false);
+        _history.Record(File, 100, 600, subtitleId: _player.LoadTracks(null));
+        Assert.Equal(1, _history.Get(File)!.SubtitleId);
+    }
+
+    /// <summary>What the viewer chooses after the session goes on over what waited before it.</summary>
+    [Fact]
+    public void A_track_chosen_after_the_session_goes_on_over_the_video_that_waited()
+    {
+        var tracks = _player.Tracks = new FilmTracks();
+        StartInAVideo();
+        Playlist queue = _player.Queue!;
+        Private(true);
+        _player.Opens(File, queue);
+        _player.LoadTracks(null);
+        Private(false);
+        tracks.ChoseSubtitle(-1, [new(1), new(2)]);
+        Assert.False(_return.PlaysPage(Page, inQueue: true));
+        _player.Opens(Page, queue);
+        Assert.Equal(-1, _player.LoadTracks(null));
+    }
+
+    /// <summary>The same with a Jellyfin film.</summary>
+    [Fact]
+    public Task A_track_chosen_after_the_session_goes_on_over_the_film_that_waited() => Ui.RunAsync(async () =>
+    {
+        var tracks = _player.Tracks = new FilmTracks();
+        SaveSignIn();
+        var waiting = _core.Take([_film, File], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, _film, false);
+        _return.CameBack(waiting);
+        await SettledAsync();
+        _player.Left = null;
+        SetPrivate(true);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+        _player.Opens(File, _player.Queue!);
+        _player.LoadTracks(null);
+        SetPrivate(false);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+        tracks.ChoseSubtitle(-1, [new(1), new(2)]);
+        _player.Choice++;
+        _return.Open(_player.Queue!.Items[0]);
+        await SettledAsync();
+        Assert.True(_player.Active);
+        Assert.Equal(-1, _player.Left!.Look!.Subtitle);
+    });
+
+    /// <summary>The video that waited was parked under a song in the session, and the viewer chooses it after that.</summary>
+    [Fact]
+    public void A_film_that_is_chosen_after_the_session_is_as_it_was_before_it()
+    {
+        StartInAVideo();
+        Private(true);
+        _return.Open(Page);
+        _return.Plays(300, 600);
+        var look = new FilmLook { Speed = 1.5, OfSession = true };
+        var parked = new ParkedLane(MediaLane.Video, Page, _player.Queue) { Position = 300, Look = look, ByHand = new(new HandTrack(2, [])), Guest = true };
+        Assert.Same(parked, _return.AsBefore(parked)); // it is of the session still
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        (_player.Parked, _player.ParkedQueue) = (parked, parked.Queue);
+        Resume.QueueOpened(privateSession: true);
+        Private(false);
+        Assert.NotNull(Resume.PutAway);
+        ParkedLane anew = _return.AsBefore(parked);
+        Assert.Equal((null, null), (anew.Look, anew.ByHand));
+        Assert.Equal((parked.Source, parked.Position, true), (anew.Source, anew.Position, anew.Guest));
+    }
+
+    /// <summary>The viewer opens it by its card, and that ends the wait for the first answer.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void The_video_that_waited_brings_its_queue_also_while_YouTube_has_not_answered(bool fromStart)
+    {
+        StartInAVideo();
+        Private(true);
+        _return.Open(Page);
+        Private(false);
+        Assert.NotNull(Resume.PutAway);
+        Assert.True(_return.PlaysPage(Page, fromStart));
+        Assert.Null(Resume.PutAway);
+        Assert.Equal([Page, File], _player.Queue!.Items);
+        Assert.Equal((Page, fromStart ? 0 : Left), (_player.Loads[^1].Stream, _player.Loads[^1].Start));
+        Assert.True(_core.OnDisk); // it may still fail
+        _return.Plays(5, 600);
+        Assert.False(Resume.Guest);
     }
 
     /// <summary>Another title of the queue plays between two sessions, with what was chosen in the first one.</summary>
@@ -2789,7 +2912,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             return true;
         }
 
-        public void Resumes(FilmLeft left) => Tracks?.Resumes(left);
+        public HandTracks DropSession(HandTracks? before) => Tracks?.DropSession(before) ?? new();
 
         public void PlayPage(string page, double position)
         {
