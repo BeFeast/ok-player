@@ -435,6 +435,7 @@ fn relaunch_a_queue_that_nobody_has_seen_outlives_a_quit_after_a_private_session
             .start_silent_read(unshown);
         if fails {
             drop(read);
+            session.shared.signal.notify(); // as the worker does when it ends
             assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
         } else {
             session.dispatch(&private(true));

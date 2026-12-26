@@ -1343,7 +1343,12 @@ mod tests {
                 }
                 HELD.set(false);
                 let empty = Playlist::default();
-                side.quit(&idle(&empty), WAIT);
+                // A quit in a private session writes nothing and forgets nothing.
+                let front = FrontQueue {
+                    private_session: released_late,
+                    ..idle(&empty)
+                };
+                side.quit(&front, WAIT);
                 let expected: &[&str] = if stays { &["one.mkv", "two.mkv"] } else { &[] };
                 assert_eq!(shelf.next(), expected, "{what}, {released_late}");
             }
