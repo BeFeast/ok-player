@@ -7659,6 +7659,98 @@ Scenario 'first-cover' {
   }
 }
 
+# The pictures of History and Home as the player makes them itself: of ordinary films, of files that cannot be played, and of
+# very short ones. A bad file gets none, and holds up none of the others.
+Scenario 'made-pictures' {
+  $folder = New-Item -ItemType Directory -Force (Join-Path $Media 'Pictures to make')
+  $ffmpeg = Join-Path (Split-Path $App) 'ffmpeg.exe'
+  $make = { param([string]$Name, [string]$Length, [string[]]$More)
+    & $ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=1280x720:rate=25' -t $Length '-c:v' libx264 -preset ultrafast -pix_fmt yuv420p @More (Join-Path $folder $Name)
+    if ($LASTEXITCODE) { throw "$Name was not made." } }
+  & $make 'Plain one.mkv' 60; & $make 'Plain two.mp4' 60; & $make 'Plain three.mkv' 60
+  & $make 'Half a second.mkv' 0.5; & $make 'One frame.mp4' 0.04; & $make 'Two seconds.mkv' 2
+  $random = [byte[]]::new(300000); [Random]::new(7).NextBytes($random)
+  [IO.File]::WriteAllBytes((Join-Path $folder 'Broken noise.mkv'), $random)
+  [IO.File]::WriteAllBytes((Join-Path $folder 'Broken empty.mkv'), [byte[]]::new(0))
+  $whole = [IO.File]::ReadAllBytes((Join-Path $folder 'Plain two.mp4')) # its index is at the end
+  $half = [byte[]]::new([int]($whole.Length / 2)); [Array]::Copy($whole, $half, $half.Length)
+  [IO.File]::WriteAllBytes((Join-Path $folder 'Broken cut.mp4'), $half)
+  $good = 'Plain one.mkv', 'Half a second.mkv', 'Plain two.mp4', 'One frame.mp4', 'Two seconds.mkv', 'Plain three.mkv'
+  $bad = 'Broken noise.mkv', 'Broken empty.mkv', 'Broken cut.mp4'
+  $order = 'Broken noise.mkv', 'Plain one.mkv', 'Broken empty.mkv', 'Half a second.mkv', 'Broken cut.mp4', 'Plain two.mp4', 'One frame.mp4', 'Two seconds.mkv', 'Plain three.mkv'
+  $begin = { param([bool]$Known) # whether the length is in History, as for a film that has played
+    New-Profile -NoHistory
+    $history = [ordered]@{}; $n = 0
+    foreach ($name in $order) {
+      $n++
+      $history[(Join-Path $folder $name)] = [ordered]@{ Position = 0; Duration = ($Known ? ($name -match 'Half' ? 0.5 : $name -match 'One frame' ? 0.04 : $name -match 'Two sec' ? 2 : 60) : 0)
+        Finished = $false; LastOpenedUtc = [DateTime]::UtcNow.AddMinutes(-$n).ToString('o'); Title = [IO.Path]::GetFileNameWithoutExtension($name); Bookmarks = @(); UserChapters = @() }
+    }
+    $history | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'history.json')
+  }
+  $lookFor = { param([Diagnostics.Stopwatch]$Clock, [string[]]$Wanted) # when each has its picture
+    $when = [ordered]@{}
+    while ($Clock.Elapsed.TotalSeconds -lt 75 -and $when.Count -lt $Wanted.Count) {
+      try { $now = Read-History } catch { $now = $null } # it is being written
+      if ($now) {
+        foreach ($name in $Wanted) {
+          $entry = $now[(Join-Path $folder $name)]
+          if (-not $when.Contains($name) -and $entry -and $entry['PosterPath'] -and (Test-Path $entry['PosterPath'])) { $when[$name] = $Clock.Elapsed.TotalSeconds }
+        }
+      }
+      Start-Sleep -Milliseconds 200
+    }
+    Write-Line "  pictures: $(@($when.Keys | ForEach-Object { '{0} {1:n1} s' -f $_, $when[$_] }) -join ', ')"
+    $when
+  }
+  foreach ($known in $true, $false) {
+    $which = $known ? 'the length is known' : 'the length is not known'
+    Step "every good film has its picture on History, $which" {
+      & $begin $known
+      Start-Player
+      Set-Size $MainWindow 1440 900
+      $clock = [Diagnostics.Stopwatch]::StartNew()
+      Press (Find 'History' 'Button' $MainWindow)
+      $when = & $lookFor $clock $good
+      Start-Sleep -Seconds 2
+      Press (Find 'Show as list' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+      Save-Picture "History as a list, $which" $MainWindow
+      Press (Find 'Show as grid' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+      Save-Picture "History as a grid, $which" $MainWindow
+      $late = @($good | Where-Object { -not $when.Contains($_) })
+      Assert (-not $late) "No picture within 75 s: $($late -join ', ')."
+    }
+    Step "a file that cannot be played has none, $which" {
+      $now = Read-History
+      foreach ($name in $bad) {
+        $poster = $now[(Join-Path $folder $name)]['PosterPath']
+        Write-Line "  ${name}: '$($poster ? (Split-Path $poster -Leaf) : '')'"
+        Assert (-not $poster -or -not (Test-Path $poster)) "$name has a picture."
+      }
+    }
+    Step "Home shows them, also after the next start, $which" {
+      Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Seconds 1
+      Save-Picture "Home, $which" $MainWindow
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1440 900
+      Start-Sleep -Seconds 2
+      Save-Picture "Home after the next start, $which" $MainWindow
+    }
+    Step "every good film on Home has its picture when Home is seen first, $which" {
+      & $begin $known
+      Start-Player
+      $first = $order[0..4] | Where-Object { $_ -in $good } # the large card and the four after it
+      $when = & $lookFor ([Diagnostics.Stopwatch]::StartNew()) $first
+      Set-Size $MainWindow 1440 900
+      Start-Sleep -Seconds 1
+      Save-Picture "Home seen first, $which" $MainWindow
+      $late = @($first | Where-Object { -not $when.Contains($_) })
+      Assert (-not $late) "No picture within 75 s: $($late -join ', ')."
+    }
+  }
+}
+
 Scenario 'closing' { Test-Closings 'a plain close' { } { } }
 
 # The browser of the sign-in window holds its profile a moment longer than the window lives. The page of Google is not
