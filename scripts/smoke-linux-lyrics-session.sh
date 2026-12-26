@@ -113,12 +113,14 @@ play() {
 }
 
 # Whether the highlight went through three lines in a row: each about as long after the one before as
-# in the sheet, and none more than 5 s behind the sound. Says how late the third was, in ms.
+# in the sheet, and none more than 5 s behind the sound. Nor ahead of it: the sound cannot be further
+# than the time since the player was started, which a busy machine only makes longer. Says how late the
+# third was, in ms.
 walks() {
-  python3 - "$1" "$OUT_DIR/music/Synced.lrc" <<'PY'
+  python3 - "$1" "$OUT_DIR/music/Synced.lrc" "$launched_at" <<'PY'
 import sys
 sheet = [round(1000 * (60 * int(line[1:3]) + float(line[4:9]))) for line in open(sys.argv[2])]
-start, walked = None, []
+launched, start, walked = int(sys.argv[3]), None, []
 for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     at, _, said = line.strip().partition(" ")
     if said.startswith("interaction: load-step=playing") and start is None:
@@ -132,6 +134,8 @@ def follows(a, b):
 
 
 for a, b, c in zip(walked, walked[1:], walked[2:]):
+    if c[0] - launched < sheet[c[1]]:
+        continue
     if start is not None and follows(a, b) and follows(b, c) and c[0] - start - sheet[c[1]] <= 5000:
         print(f"line_behind_sound_ms={c[0] - start - sheet[c[1]]}")
         raise SystemExit(0)
@@ -141,6 +145,7 @@ PY
 
 play_file() {
   local name="$1" file="$2" needle="$3"
+  launched_at="$(smoke_now_ms)"
   "$BINARY" "$file" >"$OUT_DIR/$name.log" 2>&1 &
   app_pid=$!
   smoke_stamp "$app_pid" "$OUT_DIR/$name.log" 'interaction: l' "$OUT_DIR/$name.times"
