@@ -2307,7 +2307,9 @@ Scenario 'library' {
     }
     Find 'Clip 2*' 'Text' $MainWindow -Seconds 15 | Out-Null
     Save-Picture 'Enter on a video' $MainWindow
-    Close-Media # the steps after this one need Home
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'X' # it is closed: the steps after this one need Home
+    Find 'Pick up where you left off*' 'Text' $MainWindow | Out-Null
     [Desk]::SetForegroundWindow($window) | Out-Null
   }
   Step 'a dead link says why it does not open' {
@@ -6553,23 +6555,26 @@ Scenario 'silent-disk-session' {
       Start-OnSilentDisk
       Set-Size $MainWindow 1280 800
       Switch-PrivateTo $true
-      $then = $Asked.Elapsed.TotalSeconds
+      Assert-StillSilent $Asked.Elapsed.TotalSeconds # from here on nobody asks for the queue any more
       Assert (& $documents) 'The document went with the start of the session.'
       Open-InPlayer @($film) 'Hidden Harbor'
       Save-Picture 'the film in the private session' $MainWindow
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Get-PlayingTime | Out-Null # the bars are shown for it
+      Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
       $music = Open-Other 'Music'
       Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
       (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
       Press (Find 'Play First Light' 'Button' $music)
       Start-Sleep -Seconds 3
       Close-Window $music
-      Switch-PrivateTo $false -Playing
-      Assert-StillSilent $then
+      $onHome = Test-Shown 'Pick up where you left off*' 'Text' $MainWindow
+      Switch-PrivateTo $false -Playing:(-not $onHome)
       Write-Line "  after the session, on disk: '$(& $documents)'"
       Assert (& $documents) 'The document went with the end of the session.'
       [Desk]::SetForegroundWindow($MainWindow) | Out-Null
       [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300
-      Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+      if (-not $onHome) { Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700 }
       Save-Picture 'the song over the film' $MainWindow
       Press (Find-Id 'ParkedButton' $MainWindow)
       Find 'Hidden Harbor*' 'Text' $MainWindow -Seconds 15 | Out-Null
