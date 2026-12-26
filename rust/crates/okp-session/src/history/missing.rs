@@ -206,9 +206,10 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::WAIT_LIMIT;
 
     fn wait_until(what: &str, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + WAIT_LIMIT;
         while !done() {
             assert!(Instant::now() < deadline, "{what}");
             thread::sleep(Duration::from_millis(2));
@@ -239,14 +240,16 @@ mod tests {
 
     static RELEASED: AtomicBool = AtomicBool::new(false);
     static LOOKS: AtomicUsize = AtomicUsize::new(0);
+    static ANSWERS: AtomicUsize = AtomicUsize::new(0);
 
     /// A disk that does not answer until it is released.
     fn sleeping_disk(_: &str) -> Option<Verdict> {
         LOOKS.fetch_add(1, Ordering::AcqRel);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + WAIT_LIMIT;
         while !RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(2));
         }
+        ANSWERS.fetch_add(1, Ordering::AcqRel);
         Some(Verdict::Gone)
     }
 
@@ -261,20 +264,26 @@ mod tests {
         assert_eq!(files.last(&key), None);
         assert!(files.is_available(&key), "nobody has said otherwise");
         assert!(!files.take_changed(asked));
-        assert!(asked.elapsed() < Duration::from_millis(500));
         assert_eq!(files.confirm(vec![key.clone()]), None);
+        assert_eq!(ANSWERS.load(Ordering::Acquire), 0, "the disk still hangs");
+        wait_until("both looks began", || LOOKS.load(Ordering::Acquire) == 2);
 
         // Asking again and again piles up neither questions nor threads.
         let again = Instant::now();
-        for _ in 0..200 {
+        let rounds = (0..200).map(|_| {
+            let round = Instant::now();
             files.request([key.clone(), "/other.mkv".to_owned()]);
             assert_eq!(files.confirm(vec![key.clone()]), None);
-        }
-        assert!(again.elapsed() < Duration::from_millis(500));
+            round.elapsed()
+        });
+        // A busy host holds up some of them, and a wait that is built in all of them.
+        let fastest = rounds.min().expect("a round");
+        assert!(fastest < Duration::from_millis(100), "{fastest:?}");
+        assert_eq!(ANSWERS.load(Ordering::Acquire), 0, "the disk still hangs");
         assert_eq!(LOOKS.load(Ordering::Acquire), 2, "one check, one last look");
 
         RELEASED.store(true, Ordering::Release);
-        assert!(files.questions.settle(Duration::from_secs(10)));
+        assert!(files.questions.settle(WAIT_LIMIT));
         wait_until("the last look never ended", || {
             !files.confirming.load(Ordering::Acquire)
         });
@@ -283,7 +292,13 @@ mod tests {
         assert!(!files.take_changed(again + HOUR), "said once");
         let looks = LOOKS.load(Ordering::Acquire);
         assert_eq!(looks, 5, "each file is looked at once more, not 200 times");
-        assert_eq!(files.confirm(vec![key.clone()]), Some(vec![key]));
+        // The limit of one is short for a thread that has yet to begin.
+        wait_until("a disk that answers is heard", || {
+            files.confirm(vec![key.clone()]).is_some_and(|gone| {
+                assert_eq!(gone, [key.as_str()]);
+                true
+            })
+        });
     }
 
     #[test]

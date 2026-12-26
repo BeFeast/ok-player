@@ -35,6 +35,16 @@ fn fixture(root: &Path) -> ResumeQueue {
     }
 }
 
+/// An open of one file adds the others of its folder, whenever they have been read. A test that is
+/// about the open alone leaves only that file there.
+fn leave_only(queue: &ResumeQueue, index: usize) {
+    for (at, entry) in queue.entries.iter().enumerate() {
+        if at != index {
+            fs::remove_file(entry.local_path().unwrap()).unwrap();
+        }
+    }
+}
+
 fn open_queue(session: &Session, engine: &FakeState, queue: &ResumeQueue) {
     let result = session.dispatch(&Command::Playlist {
         action: PlaylistAction::OpenSaved {
@@ -809,6 +819,9 @@ fn relaunch_a_quit_after_retry_of_the_restored_film_keeps_the_queue_and_its_plac
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut queue = fixture(dir.path());
+        if rows == 1 {
+            leave_only(&queue, 0);
+        }
         queue.entries.truncate(rows);
         queue.index = rows - 1;
         if twice {
@@ -855,6 +868,9 @@ fn retry_of_a_local_file_keeps_up_next_only_as_a_jump() {
         });
         engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
         assert!(wait_for(|| session.snapshot().status == Status::Ended));
+        if !jumps {
+            leave_only(&queue, 3);
+        }
         let result = session.dispatch(&if jumps {
             Command::Playlist {
                 action: PlaylistAction::Jump { index: 3 },
