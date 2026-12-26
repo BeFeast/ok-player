@@ -118,6 +118,8 @@ final class LocalPreview {
     @ObservationIgnored fileprivate var fingerprint: String?
     @ObservationIgnored fileprivate var users = 0
     @ObservationIgnored fileprivate var task: Task<Void, Never>?
+    /// Waits to ask a server again whose disks did not answer in time.
+    @ObservationIgnored fileprivate var again: Task<Void, Never>?
 
     fileprivate var mounted: (key: String, image: CGImage)? {
         guard let fingerprint, let image else { return nil }
@@ -126,13 +128,17 @@ final class LocalPreview {
 
     fileprivate func reset() {
         task?.cancel()
+        again?.cancel()
         task = nil
         fingerprint = nil
         image = nil
         failed = false
     }
 
-    deinit { task?.cancel() }
+    deinit {
+        task?.cancel()
+        again?.cancel()
+    }
 }
 
 @Observable
@@ -188,6 +194,8 @@ final class LocalCatalog {
     // Library owns its poster references independently of History.
     private let posters: HistoryPosters
     private(set) var previews: [String: LocalPreview] = [:]
+    /// A film from a network volume opens or plays, and pictures from there wait for it.
+    var picturesWait = false
     @ObservationIgnored var loadPreview: @MainActor (String, Double, Bool) async -> CGImage?
     var affectedFolders: [LocalCatalogFolder] { folders.filter { !$0.available || $0.partial == true } }
 
@@ -202,7 +210,7 @@ final class LocalCatalog {
         let access = LocalCatalogAccess(directory: configDirectory)
         let directory = cacheDirectory?.appendingPathComponent("local-posters-v1", isDirectory: true)
         self.init(send: access.send, browse: access.browse, settle: access.settle, privacyChanged: access.setPrivate,
-                  posters: HistoryPosters(directory: directory, diskLimit: 256, sharing: history))
+                  posters: HistoryPosters(directory: directory, sharing: history))
     }
 
     init(send: @escaping Send,
@@ -256,6 +264,9 @@ final class LocalCatalog {
         if !privateSession { load(item.path, preview, retry: false) }
     }
 
+    /// A picture that can be hours away is not shown as one that loads.
+    func waitsForFilm(_ item: LocalCatalogItem) -> Bool { picturesWait && posters.isOnNetwork(item.path) }
+
     func hidePreview(_ item: LocalCatalogItem) {
         guard let preview = previews[item.path] else { return }
         preview.users -= 1
@@ -289,6 +300,7 @@ final class LocalCatalog {
     }
 
     private func load(_ path: String, _ preview: LocalPreview, retry: Bool) {
+        preview.again?.cancel()
         // Asking a lost server for a frame would hold up every other preview.
         if items.contains(where: { $0.path == path && $0.isOffline }) {
             preview.failed = preview.image == nil
@@ -297,7 +309,7 @@ final class LocalCatalog {
         }
         let duration = marks[path]?.duration ?? 0
         preview.failed = false
-        preview.task = Task { @MainActor [weak preview, posters, loadPreview] in
+        preview.task = Task { @MainActor [weak self, weak preview, posters, loadPreview] in
             guard !Task.isCancelled else { return }
             let cached = await posters.cachedPreview(path: path, mounted: preview?.mounted)
             guard !Task.isCancelled else { return }
@@ -314,6 +326,12 @@ final class LocalCatalog {
             preview.image = image
             preview.failed = image == nil
             preview.task = nil
+            guard image == nil, let next = posters.nextTry(path) else { return }
+            preview.again = Task { @MainActor [weak self, weak preview] in
+                guard (try? await Task.sleep(for: .seconds(max(0.1, next.timeIntervalSinceNow)))) != nil,
+                      let self, let preview else { return }
+                load(path, preview, retry: false)
+            }
         }
     }
 
