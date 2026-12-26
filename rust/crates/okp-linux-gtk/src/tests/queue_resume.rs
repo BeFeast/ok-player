@@ -3907,9 +3907,13 @@ fn a_restored_row_waits_for_play_again_after_a_double_click() {
             run.plays_on(false);
             let waits = || run.state.borrow().history.awaiting_play();
             assert!(waits());
-            if held {
-                run.state.borrow_mut().history.holds_for_play();
+            // The queue of the last start waits in a pause of the player. Other rows wait in one that
+            // is not.
+            assert!(run.state.borrow().history.is_held());
+            if !held {
+                run.state.borrow_mut().history.release_hold();
             }
+            assert!(waits());
 
             let window = gtk::ApplicationWindow::builder().build();
             let picture = gtk::DrawingArea::new();
