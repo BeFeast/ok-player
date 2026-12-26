@@ -1961,6 +1961,7 @@ mod tests {
         #[cfg(not(unix))]
         let dead_pid = 999_999_u32;
 
+        #[cfg_attr(not(unix), expect(unused_mut))]
         let mut entries = vec![
             SaveStagingRecord {
                 staging_path: orphan_copy.clone(),
