@@ -3,15 +3,19 @@
 
 A test that never ended once filled the disk of such a Mac with its memory. macOS only.
 
-    scripts/guarded-test.py [--seconds 300] [--memory-mb 2048] [--start-free 20] [--stop-free 12] [--log FILE] -- COMMAND...
+    scripts/guarded-test.py [--seconds 300] [--memory-mb 2048] [--start-free 20] [--stop-free 12] [--log FILE]
+                            [--windows] -- COMMAND...
 
 The command gets a session of its own. All of it is ended when it takes too long, when it uses more
 memory than allowed, all its programs but the compilers together, with what macOS has compressed
 or swapped out, or when the disk runs low. Afterwards nothing of it may be left. It also ends when this
-script itself is killed. Exit codes: that of the command, 96 not started, 97 something is left,
+script itself is killed.
+
+`swift test` is not started when one of the chosen tests shows a window, unless --windows allows it:
+somebody may be at this Mac. That is told from the sources of the tests alone. Exit codes: that of the command, 96 not started, 97 something is left,
 99 stopped.
 """
-import argparse, ctypes, os, signal, subprocess, sys, time, uuid
+import argparse, ctypes, os, pathlib, re, signal, subprocess, sys, time, uuid
 
 POLL = 0.2
 # Compilers and linkers. They may need more memory than a test, and do not count.
@@ -96,6 +100,62 @@ class Family:
         return first, left
 
 
+SHOWS = re.compile(r'\b(orderFront|orderFrontRegardless|makeKeyAndOrderFront|showWindow)\b')
+FUNCTION = re.compile(r'^    (?!\s)[^\n]*?\bfunc (\w+)|^    (?:override )?init\b', re.M)
+TYPE = re.compile(r'^(?:[\w@()]+ )*(?:class|extension|struct|enum|actor|protocol) (\w+)[^\n]*', re.M)
+
+
+def tests_with_windows(folder):
+    """`Target.Class/test` for each test in `folder` that shows a window itself, through another
+    function of its file or before each test. In doubt a test counts."""
+    found = []
+    for file in sorted(pathlib.Path(folder).rglob('*.swift')):
+        text = file.read_text(errors='replace')
+        if not SHOWS.search(text):
+            continue
+        functions, elsewhere = [], ''  # (type, name, body)
+        types = list(TYPE.finditer(text))
+        elsewhere += text[:types[0].start()] if types else text
+        for this, after in zip(types, [*types[1:], None]):
+            part = text[this.start():after.start() if after else len(text)]
+            starts = list(FUNCTION.finditer(part))
+            elsewhere += part[:starts[0].start()] if starts else part
+            for start, end in zip(starts, [*starts[1:], None]):
+                functions.append((this[1], start[1] or 'init', part[start.start():end.start() if end else len(part)]))
+        every = bool(SHOWS.search(elsewhere))
+        shows = {name for _, name, body in functions if SHOWS.search(body)}
+        while True:
+            calls = re.compile(r'\b(' + '|'.join(map(re.escape, shows)) + r')\b') if shows else re.compile(r'(?!)')
+            more = {name for _, name, body in functions
+                    if name not in shows and not name.startswith('test') and calls.search(body)}
+            if not more:
+                break
+            shows |= more
+        every = every or bool(shows & {'setUp', 'setUpWithError', 'tearDown', 'tearDownWithError', 'init'})
+        target = file.relative_to(folder).parts[0]
+        found += [f'{target}.{kind}/{name}' for kind, name, body in functions
+                  if name.startswith('test') and (every or name in shows or calls.search(body))]
+    return found
+
+
+def windows_of(command):
+    """The tests with windows that this `swift test` would run."""
+    if 'test' not in command or os.path.basename(command[0]) != 'swift' or 'list' in command:
+        return []
+    package, chosen, left_out = '.', [], []
+    words = iter(command)
+    for word in words:
+        name, _, value = word.partition('=')
+        if name in ('--package-path', '--filter', '--skip'):
+            value = value or next(words, '')
+            if name == '--package-path':
+                package = value
+            else:
+                (chosen if name == '--filter' else left_out).append(re.compile(value))
+    return [test for test in tests_with_windows(os.path.join(package, 'Tests'))
+            if (not chosen or any(one.search(test) for one in chosen)) and not any(one.search(test) for one in left_out)]
+
+
 def names(programs):
     return ', '.join(f'{name} {pid}' for pid, name in sorted(programs.items()))
 
@@ -150,12 +210,19 @@ def main():
     parser.add_argument('--start-free', type=float, default=20)
     parser.add_argument('--stop-free', type=float, default=12)
     parser.add_argument('--log')
+    parser.add_argument('--windows', action='store_true')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     options = parser.parse_args()
     if options.command[:1] == ['--']:
         options.command = options.command[1:]
     if not options.command:
         parser.error('no command')
+    shown = [] if options.windows else windows_of(options.command)
+    if shown:
+        print(f'GUARD: not started, {len(shown)} of the tests show a window on this Mac: {", ".join(shown[:8])}'
+              f'{", ..." if len(shown) > 8 else ""}. Leave them out with --skip, or allow them with --windows.',
+              file=sys.stderr)
+        return 96
     if free_gib() < options.start_free:
         print(f'GUARD: not started, {free_gib():.1f} GiB free, {options.start_free} needed', file=sys.stderr)
         return 96
