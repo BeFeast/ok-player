@@ -6532,6 +6532,36 @@ Scenario 'silent-disk-clear' {
     Assert (-not $there) 'The document outlived Clear.'
   }
 }
+Scenario 'silent-disk-trash' {
+  if (-not $StandIn) { Skip 'a queue whose disk is silent, and Move to Trash' $NoStandIn; return }
+  . Use-SavedQueue
+  Connect-SilentDrive
+  '#EXTM3U', (Get-FilmPath $Films[1]), (Get-FilmPath $Films[2]), (Get-FilmPath $Films[3]) | Set-Content $list
+  Step 'while the disk is silent, a later film of the queue is moved to the Trash: the queue comes back without it' {
+    Start-OnSilentDisk
+    Press (Find 'History' 'Button' $MainWindow)
+    $more = Find "More, $($Films[3])" 'Button' $MainWindow
+    $more.SetFocus()
+    Press $more
+    Press (Find 'Move to Trash…' 'MenuItem')
+    Press (Find 'Move to Trash' 'Button')
+    Find 'Moved to Trash and removed from history' 'Text' | Out-Null
+    Assert (-not (Test-Path (Get-FilmPath $Films[3]))) 'The film is still in its folder.'
+    Stop-Player
+    $then = $Asked.Elapsed.TotalSeconds; $there = & $documents
+    Write-Line "  on disk: '$there'"
+    Assert-StillSilent $then
+    Assert $there 'The document is gone.'
+    # The disk is back. The rest of the document stays as the player has left it.
+    $content = Get-Content $Document -Raw | ConvertFrom-Json -AsHashtable
+    Write-Line "  rows on disk: $(($content.paths | ForEach-Object { Split-Path $_ -Leaf }) -join ' / ')"
+    $content.paths[$content.index] = Get-FilmPath $Films[1]
+    $content | ConvertTo-Json -Depth 8 -Compress | Set-Content $Document -NoNewline
+    $script:Left.Rows = "$($Films[1]) / $($Films[2])"
+    Start-Player
+    & $assertBack 'the start with the disk back'
+  }
+}
 
 Scenario 'tracks-after-restart' {
   if (-not $StandIn) { Skip 'the tracks of the next episode after a restart' $NoStandIn; return }
