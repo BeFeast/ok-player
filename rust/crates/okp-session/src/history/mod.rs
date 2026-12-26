@@ -349,8 +349,13 @@ impl SessionHistory {
     }
 
     /// True once after a background check found a file gone or back.
-    pub(crate) fn take_missing_changed(&mut self) -> bool {
-        self.store.take_file_answers() | self.missing.take_changed()
+    pub(crate) fn take_missing_changed(&mut self, now: Instant) -> bool {
+        self.store.take_file_answers() | self.missing.take_changed(now)
+    }
+
+    /// When the next change of that kind can be told, if one waits.
+    pub(crate) fn next_missing_report(&self) -> Option<Instant> {
+        self.missing.next_report()
     }
 
     /// Only check this profile's saved copies when History itself couldn't
@@ -859,7 +864,7 @@ impl SessionHistory {
         };
         if loaded && !current.loaded {
             current.loaded = true;
-            self.missing.plays(&current.source.history_key());
+            self.missing.is_there(&current.source.history_key());
             current.last_saved = now;
             followed.apply = current.file_choices.take();
             // Restore tracks and geometry immediately. Even a late EOF must
@@ -1433,6 +1438,9 @@ impl SessionHistory {
                 let moved = self.store.relocate_with(&from, &to, active, |document| {
                     writer.map_or(Ok(()), |writer| writer.write_now(document))
                 });
+                if matches!(moved, Ok(true)) {
+                    self.missing.is_there(&to.history_key());
+                }
                 self.saved_edit(moved, queue)
             }
             HistoryAction::RemoveMissing { sources } => {

@@ -16,11 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use okp_core::playlist::PlaylistItem;
 
-use super::disk::DiskQuestions;
+use super::disk::{DiskQuestions, News};
 use super::writer::Waker;
 
 /// How long a clean-up waits for the last look at the files it is about to forget.
@@ -44,7 +44,7 @@ pub(super) struct MissingFiles {
     known: Mutex<HashMap<String, Verdict>>,
     /// A last look before a clean-up is still out, on a disk that may be hanging.
     confirming: Arc<AtomicBool>,
-    changed: AtomicBool,
+    news: News,
     check: Check,
 }
 
@@ -58,7 +58,7 @@ impl MissingFiles {
             questions: DiskQuestions::new(move |key: &String| check(key)),
             known: Mutex::default(),
             confirming: Arc::default(),
-            changed: AtomicBool::new(false),
+            news: News::default(),
             check,
         }
     }
@@ -90,14 +90,15 @@ impl MissingFiles {
         matches!(self.last(key), None | Some(Verdict::Present))
     }
 
-    /// `key` plays, so it is there: what the disk has said before does not count any more.
-    pub(super) fn plays(&self, key: &str) {
+    /// `key` plays or was just found, so it is there: what the disk has said before does not
+    /// count any more.
+    pub(super) fn is_there(&self, key: &str) {
         self.questions.retain(|asked| asked != key);
         if matches!(
             self.take_answers().remove(key),
             Some(Verdict::Gone | Verdict::Offline)
         ) {
-            self.changed.store(true, Ordering::Release);
+            self.news.add();
         }
     }
 
@@ -125,10 +126,15 @@ impl MissingFiles {
         wait.recv_timeout(CONFIRM_TIMEOUT).ok()
     }
 
-    /// True once after the disk changed an answer.
-    pub(super) fn take_changed(&self) -> bool {
+    /// True once after the disk changed answers, and not again right away.
+    pub(super) fn take_changed(&self, now: Instant) -> bool {
         drop(self.take_answers());
-        self.changed.swap(false, Ordering::AcqRel)
+        self.news.take(now)
+    }
+
+    /// When [`Self::take_changed`] is worth asking again.
+    pub(super) fn next_report(&self) -> Option<Instant> {
+        self.news.due()
     }
 
     /// What is known, with what the disk has said since.
@@ -140,7 +146,7 @@ impl MissingFiles {
             };
             let before = known.insert(key, found);
             if before.unwrap_or(Verdict::Present) != found {
-                self.changed.store(true, Ordering::Release);
+                self.news.add();
             }
         }
         known
@@ -347,6 +353,28 @@ mod tests {
         }
     }
 
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// A drive is back, and each of its films says so for itself.
+    #[test]
+    fn many_answers_make_few_reports_and_none_is_lost() {
+        let files = MissingFiles::with_check(|_| Some(Verdict::Gone));
+        let begun = Instant::now();
+        let mut reports = 0;
+        for film in 0..100 {
+            files.request([format!("/{film}.mkv")]);
+            assert!(files.questions.settle(Duration::from_secs(10)));
+            // One every ten milliseconds.
+            reports += usize::from(files.take_changed(begun + film * Duration::from_millis(10)));
+        }
+        assert_eq!(reports, 4, "at 0, 300, 600 and 900 ms");
+        let due = files.next_report().expect("the last ones wait");
+        assert_eq!(due, begun + Duration::from_millis(1200));
+        assert!(files.take_changed(due));
+        assert_eq!(files.next_report(), None);
+        assert!(!files.take_changed(due + HOUR));
+    }
+
     static RELEASED: AtomicBool = AtomicBool::new(false);
     static LOOKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -370,7 +398,7 @@ mod tests {
         files.request([key.clone()]);
         assert_eq!(files.last(&key), None);
         assert!(files.is_available(&key), "nobody has said otherwise");
-        assert!(!files.take_changed());
+        assert!(!files.take_changed(asked));
         assert!(asked.elapsed() < Duration::from_millis(500));
         assert_eq!(files.confirm(vec![key.clone()]), None);
 
@@ -389,8 +417,8 @@ mod tests {
             !files.confirming.load(Ordering::Acquire)
         });
         assert!(files.is_gone(&key) && files.is_gone("/other.mkv"));
-        assert!(files.take_changed());
-        assert!(!files.take_changed(), "said once");
+        assert!(files.take_changed(again));
+        assert!(!files.take_changed(again + HOUR), "said once");
         let looks = LOOKS.load(Ordering::Acquire);
         assert_eq!(looks, 5, "each file is looked at once more, not 200 times");
         assert_eq!(files.confirm(vec![key.clone()]), Some(vec![key]));
@@ -405,6 +433,7 @@ mod tests {
             _ => Some(Verdict::Present),
         });
         let key = "/film.mkv";
+        let mut now = Instant::now();
         for (says, available, changed) in [
             (0, true, false),
             (1, false, true),
@@ -416,7 +445,8 @@ mod tests {
             files.request([key.to_owned()]);
             assert!(files.questions.settle(Duration::from_secs(10)));
             assert_eq!(files.is_available(key), available, "{says}");
-            assert_eq!(files.take_changed(), changed, "{says}");
+            now += HOUR;
+            assert_eq!(files.take_changed(now), changed, "{says}");
         }
     }
 
@@ -426,11 +456,12 @@ mod tests {
         let key = "/film.mkv";
         files.request([key.to_owned()]);
         assert!(files.questions.settle(Duration::from_secs(10)));
-        assert!(files.is_gone(key) && files.take_changed());
-        files.plays(key);
-        assert!(files.is_available(key) && files.take_changed());
-        files.plays(key);
-        assert!(!files.take_changed(), "that is known");
+        let now = Instant::now();
+        assert!(files.is_gone(key) && files.take_changed(now));
+        files.is_there(key);
+        assert!(files.is_available(key) && files.take_changed(now + HOUR));
+        files.is_there(key);
+        assert!(!files.take_changed(now + 2 * HOUR), "that is known");
     }
 
     #[test]

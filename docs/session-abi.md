@@ -1581,7 +1581,8 @@ A page can exceed its limit to keep the last verified card together.
 
 Neither `timeline` nor `page_window` waits for a disk. A local file counts as available
 until its disk says otherwise, and each query has the files of its rows looked at again
-on background threads, one per volume. `changed` follows when an answer differs. An
+on background threads, one per volume. `changed` follows when an answer differs, once for
+all that came within 300 ms. An
 error of a disk is no answer: the row stays as it was.
 
 With `missing: true` the timeline lists only local entries whose file is gone,

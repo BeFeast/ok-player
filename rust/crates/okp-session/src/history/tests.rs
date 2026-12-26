@@ -2449,7 +2449,8 @@ fn history_does_not_wait_for_a_silent_drive() {
     }
 
     let root = unique_temp_dir("okp-session-history-silent-drive");
-    let near = "/Users/okp-nobody/morning.mkv";
+    // Asked about after the silent one, which would hold a common thread up.
+    let near = "/private/okp-nobody/morning.mkv";
     seed(root.path(), &[(SILENT, 30.0, 100.0), (near, 40.0, 100.0)]);
     let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
     history.missing = MissingFiles::with_check(disk);
@@ -2512,16 +2513,29 @@ fn history_does_not_wait_for_a_silent_drive() {
         assert_eq!(film(query, SILENT), (None, Some(30.0)));
     }
 
+    // So soon after the last report this one waits, and nothing but the session itself brings it.
+    let (wake, woken) = std::sync::mpsc::channel();
+    harness.session.set_wakeup(Some(Box::new(move || {
+        let _ = wake.send(());
+    })));
+    harness.history_events();
     RELEASED.store(true, Ordering::Release);
-    changes("nobody heard what the drive has said");
+    loop {
+        let heard = woken.recv_timeout(Duration::from_secs(10));
+        heard.expect("nobody heard what the drive has said");
+        if harness.history_events().contains(&HistoryEvent::Changed {}) {
+            break;
+        }
+    }
     for query in [timeline(""), window("")] {
         assert_eq!(film(query, SILENT), (Some(false), None));
     }
 }
 
-/// A film that was gone is back and plays. Its row says so, although its drive has not answered yet.
+/// A film that was gone is back, and plays or was found by the viewer. Its row says so, although its
+/// drive has not answered yet.
 #[test]
-fn a_film_that_plays_is_not_missing_in_history() {
+fn a_film_that_plays_or_was_found_is_not_missing_in_history() {
     static SILENT: AtomicBool = AtomicBool::new(false);
     fn disk(_: &str) -> Option<missing::Verdict> {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2532,8 +2546,9 @@ fn a_film_that_plays_is_not_missing_in_history() {
     }
 
     let root = unique_temp_dir("okp-session-history-back");
-    let film = "/Users/okp-nobody/back.mkv";
-    seed(root.path(), &[(film, 30.0, 100.0)]);
+    let film = root.path().join("back.mkv");
+    let (film, old) = (film.to_str().unwrap(), "/Users/okp-nobody/old.mkv");
+    seed(root.path(), &[(film, 30.0, 100.0), (old, 60.0, 100.0)]);
     let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
     history.missing = MissingFiles::with_check(disk);
     let harness = Harness::with_history(history, root.path());
@@ -2543,7 +2558,7 @@ fn a_film_that_plays_is_not_missing_in_history() {
             HistoryQuery::Timeline {
                 search: String::new(),
                 utc_offset_seconds: 0,
-                limit: 1,
+                limit: 20,
                 category: None,
                 remote: Vec::new(),
                 missing: false,
@@ -2552,7 +2567,7 @@ fn a_film_that_plays_is_not_missing_in_history() {
             HistoryQuery::PageWindow {
                 search: String::new(),
                 utc_offset_seconds: 0,
-                limit: 1,
+                limit: 20,
             }
         };
         match harness
@@ -2561,22 +2576,39 @@ fn a_film_that_plays_is_not_missing_in_history() {
         {
             crate::protocol::QueryResult::History {
                 result: HistoryQueryResult::Page { sections, .. },
-            } => sections[0].entries[0].available,
+            } => {
+                let mut rows = sections.iter().flat_map(|section| &section.entries);
+                let row = rows.find(|row| row.source.location == film);
+                row.expect("the film is listed").available
+            }
             answer => panic!("unexpected page: {answer:?}"),
         }
     };
-    for timeline in [true, false] {
+    let gone = |timeline| {
         let deadline = Instant::now() + Duration::from_secs(10);
         while available(timeline).is_none() {
             assert!(Instant::now() < deadline, "not marked, timeline {timeline}");
             std::thread::sleep(Duration::from_millis(2));
         }
         SILENT.store(true, Ordering::Release);
+    };
+    for timeline in [true, false] {
+        gone(timeline);
         harness.open(film);
         harness.load(100.0, Vec::new());
         assert_eq!(available(timeline), None, "timeline {timeline}");
         SILENT.store(false, Ordering::Release);
     }
+    fs::write(film, b"media").unwrap();
+    gone(true);
+    let source = |path: &str| local(Path::new(path));
+    let found = harness.act(HistoryAction::Relocate {
+        source: source(old),
+        to: source(film),
+    });
+    assert_eq!(found, HistoryActionResult::Done {});
+    assert_eq!(available(true), None, "Find File");
+    SILENT.store(false, Ordering::Release);
 }
 
 fn local(path: &Path) -> MediaSource {
