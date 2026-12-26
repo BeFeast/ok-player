@@ -16,7 +16,8 @@ fail() {
 
 # The functions of the check, and nothing that it runs.
 functions="$TEST_ROOT/functions.sh"
-for name in part home_is_shown wait_until film_is_in_front home_bar_is_published size_has_settled; do
+for name in part home_is_shown wait_until film_is_in_front home_bar_is_published size_has_settled \
+  moved_from pull_until_moved; do
   awk -v name="  $name() {" '$0 == name { copy = 1 } copy { print } copy && $0 == "  }" { exit }' \
     "$SMOKE" >>"$functions"
   grep -q "^  $name() {" "$functions" || fail "the check has no function $name"
@@ -81,4 +82,22 @@ size_has_settled 4 && fail "a size that changes was taken for the last one"
 : >"$sizes"
 size_has_settled 1 || fail "a size that stays was not taken"
 
-echo "The drag check waits for the film, for the size, and not for a player that is gone."
+# The window manager takes the pointer late: the window follows from the fifth step on. The button
+# stays down until then, and a window that never follows is a failure.
+steps="$TEST_ROOT/steps"
+follows_from=5
+xdotool() { echo x >>"$steps"; }
+window_geometry() {
+  local count
+  count=$(wc -l <"$steps")
+  if ((count < follows_from)); then echo "80 80 960 540"; else echo "$((80 + 9 * count)) 80 960 540"; fi
+}
+app_pid=$$
+: >"$steps"
+pull_until_moved window 80 80 || fail "a window that follows late was given up"
+(($(wc -l <"$steps") >= follows_from)) || fail "the pull ended before the window moved"
+follows_from=100000
+: >"$steps"
+pull_until_moved window 80 80 && fail "a window that never moved was taken for moved"
+
+echo "The drag check waits for the film, for the size and for the window to follow, and not for a player that is gone."

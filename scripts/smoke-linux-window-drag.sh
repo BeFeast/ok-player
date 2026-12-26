@@ -194,6 +194,28 @@ if [[ "${1:-}" == "--inner" ]]; then
     return 1
   }
 
+  # Move the pressed pointer until the window has left the place "X Y". The window manager takes
+  # the pointer some time after the player asked it to, so the button stays down until then: a
+  # release that comes first leaves the window where it was.
+  pull_until_moved() {
+    local id="$1" from_x="$2" from_y="$3"
+    for _ in $(seq 1 100); do
+      xdotool mousemove_relative --sync 9 6
+      sleep 0.1
+      moved_from "$id" "$from_x" "$from_y" && return 0
+      kill -0 "$app_pid" 2>/dev/null || return 1
+    done
+    return 1
+  }
+
+  # What the player said of its last drag, and where the window was and is.
+  tell_drag() {
+    local id="$1" from_x="$2" from_y="$3" log="$4"
+    echo "the window was at $from_x $from_y, and is at $(window_geometry "$id")" >&2
+    awk '/player-window-move-begin/ { said = "" } { said = said $0 "\n" } END { printf "%s", said }' \
+      "$log" | tail -n 40 >&2
+  }
+
   drag_and_assert_handoff() {
     local id="$1" x="$2" y="$3" label="$4" log="$5"
     local sequence from_x from_y
@@ -202,24 +224,21 @@ if [[ "${1:-}" == "--inner" ]]; then
       echo "$label did not begin a fresh GTK drag sequence" >&2
       exit 1
     }
-    sleep 0.2
-    xdotool mousemove_relative --sync 20 15
-    sleep 0.2
-    xdotool mousemove_relative --sync 30 20
-    sleep 0.2
-    xdotool mousemove_relative --sync 40 30
-    sleep 0.2
+    local moved=yes
+    pull_until_moved "$id" "$from_x" "$from_y" || moved=no
     xdotool mouseup 1
     sleep 0.8
     assert_alive "$label"
     wait_for_drag_sequence_handoff "$log" "$sequence" || {
       echo "$label sequence $sequence did not produce a native handoff" >&2
+      tell_drag "$id" "$from_x" "$from_y" "$log"
       exit 1
     }
-    moved_from "$id" "$from_x" "$from_y" || {
+    if [[ "$moved" == no ]] || ! moved_from "$id" "$from_x" "$from_y"; then
       echo "$label did not move the window" >&2
+      tell_drag "$id" "$from_x" "$from_y" "$log"
       exit 1
-    }
+    fi
   }
 
   timeout 180s "$BINARY" "$FIXTURE" >"$OUT_DIR/playback-app.log" 2>&1 &
@@ -243,14 +262,18 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   cancel_from=$(( $(wc -l <"$OUT_DIR/playback-app.log") + 1 ))
   # Cross the threshold, then cancel the compositor-owned move with Escape.
+  read -r from_x from_y _ _ < <(window_geometry "$window_id")
   cancel_sequence="$(begin_drag_sequence \
     "$window_id" "$center_x" "$center_y" "$OUT_DIR/playback-app.log")" || {
     echo "Escape-cancelled drag did not begin a fresh GTK sequence" >&2
     exit 1
   }
-  sleep 0.2
-  xdotool mousemove_relative --sync 70 45
-  sleep 0.5
+  pull_until_moved "$window_id" "$from_x" "$from_y" || {
+    xdotool mouseup 1
+    echo "the drag to be cancelled did not move the window" >&2
+    tell_drag "$window_id" "$from_x" "$from_y" "$OUT_DIR/playback-app.log"
+    exit 1
+  }
   xdotool key --clearmodifiers Escape
   xdotool mouseup 1
   sleep 0.8
@@ -267,12 +290,30 @@ if [[ "${1:-}" == "--inner" ]]; then
     home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" && break
     sleep 0.25
   done
-  for _ in $(seq 1 20); do
+  returns=0
+  for _ in $(seq 1 40); do
     home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" || break
-    read -r actions_x actions_y _ actions_h < <(part idle-actions-0 "$OUT_DIR/playback-app.log")
+    # Home is there before its buttons are.
+    if ! part idle-actions-0 "$OUT_DIR/playback-app.log" >"$OUT_DIR/actions.txt" 2>/dev/null; then
+      sleep 0.25
+      continue
+    fi
+    read -r actions_x actions_y _ actions_h <"$OUT_DIR/actions.txt"
+    returns=$((returns + 1))
     xdotool mousemove --window "$window_id" "$((actions_x + 30))" "$((actions_y + actions_h / 2))" click 1
+    # A second click that comes while the first is still on its way would hit the film.
+    for _ in $(seq 1 50); do
+      home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" || break
+      sleep 0.1
+    done
     sleep 0.75
   done
+  # One click is enough for a viewer. More than one is told, and is no failure of the drag.
+  echo "return_to_video_clicks=$returns"
+  if home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from"; then
+    echo "Home is still shown after \"Return to video\"" >&2
+    exit 1
+  fi
   drag_and_assert_handoff \
     "$window_id" "$center_x" "$center_y" post-cancel-drag "$OUT_DIR/playback-app.log"
   xdotool windowmove "$window_id" 80 80
@@ -314,11 +355,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   read -r control_x _ _ _ < <(part idle-footer-button-0 "$OUT_DIR/idle-app.log")
   read -r from_x from_y _ _ < <(window_geometry "$idle_window_id")
   xdotool mousemove --window "$idle_window_id" "$((control_x - 24))" "$((bar_y + bar_h / 2))" mousedown 1
-  sleep 0.2
-  xdotool mousemove_relative --sync 40 30
-  sleep 0.2
-  xdotool mousemove_relative --sync 50 35
-  sleep 0.2
+  pull_until_moved "$idle_window_id" "$from_x" "$from_y" || true
   xdotool mouseup 1
   sleep 0.8
   assert_alive home-top-bar-drag
@@ -353,19 +390,21 @@ fi
 
 BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-window-drag-smoke}"
-FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
+# Alone in its folder and longer than the check. subtest.mkv has 3 s of video: its folder played
+# to the end during the check, and the last drag met Home instead of a film.
+FIXTURE="$OUT_DIR/media/window-drag-120s.mkv"
 
-for tool in xfwm4 xdotool xwininfo xprop awk timeout; do
+for tool in ffmpeg xfwm4 xdotool xwininfo xprop awk timeout; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "Missing required tool: $tool" >&2
     exit 127
   }
 done
 [[ -x "$BINARY" ]] || { echo "Missing executable: $BINARY" >&2; exit 127; }
-[[ -f "$FIXTURE" ]] || { echo "Missing media fixture: $FIXTURE" >&2; exit 127; }
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 120
 
 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   "$ISOLATED_XVFB" \
