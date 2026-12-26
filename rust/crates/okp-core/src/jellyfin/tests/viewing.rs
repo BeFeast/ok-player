@@ -1383,8 +1383,13 @@ fn review_1667_all_folders_needs_only_the_batched_answer() {
 }
 
 #[test]
-fn review_1667_an_unreachable_title_does_not_fail_history() {
+fn narrow_1667_an_unreachable_title_stays_in_history() {
     local_history(false, 503);
+}
+
+#[test]
+fn narrow_1667_account_outage_keeps_history() {
+    local_history(false, 502);
 }
 
 fn local_history(all: bool, status: u16) {
@@ -1403,7 +1408,9 @@ fn local_history(all: bool, status: u16) {
             "",
         ),
     ];
-    if !all {
+    if status == 502 {
+        *replies.last_mut().unwrap() = (502, vec![], "");
+    } else if !all {
         replies.push((status, vec![], ""));
     }
     let mut count = 0;
@@ -1423,27 +1430,32 @@ fn local_history(all: bool, status: u16) {
         true
     );
     let reply = request(&mut client, json!({"action":"history"}));
-    if all {
+    if status != 404 {
         assert_eq!(reply["items"][0]["id"], ID, "{reply}");
     } else {
         assert_eq!(reply["items"], json!([]), "{reply}");
-        // A temporary error omits the row from History without withdrawing it from Home.
-        assert_eq!(reply.to_string().contains("Night at Sea"), status != 404);
+        assert!(!reply.to_string().contains("Night at Sea"));
     }
     let calls = calls.join().unwrap();
     assert!(calls[6].line.contains("/Users/Me "));
-    if !all {
+    if !all && status != 502 {
         assert!(calls[7].line.contains(&format!("/Items/{ID} ")));
     }
 }
 
 #[test]
-fn a_rate_limit_stops_the_remaining_history_checks() {
+fn a_rate_limit_stops_checks_and_preserves_completed_answers() {
+    let policy =
+        body(&json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false}}).to_string());
     let (url, calls) = serve(vec![
         (200, account(1)),
-        body(&json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false}}).to_string()),
+        policy.clone(),
+        body(&json!({"Id":Uuid::from_u128(1)}).to_string()),
+        (404, vec![]),
         (429, vec![]),
-        (200, item_page()),
+        policy,
+        (503, vec![]),
+        (404, vec![]),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &url);
@@ -1451,13 +1463,20 @@ fn a_rate_limit_stops_the_remaining_history_checks() {
         panic!("expected a session")
     };
     let visibility = server.visibility().unwrap();
-    let ids = (1..=4).map(Uuid::from_u128);
-    assert!(
+    let missing = || {
         visibility
-            .confirm_titles(server, ids, true)
+            .confirm_titles(server, (1..=4).map(Uuid::from_u128))
             .unwrap()
-            .is_empty()
+    };
+    assert_eq!(
+        missing(),
+        std::collections::HashSet::from([Uuid::from_u128(2)])
     );
-    request(&mut client, json!({"action":"resume"}));
-    assert!(calls.join().unwrap()[3].line.contains("/UserItems/Resume"));
+    assert_eq!(
+        missing(),
+        std::collections::HashSet::from([Uuid::from_u128(2), Uuid::from_u128(4)])
+    );
+    let calls = calls.join().unwrap();
+    assert!(calls[5].line.contains("/Users/Me "));
+    assert!(calls[6].line.contains(&format!("/Items/{:032x} ", 3)));
 }

@@ -71,11 +71,11 @@ impl Jellyfin {
             let mut rows = Vec::new();
             let mut missing = None;
             for &root in &within {
-                let open = Libraries::check_library(server, root);
+                let open = me.libraries.try_shut(server, root);
                 let page = open.and_then(|()| {
                     catalogue(server, policy, Some(root), true, None, true, &me.viewing)
                 });
-                let page = match me.of_library(server, root, page, false)? {
+                let page = match me.of_library(server, root, page)? {
                     Ok((page, _)) => page,
                     Err(why) => {
                         missing = Some(why);
@@ -146,7 +146,7 @@ impl Jellyfin {
             let mut missing = None;
             for root in library_ids(policy, "tvshows") {
                 let shows = me.libraries.find_series(server, policy, root, query.trim());
-                match me.of_library(server, root, shows, true)? {
+                match me.of_library(server, root, shows)? {
                     Ok(shows) => found.extend(shows.into_iter().map(|show| (root, show))),
                     Err(why) => missing = Some(why.message()),
                 }
@@ -358,13 +358,9 @@ impl Jellyfin {
         server: &Server,
         root: Uuid,
         answer: Result<T, Failure>,
-        direct: bool,
     ) -> Result<Result<T, Failure>, Failure> {
         match &answer {
-            Err(Failure::Denied) => {
-                self.libraries
-                    .close_library(root, &*server.visibility()?, direct)
-            }
+            Err(Failure::Denied) => self.libraries.refuse(root, &*server.visibility()?),
             // It hangs. It is not asked for anything else now, and what was found is shown.
             Err(Failure::Unavailable) if turn_is_over() => {}
             // When it is away, the others would not answer either.

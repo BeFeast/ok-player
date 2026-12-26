@@ -417,11 +417,15 @@ impl Playlists {
             }
             pins.push((*item, edition));
         }
-        let mut rows = visible_rows(server, &pins.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
-        let confirmed = server
+        let ids = pins.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let mut rows = visible_rows(server, &ids).map_err(|error| match error {
+            Failure::Denied => Failure::NotListed,
+            other => other,
+        })?;
+        let missing = server
             .visibility()?
-            .confirm_titles(server, rows.keys().copied(), false)?;
-        rows.retain(|id, _| confirmed.get(id) == Some(&true));
+            .confirm_titles(server, rows.keys().copied())?;
+        rows.retain(|id, _| !missing.contains(id));
         let mut batch = Batch {
             id: Uuid::new_v4(),
             scope: Arc::new(()),
@@ -603,7 +607,8 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
         }
         let item = ticket.pin.item;
         let rows = visible_rows(&server, &[item])?;
-        let found = resolve(rows.get(&item), &ticket.pin.edition)?.ok_or(Failure::NotListed)?;
+        let row = rows.get(&item).ok_or(Failure::NotListed)?;
+        let found = resolve(Some(row), &ticket.pin.edition)?.ok_or(Failure::NoDirectPlay)?;
         if ticket.scope.strong_count() == 0 || server.stopped() {
             return Err(Failure::InvalidRequest);
         }

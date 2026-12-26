@@ -126,7 +126,7 @@ impl Failure {
             Self::Expired => "Sign in to Jellyfin again.",
             Self::Denied => "This Jellyfin account cannot access that resource.",
             Self::AccountClosed => {
-                "The Jellyfin server does not let this account in at the moment. Check the allowed hours or ask the administrator whether the account is enabled."
+                "Jellyfin does not let this account in now. Check its allowed hours."
             }
             Self::RateLimited => "Too many Jellyfin requests. Wait a moment and try again.",
             Self::Redirect => "Enter the final Jellyfin server address. Redirects are disabled.",
@@ -361,9 +361,8 @@ impl Server {
         refusal: &Failure,
         again: impl FnOnce() -> Result<Vec<u8>, Failure>,
     ) -> Result<Vec<u8>, Failure> {
-        let user = self.account_details()?;
+        self.account()?;
         if matches!(refusal, Failure::Expired) {
-            self.visibility()?.account_libraries(&user["Policy"]);
             return Err(Failure::Denied);
         }
         again().map_err(|error| match error {
@@ -375,21 +374,33 @@ impl Server {
     /// The title `item`, when the account may open it now. A list by ids does not tell: the server
     /// does not look at the libraries of the account then.
     pub(super) fn item(&self, item: Uuid) -> Result<Value, Failure> {
-        self.of_title(&format!("/Items/{}", item.simple()))
+        self.of_title(&format!("/Items/{}", item.simple()), false)
+    }
+
+    /// An HTTP 5xx answers this probe, so the other items can still be checked.
+    pub(super) fn probe_item(&self, item: Uuid) -> Result<Value, Failure> {
+        self.of_title(&format!("/Items/{}", item.simple()), true)
     }
 
     /// The files of `item`. Every way to a stream begins here, and must: a server gives the bytes of
     /// any title to anybody, also of a library that is closed to the account. Only this answer tells.
     pub(super) fn playback_info(&self, item: Uuid) -> Result<Value, Failure> {
-        self.of_title(&format!("/Items/{}/PlaybackInfo", item.simple()))
+        self.of_title(&format!("/Items/{}/PlaybackInfo", item.simple()), false)
     }
 
-    fn of_title(&self, path: &str) -> Result<Value, Failure> {
+    fn of_title(&self, path: &str, probe: bool) -> Result<Value, Failure> {
         let reply = self
             .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone());
         let reply = self.ask(reply, self.patience);
+        if probe
+            && reply
+                .as_ref()
+                .is_ok_and(|reply| reply.status().is_server_error())
+        {
+            return Err(Failure::InvalidReply);
+        }
         if reply.as_ref().is_ok_and(|reply| reply.status() == 404) {
             return Err(Failure::NotListed);
         }

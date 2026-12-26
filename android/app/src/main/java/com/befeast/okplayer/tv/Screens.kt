@@ -141,7 +141,7 @@ private fun VideoScreen(app: TvApp, shown: Presentation) {
     if (failure != null) {
         Sheet(close) {
             Label(shown.item.title, size = 28.sp, bold = true)
-            Label(session.refusal ?: failure.message, Palette.textMuted)
+            Label(session.refusal ?: failure.message, Palette.textMuted, lines = 3)
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Action("Try again", focused = true) { session.tryAgain(shown) }
                 Action("Back to library", onClick = close)

@@ -282,7 +282,7 @@ fn a_server_that_is_away_for_a_moment_costs_no_place() {
 }
 
 #[test]
-fn review_1667_closed_hours_cost_no_place() {
+fn narrow_1667_closed_hours_cost_no_place() {
     temporary_policy_failure(403);
 }
 
@@ -303,7 +303,12 @@ fn temporary_policy_failure(status: u16) {
     for at in [2400.0, 2401.0] {
         let waits = request(&mut client, observe(&stream, at, false));
         assert_eq!(waits["watching"], true, "{waits}");
-        assert!(waits["error"].is_string(), "{waits}");
+        let reason = if status == 403 && at == 2400.0 {
+            Failure::AccountClosed
+        } else {
+            Failure::Unavailable
+        };
+        assert_eq!(waits["error"], reason.message(), "{waits}");
         assert_eq!(kept(dir.path()), [1200.0]);
         request(&mut client, policy(dir.path(), false, false));
     }

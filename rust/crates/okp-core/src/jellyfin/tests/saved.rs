@@ -132,7 +132,7 @@ fn saves_consumed_handoff_and_queued_edition_as_pins_and_reopens_on_demand() {
 }
 
 #[test]
-fn missing_row_keeps_its_place_and_retries_only_the_visible_pinned_edition() {
+fn narrow_1667_missing_row_retries_only_the_visible_pinned_edition() {
     let dir = tempfile::tempdir().unwrap();
     let missing = Uuid::from_u128(42);
     let restored = |edition: &str, hidden: bool| {
@@ -223,6 +223,9 @@ fn missing_row_keeps_its_place_and_retries_only_the_visible_pinned_edition() {
         "PlaybackInfo changed",
     ] {
         assert!(DirectStream::open(retry).is_none(), "{reason}");
+        if reason == "edition changed" {
+            assert!(saved_open_failure(retry).is_none());
+        }
         assert!(is_unavailable_playlist_stream(retry));
         assert_eq!(direct_play_title(retry), None);
     }
@@ -477,7 +480,7 @@ fn a_missing_album_track_still_aborts_capture() {
 }
 
 #[test]
-fn a_hidden_row_and_forged_album_never_issue_grants() {
+fn narrow_1667_a_hidden_row_and_forged_album_never_issue_grants() {
     let dir = tempfile::tempdir().unwrap();
     let mut hidden: Value = serde_json::from_slice(&page("cut")).unwrap();
     hidden["Items"][0]["Tags"] = json!(["Adult"]);
@@ -504,7 +507,8 @@ fn a_hidden_row_and_forged_album_never_issue_grants() {
         &mut client,
         json!({"action":"prepareplaylist","sources":[source]}),
     );
-    assert!(rejected["error"].is_string() && rejected["playlistStreams"].is_null());
+    assert_eq!(rejected["error"], Failure::NotListed.message());
+    assert!(rejected["playlistStreams"].is_null());
     assert_eq!(calls.join().unwrap().len(), 3);
 }
 
@@ -789,7 +793,7 @@ fn closed_library_in_a_mixed_saved_list_only_hides_its_row() {
 }
 
 #[test]
-fn review_1667_private_queue_cannot_cross_the_policy_boundary() {
+fn guard_1667_private_queue_cannot_cross_the_policy_boundary() {
     held_after_failure(true, 200);
 }
 
@@ -815,7 +819,11 @@ fn held_after_failure(private: bool, status: u16) {
         replies.push((503, vec![]));
     } else {
         replies.push(body(r#"{"Items":[]}"#));
-        if !private {
+        if private {
+            replies.push(body(
+                &json!({"Id":ID,"Name":"A Night at Sea","Type":"Movie"}).to_string(),
+            ));
+        } else {
             replies.push((status, vec![]));
         }
     }
@@ -840,6 +848,7 @@ fn held_after_failure(private: bool, status: u16) {
     } else {
         assert!(reply["error"].is_null(), "{reply}");
         assert!(client.queue.entries().is_empty());
+        assert!(!reply["queued"].to_string().contains(ID));
     }
 }
 
@@ -915,7 +924,7 @@ fn review_1667_failed_streams_other_than_hours_are_skippable() {
 }
 
 #[test]
-fn a_saved_title_is_proved_once_until_the_account_policy_changes() {
+fn narrow_1667_saved_answers_last_until_the_account_policy_changes() {
     let dir = tempfile::tempdir().unwrap();
     let folders = |root: u128| {
         body(
@@ -934,12 +943,14 @@ fn a_saved_title_is_proved_once_until_the_account_policy_changes() {
         (200, page("cut")),
         folders(3),
         (404, vec![]),
+        (200, page("cut")),
+        folders(3),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
     let profile = request(&mut client, policy(&dir, false))["playlistProfile"].clone();
     let pin = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"cut"});
-    for closed in [false, false, true] {
+    for closed in [false, false, true, true] {
         let batch = request(
             &mut client,
             json!({"action":"prepareplaylist","sources":[pin,pin]}),
@@ -957,7 +968,7 @@ fn a_saved_title_is_proved_once_until_the_account_policy_changes() {
             .iter()
             .filter(|r| r.line.contains("/Users/Me "))
             .count(),
-        3
+        4
     );
     assert_eq!(
         calls
@@ -966,4 +977,59 @@ fn a_saved_title_is_proved_once_until_the_account_policy_changes() {
             .count(),
         2
     );
+}
+
+#[test]
+fn narrow_1667_account_failure_keeps_both_saved_rows() {
+    saved_probe_failure(502);
+}
+
+#[test]
+fn narrow_1667_one_bad_item_keeps_both_saved_rows() {
+    saved_probe_failure(503);
+}
+
+fn saved_probe_failure(status: u16) {
+    let dir = tempfile::tempdir().unwrap();
+    let other = Uuid::from_u128(42);
+    let mut rows: Value = serde_json::from_slice(&page("cut")).unwrap();
+    let mut copy = rows["Items"][0].clone();
+    copy["Id"] = json!(other);
+    rows["Items"].as_array_mut().unwrap().push(copy);
+    let mut replies = vec![(200, account()), body(&rows.to_string())];
+    if status == 502 {
+        replies.push((502, br#"{"Policy":null}"#.to_vec()));
+    } else {
+        replies.push(body(
+            &json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false}}).to_string(),
+        ));
+        replies.push((503, vec![]));
+        replies.push(body(&rows["Items"][1].to_string()));
+    }
+    let (address, calls) = serve(replies);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let profile = request(&mut client, policy(&dir, false))["playlistProfile"].clone();
+    let pin = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"cut"});
+    let mut next = pin.clone();
+    next["item"] = json!(other);
+    let reply = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":[pin,next]}),
+    );
+    let streams = reply["playlistStreams"].as_array().expect("both rows");
+    assert_eq!(streams.len(), 2);
+    for stream in streams {
+        assert!(direct_play_title(stream.as_str().unwrap()).is_some());
+    }
+    let calls = calls.join().unwrap();
+    assert!(calls[2].line.contains("/Users/Me "));
+    if status == 503 {
+        assert_eq!(calls.len(), 5);
+    }
+}
+
+#[test]
+fn narrow_1667_account_reason_fits_the_linux_toast() {
+    assert!(Failure::AccountClosed.message().chars().count() <= 72);
 }

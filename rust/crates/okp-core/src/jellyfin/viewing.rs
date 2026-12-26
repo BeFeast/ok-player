@@ -331,13 +331,12 @@ impl Viewing {
                 }
             }
         }
-        let confirmed =
-            visibility.confirm_titles(server, candidates.iter().map(|(id, _)| *id), true)?;
+        let missing = visibility.confirm_titles(server, candidates.iter().map(|(id, _)| *id))?;
         for (id, row) in candidates {
-            match confirmed.get(&id) {
-                Some(true) => result.extend(profile.project(&row, visibility, id)),
-                Some(false) => withdrawn(id),
-                None => {}
+            if missing.contains(&id) {
+                withdrawn(id);
+            } else {
+                result.extend(profile.project(&row, visibility, id));
             }
         }
         for row in &mut result {

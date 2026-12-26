@@ -1555,7 +1555,7 @@ fn shows_beside_a_library_that_hangs(patience: std::time::Duration) -> usize {
 }
 
 #[test]
-fn closed_siblings_are_retired_from_the_same_account_reply() {
+fn narrow_1667_only_the_requested_library_is_closed() {
     let login_reply = json!({"User":{"Name":"Ada","Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false,"EnabledFolders":[Uuid::from_u128(3)]}},"AccessToken":"private-token"});
     let (address, calls) = serve(vec![
         body(&login_reply.to_string()),
@@ -1571,11 +1571,11 @@ fn closed_siblings_are_retired_from_the_same_account_reply() {
     configure(&mut client, false);
     let reply = children(&mut client, 1, 1, 0);
     let closed = reply["closed"].as_array().unwrap();
-    assert_eq!(closed.len(), 2);
+    assert_eq!(closed.len(), 1);
     assert!(
         closed
             .iter()
-            .any(|folder| folder["root"] == format!("{:032x}", 2))
+            .any(|folder| folder["root"] == format!("{:032x}", 1))
     );
     calls.join().unwrap();
 }
@@ -1597,30 +1597,6 @@ fn review_1667_closed_ancestry_is_checked_again_after_reopening() {
     assert_eq!(request(&mut client, browse.clone())["items"], json!([]));
     assert_eq!(request(&mut client, browse)["items"][0]["title"], "Film");
     calls.join().unwrap();
-}
-
-#[test]
-fn review_1667_continue_does_not_stop_the_tv() {
-    let (address, _calls) = serve(vec![
-        body(LOGIN),
-        page(vec![root(1, "Movies", "movies")]),
-        page(vec![child(1, 2, "Clip", "Video")]),
-        body(
-            &json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
-                "Container":"mov","MediaStreams":[{"Type":"Video","Codec":"prores"}]}]})
-            .to_string(),
-        ),
-        refusal(),
-    ]);
-    let mut client = Jellyfin::default();
-    login(&mut client, &address);
-    configure(&mut client, false);
-    children(&mut client, 1, 1, 0);
-    let play = json!({"action":"tvplay","id":format!("{:032x}", 2)});
-    let reply = request(&mut client, play);
-    assert!(reply["stream"].is_string(), "{reply}");
-    assert!(client.remote_continue().is_err());
-    assert!(client.tv_stream.is_some());
 }
 
 #[test]

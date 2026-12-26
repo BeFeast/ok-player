@@ -638,6 +638,7 @@ impl Jellyfin {
                         libraries,
                     } => {
                         self.policy_refused = false;
+                        self.out_of_hours = None;
                         if self.viewing.private != private_session {
                             self.held_queue = None;
                             self.queue = queue::Queue::default();
@@ -923,6 +924,8 @@ impl Jellyfin {
                             // one is known to allow it.
                             let answer = if self.viewing.settled() {
                                 direct::saved::allows(server, item)
+                            } else if self.policy_refused {
+                                Err(Failure::AccountClosed)
                             } else {
                                 Err(Failure::Unavailable) // it did not get through yet
                             };
@@ -1316,7 +1319,6 @@ impl Jellyfin {
         if closed.is_empty() {
             return closed;
         }
-        let direct = self.libraries.take_direct();
         let mut titles = self.catalogue.titles_in(&closed);
         titles.extend(self.remote.catalogue.titles_in(&closed));
         titles.extend(self.queue.titles_in(&closed));
@@ -1327,12 +1329,11 @@ impl Jellyfin {
         self.remote.catalogue.forget_folders(&closed, &titles);
         if let Some(stream) = &mut self.tv_stream {
             let TvStream { id, source, .. } = stream;
-            if source.touches(&direct) && !source.survives(&direct, &self.catalogue, id) {
+            if titles.contains(id) && !source.survives(&closed, &self.catalogue, id) {
                 self.tv_stream = None;
             }
         }
-        self.music
-            .close(&self.libraries.gone(&closed), &self.libraries.gone(&direct));
+        self.music.close(&self.libraries.gone(&closed));
         self.queue.revoke_folders(&closed, &titles, &self.catalogue);
         self.remote.refused = true;
         closed

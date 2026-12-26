@@ -61,9 +61,9 @@ pub(super) fn container(raw: &str) -> Option<String> {
 }
 
 impl Music {
-    /// Retire queued rows on every closure. Only a direct refusal ends an active reader.
-    pub(in crate::jellyfin) fn close(&mut self, closed: &HashSet<Uuid>, direct: &HashSet<Uuid>) {
-        self.scopes.retain(|album, _| !direct.contains(album));
+    /// The account may not open these folders any more: the songs that were started from them end.
+    pub(in crate::jellyfin) fn close(&mut self, closed: &HashSet<Uuid>) {
+        self.scopes.retain(|album, _| !closed.contains(album));
         self.handoffs.retain(|(album, _)| !closed.contains(album));
         let mut songs = SONGS.lock().unwrap_or_else(PoisonError::into_inner);
         self.queued.retain(|_, location| {

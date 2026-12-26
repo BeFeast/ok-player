@@ -1131,11 +1131,9 @@ fn a_library_that_refused_a_search_is_asked_whether_it_is_open_before_the_row_to
         vec![
             denied(), // the shows
             film(),
-            page(vec![], 0),
             film(),
             denied(), // the shows are asked first
             // They are open again.
-            page(vec![], 0),
             film(),
             page(vec![], 0),
             page(vec![row(2, 22, "Arrival", "Episode")], 1),
@@ -1158,15 +1156,12 @@ fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
         &[],
         vec![root(1, "Films", "movies"), root(2, "Series", "tvshows")],
         vec![
-            page(vec![], 0),
             film(),
-            page(vec![], 0),
             arrival(),
             denied(), // the list of the films
             // What is to be continued in a closed library a server tells all the same. So that one is
             // asked first whether it is open again.
             denied(),
-            page(vec![], 0),
             arrival(),
             denied(), // the shows
             denied(),
@@ -1199,8 +1194,7 @@ fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
         .map(|call| call.line.contains("/UserItems/Resume"));
     let resumes: Vec<_> = resumes.collect();
     let expected = [
-        false, true, false, true, false, false, false, true, false, false, false, false, true,
-        false, true,
+        true, true, false, false, true, false, false, false, false, true, false, true,
     ];
     assert_eq!(resumes, expected);
 }
@@ -1592,9 +1586,7 @@ fn an_episode_to_continue_is_asked_for_after_its_show_was_refused() {
         &[],
         vec![root(2, "Series", "tvshows"), root(4, "More", "tvshows")],
         vec![
-            page(vec![], 0),
             page(vec![poster], 1),
-            page(vec![], 0),
             page(vec![row(41, 42, "Landing", "Episode")], 1),
             page(vec![show, other], 2),
             denied(),
@@ -1619,9 +1611,9 @@ fn an_episode_to_continue_is_asked_for_after_its_show_was_refused() {
     assert_eq!(artwork(30), 200);
     let calls = calls.join().unwrap();
     assert!(
-        calls[8].line.contains(&format!("/Items/{} ", hex(22))),
+        calls[6].line.contains(&format!("/Items/{} ", hex(22))),
         "{}",
-        calls[8].line
+        calls[6].line
     );
     drop(client);
 }
@@ -1658,7 +1650,6 @@ fn a_library_that_fails_does_not_stop_a_search_of_the_others() {
             page(vec![], 0),
             // The row to continue.
             failed(400),
-            page(vec![], 0),
             page(vec![row(30, 33, "Landing", "Episode")], 1),
             // The server is away: the other library is not asked.
             failed(503),
@@ -1790,7 +1781,7 @@ fn an_account_outside_its_hours_loses_nothing_by_a_search_of_the_phone() {
         let answer = player.get(list, &token);
         assert_eq!(answer.status, 503, "{list}");
         let message = answer.json()["error"]["message"].to_string();
-        assert!(message.contains("at the moment"), "{list}: {message}");
+        assert!(message.contains("allowed hours"), "{list}: {message}");
     }
     let row = json!({"action":"row","id":hex(11)});
     assert!(window(&mut client.lock().unwrap(), row)["error"].is_null());
@@ -1914,12 +1905,7 @@ fn what_the_user_took_off_home_is_not_offered_to_the_phone() {
     let (client, calls) = library_with(
         &[],
         vec![root(1, "Films", "movies")],
-        vec![
-            page(vec![], 0),
-            page(vec![film.clone()], 1),
-            page(vec![], 0),
-            page(vec![film], 1),
-        ],
+        vec![page(vec![film.clone()], 1), page(vec![film], 1)],
         &json!({"directory":directory.path(),"data_directory":directory.path()}),
     );
     let listed = client.lock().unwrap().remote_continue().unwrap().rows;
@@ -1963,9 +1949,7 @@ fn film_libraries_stay_apart_and_the_main_one_leads() {
         vec![
             page(vec![poster.clone()], 1),
             page(vec![row(1, 12, "Lecture", "Movie")], 1),
-            page(vec![], 0),
             page(vec![poster], 1),
-            page(vec![], 0),
             page(
                 vec![watched(3, 13, "Newest", "Episode", "2026-01-03T00:00:00Z")],
                 1,
@@ -2033,13 +2017,13 @@ fn film_libraries_stay_apart_and_the_main_one_leads() {
         .into_iter()
         .map(|call| call.line)
         .collect();
-    for (line, library) in lines[2..].iter().zip([2, 1, 2, 2, 3, 3]) {
+    for (line, library) in lines[2..].iter().zip([2, 1, 2, 3]) {
         assert!(
             line.contains(&format!("parentId={}", hex(library))),
             "{line}"
         );
     }
-    assert!(lines[5].contains("/UserItems/Resume"));
+    assert!(lines[4].contains("/UserItems/Resume"));
 }
 
 // ---- YouTube ---------------------------------------------------------------
@@ -2311,14 +2295,8 @@ fn a_player_without_youtube_volume_or_windows_says_so_and_refuses_nothing_loudly
 }
 
 #[test]
-fn closed_library_is_checked_before_even_the_first_continue_request() {
-    let (client, calls) = library(&[], vec![root(1, "Films", "movies")], vec![denied()]);
-    assert!(client.lock().unwrap().remote_continue().is_err());
-    let calls = calls.join().unwrap();
-    assert!(calls[2].line.contains("/Items?parentId="));
-    assert!(
-        !calls
-            .iter()
-            .any(|call| call.line.contains("/UserItems/Resume"))
-    );
+fn narrow_1667_continue_asks_resume_first_for_an_open_library() {
+    let (client, calls) = library(&[], vec![root(1, "Films", "movies")], vec![page(vec![], 0)]);
+    let _ = client.lock().unwrap().remote_continue();
+    assert!(calls.join().unwrap()[2].line.contains("/UserItems/Resume"));
 }

@@ -388,3 +388,70 @@ fn parallel_checks_are_bounded_and_cached_per_id() {
     policy.prepare(server, &rows[..72]).unwrap();
     assert_eq!(calls.join().unwrap().len(), 74);
 }
+
+#[test]
+fn guard_1667_movies_retry_absent_ancestry() {
+    reopened("movies");
+}
+
+#[test]
+fn guard_1667_history_retries_absent_ancestry() {
+    reopened("history");
+}
+
+#[test]
+fn guard_1667_title_retries_absent_ancestry() {
+    reopened("play");
+}
+
+fn reopened(action: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let login_data = json!({"User":{"Name":"Viewer","Id":Uuid::from_u128(9)},
+        "ServerId":Uuid::from_u128(50),"AccessToken":"private-token"});
+    let mut row = film(1);
+    row["UserData"] = json!({"LastPlayedDate":"2026-01-01T00:00:00Z"});
+    let replies = [
+        body(&login_data.to_string()),
+        page(vec![root(800)]),
+        page(vec![row.clone()]),
+        (404, vec![]),
+        page(vec![row.clone()]),
+        ancestry(vec![root(800)]),
+    ];
+    let mut replies: Vec<_> = replies
+        .into_iter()
+        .map(|(status, body)| (status, body, ""))
+        .collect();
+    if action == "play" {
+        replies.extend([(200, playback_info("cut"), ""), (206, vec![1], PROBE)]);
+    }
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = scope(false);
+    settings["viewing"] = json!({"directory":dir.path()});
+    request(&mut client, settings);
+    let ask = match action {
+        "play" => json!({"action":"play","lookup":true,"id":row["Id"]}),
+        "movies" => json!({"action":"movies","browse":true}),
+        _ => json!({"action":"history"}),
+    };
+    let first = request(&mut client, ask.clone());
+    let second = request(&mut client, ask);
+    if action == "play" {
+        assert!(first["error"].is_string(), "{first}");
+        assert!(second["stream"].is_string(), "{second}");
+    } else {
+        assert_eq!(first["items"], json!([]), "{first}");
+        assert_eq!(second["items"][0]["title"], "Film 1", "{second}");
+    }
+    assert_eq!(
+        calls
+            .join()
+            .unwrap()
+            .iter()
+            .filter(|r| r.line.contains("/Ancestors"))
+            .count(),
+        2
+    );
+}

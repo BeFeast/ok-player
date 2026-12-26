@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_ROOTS: usize = 256;
@@ -26,14 +27,19 @@ pub(super) struct Visibility {
     membership: RwLock<HashMap<Uuid, Option<Uuid>>>,
     // Unlike invalid ancestry, a server 404 may change when a library reopens.
     absent: RwLock<HashSet<Uuid>>,
-    revoked: RwLock<HashSet<Uuid>>,
     confirmed: RwLock<Confirmed>,
 }
 
 #[derive(Default)]
 struct Confirmed {
     policy: Value,
-    titles: HashSet<Uuid>,
+    titles: HashMap<Uuid, TitleAccess>,
+}
+
+#[derive(Clone, Copy)]
+enum TitleAccess {
+    Listed,
+    Missing(Instant),
 }
 
 fn explicit(value: &str) -> bool {
@@ -292,77 +298,76 @@ impl Visibility {
         Self::probe(&pending, |item| self.check(server, item))
     }
 
-    /// An ids query ignores folder permissions. Only confirmed titles can
-    /// supply names. A missing answer is distinct from a confirmed withdrawal.
+    /// An ids query may include closed titles. Return only definite withdrawals.
+    /// A failed optional check leaves the batched answer intact. Playback still
+    /// requires its own PlaybackInfo request.
     pub(super) fn confirm_titles(
         &self,
         server: &Server,
         ids: impl Iterator<Item = Uuid>,
-        history: bool,
-    ) -> Result<HashMap<Uuid, bool>, Failure> {
+    ) -> Result<HashSet<Uuid>, Failure> {
         let mut pending = ids.collect::<Vec<_>>();
+        let mut missing = HashSet::new();
         if pending.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(missing);
         }
         let account = match server.account_details() {
             Ok(account) => account,
             Err(error @ (Failure::AccountClosed | Failure::Expired)) => return Err(error),
-            Err(_) if history => return Ok(HashMap::new()),
-            Err(error) => return Err(error),
+            Err(_) => return Ok(missing),
         };
         let policy = &account["Policy"];
-        let mut result = HashMap::new();
         {
-            let mut cache = self.confirmed.write().map_err(|_| Failure::Unavailable)?;
+            let mut cache = self.confirmed.write().unwrap_or_else(|e| e.into_inner());
             if cache.policy != *policy {
                 cache.policy = policy.clone();
                 cache.titles.clear();
             }
-            pending.retain(|item| {
-                if policy["EnableAllFolders"] == true || cache.titles.contains(item) {
-                    result.insert(*item, true);
+            if policy["EnableAllFolders"] == true {
+                return Ok(missing);
+            }
+            pending.retain(|item| match cache.titles.get(item) {
+                Some(TitleAccess::Listed) => false,
+                Some(TitleAccess::Missing(at)) if at.elapsed() < Duration::from_secs(180) => {
+                    missing.insert(*item);
                     false
-                } else {
-                    true
                 }
+                _ => true,
             });
         }
-        let answers = std::sync::Mutex::new(result);
+
+        let missing = std::sync::Mutex::new(missing);
         let outcome = Self::probe(&pending, |item| {
-            let allowed = match server.item(item) {
-                Ok(row) if id(&row).ok() == Some(item) => self.permits(&row),
-                Ok(_) if history => return Ok(()),
-                Ok(_) => return Err(Failure::InvalidReply),
-                Err(Failure::NotListed) => false,
+            let answer = match server.probe_item(item) {
+                Ok(row) if id(&row).ok() == Some(item) => TitleAccess::Listed,
+                Err(Failure::NotListed) => {
+                    missing
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(item);
+                    TitleAccess::Missing(Instant::now())
+                }
                 Err(
                     error @ (Failure::Expired
                     | Failure::AccountClosed
                     | Failure::RateLimited
                     | Failure::Unavailable),
                 ) => return Err(error),
-                Err(_) if history => return Ok(()),
-                Err(error) => return Err(error),
+                _ => return Ok(()),
             };
-            answers
-                .lock()
-                .map_err(|_| Failure::Unavailable)?
-                .insert(item, allowed);
+            // Preserve completed checks even when another worker stops the batch.
+            let mut cache = self.confirmed.write().unwrap_or_else(|e| e.into_inner());
+            if cache.policy == *policy
+                && (cache.titles.len() < MAX_ENTRIES || cache.titles.contains_key(&item))
+            {
+                cache.titles.insert(item, answer);
+            }
             Ok(())
         });
         match outcome {
-            Err(Failure::Unavailable | Failure::RateLimited) if history => {}
-            other => other?,
+            Err(error @ (Failure::AccountClosed | Failure::Expired)) => Err(error),
+            _ => Ok(missing.into_inner().unwrap_or_else(|e| e.into_inner())),
         }
-        let answers = answers.into_inner().map_err(|_| Failure::Unavailable)?;
-        let mut cache = self.confirmed.write().map_err(|_| Failure::Unavailable)?;
-        if cache.policy == *policy {
-            for (&item, &allowed) in &answers {
-                if allowed && cache.titles.len() < MAX_ENTRIES {
-                    cache.titles.insert(item);
-                }
-            }
-        }
-        Ok(answers)
     }
 
     fn probe(
@@ -427,32 +432,6 @@ impl Visibility {
             }
             outcome
         })
-    }
-
-    pub(super) fn account_libraries(&self, policy: &Value) {
-        if policy["EnableAllFolders"] != false {
-            return;
-        }
-        let Some(ids) = policy["EnabledFolders"].as_array() else {
-            return;
-        };
-        let Some(enabled) = ids
-            .iter()
-            .map(|id| Uuid::parse_str(id.as_str()?).ok())
-            .collect::<Option<HashSet<_>>>()
-        else {
-            return;
-        };
-        if let Ok(mut revoked) = self.revoked.write() {
-            revoked.extend(self.physical.difference(&enabled).copied());
-        }
-    }
-
-    pub(super) fn take_revoked(&self) -> HashSet<Uuid> {
-        self.revoked
-            .write()
-            .map(|mut roots| std::mem::take(&mut *roots))
-            .unwrap_or_default()
     }
 
     pub(super) fn forget_root(&self, root: Uuid) {
