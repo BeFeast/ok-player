@@ -1426,10 +1426,22 @@ impl SessionPlaylist {
         self.changed(changed)
     }
 
+    /// The viewer has taken rows out. When the file whose folder is still being read was one of
+    /// them, nothing of that folder comes any more.
+    fn leave_folder(&mut self) {
+        let rows = self.list.items();
+        let left = |job: &mut ActiveJob| matches!(&job.kind, JobKind::Folder { file } if !rows.contains(&PlaylistItem::Local(file.clone())));
+        let jobs = [self.active.take_if(left), self.listing.take_if(left)];
+        for job in jobs.into_iter().flatten() {
+            job.cancel.store(true, Ordering::Release);
+        }
+    }
+
     /// Remove the item at `index`; never the current item or the last one.
     pub fn remove(&mut self, index: usize) -> bool {
         let changed = self.list.remove(index);
         if changed {
+            self.leave_folder();
             self.prune_titles();
         }
         self.changed(changed)
@@ -1439,6 +1451,7 @@ impl SessionPlaylist {
     pub fn clear_queue(&mut self) -> bool {
         let changed = self.list.clear_queue();
         if changed {
+            self.leave_folder();
             self.prune_titles();
         }
         self.changed(changed)
@@ -1769,8 +1782,12 @@ impl SessionPlaylist {
                     },
                     JobKind::Folder { file },
                 ) => {
+                    // The folder that a drive was mounted at is empty while the drive is away, and
+                    // a reading that broke off is short: that was not the one of the file.
+                    if siblings.contains(&file) {
+                        self.folder_owed = None;
+                    }
                     self.merge_folder(&file, siblings, &active.gone);
-                    self.folder_owed = None;
                 }
                 (Outcome::Folder { .. }, _) => {}
                 (Outcome::Resolved(resolution), kind) => {
