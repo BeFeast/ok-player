@@ -6323,6 +6323,25 @@ function Use-SavedQueue {
 }
 
 # The document of the queue is there until the disk of its film has answered, and gone before the film opens (#1650).
+# The film is on a computer that does not answer: Windows asks for it for some twenty seconds, once. After that it says no
+# at once for a while, so each of these has a machine of its own.
+function Start-OnSilentDisk([string]$Film = '\\10.255.255.1\films\film.mkv') {
+  & $leave
+  $script:Document = (Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1).FullName
+  $script:Kept = Get-Content $Document -Raw
+  $content = $Kept | ConvertFrom-Json -AsHashtable
+  if ($Film) { $content.paths[$content.index] = $Film }
+  $content | ConvertTo-Json -Depth 8 -Compress | Set-Content $Document -NoNewline
+  if ($Film) { Assert ((Get-Content $Document -Raw).Contains(($Film | ConvertTo-Json))) 'The document has another film.' }
+  $script:Asked = [Diagnostics.Stopwatch]::StartNew()
+  Start-Player
+}
+function Assert-StillSilent([double]$Then) { # it has to be silent until then, or the step says nothing
+  [IO.File]::Exists('\\10.255.255.1\films\film.mkv') | Out-Null
+  Write-Line "  it was needed for $([Math]::Round($Then, 1)) s, and was silent for $([Math]::Round($Asked.Elapsed.TotalSeconds, 1)) s"
+  Assert ($Asked.Elapsed.TotalSeconds -gt $Then + 1) 'The computer answered too soon.'
+}
+
 Scenario 'saved-queue' {
   if (-not $StandIn) { Skip 'the queue of the last start' $NoStandIn; return }
   . Use-SavedQueue
@@ -6375,6 +6394,33 @@ Scenario 'saved-queue' {
     Start-Player
     & $assertNothing 'the start after the session'
   }
+  # The next steps write the document themselves, so first: one that is written like that is a good one.
+  Step 'a document that is written again as it was brings the queue back' {
+    Start-OnSilentDisk ''
+    & $assertBack 'the start'
+    Stop-Player
+  }
+  Step 'a queue whose drive is not connected is there again once it is' {
+    Assert (-not (Test-Path 'Q:\')) 'This machine has a drive Q.'
+    Start-OnSilentDisk 'Q:\films\film.mkv'
+    Start-Sleep -Seconds 2
+    Stop-Player
+    $there = & $documents
+    Write-Line "  on disk: '$there'"
+    Assert $there 'The document is gone.'
+    $Kept | Set-Content $Document -NoNewline # the drive is back
+    Start-Player
+    & $assertBack 'the start with the drive'
+    Stop-Player
+  }
+  Step 'a queue whose film was deleted does not come back' {
+    Start-OnSilentDisk (Join-Path $Media 'Films\deleted.mkv')
+    & $assertNothing 'the start without the film'
+    Stop-Player
+    $there = & $documents
+    Write-Line "  on disk: '$there'"
+    Assert (-not $there) 'The document is still there.'
+  }
   # As a virus scanner or a backup does: it reads the document, and nobody may move or delete it meanwhile.
   foreach ($long in $false, $true) {
     Step "a document that another program holds $($long ? 'all the time' : 'for a moment') at the start costs no queue" {
@@ -6405,33 +6451,16 @@ Scenario 'saved-queue' {
   }
 }
 
-# The film is on a computer that does not answer: Windows asks for it for some twenty seconds, once. After that it says no
-# at once for a while, so each of these has a machine of its own.
-function Start-OnSilentDisk {
-  & $leave
-  $script:Document = (Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1).FullName
-  $script:Kept = Get-Content $Document -Raw
-  $document = $Kept | ConvertFrom-Json -AsHashtable
-  $document.paths[$document.index] = '\\10.255.255.1\films\film.mkv'
-  $document | ConvertTo-Json -Depth 8 -Compress | Set-Content $Document -NoNewline
-  $script:Asked = [Diagnostics.Stopwatch]::StartNew()
-  Start-Player
-}
-function Assert-StillSilent([double]$Then) { # it has to be silent until then, or the step says nothing
-  [IO.File]::Exists('\\10.255.255.1\films\film.mkv') | Out-Null
-  Write-Line "  it was needed for $([Math]::Round($Then, 1)) s, and was silent for $([Math]::Round($Asked.Elapsed.TotalSeconds, 1)) s"
-  Assert ($Asked.Elapsed.TotalSeconds -gt $Then + 1) 'The computer answered too soon.'
-}
 Scenario 'silent-disk' {
   if (-not $StandIn) { Skip 'a queue whose disk is silent' $NoStandIn; return }
   . Use-SavedQueue
   Step 'a queue whose disk is silent is there again once the disk answers' {
     Start-OnSilentDisk
     Stop-Player
-    $then = $Asked.Elapsed.TotalSeconds; $left = & $documents
-    Write-Line "  on disk: '$left'"
+    $then = $Asked.Elapsed.TotalSeconds; $there = & $documents
+    Write-Line "  on disk: '$there'"
     Assert-StillSilent $then
-    Assert $left 'The document is gone.'
+    Assert $there 'The document is gone.'
     $Kept | Set-Content $Document -NoNewline # the disk is back
     Start-Player
     & $assertBack 'the start with the disk'
@@ -6442,10 +6471,10 @@ Scenario 'silent-disk' {
     Start-OnSilentDisk
     Start-Sleep -Seconds 2
     Stop-Player
-    $left = & $documents
+    $there = & $documents
     $watch = [Diagnostics.Stopwatch]::StartNew(); [IO.File]::Exists('\\10.255.255.1\films\film.mkv') | Out-Null
-    Write-Line "  the answer takes $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) s; on disk: '$left'"
-    Assert $left 'The document is gone.'
+    Write-Line "  the answer takes $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) s; on disk: '$there'"
+    Assert $there 'The document is gone.'
     $Kept | Set-Content $Document -NoNewline
     Start-Player
     & $assertBack 'the start with the disk back'
@@ -6465,13 +6494,13 @@ Scenario 'silent-disk-clear' {
     Press (Find 'Clear' 'Button' $settings)
     Find 'Cleared * items' 'Text' $settings | Out-Null
     Stop-Player
-    $then = $Asked.Elapsed.TotalSeconds; $left = & $documents
-    Write-Line "  on disk: '$left'"
+    $then = $Asked.Elapsed.TotalSeconds; $there = & $documents
+    Write-Line "  on disk: '$there'"
     Assert-StillSilent $then
-    if ($left) { $Kept | Set-Content $Document -NoNewline } # as it would come with the disk back
+    if ($there) { $Kept | Set-Content $Document -NoNewline } # as it would come with the disk back
     Start-Player
     & $assertNothing 'the start after Clear'
-    Assert (-not $left) 'The document outlived Clear.'
+    Assert (-not $there) 'The document outlived Clear.'
   }
 }
 
