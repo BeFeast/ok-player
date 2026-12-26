@@ -396,8 +396,8 @@ function Wait-Focus([string]$Name, [double]$Seconds = 5) {
   catch { $focus = Get-Focus; throw "The focus is on '$($focus ? $focus.Current.Name : 'nothing')' and not on '$Name'." }
 }
 
-$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Left = 0x25; Right = 0x27; Space = 0x20; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23; F2 = 0x71; F5 = 0x74; Del = 0x2E; Back = 8; PageDown = 0x22 }
-$Extended = 0x5D, 0x22, 0x28, 0x26, 0x25, 0x27, 0x24, 0x23, 0x2E
+$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Left = 0x25; Right = 0x27; Space = 0x20; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23; F2 = 0x71; F5 = 0x74; Del = 0x2E; Back = 8; PageDown = 0x22; PageUp = 0x21 }
+$Extended = 0x5D, 0x22, 0x21, 0x28, 0x26, 0x25, 0x27, 0x24, 0x23, 0x2E
 function Send-Key([string]$Chord) {
   $keys = @($Chord -split '\+' | ForEach-Object { $Codes.ContainsKey($_) ? $Codes[$_] : [int][char]$_.ToUpperInvariant() })
   foreach ($key in $keys) { [Desk]::Key($key, $false, $key -in $Extended) }
@@ -6546,6 +6546,59 @@ Scenario 'share-queue' {
       Stop-Player
     } finally { Remove-SmbShare -Name 'okp-films' -Force -ErrorAction Ignore }
   }
+}
+# As other programs write one: C:/films/a.mkv, //server/share/a.mkv, a line that begins at its folder, and an address (#1680).
+Scenario 'other-slashes' {
+  $server = [FakeServer]::new()
+  $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+  $list = Join-Path $Media 'other-slashes.m3u'
+  $slash = { param([string]$Path) $Path.Replace('\', '/') }
+  $third = Get-FilmPath $Films[1]
+  '#EXTM3U', (& $slash (Get-FilmPath $Films[3])), (& $slash ('\\localhost\' + $third[0] + '$' + $third.Substring(2))),
+    [IO.Path]::GetRelativePath($Media, (Get-FilmPath $Films[2])), "http://127.0.0.1:$($server.Port)/film.mkv" | Set-Content $list
+  $titles = { Assert (Open-UpNext) 'There is no queue.'; [Desk]::Move(200, 200); Start-Sleep -Milliseconds 500; $all = (Get-UpNext) -join ' / '
+    Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 500; $all }
+  $go = { param([string]$Key, [string]$Film)
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key $Key
+    Find "$Film*" 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 2
+    $now = & $titles
+    Write-Line "  ${Key}: $Film, of $now"
+    Assert ($now -eq $script:Listed) 'The list is another one.'
+  }
+  try {
+    Step 'Next and Previous stay in the list' {
+      New-Profile
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Open-InPlayer @($list) $Films[3]
+      $script:Listed = & $titles
+      Write-Line "  the list: $Listed"
+      Assert ($Listed.StartsWith("$($Films[3]) / $($Films[1]) / $($Films[2]) / ")) 'It is another list.'
+      & $go 'PageDown' $Films[1]
+      & $go 'PageDown' $Films[2]
+      & $go 'PageUp' $Films[1]
+      Save-Picture 'the list after Next and Previous' $MainWindow
+    }
+    Step 'the next start brings the list back' {
+      Step-Forward 2
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Send-Key 'Space'
+      Start-Sleep -Seconds 1
+      $time = Get-PlayingTime
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+      Start-Sleep -Seconds 2
+      $now = & $titles; $then = Get-PlayingTime
+      Write-Line "  the next start: $now, at $then s and not $time s"
+      Assert ($now -eq $script:Listed) 'The list is another one.'
+      Assert ([Math]::Abs($then - $time) -le 2) 'The place is another one.'
+      Stop-Player
+    }
+  } finally { $server.Dispose() }
 }
 Scenario 'silent-disk-clear' {
   if (-not $StandIn) { Skip 'a queue whose disk is silent, and Clear history' $NoStandIn; return }

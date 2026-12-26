@@ -129,6 +129,7 @@ jobs:
           - { name: saved-queue, scenarios: "'saved-queue'" }
           - { name: silent-disk, scenarios: "'silent-disk'" }
           - { name: share-queue, scenarios: "'share-queue'" }
+          - { name: other-slashes, scenarios: "'other-slashes'" }
           - { name: silent-disk-clear, scenarios: "'silent-disk-clear'" }
           - { name: silent-disk-trash, scenarios: "'silent-disk-trash'" }
           - { name: film-choices, scenarios: "'film-choices', 'jellyfin-film-waits', 'second-subtitles', 'stopped-queue-panel', 'waiting-bar-button'" }

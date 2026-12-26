@@ -6,8 +6,9 @@ namespace OkPlayer.Core;
 /// written. Windows reads these steps as text, links included, so the disk is not asked.</summary>
 internal static class ParentSteps
 {
-    /// <summary>The same file without <c>..</c>. Anything but a full path with such a step comes back as it is:
-    /// addresses, relative paths, and <c>\\?\</c> paths, where <c>..</c> is an ordinary name.</summary>
+    /// <summary>The same file without <c>..</c> and with <c>\</c> between the names, as the player names what it opens. Other
+    /// programs write <c>C:/films/a.mkv</c> into a playlist (#1680). Anything but a full path comes back as it is: addresses,
+    /// relative paths, and <c>\\?\</c> paths, where <c>..</c> is an ordinary name.</summary>
     public static string Drop(string path)
     {
         if (path.Contains("://"))
@@ -15,7 +16,7 @@ internal static class ParentSteps
         string text = path.Replace('/', '\\');
         int root = RootLength(text);
         string[] parts = text[root..].Split('\\');
-        if (root == 0 || System.Array.IndexOf(parts, "..") < 0)
+        if (root == 0 || (text == path && System.Array.IndexOf(parts, "..") < 0))
             return path;
         var kept = new List<string>();
         foreach (string part in parts)

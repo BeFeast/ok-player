@@ -10,6 +10,10 @@ public class NetworkPathTests
     [Theory]
     [InlineData(@"\\nas\media\movie.mkv", true)]        // plain UNC share
     [InlineData(@"\\?\UNC\nas\media\movie.mkv", true)]  // extended-length UNC
+    [InlineData(@"//nas/media/movie.mkv", true)]        // the same with the other slash
+    [InlineData(@"\/nas\media\movie.mkv", true)]
+    [InlineData(@"//?/UNC/nas/media/movie.mkv", true)]
+    [InlineData(@"//?/C:/media/movie.mkv", false)]
     [InlineData(@"\\?\C:\media\movie.mkv", false)]      // extended-length LOCAL path — a drive, not a share
     [InlineData(@"C:\media\movie.mkv", false)]          // local fixed drive
     [InlineData(@"movie.mkv", false)]                   // relative — not rooted

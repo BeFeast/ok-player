@@ -1,5 +1,6 @@
 //! Classifies a path as a network location — port of `src/OkPlayer.Core/NetworkPath.cs`; the
-//! C# suite in `tests/OkPlayer.Tests/NetworkPathTests.cs` is the executable spec. A network
+//! C# suite in `tests/OkPlayer.Tests/NetworkPathTests.cs` is the executable spec, but for
+//! `//server/share`: Windows reads it as a share, and elsewhere it is a local path. A network
 //! location is a UNC path (`\\server\share\…`) or a path on a **mapped network drive** (an
 //! SMB/NFS mount surfaced as e.g. `Z:\`). Used to **bypass synchronous filesystem probes**
 //! (stat calls and friends) for network paths on the UI thread: an SMB share that is slow,

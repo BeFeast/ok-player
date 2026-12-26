@@ -536,6 +536,19 @@ public class HistoryServiceTests : IDisposable
         Assert.Equal(2, h.All().Count);
     }
 
+    [Fact]
+    public void AnEntryNamedWithTheOtherSlash_KeepsItsPlaceUnderThePlainName()
+    {
+        var before = New();
+        before.Record(Movie.Replace('\\', '/'), 1800, 5000);
+        before.Record("//nas/films/other.mkv", 700, 5000);
+
+        var h = New();
+        Assert.Equal(1800, h.Get(Movie)!.Position);
+        Assert.Equal(700, h.Get(@"\\nas\films\other.mkv")!.Position);
+        Assert.Equal(2, h.All().Count);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
