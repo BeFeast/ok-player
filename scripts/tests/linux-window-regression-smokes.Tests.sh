@@ -375,3 +375,6 @@ assert_contains "$missing_output/results.tsv" \
   $'non_osc_window_drag\tFAIL\tmissing evidence=window-drag/results.txt'
 
 printf 'Linux window regression smoke runner tests passed.\n'
+
+# The workflow names its tests one by one. This one is of the same check.
+"$ROOT/scripts/tests/linux-window-drag-waits.Tests.sh"
