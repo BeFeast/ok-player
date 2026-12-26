@@ -22,7 +22,7 @@ public sealed partial class ScribeWindow : Window
     private readonly double _duration;
     private readonly Func<bool> _isPrivate;
     private CancellationTokenSource? _cancel;
-    private Task? _work;
+    private UnfinishedFile? _unfinished; // the audio of what is being sent
     private string? _link;
     private bool _accepted; // Scribe has the audio: there is nothing left to cancel
     private bool _hidden;
@@ -91,13 +91,16 @@ public sealed partial class ScribeWindow : Window
         Close();
     }
 
-    /// <summary>Stop, and wait briefly so that neither ffmpeg nor the extracted audio stays. Touches nothing of the window,
-    /// so it may run on any thread while the UI thread is stuck.</summary>
+    /// <summary>Stop, so that neither ffmpeg nor the extracted audio stays. All on this thread: the send needs one of the pool
+    /// for it, which may come too late. Touches nothing of the window, so it may run on any thread while the UI thread is
+    /// stuck.</summary>
     public void StopSending()
     {
+        if (_unfinished is not { } unfinished)
+            return;
         _cancel?.Cancel();
-        try { _work?.Wait(TimeSpan.FromSeconds(2)); }
-        catch (AggregateException) { /* canceled or failed: either way it ended */ }
+        PlayerTools.EndAll();
+        unfinished.RemoveAtClose(TimeSpan.FromSeconds(2));
     }
 
     private void Hide()
@@ -140,9 +143,9 @@ public sealed partial class ScribeWindow : Window
             using ScribeClient client = await ScribeConnection.ConnectAsync(cancel.Token);
             var send = new ScribeSend(client, ExtractAsync, _isPrivate);
             var progress = new Progress<ScribeProgress>(p => OnProgress(p, client.Origin, cancel));
-            Task<ScribeJob> work = Task.Run(() => send.RunAsync(_duration, AudioDirectory, progress, cancel.Token));
-            _work = work;
-            ScribeJob job = await work;
+            var unfinished = new UnfinishedFile();
+            _unfinished = unfinished;
+            ScribeJob job = await Task.Run(() => send.RunAsync(_duration, AudioDirectory, progress, cancel.Token, unfinished));
             _link = job.TranscriptId is { } id ? client.TranscriptUrl(id) : client.Origin;
             Finish(InfoBarSeverity.Success, job switch
             {
@@ -204,7 +207,7 @@ public sealed partial class ScribeWindow : Window
     private void Finish(InfoBarSeverity severity, string title, string detail)
     {
         _cancel = null;
-        _work = null;
+        _unfinished = null;
         if (_closed)
             return;
         ShowNotice(severity, title, detail);
