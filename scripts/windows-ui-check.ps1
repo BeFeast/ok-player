@@ -6323,9 +6323,23 @@ function Use-SavedQueue {
 }
 
 # The document of the queue is there until the disk of its film has answered, and gone before the film opens (#1650).
-# The film is on a computer that does not answer: Windows asks for it for some twenty seconds, once. After that it says no
-# at once for a while, so each of these has a machine of its own.
-function Start-OnSilentDisk([string]$Film = '\\10.255.255.1\films\film.mkv') {
+# The film is on a drive Q that leads to a computer that does not answer: Windows asks for it for some twenty seconds, once.
+# After that it says no at once for a while, so each of these has a machine of its own. A path with the name of a computer
+# is no good here: the core keeps none in a queue.
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class Drives
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool DefineDosDevice(uint flags, string name, string target);
+    public static bool Point(string drive, string target) { return DefineDosDevice(9, drive, target); } // as it is, and nobody is told
+    public static bool Remove(string drive) { return DefineDosDevice(2, drive, null); }
+}
+'@
+function Connect-SilentDrive {
+  Assert (-not [Environment]::GetLogicalDrives().Contains('Q:\')) 'This machine has a drive Q.'
+  Assert ([Drives]::Point('Q:', '\Device\Mup\10.255.255.1\films')) 'The drive cannot be made.'
+}
+function Start-OnSilentDisk([string]$Film = 'Q:\films\film.mkv') {
   & $leave
   $script:Document = (Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1).FullName
   $script:Kept = Get-Content $Document -Raw
@@ -6337,7 +6351,7 @@ function Start-OnSilentDisk([string]$Film = '\\10.255.255.1\films\film.mkv') {
   Start-Player
 }
 function Assert-StillSilent([double]$Then) { # it has to be silent until then, or the step says nothing
-  [IO.File]::Exists('\\10.255.255.1\films\film.mkv') | Out-Null
+  [IO.File]::Exists('Q:\films\film.mkv') | Out-Null
   Write-Line "  it was needed for $([Math]::Round($Then, 1)) s, and was silent for $([Math]::Round($Asked.Elapsed.TotalSeconds, 1)) s"
   Assert ($Asked.Elapsed.TotalSeconds -gt $Then + 1) 'The computer answered too soon.'
 }
@@ -6401,8 +6415,8 @@ Scenario 'saved-queue' {
     Stop-Player
   }
   Step 'a queue whose drive is not connected is there again once it is' {
-    Assert (-not (Test-Path 'Q:\')) 'This machine has a drive Q.'
-    Start-OnSilentDisk 'Q:\films\film.mkv'
+    Assert (-not [Environment]::GetLogicalDrives().Contains('Q:\')) 'This machine has a drive Q.'
+    Start-OnSilentDisk
     Start-Sleep -Seconds 2
     Stop-Player
     $there = & $documents
@@ -6454,6 +6468,7 @@ Scenario 'saved-queue' {
 Scenario 'silent-disk' {
   if (-not $StandIn) { Skip 'a queue whose disk is silent' $NoStandIn; return }
   . Use-SavedQueue
+  Connect-SilentDrive
   Step 'a queue whose disk is silent is there again once the disk answers' {
     Start-OnSilentDisk
     Stop-Player
@@ -6472,7 +6487,7 @@ Scenario 'silent-disk' {
     Start-Sleep -Seconds 2
     Stop-Player
     $there = & $documents
-    $watch = [Diagnostics.Stopwatch]::StartNew(); [IO.File]::Exists('\\10.255.255.1\films\film.mkv') | Out-Null
+    $watch = [Diagnostics.Stopwatch]::StartNew(); [IO.File]::Exists('Q:\films\film.mkv') | Out-Null
     Write-Line "  the answer takes $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) s; on disk: '$there'"
     Assert $there 'The document is gone.'
     $Kept | Set-Content $Document -NoNewline
@@ -6483,6 +6498,7 @@ Scenario 'silent-disk' {
 Scenario 'silent-disk-clear' {
   if (-not $StandIn) { Skip 'a queue whose disk is silent, and Clear history' $NoStandIn; return }
   . Use-SavedQueue
+  Connect-SilentDrive
   Step 'while the disk is silent, a private session is switched on and off and History is cleared: no queue comes back' {
     Start-OnSilentDisk
     $settings = Open-YouTubeSettings
