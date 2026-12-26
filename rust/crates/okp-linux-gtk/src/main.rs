@@ -2882,10 +2882,7 @@ fn run_player_application() -> glib::ExitCode {
     // It can disappear between those D-Bus calls while its shutdown completes.
     // Retrying here is safe: no launch has been delivered by this attempt yet.
     if let Err(error) = app.register(None::<&gtk::gio::Cancellable>) {
-        if error.matches(gtk::gio::DBusError::NoReply)
-            || error.matches(gtk::gio::DBusError::ServiceUnknown)
-            || error.matches(gtk::gio::DBusError::NameHasNoOwner)
-        {
+        if primary_has_gone(&error) {
             return RETRY_CLOSING_PRIMARY;
         }
         eprintln!("Could not register the player: {error}");
@@ -2901,6 +2898,23 @@ fn run_player_application() -> glib::ExitCode {
     } else {
         result
     }
+}
+
+/// Whether a registration failed because the player that had the name is leaving. It takes
+/// its object off the bus first and gives the name up after that, so for a moment the name
+/// answers that there is no such object.
+fn primary_has_gone(error: &glib::Error) -> bool {
+    use gtk::gio::DBusError;
+    [
+        DBusError::NoReply,
+        DBusError::ServiceUnknown,
+        DBusError::NameHasNoOwner,
+        DBusError::UnknownMethod,
+        DBusError::UnknownObject,
+        DBusError::UnknownInterface,
+    ]
+    .into_iter()
+    .any(|gone| error.matches(gone))
 }
 
 /// Run `app` with the process's raw arguments. `ApplicationExtManual::run` collects

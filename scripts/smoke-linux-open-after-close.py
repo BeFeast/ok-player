@@ -4,6 +4,8 @@
 Uses the supplied DISPLAY (or Xvfb), a private D-Bus session and a fresh profile.
 The preload shim slows real queue I/O; no player code is replaced. Logs remain
 in the supplied output directory, including on failure.
+A stand-in then plays the last moment of a close: it has the player's name on the bus, but
+no object behind it, and leaves once a launch has asked it twice.
 OKP_SMOKE_OPEN_DELAY_SECONDS can move the launch nearer the end of the flush.
 """
 
@@ -63,6 +65,32 @@ int fsync(int fd) {
 ''')
     preload = output / "slow-queue.so"
     subprocess.run(["cc", "-shared", "-fPIC", "-o", preload, shim, "-ldl"], check=True)
+    leaving_source = output / "leaving.c"
+    leaving_source.write_text(r'''
+#include <gio/gio.h>
+
+static GDBusMessage *asked(GDBusConnection *bus, GDBusMessage *message, gboolean incoming,
+                           gpointer data) {
+    if (incoming && g_dbus_message_get_message_type(message) == G_DBUS_MESSAGE_TYPE_METHOD_CALL)
+        g_printerr("asked\n");
+    return message;
+}
+static void on_bus(GDBusConnection *bus, const char *name, gpointer data) {
+    g_dbus_connection_add_filter(bus, asked, NULL, NULL);
+}
+static void on_name(GDBusConnection *bus, const char *name, gpointer data) {
+    g_printerr("has the name\n");
+}
+int main(void) {
+    g_bus_own_name(G_BUS_TYPE_SESSION, "com.befeast.okplayer", G_BUS_NAME_OWNER_FLAGS_NONE,
+                   on_bus, on_name, NULL, NULL, NULL);
+    g_main_loop_run(g_main_loop_new(NULL, FALSE));
+}
+''')
+    leaving = output / "leaving"
+    flags = subprocess.run(["pkg-config", "--cflags", "--libs", "gio-2.0"],
+                           check=True, text=True, capture_output=True).stdout.split()
+    subprocess.run(["cc", "-o", leaving, leaving_source, *flags], check=True)
     media = output / "media"
     media.mkdir()
     first = media / "first.mkv"
@@ -91,12 +119,12 @@ int fsync(int fd) {
     processes = []
     logs = []
 
-    def start(name, args, cwd=None):
+    def start(name, args, cwd=None, program=binary):
         path = output / (name + ".log")
         log = path.open("w")
         logs.append(log)
         process = subprocess.Popen(
-            [binary, *args], cwd=cwd, env=environment,
+            [program, *args], cwd=cwd, env=environment,
             stdout=log, stderr=subprocess.STDOUT,
         )
         processes.append(process)
@@ -168,6 +196,22 @@ int fsync(int fd) {
         wait_for("normal forwarding stopped working", lambda: loaded(new_log, first.name, 2))
         assert new.poll() is None
         print("PASS: forwarding to the live player still replaces its queue", flush=True)
+
+        new.terminate()
+        assert new.wait(timeout=10) == 0, "the second player failed during shutdown"
+        stand_in, asked = start("leaving", [], program=str(leaving))
+        wait_for("the stand-in did not get the player's name", lambda:
+                 "has the name" in asked.read_text())
+        late, late_log = start("late", [next_file.name], cwd=next_dir)
+        wait_for("the launch gave up on a player that was leaving", lambda:
+                 asked.read_text().count("asked") >= 2)
+        assert not windows(late), "a player opened beside the one that had the name"
+        stand_in.kill()
+        wait_for("the file was lost in the last moment of the close", lambda:
+                 loaded(late_log, next_file.name, 1))
+        wait_for("the file opened after the last moment but did not play", lambda:
+                 "'Playing'" in property_value("PlaybackStatus") and position() > 0)
+        print("PASS: a launch outlives the last moment of a close", flush=True)
     finally:
         for process in reversed(processes):
             if process.poll() is None:
