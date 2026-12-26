@@ -124,12 +124,16 @@ public sealed class JellyfinTests : IDisposable
         var client = new JellyfinClient();
         var login = JsonSerializer.Serialize(
             new { action = "login", server = slow.Address, username = "Ada", password = "p" });
-        var request = Task.Run(() => client.Request(login));
+        // Each on a thread of its own: other tests can hold every shared one for longer than these limits, which are about
+        // the client.
+        static Task<T> Aside<T>(Func<T> work) =>
+            Task.Factory.StartNew(work, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        var request = Aside(() => client.Request(login));
         try
         {
             Assert.True(arrived.Wait(TimeSpan.FromSeconds(10)));
-            await Task.Run(client.CancelReports).WaitAsync(TimeSpan.FromSeconds(5));
-            await Task.Run(client.Dispose).WaitAsync(TimeSpan.FromSeconds(5));
+            await Aside(() => { client.CancelReports(); return true; }).WaitAsync(TimeSpan.FromSeconds(5));
+            await Aside(() => { client.Dispose(); return true; }).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(request.IsCompleted);
         }
         finally
