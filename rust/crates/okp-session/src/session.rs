@@ -3192,7 +3192,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        lock(&self.shared.state).quit(&*self.shared.engine);
+        let karaoke = lock(&self.shared.state).quit(&*self.shared.engine);
         self.shared.running.store(false, Ordering::Release);
         self.shared.engine.set_listener(None);
         self.shared.signal.notify();
@@ -3203,8 +3203,15 @@ impl Drop for Session {
                 let _ = thread.join();
             }
         }
+        // Last, and without the lock: whatever the service does, everything is saved by now.
+        if let Some(karaoke) = karaoke {
+            karaoke.wait(KARAOKE_SHUTDOWN_GRACE);
+        }
     }
 }
+
+/// How long the process waits for a cancelled karaoke job to tell its service.
+const KARAOKE_SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 
 fn event_loop(shared: &Arc<Shared>) {
     let mut deadline = None;
@@ -5319,8 +5326,8 @@ impl State {
     }
 
     /// Fold in the engine's last report and save the history: the session is
-    /// closing.
-    fn quit(&mut self, engine: &dyn Engine) {
+    /// closing. Returns the karaoke job that still has to tell its service.
+    fn quit(&mut self, engine: &dyn Engine) -> Option<crate::karaoke::KaraokeFarewell> {
         self.relaunch.cancel();
         self.url_resolver.cancel();
         self.url_resolver.prefetch_queue(None);
@@ -5346,6 +5353,7 @@ impl State {
         self.refresh(engine, Instant::now());
         self.replay_engine_path = None;
         self.history.quit(&mut self.queue);
+        self.karaoke.shutdown_detached()
     }
 
     fn capture_eligibility(&self) -> Result<(Option<PathBuf>, SavedCaptureContext), String> {
@@ -12378,6 +12386,7 @@ mod tests {
     mod chapters;
     /// Clip export eligibility, execution, cancellation, and duration verification.
     mod clip_export;
+    mod karaoke_quit;
     /// The open panel's types and the plan for opened paths, through the session.
     mod open_paths;
     /// The playlist through the session: folder scans, auto-advance, commands.

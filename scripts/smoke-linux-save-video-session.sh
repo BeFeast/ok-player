@@ -18,6 +18,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export OKP_SMOKE_WAIT="$ROOT/scripts/smoke-wait.sh" # for the session below
 BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-save-video-session-smoke}"
 if [[ "$BINARY" == */* ]]; then
@@ -109,6 +110,7 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
+source "$OKP_SMOKE_WAIT"
 BINARY="$1"
 OUT_DIR="$2"
 XDOTOOL="$(command -v xdotool)"
@@ -177,23 +179,12 @@ with open(sys.argv[2], "w") as port:
 server.serve_forever()
 PY
 server_pid=$!
-for _ in $(seq 1 40); do
-  [[ -s "$OUT_DIR/http-port" ]] && break
-  sleep 0.1
-done
+smoke_wait_server "$server_pid" "$OUT_DIR/http-port"
 URL="http://127.0.0.1:$(cat "$OUT_DIR/http-port")/clip.mp4"
 echo "$URL" >"$OUT_DIR/url"
 
 LOG=""
-wait_for() { # timeout needle
-  local deadline=$((SECONDS + $1))
-  while ((SECONDS < deadline)); do
-    grep -qF -- "$2" "$LOG" 2>/dev/null && return 0
-    kill -0 "$app_pid" 2>/dev/null || return 1
-    sleep 0.2
-  done
-  return 1
-}
+wait_for() { smoke_wait "$1" "$app_pid" smoke_file_has "$LOG" "$1"; }
 
 fail() {
   timing "deadline: $*"
@@ -229,10 +220,10 @@ JSON
 
 # 1. Save the playing video.
 launch save
-if ! wait_for 60 'interaction: save-video-stage=Downloading video'; then
+if ! wait_for 'interaction: save-video-stage=Downloading video'; then
   fail "save: the download never started"
   stall_hook save
-elif ! wait_for 60 'interaction: save-video-notice=Video saved to '; then
+elif ! wait_for 'interaction: save-video-notice=Video saved to '; then
   fail "save: the video was never saved"
 fi
 sleep 0.5
@@ -240,28 +231,22 @@ stop_app
 
 # 2. Cancel a download that never finishes.
 launch cancel
-if ! wait_for 60 'interaction: save-video-stage=Downloading video'; then
+if ! wait_for 'interaction: save-video-stage=Downloading video'; then
   fail "cancel: the download never started"
   stall_hook cancel
 else
-  for _ in $(seq 1 50); do
-    [[ -s "$OUT_DIR/cancel-tools/pid" ]] && break
-    sleep 0.2
-  done
+  smoke_wait "the stand-in downloader" "$app_pid" smoke_file_is_filled "$OUT_DIR/cancel-tools/pid" || true
   ls -A "$OUT_DIR/cancel-saved" >"$OUT_DIR/cancel-while-running.txt" 2>/dev/null || true
-  dialog_id=""
-  for _ in $(seq 1 50); do
-    dialog_id="$("$XDOTOOL" search --onlyvisible --name '^Save video$' 2>/dev/null | head -n1 || true)"
-    [[ -n "$dialog_id" ]] && break
-    sleep 0.2
-  done
+  within 10 smoke_wait "the Save video window" "$app_pid" \
+    "$XDOTOOL" search --onlyvisible --name '^Save video$' >/dev/null || true
+  dialog_id="$("$XDOTOOL" search --onlyvisible --name '^Save video$' 2>/dev/null | head -n1 || true)"
   if [[ -z "$dialog_id" ]]; then
     fail "cancel: no Save video progress window"
   else
     "$XDOTOOL" windowactivate "$dialog_id" >/dev/null 2>&1 || "$XDOTOOL" windowfocus "$dialog_id" || true
     sleep 0.3
     "$XDOTOOL" key --clearmodifiers Escape
-    if ! wait_for 20 'interaction: save-video-notice=Save canceled'; then
+    if ! within 20 wait_for 'interaction: save-video-notice=Save canceled'; then
       fail "cancel: Escape did not cancel the save"
     fi
   fi

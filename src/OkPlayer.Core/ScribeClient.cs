@@ -352,7 +352,7 @@ public sealed class ScribeClient : IDisposable
 
         private FileStream OpenAudio()
         {
-            try { return new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true); }
+            try { return new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096, useAsync: true); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 throw new HttpRequestException(AudioMessage, new ScribeException(AudioMessage));

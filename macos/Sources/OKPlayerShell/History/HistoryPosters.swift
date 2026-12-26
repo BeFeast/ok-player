@@ -15,7 +15,8 @@ final class PosterDecodes: @unchecked Sendable {
         let workers: OperationQueue
     }
     private let queue: DispatchQueue?
-    private let volume: @Sendable (String) -> String
+    /// Tells the volumes of any number of paths, from what is mounted when it is asked for.
+    private let volumes: @Sendable () -> (String) -> String
     private var lanes: [String: Lane] = [:]
     private let lock = NSLock()
     private var latest: [String: BlockOperation] = [:]
@@ -24,10 +25,10 @@ final class PosterDecodes: @unchecked Sendable {
     private let ended = NSCondition()
     private let patience: TimeInterval
 
-    init(queue: DispatchQueue?, patience: TimeInterval, volume: @escaping @Sendable (String) -> String) {
+    init(queue: DispatchQueue?, patience: TimeInterval, volumes: @escaping @Sendable () -> (String) -> String) {
         self.queue = queue
         self.patience = patience
-        self.volume = volume
+        self.volumes = volumes
     }
 
     private func lane(_ volume: String) -> Lane {
@@ -48,15 +49,47 @@ final class PosterDecodes: @unchecked Sendable {
     /// Look at the file `path` in turn with the others of its volume. A link is not followed:
     /// the core makes no picture through one.
     func look(at path: String, work: @escaping @Sendable (String) -> Void) {
-        let place = volume(path)
-        lane(place).files.async { work(place) }
+        look(at: [path]) { _, place in work(place) }
     }
 
-    /// The volume of `path` by its names alone, which asks no disk: one below `/Volumes`, or
-    /// the one the system is on. The session tells them apart in the same way.
-    @Sendable static func volume(of path: String) -> String {
+    /// The same for many files, with one look at what is mounted. `work` gets each path and its volume.
+    func look(at paths: [String], work: @escaping @Sendable (String, String) -> Void) {
+        let volume = volumes()
+        for path in paths {
+            let place = volume(path)
+            lane(place).files.async { work(path, place) }
+        }
+    }
+
+    @Sendable static func mountedVolumes() -> (String) -> String {
+        let mounts = mounts()
+        return { volume(of: $0, mounts: mounts) }
+    }
+
+    /// The volume of `path`, wherever it is mounted. The session tells them apart in the same way.
+    @Sendable static func volume(of path: String) -> String { volume(of: path, mounts: mounts()) }
+
+    /// By names alone, which asks no disk: one of `mounts`, one below `/Volumes`, or the one the system is on.
+    static func volume(of path: String, mounts: [String]) -> String {
+        // The volume with the viewer's files is shown as a part of the system's.
+        let files = "/System/Volumes/Data"
+        // What is mounted on it can be reached by both paths.
+        let places = mounts.flatMap { $0.hasPrefix(files + "/") ? [$0, String($0.dropFirst(files.count))] : [$0] }
+        let mounted = places.filter { $0 != "/" && $0 != files && (path == $0 || path.hasPrefix($0 + "/")) }
+        if let place = mounted.max(by: { $0.utf8.count < $1.utf8.count }) { return place }
         let names = path.split(separator: "/")
         return names.first == "Volumes" ? "/" + names.prefix(2).joined(separator: "/") : "/"
+    }
+
+    /// What the kernel remembers of its mounts: with `MNT_NOWAIT` no disk is asked.
+    static func mounts() -> [String] {
+        let room = Int(max(0, getfsstat(nil, 0, MNT_NOWAIT))) + 8 // another one may be mounted in between
+        let found: [statfs] = Array(unsafeUninitializedCapacity: room) { mounts, count in
+            count = Int(max(0, getfsstat(mounts.baseAddress, Int32(room * MemoryLayout<statfs>.stride), MNT_NOWAIT)))
+        }
+        return found.map { mount in
+            withUnsafeBytes(of: mount.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }
     }
 
     /// Read a video. Two at a time do, whatever the volumes, but one that has not come back for
@@ -141,7 +174,7 @@ final class HistoryPosters: @unchecked Sendable {
          sharing history: HistoryPosters? = nil,
          isTurned: @escaping @Sendable (String) -> Bool? = UprightPicture.isTurned,
          fingerprint: @escaping @Sendable (String) -> String? = HistoryPosters.fingerprint,
-         volume: @escaping @Sendable (String) -> String = PosterDecodes.volume, patience: TimeInterval = 5) {
+         volumes: @escaping @Sendable () -> (String) -> String = PosterDecodes.mountedVolumes, patience: TimeInterval = 5) {
         let sibling: URL? = directory.flatMap { folder in
             let other: String
             switch folder.lastPathComponent {
@@ -153,7 +186,7 @@ final class HistoryPosters: @unchecked Sendable {
         }
         let shared = sibling != nil && history?.directory?.path == sibling?.path ? history : nil
         self.queue = shared?.queue ?? queue ?? DispatchQueue(label: "uk.oklabs.ok-player.history-posters", qos: .utility)
-        self.decodes = shared?.decodes ?? PosterDecodes(queue: queue, patience: patience, volume: volume)
+        self.decodes = shared?.decodes ?? PosterDecodes(queue: queue, patience: patience, volumes: volumes)
         self.isTurned = isTurned
         self.fingerprint = fingerprint
         self.decode = decoder ?? { HistoryPosters.decodeFrame(path: $0, duration: $1) }
@@ -206,15 +239,13 @@ final class HistoryPosters: @unchecked Sendable {
 
     func evict(paths: [String]) {
         lock.withLock { for path in paths { evictions[path, default: 0] &+= 1 } }
-        for path in paths {
-            decodes.look(at: path) { [self] _ in
-                guard let key = fingerprint(path) else { return }
-                lookupQueue.sync {
-                    images.removeObject(forKey: key as NSString)
-                    retryAfter.removeObject(forKey: key as NSString)
-                    guard let directory, Self.fileType(directory) == .typeDirectory else { return }
-                    unlink(directory.appendingPathComponent(key + ".png").path)
-                }
+        decodes.look(at: paths) { [self] path, _ in
+            guard let key = fingerprint(path) else { return }
+            lookupQueue.sync {
+                images.removeObject(forKey: key as NSString)
+                retryAfter.removeObject(forKey: key as NSString)
+                guard let directory, Self.fileType(directory) == .typeDirectory else { return }
+                unlink(directory.appendingPathComponent(key + ".png").path)
             }
         }
     }

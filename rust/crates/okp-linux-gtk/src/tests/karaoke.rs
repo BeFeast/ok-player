@@ -17,7 +17,7 @@ use okp_mpv::{Track, TrackKind};
 use okp_session::karaoke::{EngineStep, KaraokeAction, KaraokeMode, KaraokeState};
 
 #[derive(Clone, Debug)]
-enum ServerBehavior {
+pub(super) enum ServerBehavior {
     Complete {
         include_vocals: bool,
         lyrics: Option<String>,
@@ -26,12 +26,14 @@ enum ServerBehavior {
         include_vocals: bool,
     },
     HoldUntilCancelled,
+    /// Takes the cancel and says nothing for this long.
+    HoldAndTakeCancelsSilently(Duration),
     Unauthorized,
     DelayThenComplete(Duration),
 }
 
-struct LocalKaraokeServer {
-    base_url: String,
+pub(super) struct LocalKaraokeServer {
+    pub(super) base_url: String,
     uploads: Arc<AtomicUsize>,
     cancels: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
@@ -39,7 +41,7 @@ struct LocalKaraokeServer {
 }
 
 impl LocalKaraokeServer {
-    fn start(behavior: ServerBehavior) -> Self {
+    pub(super) fn start(behavior: ServerBehavior) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test service");
         listener
             .set_nonblocking(true)
@@ -91,7 +93,7 @@ impl LocalKaraokeServer {
         self.uploads.load(Ordering::Acquire)
     }
 
-    fn cancel_count(&self) -> usize {
+    pub(super) fn cancel_count(&self) -> usize {
         self.cancels.load(Ordering::Acquire)
     }
 }
@@ -164,7 +166,9 @@ fn handle_connection(
         }
         let status = match behavior {
             ServerBehavior::FailOnceThenComplete { .. } if n == 1 => "failed",
-            ServerBehavior::HoldUntilCancelled => "separating",
+            ServerBehavior::HoldUntilCancelled | ServerBehavior::HoldAndTakeCancelsSilently(_) => {
+                "separating"
+            }
             _ => "completed",
         };
         let error = if status == "failed" {
@@ -181,6 +185,9 @@ fn handle_connection(
 
     if method == "POST" && path.starts_with("/jobs/") && path.ends_with("/cancel") {
         cancels.fetch_add(1, Ordering::AcqRel);
+        if let ServerBehavior::HoldAndTakeCancelsSilently(silence) = behavior {
+            thread::sleep(*silence);
+        }
         if let Some(id_str) = path
             .strip_prefix("/jobs/")
             .and_then(|rest| rest.strip_suffix("/cancel"))
@@ -201,7 +208,10 @@ fn handle_connection(
         let is_cancelled = cancelled_jobs.lock().unwrap().contains(&id);
         let status = if is_cancelled {
             "cancelled"
-        } else if matches!(behavior, ServerBehavior::HoldUntilCancelled) {
+        } else if matches!(
+            behavior,
+            ServerBehavior::HoldUntilCancelled | ServerBehavior::HoldAndTakeCancelsSilently(_)
+        ) {
             "separating"
         } else {
             "completed"
@@ -841,4 +851,67 @@ fn a_vocal_level_chosen_while_the_settings_cannot_be_read_joins_them_later() {
     state.borrow_mut().settings = saved;
     save().unwrap();
     assert_eq!(service().as_deref(), Some("https://new.example.test"));
+}
+
+/// #1685: the real way out of the window, with a song that plays and a service that is silent.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn closing_the_window_tells_the_service_and_nobody_hears_the_song_meanwhile() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let service = LocalKaraokeServer::start(ServerBehavior::HoldAndTakeCancelsSilently(
+            Duration::from_secs(8),
+        ));
+        let song = MediaSource::local(&write_dummy_flac(root.path(), "song.flac"));
+        let mut karaoke = ShellKaraoke::new(
+            Some(root.path().join("cache")),
+            Some(service.base_url.clone()),
+            None,
+            0,
+        );
+        karaoke.observe(Some(&song), true, Some("Song"), false);
+        let _ = karaoke.dispatch(&KaraokeAction::Start {});
+        assert!(wait_until(|| {
+            karaoke.poll();
+            karaoke.view().state == KaraokeState::Processing
+        }));
+        let log = root.path().join("mpv.log");
+        let options = [
+            ("ao".to_owned(), "null".to_owned()),
+            ("log-file".to_owned(), log.display().to_string()),
+        ];
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            karaoke,
+            mpv: Some(Mpv::new_headless_with_options(&options).expect("libmpv is required")),
+            ..PlayerState::default()
+        }));
+        let app = test_application();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        window.present();
+        connect_progress_persistence(&app, &window, Rc::clone(&state), Rc::default());
+        settle_main_loop(5);
+        let paused = || {
+            let log = fs::read_to_string(&log).unwrap_or_default();
+            log.lines().any(|line| {
+                line.contains("Run command: set") && line.contains("pause") && line.contains("yes")
+            })
+        };
+        assert!(!paused());
+
+        window.close();
+
+        assert!(!window.is_visible());
+        // Within the wait for the service, which says nothing, and not only at its end.
+        let end = Instant::now() + crate::save_video::SHUTDOWN_GRACE / 2;
+        while Instant::now() < end && !(paused() && service.cancel_count() == 1) {
+            settle_main_loop(1);
+        }
+        assert!(paused(), "the song goes on without a window");
+        assert_eq!(service.cancel_count(), 1, "the service was not told");
+        let end = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < end {
+            settle_main_loop(1); // the shutdown ends
+        }
+    });
 }

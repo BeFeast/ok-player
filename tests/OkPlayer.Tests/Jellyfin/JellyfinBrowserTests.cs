@@ -435,7 +435,7 @@ public sealed class JellyfinBrowserTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Leaving_the_page_or_choosing_again_drops_the_earlier_choice(bool leave)
+    public Task Leaving_the_page_or_choosing_again_drops_the_earlier_choice(bool leave) => Ui.RunAsync(async () =>
     {
         await SignInAsync();
         var video = Row("Fresh").Video!;
@@ -460,5 +460,5 @@ public sealed class JellyfinBrowserTests : IDisposable
         Assert.Null(await first);
         if (second is not null)
             Assert.NotNull((await second)!.Playback);
-    }
+    });
 }

@@ -230,14 +230,16 @@ public sealed class KaraokeSession : IDisposable
 
     private void Finish(bool dispose)
     {
-        Task finished = Task.Run(async () =>
+        // On a thread of its own. The shared ones can all be taken, by a server that does not answer for one, and then the
+        // player would end before its turn came, and the job would go on at the service (#1671).
+        Task finished = Task.Factory.StartNew(() =>
         {
-            if (await _core.ConfigureAwait(false) is not { } core)
+            if (_core.GetAwaiter().GetResult() is not { } core)
                 return;
             Try(() => core.Ask(new CloseKaraoke((ulong)CloseLimit.TotalMilliseconds)));
             if (dispose)
                 core.Dispose();
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         finished.Wait(CloseLimit + TimeSpan.FromSeconds(1));
     }
 

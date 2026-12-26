@@ -28,8 +28,10 @@ public static class ClipExportJob
 {
     private const double VerifyingFraction = 0.98;
 
+    /// <param name="unfinished">Is told which file is being made, for a player that closes meanwhile.</param>
     public static async Task<ClipResult> RunAsync(
-        ClipRequest request, FfmpegRun ffmpeg, IProgress<ClipProgress>? progress, CancellationToken ct)
+        ClipRequest request, FfmpegRun ffmpeg, IProgress<ClipProgress>? progress, CancellationToken ct,
+        UnfinishedFile? unfinished = null)
     {
         ct.ThrowIfCancellationRequested();
         if (ClipExport.SourceProblem(request.Source, request.SourceDuration, ffmpegAvailable: true) is { } unusable)
@@ -49,6 +51,7 @@ public static class ClipExportJob
 
             string candidate = Path.Combine(Path.GetDirectoryName(request.Destination)!,
                 $".ok-player-clip-{Guid.NewGuid():N}.partial.{ClipExport.Extension(request.Format)}");
+            unfinished?.Begins(candidate);
             new FileStream(candidate, FileMode.CreateNew, FileAccess.Write).Dispose();
             staging = candidate; // ours from here on
 

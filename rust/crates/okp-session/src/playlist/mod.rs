@@ -435,8 +435,9 @@ pub struct SessionPlaylist {
     /// Display labels only. The URL remains the identity for playback and history.
     url_titles: HashMap<String, String>,
     original_url: Option<String>,
-    /// The queue is a file that was opened with its folder, also when that could not be read.
-    with_folder: bool,
+    /// The file that was opened with its folder, until that has been read. What the viewer has taken
+    /// out of the queue afterwards is not owed any more.
+    folder_owed: Option<PlaylistItem>,
     guest: bool,
     /// It was played in a private session. A queue that lost a row of the history is only `guest`.
     private: bool,
@@ -499,7 +500,7 @@ pub(crate) struct KeptQueue {
     list: Playlist,
     original_url: Option<String>,
     url_titles: scan::Titles,
-    with_folder: bool,
+    folder_owed: Option<PlaylistItem>,
 }
 
 impl KeptQueue {
@@ -540,7 +541,7 @@ impl SessionPlaylist {
             list: self.list.clone(),
             original_url: self.original_url.clone(),
             url_titles: self.url_titles.clone(),
-            with_folder: self.with_folder,
+            folder_owed: self.folder_owed.clone(),
         }
     }
 
@@ -555,7 +556,7 @@ impl SessionPlaylist {
         self.list = queue.list;
         self.original_url = queue.original_url;
         self.url_titles = queue.url_titles;
-        self.with_folder = queue.with_folder;
+        self.folder_owed = queue.folder_owed;
         self.list.set_repeat(modes.0);
         if self.list.shuffle() != modes.1 {
             self.list.set_shuffle(modes.1);
@@ -581,7 +582,7 @@ impl SessionPlaylist {
             list,
             url_titles: HashMap::new(),
             original_url: None,
-            with_folder: false,
+            folder_owed: None,
             guest: false,
             private: false,
             guest_open: false,
@@ -1425,10 +1426,22 @@ impl SessionPlaylist {
         self.changed(changed)
     }
 
+    /// The viewer has taken rows out. When the file whose folder is still being read was one of
+    /// them, nothing of that folder comes any more.
+    fn leave_folder(&mut self) {
+        let rows = self.list.items();
+        let left = |job: &mut ActiveJob| matches!(&job.kind, JobKind::Folder { file } if !rows.contains(&PlaylistItem::Local(file.clone())));
+        let jobs = [self.active.take_if(left), self.listing.take_if(left)];
+        for job in jobs.into_iter().flatten() {
+            job.cancel.store(true, Ordering::Release);
+        }
+    }
+
     /// Remove the item at `index`; never the current item or the last one.
     pub fn remove(&mut self, index: usize) -> bool {
         let changed = self.list.remove(index);
         if changed {
+            self.leave_folder();
             self.prune_titles();
         }
         self.changed(changed)
@@ -1438,6 +1451,7 @@ impl SessionPlaylist {
     pub fn clear_queue(&mut self) -> bool {
         let changed = self.list.clear_queue();
         if changed {
+            self.leave_folder();
             self.prune_titles();
         }
         self.changed(changed)
@@ -1495,9 +1509,9 @@ impl SessionPlaylist {
         }
     }
 
-    /// Whether the local `file` is all there is, and was opened without its folder.
+    /// Whether the local `file` is all there is, and nothing of its folder is still to come.
     pub(crate) fn is_alone(&self, file: &PlaylistItem) -> bool {
-        !self.with_folder
+        self.folder_owed.as_ref() != Some(file)
             && matches!(file, PlaylistItem::Local(_))
             && self.list.items() == [file.clone()]
     }
@@ -1573,7 +1587,7 @@ impl SessionPlaylist {
         self.guest_open = false;
         self.stop_reading();
         self.list.clear();
-        self.with_folder = false;
+        self.folder_owed = None;
         self.original_url = None;
         self.url_titles.clear();
         self.touch();
@@ -1666,7 +1680,7 @@ impl SessionPlaylist {
             }
             Effect::Folder { queued } => {
                 self.leave_opening();
-                self.with_folder = true;
+                self.folder_owed = Some(open.item.clone());
                 self.original_url = None;
                 self.url_titles.clear();
                 let file = match &open.item {
@@ -1705,7 +1719,7 @@ impl SessionPlaylist {
                 }
             }
             Effect::List(mut items, index, labels, titles) => {
-                self.with_folder = false;
+                self.folder_owed = None;
                 self.url_titles = titles;
                 self.supersede();
                 for item in &mut items {
@@ -1767,7 +1781,14 @@ impl SessionPlaylist {
                         ..
                     },
                     JobKind::Folder { file },
-                ) => self.merge_folder(&file, siblings, &active.gone),
+                ) => {
+                    // The folder that a drive was mounted at is empty while the drive is away, and
+                    // a reading that broke off is short: that was not the one of the file.
+                    if siblings.contains(&file) {
+                        self.folder_owed = None;
+                    }
+                    self.merge_folder(&file, siblings, &active.gone);
+                }
                 (Outcome::Folder { .. }, _) => {}
                 (Outcome::Resolved(resolution), kind) => {
                     let queued = match kind {

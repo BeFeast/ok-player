@@ -75,8 +75,10 @@ public sealed class ScribeSend
 
     /// <summary>Run the send. Returns the job with its transcript, or the last known job when watching stopped
     /// early; Scribe goes on by itself then. Cancelling before the upload is accepted throws.</summary>
+    /// <param name="unfinished">Is told which file has the audio, for a player that closes meanwhile.</param>
     public async Task<ScribeJob> RunAsync(
-        double durationSeconds, string temporaryDirectory, IProgress<ScribeProgress>? progress, CancellationToken ct)
+        double durationSeconds, string temporaryDirectory, IProgress<ScribeProgress>? progress, CancellationToken ct,
+        UnfinishedFile? unfinished = null)
     {
         if (durationSeconds is not (>= 1 and <= 14_400)) // also refuses NaN
             throw new ScribeException(LengthMessage);
@@ -87,6 +89,7 @@ public sealed class ScribeSend
         try
         {
             Directory.CreateDirectory(temporaryDirectory);
+            unfinished?.Begins(audio);
             progress?.Report(new ScribeProgress(ScribeStage.Extracting));
             await _extract(audio, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();

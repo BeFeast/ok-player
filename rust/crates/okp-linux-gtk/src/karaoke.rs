@@ -71,6 +71,15 @@ impl ShellKaraoke {
         )
     }
 
+    /// The window closes: a job that runs is cancelled and tells its service, for no longer than
+    /// `grace`. `None` when there is nothing to tell.
+    pub(crate) fn shutdown_detached(
+        &mut self,
+        grace: Duration,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        self.session.shutdown_detached()?.wait_aside(grace)
+    }
+
     pub(crate) fn begin_source(&mut self) -> bool {
         self.pending_graph_error = None;
         self.session.begin_source()

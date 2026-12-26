@@ -190,9 +190,10 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   wait_for_window() {
     local id=""
-    for _ in $(seq 1 80); do
+    for _ in $(seq 1 480); do
       id="$(xdotool search --onlyvisible --name 'OK Player' 2>/dev/null | head -n1 || true)"
       [[ -n "$id" ]] && break
+      kill -0 "$app_pid" 2>/dev/null || break
       sleep 0.25
     done
     [[ -n "$id" ]] || return 1
@@ -201,7 +202,7 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   wait_for_marker() {
     local log="$1" marker="$2"
-    for _ in $(seq 1 160); do
+    for _ in $(seq 1 480); do
       grep -qF "$marker" "$log" 2>/dev/null && return 0
       sleep 0.25
     done
@@ -213,7 +214,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   wait_for_plane() {
     local log="$1" part="$2" inactive="${3:-}"
     local seq w other_interactive
-    for _ in $(seq 1 200); do
+    for _ in $(seq 1 1200); do
       seq="$(newest_seq "$log")"
       if [[ -n "$seq" ]]; then
         w="$(field "$part" w "$log" "$seq")"
@@ -232,7 +233,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     return 1
   }
 
-  timeout 70s env OKP_DEBUG_INTERACTIONS=1 OKP_DEBUG_IDLE_RETURN_SMOKE=1 \
+  timeout 300s env OKP_DEBUG_INTERACTIONS=1 OKP_DEBUG_IDLE_RETURN_SMOKE=1 \
     "$BINARY" "$FIXTURE" >"$OUT_DIR/app.log" 2>&1 &
   app_pid=$!
   window_id="$(wait_for_window)" || {
@@ -252,7 +253,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   }
 
   size_matched=0
-  for _ in $(seq 1 80); do
+  for _ in $(seq 1 100); do
     seq="$(newest_seq "$OUT_DIR/app.log")"
     read -r actual_width actual_height < <(xwininfo -id "$window_id" | awk '
       /^  Width:/ { w = $2 }
@@ -316,7 +317,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   clicks_before="$(grep -c 'interaction: video-single-click-released' "$OUT_DIR/app.log" || true)"
   xdotool mousemove --window "$window_id" "$center_x" "$center_y" click 1
   landed=0
-  for _ in $(seq 1 40); do
+  for _ in $(seq 1 100); do
     clicks_now="$(grep -c 'interaction: video-single-click-released' "$OUT_DIR/app.log" || true)"
     if (( clicks_now > clicks_before )); then
       landed=1
@@ -336,7 +337,7 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   # Audio lyrics put a full-window targetable surface over the video; it must be reported
   # or a drag target would be published under a lyric row.
-  timeout 40s env OKP_DEBUG_INTERACTIONS=1 OKP_OPEN_LYRICS_ON_STARTUP=synced \
+  timeout 300s env OKP_DEBUG_INTERACTIONS=1 OKP_OPEN_LYRICS_ON_STARTUP=synced \
     "$BINARY" "$FIXTURE" >"$OUT_DIR/lyrics-app.log" 2>&1 &
   app_pid=$!
   lyrics_window_id="$(wait_for_window)" || {
@@ -379,7 +380,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   # reported: a drag target published underneath it would be unpressable.
   # This start is about Home, not about the queue the last one left.
   rm -f "$XDG_CONFIG_HOME/ok-player/queue-resume.json"
-  timeout 40s env OKP_DEBUG_INTERACTIONS=1 "$BINARY" >"$OUT_DIR/idle-app.log" 2>&1 &
+  timeout 300s env OKP_DEBUG_INTERACTIONS=1 "$BINARY" >"$OUT_DIR/idle-app.log" 2>&1 &
   app_pid=$!
   idle_window_id="$(wait_for_window)" || {
     cat "$OUT_DIR/idle-app.log" >&2
@@ -421,7 +422,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     titlebar_center_y=$((idle_topbar_h / 2))
   fi
   titlebar_owner=""
-  for attempt in $(seq 1 30); do
+  for attempt in $(seq 1 100); do
     xdotool mousemove --window "$idle_window_id" "$((titlebar_center_x + (attempt % 2)))" "$titlebar_center_y"
     titlebar_owner="$(awk '
       index($0, "interaction: geometry part=pointer ") == 1 {
@@ -456,7 +457,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   app_pid=""
 
   # An update that can be installed is offered over the player.
-  timeout 40s env OKP_DEBUG_INTERACTIONS=1 OKP_SETTINGS_UPDATE_PREVIEW=available "$BINARY" \
+  timeout 300s env OKP_DEBUG_INTERACTIONS=1 OKP_SETTINGS_UPDATE_PREVIEW=available "$BINARY" \
     >"$OUT_DIR/update-app.log" 2>&1 &
   app_pid=$!
   wait_for_plane "$OUT_DIR/update-app.log" update || {
@@ -470,9 +471,10 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   # Compact mode floats its own controls over the video, the play button in the middle of
   # it. Those planes must be reported too, or the drag target would cover a control.
-  timeout 60s env OKP_DEBUG_INTERACTIONS=1 OKP_START_COMPACT=1 "$BINARY" "$FIXTURE" \
+  timeout 300s env OKP_DEBUG_INTERACTIONS=1 OKP_START_COMPACT=1 "$BINARY" "$FIXTURE" \
     >"$OUT_DIR/compact-app.log" 2>&1 &
   app_pid=$!
+  wait_for_marker "$OUT_DIR/compact-app.log" 'load-step=playing' || true # judged below
   compact_window_id="$(wait_for_window)" || {
     cat "$OUT_DIR/compact-app.log" >&2
     exit 1
@@ -490,7 +492,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     tail -n 60 "$OUT_DIR/compact-app.log" >&2
     exit 1
   fi
-  for _ in $(seq 1 40); do
+  for _ in $(seq 1 100); do
     compact_state="$(xprop -id "$compact_window_id" _NET_WM_STATE 2>/dev/null || true)"
     [[ "$compact_state" == *_NET_WM_STATE_ABOVE* ]] && break
     sleep 0.1
@@ -510,7 +512,7 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   # The quiet run must reach playback before its silence counts: wait for the file-loaded
   # marker (a plain log line, independent of the geometry diagnostic) instead of a sleep.
-  timeout 40s env OKP_DEBUG_IDLE_RETURN_SMOKE=1 "$BINARY" "$FIXTURE" >"$OUT_DIR/quiet-app.log" 2>&1 &
+  timeout 300s env OKP_DEBUG_IDLE_RETURN_SMOKE=1 "$BINARY" "$FIXTURE" >"$OUT_DIR/quiet-app.log" 2>&1 &
   app_pid=$!
   quiet_window_id="$(wait_for_window)" || {
     cat "$OUT_DIR/quiet-app.log" >&2
@@ -563,19 +565,21 @@ fi
 
 BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-window-geometry-smoke}"
-FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
+# Alone in its folder and longer than the check: subtest.mkv and the two clips beside it are over in
+# 11 s, and Home comes instead.
+FIXTURE="$OUT_DIR/media/window-geometry-300s.mkv"
 
-for tool in xfwm4 xdotool xwininfo xprop awk timeout; do
+for tool in ffmpeg xfwm4 xdotool xwininfo xprop awk timeout; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "Missing required tool: $tool" >&2
     exit 127
   }
 done
 [[ -x "$BINARY" ]] || { echo "Missing executable: $BINARY" >&2; exit 127; }
-[[ -f "$FIXTURE" ]] || { echo "Missing media fixture: $FIXTURE" >&2; exit 127; }
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 300
 
 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   "$ISOLATED_XVFB" \

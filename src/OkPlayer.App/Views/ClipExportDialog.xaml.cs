@@ -20,7 +20,7 @@ public sealed partial class ClipExportDialog : ContentDialog
     private readonly bool _ready; // the controls exist: InitializeComponent already raises their events
     private bool _picking;
     private CancellationTokenSource? _cancel; // set while an export runs
-    private Task? _job;
+    private UnfinishedFile? _unfinished; // of that export
     private string? _saved;
 
     public ClipExportDialog(string source, double duration, double position, double? loopA, double? loopB)
@@ -36,12 +36,15 @@ public sealed partial class ClipExportDialog : ContentDialog
         Sync();
     }
 
-    /// <summary>The app is closing: stop ffmpeg and let it remove the unfinished file.</summary>
+    /// <summary>The app is closing: stop ffmpeg and remove the unfinished file. All on this thread: the export needs one of
+    /// the pool to do that, which may come too late.</summary>
     public void Stop()
     {
+        if (_unfinished is not { } unfinished)
+            return;
         _cancel?.Cancel();
-        try { _job?.Wait(TimeSpan.FromSeconds(6)); } // the job never needs this thread
-        catch (AggregateException) { /* cancelled or failed; nobody is left to tell */ }
+        PlayerTools.EndAll();
+        unfinished.RemoveAtClose(TimeSpan.FromSeconds(6));
     }
 
     private ClipFormat Format => FormatButtons.SelectedIndex == 1 ? ClipFormat.Gif : ClipFormat.Video;
@@ -118,9 +121,10 @@ public sealed partial class ClipExportDialog : ContentDialog
         {
             var request = new ClipRequest(_source, _duration, range, format, AudioBox.IsChecked == true, destination);
             var progress = new Progress<ClipProgress>(ShowProgress);
-            Task<ClipResult> job = Task.Run(() => ClipExportJob.RunAsync(request, FfmpegRunner.RunAsync, progress, cancel.Token));
-            _job = job;
-            ClipResult result = await job;
+            var unfinished = new UnfinishedFile();
+            _unfinished = unfinished;
+            ClipResult result = await Task.Run(() =>
+                ClipExportJob.RunAsync(request, FfmpegRunner.RunAsync, progress, cancel.Token, unfinished));
             _saved = result.Path;
             ShowOutcome(InfoBarSeverity.Success, $"Exported {ClipExport.FormatDuration(result.Duration)} clip", Path.GetFileName(result.Path));
         }
@@ -136,7 +140,7 @@ public sealed partial class ClipExportDialog : ContentDialog
         finally
         {
             _cancel = null;
-            _job = null;
+            _unfinished = null;
             Sync();
         }
     }

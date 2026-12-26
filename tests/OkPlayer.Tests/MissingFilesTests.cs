@@ -467,6 +467,20 @@ public sealed class HistoryMissingTests : IDisposable
         Assert.Equal(2, h.All().Count);
     }
 
+    /// <summary>The drive is taken away while the player asks. Then nobody knows whether the files are there.</summary>
+    [Theory]
+    [InlineData(FileAvailability.Offline)]
+    [InlineData(FileAvailability.Present)]
+    public async Task RemoveMissing_DoesNotSayThatTheFilesAreBack(FileAvailability later)
+    {
+        File.WriteAllText(JsonPath, """{ "C:\\old\\film.mkv": {} }""");
+        var h = new HistoryService(JsonPath, new MissingFiles(_ => later));
+
+        Assert.Equal("Nothing removed: the files may still be there",
+            HistoryFormat.MissingRemovedLabel(await h.RemoveMissingAsync(new[] { Old })));
+        Assert.Single(h.All());
+    }
+
     [Fact]
     public void Remove_ForgetsOneMissingEntry_AndPersists()
     {

@@ -39,14 +39,15 @@ mkdir -p "$OUT_DIR/music"
 
 for name in Synced Plain Missing; do
   ffmpeg -hide_banner -loglevel error -y \
-    -f lavfi -i 'sine=frequency=440:duration=9' \
+    -f lavfi -i 'sine=frequency=440:duration=60' \
     -metadata title="$name Song" -metadata artist="Smoke Band" \
     -c:a flac "$OUT_DIR/music/$name.flac"
 done
-cat >"$OUT_DIR/music/Synced.lrc" <<'LRC'
-[00:00.00]First line at the start
-[00:02.50]Second line
-[00:05.00]Third line
+# A line every 2.5 s to the end of the song: a player that is busy for a moment follows again after it.
+python3 - >"$OUT_DIR/music/Synced.lrc" <<'LRC'
+first = ["First line at the start", "Second line", "Third line"]
+for number in range(24):
+    print(f"[00:{number * 2.5:05.2f}]{first[number] if number < 3 else f'Line {number + 1}'}")
 LRC
 printf 'Untimed one\nUntimed two\n' >"$OUT_DIR/music/Plain.lrc"
 # Latin-1 "café": the byte 0xE9 alone is not valid UTF-8.
@@ -56,12 +57,13 @@ cp "$OUT_DIR/music/Synced.flac" "$ODD_DIR/Odd.flac"
 printf '[00:00.00]Found beside the exact file\n[00:02.50]Still here\n' >"$ODD_DIR/Odd.lrc"
 
 if ! env xvfb-run -a --server-args='-screen 0 1280x900x24 -extension GLX -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" \
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$ROOT/scripts/smoke-wait.sh" \
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
+source "$3"
 
 export GDK_BACKEND=x11
 export GDK_DEBUG=no-portals
@@ -107,26 +109,62 @@ trap stop_app EXIT
 
 # Play one file and wait until the log holds a line containing `needle`.
 play() {
-  play_file "$1" "$OUT_DIR/music/$1.flac" "$2" "$3"
+  play_file "$1" "$OUT_DIR/music/$1.flac" "$2"
+}
+
+# Whether the highlight went through three lines in a row: each about as long after the one before as
+# in the sheet, and none more than 5 s behind the sound. Nor ahead of it: the sound cannot be further
+# than the time since the player was started, which a busy machine only makes longer. Says how late the
+# third was, in ms.
+walks() {
+  python3 - "$1" "$OUT_DIR/music/Synced.lrc" "$launched_at" <<'PY'
+import sys
+sheet = [round(1000 * (60 * int(line[1:3]) + float(line[4:9]))) for line in open(sys.argv[2])]
+launched, start, walked = int(sys.argv[3]), None, []
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    at, _, said = line.strip().partition(" ")
+    if said.startswith("interaction: load-step=playing") and start is None:
+        start = int(at)
+    elif said.startswith("interaction: lyrics-active="):
+        walked.append((int(at), int(said.split("=", 1)[1])))
+
+
+def follows(a, b):
+    return b[1] == a[1] + 1 and abs((b[0] - a[0]) - (sheet[b[1]] - sheet[a[1]])) <= 1500
+
+
+for a, b, c in zip(walked, walked[1:], walked[2:]):
+    if c[0] - launched < sheet[c[1]]:
+        continue
+    if start is not None and follows(a, b) and follows(b, c) and c[0] - start - sheet[c[1]] <= 5000:
+        print(f"line_behind_sound_ms={c[0] - start - sheet[c[1]]}")
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
 }
 
 play_file() {
-  local name="$1" file="$2" needle="$3" timeout="$4"
+  local name="$1" file="$2" needle="$3"
+  launched_at="$(smoke_now_ms)"
   "$BINARY" "$file" >"$OUT_DIR/$name.log" 2>&1 &
   app_pid=$!
-  local deadline=$((SECONDS + timeout))
-  while ((SECONDS < deadline)); do
-    grep -qF -- "$needle" "$OUT_DIR/$name.log" 2>/dev/null && break
-    kill -0 "$app_pid" 2>/dev/null || break
-    sleep 0.2
-  done
+  smoke_stamp "$app_pid" "$OUT_DIR/$name.log" 'interaction: l' "$OUT_DIR/$name.times"
+  # What the log has is judged below, also when this did not come.
+  if [[ "$needle" == walks ]]; then
+    smoke_wait "$name: three lines in a row, each with its sound" "$app_pid" walks "$OUT_DIR/$name.times" || true
+  else
+    smoke_wait "$name: $needle" "$app_pid" smoke_file_has "$OUT_DIR/$name.log" "$needle" || true
+  fi
+  sleep 0.5
   stop_app
 }
 
-play Synced 'interaction: lyrics-active=2' 40
-play Plain '"state":"plain"' 30
-play Missing '"state":"missing"' 30
-play_file NonUtf8 "$OUT_DIR/music/caf"$'\xe9'"/Odd.flac" '"state":"synced"' 30
+play Synced walks
+walks "$OUT_DIR/Synced.times" >"$OUT_DIR/walks.txt" || true
+cat "$OUT_DIR/walks.txt"
+play Plain '"state":"plain"'
+play Missing '"state":"missing"'
+play_file NonUtf8 "$OUT_DIR/music/caf"$'\xe9'"/Odd.flac" '"state":"synced"'
 trap - EXIT
 
 python3 - "$OUT_DIR" <<'PY'
@@ -156,12 +194,14 @@ if not synced:
 else:
     view = synced[0]
     texts = [line["text"] for line in view["lines"]]
-    if texts != ["First line at the start", "Second line", "Third line"]:
+    if len(texts) != 24 or texts[:3] != ["First line at the start", "Second line", "Third line"]:
         failures.append(f"synced lines: {texts}")
     if view["header"] != "LYRICS" or not view["source"]["location"].endswith("/Synced.flac"):
         failures.append(f"synced header/source: {view['header']!r} {view['source']}")
-    if active[:3] != [0, 1, 2]:
-        failures.append(f"the highlight did not walk the lines in order: {active}")
+    if not (out / "walks.txt").read_text():
+        times = (out / "Synced.times").read_text(encoding="utf-8", errors="replace").splitlines()
+        times = [line for line in times if "lyrics-active=" in line or "load-step=playing" in line]
+        failures.append(f"the highlight never followed the sound for three lines in a row: {times}")
 if any(view["state"] not in ("loading", "synced") for view in views):
     failures.append(f"unexpected states for the synced file: {[view['state'] for view in views]}")
 

@@ -9,7 +9,7 @@
 //! A changed answer is reported as `history_changed`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,8 +22,17 @@ use okp_core::playlist::PlaylistItem;
 use super::disk::{DiskQuestions, News};
 use super::writer::Waker;
 
-/// How long a clean-up waits for the last look at the files it is about to forget.
+/// How long a clean-up waits for the last look at the files it is about to forget, and Find File
+/// for one at the file that was chosen.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// What the last look before a clean-up has found.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LastLook {
+    pub(super) gone: Vec<String>,
+    /// Some are neither gone nor there: their drive is away, or gave an error.
+    pub(super) in_doubt: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Verdict {
@@ -45,6 +54,8 @@ pub(super) struct MissingFiles {
     confirming: Arc<AtomicBool>,
     news: News,
     check: Check,
+    /// Tells of the file that Find File has got. `None` as for `check`.
+    pub(super) look_at_chosen: fn(&Path) -> Option<bool>,
 }
 
 impl MissingFiles {
@@ -70,6 +81,7 @@ impl MissingFiles {
             confirming: Arc::default(),
             news: News::default(),
             check,
+            look_at_chosen: super::store::file_is_there,
         }
     }
 
@@ -112,11 +124,26 @@ impl MissingFiles {
         }
     }
 
+    /// Whether `file`, which the viewer has just chosen, is there. Looked at on a thread of its
+    /// own: `None` when its disk does not answer in time, or only with an error. Each choice has
+    /// its own look: one drive that hangs keeps nobody from choosing a file on another.
+    pub(super) fn is_chosen_there(&self, file: PathBuf) -> Option<bool> {
+        let (answer, wait) = mpsc::channel();
+        let look = self.look_at_chosen;
+        thread::Builder::new()
+            .name("okp-session-found-file".to_owned())
+            .spawn(move || {
+                let _ = answer.send(look(&file));
+            })
+            .ok()?;
+        wait.recv_timeout(CONFIRM_TIMEOUT).ok()?
+    }
+
     /// Look at `keys` once more, on a thread of its own, and return those still gone.
     /// `None` when the disk does not answer in time; that thread only answers, so what
     /// it finds afterwards goes nowhere and changes nothing. While it is still out, a
     /// further look is refused at once.
-    pub(super) fn confirm(&self, keys: Vec<String>) -> Option<Vec<String>> {
+    pub(super) fn confirm(&self, keys: Vec<String>) -> Option<LastLook> {
         if self.confirming.swap(true, Ordering::AcqRel) {
             return None;
         }
@@ -125,12 +152,19 @@ impl MissingFiles {
         thread::Builder::new()
             .name("okp-session-missing-confirm".to_owned())
             .spawn(move || {
-                let gone = keys
-                    .into_iter()
-                    .filter(|key| check(key) == Some(Verdict::Gone))
-                    .collect();
+                let mut found = LastLook {
+                    gone: Vec::new(),
+                    in_doubt: false,
+                };
+                for key in keys {
+                    match check(&key) {
+                        Some(Verdict::Gone) => found.gone.push(key),
+                        Some(Verdict::Present) => {}
+                        Some(Verdict::Offline) | None => found.in_doubt = true,
+                    }
+                }
                 drop(looking);
-                let _ = answer.send(gone);
+                let _ = answer.send(found);
             })
             .ok()?;
         wait.recv_timeout(CONFIRM_TIMEOUT).ok()
@@ -294,8 +328,8 @@ mod tests {
         assert_eq!(looks, 5, "each file is looked at once more, not 200 times");
         // The limit of one is short for a thread that has yet to begin.
         wait_until("a disk that answers is heard", || {
-            files.confirm(vec![key.clone()]).is_some_and(|gone| {
-                assert_eq!(gone, [key.as_str()]);
+            files.confirm(vec![key.clone()]).is_some_and(|found| {
+                assert_eq!(found.gone, [key.as_str()]);
                 true
             })
         });

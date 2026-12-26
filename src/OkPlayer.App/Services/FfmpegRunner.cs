@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using OkPlayer.Core;
 
 namespace OkPlayer.App.Services;
 
@@ -79,6 +80,7 @@ public static class FfmpegRunner
         try { proc.Start(); }
         catch (Exception ex) { throw new FfmpegException($"Could not start ffmpeg ({ExecutablePath}): {ex.Message}", ex); }
 
+        PlayerTools.Join(proc);
         proc.BeginErrorReadLine();
         proc.BeginOutputReadLine();
 

@@ -61,6 +61,95 @@ public class YouTubeResolverTests
         Assert.Equal(runs[0].TakeLast(2), runs[1].TakeLast(2)); // the link stays behind the end of options
     }
 
+    /// <summary>#1686: yt-dlp asks again on a new connection, so with short waits it gets over many that say nothing.</summary>
+    [Fact]
+    public async Task A_silent_connection_costs_the_first_run_five_seconds_and_a_later_one_eight()
+    {
+        var silences = new List<string>();
+        await FailureAsync((_, arguments, _, _) =>
+        {
+            silences.Add(arguments[arguments.ToList().IndexOf("--socket-timeout") + 1]);
+            return Task.FromResult(new ToolOutput(1, "", "ERROR: [youtube] x: Sign in to confirm you're not a bot"));
+        });
+        Assert.Equal(["5", "8"], silences);
+    }
+
+    // What yt-dlp 2026.12.12 says when nobody has answered it eight times.
+    private const string Silent = "ERROR: [youtube] x: Unable to download API page: "
+        + "HTTPSConnectionPool(host='www.youtube.com', port=443): Read timed out. (read timeout=5.0) (caused by TransportError)";
+
+    /// <summary>One more try, a patient one, and only when it has the time to come to something.</summary>
+    [Theory]
+    [InlineData(55, new[] { "5", "8" })]
+    [InlineData(19, new[] { "5" })]
+    public async Task When_YouTube_never_answers_the_viewer_is_told_that_and_not_asked_to_sign_in(int limit, string[] expected)
+    {
+        var silences = new List<string>();
+        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => Limited((arguments, _) =>
+        {
+            silences.Add(arguments[arguments.ToList().IndexOf("--socket-timeout") + 1]);
+            return new ToolOutput(1, "", Silent);
+        }, limit).ResolveAsync(Link()));
+        Assert.Equal(YouTubeErrorKind.Network, error.Kind);
+        Assert.Equal(expected, silences);
+    }
+
+    /// <summary>What the second try finds out counts, unless that is nothing.</summary>
+    [Theory]
+    [InlineData("plays", null, 2)]
+    [InlineData("no time", YouTubeErrorKind.Network, 2)]
+    [InlineData("ERROR: [youtube] x: Private video", YouTubeErrorKind.PrivateVideo, 2)]
+    [InlineData("ERROR: [youtube] x: Sign in to confirm you're not a bot", YouTubeErrorKind.BotCheck, 3)] // then the other clients
+    public async Task A_network_that_is_only_slow_gets_a_second_try(string second, YouTubeErrorKind? expected, int expectedRuns)
+    {
+        int runs = 0;
+        var resolver = Limited((_, _) => ++runs == 1 ? new ToolOutput(1, "", Silent) : second switch
+        {
+            "plays" => new ToolOutput(0, """{"title":"T","url":"https://media.test/v"}""", ""),
+            "no time" => throw new TimeoutException(),
+            _ => new ToolOutput(1, "", second),
+        }, 55);
+        if (expected is null)
+            Assert.Equal("T", (await resolver.ResolveAsync(Link())).Title);
+        else
+            Assert.Equal(expected, (await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link()))).Kind);
+        Assert.Equal(expectedRuns, runs);
+    }
+
+    private static YouTubeResolver Limited(Func<IReadOnlyList<string>, TimeSpan, ToolOutput> run, int seconds) => new(
+        () => [new YouTubeToolset("yt-dlp.exe", null, Own: true)],
+        (_, arguments, timeout, _) => Task.Run(() => run(arguments, timeout)), TimeSpan.FromHours(1),
+        limit: TimeSpan.FromSeconds(seconds));
+
+    /// <summary>All runs of a lookup without the sign-in share one limit, so the viewer has an answer within a minute.</summary>
+    [Fact]
+    public async Task A_later_run_has_only_the_time_that_is_left()
+    {
+        Assert.True(YouTubeResolver.DefaultLimit < TimeSpan.FromMinutes(1));
+        var limits = new List<TimeSpan>();
+        var limit = TimeSpan.FromSeconds(20);
+        var resolver = new YouTubeResolver(() => [new YouTubeToolset("yt-dlp.exe", null, Own: true)], async (_, _, timeout, _) =>
+        {
+            limits.Add(timeout);
+            await Task.Delay(300);
+            return new ToolOutput(1, "", "ERROR: [youtube] x: Sign in to confirm you're not a bot");
+        }, TimeSpan.FromHours(1), limit: limit);
+        await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link()));
+        Assert.Equal(2, limits.Count);
+        Assert.InRange(limits[0], TimeSpan.Zero, limit);
+        Assert.InRange(limits[1], TimeSpan.Zero, limits[0] - TimeSpan.FromMilliseconds(250));
+
+        int runs = 0;
+        resolver = new YouTubeResolver(() => [new YouTubeToolset("yt-dlp.exe", null, Own: true)], async (_, _, _, _) =>
+        {
+            runs++;
+            await Task.Delay(100);
+            return new ToolOutput(1, "", "ERROR: [youtube] x: Sign in to confirm you're not a bot");
+        }, Soon, limit: TimeSpan.FromMilliseconds(50));
+        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link()));
+        Assert.Equal((YouTubeErrorKind.BotCheck, 1), (error.Kind, runs)); // no run starts after it, and what YouTube said counts
+    }
+
     [Theory]
     [InlineData("ERROR: [youtube] x: Sign in to confirm you're not a bot", 2, YouTubeErrorKind.BotCheck)]
     [InlineData("ERROR: [youtube] x: Private video", 1, YouTubeErrorKind.PrivateVideo)]

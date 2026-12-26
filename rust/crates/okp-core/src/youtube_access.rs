@@ -79,6 +79,15 @@ fn remaining_clients(recovery_first: bool, guest_refused: bool) -> &'static str 
     }
 }
 
+/// How long the first signed-in run waits for a silent connection. yt-dlp asks
+/// again on a new one, and with its usual 15 seconds two silent connections
+/// outlast the whole lookup (#1686).
+const FAST_SOCKET_TIMEOUT_SECONDS: &str = "5";
+
+/// The same for the full signed-in run after it: more patient with a network
+/// that is only slow, and two silent connections still fit the lookup.
+const FULL_SOCKET_TIMEOUT_SECONDS: &str = "8";
+
 /// The client a web-view PO token is minted for: yt-dlp's PO Token Guide
 /// recommends `mweb` with a GVS token.
 pub const PO_TOKEN_CLIENT: &str = "mweb";
@@ -2061,12 +2070,18 @@ pub fn resolve_with_recovery(
                                     let mut fast_args = args.clone();
                                     fast_args.push("--extractor-args".to_owned());
                                     fast_args.push("youtube:player_skip=configs".to_owned());
+                                    fast_args.push("--socket-timeout".to_owned());
+                                    fast_args.push(FAST_SOCKET_TIMEOUT_SECONDS.to_owned());
                                     match run(&fast_args, step_timeout) {
                                         Ok(stream) => Ok(stream),
                                         Err(UrlResolveError::Cancelled) => {
                                             Err(UrlResolveError::Cancelled)
                                         }
-                                        Err(_) => run(&args, step_timeout),
+                                        Err(_) => {
+                                            args.push("--socket-timeout".to_owned());
+                                            args.push(FULL_SOCKET_TIMEOUT_SECONDS.to_owned());
+                                            run(&args, step_timeout)
+                                        }
                                     }
                                 } else {
                                     run(&args, step_timeout)

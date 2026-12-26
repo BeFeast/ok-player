@@ -166,14 +166,15 @@ public sealed class VideoSave : IDisposable
         Await(closing);
     }
 
-    // On another thread, because a sleeping network folder may hold the clean-up for long.
-    private static Task CloseAsync(Task<SaveVideoCore?> opened) => Task.Run(async () =>
+    // On another thread, because a sleeping network folder may hold the clean-up for long. On one of its own, because the
+    // shared ones can all be taken: the player would end before its turn came, and leave the unfinished file.
+    private static Task CloseAsync(Task<SaveVideoCore?> opened) => Task.Factory.StartNew(() =>
     {
-        if (await opened.ConfigureAwait(false) is not { } core)
+        if (opened.GetAwaiter().GetResult() is not { } core)
             return;
         core.Ask(new CloseSave());
         core.Dispose();
-    });
+    }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     private void Await(Task closing)
     {

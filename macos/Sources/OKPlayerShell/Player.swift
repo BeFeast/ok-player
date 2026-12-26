@@ -1151,6 +1151,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let client {
             if !usesQueueResume { client.dispatch(.close) }
             video?.shutdown()
+            leaveScreen()
             client.close()
         }
         client = nil
@@ -1238,6 +1239,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !SessionConfig.isPreview && verification == nil { settings.updates.automaticallyCheck() }
     }
     func applicationDidUnhide(_ notification: Notification) { showInitialWindowIfActive() }
+    /// The session may wait for a karaoke job to end, up to a second and a half on this thread. No
+    /// window stands there meanwhile that answers nothing.
+    private func leaveScreen() {
+        // The player first: what is attached to it goes along. Then Settings and the panels of their own.
+        let windows = [window].compactMap { $0 } + NSApplication.shared.windows
+        for window in windows where window.isVisible { window.orderOut(nil) }
+        CATransaction.flush() // nothing else is drawn before the wait
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Keep the verification process alive to record the real close path.
         if verification?.scenarioID == "about-geometry" || verification?.scenarioID == "unified-finder" {

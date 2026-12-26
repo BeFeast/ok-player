@@ -726,13 +726,7 @@ public sealed partial class HistoryView : UserControl
             if (await dialog.ShowAsync() != ContentDialogResult.Primary)
                 return;
             _sawItems = true;
-            ToastRequested?.Invoke(this, await _history.RemoveMissingAsync(asked) switch
-            {
-                HistoryEditResult.Done => "Missing files removed from history",
-                HistoryEditResult.NoAnswer => "Nothing removed: the disk did not answer in time",
-                HistoryEditResult.NotSaved => "Nothing removed: the history could not be saved",
-                _ => "Nothing removed: the files are back",
-            });
+            ToastRequested?.Invoke(this, HistoryFormat.MissingRemovedLabel(await _history.RemoveMissingAsync(asked)));
             _history.CheckFiles();
         }
         catch (Exception ex) { Log.Exception("history: remove missing files", ex); } // e.g. another dialog is open

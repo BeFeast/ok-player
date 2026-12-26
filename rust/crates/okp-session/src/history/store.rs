@@ -1190,13 +1190,6 @@ fn is_history_path_listable(path: &str) -> bool {
 #[must_use]
 pub fn media_is_there(path: &str) -> Option<bool> {
     let local = PlaylistItem::from_history_key(path);
-    let is_there = |file: &Path| match fs::metadata(file) {
-        Ok(metadata) => Some(metadata.is_file()),
-        Err(error) => match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Some(false),
-            _ => None,
-        },
-    };
     if let PlaylistItem::Local(local) = local
         && local.as_os_str().to_str().is_none()
     {
@@ -1205,12 +1198,23 @@ pub fn media_is_there(path: &str) -> Option<bool> {
         if okp_core::network_path::is_network(&local.to_string_lossy(), |_| None) {
             return Some(true);
         }
-        return is_there(&local);
+        return file_is_there(&local);
     }
     if path.contains("://") || okp_core::network_path::is_network(path, |_| None) {
         return Some(true);
     }
-    is_there(Path::new(path))
+    file_is_there(Path::new(path))
+}
+
+/// `None` when the disk answers with an error, which is no word about the file.
+pub(super) fn file_is_there(file: &Path) -> Option<bool> {
+    match fs::metadata(file) {
+        Ok(metadata) => Some(metadata.is_file()),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Some(false),
+            _ => None,
+        },
+    }
 }
 
 fn unix_now() -> i64 {
