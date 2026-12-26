@@ -28,6 +28,7 @@ use okp_core::gapless::{GaplessPlaybackCapability, PlaylistTransitionPath};
 use okp_core::hwdec_policy::{self, HwdecGuard, HwdecPlan, PlaybackSample};
 use okp_core::key_layout::{KeyPress, ShortcutMatch, US_A_KEYCODE, us_key_for_layout};
 use okp_core::key_press::{HeldKey, KeyPressLatch};
+use okp_core::last_choice::{Choice, LastChoice};
 use okp_core::linux_renderer::LinuxRendererMode;
 use okp_core::package_version;
 use okp_core::player_commands::{
@@ -418,23 +419,18 @@ struct PlayerState {
     link_dispatch: Option<LinkDispatch>,
     /// Deadline source for the currently in-flight asynchronous launch.
     launch_deadline: Option<glib::SourceId>,
-    /// Counts the opens the user makes in the window itself (file chooser, drop, Open URL,
-    /// History, Up Next and playlist navigation, Retry). Requests from the launch queue and
-    /// automatic advances do not count. A link that arrived before the latest such open never
-    /// replaces what plays (#849): the user's later choice wins.
-    window_open_serial: u64,
-    /// `window_open_serial` when the private session was last switched. A link that arrived
-    /// before that is dropped, also one that only adds to Up Next.
-    links_void_before: u64,
+    /// What the viewer chose last: see `playlist_ops::choose`. A link or a launch has the number
+    /// of the moment it arrived. Automatic advances do not count.
+    last_choice: LastChoice,
+    /// How often the private session was switched. A link that arrived before the last time is
+    /// dropped, also one that only adds to Up Next.
+    private_switches: u64,
     /// Counts the opens that replace what plays, wherever they came from. The engine poll
     /// brings the player forward over the browse pages when it changes.
     player_open_serial: u64,
-    /// Counts the media the viewer chose. Automatic advances do not count. A film that is
-    /// still coming back from its server gives way when this changes.
-    chosen_open_serial: u64,
-    /// Set while the launch queue applies a request, so the opens it makes are not counted
-    /// as the user's own (see `window_open_serial`).
-    applying_launch: bool,
+    /// Set while something opens that was chosen earlier and is there only now: that is no choice
+    /// of this moment.
+    carries_out: bool,
     /// Set while something is loaded that a private session chose before it ended: see
     /// `open_from_private`.
     opening_from_private: bool,
@@ -678,6 +674,8 @@ enum LaunchRequest {
     /// `Args` or `Open` that arrived in a private session. When its turn comes after it, what it
     /// opens is still private.
     Private(Box<LaunchRequest>),
+    /// Any of these but a link, which has a number of its own, and its place among the choices.
+    Arrived(Choice, Box<LaunchRequest>),
 }
 
 /// How applying a released launch request went.

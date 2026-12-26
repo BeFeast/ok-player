@@ -1926,7 +1926,7 @@ fn an_address_refused_at_once_in_a_private_session_costs_no_queue() {
 }
 
 #[test]
-fn a_folder_chosen_in_a_private_session_stays_private_also_when_play_is_pressed_first() {
+fn play_of_the_video_that_waits_wins_over_a_folder_that_a_private_session_chose() {
     let folder = Folder::new();
     let empty = folder.root.path().join("empty");
     let films = folder.root.path().join("films");
@@ -1934,7 +1934,7 @@ fn a_folder_chosen_in_a_private_session_stays_private_also_when_play_is_pressed_
     fs::create_dir(&films).unwrap();
     tone(&films.join("private.wav"), 120);
     // Play of a video that is alone in its queue makes that queue a public one.
-    for (chosen, opens, alone) in [
+    for (chosen, plays, alone) in [
         (&films, true, false),
         (&films, true, true),
         (&empty, false, false),
@@ -1954,12 +1954,14 @@ fn a_folder_chosen_in_a_private_session_stays_private_also_when_play_is_pressed_
         ));
         assert!(run.state.borrow().playlist.is_opening());
         run.private(false);
-        if opens {
+        if plays {
             toggle_play_pause(&run.state);
-            run.until("the folder opens", |run| {
-                run.state.borrow().current_file.is_some()
-            });
-            run.until_loaded();
+            assert!(!run.state.borrow().playlist.is_opening());
+            run.poll();
+            let state = run.state.borrow();
+            assert!(state.current_file.is_none(), "the folder opened");
+            assert!(state.current_url.is_some());
+            assert!(!names_nothing(&state), "the video is of no private session");
         } else {
             run.until("it was read", |run| {
                 !run.state.borrow().playlist.is_opening()

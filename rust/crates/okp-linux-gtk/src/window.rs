@@ -693,11 +693,14 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     connect_chrome_activity(&overlay, Rc::clone(&chrome));
 
     let startup_request = match launch {
-        CommandLineLaunch::Args(launch_args) => LaunchRequest::Args(launch_args),
+        CommandLineLaunch::Args(launch_args) => {
+            let choice = state.borrow_mut().last_choice.arrives();
+            LaunchRequest::Arrived(choice, Box::new(LaunchRequest::Args(launch_args)))
+        }
         // The cold start presents the window itself; a later present needs no token.
         CommandLineLaunch::Link(link) => {
             let mut link = link.without_startup_id();
-            link.arrive(&state.borrow());
+            link.arrive(&mut state.borrow_mut());
             LaunchRequest::Link(link)
         }
     };
@@ -1975,9 +1978,13 @@ pub(crate) fn deliver_launch_request(
     mut request: LaunchRequest,
 ) {
     if let LaunchRequest::Link(link) = &mut request {
-        link.arrive(&state.borrow());
-    } else if state.borrow().private_session {
-        request = LaunchRequest::Private(Box::new(request));
+        link.arrive(&mut state.borrow_mut());
+    } else {
+        if state.borrow().private_session {
+            request = LaunchRequest::Private(Box::new(request));
+        }
+        let choice = state.borrow_mut().last_choice.arrives();
+        request = LaunchRequest::Arrived(choice, Box::new(request));
     }
     // Another program asked for something, so a queue of the last start that is still being
     // read stays away even if this request opens nothing in the end. One that is on screen and
@@ -2023,21 +2030,33 @@ fn apply_launch_request(
     let launch_args::ReleasedLaunch { ticket, request } = released;
     match request {
         LaunchRequest::Args(launch_args) => {
-            while_applying_launch(state, || apply_launch_args(state, &launch_args));
+            opens_late(state, || apply_launch_args(state, &launch_args));
             if !launch_args.explicit {
                 state.borrow_mut().queue_resume.player_ready();
             }
             LaunchApply::Applied
         }
         LaunchRequest::Open(PlaylistItem::Local(path)) => {
-            while_applying_launch(state, || load_media_path(state, path));
+            opens_late(state, || load_media_path(state, path));
             LaunchApply::Applied
         }
         LaunchRequest::Open(PlaylistItem::Url(url)) => {
-            while_applying_launch(state, || load_media_url(state, url));
+            opens_late(state, || load_media_url(state, url));
             LaunchApply::Applied
         }
         LaunchRequest::Link(link) => start_link_request(delivery, state, ticket, link),
+        LaunchRequest::Arrived(choice, request) => {
+            // One that brings only subtitles, or nothing, is no choice. Any other gives way, as a
+            // link does, to what the viewer chose in the window while it waited for its turn.
+            if opens_something(&request) && !crate::playlist_ops::counts_as_choice(state, choice) {
+                return LaunchApply::Applied;
+            }
+            let released = launch_args::ReleasedLaunch {
+                ticket,
+                request: *request,
+            };
+            apply_launch_request(delivery, state, released)
+        }
         LaunchRequest::Private(request) => {
             let released = launch_args::ReleasedLaunch {
                 ticket,
@@ -2048,6 +2067,16 @@ fn apply_launch_request(
             }
             crate::queue_resume::opens_late_from_private(&mut state.borrow_mut());
             open_from_private(state, || apply_launch_request(delivery, state, released))
+        }
+    }
+}
+
+fn opens_something(request: &LaunchRequest) -> bool {
+    match request {
+        LaunchRequest::Args(launch_args) => launch_args.has_media_payload(),
+        LaunchRequest::Open(_) | LaunchRequest::Link(_) => true,
+        LaunchRequest::Private(request) | LaunchRequest::Arrived(_, request) => {
+            opens_something(request)
         }
     }
 }

@@ -605,8 +605,18 @@ struct PlayingVideo {
 /// A film a song parked, on its way back.
 struct Returning {
     stream: String,
-    /// `chosen_open_serial` when the viewer asked for it.
-    chosen: u64,
+    choice: Choice,
+}
+
+/// See [`LibrarySurface::album_asked`].
+struct AlbumOnItsWay(Weak<LibrarySurface>);
+
+impl Drop for AlbumOnItsWay {
+    fn drop(&mut self) {
+        if let Some(library) = self.0.upgrade() {
+            library.album_settled();
+        }
+    }
 }
 
 /// Who a film or episode belongs to: "Series · S1 E3", or a film's year.
@@ -675,18 +685,15 @@ pub(crate) struct LibrarySurface {
     plain_roots: RefCell<HashSet<String>>,
     /// The songs of an album are not told because adult content was turned off meanwhile.
     songs_hidden: Cell<bool>,
-    /// Bumps with every film and album that is chosen here or from a phone: the last one opens.
-    choice: Cell<u64>,
-    /// How often the viewer went back to what was parked. An album or a film that was asked for
-    /// before that, and is answered after it, does not open.
-    went_back: Cell<u64>,
     /// The photos that are open, each in a window of its own.
     photo_windows: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
     /// How many films and albums were asked for to play and not answered yet.
     plays_asked: Cell<u32>,
-    /// How much of `chosen_open_serial` were albums of the library. `choice` counts those already,
-    /// when they are asked for.
-    albums_opened: Cell<u64>,
+    /// How many albums were asked for to play and have neither opened nor given way yet.
+    albums_asked: Cell<u32>,
+    /// What the viewer adds to Up Next meanwhile, and whether in a private session. An album that
+    /// opens brings a queue of its own, so these go behind it then.
+    added_albums: RefCell<Vec<(Vec<PlaylistItem>, bool)>>,
     /// When the policy failed that brings the albums of the Music page. It is asked for again.
     albums_failed: Cell<Option<Instant>>,
     /// Libraries whose albums did not all come. They are read again when the viewer
@@ -707,8 +714,6 @@ pub(crate) struct LibrarySurface {
     unusable_client: Cell<bool>,
     /// The waiting title the viewer chose while signed out.
     chosen_title: RefCell<Option<crate::queue_resume::Chosen>>,
-    /// [`Self::film_asked`] when a waiting title was chosen last.
-    title_asked: Cell<(u64, u64, u64)>,
     /// Bumps when the queue is asked for again: an answer to an earlier request is void.
     resume_turn: Cell<u64>,
     /// The account whose sign-in expired while its film was parked.
@@ -957,11 +962,10 @@ impl LibrarySurface {
             hidings: Cell::new(0),
             plain_roots: RefCell::default(),
             songs_hidden: Cell::new(false),
-            choice: Cell::new(0),
-            went_back: Cell::new(0),
             photo_windows: RefCell::default(),
             plays_asked: Cell::new(0),
-            albums_opened: Cell::new(0),
+            albums_asked: Cell::new(0),
+            added_albums: RefCell::default(),
             albums_failed: Cell::new(None),
             albums_left: RefCell::default(),
             films_from: RefCell::default(),
@@ -972,7 +976,6 @@ impl LibrarySurface {
             places_asked: Cell::new(None),
             unusable_client: Cell::new(false),
             chosen_title: RefCell::new(None),
-            title_asked: Cell::default(),
             resume_turn: Cell::new(0),
             parked_account: RefCell::new(None),
             shelf_turn: Cell::new(0),
@@ -1442,9 +1445,11 @@ impl LibrarySurface {
     ) {
         let private = self.state.borrow().private_session;
         // An album without songs replaces nothing.
-        if !enqueue_only && start_index < tracks.len() {
-            self.choose_album();
-        }
+        let choice = if !enqueue_only && start_index < tracks.len() {
+            self.choose_album()
+        } else {
+            Choice::default()
+        };
         self.play_chosen_album(
             root_id,
             album_id,
@@ -1453,16 +1458,40 @@ impl LibrarySurface {
             shuffle,
             enqueue_only,
             private,
-            self.film_asked(),
+            choice,
         );
     }
 
     /// The viewer chose an album: it counts from now on, and not once its songs are there.
-    fn choose_album(&self) {
-        crate::playlist_ops::note_window_open(&self.state); // as for a film
-        crate::playlist_ops::drop_earlier_open(&self.state);
+    fn choose_album(&self) -> Choice {
         self.returning.take();
-        self.choice.set(self.choice.get() + 1);
+        crate::playlist_ops::choose(&self.state)
+    }
+
+    fn is_last(&self, choice: Choice) -> bool {
+        crate::playlist_ops::is_last_choice(&self.state, choice)
+    }
+
+    /// An album is on its way until the returned one is dropped.
+    fn album_asked(&self) -> AlbumOnItsWay {
+        self.albums_asked.set(self.albums_asked.get() + 1);
+        AlbumOnItsWay(self.me.borrow().clone())
+    }
+
+    fn album_settled(&self) {
+        let asked = self.albums_asked.get().saturating_sub(1);
+        self.albums_asked.set(asked);
+        if asked > 0 {
+            return;
+        }
+        for (items, private) in self.added_albums.take() {
+            let over = private && !self.state.borrow().private_session;
+            if over && crate::music_lane::appends_in_public(&self.state.borrow()) {
+                self.show_toast("The private session is over. Add the album again.");
+            } else {
+                self.append_album(items);
+            }
+        }
     }
 
     /// The same for an album whose songs are not known yet: read them, tell `read`, and play. It
@@ -1478,18 +1507,21 @@ impl LibrarySurface {
     ) {
         let Some(me) = self.me() else { return };
         let private = self.state.borrow().private_session;
-        if !enqueue_only {
-            self.choose_album();
-        }
-        let asked = self.film_asked();
+        let choice = if enqueue_only {
+            Choice::default()
+        } else {
+            self.choose_album()
+        };
+        let on_its_way = (!enqueue_only).then(|| self.album_asked());
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.load_music_album_tracks(root_id.clone(), album_id.clone(), move |tracks| {
+            let _on_its_way = on_its_way;
             read(tracks.as_ref());
-            if me.songs_hidden.get() && (enqueue_only || me.film_asked() == asked) {
+            // Whatever was chosen while they were read is the later choice.
+            let chosen = enqueue_only || me.is_last(choice);
+            if me.songs_hidden.get() && chosen {
                 me.show_toast(CHOOSE_ALBUM_AGAIN);
             }
-            // Whatever was chosen while they were read is the later choice.
-            let chosen = enqueue_only || me.film_asked() == asked;
             if let Some(tracks) = tracks.filter(|_| chosen) {
                 me.play_chosen_album(
                     root_id,
@@ -1499,7 +1531,7 @@ impl LibrarySurface {
                     shuffle,
                     enqueue_only,
                     private,
-                    asked,
+                    choice,
                 );
             }
             // Not before the album itself is asked for: a policy waits for that too.
@@ -1517,7 +1549,7 @@ impl LibrarySurface {
         shuffle: bool,
         enqueue_only: bool,
         private: bool,
-        asked: (u64, u64, u64),
+        choice: Choice,
     ) {
         if start_index >= tracks.len() {
             self.show_toast("No playable tracks in this album.");
@@ -1534,7 +1566,7 @@ impl LibrarySurface {
             start_index,
             enqueue_only,
             private,
-            asked,
+            choice,
         );
     }
 
@@ -1754,11 +1786,12 @@ impl LibrarySurface {
                     return;
                 }
                 if reply["expired"] == true && me.model.borrow().user.is_some() {
-                    let returning = me.returning.borrow().is_some();
+                    // From Home or Music nobody sees the page that says so.
+                    let asked = me.returning.borrow().is_some() || me.plays_asked.get() > 0;
                     me.leave_account(true);
                     let message = "Your Jellyfin sign-in has expired. Sign in again.";
                     me.set_notice(Some(message));
-                    if returning {
+                    if asked {
                         me.show_toast(message);
                     }
                     return;
@@ -2183,6 +2216,9 @@ impl LibrarySurface {
         self.viewing_writable.set(false);
         self.policy_sent.set(None);
         self.plays_asked.set(0);
+        let mut added = self.added_albums.take();
+        added.retain(|(items, _)| matches!(items.first(), Some(PlaylistItem::Local(_))));
+        self.added_albums.replace(added);
         self.albums_failed.set(None);
         self.albums_left.take();
         self.films_from.take();
@@ -3628,27 +3664,11 @@ impl LibrarySurface {
         phone: Option<PhonePlay>,
     ) {
         let private = self.state.borrow().private_session;
-        crate::playlist_ops::note_window_open(&self.state); // a link clicked before it gives way
-        crate::playlist_ops::drop_earlier_open(&self.state);
-        self.choice.set(self.choice.get() + 1);
+        let choice = crate::playlist_ops::choose(&self.state);
         if self.pending_collection.take().is_some() {
             self.epoch.set(self.epoch.get() + 1); // the library stays on its page behind the film
         }
-        let asked = self.film_asked();
-        self.open_chosen_video(id, version, start, phone, private, asked);
-    }
-
-    /// The viewer went back to what was parked, or asked for it: see `went_back`.
-    pub(crate) fn went_back(&self) {
-        self.went_back.set(self.went_back.get() + 1);
-    }
-
-    /// Changes when the viewer asks for another film or for an album, goes back to what is
-    /// parked, or opens anything else. A film that the server answers after that gives way.
-    fn film_asked(&self) -> (u64, u64, u64) {
-        let opened = self.state.borrow().chosen_open_serial;
-        let elsewhere = opened.wrapping_sub(self.albums_opened.get());
-        (self.choice.get(), self.went_back.get(), elsewhere)
+        self.open_chosen_video(id, version, start, phone, private, choice);
     }
 
     /// `private`: it was chosen in a private session. That may be over when the server answers,
@@ -3660,7 +3680,7 @@ impl LibrarySurface {
         start: VideoStart,
         phone: Option<PhonePlay>,
         private: bool,
-        asked: (u64, u64, u64),
+        choice: Choice,
     ) {
         // The later choice wins over a film that is still coming back.
         self.returning.take();
@@ -3689,7 +3709,7 @@ impl LibrarySurface {
             if phone.as_ref().is_some_and(|phone| !(phone.wanted)()) {
                 return;
             }
-            if me.film_asked() != asked {
+            if !me.is_last(choice) {
                 if let Some(phone) = &phone {
                     phone.fail("Something else was chosen on the player.");
                 }
@@ -3704,7 +3724,7 @@ impl LibrarySurface {
             };
             if me.hidings.get() != hidings {
                 // The new policy decides whether it opens, and says so when it does not.
-                me.open_chosen_video(id, version, start, phone, private, asked);
+                me.open_chosen_video(id, version, start, phone, private, choice);
                 return;
             }
             let failed = |message: &str| {
@@ -3723,7 +3743,7 @@ impl LibrarySurface {
                 && let Some(first) = reply["versions"][0]["id"].as_str()
             {
                 let version = Some(first.to_owned());
-                me.open_chosen_video(id.clone(), version, start, phone, private, asked);
+                me.open_chosen_video(id.clone(), version, start, phone, private, choice);
                 return;
             }
             let late = private && !me.state.borrow().private_session;
@@ -3779,9 +3799,8 @@ impl LibrarySurface {
         }
         *self.returning.borrow_mut() = Some(Returning {
             stream: film.stream.clone(),
-            chosen: self.state.borrow().chosen_open_serial,
+            choice: crate::playlist_ops::choose(&self.state),
         });
-        self.went_back(); // an album that is still asked for was the earlier choice
         self.show_toast("Opening…");
         // Not when it would end the song that plays over a film of the private session. The place in
         // any other film is kept only when it opens under the public policy.
@@ -3843,7 +3862,8 @@ impl LibrarySurface {
                 ..film
             });
             me.state.borrow_mut().queue_resume.opened_film(fresh);
-            if !crate::music_lane::return_parked_film(&me.state, &spent, fresh) {
+            let returns = || crate::music_lane::return_parked_film(&me.state, &spent, fresh);
+            if !crate::playlist_ops::opens_late(&me.state, returns) {
                 me.tell("OK Player could not start this Jellyfin stream.");
                 return;
             }
@@ -3862,12 +3882,13 @@ impl LibrarySurface {
 
     /// Whether the viewer still waits for the parked film. Whatever they chose since then wins.
     fn still_returns(&self, stream: &str) -> bool {
-        let waits = {
-            let state = self.state.borrow();
-            self.returning.borrow().as_ref().is_some_and(|film| {
-                film.stream == stream && film.chosen == state.chosen_open_serial
-            }) && crate::music_lane::parked_library_film(&state).as_deref() == Some(stream)
-        };
+        let waits =
+            {
+                let state = self.state.borrow();
+                self.returning.borrow().as_ref().is_some_and(|film| {
+                    film.stream == stream && state.last_choice.is_last(film.choice)
+                }) && crate::music_lane::parked_library_film(&state).as_deref() == Some(stream)
+            };
         if !waits {
             // Only this film's own wait: another one may have begun.
             let mut returning = self.returning.borrow_mut();
@@ -3986,15 +4007,16 @@ impl LibrarySurface {
         append: bool,
     ) {
         let private = self.state.borrow().private_session;
-        if !append {
-            self.choose_album();
-        }
-        let asked = self.film_asked();
-        self.queue_chosen_songs(root, parent, ids, index, append, private, asked);
+        let choice = if append {
+            Choice::default()
+        } else {
+            self.choose_album()
+        };
+        self.queue_chosen_songs(root, parent, ids, index, append, private, choice);
     }
 
-    /// `private`: they were chosen in a private session, which may be over by now. `asked`:
-    /// [`Self::film_asked`] when they were chosen.
+    /// `private`: they were chosen in a private session, which may be over by now.
+    /// `choice` counts only without `append`.
     #[expect(clippy::too_many_arguments)]
     fn queue_chosen_songs(
         &self,
@@ -4004,24 +4026,22 @@ impl LibrarySurface {
         index: usize,
         append: bool,
         private: bool,
-        asked: (u64, u64, u64),
+        choice: Choice,
     ) {
         let hidings = self.hidings.get();
+        let on_its_way = (!append).then(|| self.album_asked());
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
             move |me, reply| {
+                let _on_its_way = on_its_way;
                 me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
-                // What was opened since, or brought back from under a song, is the later choice. A
-                // film of the library that was asked for since opens behind the album.
-                let (_, back, elsewhere) = me.film_asked();
-                if !append && (back, elsewhere) != (asked.1, asked.2) {
+                // Whatever was chosen since is the later choice.
+                if !append && !me.is_last(choice) {
                     return;
                 }
                 if me.hidings.get() != hidings {
-                    if append || me.film_asked() == asked {
-                        me.show_toast(CHOOSE_ALBUM_AGAIN);
-                    }
+                    me.show_toast(CHOOSE_ALBUM_AGAIN);
                     return;
                 }
                 let urls: Vec<_> = reply["streams"]
@@ -4052,14 +4072,9 @@ impl LibrarySurface {
                     me.append_album(items);
                     return;
                 }
-                let before = me.state.borrow().chosen_open_serial;
                 let starts = crate::playlist_ops::opens_late_after(&me.state, late, || {
                     crate::music_lane::start_lane(&me.state, MediaLane::Music, items, index, 0.0)
                 });
-                // A film that was asked for after the album still comes.
-                let opened = me.state.borrow().chosen_open_serial.wrapping_sub(before);
-                let albums = me.albums_opened.get().wrapping_add(opened);
-                me.albums_opened.set(albums);
                 if starts {
                     if let Some(handler) = me.on_played.borrow().clone() {
                         handler(MediaLane::Music);
@@ -4082,6 +4097,11 @@ impl LibrarySurface {
     }
 
     pub(crate) fn append_album(&self, items: Vec<PlaylistItem>) {
+        if self.albums_asked.get() > 0 {
+            let private = self.state.borrow().private_session;
+            self.added_albums.borrow_mut().push((items, private));
+            return;
+        }
         let message = match crate::music_lane::append_album(&self.state, items) {
             QueueOutcome::Queued(_) => "Added album to Up Next",
             QueueOutcome::AlreadyQueued => "Already in Up Next",

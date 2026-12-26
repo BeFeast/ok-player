@@ -38,20 +38,20 @@ pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
     }
 }
 
-/// The viewer presses Play or Pause. Play of what waits for it is the last choice: a film that was
-/// chosen before, and whose disk has not answered, does not open over it.
+/// The viewer presses Play or Pause. Play of what waits for it is the last choice: what was
+/// chosen before, and is not there yet, does not open over it.
 pub(crate) fn play_or_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
     if is_over_a_failure(state) {
         return false;
     }
     if would_start_what_waits(state) {
-        crate::queue_resume::give_up_the_file_looked_for(state);
+        crate::playlist_ops::choose(state);
     }
     switch_pause(state)
 }
 
-/// A click on the picture, which may be the first of two, does the same. The caller gives up the
-/// film that was chosen before.
+/// A click on the picture, which may be the first of two, does the same. The caller makes it
+/// the last choice.
 pub(crate) fn click_on_the_picture(state: &Rc<RefCell<PlayerState>>) -> bool {
     !is_over_a_failure(state) && switch_pause(state)
 }
@@ -1122,8 +1122,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
             .remote
             .private_switched(enabled, state.source_generation);
         // As in the shared session, a link that is still being checked belongs to the time before.
-        state.window_open_serial = state.window_open_serial.wrapping_add(1);
-        state.links_void_before = state.window_open_serial;
+        state.private_switches += 1;
     }
     state.private_session = enabled;
     state.remote.set_private(enabled);
@@ -1259,7 +1258,7 @@ pub(crate) fn close_current_media(
         // A film whose disk has not answered would begin by itself, maybe minutes later.
         let waits = state.borrow().playlist.looks_for().is_some();
         if waits {
-            crate::playlist_ops::drop_earlier_open(state);
+            crate::playlist_ops::choose(state);
             status_toast.show("No longer waiting for the disk");
         }
         return waits;
