@@ -198,18 +198,32 @@ if [[ "${1:-}" == "--inner" ]]; then
     return 1
   }
 
+  now_ms() {
+    local micro="${EPOCHREALTIME/[.,]/}"
+    echo "$((micro / 1000))"
+  }
+
   # Move the pressed pointer until the window has left the place "X Y". The window manager takes
   # the pointer some time after the player asked it to, so the button stays down until then: a
-  # release that comes first leaves the window where it was.
+  # release that comes first leaves the window where it was. A busy machine is given its time, but
+  # a window that follows after more than 10 s is broken for a viewer. "took" is the time in ms.
   pull_until_moved() {
-    local id="$1" from_x="$2" from_y="$3"
+    local id="$1" from_x="$2" from_y="$3" started
+    started="$(now_ms)"
     for _ in $(seq 1 100); do
       xdotool mousemove_relative --sync 9 6
       sleep 0.1
+      took=$(($(now_ms) - started))
+      ((took <= ${OKP_MOVE_LIMIT_MS:-10000})) || return 1
       moved_from "$id" "$from_x" "$from_y" && return 0
       kill -0 "$app_pid" 2>/dev/null || return 1
     done
     return 1
+  }
+
+  # A number for the results. It is said at once, so that a check that fails later has it too.
+  measured() {
+    echo "$1=$2" | tee -a "$OUT_DIR/measured.txt"
   }
 
   # What the player said of its last drag, and where the window was and is.
@@ -230,6 +244,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     }
     local moved=yes
     pull_until_moved "$id" "$from_x" "$from_y" || moved=no
+    measured "${label//-/_}_moved_after_ms" "$took"
     xdotool mouseup 1
     sleep 0.8
     assert_alive "$label"
@@ -280,6 +295,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     tell_drag "$window_id" "$from_x" "$from_y" "$OUT_DIR/playback-app.log"
     exit 1
   }
+  measured cancelled_drag_moved_after_ms "$took"
   xdotool key --clearmodifiers Escape
   xdotool mouseup 1
   sleep 0.8
@@ -314,7 +330,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     sleep 0.75
   done
   # One click is enough for a viewer. More than one is told, and is no failure of the drag.
-  echo "return_to_video_clicks=$returns"
+  measured return_to_video_clicks "$returns"
   if home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from"; then
     echo "Home is still shown after \"Return to video\"" >&2
     exit 1
@@ -360,11 +376,13 @@ if [[ "${1:-}" == "--inner" ]]; then
   read -r control_x _ _ _ < <(part idle-footer-button-0 "$OUT_DIR/idle-app.log")
   read -r from_x from_y _ _ < <(window_geometry "$idle_window_id")
   xdotool mousemove --window "$idle_window_id" "$((control_x - 24))" "$((bar_y + bar_h / 2))" mousedown 1
-  pull_until_moved "$idle_window_id" "$from_x" "$from_y" || true
+  followed=yes
+  pull_until_moved "$idle_window_id" "$from_x" "$from_y" || followed=no
+  measured home_top_bar_moved_after_ms "$took"
   xdotool mouseup 1
   sleep 0.8
   assert_alive home-top-bar-drag
-  moved_from "$idle_window_id" "$from_x" "$from_y" || {
+  [[ "$followed" == yes ]] && moved_from "$idle_window_id" "$from_x" "$from_y" || {
     echo "dragging the top bar of Home did not move the window" >&2
     exit 1
   }
@@ -390,6 +408,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     'home_top_bar_drag_survival=pass' \
     'home_top_bar_window_moved=observed' \
     'fatal_diagnostics=absent' >"$OUT_DIR/results.txt"
+  cat "$OUT_DIR/measured.txt" >>"$OUT_DIR/results.txt"
   exit 0
 fi
 

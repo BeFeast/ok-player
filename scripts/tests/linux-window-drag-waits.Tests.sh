@@ -17,7 +17,7 @@ fail() {
 # The functions of the check, and nothing that it runs.
 functions="$TEST_ROOT/functions.sh"
 for name in part home_is_shown wait_until film_is_in_front home_bar_is_published size_has_settled \
-  moved_from pull_until_moved; do
+  moved_from now_ms pull_until_moved; do
   awk -v name="  $name() {" '$0 == name { copy = 1 } copy { print } copy && $0 == "  }" { exit }' \
     "$SMOKE" >>"$functions"
   grep -q "^  $name() {" "$functions" || fail "the check has no function $name"
@@ -107,6 +107,15 @@ pull_until_moved window 80 80 || fail "a window that follows late was given up"
 (($(wc -l <"$steps") >= follows_from)) || fail "the pull ended before the window moved"
 follows_from=100000
 : >"$steps"
-pull_until_moved window 80 80 && fail "a window that never moved was taken for moved"
+OKP_MOVE_LIMIT_MS=1000 pull_until_moved window 80 80 && fail "a window that never moved was taken for moved"
+
+# It follows, and too late: on the eighth step, of a tenth of a second each.
+follows_from=8
+: >"$steps"
+OKP_MOVE_LIMIT_MS=400 pull_until_moved window 80 80 && fail "a window that follows too late was taken"
+((took > 400)) || fail "the time is not told: $took"
+: >"$steps"
+pull_until_moved window 80 80 || fail "a window that follows within the limit was given up"
+((took >= 700 && took <= 10000)) || fail "the time is wrong: $took"
 
 echo "The drag check waits for the film, for the size and for the window to follow, and not for a player that is gone."

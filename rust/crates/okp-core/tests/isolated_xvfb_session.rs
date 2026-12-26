@@ -375,8 +375,31 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
         assert_eq!(results.exists(), passed, "{fault}");
         if passed {
             let results = run.read("results.txt");
+            let (measured, verdicts): (Vec<_>, Vec<_>) = results
+                .lines()
+                .partition(|line| line.contains("_ms=") || line.contains("_clicks="));
+            let measured: Vec<_> = measured
+                .iter()
+                .map(|line| line.split_once('=').unwrap())
+                .collect();
             assert_eq!(
-                results.split_whitespace().collect::<Vec<_>>().join(" "),
+                measured.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+                [
+                    "video_surface_drag_moved_after_ms",
+                    "cancelled_drag_moved_after_ms",
+                    "return_to_video_clicks",
+                    "post_cancel_drag_moved_after_ms",
+                    "home_top_bar_moved_after_ms",
+                ],
+                "{fault}"
+            );
+            assert!(
+                measured.iter().all(|(_, number)| {
+                    number.parse::<u64>().is_ok_and(|number| number <= 10_000)
+                })
+            );
+            assert_eq!(
+                verdicts.join(" "),
                 "video_surface_handoff_survival=pass video_surface_drag_handoff=observed \
                  compositor_cancel_survival=pass compositor_cancel_drag_handoff=observed \
                  post_cancel_drag=pass post_cancel_drag_handoff=observed \
