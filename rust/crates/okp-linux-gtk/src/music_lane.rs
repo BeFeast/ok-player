@@ -41,7 +41,7 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
         if let Some(mpv) = state.borrow().mpv.as_ref() {
             let _ = mpv.stop();
         }
-        crate::playlist_ops::retire_but_the_file_looked_for(state);
+        crate::playlist_ops::retire_but_the_last_choice(state);
         state.borrow_mut().lanes.set_loaded(false);
     }
     let mut state = state.borrow_mut();
@@ -241,7 +241,7 @@ pub(crate) fn start_lane(
     let Some(current) = items.get(index).cloned() else {
         return false;
     };
-    crate::playlist_ops::drop_earlier_open(state); // it would land in what is set aside
+    crate::playlist_ops::choose(state); // a folder still read would land in what is set aside
     let change = state.borrow().lanes.plan_start(lane);
     let parks_unnamed = state.borrow().remote.parks_unnamed();
     let parked_opened_as = state.borrow().parked_opened_as.clone();
@@ -308,7 +308,6 @@ pub(crate) enum LaneReturn {
 
 /// Bring the parked lane back where it stopped and park the loaded one.
 pub(crate) fn swap_lanes(state: &Rc<RefCell<PlayerState>>) -> LaneReturn {
-    crate::playlist_ops::drop_earlier_open(state);
     let film = parked_library_film(&state.borrow());
     let library = state.borrow().library.upgrade();
     // A film of a restored queue opens again under its own address, or waits as it did.
@@ -320,10 +319,10 @@ pub(crate) fn swap_lanes(state: &Rc<RefCell<PlayerState>>) -> LaneReturn {
         library.return_film(&stream);
         return LaneReturn::Opening;
     }
+    if state.borrow().lanes.parked().is_some() {
+        crate::playlist_ops::choose(state);
+    }
     if swap_loaded(state) {
-        if let Some(library) = library {
-            library.went_back();
-        }
         LaneReturn::Swapped
     } else {
         LaneReturn::Nothing

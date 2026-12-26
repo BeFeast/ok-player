@@ -70,9 +70,11 @@ pub(crate) struct LinkLaunch {
     pub(crate) origin: LinkOrigin,
     /// The desktop's startup-notification id the launching process handed over.
     pub(crate) startup_id: Option<String>,
-    /// `PlayerState::window_open_serial` when the link arrived. Should the user open something
-    /// in the window after that, the link never replaces it.
-    pub(crate) window_opens_seen: u64,
+    /// Its place among the choices, from the moment it arrived. Should the user choose something
+    /// after that, the link never replaces it.
+    pub(crate) choice: Choice,
+    /// `PlayerState::private_switches` when it arrived.
+    pub(crate) private_switches: u64,
 }
 
 impl LinkLaunch {
@@ -87,7 +89,8 @@ impl LinkLaunch {
             parsed,
             origin,
             startup_id,
-            window_opens_seen: 0,
+            choice: Choice::default(),
+            private_switches: 0,
         })
     }
 
@@ -97,7 +100,8 @@ impl LinkLaunch {
             parsed: Err((None, reason)),
             origin: LinkOrigin::CommandLine,
             startup_id,
-            window_opens_seen: 0,
+            choice: Choice::default(),
+            private_switches: 0,
         }
     }
 
@@ -108,10 +112,11 @@ impl LinkLaunch {
         }
     }
 
-    /// Note the moment the link reaches the launch queue: the opens the user has made in the
-    /// window so far are older than the link, every later one is newer.
-    pub(crate) fn arrive(&mut self, state: &PlayerState) {
-        self.window_opens_seen = state.window_open_serial;
+    /// Note the moment the link reaches the launch queue: what the user has chosen so far is
+    /// older than the link, everything later is newer.
+    pub(crate) fn arrive(&mut self, state: &mut PlayerState) {
+        self.choice = state.last_choice.arrives();
+        self.private_switches = state.private_switches;
     }
 
     fn action(&self) -> Option<Action> {
@@ -421,15 +426,7 @@ fn complete_link_request(
     let dispatch = state.borrow().link_dispatch.clone();
     if let Some(dispatch) = dispatch {
         match verdict {
-            Ok(validated) => while_applying_launch(state, || {
-                execute_link(
-                    &dispatch,
-                    state,
-                    link.origin,
-                    link.window_opens_seen,
-                    &validated,
-                );
-            }),
+            Ok(validated) => execute_link(&dispatch, state, &link, &validated),
             Err(reason) => reject_link(
                 &dispatch,
                 link.origin,
@@ -444,17 +441,17 @@ fn complete_link_request(
 
 /// Plan a validated link against what plays now and carry the plan out.
 ///
-/// The user's later choice wins: when they opened something in the window after the link
-/// arrived (`window_opens_seen` is older than the count now), a link that would replace or seek
-/// what plays stands down. A queue plan still runs: it only adds to Up Next.
+/// The user's later choice wins: when they chose something after the link arrived, a link that
+/// would replace or seek what plays stands down. Otherwise the link is the last choice itself. A
+/// queue plan always runs, and is no choice: it only adds to Up Next.
 fn execute_link(
     dispatch: &LinkDispatch,
     state: &Rc<RefCell<PlayerState>>,
-    origin: LinkOrigin,
-    window_opens_seen: u64,
+    link: &LinkLaunch,
     validated: &Validated,
 ) {
-    if window_opens_seen < state.borrow().links_void_before {
+    let origin = link.origin;
+    if link.private_switches != state.borrow().private_switches {
         log_link(
             origin,
             Some(validated.action()),
@@ -464,7 +461,7 @@ fn execute_link(
         return;
     }
     let playback = link_playback_summary(&state.borrow());
-    let opened_since = state.borrow().window_open_serial != window_opens_seen;
+    let opened_since = state.borrow().last_choice.has_later_than(link.choice);
     let Some(plan) = plan_link(validated, &playback, opened_since) else {
         log_link(
             origin,
@@ -474,9 +471,13 @@ fn execute_link(
         );
         return;
     };
+    let open = |target, start| {
+        crate::playlist_ops::counts_as_choice(state, link.choice);
+        crate::playlist_ops::opens_late(state, || open_link_target(state, target, start));
+    };
     let (ran, toast) = match plan {
         Plan::Open { target, start } => {
-            open_link_target(state, target, start);
+            open(target, start);
             (
                 "open",
                 validated
@@ -491,10 +492,10 @@ fn execute_link(
                 !state.private_session && names_nothing(&state)
             };
             if left {
-                open_link_target(state, validated.target().clone(), Some(start));
+                open(validated.target().clone(), Some(start));
                 ("open", None)
             } else {
-                crate::playlist_ops::drop_earlier_open(state); // this is the later choice
+                crate::playlist_ops::counts_as_choice(state, link.choice);
                 seek_current_media_to(state, start);
                 ("seek", None)
             }
@@ -521,7 +522,7 @@ fn execute_link(
             // The plan saw something loaded on this same turn, so these two only guard the
             // contract: nothing loaded falls back to opening, as an idle `add` does.
             QueueOutcome::NothingLoaded => {
-                open_link_target(state, item, validated.start());
+                open(item, validated.start());
                 ("open", None)
             }
             QueueOutcome::NothingQueueable => {
@@ -1382,6 +1383,89 @@ mod tests {
         assert_eq!(player.state.borrow().pending_resume, None, "no seek stored");
     }
 
+    /// #1664: the check of a slow disk holds what another program asked for behind it.
+    #[test]
+    fn a_launch_that_waits_behind_a_link_gives_way_to_what_was_opened_in_the_window_since() {
+        main_context!(context);
+        for from_mpris in [false, true] {
+            let probe = GatedProbe::new(false);
+            let player = Player::running(probe);
+            let [linked, launched, film] =
+                ["linked.mkv", "launched.mkv", "film.mkv"].map(|name| player.clip("films", name));
+            player.forward_link(&path_link("open", &linked, ""));
+            if from_mpris {
+                route_mpris_open_uri(&player.state, file_uri(&launched));
+            } else {
+                player.forward(&[launched.to_str().unwrap()]);
+            }
+            run_for(&context, Duration::from_millis(20));
+            load_media_path(&player.state, film.clone());
+            probe.open();
+            settle(&context, &player.delivery);
+            assert_eq!(player.current_file(), Some(film), "MPRIS: {from_mpris}");
+
+            // One that comes after it opens.
+            player.forward(&[launched.to_str().unwrap()]);
+            settle(&context, &player.delivery);
+            assert_eq!(player.current_file(), Some(launched));
+        }
+    }
+
+    /// #1664: a film of the library, whose server has not answered, or a folder that is being read.
+    #[test]
+    fn a_launch_that_opens_nothing_gives_up_nothing_that_was_chosen() {
+        main_context!(context);
+        let names = [
+            "empty.m3u",
+            "broken.m3u",
+            "notes.txt",
+            "film.srt",
+            "gone.m3u",
+        ];
+        for (name, from_mpris) in names
+            .into_iter()
+            .flat_map(|name| [(name, false), (name, true)])
+            .chain([("a folder", true)])
+        {
+            let player = Player::running(GatedProbe::new(true));
+            let folder = player.clip("films", "film.mkv");
+            let target = player.root.path().join(name);
+            match name {
+                "a folder" => fs::create_dir(&target).unwrap(),
+                "gone.m3u" => {}
+                "broken.m3u" => fs::write(&target, b"\xcf\xf0\xe8.mkv\n").unwrap(),
+                _ => fs::write(&target, b"").unwrap(),
+            }
+            assert!(load_selected_local_paths(
+                &player.state,
+                vec![folder.parent().unwrap().to_owned()]
+            ));
+            let chosen = player.state.borrow().last_choice.last();
+            if from_mpris {
+                route_mpris_open_uri(&player.state, file_uri(&target));
+            } else {
+                player.forward(&[target.to_str().unwrap()]);
+            }
+            settle(&context, &player.delivery);
+            assert!(
+                player.state.borrow().last_choice.is_last(chosen),
+                "{name}, MPRIS: {from_mpris}"
+            );
+            settle_playlist(&player.state);
+            assert_eq!(player.current_file(), Some(folder), "{name}");
+        }
+        // One that names a film is the later choice.
+        let player = Player::running(GatedProbe::new(true));
+        let film = player.clip("films", "film.mkv");
+        let list = player.root.path().join("list.m3u");
+        fs::write(&list, film.to_str().unwrap()).unwrap();
+        let chosen = crate::playlist_ops::choose(&player.state);
+        player.forward(&[list.to_str().unwrap()]);
+        settle(&context, &player.delivery);
+        assert!(player.state.borrow().last_choice.has_later_than(chosen));
+        assert_eq!(player.current_file(), Some(film));
+    }
+
     #[test]
     fn a_link_from_a_private_session_does_nothing_once_the_session_is_over() {
         main_context!(context);
@@ -1462,7 +1546,7 @@ mod tests {
             load_media_path(&player.state, film.clone());
             set_private_session(&mut player.state.borrow_mut(), false);
             assert_eq!(names_nothing(&player.state.borrow()), private);
-            let opens = player.state.borrow().chosen_open_serial;
+            let opens = player.state.borrow().source_generation;
 
             player.forward_link(&path_link("open", &film, "&t=42"));
             settle(&context, &player.delivery);
@@ -1471,7 +1555,7 @@ mod tests {
             assert!(!names_nothing(&state));
             assert!(state.history.records(&local(&film)));
             // Of any other film it only changes the place.
-            assert_eq!(state.chosen_open_serial != opens, private);
+            assert_eq!(state.source_generation != opens, private);
             if private {
                 let place = state.pending_resume.map(|resume| resume.target.seconds);
                 assert_eq!(place, Some(42.0));
@@ -1530,7 +1614,6 @@ mod tests {
             Some(c),
             "each ran in turn; the last one stays"
         );
-        assert_eq!(player.state.borrow().window_open_serial, 0);
     }
 
     #[test]
@@ -1580,6 +1663,8 @@ mod tests {
         let generation = player.generation();
         let playlist = player.playlist();
         let missing = player.root.path().join("show/gone.mkv");
+        // A film of a library that the viewer has chosen, and whose server has not answered yet.
+        let film = crate::playlist_ops::choose(&player.state);
         let present = Effect::Present(Some(STARTUP_ID.to_owned()));
         let stay_behind = Effect::FinishStartup(Some(STARTUP_ID.to_owned()));
 
@@ -1647,6 +1732,7 @@ mod tests {
             );
             assert_eq!(player.current_file(), Some(a.clone()));
             assert_eq!(player.playlist(), playlist);
+            assert!(crate::playlist_ops::is_last_choice(&player.state, film));
         }
     }
 

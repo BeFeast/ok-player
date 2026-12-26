@@ -1217,9 +1217,9 @@ pub(crate) fn open_history_source(
             };
         }
     };
-    crate::playlist_ops::note_choice(state);
     {
         let mut state = state.borrow_mut();
+        crate::playlist_ops::chooses_a_read(&mut state);
         state.open_nothing_message = MISSING_HISTORY_FILE_NOTICE;
         state.playlist.open_remembered(path, DISK_PATIENCE);
     }

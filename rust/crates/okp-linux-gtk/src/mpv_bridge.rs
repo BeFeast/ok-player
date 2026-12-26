@@ -2915,7 +2915,7 @@ pub(crate) fn connect_video_clicks(
     // Play of what waits gives up a film that is still looked for (see `play_or_pause`), but a click
     // can be the first of two, which ask for the full screen and choose nothing. This is the choice
     // that such a click would give up, until GTK says that no second one follows.
-    let gives_up = Rc::new(Cell::new(None::<u64>));
+    let gives_up = Rc::new(Cell::new(None::<Choice>));
     // Whether GTK has said so of the press that is not released yet.
     let is_single = Rc::new(Cell::new(false));
     {
@@ -2976,7 +2976,7 @@ pub(crate) fn connect_video_clicks(
                     arbiter.set(video_click::ClickArbiter::new());
                     return;
                 }
-                gives_up.set(starts.then(|| click_state.borrow().chosen_open_serial));
+                gives_up.set(starts.then(|| click_state.borrow().last_choice.last()));
                 if is_single.get() {
                     give_up_the_choice(&click_state, gives_up.take());
                 }
@@ -3023,11 +3023,11 @@ pub(crate) fn connect_video_clicks(
     video_area.add_controller(click);
 }
 
-/// The viewer has played what waits: the film that was looked for then does not open over it. One
-/// that was chosen since is the later choice.
-fn give_up_the_choice(state: &Rc<RefCell<PlayerState>>, choice: Option<u64>) {
-    if choice.is_some_and(|choice| choice == state.borrow().chosen_open_serial) {
-        crate::queue_resume::give_up_the_file_looked_for(state);
+/// The viewer has played what waits: `choice`, the last one then, does not open over it when it is
+/// still on its way. What was chosen since is the later choice.
+fn give_up_the_choice(state: &Rc<RefCell<PlayerState>>, choice: Option<Choice>) {
+    if choice.is_some_and(|choice| crate::playlist_ops::is_last_choice(state, choice)) {
+        crate::playlist_ops::choose(state);
     }
 }
 

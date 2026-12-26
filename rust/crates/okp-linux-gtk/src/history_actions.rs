@@ -1223,7 +1223,7 @@ pub(crate) mod tests {
         load_media_path(&state, OTHER.into());
         crate::playlist_ops::settle_playlist(&state);
         before(&state);
-        let chosen = state.borrow().chosen_open_serial;
+        let chosen = state.borrow().last_choice.last();
         let asked = Instant::now();
         let answer = open_history_source(&state, film);
         assert!(!answer.played);
@@ -1231,7 +1231,10 @@ pub(crate) mod tests {
             assert_eq!(notice, crate::playlist_ops::WAITING_FOR_DISK_NOTICE);
             assert!(asked.elapsed() >= Duration::from_secs(1), "told at once");
         }
-        assert_ne!(state.borrow().chosen_open_serial, chosen, "it is a choice");
+        assert!(
+            state.borrow().last_choice.has_later_than(chosen),
+            "it is a choice"
+        );
         assert_eq!(playing(&state), OTHER, "it plays on");
         (root, state, disk, answer.toast.is_some())
     }
@@ -1253,14 +1256,14 @@ pub(crate) mod tests {
             told = toast == Some(crate::playlist_ops::WAITING_FOR_DISK_NOTICE);
         }
         assert_eq!(crate::playlist_ops::poll_playlist(&state).toast, None);
-        let links = state.borrow().window_open_serial;
+        let click = state.borrow().last_choice.last();
         let shown = state.borrow().player_open_serial;
         disk.send(Some(true)).unwrap();
         assert_eq!(crate::playlist_ops::settle_playlist(&state), None);
         assert_eq!(playing(&state), FILM);
         let state = state.borrow();
         assert_ne!(state.player_open_serial, shown, "it comes to the front");
-        assert_eq!(state.window_open_serial, links, "the choice was the click");
+        assert!(state.last_choice.is_last(click), "the choice was the click");
         assert!(state.history.records(&PlaylistItem::Local(FILM.into())));
     }
 
@@ -1290,7 +1293,9 @@ pub(crate) mod tests {
         let cleared: Act = &|state| {
             clear_history_state(&mut state.borrow_mut()).unwrap();
         };
-        let library: Act = &|state| crate::playlist_ops::drop_earlier_open(state);
+        let library: Act = &|state| {
+            crate::playlist_ops::choose(state);
+        };
         let closed: Act = &|state| crate::playlist_ops::clear_loaded_media_state(state);
         for (what, act, plays) in [
             ("another file", third, "/media/share/third.mkv"),

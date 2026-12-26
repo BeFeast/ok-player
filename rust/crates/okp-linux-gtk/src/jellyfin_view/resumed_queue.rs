@@ -148,7 +148,7 @@ impl LibrarySurface {
                     return;
                 }
                 // A film, an album or the way back that was chosen since is the later choice.
-                let chosen = chosen.filter(|_| me.title_asked.get() == me.film_asked());
+                let chosen = chosen.filter(|chosen| chosen.is_last(&me.state.borrow()));
                 let asked_for = chosen.is_some();
                 let Some(stream) = queue_resume::answered(&me.state, &asked, streams, chosen)
                 else {
@@ -166,7 +166,6 @@ impl LibrarySurface {
 
     /// The viewer chose a title that waits, or pressed Retry.
     pub(crate) fn retry_queue(&self, chosen: Chosen) {
-        self.title_asked.set(self.film_asked());
         if self.state.borrow().private_session {
             self.show_toast("End the private session to open this Jellyfin title.");
         } else if self.is_signed_in() {

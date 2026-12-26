@@ -738,8 +738,9 @@ pub(crate) fn open_selected_local_paths(
     match opening {
         Opening::Play(open) => play_planned(state, open),
         Opening::Reading => {
-            crate::playlist_ops::note_choice(state);
-            state.borrow_mut().open_nothing_message = nothing_message;
+            let mut state = state.borrow_mut();
+            crate::playlist_ops::chooses_a_read(&mut state);
+            state.open_nothing_message = nothing_message;
             true
         }
         Opening::Nothing => load_selected_subtitles(state, subtitles),
