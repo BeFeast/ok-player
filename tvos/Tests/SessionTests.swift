@@ -239,7 +239,9 @@ final class SessionTests: XCTestCase {
         }
     }
 
-    /// The second page of `album` and the library `films` are answered by hand.
+    private let disc = TVItem(id: "disc", title: "One", kind: "Folder", folder: true, collection: nil)
+
+    /// Only the first pages of root and album answer immediately.
     @MainActor private func heldLibraries(_ held: Held, rootFails: @escaping () -> Bool = { false }) async throws -> TVSession {
         let films = TVItem(id: "films", title: "Films", kind: "CollectionFolder", folder: true, collection: "movies")
         let session = TVSession(store: MemoryStore(try TVGrant.enroll(fields))) { [self] request in
@@ -251,7 +253,9 @@ final class SessionTests: XCTestCase {
                 held.asked.append(page)
                 switch page {
                 case "root 0": return rootFails() ? TVReply(error: "Offline") : TVReply(entries: [album])
-                case "album 0": return TVReply(entries: [], nextOffset: 36)
+                case "album 0": return TVReply(entries: [disc], nextOffset: 36)
+                case "films 0" where held.asked.filter({ $0 == page }).count == 2:
+                    return await held.wait("second films")
                 default: return await held.wait(page)
                 }
             default: return TVReply()
@@ -263,6 +267,40 @@ final class SessionTests: XCTestCase {
     }
 
     private let refusal = TVReply(error: "Access denied", accessDenied: true)
+
+    @MainActor func testChoosingARefusedLibraryTwiceReturnsToTheLastFolderRead() async throws {
+        let held = Held(), session = try await heldLibraries(held)
+        let films = session.libraries[1]
+        let first = Task { await session.open([films]) }
+        await held.isAsked("films 0")
+        let second = Task { await session.open([films]) }
+        await held.answer("second films", refusal)
+        await second.value
+        await held.answer("films 0", refusal)
+        await first.value
+        XCTAssertEqual(session.path, [root, album])
+        XCTAssertEqual(session.entries, [disc])
+        XCTAssertEqual(session.nextOffset, 36)
+        XCTAssertEqual(session.error, "Access denied")
+    }
+
+    @MainActor func testOpeningAChildClosedByLoadMoreReturnsToTheLibraryWithTheRefusal() async throws {
+        let held = Held(), session = try await heldLibraries(held)
+        let more = Task { await session.open([root, album], offset: 36) }
+        await held.isAsked("album 36")
+        let child = try XCTUnwrap(session.entries.first)
+        let chosen = Task { await session.open([root, album, child]) }
+        await held.isAsked("disc 0")
+        var denied = refusal
+        denied.closed = [TVClosedFolder(root: root.id, id: disc.id)]
+        await held.answer("album 36", denied)
+        await more.value
+        await held.answer("disc 0", TVReply(error: "Check the Jellyfin request and try again."))
+        await chosen.value
+        XCTAssertEqual(session.error, "Access denied")
+        XCTAssertEqual(session.path, [root])
+        XCTAssertEqual(session.entries, [album])
+    }
 
     @MainActor func testARefusalThatCameTooLateIsNotForgotten() async throws {
         let held = Held(), session = try await heldLibraries(held)
