@@ -742,6 +742,7 @@ mod tests {
                 ("/Users/me/Films", kind("smbfs"), 4),
                 ("/System/Volumes/Data/Users/me/Shows", kind("nfs"), 5),
                 ("/Volumes/USB", kind("exfat"), 6),
+                ("/Volumes/USB/inner", kind("apfs"), 7),
             ]
             .map(|(path, kind, number)| (PathBuf::from(path), kind, number))
             .into_iter(),
@@ -758,6 +759,7 @@ mod tests {
             ),
             ("/home/nas/a.mkv", "/home/nas", 3),
             ("/Volumes/USB/a.mkv", "/Volumes/USB", 6),
+            ("/Volumes/USB/inner/a.mkv", "/Volumes/USB/inner", 7),
             // The same drive as History has it, and one that is not there.
             ("/Volumes/usb/a.mkv", "/Volumes/usb", 1),
             ("/Volumes/Away/a.mkv", "/Volumes/Away", 1),

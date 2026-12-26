@@ -217,6 +217,7 @@ final class SilentVolumePosterTests: XCTestCase {
         let old = URL(fileURLWithPath: "/Volumes/Old/Shows/Season/a.mkv"), silent = DispatchSemaphore(value: 0)
         var answers: [URL?] = []
         let opened = expectation(description: "the panel opens")
+        opened.assertForOverFulfill = false // told by `answers`
         ClosestFolder.find(for: old, patience: 0.2, exists: { _ in silent.wait(); return true }) {
             XCTAssertTrue(Thread.isMainThread)
             answers.append($0)
