@@ -364,7 +364,10 @@ fn a_restored_item_that_ends_at_once_leads_to_the_next_one() {
             Some(folder.files[2].as_path())
         );
         assert_eq!(run.playback().paused, !played);
-        assert!(!run.state.borrow().history.awaiting_play());
+        // Nobody has pressed Play, so what follows by itself waits for that too (#1660).
+        let state = run.state.borrow();
+        assert_eq!(state.history.awaiting_play(), !played);
+        assert_eq!(state.history.is_held(), !played);
     }
 }
 
