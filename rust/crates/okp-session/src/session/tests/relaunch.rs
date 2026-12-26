@@ -973,6 +973,17 @@ fn an_open_after_a_failure_that_is_no_retry_still_takes_the_folder_along() {
     assert!(state.playlist.is_reading());
     state.end_failed = true;
     assert!(state.retry_alone(&open_one(&film)).is_none());
+
+    // An address has no folder, and its open does more than play a row.
+    let clip = MediaSource {
+        kind: SourceKind::Url,
+        location: "https://example.org/clip.mp4".into(),
+        path_bytes: None,
+    };
+    state.dispatch_player_with_resume(engine, &open_one(&clip), false);
+    state.end_failed = true;
+    assert_eq!(state.playlist.list().len(), 1);
+    assert!(state.retry_alone(&open_one(&clip)).is_none());
 }
 
 /// #1673: the address of a Jellyfin title ends with the content policy it was given under. Up Next
