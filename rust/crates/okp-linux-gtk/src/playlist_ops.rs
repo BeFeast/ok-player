@@ -928,12 +928,14 @@ pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
 }
 
 /// Retry of the current row of Up Next opens it again, and the others stay. False when what failed is
-/// not that row.
+/// not that row, or is there alone: then it opens as anew, but a song of an album stays music.
 fn retry_row(state: &Rc<RefCell<PlayerState>>, failed: &PlaylistItem) -> bool {
     let (open, place) = {
         let state = state.borrow();
         let list = state.playlist.list();
-        let row = crate::queue_resume::current_row(&state, failed);
+        let music = state.lanes.active() == okp_core::media_lanes::MediaLane::Music;
+        let keeps = list.len() > 1 || music && state.lanes.is_loaded();
+        let row = crate::queue_resume::current_row(&state, failed).filter(|_| keeps);
         let index = row.as_ref().and_then(|_| list.current_index());
         let place = row
             .filter(|_| !state.private_session && !state.opening_from_private)

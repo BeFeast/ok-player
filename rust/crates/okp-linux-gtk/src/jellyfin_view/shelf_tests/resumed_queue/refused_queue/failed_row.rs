@@ -116,6 +116,21 @@ fn retry_opens_the_row_again_and_up_next_stays() {
     });
 }
 
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_of_the_only_song_of_an_album_is_no_outside_open() {
+    on_gtk_thread(|| {
+        let queue = Queue::of([REFUSED, SECOND, THIRD]);
+        let state = &queue.player.state;
+        assert!(state.borrow_mut().playlist.clear_queue());
+        assert_eq!(queue.rows(), [REFUSED]);
+        queue.breaks_off();
+        crate::playlist_ops::retry_failed_media(state);
+        assert_eq!(queue.player.lanes(), (MediaLane::Music, None));
+        assert_eq!(queue.rows(), [REFUSED]);
+    });
+}
+
 /// The row names a time, or it was open before a private session that is over by now.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
