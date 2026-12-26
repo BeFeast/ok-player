@@ -3761,13 +3761,17 @@ mod native_engine_start_tests {
     fn the_poster_of_what_plays_never_waits_for_its_disk_and_comes_only_to_its_own_film() {
         let (disk, answers) = mpsc::channel::<&str>();
         let answers = Mutex::new(answers);
+        let (begin, begun) = mpsc::channel();
         let mut cache = PlaybackPosterCache::new(move |_| {
+            let _ = begin.send(());
             let answer = answers.lock().unwrap();
             let poster = answer.recv_timeout(Duration::from_secs(60)).ok()?;
             Some((poster.to_owned(), None))
         });
         // The disk is silent: this returns all the same.
         assert_eq!(cache.resolve(true, 1, 0, false, film), None);
+        let patience = Duration::from_secs(20);
+        begun.recv_timeout(patience).expect("the disk is asked");
         // Another film is open when it wakes up.
         assert_eq!(cache.resolve(true, 2, 0, false, film), None);
         disk.send("/cache/first.jpg").unwrap();

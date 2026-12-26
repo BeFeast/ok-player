@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::protocol::SourceKind;
+use std::sync::Mutex;
 
 const CLIP: &str = "https://clips.example/cam/C0001.MP4?token=abc";
 
@@ -359,6 +360,7 @@ fn the_file_whose_folder_is_read_does_not_come_back_after_it_has_left() {
             file: PathBuf::from("/media/current.mkv"),
         },
         gone: Vec::new(),
+        check: None,
     });
     playlist.list.set_current_index(1);
     assert!(playlist.file_left(&gone));
@@ -388,6 +390,7 @@ fn a_finished_job_that_is_no_longer_in_flight_is_ignored() {
             file: PathBuf::from("/media/current.mkv"),
         },
         gone: Vec::new(),
+        check: None,
     });
     let folder = |file: &str, siblings: &[&str]| Outcome::Folder {
         file: PathBuf::from(file),
