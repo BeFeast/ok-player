@@ -1211,6 +1211,8 @@ fn run_worker(
     run_job: impl FnOnce(&KaraokeJobRequest<'_>) -> Result<KaraokeStems, KaraokeFailure>,
 ) -> Result<Ready, KaraokeFailure> {
     let cache = KaraokeCache::new(cache_dir);
+    // What a player left that was closed in the middle of a download. A job that runs is younger.
+    cache.remove_unfinished();
     let stems = if access == JobAccess::CacheOnly {
         cache_key(media)
             .ok()
@@ -1789,6 +1791,26 @@ mod tests {
         f.karaoke
             .observe(Some(&f.source), true, Some("Song"), false);
         wait_for(&mut f.karaoke, KaraokeState::Ready);
+    }
+
+    /// #1685: the player was closed while the service was silent in the middle of a download.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_removes_what_an_interrupted_download_has_left_and_no_younger_one() {
+        let mut f = fixture(false);
+        let cache = KaraokeCache::new(&f._dir.path().join("cache"));
+        let (left, runs) = (cache.stage("left").unwrap(), cache.stage("runs").unwrap());
+        std::fs::File::open(&left)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * okp_core::karaoke::JOB_DEADLINE)
+            .unwrap();
+        f.karaoke
+            .observe(Some(&f.source.clone()), true, None, false);
+        f.karaoke.dispatch(&KaraokeAction::Start {});
+        wait_for(&mut f.karaoke, KaraokeState::Uploading);
+        assert!(!left.exists() && runs.exists());
+        f.release.send(Err(KaraokeFailure::TooLarge)).unwrap();
+        wait_for(&mut f.karaoke, KaraokeState::Failed);
     }
 
     #[test]

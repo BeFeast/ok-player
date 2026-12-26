@@ -852,3 +852,66 @@ fn a_vocal_level_chosen_while_the_settings_cannot_be_read_joins_them_later() {
     save().unwrap();
     assert_eq!(service().as_deref(), Some("https://new.example.test"));
 }
+
+/// #1685: the real way out of the window, with a song that plays and a service that is silent.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn closing_the_window_tells_the_service_and_nobody_hears_the_song_meanwhile() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let service = LocalKaraokeServer::start(ServerBehavior::HoldAndTakeCancelsSilently(
+            Duration::from_secs(8),
+        ));
+        let song = MediaSource::local(&write_dummy_flac(root.path(), "song.flac"));
+        let mut karaoke = ShellKaraoke::new(
+            Some(root.path().join("cache")),
+            Some(service.base_url.clone()),
+            None,
+            0,
+        );
+        karaoke.observe(Some(&song), true, Some("Song"), false);
+        let _ = karaoke.dispatch(&KaraokeAction::Start {});
+        assert!(wait_until(|| {
+            karaoke.poll();
+            karaoke.view().state == KaraokeState::Processing
+        }));
+        let log = root.path().join("mpv.log");
+        let options = [
+            ("ao".to_owned(), "null".to_owned()),
+            ("log-file".to_owned(), log.display().to_string()),
+        ];
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            karaoke,
+            mpv: Some(Mpv::new_headless_with_options(&options).expect("libmpv is required")),
+            ..PlayerState::default()
+        }));
+        let app = test_application();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        window.present();
+        connect_progress_persistence(&app, &window, Rc::clone(&state), Rc::default());
+        settle_main_loop(5);
+        let paused = || {
+            let log = fs::read_to_string(&log).unwrap_or_default();
+            log.lines().any(|line| {
+                line.contains("Run command: set") && line.contains("pause") && line.contains("yes")
+            })
+        };
+        assert!(!paused());
+
+        window.close();
+
+        assert!(!window.is_visible());
+        // Within the wait for the service, which says nothing, and not only at its end.
+        let end = Instant::now() + crate::save_video::SHUTDOWN_GRACE / 2;
+        while Instant::now() < end && !(paused() && service.cancel_count() == 1) {
+            settle_main_loop(1);
+        }
+        assert!(paused(), "the song goes on without a window");
+        assert_eq!(service.cancel_count(), 1, "the service was not told");
+        let end = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < end {
+            settle_main_loop(1); // the shutdown ends
+        }
+    });
+}
