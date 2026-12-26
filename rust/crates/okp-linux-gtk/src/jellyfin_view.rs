@@ -1439,11 +1439,12 @@ impl LibrarySurface {
         enqueue_only: bool,
     ) {
         let private = self.state.borrow().private_session;
-        // An album without songs replaces nothing.
-        let choice = if !enqueue_only && start_index < tracks.len() {
+        let choice = if enqueue_only {
+            self.click_on_up_next()
+        } else if start_index < tracks.len() {
             self.choose_album()
         } else {
-            Choice::default()
+            Choice::default() // an album without songs replaces nothing
         };
         self.play_chosen_album(
             root_id,
@@ -1466,6 +1467,12 @@ impl LibrarySurface {
             added: Vec::new(),
         });
         choice
+    }
+
+    /// Up Next on an album is no choice of what plays. Its number tells whether an album was chosen
+    /// before it or after.
+    fn click_on_up_next(&self) -> Choice {
+        self.state.borrow_mut().last_choice.arrives()
     }
 
     fn is_last(&self, choice: Choice) -> bool {
@@ -1507,7 +1514,7 @@ impl LibrarySurface {
         let Some(me) = self.me() else { return };
         let private = self.state.borrow().private_session;
         let choice = if enqueue_only {
-            Choice::default()
+            self.click_on_up_next()
         } else {
             self.choose_album()
         };
@@ -2219,6 +2226,8 @@ impl LibrarySurface {
         self.plays_asked.set(0);
         self.album_on_its_way.take();
         self.film_on_its_way.set(None);
+        self.chosen_title.take();
+        crate::queue_resume::title_given_up(&mut self.state.borrow_mut(), None);
         self.albums_failed.set(None);
         self.albums_left.take();
         self.films_from.take();
@@ -4012,7 +4021,7 @@ impl LibrarySurface {
     ) {
         let private = self.state.borrow().private_session;
         let choice = if append {
-            Choice::default()
+            self.click_on_up_next()
         } else {
             self.choose_album()
         };
@@ -4020,7 +4029,7 @@ impl LibrarySurface {
     }
 
     /// `private`: they were chosen in a private session, which may be over by now.
-    /// `choice` counts only without `append`.
+    /// `choice`: its number, or that of the click on Up Next.
     #[expect(clippy::too_many_arguments)]
     fn queue_chosen_songs(
         &self,
@@ -4072,7 +4081,7 @@ impl LibrarySurface {
                     return;
                 }
                 if append {
-                    me.add_album(items, private);
+                    me.add_album(items, private, choice);
                     return;
                 }
                 let starts = crate::playlist_ops::opens_late_after(&me.state, late, || {
@@ -4112,11 +4121,12 @@ impl LibrarySurface {
 
     pub(crate) fn append_album(&self, items: Vec<PlaylistItem>) {
         let private = self.state.borrow().private_session;
-        self.add_album(items, private);
+        self.add_album(items, private, self.click_on_up_next());
     }
 
-    /// `private`: it was chosen in a private session, which may be over by now.
-    fn add_album(&self, items: Vec<PlaylistItem>, private: bool) {
+    /// `private`: it was chosen in a private session, which may be over by now. `clicked`: the
+    /// number of that click. An album that was chosen after it brings a queue without this one.
+    fn add_album(&self, items: Vec<PlaylistItem>, private: bool, clicked: Choice) {
         let outcome = crate::music_lane::append_album(&self.state, items.clone());
         let nothing_plays = matches!(outcome, QueueOutcome::NothingLoaded);
         let over = private && !self.state.borrow().private_session;
@@ -4124,6 +4134,7 @@ impl LibrarySurface {
             let mut album = self.album_on_its_way.borrow_mut();
             let album = album.as_mut().filter(|album| {
                 self.is_last(album.choice)
+                    && clicked > album.choice
                     && !matches!(outcome, QueueOutcome::NothingQueueable)
                     && !(nothing_plays && over)
             });

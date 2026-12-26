@@ -1056,11 +1056,35 @@ pub(crate) fn opens_later(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
         };
         (state.library.upgrade(), chosen)
     };
-    state.borrow_mut().title_asked = Some(chosen.clone());
+    if !refused_at_once(&state.borrow(), url) {
+        state.borrow_mut().title_asked = Some(chosen.clone());
+    }
     if let Some(library) = library {
         library.retry_queue(chosen);
     }
     true
+}
+
+/// Whether `url` is a row that nobody can be asked for now: in a private session, or without a
+/// sign-in. A click on it only says so. It is no choice, and what was chosen before still opens.
+pub(crate) fn refused_at_once(state: &PlayerState, url: &str) -> bool {
+    okp_core::jellyfin::is_resume_placeholder(url)
+        && !state
+            .library
+            .upgrade()
+            .is_some_and(|library| library.can_ask_for_a_title())
+}
+
+/// Nobody is asked for the title `chosen` any more, or for any when it is `None`. When nothing
+/// plays, the queue had stayed only for it.
+pub(crate) fn title_given_up(state: &mut PlayerState, chosen: Option<&Chosen>) {
+    if chosen.is_some_and(|chosen| !chosen.is_last(state)) || !title_on_its_way(state) {
+        return;
+    }
+    state.title_asked = None;
+    if !crate::playback::has_loaded_media_state(state) {
+        state.playlist.closed();
+    }
 }
 
 /// Whether the last choice is a title of this queue that still waits. Its row gets another address

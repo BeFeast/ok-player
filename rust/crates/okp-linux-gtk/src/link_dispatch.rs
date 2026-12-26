@@ -1411,6 +1411,34 @@ mod tests {
         }
     }
 
+    /// #1664: Close is the later choice.
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn close_gives_up_a_link_that_is_still_being_checked() {
+        crate::tests::on_gtk_thread(|| {
+            main_context!(context);
+            for plays in [true, false] {
+                let probe = GatedProbe::new(false);
+                let player = Player::running(probe);
+                let film = player.clip("films", "film.mkv");
+                let linked = player.clip("nas", "linked.mkv");
+                if plays {
+                    load_media_path(&player.state, film);
+                }
+                player.forward_link(&path_link("open", &linked, ""));
+                run_for(&context, Duration::from_millis(20));
+                let toast = StatusToast::new();
+                assert!(crate::playback::close_current_media(&player.state, &toast));
+                let told = toast.label.text();
+                assert!(told.ends_with("No longer waiting for the link"), "{told}");
+                probe.open();
+                settle(&context, &player.delivery);
+                assert_eq!(current_item(&player), None, "plays: {plays}");
+                assert!(!crate::playback::close_current_media(&player.state, &toast));
+            }
+        });
+    }
+
     /// #1664: a film of the library, whose server has not answered, or a folder that is being read.
     #[test]
     fn a_launch_that_opens_nothing_gives_up_nothing_that_was_chosen() {

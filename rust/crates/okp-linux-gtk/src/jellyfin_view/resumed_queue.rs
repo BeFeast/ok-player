@@ -37,7 +37,7 @@ impl LibrarySurface {
             self.apply_visibility_mode(user, false, true);
             return;
         }
-        let chosen = chosen.or(self.chosen_title.take());
+        let chosen = self.still_chosen(chosen.or(self.chosen_title.take()));
         let asked = {
             let state = self.state.borrow();
             if chosen.is_none() && queue_resume::has_opened(&state) {
@@ -54,7 +54,7 @@ impl LibrarySurface {
             )
         };
         if asked.is_empty() {
-            self.say_why(&Waits::OtherAccount, chosen.is_some());
+            self.refuse(&Waits::OtherAccount, chosen);
             return;
         }
         self.say_why(&Waits::Connecting, chosen.is_some());
@@ -121,6 +121,7 @@ impl LibrarySurface {
             if me.resume_turn.get() != turn {
                 return;
             }
+            let chosen = me.still_chosen(chosen);
             let streams: Option<Vec<String>> = reply["playlistStreams"].as_array().map(|rows| {
                 let rows = rows.iter().filter_map(Value::as_str);
                 rows.map(str::to_owned).collect()
@@ -132,7 +133,7 @@ impl LibrarySurface {
                     me.ask_for(one, chosen);
                     return;
                 }
-                me.say_why(&refused(&reply), chosen.is_some());
+                me.refuse(&refused(&reply), chosen);
                 return;
             };
             if !asked.still_in(me.state.borrow().playlist.list()) {
@@ -143,12 +144,11 @@ impl LibrarySurface {
                 if me.resume_turn.get() != turn {
                     return;
                 }
+                let chosen = me.still_chosen(chosen);
                 if reply["error"].is_string() {
-                    me.say_why(&refused(&reply), chosen.is_some());
+                    me.refuse(&refused(&reply), chosen);
                     return;
                 }
-                // A film, an album or the way back that was chosen since is the later choice.
-                let chosen = chosen.filter(|chosen| chosen.is_last(&me.state.borrow()));
                 let asked_for = chosen.is_some();
                 let Some(stream) = queue_resume::answered(&me.state, &asked, streams, chosen)
                 else {
@@ -162,6 +162,25 @@ impl LibrarySurface {
                 }
             });
         });
+    }
+
+    /// A film, an album, the way back or Close that was chosen since is the later choice, and then
+    /// the title is no more spoken of.
+    fn still_chosen(&self, chosen: Option<Chosen>) -> Option<Chosen> {
+        chosen.filter(|chosen| chosen.is_last(&self.state.borrow()))
+    }
+
+    /// The request is over, and the title that the viewer has `chosen` does not open.
+    fn refuse(&self, why: &Waits, chosen: Option<Chosen>) {
+        self.say_why(why, chosen.is_some());
+        if let Some(chosen) = chosen {
+            queue_resume::title_given_up(&mut self.state.borrow_mut(), Some(&chosen));
+        }
+    }
+
+    /// Whether somebody can be asked for a title that waits: see [`Self::retry_queue`].
+    pub(crate) fn can_ask_for_a_title(&self) -> bool {
+        !self.state.borrow().private_session && (self.is_signed_in() || Self::has_saved_session())
     }
 
     /// The viewer chose a title that waits, or pressed Retry.
@@ -310,7 +329,10 @@ impl LibrarySurface {
         } else {
             Waits::SignIn
         };
-        self.say_why(&why, false);
+        // The title that the viewer chose opens after a later sign-in, unless they choose
+        // something else.
+        let chosen = self.chosen_title.borrow().clone();
+        self.say_why(&why, self.still_chosen(chosen).is_some());
     }
 
     fn say_why(&self, why: &Waits, aloud: bool) {

@@ -935,7 +935,11 @@ pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
         let private = state.remote.is_unnamed(state.source_generation);
         (state.retry_load_source.clone(), private)
     };
-    choose(state);
+    let refused = matches!(&source, Some(network_media::LoadFailureSource::Url(url))
+        if crate::queue_resume::refused_at_once(&state.borrow(), url));
+    if !refused {
+        choose(state);
+    }
     let open = || match source {
         Some(network_media::LoadFailureSource::Url(url)) => {
             if !crate::queue_resume::retry(state, &url)
@@ -1953,7 +1957,9 @@ pub(crate) fn load_chosen_item(
         PlaylistItem::Local(path) => is_media_path(path),
         PlaylistItem::Url(url) => is_playable_playlist_url(url),
     };
-    if intent == okp_core::history::HistoryOpenIntent::Explicit && playable {
+    let refused = matches!(&item, PlaylistItem::Url(url)
+        if crate::queue_resume::refused_at_once(&state.borrow(), url));
+    if intent == okp_core::history::HistoryOpenIntent::Explicit && playable && !refused {
         choose(state);
     }
     let loaded = match item {
