@@ -25,8 +25,8 @@ mod upright;
 mod youtube;
 
 pub use poster::{
-    MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, POSTER_HEIGHT, POSTER_WIDTH, decode_frame_at,
-    decode_history_poster, history_poster_key,
+    MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, POSTER_HEIGHT, POSTER_WIDTH, PosterSample,
+    decode_frame_at, decode_history_poster, history_poster_key, sample_history_poster,
 };
 pub(crate) use upright::SoftwareRotation;
 

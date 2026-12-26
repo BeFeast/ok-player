@@ -110,6 +110,7 @@ jobs:
           - { name: remove, scenarios: "'home-remove', 'save-video'" }
           - { name: history, scenarios: "'show-in-history', 'second-start', 'lyrics'" }
           - { name: filters, scenarios: "'history-filters', 'history-trash'" }
+          - { name: made-pictures, scenarios: "'made-pictures'" }
           - { name: engine, scenarios: "'no-engine', 'music-menu'" }
           - { name: playlists, scenarios: "'playlists-empty', 'playlists'" }
           - { name: playlists-change, scenarios: "'playlists-change'" }
@@ -120,6 +121,7 @@ jobs:
           - { name: library-remove-all, scenarios: "'library-remove-all'" }
           - { name: large-headers, scenarios: "'large-headers'" }
           - { name: music-header, scenarios: "'music-header'" }
+          - { name: first-cover, scenarios: "'first-cover'" }
           - { name: waiting-title, scenarios: "'waiting-title'" }
           - { name: jellyfin-shelf, scenarios: "'jellyfin-shelf'" }
           - { name: jellyfin-server, scenarios: "'jellyfin-server'" }

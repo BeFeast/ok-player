@@ -2,8 +2,8 @@ use std::ffi::{CStr, c_char};
 use std::ptr;
 
 use okp_mpv::{
-    MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, POSTER_HEIGHT, POSTER_WIDTH, decode_frame_at,
-    decode_history_poster, history_poster_key,
+    MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, POSTER_HEIGHT, POSTER_WIDTH, PosterSample,
+    decode_frame_at, decode_history_poster, history_poster_key, sample_history_poster,
 };
 
 const POSTER_KEY_BUFFER_LEN: usize = 17;
@@ -154,6 +154,35 @@ pub unsafe extern "C" fn okp_history_poster_decode(
     true
 }
 
+/// [`okp_history_poster_decode`] that tells why there is no picture: 1 for a written
+/// picture, 0 for a video without a usable frame, and 2 when it could not be read now,
+/// which another time may do.
+///
+/// # Safety
+/// As for [`okp_history_poster_decode`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_history_poster_sample(
+    path: *const c_char,
+    duration: f64,
+    output: *mut u8,
+    output_len: usize,
+) -> u32 {
+    if path.is_null() || output.is_null() || output_len != POSTER_WIDTH * POSTER_HEIGHT * 4 {
+        return 0;
+    }
+    let Ok(path) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+        return 0;
+    };
+    match sample_history_poster(path, duration) {
+        PosterSample::Picture(frame) if frame.len() == output_len => {
+            unsafe { ptr::copy_nonoverlapping(frame.as_ptr(), output, frame.len()) };
+            1
+        }
+        PosterSample::Picture(_) | PosterSample::Nothing => 0,
+        PosterSample::Unanswered => 2,
+    }
+}
+
 /// Sample one 160×90 BGRx frame at `time` seconds off the UI thread, for bookmark
 /// and chapter thumbnails. The FFI never keeps the caller's buffer.
 ///
@@ -192,6 +221,33 @@ pub unsafe extern "C" fn okp_media_frame_decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sample_tells_a_picture_from_none_and_from_a_file_that_is_gone() {
+        let root = okp_test_fixtures::unique_temp_dir("okp-ffi-sample");
+        let sample = |name: &str, bytes: Option<&[u8]>| {
+            let path = root.path().join(name);
+            if let Some(bytes) = bytes {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            let mut frame = vec![0; POSTER_WIDTH * POSTER_HEIGHT * 4];
+            let result = unsafe {
+                okp_history_poster_sample(path.as_ptr(), 4.0, frame.as_mut_ptr(), frame.len())
+            };
+            assert_eq!(result == 1, frame.iter().any(|byte| *byte != 0), "{name}");
+            result
+        };
+        let mut lit = b"YUV4MPEG2 W32 H18 F10:1 Ip A1:1 C420jpeg\n".to_vec();
+        for _ in 0..40 {
+            lit.extend(b"FRAME\n");
+            lit.extend([192; 32 * 18]);
+            lit.extend([128; 32 * 18 / 2]);
+        }
+        assert_eq!(sample("lit.y4m", Some(&lit)), 1);
+        assert_eq!(sample("broken.mkv", Some(&[7; 9000])), 0);
+        assert_eq!(sample("gone.mkv", None), 2);
+    }
 
     #[test]
     fn video_page_and_title_use_the_public_video_contract() {

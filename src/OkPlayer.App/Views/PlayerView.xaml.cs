@@ -158,6 +158,8 @@ public sealed partial class PlayerView : UserControl
             path => _history.VideoLabel(path));
         _posters = NewPosters();
         InitializeComponent();
+        _songCover = new(song => OkPlayer.App.Services.CoverArtService.GetAsync(song),
+            OkPlayer.App.Services.CoverArtService.RenewAsync, DecodeCoverAsync, ShowSongCover);
         WirePosters();
 
         _idleTimer = DispatcherQueue.CreateTimer();
@@ -377,7 +379,7 @@ public sealed partial class PlayerView : UserControl
     // once media is loaded, show the video plane + reveal the OSC, and let the host darken→whiten the
     // caption buttons.
     private bool _loading;     // an open is in flight (load accepted, awaiting the first frame or a load error)
-    private string? _audioArtForPath; // the audio file we've resolved the now-playing cover art for
+    private readonly OkPlayer.Core.Music.SongCover<Microsoft.UI.Xaml.Media.Imaging.BitmapImage> _songCover;
 
     private void ApplyMediaPresence()
     {
@@ -439,41 +441,32 @@ public sealed partial class PlayerView : UserControl
             AudioTitle.Text = !string.IsNullOrWhiteSpace(Vm.MediaTitle)
                 ? Vm.MediaTitle // the file's metadata title (mpv media-title); fall back to the bare file name
                 : (_currentPath is { } cp ? System.IO.Path.GetFileNameWithoutExtension(cp) : string.Empty);
-            if (_audioArtForPath != _currentPath) // kick the extraction once per file, not on every refresh
-            {
-                _audioArtForPath = _currentPath;
-                ShowAudioArtFallback();             // music-note tile until the art (if any) lands
-                _ = LoadCoverArtAsync(_currentPath!);
-            }
+            if (_songCover.Song != _currentPath) // once per file, not on every refresh
+                _ = _songCover.ChangeAsync(_currentPath);
             ShowNowPlayingTags();
             ShowLyrics(); // left open with the previous song, or before Home
         }
         else
         {
-            _audioArtForPath = null; // next audio file re-resolves its art
+            if (_songCover.Song is not null)
+                _ = _songCover.ChangeAsync(null); // the next song looks for its own
             HideLyrics(hasPicture: has);
         }
     }
 
-    private void ShowAudioArtFallback()
+    private void ShowSongCover(Microsoft.UI.Xaml.Media.Imaging.BitmapImage? picture)
     {
-        AudioArtHost.Visibility = Visibility.Collapsed;
-        AudioArtFallback.Visibility = Visibility.Visible;
-        AudioArtBrush.ImageSource = null;
+        AudioArtBrush.ImageSource = picture;
+        AudioArtHost.Visibility = VisIf(picture is not null);
+        AudioArtFallback.Visibility = VisIf(picture is null);
     }
 
-    private async Task LoadCoverArtAsync(string path)
+    private static async Task<Microsoft.UI.Xaml.Media.Imaging.BitmapImage?> DecodeCoverAsync(string file)
     {
-        string? png = await OkPlayer.App.Services.CoverArtService.GetAsync(path);
-        if (png is null || _currentPath != path || _audioArtForPath != path)
-            return; // no embedded art, or the file changed while we were extracting
-        try
-        {
-            AudioArtBrush.ImageSource = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(png));
-            AudioArtHost.Visibility = Visibility.Visible;
-            AudioArtFallback.Visibility = Visibility.Collapsed;
-        }
-        catch { /* leave the fallback tile up if the bitmap can't be loaded */ }
+        byte[] image;
+        try { image = await Task.Run(() => System.IO.File.ReadAllBytes(file)); }
+        catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException) { return null; }
+        return await PosterImage.DecodeAsync(image, 0);
     }
 
     // Resolve a Kodi/Jellyfin .nfo next to the file and, if present, use its curated title over the filename.

@@ -100,7 +100,13 @@ fn retry_opens_the_row_again_and_up_next_stays() {
             crate::playback::set_private_session(&mut state.borrow_mut(), false);
             let (rows, current) = (queue.rows(), queue.current());
             // The viewer paused before that, and now asks for the song.
-            crate::playback::toggle_play_pause(state);
+            state
+                .borrow()
+                .mpv
+                .as_ref()
+                .unwrap()
+                .set_paused(true)
+                .unwrap();
             queue
                 .player
                 .until("it is paused", || queue.player.playback().paused);

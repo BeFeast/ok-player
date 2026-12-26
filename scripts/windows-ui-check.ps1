@@ -7631,6 +7631,126 @@ function Test-Closings([string]$What, [scriptblock]$Before, [scriptblock]$After)
   Write-Line "  good closings: $Closed of 30"
 }
 
+# The window and the media panel of Windows ask for the cover of a song at the same moment, and the first song after a start
+# was left with an empty place now and then (#1689).
+Scenario 'first-cover' {
+  if (-not $StandIn) { Skip 'the cover of the first song after a start' $NoStandIn; return }
+  $song = Join-Path (New-Item -ItemType Directory -Force (Join-Path $Media 'One song')) 'Many Colours.mp3'
+  # A picture with a pattern, always the same: one of a single colour is written too quickly to be met half done.
+  & (Join-Path (Split-Path $App) 'ffmpeg.exe') -hide_banner -loglevel error -y -f lavfi -i 'sine=440' -f lavfi `
+    -i 'gradients=size=640x360:c0=0x204080:c1=0xE09050:x0=0:y0=0:x1=640:y1=360:duration=1:rate=1:seed=1,hue=h=108' `
+    -map '0:a' -map '1:v' -t 60 '-c:a' libmp3lame '-c:v' mjpeg '-frames:v' 1 '-disposition:v' attached_pic -id3v2_version 3 -metadata 'title=Many Colours' $song
+  if ($LASTEXITCODE) { throw 'The song was not made.' }
+  Step 'the first song after a start has its cover, 10 times' {
+    $seen = foreach ($turn in 1..10) {
+      Stop-Player # it looks at the song once more as it closes
+      (Get-Item $song).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-$turn) # another file for the player, whose cover it has not got yet
+      Start-WithOneFilm
+      Open-InPlayer @($song) 'Many Colours'
+      $frame = [Desk]::FrameOf($MainWindow)
+      $look = Get-Look ([System.Windows.Rect]::new(($frame.Left + $frame.Right) / 2 - 90, $frame.Top + 235, 180, 180))
+      $what = $look.Coloured -gt 10000 ? 'the cover' : -not $look.Coloured -and $look.Contrast -lt 12 ? 'nothing' : 'the note'
+      Write-Line "  start ${turn}: $what ($($look.Coloured) coloured, contrast $($look.Contrast))"
+      if ($what -ne 'the cover' -or $turn -eq 1) { Save-Picture "start $turn, $what" $MainWindow }
+      $what
+    }
+    $bad = @($seen | Where-Object { $_ -ne 'the cover' })
+    Assert (-not $bad) "Not the cover $($bad.Count) times of 10: $($bad -join ', ')."
+  }
+}
+
+# The pictures of History and Home as the player makes them itself: of ordinary films, of files that cannot be played, and of
+# very short ones. A bad file gets none, and holds up none of the others.
+Scenario 'made-pictures' {
+  $folder = New-Item -ItemType Directory -Force (Join-Path $Media 'Pictures to make')
+  $ffmpeg = Join-Path (Split-Path $App) 'ffmpeg.exe'
+  $make = { param([string]$Name, [string]$Length, [string[]]$More)
+    & $ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=1280x720:rate=25' -t $Length '-c:v' libx264 -preset ultrafast -pix_fmt yuv420p @More (Join-Path $folder $Name)
+    if ($LASTEXITCODE) { throw "$Name was not made." } }
+  & $make 'Plain one.mkv' 60; & $make 'Plain two.mp4' 60; & $make 'Plain three.mkv' 60
+  & $make 'Half a second.mkv' 0.5; & $make 'One frame.mp4' 0.04; & $make 'Two seconds.mkv' 2
+  $random = [byte[]]::new(300000); [Random]::new(7).NextBytes($random)
+  [IO.File]::WriteAllBytes((Join-Path $folder 'Broken noise.mkv'), $random)
+  [IO.File]::WriteAllBytes((Join-Path $folder 'Broken empty.mkv'), [byte[]]::new(0))
+  $whole = [IO.File]::ReadAllBytes((Join-Path $folder 'Plain two.mp4')) # its index is at the end
+  $half = [byte[]]::new([int]($whole.Length / 2)); [Array]::Copy($whole, $half, $half.Length)
+  [IO.File]::WriteAllBytes((Join-Path $folder 'Broken cut.mp4'), $half)
+  $good = 'Plain one.mkv', 'Half a second.mkv', 'Plain two.mp4', 'One frame.mp4', 'Two seconds.mkv', 'Plain three.mkv'
+  $bad = 'Broken noise.mkv', 'Broken empty.mkv', 'Broken cut.mp4'
+  $order = 'Broken noise.mkv', 'Plain one.mkv', 'Broken empty.mkv', 'Half a second.mkv', 'Broken cut.mp4', 'Plain two.mp4', 'One frame.mp4', 'Two seconds.mkv', 'Plain three.mkv'
+  $begin = { param([bool]$Known) # whether the length is in History, as for a film that has played
+    New-Profile -NoHistory
+    $history = [ordered]@{}; $n = 0
+    foreach ($name in $order) {
+      $n++
+      $history[(Join-Path $folder $name)] = [ordered]@{ Position = 0; Duration = ($Known ? ($name -match 'Half' ? 0.5 : $name -match 'One frame' ? 0.04 : $name -match 'Two sec' ? 2 : 60) : 0)
+        Finished = $false; LastOpenedUtc = [DateTime]::UtcNow.AddMinutes(-$n).ToString('o'); Title = [IO.Path]::GetFileNameWithoutExtension($name); Bookmarks = @(); UserChapters = @() }
+    }
+    $history | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'history.json')
+  }
+  $lookFor = { param([Diagnostics.Stopwatch]$Clock, [string[]]$Wanted) # when each has its picture
+    $when = [ordered]@{}
+    while ($Clock.Elapsed.TotalSeconds -lt 75 -and $when.Count -lt $Wanted.Count) {
+      try { $now = Read-History } catch { $now = $null } # it is being written
+      if ($now) {
+        foreach ($name in $Wanted) {
+          $entry = $now[(Join-Path $folder $name)]
+          if (-not $when.Contains($name) -and $entry -and $entry['PosterPath'] -and (Test-Path $entry['PosterPath'])) { $when[$name] = $Clock.Elapsed.TotalSeconds }
+        }
+      }
+      Start-Sleep -Milliseconds 200
+    }
+    Write-Line "  pictures: $(@($when.Keys | ForEach-Object { '{0} {1:n1} s' -f $_, $when[$_] }) -join ', ')"
+    $when
+  }
+  foreach ($known in $true, $false) {
+    $which = $known ? 'the length is known' : 'the length is not known'
+    Step "every good film has its picture on History, $which" {
+      & $begin $known
+      Start-Player
+      Set-Size $MainWindow 1440 900
+      $clock = [Diagnostics.Stopwatch]::StartNew()
+      Press (Find 'History' 'Button' $MainWindow)
+      $when = & $lookFor $clock $good
+      Start-Sleep -Seconds 2
+      Press (Find 'Show as list' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+      Save-Picture "History as a list, $which" $MainWindow
+      Press (Find 'Show as grid' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+      Save-Picture "History as a grid, $which" $MainWindow
+      $late = @($good | Where-Object { -not $when.Contains($_) })
+      Assert (-not $late) "No picture within 75 s: $($late -join ', ')."
+    }
+    Step "a file that cannot be played has none, $which" {
+      $now = Read-History
+      foreach ($name in $bad) {
+        $poster = $now[(Join-Path $folder $name)]['PosterPath']
+        Write-Line "  ${name}: '$($poster ? (Split-Path $poster -Leaf) : '')'"
+        Assert (-not $poster -or -not (Test-Path $poster)) "$name has a picture."
+      }
+    }
+    Step "Home shows them, also after the next start, $which" {
+      Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Seconds 1
+      Save-Picture "Home, $which" $MainWindow
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1440 900
+      Start-Sleep -Seconds 2
+      Save-Picture "Home after the next start, $which" $MainWindow
+    }
+    Step "every good film on Home has its picture when Home is seen first, $which" {
+      & $begin $known
+      Start-Player
+      $first = $order[0..4] | Where-Object { $_ -in $good } # the large card and the four after it
+      $when = & $lookFor ([Diagnostics.Stopwatch]::StartNew()) $first
+      Set-Size $MainWindow 1440 900
+      Start-Sleep -Seconds 1
+      Save-Picture "Home seen first, $which" $MainWindow
+      $late = @($first | Where-Object { -not $when.Contains($_) })
+      Assert (-not $late) "No picture within 75 s: $($late -join ', ')."
+    }
+  }
+}
+
 Scenario 'closing' { Test-Closings 'a plain close' { } { } }
 
 # The browser of the sign-in window holds its profile a moment longer than the window lives. The page of Google is not
