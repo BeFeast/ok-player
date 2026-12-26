@@ -283,7 +283,8 @@ pub(crate) fn check_path_syntax(path: &OsStr, flavor: PathFlavor) -> Result<(), 
 
 /// [`check_path_syntax`] for a list the viewer has made: Up Next of the last start, or a saved
 /// playlist. A file on a share that they opened belongs in it, so on Windows `\\server\share\…` is
-/// allowed. Nothing else is: a link, a playlist file or a page never gets the player to ask a server.
+/// allowed. It may also have come from a playlist file that they opened. A link or a page never gets
+/// the player to ask a server.
 pub(crate) fn check_kept_path(path: &OsStr, flavor: PathFlavor) -> Result<(), Reason> {
     let text = match flavor {
         PathFlavor::Windows => path.to_str(),

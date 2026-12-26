@@ -693,7 +693,7 @@ enum Unknown {
 // size and modification time match. No media scan or content hashing.
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Fingerprint {
+pub(crate) struct Fingerprint {
     size: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -1119,7 +1119,7 @@ impl ResumeQueue {
 
 impl Fingerprint {
     /// `None` when there is something else than a regular file.
-    fn of(path: &Path) -> io::Result<Option<Self>> {
+    pub(crate) fn of(path: &Path) -> io::Result<Option<Self>> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let Some((_, meta)) = open_regular(path)? else {
@@ -1231,17 +1231,8 @@ pub fn prepare_in(config_dir: &Path, slot: Slot, queue: &ResumeQueue) -> io::Res
     prepare_with(config_dir, slot, queue, None, Fingerprint::of)
 }
 
-/// [`prepare_in`], and the disk of the current file has `wait` to answer.
-pub fn prepare_within(
-    config_dir: &Path,
-    slot: Slot,
-    queue: &ResumeQueue,
-    wait: Duration,
-) -> io::Result<PreparedSave> {
-    prepare_with(config_dir, slot, queue, Some(wait), Fingerprint::of)
-}
-
-fn prepare_with(
+/// [`prepare_in`], where `ask` asks for the current file, and its disk has `wait` to answer.
+pub(crate) fn prepare_with(
     config_dir: &Path,
     slot: Slot,
     queue: &ResumeQueue,
@@ -2800,6 +2791,7 @@ pub(crate) mod tests {
         assert_eq!(take(&config).unwrap(), None);
 
         // A disk that says that the film is gone costs the queue at the quit.
+        let wait = Some(Duration::from_secs(20));
         let gone = |_: &Path| Err(io::Error::from_raw_os_error(2));
         assert!(prepare_with(&config, Slot::Shared, &queue, wait, gone).is_err());
         assert!(prepare_with(&config, Slot::Shared, &queue, wait, |_| Ok(None)).is_err());
