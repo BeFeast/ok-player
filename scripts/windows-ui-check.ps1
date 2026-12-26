@@ -21,7 +21,10 @@ param(
   # Where Windows leaves a dump when the player crashes. scripts/windows-ui-check-crash.ps1 reads it.
   [string]$Dumps = (Join-Path $env:TEMP 'ui-check-dumps'),
   # Also open the sign-in page of Google. Nothing is typed into it.
-  [switch]$GoogleSignIn
+  [switch]$GoogleSignIn,
+  # What this run cannot check, and is not asked to: 'stand-in', 'google', 'engine'. A scenario that is skipped as a whole for
+  # any other reason is red, because a green run says that it was checked.
+  [string[]]$MaySkip = @()
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -2297,8 +2300,15 @@ Scenario 'library' {
   Step 'Enter on a video plays it, or says why nothing plays' {
     (& $entry 'Clip 2.mkv, video').SetFocus()
     Send-Key 'Enter'
-    if ((Get-Engine) -ne 'ready') { Find 'Nothing can play on this machine.*' 'Text' $window -Seconds 4 | Out-Null }
-    Save-Picture 'Enter on a video' $window
+    if ((Get-Engine) -ne 'ready') {
+      Find 'Nothing can play on this machine.*' 'Text' $window -Seconds 4 | Out-Null
+      Save-Picture 'Enter on a video' $window
+      return
+    }
+    Find 'Clip 2*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Save-Picture 'Enter on a video' $MainWindow
+    Close-Media # the steps after this one need Home
+    [Desk]::SetForegroundWindow($window) | Out-Null
   }
   Step 'a dead link says why it does not open' {
     (Find-All 'Dead*' 'ListItem' $window | Select-Object -First 1).SetFocus()
@@ -7587,5 +7597,11 @@ if (-not $Journal.Count) { # a walk that has seen nothing says nothing
   Write-Line "FAIL no scenario fits '$($Only -join "', '")'."
   exit 1
 }
-if ($Journal | Where-Object Result -eq 'failed') { exit 1 }
+$reasons = @{ 'stand-in' = $NoStandIn; 'google' = $NoGoogle; 'engine' = 'The engine has started here.' }
+$allowed = @(foreach ($name in $MaySkip) { if (-not $reasons[$name]) { throw "'$name' is no reason to skip." }; $reasons[$name] })
+$unseen = @($Journal | Group-Object Scenario | Where-Object {
+    -not ($_.Group | Where-Object Result -ne 'not checked') -and ($_.Group | Where-Object Why -notin $allowed)
+  })
+foreach ($one in $unseen) { Write-Line "FAIL $($one.Name) was skipped as a whole: $($one.Group[0].Why)" }
+if ($unseen -or ($Journal | Where-Object Result -eq 'failed')) { exit 1 }
 exit 0 # else the code of the last program, which is not ours
