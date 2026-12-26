@@ -485,6 +485,10 @@ fn retry_of_a_restored_film_plays_when_it_has_played() {
             }
             let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
             crate::playlist_ops::apply_endfile_error(&player.state, -13, entry, Some(&path), &[]);
+            // The engine tells that a moment later, and Retry goes by what it has told.
+            player.until("the pause ends with what waited", || {
+                !player.playback().paused
+            });
             crate::playlist_ops::retry_failed_media(&player.state);
             player.until("it is back", || {
                 let playback = player.playback();
