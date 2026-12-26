@@ -16,6 +16,7 @@ final class NetworkPosterTests: XCTestCase {
         private var number: Int64 = 1
         private var now = 0, most = 0
         var takes: TimeInterval = 0
+        var meanwhile: @Sendable (String) -> Void = { _ in }
         var asked: [String] { lock.withLock { read } }
         var together: Int { lock.withLock { most } }
         func answers(_ sample: PosterSample) { lock.withLock { answer = sample } }
@@ -30,6 +31,7 @@ final class NetworkPosterTests: XCTestCase {
                 most = max(most, now)
             }
             if takes > 0 { Thread.sleep(forTimeInterval: takes) }
+            meanwhile(path)
             return lock.withLock { now -= 1; return answer }
         }
     }
@@ -55,11 +57,12 @@ final class NetworkPosterTests: XCTestCase {
     }
 
     private func posters(_ server: Server, folder: URL? = nil, isTurned: @escaping @Sendable (String) -> Bool? = { _ in false },
-                         pauses: (TimeInterval, TimeInterval) = (60, 600)) -> HistoryPosters {
+                         pauses: (TimeInterval, TimeInterval) = (60, 600), diskLimit: Int? = nil,
+                         mounts: NotificationCenter = NotificationCenter()) -> HistoryPosters {
         let volumes = ["server", "nas", "disk"].map { root.appendingPathComponent($0).path }
-        return HistoryPosters(directory: folder ?? saved, sampler: { path, _ in server.sample(path) }, isTurned: isTurned,
+        return HistoryPosters(directory: folder ?? saved, diskLimit: diskLimit, sampler: { path, _ in server.sample(path) }, isTurned: isTurned,
                               volumes: { { path in volumes.first { path.hasPrefix($0 + "/") } ?? "/" } },
-                              network: { server.mount($0) }, pauses: pauses)
+                              network: { server.mount($0) }, pauses: pauses, mounts: mounts)
     }
 
     private func width(_ posters: HistoryPosters, _ film: String, retry: Bool = false) async -> Int? {
@@ -303,8 +306,7 @@ final class NetworkPosterTests: XCTestCase {
         XCTAssertEqual(server.asked, ["old.mp4"])
     }
 
-    /// Its video cannot be read any more, so nothing may take its picture away.
-    func testHistoryKeepsThePictureOfAMissingFilmAndTheLibraryKeepsTheNewest() async throws {
+    func testHistoryKeepsAGigabyteAndTheLibraryHalfOfThat() async throws {
         let library = root.appendingPathComponent("local-posters-v1")
         for folder in [saved, library] {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -324,12 +326,213 @@ final class NetworkPosterTests: XCTestCase {
         let ample = HistoryPosters(directory: library, sampler: { path, _ in server.sample(path) })
         _ = await width(ample, try self.film("disk/ample.mkv"))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: library.path).count, 301, "far from 500 MB")
+        XCTAssertEqual(HistoryPosters.limits, ["history-posters-v1": 1_000_000_000, "local-posters-v1": 500_000_000])
         let small = HistoryPosters(directory: library, diskLimit: 100_000, sampler: { path, _ in server.sample(path) })
         _ = await width(small, try self.film("disk/small.mkv"))
         let left = try FileManager.default.contentsOfDirectory(atPath: library.path)
         XCTAssertFalse(left.contains(missing))
         XCTAssertTrue(left.contains(String(format: "%016x.png", 299)))
         XCTAssertTrue((90...101).contains(left.count), "\(left.count)")
+    }
+
+    // MARK: the next try
+
+    /// Every end of an attempt without a picture gives the next one a time to come.
+    func testAnAttemptThatNeverReachesTheFilmIsPutOffToo() async throws {
+        let server = Server(), film = try film("server/a.mkv")
+        server.answers(.unanswered)
+        let posters = posters(server, pauses: (0.1, 600))
+        _ = await width(posters, film)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertLessThan(try XCTUnwrap(posters.nextTry(film)).timeIntervalSinceNow, 0)
+        try FileManager.default.removeItem(atPath: film)
+        _ = await width(posters, film)
+        XCTAssertEqual(try XCTUnwrap(posters.nextTry(film)).timeIntervalSinceNow, 600, accuracy: 5)
+        XCTAssertEqual(server.asked.count, 1)
+
+        let never = root.appendingPathComponent("server/never.mkv").path
+        _ = await width(self.posters(server), never)
+        let fresh = self.posters(server)
+        _ = await width(fresh, never)
+        XCTAssertEqual(try XCTUnwrap(fresh.nextTry(never)).timeIntervalSinceNow, 60, accuracy: 5)
+        let local = root.appendingPathComponent("disk/never.mkv").path
+        _ = await width(fresh, local)
+        XCTAssertNil(fresh.nextTry(local))
+    }
+
+    func testAFilmThatIsStillBeingCopiedIsPutOff() async throws {
+        let server = Server(), film = try film("server/copy.mkv")
+        server.meanwhile = { path in try? Data(count: 99).write(to: URL(fileURLWithPath: path)) }
+        let posters = posters(server)
+        let copied = await width(posters, film)
+        XCTAssertNil(copied, "of a file that is another one by now")
+        XCTAssertEqual(try XCTUnwrap(posters.nextTry(film)).timeIntervalSinceNow, 60, accuracy: 5)
+    }
+
+    func testAMarkOfTheLibraryEndsTheWaitOfHistory() async throws {
+        let server = Server(), film = try film("server/black.mkv")
+        server.answers(.unanswered)
+        let history = posters(server, pauses: (0.1, 0.1))
+        _ = await width(history, film)
+        server.answers(.nothing)
+        _ = await width(posters(server, folder: root.appendingPathComponent("local-posters-v1")), film)
+        try await Task.sleep(for: .milliseconds(150))
+        _ = await width(history, film)
+        XCTAssertNil(history.nextTry(film))
+        let waits = await history.waitForNextTry(film)
+        XCTAssertFalse(waits)
+        XCTAssertEqual(server.asked.count, 2)
+    }
+
+    func testARetryWithoutAnAnswerTakesTheMarkBack() async throws {
+        let server = Server(), film = try film("server/black.mkv"), posters = posters(server, pauses: (0.1, 0.1))
+        server.answers(.nothing)
+        _ = await width(posters, film)
+        server.answers(.unanswered)
+        _ = await width(posters, film, retry: true)
+        server.answers(.picture(Self.picture()))
+        let waits = await posters.waitForNextTry(film)
+        XCTAssertTrue(waits)
+        let made = await width(posters, film)
+        XCTAssertEqual(made, 16)
+    }
+
+    func testATimeThatHasPassedIsNotAskedForAtOnce() async throws {
+        let server = Server(), film = try film("server/a.mkv"), posters = posters(server, pauses: (0.4, 600))
+        server.answers(.unanswered)
+        _ = await width(posters, film)
+        try await Task.sleep(for: .milliseconds(500))
+        let start = Date()
+        let waits = await posters.waitForNextTry(film)
+        XCTAssertTrue(waits)
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 0.35)
+    }
+
+    func testAnOpenCardAsksAsSoonAsItsVolumeIsMountedAgain() async throws {
+        let server = Server(), film = try film("server/a.mkv"), center = NotificationCenter()
+        server.answers(.unanswered)
+        let posters = posters(server, mounts: center), entry = entry(film)
+        let shown = expectation(description: "the picture")
+        let card = Task {
+            let width = await posters.displayedImage(for: entry, privateSession: false)?.width
+            XCTAssertEqual(width, 16)
+            shown.fulfill()
+        }
+        for _ in 0..<400 where posters.nextTry(film) == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try await Task.sleep(for: .milliseconds(100))
+        center.post(name: NSWorkspace.didMountNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(server.asked.count, 1, "another volume was mounted")
+        server.answers(.picture(Self.picture()))
+        server.mountAgain()
+        center.post(name: NSWorkspace.didMountNotification, object: nil)
+        await fulfillment(of: [shown], timeout: 5)
+        card.cancel()
+    }
+
+    func testACardThatIsGoneWaitsNoMore() async throws {
+        let server = Server(), film = try film("server/a.mkv"), posters = posters(server)
+        server.answers(.unanswered)
+        _ = await width(posters, film)
+        let card = Task { await posters.waitForNextTry(film) }
+        try await Task.sleep(for: .milliseconds(50))
+        card.cancel()
+        let ended = expectation(description: "the wait")
+        Task {
+            let waits = await card.value
+            XCTAssertFalse(waits)
+            ended.fulfill()
+        }
+        await fulfillment(of: [ended], timeout: 5)
+    }
+
+    // MARK: pictures of entries that go
+
+    private func files(in folder: URL? = nil) -> [String] {
+        (try? FileManager.default.contentsOfDirectory(atPath: (folder ?? saved).path).sorted()) ?? []
+    }
+
+    func testAnEntryTakesItsPictureAlongWhenItsFilmIsGoneOrItsVolumeAway() async throws {
+        let server = Server(), stays = try film("disk/stays.mkv")
+        let gone = try [film("server/film.mkv"), film("disk/film.mkv")], black = try film("server/black.mkv")
+        let first = posters(server)
+        for film in gone + [stays] { _ = await width(first, film) }
+        server.answers(.nothing)
+        _ = await width(first, black)
+        XCTAssertEqual(files().count, 4)
+        for film in gone + [black] { try FileManager.default.removeItem(atPath: film) }
+
+        let launched = posters(server)
+        launched.evict(paths: gone + [black])
+        for _ in 0..<400 where files().count > 1 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(files(), [try XCTUnwrap(HistoryPosters.fingerprint(stays)) + ".png"])
+    }
+
+    func testAPictureOfAnOlderReleaseLearnsItsFilmWhenItIsShown() async throws {
+        let server = Server(), film = try film("disk/old.mkv")
+        _ = await width(posters(server), film)
+        let file = saved.appendingPathComponent(try XCTUnwrap(files().first))
+        XCTAssertEqual(removexattr(file.path, "uk.oklabs.ok-player.video", 0), 0)
+        let launched = posters(server)
+        let shown = await width(launched, film)
+        XCTAssertEqual(shown, 16)
+        try FileManager.default.removeItem(atPath: film)
+        launched.evict(path: film)
+        for _ in 0..<400 where !files().isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(files(), [])
+    }
+
+    func testAPictureThatWasMadeAgainStillKnowsItsFilm() async throws {
+        let server = Server(), film = try film("disk/turned.mp4")
+        _ = await width(posters(server), film)
+        let file = saved.appendingPathComponent(try XCTUnwrap(files().first))
+        for name in ["uk.oklabs.ok-player.video", "uk.oklabs.ok-player.upright"] {
+            XCTAssertEqual(removexattr(file.path, name, 0), 0)
+        }
+        _ = await width(posters(server, isTurned: { _ in true }), film)
+        for _ in 0..<400 where UprightPicture.isUnchecked(file, of: film) { try await Task.sleep(for: .milliseconds(5)) }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(PosterFile.video(of: file), PosterFile.name(film))
+    }
+
+    func testThePicturesThatWereShownLastAreKept() async throws {
+        let server = Server(), films = try (0..<3).map { try film("disk/\($0).mkv") }
+        let first = posters(server)
+        for (index, film) in films.enumerated() {
+            _ = await width(first, film)
+            let file = saved.appendingPathComponent(try XCTUnwrap(HistoryPosters.fingerprint(film)) + ".png")
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(1000 + index))],
+                                                  ofItemAtPath: file.path)
+        }
+        let size = try XCTUnwrap(FileManager.default.attributesOfItem(
+            atPath: saved.appendingPathComponent(files()[0]).path)[.size] as? Int)
+        let launched = posters(server, diskLimit: size * 2)
+        _ = await width(launched, films[0]) // the oldest one, shown again
+        _ = await width(launched, try film("disk/new.mkv"))
+        let left = Set(files())
+        XCTAssertEqual(left.count, 2)
+        XCTAssertTrue(left.contains(try XCTUnwrap(HistoryPosters.fingerprint(films[0])) + ".png"))
+    }
+
+    func testRemovingMissingFilesTakesTheirPicturesAlong() throws {
+        let session = RecordingHistorySession()
+        var entry = entry("/Films/a.mkv"), answer = HistoryActionResult.done
+        entry.available = false
+        XCTAssertTrue(entry.isMissing)
+        session.answer = { _ in HistoryFixtures.page(sections: [HistorySection(bucket: .earlier, header: "", entries: [entry])]) }
+        session.reply = { _ in .history(result: answer) }
+        let model = HistoryPageModel(session: session.link, open: { _, _ in }, reveal: { _ in })
+        var gone: [String] = []
+        model.onPosterEvict = { gone.append($0) }
+        model.refresh()
+        model.refreshMissing()
+        model.showMissing()
+        answer = .unchanged
+        model.requestRemoveMissing()
+        XCTAssertEqual(gone, [], "they are back")
+        answer = .done
+        model.requestRemoveMissing()
+        XCTAssertEqual(gone, ["/Films/a.mkv"])
     }
 
     func testMarkersOfAFilmOnANetworkVolumeAreNotLookedAt() throws {
@@ -378,6 +581,13 @@ final class NetworkPosterTests: XCTestCase {
         var online = snapshot(.playing, nil)
         online.source = MediaSource(kind: .url, location: "https://example.org/a.mp4")
         XCTAssertNil(turn.film(after: [], online))
+    }
+
+    func testMusicFromTheNetworkKeepsNoPictureBack() {
+        var turn = PosterTurn()
+        XCTAssertNil(turn.film(after: [status(.playing)], snapshot(.playing, "/album/song.flac")))
+        turn.choose(MediaSource(kind: .local, location: "/album/song.mp3"))
+        XCTAssertNil(turn.film(after: [], snapshot(.idle, nil)))
     }
 
     func testAChosenFilmComesFirstUntilTheSessionAnswers() {

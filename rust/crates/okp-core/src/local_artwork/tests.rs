@@ -23,6 +23,47 @@ fn network_mount_aliases_are_excluded_at_a_component_boundary() {
     assert!(!on_mount(Path::new("/Volumes"), volume));
 }
 
+thread_local! {
+    /// How often this thread has asked a disk for a folder.
+    pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn a_caller_that_cannot_wait_asks_nothing_of_a_network_volume() {
+    let root = unique_temp_dir("local-art-hover");
+    let film = root.path().join("Film.mkv");
+    fs::write(&film, b"film").unwrap();
+    let film = film.to_str().unwrap();
+    let before = LOOKS.get();
+    assert!(LocalPoster::discover_local_on(film, |_| true).is_none());
+    assert_eq!(LOOKS.get(), before);
+    assert!(LocalPoster::discover_local_on(film, |_| false).is_some());
+    assert_eq!(LOOKS.get(), before + 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_network_volume_mounted_again_keeps_the_keys_of_its_films() {
+    let root = unique_temp_dir("local-art-remount");
+    let film = root.path().join("Film.mkv");
+    fs::write(&film, b"film").unwrap();
+    fs::write(root.path().join("Film-poster.jpg"), b"art").unwrap();
+    let film = film.to_str().unwrap();
+    for network in [true, false] {
+        let first = LocalPoster::discover_on(film, |_| network).unwrap();
+        let mut again = LocalPoster::discover_on(film, |_| network).unwrap();
+        again.media.identity.0 += 1;
+        again.sidecars[0].1.identity.0 += 1;
+        assert_eq!(first.key() == again.key(), network, "network {network}");
+        assert!(again.open_video().is_none(), "another file by its number");
+        again.sidecars[0].1.identity.2 += 1;
+        assert_ne!(first.key(), again.key(), "another poster");
+        let mut film = LocalPoster::discover_on(film, |_| network).unwrap();
+        film.media.identity.1 += 1;
+        assert_ne!(first.key(), film.key(), "another film");
+    }
+}
+
 #[test]
 fn a_film_on_a_network_volume_has_a_poster_and_music_there_has_none() {
     let root = unique_temp_dir("local-art-network");

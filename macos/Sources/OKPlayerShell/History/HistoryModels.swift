@@ -541,6 +541,7 @@ final class HistoryPageModel {
             if case .history(.unchanged) = reply {
                 onToast("Nothing removed: the files are back")
             } else {
+                for source in sources where source.kind == .local { onPosterEvict(source.location) }
                 onToast("Missing files removed from history")
             }
         }

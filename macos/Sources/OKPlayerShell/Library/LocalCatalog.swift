@@ -326,10 +326,9 @@ final class LocalCatalog {
             preview.image = image
             preview.failed = image == nil
             preview.task = nil
-            guard image == nil, let next = posters.nextTry(path) else { return }
+            guard image == nil else { return }
             preview.again = Task { @MainActor [weak self, weak preview] in
-                guard (try? await Task.sleep(for: .seconds(max(0.1, next.timeIntervalSinceNow)))) != nil,
-                      let self, let preview else { return }
+                guard await posters.waitForNextTry(path), let self, let preview else { return }
                 load(path, preview, retry: false)
             }
         }

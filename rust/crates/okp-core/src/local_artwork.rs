@@ -51,6 +51,16 @@ impl Revision {
         })
     }
 
+    /// What stays the same when a network volume is mounted again, which gives it another
+    /// device number.
+    fn lasting(&self) -> impl Hash + use<> {
+        #[cfg(unix)]
+        let identity = (self.identity.1, self.identity.2, self.identity.3);
+        #[cfg(not(unix))]
+        let identity = ();
+        (self.size, self.modified, identity)
+    }
+
     fn open(&self, path: &Path) -> Option<File> {
         let mut options = File::options();
         options.read(true);
@@ -85,6 +95,25 @@ impl<'a> LocalPoster<'a> {
 
     /// [`Self::discover`] with another way to tell a network volume by the folder.
     pub fn discover_on(path: &'a str, on_network: impl Fn(&Path) -> bool) -> Option<Self> {
+        Self::find(path, on_network, true)
+    }
+
+    /// [`Self::discover`] that refuses a network volume before it asks anything of it, for a
+    /// caller that cannot wait for one.
+    pub fn discover_local(path: &'a str) -> Option<Self> {
+        Self::discover_local_on(path, on_network)
+    }
+
+    /// [`Self::discover_local`] with another way to tell a network volume by the folder.
+    pub fn discover_local_on(path: &'a str, on_network: impl Fn(&Path) -> bool) -> Option<Self> {
+        Self::find(path, on_network, false)
+    }
+
+    fn find(
+        path: &'a str,
+        on_network: impl Fn(&Path) -> bool,
+        allow_network: bool,
+    ) -> Option<Self> {
         let source = classify_source(path);
         let file = PathBuf::from(path);
         if source == PosterSource::Remote
@@ -108,7 +137,7 @@ impl<'a> LocalPoster<'a> {
         let audio = source == PosterSource::Audio;
         // Asked before anything on the volume is. The covers of music stay with local files.
         let on_network = on_network(parent);
-        if (audio && on_network) || !real_directory(parent) {
+        if (on_network && (audio || !allow_network)) || !real_directory(parent) {
             return None;
         }
         let media = Revision::from(file.symlink_metadata().ok()?)?;
@@ -175,6 +204,12 @@ impl<'a> LocalPoster<'a> {
         // A corrupt higher-priority cover may give way to any later candidate.
         // Include all revisions so either a repair or a replacement invalidates it.
         let mut hash = DefaultHasher::new();
+        if self.on_network {
+            let sidecars = self.sidecars.iter().map(|(path, it)| (path, it.lasting()));
+            let sidecars = sidecars.collect::<Vec<_>>();
+            ("network-art-v1", self.path, self.media.lasting(), sidecars).hash(&mut hash);
+            return format!("{:016x}", hash.finish());
+        }
         ("local-art-v1", self.path, &self.media, &self.sidecars).hash(&mut hash);
         format!("{:016x}", hash.finish())
     }
@@ -304,6 +339,8 @@ fn on_network(folder: &Path) -> bool {
 }
 
 fn real_directory(parent: &Path) -> bool {
+    #[cfg(test)]
+    tests::LOOKS.with(|looks| looks.set(looks.get() + 1));
     // Check ancestors in order so an intermediate link cannot redirect even
     // the candidate metadata probes outside the selected folder.
     let mut part = PathBuf::new();

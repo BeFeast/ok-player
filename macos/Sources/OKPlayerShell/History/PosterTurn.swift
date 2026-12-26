@@ -9,7 +9,7 @@ struct PosterTurn {
     private var chosen: (path: String, at: Date)?
 
     mutating func choose(_ source: MediaSource?, at now: Date = Date()) {
-        chosen = source.flatMap { $0.kind == .local ? ($0.location, now) : nil }
+        chosen = source.flatMap { Self.film($0) }.map { ($0, now) }
     }
 
     /// The film that comes first after `events`, which `snapshot` includes.
@@ -29,8 +29,13 @@ struct PosterTurn {
         if let chosen, now.timeIntervalSince(chosen.at) < Self.patience { return chosen.path }
         chosen = nil
         guard snapshot.status == .opening || snapshot.status == .playing,
-              let source = snapshot.source, source.kind == .local else { return nil }
-        return source.location
+              let source = snapshot.source else { return nil }
+        return Self.film(source)
+    }
+
+    /// Music asks little of the line, and an album can play for hours.
+    private static func film(_ source: MediaSource) -> String? {
+        source.kind == .local && !MediaKind.isAudioFile(source.location) ? source.location : nil
     }
 }
 

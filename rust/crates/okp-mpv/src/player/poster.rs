@@ -151,7 +151,14 @@ fn sample(
         let Some(mut decoder) = decoder(true).filter(|it| frugal.serve(it).is_some()) else {
             return PosterSample::Unanswered;
         };
-        let frame = sample_frame(&mut decoder, frugal::LOCATION, duration, deadline);
+        let once_more = || !frugal.has_refused();
+        let frame = sample_frame(
+            &mut decoder,
+            frugal::LOCATION,
+            duration,
+            deadline,
+            once_more,
+        );
         drop(decoder);
         (frame, frugal.has_refused())
     } else {
@@ -161,7 +168,8 @@ fn sample(
         let Some(mut decoder) = decoder(false) else {
             return PosterSample::Unanswered;
         };
-        let frame = sample_frame(&mut decoder, &location, duration, deadline);
+        // The frames it has seen were the exact ones.
+        let frame = sample_frame(&mut decoder, &location, duration, deadline, || false);
         (frame, false)
     };
     match frame {
@@ -176,6 +184,7 @@ fn sample_frame(
     path: &str,
     duration: f64,
     deadline: Instant,
+    exact_too: impl Fn() -> bool,
 ) -> Option<Vec<u8>> {
     // A new library item has no playback history. Probe on the isolated
     // decoder so the ordinary frame selection also works for short clips.
@@ -204,16 +213,25 @@ fn sample_frame(
     let mut best = Vec::new();
     let mut scorer = PosterFrameScorer::new();
     let mut previous = None;
-    for offset in poster_sample_offsets(duration) {
-        if previous == Some(offset) {
+    let offsets = poster_sample_offsets(duration);
+    let looks = offsets.iter().map(|offset| (*offset, false));
+    // A short clip can have one key frame, the black one it opens with.
+    let exact = [0.38, 0.5].map(|part| (duration * part, true));
+    for (offset, exact) in looks.chain(exact.into_iter().filter(|_| duration > 0.0)) {
+        if previous == Some(offset) && !exact {
             continue;
+        }
+        if exact && (!best.is_empty() || !exact_too()) {
+            break;
         }
         previous = Some(offset);
         // A fresh load with an exact start gives each restarted decoder a single
         // frame boundary. Waiting on a timer alone can capture a preceding sample.
-        if decoder
-            .load_with_file_options(path, &[("start", offset.to_string())])
-            .is_err()
+        let mut options = vec![("start", offset.to_string())];
+        if exact {
+            options.push(("hr-seek", "yes".to_owned()));
+        }
+        if decoder.load_with_file_options(path, &options).is_err()
             || !wait_for_poster_frame(decoder, deadline)
         {
             break;
@@ -236,12 +254,13 @@ fn sample_frame(
 /// Decode one 160×90 native-order RGBx thumbnail at `time` seconds for a chapter or
 /// bookmark marker, without disturbing the live playback instance.
 pub fn decode_frame_at(path: &str, time: f64) -> Option<Vec<u8>> {
-    frame_of(&LocalPoster::discover(path)?, path, time)
+    // The markers belong to the film that plays, and would take the line from it. One thread
+    // makes them all, so it must not wait for a volume that is silent either.
+    frame_of(&LocalPoster::discover_local(path)?, path, time)
 }
 
 fn frame_of(source: &LocalPoster, path: &str, time: f64) -> Option<Vec<u8>> {
-    // The markers belong to the film that plays, and would take the line from it.
-    if source.is_on_network() || !time.is_finite() || time < 0.0 {
+    if !time.is_finite() || time < 0.0 {
         return None;
     }
     let file = source.open_video()?;
@@ -472,7 +491,7 @@ mod tests {
         let frugal = Frugal::new(source.open_video().unwrap(), NETWORK_BYTES, soon()).unwrap();
         let mut decoder = create_headless_decoder(true).unwrap();
         frugal.serve(&decoder).unwrap();
-        let frame = sample_frame(&mut decoder, frugal::LOCATION, 40.0, soon()).unwrap();
+        let frame = sample_frame(&mut decoder, frugal::LOCATION, 40.0, soon(), || false).unwrap();
         assert!(mean_bgra(&frame, DEFAULT_STRIDE) > 100.0);
         assert!(!frugal.has_refused());
         let read = frugal.bytes();
@@ -533,6 +552,38 @@ mod tests {
         ));
     }
 
+    /// Like a clip of a few seconds that fades in: its one key frame is black.
+    #[test]
+    fn a_short_clip_that_opens_in_black_gets_an_exact_frame() {
+        let root = unique_temp_dir("okp-network-fade");
+        for (name, light, expected) in [
+            ("fade.mkv", "between(n\\,0\\,9)", true),
+            ("dark.mkv", "1", false),
+        ] {
+            let path = root.path().join(name);
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!(
+                    "color=c=white:s=64x36:r=10:d=8,drawbox=color=black:t=fill:enable='{light}'"
+                ))
+                .args(["-c:v", "mpeg4", "-g", "300", "-sc_threshold", "1000000000"])
+                .arg(&path)
+                .status()
+                .expect("ffmpeg is required for this test");
+            assert!(made.success());
+            let clip = path.to_str().unwrap();
+            let sampled = attempt(&on_network(clip), clip, 8.0, NETWORK_BYTES, PATIENCE);
+            assert_eq!(
+                matches!(sampled, PosterSample::Picture(_)),
+                expected,
+                "{name}"
+            );
+            if !expected {
+                assert_eq!(sampled, PosterSample::Nothing);
+            }
+        }
+    }
+
     #[test]
     fn the_reader_stops_at_its_limit_and_at_its_time() {
         let root = unique_temp_dir("okp-network-limit");
@@ -541,7 +592,7 @@ mod tests {
         let limited = Frugal::new(source.open_video().unwrap(), 100_000, soon()).unwrap();
         let mut decoder = create_headless_decoder(true).unwrap();
         limited.serve(&decoder).unwrap();
-        sample_frame(&mut decoder, frugal::LOCATION, 40.0, soon());
+        sample_frame(&mut decoder, frugal::LOCATION, 40.0, soon(), || false);
         drop(decoder);
         assert!(limited.has_refused());
         assert_eq!(limited.bytes(), 100_000);
@@ -588,9 +639,8 @@ mod tests {
     fn markers_of_a_film_on_a_network_volume_are_not_read() {
         let root = unique_temp_dir("okp-network-marker");
         let clip = long_clip(root.path());
-        let local = LocalPoster::discover(&clip).unwrap();
-        assert!(frame_of(&local, &clip, 2.0).is_some());
-        assert!(frame_of(&on_network(&clip), &clip, 2.0).is_none());
+        assert!(decode_frame_at(&clip, 2.0).is_some());
+        assert!(LocalPoster::discover_local_on(&clip, |_| true).is_none());
     }
 
     #[test]

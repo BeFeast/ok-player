@@ -48,7 +48,9 @@ final class PosterDecodes: @unchecked Sendable {
         return first
     }
 
-    func isOnNetwork(_ path: String) -> Bool { network(volumes()(path)) != nil }
+    func isOnNetwork(_ path: String) -> Bool { networkNumber(of: path) != nil }
+
+    func networkNumber(of path: String) -> Int64? { network(volumes()(path)) }
 
     private func lane(_ volume: String) -> Lane {
         lock.withLock {
@@ -202,6 +204,10 @@ final class HistoryPosters: @unchecked Sendable {
     }
     private var misses: [String: Miss] = [:] // Only under `lock`.
     private let pauses: (first: TimeInterval, later: TimeInterval)
+    /// Cards that wait to ask a volume again. Only under `lock`.
+    private var sleepers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    private let mounts: NotificationCenter
+    private var mountObserver: NSObjectProtocol?
     private let lock = NSLock()
     private var isPrivate = false
     private var generation: UInt64 = 0
@@ -218,8 +224,8 @@ final class HistoryPosters: @unchecked Sendable {
     /// The session's cache directory, under which the URL posters live.
     private let urlPosterRoot: URL?
     private let canDecode: Bool
-    /// How many bytes of pictures are kept. History has no limit: the video of an old entry
-    /// can be gone, and its picture could not be made again.
+    /// How many bytes of pictures are kept, those that were shown last. A picture goes with its
+    /// entry of History, and the limit is for what that leaves behind.
     private let diskLimit: Int?
     private var writesUntilTrim = 0 // Lookup queue only.
     private var lookedInto: Set<String> = [] // Lookup queue only.
@@ -236,7 +242,8 @@ final class HistoryPosters: @unchecked Sendable {
          fingerprint: @escaping @Sendable (String) -> String? = HistoryPosters.fingerprint,
          volumes: @escaping @Sendable () -> (String) -> String = PosterDecodes.mountedVolumes,
          network: @escaping @Sendable (String) -> Int64? = PosterDecodes.networkNumber, patience: TimeInterval = 5,
-         pauses: (first: TimeInterval, later: TimeInterval) = (60, 600)) {
+         pauses: (first: TimeInterval, later: TimeInterval) = (60, 600),
+         mounts: NotificationCenter = NSWorkspace.shared.notificationCenter) {
         let sibling: URL? = directory.flatMap { folder in
             let other: String
             switch folder.lastPathComponent {
@@ -252,6 +259,7 @@ final class HistoryPosters: @unchecked Sendable {
         self.isTurned = isTurned
         self.fingerprint = fingerprint
         self.pauses = pauses
+        self.mounts = mounts
         if let decoder {
             self.sample = { path, duration in
                 guard let image = decoder(path, duration) else { return .nothing }
@@ -265,12 +273,19 @@ final class HistoryPosters: @unchecked Sendable {
         self.peerDirectory = sibling
         self.urlPosterRoot = urlPosterRoot
         self.canDecode = canDecode
-        self.diskLimit = diskLimit ?? (directory?.lastPathComponent == "local-posters-v1" ? 500_000_000 : nil)
+        self.diskLimit = diskLimit ?? directory.flatMap { Self.limits[$0.lastPathComponent] }
         images.totalCostLimit = 24 * 1024 * 1024
         retryAfter.countLimit = 128
         self.peer = shared
         shared?.peer = self
+        mountObserver = mounts.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.wake()
+        }
     }
+
+    deinit { if let mountObserver { mounts.removeObserver(mountObserver) } }
+
+    static let limits = ["history-posters-v1": 1_000_000_000, "local-posters-v1": 500_000_000]
 
     func setPrivate(_ value: Bool) {
         let changed = lock.withLock {
@@ -315,6 +330,20 @@ final class HistoryPosters: @unchecked Sendable {
                 misses[path] = nil
             }
         }
+        // The video can be gone, or its volume away: then only the files can tell.
+        lookupQueue.async { [self] in
+            guard let directory, Self.fileType(directory) == .typeDirectory,
+                  let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            else { return }
+            let gone = Set(paths.map(PosterFile.name))
+            for file in files where Self.isPoster(file) && PosterFile.video(of: file).map(gone.contains) == true {
+                let key = file.deletingPathExtension().lastPathComponent as NSString
+                images.removeObject(forKey: key)
+                retryAfter.removeObject(forKey: key)
+                unlink(file.path)
+            }
+        }
+        // A picture of an older release that was not shown since does not know its video.
         decodes.look(at: paths) { [self] path, _ in
             guard let key = fingerprint(path) else { return }
             lookupQueue.sync {
@@ -431,6 +460,10 @@ final class HistoryPosters: @unchecked Sendable {
                 linked = Self.fileType(directory) == .typeDirectory && link(other.path, file.path) == 0
             }
             images.setObject(cached, forKey: identity, cost: cached.bytesPerRow * cached.height)
+            if own != nil || linked {
+                PosterFile.setVideo(path, of: file)
+                PosterFile.touch(file)
+            }
             return cached
         }
         if linked, let diskLimit { trimPosters(in: directory, limit: diskLimit) }
@@ -463,6 +496,7 @@ final class HistoryPosters: @unchecked Sendable {
                     && Self.fileType(file) == .typeRegular {
                     if let png, (try? png.write(to: file, options: .atomic)) == nil { continue }
                     UprightPicture.markChecked(file)
+                    PosterFile.setVideo(path, of: file)
                 }
                 guard let image else { return }
                 images.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
@@ -544,12 +578,10 @@ final class HistoryPosters: @unchecked Sendable {
         guard let revision = revision(of: entry.source.location) else { return nil }
         while true {
             let result = await image(for: entry, privateSession: privateSession)
-            guard result == nil, let next = nextTry(entry.source.location) else {
+            // The card is still there when a server has found its disks.
+            guard result == nil, current(revision), await waitForNextTry(entry.source.location) else {
                 return current(revision) ? result : nil
             }
-            // The card is still there when a server has found its disks.
-            guard (try? await Task.sleep(for: .seconds(max(0.1, next.timeIntervalSinceNow)))) != nil,
-                  current(revision) else { return nil }
         }
     }
 
@@ -625,9 +657,14 @@ final class HistoryPosters: @unchecked Sendable {
     /// The poster of a local video: the history shelf's entries and the Now Playing artwork
     /// of the open file share the decoder and the cache.
     func image(path: String, duration: Double, privateSession: Bool, retry: Bool = false) async -> CGImage? {
-        guard !Task.isCancelled, !privateSession, canDecode,
-              let allowed = revision(of: path),
-              let cached = await preview(path: path, mounted: nil),
+        guard !Task.isCancelled, !privateSession, canDecode, let allowed = revision(of: path) else { return nil }
+        let image = await lookOrMake(path: path, duration: duration, revision: allowed, retry: retry)
+        if image == nil, !Task.isCancelled { putOff(path, revision: allowed) }
+        return image
+    }
+
+    private func lookOrMake(path: String, duration: Double, revision allowed: Revision, retry: Bool) async -> CGImage? {
+        guard let cached = await preview(path: path, mounted: nil),
               !Task.isCancelled, current(allowed) else { return nil }
         if let image = cached.image { return image }
         let cancelled = PosterCancellation()
@@ -688,6 +725,7 @@ final class HistoryPosters: @unchecked Sendable {
                     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                     if Self.fileType(directory) == .typeDirectory, (try? png.write(to: url, options: .atomic)) != nil {
                         UprightPicture.markChecked(url)
+                        PosterFile.setVideo(path, of: url)
                     }
                 }
                 images.setObject(decoded, forKey: identity, cost: decoded.bytesPerRow * decoded.height)
@@ -709,7 +747,11 @@ final class HistoryPosters: @unchecked Sendable {
 
     /// Whether the video on a network volume is left alone for now, or until it changes.
     private func isMissed(_ path: String, key: String, mount: Int64) -> Bool {
-        if marks(key).contains(where: { Self.fileType($0) == .typeRegular }) { return true }
+        if marks(key).contains(where: { Self.fileType($0) == .typeRegular }) {
+            // Another surface may have found that out while this one waited to ask again.
+            lock.withLock { misses[path] = Miss(key: key, mount: mount, tries: 1, until: .distantFuture) }
+            return true
+        }
         return lock.withLock {
             guard let miss = misses[path], miss.key == key, miss.mount == mount else { return false }
             return miss.until > Date()
@@ -728,11 +770,52 @@ final class HistoryPosters: @unchecked Sendable {
             let pause = last == 0 ? pauses.first : pauses.later
             misses[path] = Miss(key: key, mount: mount, tries: last + 1,
                                 until: none ? .distantFuture : Date().addingTimeInterval(pause))
+            // A retry that got no answer takes back what an earlier read has found.
+            if !none { for mark in marks(key) { unlink(mark.path) } }
             guard none, let directory else { return }
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             guard Self.fileType(directory) == .typeDirectory else { return }
-            try? Data().write(to: directory.appendingPathComponent(key + ".none"), options: .withoutOverwriting)
+            let mark = directory.appendingPathComponent(key + ".none")
+            try? Data().write(to: mark, options: .withoutOverwriting)
+            PosterFile.setVideo(path, of: mark)
         }
+    }
+
+    /// After any attempt without a picture of a video on a network volume the next one has a
+    /// time to come. The attempt may never have got to the video: it can have gone with its
+    /// volume, or be different each time because it is still being copied.
+    private func putOff(_ path: String, revision: Revision) {
+        let mount = decodes.networkNumber(of: path)
+        lock.withLock {
+            let last = misses[path]
+            guard holds(revision), last != nil || mount != nil, (last?.until ?? .distantPast) <= Date() else { return }
+            let tries = last?.tries ?? 0
+            misses[path] = Miss(key: last?.key ?? "", mount: last?.mount ?? mount!, tries: tries + 1,
+                                until: Date().addingTimeInterval(tries == 0 ? pauses.first : pauses.later))
+        }
+    }
+
+    /// Wait until a video that gave no picture may be asked again, or a volume is mounted.
+    /// Returns false when it is not to be asked, or nobody waits any more.
+    func waitForNextTry(_ path: String) async -> Bool {
+        guard let next = nextTry(path) else { return false }
+        let id = UUID(), pause = max(min(pauses.first, 1), next.timeIntervalSinceNow)
+        let (events, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        lock.withLock { sleepers[id] = signal }
+        let timer = Task {
+            guard (try? await Task.sleep(for: .seconds(pause))) != nil else { return }
+            signal.yield()
+        }
+        defer {
+            timer.cancel()
+            lock.withLock { sleepers[id] = nil }
+        }
+        for await _ in events { return !Task.isCancelled }
+        return false
+    }
+
+    private func wake() {
+        for sleeper in lock.withLock({ Array(sleepers.values) }) { sleeper.yield() }
     }
 
     /// When a video on a network volume that did not answer may be asked again.

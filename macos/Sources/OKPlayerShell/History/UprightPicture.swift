@@ -4,7 +4,7 @@ import os
 
 /// Older releases saved the picture of a turned `.mov` or `.mp4` on its side (#1639). A
 /// picture known to be upright carries a mark, so an old one is looked into only once. The
-/// mark is an attribute of the file: its date still tells which pictures are the oldest.
+/// mark is an attribute of the file: its date tells which pictures were shown last.
 enum UprightPicture {
     private static let mark = "uk.oklabs.ok-player.upright"
 
