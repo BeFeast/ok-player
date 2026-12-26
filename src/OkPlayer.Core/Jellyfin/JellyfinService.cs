@@ -28,7 +28,9 @@ public sealed partial class JellyfinService(
     private sealed class Session(IJellyfinTransport transport)
     {
         public readonly IJellyfinTransport Transport = transport;
-        public readonly SemaphoreSlim Gate = new(1, 1);
+        // Every request passes the first and then, unless that was all, the second. The first never waits for the server.
+        public readonly SerialWorker Places = new("Jellyfin places");
+        public readonly SerialWorker Requests = new("Jellyfin requests");
         public string? User;
         public bool SignedIn;  // the server knows this session
         public bool Private;   // the policy the core applies now
@@ -364,23 +366,48 @@ public sealed partial class JellyfinService(
         return Decode(await SendAsync(session, request), type);
     }
 
-    /// <summary>Do the work on another thread when the requests before it are done. It needs no other thread to get
-    /// its turn, so the UI thread may wait for it.</summary>
-    private static Task<T> InTurn<T>(Session session, Func<T> work)
+    /// <summary>Do the request on other threads, in the order of the calls. The core writes the place in a film as soon as
+    /// the calls before this one have passed it, and does the rest when the requests before it are done. The UI thread may
+    /// wait for it.</summary>
+    /// <param name="wanted">Asked on a worker, before each of the two. False ends it: the answer is null.</param>
+    /// <param name="failed">Makes an answer of an exception. Without it the task fails.</param>
+    private static Task<JellyfinReply?> InTurn(
+        Session session, string request, Func<bool> wanted, Func<Exception, JellyfinReply>? failed = null)
     {
-        Task turn = session.Gate.WaitAsync(); // here and not below, so that requests keep the order of the calls
-        return Task.Run(async () =>
+        var answer = new TaskCompletionSource<JellyfinReply?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Do(Action step)
         {
-            await turn;
             try
             {
-                return work();
+                step();
             }
-            finally
+            catch (Exception e) when (failed is not null)
             {
-                session.Gate.Release();
+                answer.SetResult(failed(e));
             }
-        });
+            catch (Exception e)
+            {
+                answer.SetException(e);
+            }
+        }
+        session.Places.Post(() => Do(() =>
+        {
+            if (!wanted())
+            {
+                answer.SetResult(null);
+                return;
+            }
+            var ahead = session.Transport.Ahead(request);
+            if (ahead is { Ask: null })
+            {
+                answer.SetResult(ahead);
+                return;
+            }
+            string rest = ahead?.Ask is { } ask ? JellyfinRequests.Numbered(request, ask) : request;
+            // Still in the turn among the places, so that both keep the same order.
+            session.Requests.Post(() => Do(() => answer.SetResult(wanted() ? session.Transport.Request(rest) : null)));
+        }));
+        return answer.Task;
     }
 
     private async Task<JellyfinReply> SendAsync(Session session, string request)
@@ -398,19 +425,19 @@ public sealed partial class JellyfinService(
     }
 
     /// <summary>The reply may hold an error. An expired sign-in does not get that far.</summary>
-    /// <param name="wanted">Asked on the worker when the request gets its turn. False cancels it unsent.</param>
-    private async Task<JellyfinReply> ExchangeAsync(Session session, string request, Func<bool>? wanted = null)
+    /// <param name="wanted">Asked on a worker when the request gets its turn. False cancels it unsent.</param>
+    /// <param name="saves">It decides what is kept on this computer. It is done also when the account is left meanwhile, and
+    /// <see cref="Saved"/> waits for it.</param>
+    private async Task<JellyfinReply> ExchangeAsync(
+        Session session, string request, Func<bool>? wanted = null, bool saves = false)
     {
         JellyfinReply reply;
         try
         {
-            reply = await InTurn(session, () =>
-            {
-                RequireCurrent(session);
-                if (wanted?.Invoke() == false)
-                    throw new OperationCanceledException();
-                return session.Transport.Request(request);
-            });
+            var sent = InTurn(session, request, () => saves || (_session == session && wanted?.Invoke() != false));
+            if (saves)
+                Keep(sent);
+            reply = await sent ?? throw new OperationCanceledException();
         }
         catch (OkpCoreException e)
         {
@@ -456,22 +483,37 @@ public sealed partial class JellyfinService(
         EndWatching(finished: false); // goes out before the logout
         bool listed = _ready;
         (_session, _ready, Libraries, _viewing) = (null, false, [], null);
-        Retiring = InTurn(session, () =>
+        var retired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Retiring = retired.Task;
+        session.Places.Post(() =>
         {
+            string request = JellyfinRequests.Logout;
             try
             {
-                if (logout && session.SignedIn)
-                    session.Transport.Request(JellyfinRequests.Logout);
+                if (logout && session.Transport.Ahead(request)?.Ask is { } ask)
+                    request = JellyfinRequests.Numbered(request, ask);
             }
             catch (Exception e)
             {
                 log($"jellyfin: logout failed ({e.GetType().Name})");
             }
-            finally
+            session.Requests.Post(() =>
             {
-                session.Transport.Dispose();
-            }
-            return true;
+                try
+                {
+                    if (logout && session.SignedIn) // it may have been signing in until now
+                        session.Transport.Request(request);
+                }
+                catch (Exception e)
+                {
+                    log($"jellyfin: logout failed ({e.GetType().Name})");
+                }
+                finally
+                {
+                    session.Transport.Dispose();
+                    retired.SetResult();
+                }
+            });
         });
         if (listed)
             Changed?.Invoke();
