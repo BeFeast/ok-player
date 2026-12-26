@@ -55,6 +55,24 @@ public sealed class YouTubeResolver
     // The single-file Windows build unpacks itself on every start, so allow more than the lookup alone needs.
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(45);
 
+    /// <summary>For all runs of one lookup without the sign-in: the viewer has the video or an answer within a
+    /// minute.</summary>
+    internal static readonly TimeSpan DefaultLimit = TimeSpan.FromSeconds(55);
+
+    /// <summary>What the run with the sign-in has at least, whatever the ones before it took. It is the last one, and for some
+    /// videos the only one that can play them.</summary>
+    internal static readonly TimeSpan SignedInLeast = TimeSpan.FromSeconds(25);
+
+    // Less is not worth another run after one that did not reach YouTube.
+    private static readonly TimeSpan AnotherTry = TimeSpan.FromSeconds(20);
+
+    // How many seconds yt-dlp waits for a connection that says nothing (#1686). It asks again on a new one, up to eight times.
+    // With 5 the first run gets over any of them but the last before its time is up; with the 15 of before it was two. The runs
+    // after it are more patient with a network that is only slow. One follows a first run that did not reach YouTube only when
+    // that failed early: where every answer takes longer than 5 s, all eight tries are over after some 42 s, and no time is
+    // left for another.
+    private const string FirstSilence = "5", LaterSilence = "8";
+
     // The player clients okp-core tries when YouTube asks the default ones for a bot check. yt-dlp asks all of
     // them in one run and keeps the formats of those that answer.
     private const string FallbackClients = "tv,visionos,android_vr,web_embedded,ios_producer,tv_embedded,android_sdkless";
@@ -63,7 +81,7 @@ public sealed class YouTubeResolver
     private readonly Action? _refused;
     private readonly IYouTubeSignIn? _signIn;
     private readonly ToolRunner _run;
-    private readonly TimeSpan _timeout;
+    private readonly TimeSpan _timeout, _limit;
 
     /// <param name="updated">The copies the player keeps up to date. They come before the bundled ones.</param>
     /// <param name="signIn">The sign-in made in the player's own window, for the videos YouTube plays only with
@@ -75,11 +93,14 @@ public sealed class YouTubeResolver
     internal YouTubeResolver(Func<string?> findTool, Func<string?> findRuntime, ToolRunner run, TimeSpan timeout)
         : this(() => Toolsets(null, findTool(), findRuntime()), run, timeout) { }
 
+    /// <param name="timeout">For one run of yt-dlp.</param>
     /// <param name="refused">Called when YouTube refuses a lookup, which may mean that yt-dlp is out of date.</param>
+    /// <param name="limit">For all runs of a lookup without the sign-in.</param>
     internal YouTubeResolver(
         Func<IReadOnlyList<YouTubeToolset>> findTools, ToolRunner run, TimeSpan timeout, Action? refused = null,
-        IYouTubeSignIn? signIn = null)
+        IYouTubeSignIn? signIn = null, TimeSpan? limit = null)
     {
+        _limit = limit ?? DefaultLimit;
         _findTools = findTools;
         _run = run;
         _timeout = timeout;
@@ -146,11 +167,12 @@ public sealed class YouTubeResolver
     {
         cancellation.ThrowIfCancellationRequested();
         IReadOnlyList<YouTubeToolset> tools = _findTools();
+        var clock = Stopwatch.StartNew();
         for (int next = 0; next < tools.Count; next++)
         {
             try
             {
-                return await ResolveWithAsync(tools[next], link, access, cancellation).ConfigureAwait(false);
+                return await ResolveWithAsync(tools[next], link, access, clock, cancellation).ConfigureAwait(false);
             }
             catch (ToolDidNotRunException) when (next + 1 < tools.Count) { /* the next copy may */ }
             catch (ToolDidNotRunException ex)
@@ -173,13 +195,13 @@ public sealed class YouTubeResolver
     // The chain of okp-core: yt-dlp as it is, then the player clients that need no sign-in, then the sign-in.
     // A video that asks for an account outright skips the other clients.
     private async Task<YouTubeVideo> ResolveWithAsync(
-        YouTubeToolset tools, YouTubeLink link, Access? access, CancellationToken cancellation)
+        YouTubeToolset tools, YouTubeLink link, Access? access, Stopwatch clock, CancellationToken cancellation)
     {
         var (tool, runtime, _, _) = tools;
         YouTubeResolveException refusal;
         try
         {
-            return await ResolveOnceAsync(tool, Arguments(link, runtime), runtime is not null, link, cancellation).ConfigureAwait(false);
+            return await ResolvePlainAsync(tool, runtime, link, clock, cancellation).ConfigureAwait(false);
         }
         catch (YouTubeResolveException ex) when (AsksForSignIn(ex.Kind))
         {
@@ -191,22 +213,48 @@ public sealed class YouTubeResolver
             try
             {
                 return await ResolveOnceAsync(
-                    tool, Arguments(link, runtime, "--extractor-args", "youtube:player_client=" + FallbackClients),
-                    runtime is not null, link, cancellation)
+                    tool, Arguments(link, runtime, LaterSilence, "--extractor-args", "youtube:player_client=" + FallbackClients),
+                    runtime is not null, link, _limit - clock.Elapsed, cancellation)
                     .ConfigureAwait(false);
             }
             catch (YouTubeResolveException ex) when (AsksForSignIn(ex.Kind))
             {
                 refusal = ex;
             }
+            // YouTube has answered already, and the viewer is told that, with what signing in can do about it.
+            catch (YouTubeResolveException ex) when (ex.Kind == YouTubeErrorKind.TimedOut) { }
         }
-        return await ResolveSignedInAsync(tools, link, refusal.Kind, access, cancellation).ConfigureAwait(false);
+        return await ResolveSignedInAsync(tools, link, refusal.Kind, access, clock, cancellation).ConfigureAwait(false);
+    }
+
+    /// <summary>yt-dlp as it is. When it did not reach YouTube and there is time, once more and with more patience.</summary>
+    private async Task<YouTubeVideo> ResolvePlainAsync(
+        string tool, string? runtime, YouTubeLink link, Stopwatch clock, CancellationToken cancellation)
+    {
+        Task<YouTubeVideo> Run(string silence) => ResolveOnceAsync(
+            tool, Arguments(link, runtime, silence), runtime is not null, link, _limit - clock.Elapsed, cancellation);
+        try
+        {
+            return await Run(FirstSilence).ConfigureAwait(false);
+        }
+        catch (YouTubeResolveException ex) when (ex.Kind == YouTubeErrorKind.Network && _limit - clock.Elapsed >= AnotherTry)
+        {
+            try
+            {
+                return await Run(LaterSilence).ConfigureAwait(false);
+            }
+            catch (YouTubeResolveException later) when (later.Kind == YouTubeErrorKind.TimedOut)
+            {
+                throw new YouTubeResolveException(YouTubeErrorKind.Network); // that much is known
+            }
+        }
     }
 
     /// <summary>The last step: the same lookup with the viewer's YouTube sign-in, when there is one and it may be
     /// used. Otherwise the refusal, with what it offers.</summary>
     private async Task<YouTubeVideo> ResolveSignedInAsync(
-        YouTubeToolset tools, YouTubeLink link, YouTubeErrorKind refusal, Access? access, CancellationToken cancellation)
+        YouTubeToolset tools, YouTubeLink link, YouTubeErrorKind refusal, Access? access, Stopwatch clock,
+        CancellationToken cancellation)
     {
         YouTubeSignInOffer Offer(bool used) => YouTubeCookies.Offer(
             canSignIn: access is not null && access.SignIn.Available, privateSession: access?.Private() ?? false,
@@ -247,9 +295,10 @@ public sealed class YouTubeResolver
                 string[] runtime = tools.OwnDeno is null
                     ? new[] { "--no-js-runtimes" }
                     : new[] { "--no-js-runtimes", "--js-runtimes", "deno:" + tools.OwnDeno };
+                TimeSpan left = _limit - clock.Elapsed;
                 YouTubeVideo video = await ResolveOnceAsync(
-                    tools.YtDlp, Arguments(link, null, runtime.Concat(new[] { "--no-cache-dir", "--cookies", file.Path }).ToArray()),
-                    tools.OwnDeno is not null, link, stop.Token).ConfigureAwait(false);
+                    tools.YtDlp, Arguments(link, null, LaterSilence, runtime.Concat(new[] { "--no-cache-dir", "--cookies", file.Path }).ToArray()),
+                    tools.OwnDeno is not null, link, left > SignedInLeast ? left : SignedInLeast, stop.Token).ConfigureAwait(false);
                 ended = true;
                 if (access.Private() || !run.Allowed)
                     throw new OperationCanceledException(run.Stopped); // withdrawn meanwhile: nothing of it is used
@@ -290,12 +339,15 @@ public sealed class YouTubeResolver
     }
 
     private async Task<YouTubeVideo> ResolveOnceAsync(
-        string tool, IReadOnlyList<string> arguments, bool hasRuntime, YouTubeLink link, CancellationToken cancellation)
+        string tool, IReadOnlyList<string> arguments, bool hasRuntime, YouTubeLink link, TimeSpan left,
+        CancellationToken cancellation)
     {
+        if (left <= TimeSpan.Zero)
+            throw new YouTubeResolveException(YouTubeErrorKind.TimedOut);
         ToolOutput output;
         try
         {
-            output = await _run(tool, arguments, _timeout, cancellation).ConfigureAwait(false);
+            output = await _run(tool, arguments, left < _timeout ? left : _timeout, cancellation).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
@@ -321,11 +373,12 @@ public sealed class YouTubeResolver
     /// <summary>The yt-dlp arguments for one link. The user's own yt-dlp configuration is ignored: it can
     /// change the output or run commands. yt-dlp does not know the player's
     /// own tools folder, so the Deno found there is named.</summary>
-    private static IReadOnlyList<string> Arguments(YouTubeLink link, string? runtime, params string[] extra) => new List<string>
+    private static IReadOnlyList<string> Arguments(
+        YouTubeLink link, string? runtime, string silence, params string[] extra) => new List<string>
     {
         // No plugins either: one would run in the same process as the viewer's cookies (as okp-core does).
         "--ignore-config", "--no-plugin-dirs", "--no-playlist", "--no-warnings", "--skip-download", "--dump-single-json",
-        "--socket-timeout", "15",
+        "--socket-timeout", silence,
         "--format", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best",
     }.Concat(runtime is null ? Array.Empty<string>() : new[] { "--js-runtimes", "deno:" + runtime })
         .Concat(extra).Append("--").Append(link.WatchUrl).ToArray();
