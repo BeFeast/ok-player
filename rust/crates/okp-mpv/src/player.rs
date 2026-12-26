@@ -2165,17 +2165,10 @@ impl Mpv {
         self.load_file_entry(path).map(|_| ())
     }
 
-    /// Replace the current media with the local file at `path` and return the
-    /// playlist entry id libmpv assigned to it, when available, to match
-    /// against [`EntryEvent::playlist_entry_id`].
+    /// Queue a local file and return its entry id lower bound, as in
+    /// [`Self::load_file_async`].
     pub fn load_file_entry(&self, path: &Path) -> Result<Option<i64>, MpvError> {
-        if let Some(pump) = self.pump.as_ref() {
-            pump.begin_media_load(Some(path));
-        }
-        let command = CString::new("loadfile")?;
-        let path = path_to_cstring(path)?;
-        let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
-        self.loadfile_command_entry(&args)
+        self.load_file_async(path)
     }
 
     /// Queue a local `loadfile` without waiting for libmpv's core thread.
@@ -2208,8 +2201,17 @@ impl Mpv {
         let path = path_to_cstring(path)?;
         let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
 
+        self.reserve_entry_and_submit(|| queue(&args))
+    }
+
+    // Every interactive load uses the same libmpv async queue. A synchronous
+    // loadfile can overtake an earlier queued command on a busy core (#1669).
+    fn reserve_entry_and_submit(
+        &self,
+        submit: impl FnOnce() -> Result<(), MpvError>,
+    ) -> Result<Option<i64>, MpvError> {
         let reserved = self.pump.as_ref().map(EventPump::next_entry);
-        queue(&args)?;
+        submit()?;
         if let (Some(pump), Some(id)) = (self.pump.as_ref(), reserved) {
             pump.note_entry(id);
         }
@@ -2234,14 +2236,14 @@ impl Mpv {
 
         let args = load_url_command_args(url, ytdl_format, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        self.command(&args)
+        self.reserve_entry_and_submit(|| self.command_async(&args))
+            .map(|_| ())
     }
 
     /// Replace the current media with `target` (a local path or a URL), with
     /// file-local `options`: libmpv applies them to this entry only and restores
     /// them when it ends, so a start position cannot leak into the next load.
-    /// Returns the playlist entry id libmpv gave the new entry, when it reports
-    /// one, to match against [`EntryEvent::playlist_entry_id`].
+    /// Returns the same reserved entry id lower bound as [`Self::load_file_async`].
     pub fn load_with_file_options(
         &self,
         target: &str,
@@ -2252,11 +2254,23 @@ impl Mpv {
         }
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        let (_c_args, ptrs) = command_args(&args)?;
-        self.loadfile_command_entry(&ptrs)
+        self.reserve_entry_and_submit(|| self.command_async(&args))
     }
 
-    fn loadfile_command_entry(&self, ptrs: &[*const c_char]) -> Result<Option<i64>, MpvError> {
+    /// For dedicated synchronous engines only (session and poster decoding).
+    /// These callers need the actual command result and never queue interactive loads.
+    pub fn load_with_file_options_sync(
+        &self,
+        target: &str,
+        options: &[(&str, String)],
+    ) -> Result<Option<i64>, MpvError> {
+        if let Some(pump) = self.pump.as_ref() {
+            pump.begin_media_load(None);
+        }
+        let args = load_command_args(target, options, self.loadfile_has_index);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let (_c_args, ptrs) = command_args(&args)?;
+
         let mut result = ffi::mpv_node {
             value: ffi::mpv_node_value { int64: 0 },
             format: ffi::MPV_FORMAT_NONE,
@@ -6974,6 +6988,80 @@ mod tests {
             saw_file_loaded,
             "expected FileLoaded event after load_file_async"
         );
+    }
+
+    #[test]
+    fn last_load_wins_on_a_busy_engine() {
+        if !enter_real_mpv_case(
+            "ordered-loads",
+            "player::tests::last_load_wins_on_a_busy_engine",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-ordered-loads");
+        let first = root.path().join("first.wav");
+        let second = root.path().join("second.wav");
+        write_silent_wav(&first);
+        write_silent_wav(&second);
+        let target = second.to_str().unwrap();
+        let url = format!("file://{target}");
+        let mut mpv = test_mpv();
+        mpv.start_event_pump_without_audio_devices();
+        for round in 0..64 {
+            // Leave work ahead of the first load on the core's command queue.
+            for _ in 0..128 {
+                mpv.command_async(&["set", "pause", "yes"]).unwrap();
+            }
+            let first_id = mpv.load_file_async(&first).unwrap().unwrap();
+            let reserved = if round % 2 == 0 {
+                mpv.load_url(&url).unwrap();
+                None
+            } else {
+                mpv.load_with_file_options(target, &[("start", "0.2".into())])
+                    .unwrap()
+            };
+            // Both commands must have run. The first FileLoaded alone can be transient.
+            let deadline = Instant::now() + LOAD_LIMIT;
+            loop {
+                let loaded = mpv
+                    .take_lifecycle_events_with_entries()
+                    .iter()
+                    .any(|event| {
+                        matches!(event.event, MpvEvent::FileLoaded { .. })
+                            && event.playlist_entry_id == Some(first_id + 1)
+                    });
+                if loaded {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "round {round}: second entry never loaded"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Some versions of mpv strip the file scheme from the path.
+            let path = mpv.reader().get_string("path").unwrap().unwrap();
+            assert_eq!(
+                path.strip_prefix("file://").unwrap_or(&path),
+                target,
+                "round {round}"
+            );
+            if round % 2 == 1 {
+                assert_eq!(reserved, Some(first_id + 1));
+                while !mpv
+                    .reader()
+                    .get_double("time-pos")
+                    .unwrap()
+                    .is_some_and(|t| (t - 0.2).abs() < 0.01)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "round {round}: did not resume at 0.2 s"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
     }
 
     #[test]
