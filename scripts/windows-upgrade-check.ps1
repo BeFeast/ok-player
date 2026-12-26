@@ -509,6 +509,10 @@ Scenario '6-queue' {
     $after = & $shows
     Save-Picture 'Up Next after the restart'
     Write-Line "  after:  $($after.Rows), at $($after.Time) s, Repeat differs by $(Get-Difference $before.Repeat $after.Repeat)"
+    Start-Sleep -Seconds 3
+    $later = Get-PlayingTime
+    Write-Line "  three seconds later it is at $later s"
+    Assert ($later -eq $after.Time) 'It plays by itself.'
     Assert ($after.Rows -eq $before.Rows) 'The queue is another one.'
     Assert ([Math]::Abs($after.Time - $before.Time) -le 2) 'The place is another one.'
     Assert ((Get-Difference $before.Repeat $after.Repeat) -eq 0) 'Repeat is off.'
