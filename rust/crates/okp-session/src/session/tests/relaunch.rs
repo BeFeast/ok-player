@@ -1031,24 +1031,31 @@ fn an_empty_mount_point_is_not_the_folder_of_the_file() {
     fs::create_dir(&nas).unwrap();
     let queue = fixture(&nas);
     let episode = MediaSource::local(queue.entries[2].local_path().unwrap());
-    fs::rename(&nas, &away).unwrap();
-    fs::create_dir(&nas).unwrap();
-    // What another program has left there says nothing either.
-    fs::write(nas.join("other.wav"), b"media").unwrap();
-    let (session, engine) = session_at(dir.path());
-    for other in [true, false] {
+    // What another program has left there meanwhile says nothing either.
+    for other in [false, true] {
+        fs::rename(&nas, &away).unwrap();
+        fs::create_dir(&nas).unwrap();
+        if other {
+            fs::write(nas.join("other.wav"), b"media").unwrap();
+        }
+        let (session, engine) = session_at(dir.path());
         session.dispatch(&open_one(&episode));
         assert!(wait_for(|| !lock(&session.shared.state)
             .playlist
             .is_reading()));
         assert_eq!(playlist(&session).items.len(), 1 + usize::from(other));
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::ClearQueue {},
+        });
         fail(&session, &engine);
-        let _ = fs::remove_file(nas.join("other.wav"));
+        fs::remove_dir_all(&nas).unwrap();
+        fs::rename(&away, &nas).unwrap();
+        session.dispatch(&open_one(&episode));
+        assert!(
+            wait_for(|| playlist(&session).items.len() == 6),
+            "other: {other}"
+        );
     }
-    fs::remove_dir(&nas).unwrap();
-    fs::rename(&away, &nas).unwrap();
-    session.dispatch(&open_one(&episode));
-    assert!(wait_for(|| playlist(&session).items.len() == 6));
 }
 
 /// A slow folder: the viewer goes on to another film and takes the file out whose folder it is.
