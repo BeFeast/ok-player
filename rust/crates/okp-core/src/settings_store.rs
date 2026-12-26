@@ -3011,6 +3011,12 @@ mod tests {
 
     #[test]
     fn screenshot_settings_default_validate_and_mark_dirty_once() {
+        // Windows calls no path absolute without its drive.
+        const CAPTURES: &str = if cfg!(windows) {
+            r"C:\captures"
+        } else {
+            "/captures"
+        };
         let mut settings = store();
         assert_eq!(settings.screenshot_format(), ScreenshotFormat::Png);
         assert_eq!(settings.screenshot_directory(), None);
@@ -3019,11 +3025,11 @@ mod tests {
         assert!(!settings.dirty);
 
         settings.set_screenshot_format(ScreenshotFormat::Jpeg);
-        assert!(settings.set_screenshot_directory(Some(Path::new("/captures"))));
+        assert!(settings.set_screenshot_directory(Some(Path::new(CAPTURES))));
         assert_eq!(settings.screenshot_format(), ScreenshotFormat::Jpeg);
         assert_eq!(
             settings.screenshot_directory().as_deref(),
-            Some(Path::new("/captures"))
+            Some(Path::new(CAPTURES))
         );
 
         marks_dirty_once([
@@ -3031,7 +3037,7 @@ mod tests {
                 s.set_screenshot_format(ScreenshotFormat::Jpeg)
             }),
             ("folder", |s| {
-                assert!(s.set_screenshot_directory(Some(Path::new("/captures"))));
+                assert!(s.set_screenshot_directory(Some(Path::new(CAPTURES))));
             }),
         ]);
     }

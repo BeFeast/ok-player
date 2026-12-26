@@ -1,2 +1,5 @@
 # Unified diffs require a marker on otherwise blank context lines.
 *.patch whitespace=-blank-at-eol
+# Tests of the release tools compare these byte by byte, also where Git writes CRLF by default.
+/.github/workflows/release-windows-candidate.yml text eol=lf
+/rust/crates/okp-core/tests/fixtures/project_health/*.json text eol=lf

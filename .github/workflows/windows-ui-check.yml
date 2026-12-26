@@ -128,6 +128,8 @@ jobs:
           - { name: stopped-queue, scenarios: "'stopped-queue', 'stopped-queue-later', 'jellyfin-refused-shuffle', 'jellyfin-refused-loading', 'tracks-after-restart'" }
           - { name: saved-queue, scenarios: "'saved-queue'" }
           - { name: silent-disk, scenarios: "'silent-disk'" }
+          - { name: silent-disk-session, scenarios: "'silent-disk-session'" }
+          - { name: private-tracks, scenarios: "'private-tracks'" }
           - { name: share-queue, scenarios: "'share-queue'" }
           - { name: other-slashes, scenarios: "'other-slashes'" }
           - { name: silent-disk-clear, scenarios: "'silent-disk-clear'" }
@@ -168,10 +170,11 @@ jobs:
           key: ${{ needs.build.outputs.key }}
           fail-on-cache-miss: true
 
+      # This build draws no video and has no stand-in for YouTube, so it cannot check the scenarios that need them.
       - name: Walk the windows
         timeout-minutes: 12
         shell: pwsh
-        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check -Only ${{ matrix.part.scenarios }} -GoogleSignIn:$${{ inputs.google-sign-in == true }} -Dumps "$env:RUNNER_TEMP/ui-check-dumps"
+        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check -MaySkip 'stand-in', 'google', 'engine' -Only ${{ matrix.part.scenarios }}-GoogleSignIn:$${{ inputs.google-sign-in == true }} -Dumps "$env:RUNNER_TEMP/ui-check-dumps"
 
       - name: Read the dump of a crash
         if: always()

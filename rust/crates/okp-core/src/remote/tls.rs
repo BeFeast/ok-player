@@ -24,6 +24,13 @@ const HANDSHAKE: u8 = 0x16;
 /// request together.
 const READ_DEADLINE: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long to wait for input before looking whether the player has closed the connection.
+/// Closing wakes whoever waits, but not on Windows.
+const WAIT: Duration = if cfg!(windows) {
+    Duration::from_millis(250)
+} else {
+    READ_DEADLINE
+};
 
 /// Made once per profile. Whoever has the key is this player to every phone.
 pub(super) struct Identity {
@@ -131,14 +138,24 @@ impl Timed {
         Ok(left)
     }
 
-    /// The first byte, which stays where it is.
-    fn first(&self) -> io::Result<Option<u8>> {
-        let mut first = [0];
+    /// The next byte, which stays where it is. A connection that the player closes
+    /// meanwhile is noticed after [`WAIT`].
+    fn next(&self) -> io::Result<Option<u8>> {
+        let end = Instant::now() + self.left()?;
+        let mut next = [0];
         loop {
-            self.stream.set_read_timeout(Some(self.left()?))?;
-            match self.stream.peek(&mut first) {
-                Ok(count) => return Ok((count > 0).then_some(first[0])),
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(left.min(WAIT)))?;
+            match self.stream.peek(&mut next) {
+                Ok(count) => return Ok((count > 0).then_some(next[0])),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    ) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -147,6 +164,12 @@ impl Timed {
 
 impl Read for Timed {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // Only a look may end early: Windows does not promise that a read which ran out of
+        // time has taken nothing.
+        #[cfg(windows)]
+        if self.next()?.is_none() {
+            return Ok(0);
+        }
         self.stream.set_read_timeout(Some(self.left()?))?;
         self.stream.read(buffer)
     }
@@ -187,7 +210,7 @@ impl Channel {
             stream,
             until: Some(Instant::now() + READ_DEADLINE),
         };
-        if timed.first().ok()?? != HANDSHAKE {
+        if timed.next().ok()?? != HANDSHAKE {
             return Some(Self::Plain(timed));
         }
         if mute() {
@@ -266,6 +289,19 @@ mod tests {
         let (mut player, _phone) = pair(Instant::now() + READ_DEADLINE);
         let parts = [IoSlice::new(b"one"), IoSlice::new(b"two")];
         assert_eq!(player.write_vectored(&parts).unwrap(), 6);
+    }
+
+    #[test]
+    fn a_connection_that_the_player_closes_holds_nobody_who_reads_from_it() {
+        let (mut player, _phone) = pair(Instant::now() + READ_DEADLINE);
+        let own = player.stream.try_clone().unwrap();
+        let reader = std::thread::spawn(move || player.read(&mut [0; 8]).unwrap_or(0));
+        // Long enough for the reader to wait already, which is the case to prove.
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        own.shutdown(Shutdown::Both).unwrap();
+        assert_eq!(reader.join().unwrap(), 0);
+        assert!(start.elapsed() < READ_DEADLINE / 2, "{:?}", start.elapsed());
     }
 
     #[test]

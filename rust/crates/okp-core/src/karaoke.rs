@@ -1785,10 +1785,17 @@ mod tests {
         let running = cache.stage("four").unwrap();
         let crashed = cache.stage("five").unwrap();
         let long_ago = std::time::SystemTime::now() - 2 * JOB_DEADLINE;
-        File::open(&crashed)
-            .unwrap()
-            .set_modified(long_ago)
-            .unwrap();
+        let mut folder = File::options();
+        folder.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, without which no folder opens.
+            folder.access_mode(0x100).custom_flags(0x0200_0000);
+        }
+        let folder = folder.open(&crashed).unwrap();
+        folder.set_modified(long_ago).unwrap();
+        drop(folder);
 
         assert_eq!(cache.clear(&[cache.entry_dir("two")]).unwrap(), 2);
 

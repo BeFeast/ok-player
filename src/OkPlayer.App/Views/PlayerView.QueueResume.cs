@@ -212,6 +212,8 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             _resume.Clear();
     }
 
+    HandTracks IQueueReturnPlayer.DropSession(HandTracks? before) => _filmTracks.DropSession(before);
+
     void IQueueReturnPlayer.PlayPage(string page, double position)
     {
         _openingPage = true;

@@ -49,7 +49,9 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
     public bool Shuffle { get; init; }
 
     /// <summary>The tracks the viewer has chosen in it by hand, for its next entries.</summary>
-    public HandTracks? ByHand { get; init; }
+    public HandTracks? ByHand { get => _byHand; init => _byHand = value; }
+
+    private HandTracks? _byHand;
 
     public string Title { get; init; } = string.Empty;
 
@@ -77,7 +79,20 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
     public bool ReturnsPrivate => Private && !Arrives;
 
     /// <summary>What the viewer has changed for the film, or null when it had not loaded.</summary>
-    public FilmLook? Look { get; init; }
+    public FilmLook? Look { get => _look; init => _look = value; }
+
+    private FilmLook? _look;
+
+    /// <summary>The film it holds was watched on elsewhere, and was left like this.</summary>
+    internal void LooksLike(FilmLeft left) => (_look, _byHand) = (left.Look, left.ByHand);
+
+    /// <summary>The same, with the film left like this.</summary>
+    internal ParkedLane LeftLike(FilmLeft left)
+    {
+        ParkedLane same = With(queue, Position);
+        same.LooksLike(left);
+        return same;
+    }
 
     /// <summary>The same with a queue of its own, which changes to this one do not reach.</summary>
     internal ParkedLane Copy(double? position)
