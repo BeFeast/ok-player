@@ -21,7 +21,10 @@ param(
   # Where Windows leaves a dump when the player crashes. scripts/windows-ui-check-crash.ps1 reads it.
   [string]$Dumps = (Join-Path $env:TEMP 'ui-check-dumps'),
   # Also open the sign-in page of Google. Nothing is typed into it.
-  [switch]$GoogleSignIn
+  [switch]$GoogleSignIn,
+  # What this run cannot check, and is not asked to: 'stand-in', 'google', 'engine'. A scenario that is skipped as a whole for
+  # any other reason is red, because a green run says that it was checked.
+  [string[]]$MaySkip = @()
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -2297,8 +2300,17 @@ Scenario 'library' {
   Step 'Enter on a video plays it, or says why nothing plays' {
     (& $entry 'Clip 2.mkv, video').SetFocus()
     Send-Key 'Enter'
-    if ((Get-Engine) -ne 'ready') { Find 'Nothing can play on this machine.*' 'Text' $window -Seconds 4 | Out-Null }
-    Save-Picture 'Enter on a video' $window
+    if ((Get-Engine) -ne 'ready') {
+      Find 'Nothing can play on this machine.*' 'Text' $window -Seconds 4 | Out-Null
+      Save-Picture 'Enter on a video' $window
+      return
+    }
+    Find 'Clip 2*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Save-Picture 'Enter on a video' $MainWindow
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'X' # it is closed: the steps after this one need Home
+    Find 'Pick up where you left off*' 'Text' $MainWindow | Out-Null
+    [Desk]::SetForegroundWindow($window) | Out-Null
   }
   Step 'a dead link says why it does not open' {
     (Find-All 'Dead*' 'ListItem' $window | Select-Object -First 1).SetFocus()
@@ -6524,6 +6536,64 @@ Scenario 'saved-queue' {
   }
 }
 
+# The disk of the last queue is silent, so nobody has seen that queue when the private session begins. The folder of the film
+# cannot be listed, so the film has no queue of its own when a song parks it, and gets a new one when it comes back (#1678).
+Scenario 'silent-disk-session' {
+  if (-not $StandIn) { Skip 'a film of a private session is brought back over a queue that nobody has seen' $NoStandIn; return }
+  . Use-SavedQueue
+  Connect-SilentDrive
+  $folder = Join-Path $Media 'not listed'
+  $film = Join-Path $folder 'Hidden Harbor.mkv'
+  New-Item -ItemType Directory -Force $folder | Out-Null
+  Copy-Item (Get-FilmPath $Films[0]) $film
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  try {
+    Step 'a film of a private session that is brought back after it costs no queue that nobody has seen' {
+      icacls $folder /deny "${me}:(RD)" | Out-Null
+      $listed = try { [IO.Directory]::GetFiles($folder).Count } catch { -1 }
+      Assert ($listed -eq -1 -and [IO.File]::Exists($film)) "The folder can be listed ($listed files)."
+      Start-OnSilentDisk
+      Set-Size $MainWindow 1280 800
+      Switch-PrivateTo $true
+      Assert-StillSilent $Asked.Elapsed.TotalSeconds # from here on nobody asks for the queue any more
+      Assert (& $documents) 'The document went with the start of the session.'
+      Open-InPlayer @($film) 'Hidden Harbor'
+      Save-Picture 'the film in the private session' $MainWindow
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Get-PlayingTime | Out-Null # the bars are shown for it
+      Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+      $music = Open-Other 'Music'
+      Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
+      (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+      Press (Find 'Play First Light' 'Button' $music)
+      Start-Sleep -Seconds 3
+      Close-Window $music
+      $onHome = Test-Shown 'Pick up where you left off*' 'Text' $MainWindow
+      Switch-PrivateTo $false -Playing:(-not $onHome)
+      Write-Line "  after the session, on disk: '$(& $documents)'"
+      Assert (& $documents) 'The document went with the end of the session.'
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300
+      if (-not $onHome) { Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700 }
+      Save-Picture 'the song over the film' $MainWindow
+      Press (Find-Id 'ParkedButton' $MainWindow)
+      Find 'Hidden Harbor*' 'Text' $MainWindow -Seconds 15 | Out-Null
+      Start-Sleep -Seconds 2
+      Save-Picture 'the film is back' $MainWindow
+      Write-Line "  the film is back, on disk: '$(& $documents)'"
+      Close-Media
+      Stop-Player
+      $there = & $documents
+      Write-Line "  after the player was closed, on disk: '$there'"
+      Assert $there 'The queue of the last start is gone.'
+      $Kept | Set-Content $Document -NoNewline # the disk is back
+      Start-Player
+      & $assertBack 'the start with the disk'
+      Stop-Player
+    }
+  } finally { icacls $folder /remove:d $me | Out-Null }
+}
+
 Scenario 'silent-disk' {
   if (-not $StandIn) { Skip 'a queue whose disk is silent' $NoStandIn; return }
   . Use-SavedQueue
@@ -7077,6 +7147,96 @@ Scenario 'jellyfin-song-private' {
 }
 
 # The tracks that were chosen belong to one film (#1625).
+# Tracks that are chosen in a private session go on in its queue, and end when the viewer goes on outside of it (#1675).
+Scenario 'private-tracks' {
+  if (-not $StandIn) { Skip 'tracks that were chosen in a private session' $NoStandIn; return }
+  $folder = New-Item -ItemType Directory -Force (Join-Path $Media 'Two episodes')
+  $one, $two = foreach ($number in 1, 2) { Join-Path $folder "Lighthouse S01E0$number.mkv" }
+  foreach ($file in $one, $two) { Copy-Item (Get-FilmPath $Films[0]) $file -Force }
+  $all = { "the sound '$(Get-Tracks 'Audio')', the subtitles '$(Get-Tracks 'Subtitles')'" }
+  # The first episode leads Home. Its button chooses it: 'Resume', or 'Return to video' while it plays. The way back from a
+  # song is another button.
+  $begin = {
+    New-Profile
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Open-InPlayer @($one) 'Lighthouse S01E01'
+    $script:Own = & $all
+    Step-Forward 2
+    Close-Media
+    Switch-PrivateTo $true
+    Press (Find 'Resume, Lighthouse S01E01' 'Button' $MainWindow)
+    Find 'Lighthouse S01E01*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+  }
+  $choose = {
+    Get-Tracks 'Audio' 'fra' | Out-Null
+    Get-Tracks 'Subtitles' 'Off' | Out-Null
+    $script:Chosen = & $all
+    Write-Line "  by itself: $Own; chosen: $Chosen"
+    Assert ($Chosen -ne $Own) 'No other tracks were chosen.'
+  }
+  $next = {
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'PageDown'
+    Find 'Lighthouse S01E02*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+    & $all
+  }
+  Step 'the next episode has its own tracks once the first one is chosen after the session, and so says History' {
+    & $begin
+    & $choose
+    Switch-PrivateTo $false -Playing
+    Open-HomePage
+    Press (Find 'Return to video, Lighthouse S01E01' 'Button' $MainWindow)
+    Start-Sleep -Seconds 1
+    $second = & $next
+    Write-Line "  the next episode: $second"
+    Save-Picture 'the next episode' $MainWindow
+    Step-Forward 2
+    Close-Media
+    $entry = (Read-History)[$two]
+    Assert $entry 'The next episode is not in History.'
+    Write-Line "  in History: the sound $($entry.AudioId), the subtitles $($entry.SubtitleId)"
+    Assert ($second -eq $Own) 'The next episode goes on with the tracks of the session.'
+    Assert ($entry.SubtitleId -ne -1 -and $entry.AudioId -ne 2) 'The tracks of the session are in History.'
+  }
+  Step 'tracks that are chosen after the session go on' {
+    & $begin
+    Switch-PrivateTo $false -Playing
+    & $choose
+    Open-HomePage
+    Press (Find 'Return to video, Lighthouse S01E01' 'Button' $MainWindow)
+    Start-Sleep -Seconds 1
+    $second = & $next
+    Write-Line "  the next episode: $second"
+    Assert ($second -eq $Chosen) 'The next episode has lost what was chosen after the session.'
+  }
+  Step 'a film that a song has parked in the session opens anew when it is chosen after that' {
+    & $begin
+    & $choose
+    Get-SubtitleDelay '700' | Out-Null
+    Open-HomePage
+    $music = Open-Other 'Music'
+    (Wait-For 'the album' { Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1 } 30).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Press (Find 'Play Slow Water' 'Button' $music)
+    Start-Sleep -Seconds 3
+    Close-Window $music
+    $onHome = Test-Shown 'Pick up where you left off*' 'Text' $MainWindow
+    Switch-PrivateTo $false -Playing:(-not $onHome)
+    if (-not $onHome) { Open-HomePage }
+    Press (Find 'Resume, Lighthouse S01E01' 'Button' $MainWindow)
+    Find 'Lighthouse S01E01*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+    $again = & $all
+    $delay = Get-SubtitleDelay
+    Write-Line "  the film again: $again, a delay of $delay ms"
+    Save-Picture 'the film from under the song' $MainWindow
+    Assert ($again -eq $Own) 'It has the tracks of the session.'
+    Assert ($delay -match '^\+?0$') "It has a delay of $delay ms."
+  }
+}
+
 Scenario 'tracks-of-a-film' {
   if (-not $StandIn) { Skip 'the tracks of one film and of the next' $NoStandIn; return }
   $mark = [char]0x2713
@@ -7528,5 +7688,15 @@ if ($env:GITHUB_STEP_SUMMARY) {
   $rows = $Journal | ForEach-Object { "| $($_.Scenario) | $($_.Step) | $($_.Result) | $($_.Why -replace '\|', '/') | $($_.Picture) |" }
   @('| Scenario | Step | Result | Why | Picture |', '|---|---|---|---|---|') + $rows | Add-Content $env:GITHUB_STEP_SUMMARY
 }
-if ($Journal | Where-Object Result -eq 'failed') { exit 1 }
+if (-not $Journal.Count) { # a walk that has seen nothing says nothing
+  Write-Line "FAIL no scenario fits '$($Only -join "', '")'."
+  exit 1
+}
+$reasons = @{ 'stand-in' = $NoStandIn; 'google' = $NoGoogle; 'engine' = 'The engine has started here.' }
+$allowed = @(foreach ($name in $MaySkip) { if (-not $reasons[$name]) { throw "'$name' is no reason to skip." }; $reasons[$name] })
+$unseen = @($Journal | Group-Object Scenario | Where-Object {
+    -not ($_.Group | Where-Object Result -ne 'not checked') -and ($_.Group | Where-Object Why -notin $allowed)
+  })
+foreach ($one in $unseen) { Write-Line "FAIL $($one.Name) was skipped as a whole: $($one.Group[0].Why)" }
+if ($unseen -or ($Journal | Where-Object Result -eq 'failed')) { exit 1 }
 exit 0 # else the code of the last program, which is not ours
