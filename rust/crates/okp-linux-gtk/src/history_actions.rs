@@ -1292,12 +1292,17 @@ pub(crate) mod tests {
         };
         let library: Act = &|state| crate::playlist_ops::drop_earlier_open(state);
         let closed: Act = &|state| crate::playlist_ops::clear_loaded_media_state(state);
+        let played: Act = &|state| {
+            state.borrow_mut().history.restored_item_loads(); // it waits
+            crate::playback::toggle_play_pause(state);
+        };
         for (what, act, plays) in [
             ("another file", third, "/media/share/third.mkv"),
             ("its row removed", removed, OTHER),
             ("History cleared", cleared, OTHER),
             ("a film of the library", library, OTHER),
             ("closed", closed, ""),
+            ("Play of what waits", played, OTHER),
         ] {
             let (_root, state, disk) = clicked(|_| {});
             act(&state);
@@ -1314,6 +1319,16 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// The viewer only pauses what plays, and still wants the film.
+    #[test]
+    fn a_pause_does_not_give_up_a_film_whose_disk_is_silent() {
+        let (_root, state, disk) = clicked(|_| {});
+        crate::playback::toggle_play_pause(&state);
+        disk.send(Some(true)).unwrap();
+        crate::playlist_ops::settle_playlist(&state);
+        assert_eq!(playing(&state), FILM);
     }
 
     #[test]

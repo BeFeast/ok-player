@@ -39,7 +39,13 @@ pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
 }
 
 /// The viewer pauses, or ends a pause, and the pause is theirs from now on.
+/// Play of what waits for it is the last choice: a film that was chosen before, and whose disk has
+/// not answered, does not open over it.
 pub(crate) fn switch_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let waits = state.borrow().history.awaiting_play();
+    if waits {
+        crate::queue_resume::give_up_the_file_looked_for(state);
+    }
     state.borrow_mut().history.release_hold();
     with_mpv(state, Mpv::cycle_pause)
 }
