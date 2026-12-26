@@ -51,19 +51,20 @@ film_is_in_front "$log" && fail "nothing is loaded, and it was taken for the fil
 stop
 
 # The film comes late: first there is only Home, then the engine has the film behind it.
-gate="$TEST_ROOT/gate"
-mkfifo "$gate"
-start "echo '$home'; read -r _ <'$gate'; echo '$loaded'; read -r _ <'$gate'; echo '$no_home'"
+# Each step has a gate of its own: a second read of the same one can end with the first writer.
+loads="$TEST_ROOT/loads" leaves="$TEST_ROOT/leaves"
+mkfifo "$loads" "$leaves"
+start "echo '$home'; read -r _ <'$loads'; echo '$loaded'; read -r _ <'$leaves'; echo '$no_home'"
 until grep -q part=welcome "$log"; do sleep 0.05; done
 film_is_in_front "$log" && fail "Home is up and nothing is loaded"
-echo go >"$gate"
+echo go >"$loads"
 until grep -q file-loaded "$log"; do sleep 0.05; done
 film_is_in_front "$log" && fail "Home still covers the film"
 (wait_until "the film is in front" "$log" film_is_in_front "$log"; date +%s%N >"$TEST_ROOT/waited") &
 waits=$!
 sleep 0.5
 [[ ! -e "$TEST_ROOT/waited" ]] || fail "it did not wait for Home to go"
-echo go >"$gate"
+echo go >"$leaves"
 wait "$waits" || fail "it missed the film"
 [[ -s "$TEST_ROOT/waited" ]] || fail "it did not say that the film is there"
 stop
