@@ -321,7 +321,12 @@ public sealed partial class PlayerView : UserControl
         if (_viewUnloaded)
             return;
         Log.Step("restart for an update: saving");
-        Action saves = SaveProgress;
+        // As when the main window closes: first the YouTube window, so that the last mark of a video goes where it is waited
+        // for, and with it every yt-dlp that has the sign-in, whose cookies file must not outlive the player.
+        Action saves = _opens.CancelLookup;
+        saves += _youTubePlaylists.Cancel;
+        saves += CloseYouTubeWindow;
+        saves += SaveProgress;
         saves += () => _youTubeWatch.Finish(YouTubeWatchLimit);
         saves += SaveQueueForNextStart; // before Jellyfin: its rows are named by the account
         saves += () => _jellyfin?.StopWatching();
