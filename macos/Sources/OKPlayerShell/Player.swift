@@ -128,6 +128,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var shuttingDown = false
     var closing = false
     private var waitingForViewing = false
+    private var posterTurn = PosterTurn()
+    private var posterFilm: String?
 
     /// Whether live macOS Now Playing / MPRemoteCommandCenter / display sleep integration is active.
     var shouldRunSystemIntegration: Bool {
@@ -486,6 +488,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             behaviour.subtitleSession = client
         }
         client.onBatch = { [weak self] batch in self?.sessionChanged(batch) }
+        client.onChoice = { [weak self] source in
+            guard let self else { return }
+            posterTurn.choose(source)
+            updatePosterTurn([])
+            guard source != nil else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + PosterTurn.patience + 1) { [weak self] in
+                self?.updatePosterTurn([])
+            }
+        }
         playlist.state = client.store.playlist
         osc.playlist = playlist
         jellyfinLibrary.playbackThumbnailChanged = { [weak self] source, image in
@@ -913,6 +924,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else if music.isActive { music.noteActivity() }
         else { osc.noteActivity() }
     }
+    private func updatePosterTurn(_ events: [Event]) {
+        guard let client else { return }
+        let film = posterTurn.film(after: events, client.store.snapshot)
+        guard film != posterFilm else { return }
+        posterFilm = film
+        let wait = history.posters.setFilm(film)
+        if let localCatalog, localCatalog.picturesWait != wait { localCatalog.picturesWait = wait }
+    }
     /// The session reported a batch; the store already holds the new state.
     func sessionChanged(_ batch: EventBatch) {
         guard !shuttingDown, let client else { return }
@@ -942,6 +961,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }) {
             jellyfinLibrary.syncMusicVolume()
         }
+        updatePosterTurn(batch.events)
         updateViewing(client.store, batch: batch)
         history.sessionChanged(batch)
         MainActor.assumeIsolated {
@@ -1180,7 +1200,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard source.kind == .local else { return "Only local files can be removed from this card." }
             let reply = client.dispatch(.history(action: .remove(source: source)))
             if let error = HistoryPageModel.failure(of: reply) { return error }
-            history.page.onPosterEvict(source.location)
+            history.page.onPosterEvict([source.location])
             history.page.refresh()
         }
         switch client.dispatch(.close) {

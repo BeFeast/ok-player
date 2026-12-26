@@ -91,8 +91,6 @@ final class UprightPictureTests: XCTestCase {
     func testAnUprightPictureIsLookedIntoOnceAndNotTouched() async throws {
         let file = try saveOld(in: history, name: try key(of: clip))
         let bytes = try Data(contentsOf: file)
-        let date = Date(timeIntervalSince1970: 1_700_000_000)
-        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
         let asked = Asked()
         for launch in 1...2 {
             let posters = HistoryPosters(directory: history, decoder: { _, _ in asked.decode(); return nil },
@@ -105,8 +103,6 @@ final class UprightPictureTests: XCTestCase {
         }
         XCTAssertEqual(asked.decodes, 0)
         XCTAssertEqual(try Data(contentsOf: file), bytes)
-        let kept = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
-        XCTAssertEqual(kept, date, "the oldest pictures still go first")
     }
 
     func testAnOldPictureStaysWhenANewOneFailsOrAPrivateSessionBegins() async throws {

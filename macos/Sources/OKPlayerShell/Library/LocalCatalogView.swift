@@ -305,6 +305,9 @@ struct LocalCover: View {
                 } else if preview?.failed == true {
                     Label("No preview", systemImage: "photo.badge.exclamationmark")
                         .font(.caption).foregroundStyle(.secondary)
+                } else if catalog.waitsForFilm(item) {
+                    Image(systemName: item.kind == .episode ? "tv" : "film")
+                        .font(.title).foregroundStyle(.secondary)
                 } else {
                     VStack(spacing: 5) {
                         ProgressView().controlSize(.small)

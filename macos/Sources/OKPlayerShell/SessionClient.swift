@@ -98,6 +98,8 @@ final class SessionClient {
     let store = SessionStore()
     /// Called on the main queue after each drained batch was applied to `store`.
     var onBatch: ((EventBatch) -> Void)?
+    /// Called with what is about to be opened, and with `nil` if the session refuses it.
+    var onChoice: ((MediaSource?) -> Void)?
     /// The session handle, for the render layer's `okp_session_render_*` calls.
     /// `nil` once closed.
     private(set) var handle: OpaquePointer?
@@ -129,10 +131,18 @@ final class SessionClient {
         guard let handle else {
             return .rejected(reason: .invalidArgument, message: "the session is closed")
         }
+        let chosen = command.chosen
+        if let chosen { onChoice?(chosen) }
         do {
             let json = try SessionClient.encode(CommandEnvelope(command: command))
             let reply = json.withCString { okp_session_dispatch(handle, $0) }
             let result = try SessionClient.decode(DispatchReply.self, from: reply).result
+            if chosen != nil {
+                switch result {
+                case .rejected, .failed, .noOp: onChoice?(nil)
+                default: break
+                }
+            }
             // Apply the privacy boundary before a following Open can replace
             // the old source. Otherwise one coalesced batch can close the new
             // guest movie and leave a prior Jellyfin grant alive too long.
@@ -141,6 +151,7 @@ final class SessionClient {
             }
             return result
         } catch {
+            if chosen != nil { onChoice?(nil) }
             return .rejected(reason: .malformed, message: "\(error)")
         }
     }

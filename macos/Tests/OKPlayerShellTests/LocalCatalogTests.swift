@@ -540,7 +540,7 @@ extension LocalCatalogTests {
                                     kind: .file, year: nil, lookupTitle: nil)
         let kept = LocalCatalogFolder(path: root.path, online: false, available: true)
         let other = LocalCatalogFolder(path: root.path + "-other", online: false, available: true)
-        let posters = HistoryPosters(diskLimit: 256)
+        let posters = HistoryPosters()
         var folders = [kept, other]
         let catalog = LocalCatalog(send: { request, reply in
             if let path = request["path"] as? String { folders.removeAll { $0.path == path } }
@@ -602,7 +602,7 @@ extension LocalCatalogTests {
         let item = LocalCatalogItem(path: file.path, filename: "clip.mp4", title: "Clip",
                                     kind: .movie, year: nil, lookupTitle: nil)
         for _ in 0..<2 {
-            let posters = HistoryPosters(directory: folder, diskLimit: 256)
+            let posters = HistoryPosters(directory: folder)
             let catalog = LocalCatalog(send: { _, reply in
                 reply(LocalCatalogReply(folders: [], items: [item]))
             }, posters: posters)
@@ -630,7 +630,7 @@ extension LocalCatalogTests {
         let queue = DispatchQueue(label: "local-preview-test")
         queue.suspend()
         defer { queue.resume() }
-        let posters = HistoryPosters(directory: folder, diskLimit: 256, queue: queue)
+        let posters = HistoryPosters(directory: folder, queue: queue)
         let grant = LocalCatalogFolder(path: root.path, online: false, available: true)
         let catalog = LocalCatalog(send: { request, reply in
             let removed = request["action"] as? String == "remove"

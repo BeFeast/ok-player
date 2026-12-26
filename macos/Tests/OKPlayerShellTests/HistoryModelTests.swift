@@ -975,7 +975,7 @@ final class HistoryModelTests: XCTestCase {
                 trashed.append(url)
                 return URL(fileURLWithPath: "/Users/example/.Trash/\(url.lastPathComponent)")
             })
-        model.onPosterEvict = { evicted.append($0) }
+        model.onPosterEvict = { evicted += $0 }
         session.answer = { _ in HistoryFixtures.page(sections: [HistorySection(bucket: .today, header: "TODAY", entries: [local])]) }
 
         XCTAssertTrue(model.canMoveToTrash(local))

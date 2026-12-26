@@ -19,8 +19,11 @@ final class BookmarkThumbnails: @unchecked Sendable {
     private var activeSource: String?
     private var generation: UInt64 = 0
 
-    init(directory: URL? = nil) {
+    private let isOnNetwork: @Sendable (String) -> Bool
+
+    init(directory: URL? = nil, isOnNetwork: @escaping @Sendable (String) -> Bool = PosterDecodes.isOnNetwork) {
         self.directory = directory
+        self.isOnNetwork = isOnNetwork
         images.countLimit = 96
     }
 
@@ -71,6 +74,8 @@ final class BookmarkThumbnails: @unchecked Sendable {
     }
 
     private func fingerprint(_ path: String) -> String? {
+        // These belong to the film that plays, and would take the line from it.
+        guard !isOnNetwork(path) else { return nil }
         var key = [CChar](repeating: 0, count: 17)
         let length = UInt(key.count)
         guard path.withCString({ okp_history_poster_key($0, &key, length) }) else { return nil }
