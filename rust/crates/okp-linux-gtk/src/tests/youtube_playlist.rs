@@ -624,3 +624,59 @@ fn the_first_video_of_a_page_that_waits_for_play_waits_too() {
         assert_eq!(state.history.awaiting_play(), waits);
     }
 }
+
+/// The window shows the page from the moment it is opened, so a film that is still on its way
+/// to a busy engine does not play under it (#1669).
+#[test]
+fn a_film_opened_right_before_a_page_does_not_play_under_it() {
+    for has_yt_dlp in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let state = player(root.path());
+        let film = root.path().join("film.wav");
+        file_choices::silence(&film, 60);
+        let silent = [("ao".to_owned(), "null".to_owned())];
+        let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+        mpv.start_event_pump_without_audio_devices();
+        // Work that is ahead of the film.
+        let work = "${pause}".repeat(50_000);
+        for _ in 0..12 {
+            mpv.command_async_with_userdata(&["expand-text", &work], 0)
+                .unwrap();
+        }
+        state.borrow_mut().mpv = Some(mpv);
+        if !has_yt_dlp {
+            let resolver = &mut state.borrow_mut().url_resolver;
+            resolver
+                .configure(UrlResolverMode::Missing, None, Some(60_000))
+                .unwrap();
+        }
+
+        load_media_path(&state, film);
+        let page = "https://www.youtube.com/watch?v=fixture0007";
+        load_media_url(&state, page.to_owned());
+        assert_eq!(state.borrow().current_url.as_deref(), Some(page));
+
+        let state = state.borrow();
+        let mpv = state.mpv.as_ref().unwrap();
+        mpv.command_async_with_userdata(&["set", "pause", "yes"], 1669)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (mut answered, mut plays) = (None::<Instant>, false);
+        // The engine is through with all of it, and had a second more to open the film.
+        while answered.is_none_or(|at| at.elapsed() < Duration::from_secs(1)) {
+            for event in mpv.take_lifecycle_events() {
+                match event {
+                    MpvEvent::CommandReply {
+                        request_id: 1669, ..
+                    } => answered = Some(Instant::now()),
+                    MpvEvent::FileLoaded { .. } => plays = true,
+                    MpvEvent::EndFile { .. } => plays = false,
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < deadline, "the engine never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!plays, "the film plays under the page, yt-dlp: {has_yt_dlp}");
+    }
+}

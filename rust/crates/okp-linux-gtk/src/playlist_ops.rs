@@ -1265,7 +1265,8 @@ fn load_media_url_source(
         if playlist_request_id.is_none()
             && let Some(mpv) = &state.mpv
         {
-            let _ = mpv.stop_sync();
+            // In turn: a film that is still on its way to the engine is to stop too (#1669).
+            let _ = mpv.stop();
         }
         let options = configured_raw_mpv_options(&state.settings);
         state.url_resolver.set_mpv_options(options);
@@ -1280,7 +1281,7 @@ fn load_media_url_source(
     if has_engine && url_resolver::requires_yt_dlp(url) {
         remember_opened_url_source(state, url.clone(), start, split.start, intent, private);
         if let Some(mpv) = state.borrow().mpv.as_ref() {
-            let _ = mpv.stop_sync();
+            let _ = mpv.stop();
         }
         if let Some(line) = okp_session::url_resolve::extractor_failure_log_line(
             "Open URL",
@@ -3014,7 +3015,7 @@ fn reopen_url_for_retry(player: &mut PlayerState, url: String) {
         .and_then(|mpv| mpv.observed_playback_state().time_pos)
         .filter(|position| *position > 1.0);
     if let Some(mpv) = &player.mpv {
-        let _ = mpv.stop_sync();
+        let _ = mpv.stop();
     }
     player.current_engine_entry = None;
     player.resolved_engine_url = None;
