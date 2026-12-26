@@ -1250,6 +1250,7 @@ fn a_folder_on_a_page_that_was_not_read_again_stays_open() {
         page(vec![]),
         one(0, 1, 7),
         refusal(),
+        page(vec![]),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -1259,11 +1260,11 @@ fn a_folder_on_a_page_that_was_not_read_again_stays_open() {
     }
     assert_eq!(children(&mut client, 2, 5, 0)["accessDenied"], true);
     assert!(children(&mut client, 2, 6, 0)["error"].is_null());
-    // Now it is read to its end, without that one.
+    // Even after a full reread omits it, refusing a sibling cannot revoke its grant.
     children(&mut client, 2, 2, 0);
     assert_eq!(children(&mut client, 2, 7, 0)["accessDenied"], true);
-    assert!(children(&mut client, 2, 6, 0)["error"].is_string());
-    assert_eq!(calls.join().unwrap().len(), 9);
+    assert!(children(&mut client, 2, 6, 0)["error"].is_null());
+    assert_eq!(calls.join().unwrap().len(), 10);
 }
 
 /// The Music page has read a shorter list than the viewer, who still has the other album open.
