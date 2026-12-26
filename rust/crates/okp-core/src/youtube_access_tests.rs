@@ -1267,6 +1267,70 @@ exit 1
         assert!(!calls[1].contains("player_skip=configs"), "{calls:?}");
     }
 
+    /// Two connections in a row never answer, then a third one does. The script
+    /// does the sum instead of the waiting: a run that would outlast the real
+    /// lookup fails at once, any other answers at once.
+    fn two_silent_connections() -> String {
+        // What a lookup on a healthy network took when this was measured.
+        const LOOKUP_MS: u64 = 7_000;
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$(dirname "$0")/calls.log"
+case "$*" in
+  *"player_skip=configs"*) [ -f "$(dirname "$0")/fast-refused" ] && exit 1 ;;
+esac
+seconds=0
+while [ $# -gt 0 ]; do
+  [ "$1" = "--socket-timeout" ] && seconds=$2
+  shift
+done
+[ $((2 * seconds * 1000 + {LOOKUP_MS})) -lt {limit} ] || exit 1
+printf '{{"title":"Signed in","duration":5,"url":"http://127.0.0.1:9/v.mp4"}}\n'
+"#,
+            limit = url_resolver::DEFAULT_RESOLVE_TIMEOUT_MS
+        )
+    }
+
+    fn open_signed_in_over_silent_connections(fake: &Fake) -> (Option<String>, Vec<String>) {
+        fake.write_script(&two_silent_connections());
+        let outcome = resolve_with_recovery(
+            &fake.executable,
+            URL,
+            url_resolver::DEFAULT_YTDL_FORMAT,
+            HUNG_RUN_LIMIT,
+            &Arc::new(ResolveControl::new()),
+            AccessStep::SignedIn,
+            &AccessMaterial {
+                cookies: Some(vec![cookie(".youtube.com", "SAPISID", "secret")]),
+                cookie_dir: fake.cookie_dir(),
+                js_on_default: true,
+                ..AccessMaterial::default()
+            },
+            |_| {},
+        );
+        let calls = fake.calls();
+        let stream = outcome
+            .result
+            .unwrap_or_else(|error| panic!("{error:?} {calls:?}"));
+        (stream.title, calls)
+    }
+
+    #[test]
+    fn a_signed_in_open_outlives_two_silent_connections() {
+        let (title, calls) = open_signed_in_over_silent_connections(&Fake::new());
+        assert_eq!(title.as_deref(), Some("Signed in"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    #[test]
+    fn the_full_signed_in_run_outlives_two_silent_connections_too() {
+        let fake = Fake::new();
+        fake.enable("fast-refused");
+        let (title, calls) = open_signed_in_over_silent_connections(&fake);
+        assert_eq!(title.as_deref(), Some("Signed in"));
+        assert_eq!(calls.len(), 2, "{calls:?}");
+    }
+
     #[test]
     fn standby_key_follows_the_recovery_clients_without_configs_skip() {
         let dir = tempfile::tempdir().unwrap();
