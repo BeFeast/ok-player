@@ -111,6 +111,31 @@ fn a_title_that_merely_starts_with_the_word_draft_is_not_blocked() {
 }
 
 #[test]
+fn words_that_close_an_issue_at_the_merge_block_it_and_a_reference_does_not() {
+    let fixture = Declaration::new("okp-gate-closing-words");
+    let title = "Fix Linux fullscreen screenshot surface restore";
+
+    for line in [
+        "Closes #12",
+        "- fixes #12",
+        "Resolves: ok/player#12",
+        "Fixed https://example.org/ok/player/issues/12.",
+    ] {
+        let output = fixture.check(title, &format!("{FINISHED_BODY}\n{line}\n"));
+        assert_eq!(output.status.code(), Some(1), "should block: {line}");
+        assert!(stderr_of(&output).contains("Refs #N"), "{line}");
+    }
+    let output = fixture.check("Restore the surface, closes #12", FINISHED_BODY);
+    assert_eq!(output.status.code(), Some(1));
+
+    let quoted = "The gate refuses `Closes #12`:\n\n```\nCloses #12\n```\n";
+    for line in ["Refs #12", "The fix for #12 closes the window.", quoted] {
+        let output = fixture.check(title, &format!("{FINISHED_BODY}\n{line}\n"));
+        assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    }
+}
+
+#[test]
 fn an_unchecked_operator_acceptance_box_blocks_the_merge() {
     let fixture = Declaration::new("okp-gate-acceptance");
     let body = "## What this changes\n\nAdds dual-display handling.\n\n\

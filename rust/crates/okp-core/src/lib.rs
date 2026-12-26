@@ -18,6 +18,7 @@ pub mod command_field;
 pub mod companion_window;
 pub mod description_text;
 pub mod desktop_theme;
+pub mod drive;
 pub mod extractor_error;
 pub mod fedora_acceptance;
 pub mod feedback;

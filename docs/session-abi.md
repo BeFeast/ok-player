@@ -803,16 +803,21 @@ handoff. They use the existing command envelope and playlist events.
 - Send `close_for_quit {}` once in place of `close {}` on normal exit. It
   captures the primary queue, position, occurrence, repeat, auto-advance
   and actual shuffle order before unloading media. The reply is the close
-  result, or `rejected` if save preparation fails or exceeds 1500 ms. Media
-  still closes. Only the session can publish a completed save. When
-  replacing a pending document, the previous one stays in place until
-  the replacement commits. A document already claimed on launch is never
+  result, or `rejected` if save preparation fails or exceeds 1500 ms. The
+  disk or server of the current file has half of that time to answer. One that
+  says nothing costs no queue: the file at that path at the next launch is
+  taken for it. A film that a relaunch brought back and that has not loaded
+  yet is saved at the place it was to start. Media still closes. Only the
+  session can publish a completed save. When replacing a pending
+  document, the previous one stays in place until the replacement commits. A document already claimed on launch is never
   recreated on failure.
 - Send `restore_queue {}` once after connecting the shell on an ordinary
   launch. `applied` means the profile document was claimed and validation
   started. `no_op` means there was no eligible restore. A valid current
   file opens with file-local start and pause options. A missing, changed
-  or invalid file leaves the session idle. No other entry is tried.
+  or invalid file leaves the session idle. A file on a drive that is not
+  connected leaves it idle too, and the document stays for the next
+  launch. No other entry is tried.
 - Send `discard_queue_resume {}` for an explicit launch, even when the shell
   rejects the file before sending an open command. New opens, handoffs,
   Close Media and privacy changes also cancel a pending read.

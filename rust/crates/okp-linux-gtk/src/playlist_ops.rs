@@ -369,9 +369,10 @@ fn load_media_url_with_intent(
 /// Pictures of the chapters and of the timeline are kept on the disk only for a file that History
 /// may name. Those of the saved copy of a page are not: nothing would delete them with its entry.
 pub(crate) fn keep_pictures_with_history(state: &mut PlayerState) {
-    // What was open in a private session carries its mark, so History would not record it.
-    let ordinary =
-        current_history_source(state).is_some_and(|source| state.history.records(&source));
+    // What was open in a private session carries its mark, so History would not record it. What
+    // waits for Play may never be recorded.
+    let ordinary = current_history_source(state)
+        .is_some_and(|source| state.history.keeps_pictures_of(&source));
     let next = state.current_file.as_ref().filter(|_| ordinary);
     if state.kept_pictures.as_ref() != next {
         let next = next.cloned();
@@ -1231,6 +1232,7 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
     let split = UrlStart { url, start };
     let private = queue_is_private(&state.borrow());
     let intent = state.borrow().history.current_intent();
+    let waits = state.borrow().history.awaiting_play();
     let chosen = state.borrow().chosen_open_serial;
     let loaded = in_queue(state, || {
         load_media_url_source(state, &split, intent, Some(request_id), private)
@@ -1241,6 +1243,9 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
         chosen_in_private(&mut player); // only the page was, so far
     }
     if loaded {
+        if waits {
+            player.history.restored_item_loads(); // as the page did
+        }
         player.pending_subtitles = subtitles;
         player.pending_launch_tracks = tracks.map(|tracks| PendingLaunchTracks {
             source_generation: player.source_generation,
@@ -1399,11 +1404,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                     state.storyboard_timeline = resolved.storyboard_timeline;
                 }
                 let private = state.private_session;
-                if history_records(&state, &url) {
-                    let posters = url_posters(&mut state);
-                    posters.set_private(private);
-                    posters.fetch(&url, resolved.thumbnail_url.as_deref());
-                }
+                store_thumbnail(&mut state, &url, resolved.thumbnail_url.as_deref(), private);
             }
             result
         }
@@ -1509,11 +1510,8 @@ fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
                 player.storyboard_timeline = metadata.storyboard_timeline;
             }
             let private = player.private_session;
-            if history_records(&player, &metadata.original_url) {
-                let posters = url_posters(&mut player);
-                posters.set_private(private);
-                posters.fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
-            }
+            let (url, thumbnail) = (&metadata.original_url, metadata.thumbnail_url.as_deref());
+            store_thumbnail(&mut player, url, thumbnail, private);
         }
     }
 }
@@ -2414,10 +2412,23 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
     state.borrow_mut().history.save_progress();
 }
 
+/// The engine shows what the viewer chose a moment later, and what waits for Play is not looked at
+/// as what plays is. The choices of the file itself come first, once they are applied.
+pub(crate) fn look_at_waiting_choices(state: &mut PlayerState) {
+    if state.history.waits_with_choices()
+        && state.pending_preferences.is_none()
+        && let Some(mpv) = state.mpv.as_ref()
+    {
+        let choices = read_current_playback_preferences(mpv);
+        state.history.observe_choices(choices);
+    }
+}
+
 /// What the engine shows of the open media, for the session history: its status, position
 /// and title. Runs on every engine poll; the history decides when to save.
 pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     keep_pictures_with_history(&mut state.borrow_mut());
+    look_at_waiting_choices(&mut state.borrow_mut());
     let (report, jellyfin) = {
         let state = state.borrow();
         let source = current_history_source(&state);
@@ -2673,6 +2684,23 @@ fn history_records(state: &PlayerState, url: &str) -> bool {
     state.history.records(&PlaylistItem::Url(url.to_owned()))
 }
 
+/// Keep the picture of a page for History, at once or when it plays.
+fn store_thumbnail(state: &mut PlayerState, url: &str, thumbnail: Option<&str>, private: bool) {
+    if !history_records(state, url) {
+        return;
+    }
+    let now = state
+        .history
+        .keeps_pictures_of(&PlaylistItem::Url(url.to_owned()));
+    let posters = url_posters(state);
+    posters.set_private(private);
+    if now {
+        posters.fetch(url, thumbnail);
+    } else {
+        posters.hold(url, thumbnail);
+    }
+}
+
 /// Pass on what plays and send the capture the session asks for. True when a poster changed.
 pub(crate) fn poll_url_posters(state: &Rc<RefCell<PlayerState>>) -> bool {
     if may_capture_url_poster(&state.borrow()) {
@@ -2694,6 +2722,9 @@ pub(crate) fn poll_url_posters(state: &Rc<RefCell<PlayerState>>) -> bool {
             position: playback.as_ref().and_then(|playback| playback.time_pos),
             duration: playback.as_ref().and_then(|playback| playback.duration),
         });
+    if let Some(playing) = &playing {
+        posters.fetch_held(playing.url);
+    }
     let sent = posters.poll_frame(playing, |request_id| {
         mpv.ok_or_else(|| "media closed".to_owned())?
             .screenshot_raw_async_with_userdata(false, request_id)
@@ -2712,6 +2743,7 @@ pub(crate) fn poll_url_posters(state: &Rc<RefCell<PlayerState>>) -> bool {
 /// Whether the engine shows an online source that History lists.
 pub(crate) fn may_capture_url_poster(state: &PlayerState) -> bool {
     !state.private_session
+        && !state.history.awaiting_play()
         && state.url_history_load_confirmed
         && state.media_load_state == network_media::MediaLoadState::Playing
         && state.presented_generation == Some(state.source_generation)

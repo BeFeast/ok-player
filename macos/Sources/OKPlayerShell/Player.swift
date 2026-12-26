@@ -57,7 +57,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let openRouter = OpenRouter()
     var receivedOpenEvent = false
     var usesQueueResume = false
-    var queueRestorePending = false
     /// Arrival-ordered `ok-player://` Launch Services and companion CLI handoff router.
     let handoffRouter = HandoffRouter()
     /// Validated Finder reveal helper (`File > Open File Location` and History reveal).
@@ -922,11 +921,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             startPhoneChoice()
             remote.setPrivateSession(client.store.privateSession)
             remote.sessionChanged(batch)
-        }
-        // The queue is back also when its YouTube video waits for Play. The session drops it when something else
-        // opens, and keeps it when the viewer opens that very video.
-        if client.store.snapshot.source != nil || client.store.privateSession || client.store.playlist.currentIndex != nil {
-            queueRestorePending = false
         }
         jellyfinLibrary.musicSession.primaryChanged(client.store.snapshot)
         if jellyfinLibrary.musicTrack != nil, client.store.snapshot.status == .playing,

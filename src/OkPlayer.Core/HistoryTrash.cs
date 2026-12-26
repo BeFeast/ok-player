@@ -105,11 +105,12 @@ public readonly record struct TrashOutcome(
 /// <param name="close">Closes the file if it plays. Null when it does not; otherwise what opens it again where it was,
 /// paused, and says whether that worked.</param>
 /// <param name="drop">Takes the file out of the queues.</param>
+/// <param name="over">Follows <paramref name="drop"/> once the entry was removed, or could not be.</param>
 /// <param name="log">Told what went wrong on the way.</param>
 /// <param name="pause">Between two looks at a file in use.</param>
 public sealed class HistoryTrash(
     IRecycleBin bin, Func<string, HistoryEditResult> forget, Func<string, Func<bool>?> close,
-    Action<string>? drop = null, Action<Exception>? log = null, Func<Task>? pause = null)
+    Action<string>? drop = null, Action<Exception>? log = null, Func<Task>? pause = null, Action? over = null)
 {
     /// <summary>A player that was told to stop needs a moment to let go of the file.</summary>
     private const int LooksAtFileInUse = 12;
@@ -201,6 +202,7 @@ public sealed class HistoryTrash(
         // Before the entry goes: a queue that holds something removed from History is not kept for the next start.
         Try(() => { drop?.Invoke(path); return true; }, false);
         HistoryEditResult entry = Try(() => forget(path), HistoryEditResult.NotSaved);
+        Try(() => { over?.Invoke(); return true; }, false);
         return entry == HistoryEditResult.NotSaved
             ? new(TrashEnd.MovedHistoryNotSaved, Closed: closed)
             : new(TrashEnd.Moved, Closed: closed, Forgotten: entry == HistoryEditResult.Done);

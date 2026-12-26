@@ -396,8 +396,8 @@ function Wait-Focus([string]$Name, [double]$Seconds = 5) {
   catch { $focus = Get-Focus; throw "The focus is on '$($focus ? $focus.Current.Name : 'nothing')' and not on '$Name'." }
 }
 
-$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Left = 0x25; Right = 0x27; Space = 0x20; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23; F2 = 0x71; F5 = 0x74; Del = 0x2E; Back = 8; PageDown = 0x22 }
-$Extended = 0x5D, 0x22, 0x28, 0x26, 0x25, 0x27, 0x24, 0x23, 0x2E
+$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Left = 0x25; Right = 0x27; Space = 0x20; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23; F2 = 0x71; F5 = 0x74; Del = 0x2E; Back = 8; PageDown = 0x22; PageUp = 0x21 }
+$Extended = 0x5D, 0x22, 0x21, 0x28, 0x26, 0x25, 0x27, 0x24, 0x23, 0x2E
 function Send-Key([string]$Chord) {
   $keys = @($Chord -split '\+' | ForEach-Object { $Codes.ContainsKey($_) ? $Codes[$_] : [int][char]$_.ToUpperInvariant() })
   foreach ($key in $keys) { [Desk]::Key($key, $false, $key -in $Extended) }
@@ -5703,6 +5703,56 @@ Scenario 'jellyfin-refused' {
   } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; $server.Dispose() }
 }
 
+# The server is away when the private session is switched: the account and the film stay (#1673).
+Scenario 'jellyfin-away' {
+  if (-not $StandIn) { Skip 'a server that is away when the private session is switched' $NoStandIn; return }
+  $server = New-JellyfinServer -Playable
+  $script:Away = $false
+  try {
+    New-Profile
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    $script:JellyfinBrowser = [IntPtr]::Zero
+    $playsOn = {
+      $time = Get-PlayingTime; Start-Sleep -Seconds 3; $later = Get-PlayingTime
+      Write-Line "  the film was at $time s and is at $later s"
+      Assert ($later -gt $time) 'The film does not play.'
+    }
+    Step 'the private session begins while the server is away: the film plays on' {
+      $script:JellyfinBrowser = Open-JellyfinSignedIn $server # not to be remembered
+      Open-Row 'Harbour Bell' $JellyfinBrowser
+      Find 'Harbour Bell*' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Start-Sleep -Seconds 3
+      $server.Refuse('^GET /UserViews', 503); $script:Away = $true
+      Switch-PrivateTo $true -Playing
+      Start-Sleep -Seconds 3
+      Save-Picture 'the film while the server is away' $MainWindow
+      & $playsOn
+    }
+    Step 'the window says so, lists nothing, and the viewer is still signed in' {
+      Write-Page 'the server is away' $JellyfinBrowser
+      [Desk]::SetForegroundWindow($JellyfinBrowser) | Out-Null; Start-Sleep -Milliseconds 700
+      Save-Picture 'the server is away' $JellyfinBrowser
+      Assert (-not (Test-Shown 'Password*' '' $JellyfinBrowser)) 'It asks for a sign-in.'
+      Find 'Try again' 'Button' $JellyfinBrowser | Out-Null
+      Find '*You are still signed in.' 'Text' $JellyfinBrowser | Out-Null
+      Assert (-not (Find-All 'Films' 'ListItem' $JellyfinBrowser)) 'It still lists a library.'
+    }
+    Step 'Try again lists all once the server is back, and the film plays on' {
+      Assert $script:Away 'The server was not away.'
+      $server.Allow()
+      Press (Find 'Try again' 'Button' $JellyfinBrowser)
+      Find 'Films' 'ListItem' $JellyfinBrowser -Seconds 15 | Out-Null
+      Start-Sleep -Seconds 1
+      [Desk]::SetForegroundWindow($JellyfinBrowser) | Out-Null; Start-Sleep -Milliseconds 700
+      Save-Picture 'the server is back' $JellyfinBrowser
+      Assert (-not (Test-Shown '*You are still signed in.' 'Text' $JellyfinBrowser)) 'It still says that the server is away.'
+      Assert (-not (Find-All 'Try again' 'Button' $JellyfinBrowser)) 'It still offers to try again.'
+      & $playsOn
+    }
+    Write-Calls $server
+  } finally { $server.Dispose() }
+}
 Scenario 'jellyfin-refused-film' {
   if (-not $StandIn) { Skip 'a library that is refused while a film plays' $NoStandIn; return }
   $server = New-JellyfinServer -Playable -Refusing
@@ -6269,6 +6319,7 @@ Scenario 'jellyfin-refused-loading' {
 
 # What the scenarios of the saved queue share. Dot-source it.
 function Use-SavedQueue {
+  $beforeClosing = $null
   $documents = { @(Get-ChildItem $Profiles -Filter 'queue-resume*.json' | ForEach-Object Name) -join ', ' }
   $list = Join-Path $Media 'saved-queue.m3u'
   '#EXTM3U', (Get-FilmPath $Films[1]), (Get-FilmPath $Films[3]) | Set-Content $list
@@ -6290,6 +6341,7 @@ function Use-SavedQueue {
     Send-Key 'Space' # else it plays on until it is closed
     Start-Sleep -Seconds 1
     $script:Left.Time = Get-PlayingTime
+    if ($beforeClosing) { & $beforeClosing }
     Stop-Player
     Write-Line "  left: $($Left.Rows), at $($Left.Time) s; on disk: $(& $documents)"
     Assert (& $documents) 'No document was left.'
@@ -6508,6 +6560,96 @@ Scenario 'silent-disk' {
     & $assertBack 'the start with the disk back'
   }
 }
+Scenario 'share-queue' {
+  . Use-SavedQueue
+  foreach ($all in $true, $false) {
+    Step "a queue $($all ? 'from a network share' : 'with one file from a network share') is back at the next start" {
+      $share = { param([string]$Path) '\\localhost\' + $Path[0] + '$' + $Path.Substring(2) }
+      $one = & $share (Get-FilmPath $Films[1]); $two = & $share (Get-FilmPath $Films[3])
+      Assert (Test-Path $one) "There is no share: $one."
+      '#EXTM3U', ($all ? $one : (Get-FilmPath $Films[1])), $two | Set-Content $list
+      & $leave
+      Start-Player
+      & $assertBack 'the next start'
+      Stop-Player
+    }
+  }
+  Step 'a queue whose share goes away before the player is closed is back once the share is' {
+    $folder = Split-Path (Get-FilmPath $Films[1])
+    $connect = { New-SmbShare -Name 'okp-films' -Path $folder -ReadAccess (whoami) | Out-Null }
+    & $connect
+    try {
+      $one = "\\localhost\okp-films\$(Split-Path (Get-FilmPath $Films[1]) -Leaf)"
+      Assert (Test-Path $one) "There is no share: $one."
+      '#EXTM3U', $one, (Get-FilmPath $Films[3]) | Set-Content $list
+      $beforeClosing = { Remove-SmbShare -Name 'okp-films' -Force; Assert (-not (Test-Path $one)) 'The share is still there.' }
+      & $leave
+      $beforeClosing = $null
+      Start-Player
+      Start-Sleep -Seconds 2
+      Stop-Player
+      Write-Line "  after a start without the share, on disk: '$(& $documents)'"
+      & $connect
+      Assert (Test-Path $one) 'The share has not come back.'
+      Start-Player
+      & $assertBack 'the start with the share back'
+      Stop-Player
+    } finally { Remove-SmbShare -Name 'okp-films' -Force -ErrorAction Ignore }
+  }
+}
+# As other programs write one: C:/films/a.mkv, //server/share/a.mkv, a line that begins at its folder, and an address (#1680).
+Scenario 'other-slashes' {
+  $server = [FakeServer]::new()
+  $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+  $list = Join-Path $Media 'other-slashes.m3u'
+  $slash = { param([string]$Path) $Path.Replace('\', '/') }
+  $third = Get-FilmPath $Films[1]
+  '#EXTM3U', (& $slash (Get-FilmPath $Films[3])), (& $slash ('\\localhost\' + $third[0] + '$' + $third.Substring(2))),
+    [IO.Path]::GetRelativePath($Media, (Get-FilmPath $Films[2])), "http://127.0.0.1:$($server.Port)/film.mkv" | Set-Content $list
+  $titles = { Assert (Open-UpNext) 'There is no queue.'; [Desk]::Move(200, 200); Start-Sleep -Milliseconds 500; $all = (Get-UpNext) -join ' / '
+    Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 500; $all }
+  $go = { param([string]$Key, [string]$Film)
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key $Key
+    Find "$Film*" 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 2
+    $now = & $titles
+    Write-Line "  ${Key}: $Film, of $now"
+    Assert ($now -eq $script:Listed) 'The list is another one.'
+  }
+  try {
+    Step 'Next and Previous stay in the list' {
+      New-Profile
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Open-InPlayer @($list) $Films[3]
+      $script:Listed = & $titles
+      Write-Line "  the list: $Listed"
+      Assert ($Listed.StartsWith("$($Films[3]) / $($Films[1]) / $($Films[2]) / ")) 'It is another list.'
+      & $go 'PageDown' $Films[1]
+      & $go 'PageDown' $Films[2]
+      & $go 'PageUp' $Films[1]
+      Save-Picture 'the list after Next and Previous' $MainWindow
+    }
+    Step 'the next start brings the list back' {
+      Step-Forward 2
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Send-Key 'Space'
+      Start-Sleep -Seconds 1
+      $time = Get-PlayingTime
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+      Start-Sleep -Seconds 2
+      $now = & $titles; $then = Get-PlayingTime
+      Write-Line "  the next start: $now, at $then s and not $time s"
+      Assert ($now -eq $script:Listed) 'The list is another one.'
+      Assert ([Math]::Abs($then - $time) -le 2) 'The place is another one.'
+      Stop-Player
+    }
+  } finally { $server.Dispose() }
+}
 Scenario 'silent-disk-clear' {
   if (-not $StandIn) { Skip 'a queue whose disk is silent, and Clear history' $NoStandIn; return }
   . Use-SavedQueue
@@ -6530,6 +6672,36 @@ Scenario 'silent-disk-clear' {
     Start-Player
     & $assertNothing 'the start after Clear'
     Assert (-not $there) 'The document outlived Clear.'
+  }
+}
+Scenario 'silent-disk-trash' {
+  if (-not $StandIn) { Skip 'a queue whose disk is silent, and Move to Trash' $NoStandIn; return }
+  . Use-SavedQueue
+  Connect-SilentDrive
+  '#EXTM3U', (Get-FilmPath $Films[1]), (Get-FilmPath $Films[2]), (Get-FilmPath $Films[3]) | Set-Content $list
+  Step 'while the disk is silent, a later film of the queue is moved to the Trash: the queue comes back without it' {
+    Start-OnSilentDisk
+    Press (Find 'History' 'Button' $MainWindow)
+    $more = Find "More, $($Films[3])" 'Button' $MainWindow
+    $more.SetFocus()
+    Press $more
+    Press (Find 'Move to Trash…' 'MenuItem')
+    Press (Find 'Move to Trash' 'Button')
+    Find 'Moved to Trash and removed from history' 'Text' | Out-Null
+    Assert (-not (Test-Path (Get-FilmPath $Films[3]))) 'The film is still in its folder.'
+    Stop-Player
+    $then = $Asked.Elapsed.TotalSeconds; $there = & $documents
+    Write-Line "  on disk: '$there'"
+    Assert-StillSilent $then
+    Assert $there 'The document is gone.'
+    # The disk is back. The rest of the document stays as the player has left it.
+    $content = Get-Content $Document -Raw | ConvertFrom-Json -AsHashtable
+    Write-Line "  rows on disk: $(($content.paths | ForEach-Object { Split-Path $_ -Leaf }) -join ' / ')"
+    $content.paths[$content.index] = Get-FilmPath $Films[1]
+    $content | ConvertTo-Json -Depth 8 -Compress | Set-Content $Document -NoNewline
+    $script:Left.Rows = "$($Films[1]) / $($Films[2])"
+    Start-Player
+    & $assertBack 'the start with the disk back'
   }
 }
 

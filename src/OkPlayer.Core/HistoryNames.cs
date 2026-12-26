@@ -8,7 +8,7 @@ namespace OkPlayer.App.Services;
 /// <summary>History knows a file by its path, so one file must not have two.</summary>
 internal static class HistoryNames
 {
-    /// <summary>Moves the entries that were named with <c>..</c> to the plain name of their file, in the same
+    /// <summary>Moves the entries that were named with <c>..</c> or with <c>/</c> to the plain name of their file, in the same
     /// dictionary. Two entries of one file become one. What counts as the same name is the dictionary's to say.</summary>
     /// <param name="merge">One entry out of the moved one and the one already there, or null.</param>
     public static Dictionary<string, FileRecord> OnePerFile(

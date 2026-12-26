@@ -12,6 +12,8 @@ Two cheap, mechanical rules that a merge robot cannot talk itself out of:
      plain bullet, a sentence, a rule, a label, an HTML tag, or nothing at all:
      none of those can be recorded as performed;
    * an empty body, which cannot state what "done" means.
+   * words that would close an issue at the merge, such as `Closes #12`: nobody has
+     tried the fix in a build by then.
 
 2. Tree checks: unfinished-code markers in shipped source and shipped
    configuration - `todo!()`, `unimplemented!()`, and bare TODO / FIXME
@@ -106,6 +108,8 @@ import os
 import re
 import sys
 from pathlib import Path
+
+from closing_words import closing_words
 
 # Titles that announce the change is not finished. "Draft"/"Do not merge" need a
 # delimiter so that a real title such as "Draft the release notes" survives.
@@ -738,6 +742,16 @@ def main() -> int:
         for problem, detail in acceptance_problems(prose):
             failures += 1
             annotate(problem, detail)
+
+        closing = closing_words(title) + closing_words(prose)
+        if closing:
+            failures += 1
+            annotate(
+                "Pull request would close an issue",
+                f"The merge would close it: {summarise(closing)}. Write `Refs #N` instead. "
+                "An issue stays open until the one who needs the fix has tried it in a "
+                "build, and is closed by hand then.",
+            )
 
         if not HTML_COMMENT.sub("", body).strip():
             failures += 1

@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
@@ -633,7 +634,7 @@ struct Document<'a> {
     index: usize,
     position: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    current: Option<Fingerprint>,
+    current: Option<Current>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     playback: Option<Playback>,
 }
@@ -673,13 +674,29 @@ where
     deserializer.deserialize_seq(Entries(std::marker::PhantomData))
 }
 
-// As in local_catalog, Unix file identity catches a replacement even when
-// size and modification time match. No media scan or content hashing.
+/// What was known of the current file at the quit.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Current {
+    Seen(Fingerprint),
+    Unknown(Unknown),
+}
+
+/// Its disk or server did not answer. The file that is there at the next launch is taken for it.
 #[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Unknown {
+    NoAnswer,
+}
+
+// As in local_catalog, the time of the last change of a Unix file catches a replacement even when
+// size and modification time match. No media scan or content hashing.
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Fingerprint {
+pub(crate) struct Fingerprint {
     size: u64,
     modified: SystemTime,
+    // Device, inode, and the seconds and nanoseconds of the last change.
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
     #[cfg(windows)]
@@ -1008,13 +1025,44 @@ impl ResumeQueue {
 
     // Check the entire list before probing just the current occurrence (when
     // local). Earlier and future entries may live on disconnected volumes.
-    fn fingerprint(&self, slot: Slot) -> io::Result<Option<Fingerprint>> {
+    /// `ask` asks for the current file. When its disk fails, or says nothing for as long as `wait`, that
+    /// costs no queue. A file that is gone does.
+    fn current(
+        &self,
+        slot: Slot,
+        wait: Option<Duration>,
+        ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send + 'static,
+    ) -> io::Result<Option<Current>> {
         self.check(slot)?;
         let Some(file) = self.current_path() else {
             return Ok(None);
         };
-        let found = Fingerprint::of(file)?.ok_or(ErrorKind::InvalidInput)?;
-        Ok(Some(found))
+        // Whether an error says that the file is gone is asked of the same disk.
+        let look = |path: &Path| {
+            ask(path).map_err(|error| {
+                let gone = says_gone(&error, path);
+                (error, gone)
+            })
+        };
+        let answer = if let Some(wait) = wait {
+            let (send, receive) = mpsc::channel();
+            let path = file.to_owned();
+            // It may never end, and nobody waits for it then.
+            std::thread::Builder::new()
+                .name("queue-current".into())
+                .spawn(move || send.send(look(&path)))?;
+            receive
+                .recv_timeout(wait)
+                .unwrap_or_else(|_| Err((ErrorKind::TimedOut.into(), false)))
+        } else {
+            look(file)
+        };
+        match answer {
+            Ok(Some(found)) => Ok(Some(Current::Seen(found))),
+            Ok(None) => Err(ErrorKind::InvalidInput.into()),
+            Err((error, true)) => Err(error),
+            Err(_) => Ok(Some(Current::Unknown(Unknown::NoAnswer))),
+        }
     }
 
     /// Whether the queue may be written down and read again. Asks no disk.
@@ -1077,9 +1125,76 @@ impl ResumeQueue {
     }
 }
 
+/// Disks that do not answer, for tests. Absent from application builds.
+#[cfg(any(test, feature = "loopback-fixtures"))]
+#[doc(hidden)]
+pub mod silent_disk {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::time::Duration;
+
+    static SILENT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static ANSWERS: Condvar = Condvar::new();
+
+    /// Whoever asks for `path` waits until this is dropped.
+    #[must_use]
+    pub struct Silence(PathBuf);
+
+    impl Silence {
+        pub fn of(path: &Path) -> Self {
+            let mut silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
+            silent.push(path.to_owned());
+            Self(path.to_owned())
+        }
+    }
+
+    impl Drop for Silence {
+        fn drop(&mut self) {
+            let mut silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
+            silent.retain(|path| *path != self.0);
+            ANSWERS.notify_all();
+        }
+    }
+
+    pub(super) fn wait(path: &Path) {
+        let silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_silent = |silent: &mut Vec<PathBuf>| silent.iter().any(|it| it == path);
+        // Never for ever: a test that goes wrong must fail.
+        let _ = ANSWERS.wait_timeout_while(silent, Duration::from_secs(60), is_silent);
+    }
+}
+
 impl Fingerprint {
+    /// Whether this is the file of `then`. A drive that is plugged in again can be another device,
+    /// and exFAT and FAT number their files anew each time, so neither number counts. They do not
+    /// keep the time of the last change either: Linux then shows the modification time in its place.
+    fn is_still(&self, then: &Self) -> bool {
+        #[cfg(unix)]
+        let same = {
+            let changed = |it: &Self| (it.identity.2, it.identity.3);
+            changed(self) == changed(then) || self.modified_when_changed()
+        };
+        #[cfg(windows)]
+        let same = self.created == then.created;
+        same && self.size == then.size && self.modified == then.modified
+    }
+
+    #[cfg(unix)]
+    fn modified_when_changed(&self) -> bool {
+        let (_, _, seconds, nanoseconds) = self.identity;
+        let since = self.modified.duration_since(SystemTime::UNIX_EPOCH);
+        since.is_ok_and(|modified| {
+            (
+                i64::try_from(modified.as_secs()),
+                i64::from(modified.subsec_nanos()),
+            ) == (Ok(seconds), nanoseconds)
+        })
+    }
+
     /// `None` when there is something else than a regular file.
-    fn of(path: &Path) -> io::Result<Option<Self>> {
+    pub(crate) fn of(path: &Path) -> io::Result<Option<Self>> {
+        #[cfg(any(test, feature = "loopback-fixtures"))]
+        silent_disk::wait(path);
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let Some((_, meta)) = open_regular(path)? else {
@@ -1188,13 +1303,34 @@ pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSav
 
 /// [`prepare`] for one of the documents.
 pub fn prepare_in(config_dir: &Path, slot: Slot, queue: &ResumeQueue) -> io::Result<PreparedSave> {
+    prepare_with(config_dir, slot, queue, None, Fingerprint::of)
+}
+
+/// [`prepare_in`], and the disk of the current file has `wait` to answer.
+pub fn prepare_within(
+    config_dir: &Path,
+    slot: Slot,
+    queue: &ResumeQueue,
+    wait: Duration,
+) -> io::Result<PreparedSave> {
+    prepare_with(config_dir, slot, queue, Some(wait), Fingerprint::of)
+}
+
+/// [`prepare_in`], where `ask` asks for the current file, and its disk has `wait` to answer.
+pub(crate) fn prepare_with(
+    config_dir: &Path,
+    slot: Slot,
+    queue: &ResumeQueue,
+    wait: Option<Duration>,
+    ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send + 'static,
+) -> io::Result<PreparedSave> {
     // Windows paths lose `..` before they reach a queue.
     let queue = if cfg!(windows) {
         Cow::Borrowed(queue)
     } else {
         queue.without_parent_steps(parent_steps::WAIT, parent_steps::folder)
     };
-    let current = queue.fingerprint(slot)?;
+    let current = queue.current(slot, wait, ask)?;
     stage(config_dir, slot, &queue, current)
 }
 
@@ -1203,7 +1339,7 @@ fn stage(
     config_dir: &Path,
     slot: Slot,
     queue: &ResumeQueue,
-    current: Option<Fingerprint>,
+    current: Option<Current>,
 ) -> io::Result<PreparedSave> {
     let path = state_path(config_dir, slot)?;
     let bytes = serde_json::to_vec(&Document {
@@ -1388,18 +1524,25 @@ impl Unshown {
                 Err(e) => return Err(e),
             }
         }
-        if Generation::of(&taken.symlink_metadata()?) != self.generation {
+        // On Windows a rename that is under way follows the file to its new name: another launch may
+        // have taken it from this one at any step from here on.
+        let found = match taken.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            found => found?,
+        };
+        if Generation::of(&found) != self.generation {
             // Saved since, and only a still newer one goes before it.
             let _ = taken.persist_noclobber(&self.path);
             return Ok(false);
         }
-        let taken = taken.keep().map_err(|e| e.error)?;
+        let taken = match taken.keep() {
+            Err(e) if e.error.kind() == ErrorKind::NotFound => return Ok(false),
+            taken => taken.map_err(|e| e.error)?,
+        };
         let mut tries = 0;
         loop {
             match remove(&taken) {
                 Ok(()) => return Ok(true),
-                // On Windows a rename that is under way follows the file to its new name: another
-                // launch has taken it from this one.
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
                 Err(e) if refused_for_now(&e, &mut tries) => {}
                 Err(_) => break,
@@ -1486,7 +1629,8 @@ impl WaitingQueue {
 }
 
 /// Whether this error of the current file says that it is not there. Any other one says only that
-/// its disk cannot be asked now, and the document stays for the next launch.
+/// its disk cannot be asked now, or may not be connected, and the document stays for the next launch.
+/// It may ask that disk once more.
 fn says_gone(error: &io::Error, path: &Path) -> bool {
     if cfg!(windows) {
         let root = || {
@@ -1496,7 +1640,8 @@ fn says_gone(error: &io::Error, path: &Path) -> bool {
         };
         windows_says_gone(error.raw_os_error(), root)
     } else {
-        error.kind() == ErrorKind::NotFound
+        matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+            && crate::drive::is_surely_there(path)
     }
 }
 
@@ -1541,14 +1686,21 @@ fn parse_with(
         return Ok(current.is_none().then_some(queue));
     };
     match ask(file) {
-        Ok(found) => Ok((found.is_some() && found == current).then_some(queue)),
+        Ok(found) => {
+            let same = match (found, current) {
+                (Some(found), Some(Current::Seen(then))) => found.is_still(&then),
+                (Some(_), Some(Current::Unknown(_))) => true,
+                _ => false,
+            };
+            Ok(same.then_some(queue))
+        }
         Err(error) if says_gone(&error, file) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
 /// The queue of a document, and what was known of its current file. Asks no disk.
-fn decode(bytes: &[u8]) -> Option<(ResumeQueue, Option<Fingerprint>)> {
+fn decode(bytes: &[u8]) -> Option<(ResumeQueue, Option<Current>)> {
     if bytes.len() > MAX_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
         return None;
     }
@@ -2158,7 +2310,12 @@ pub(crate) mod tests {
         clear(config).unwrap();
         for bad in [
             PathBuf::from("relative.mp3"),
-            PathBuf::from("//server/share/song.mp3"),
+            // A list of the viewer may name a share on Windows.
+            PathBuf::from(if cfg!(windows) {
+                "//?/C:/song.mp3"
+            } else {
+                "//server/share/song.mp3"
+            }),
             PathBuf::from("file:///music/song.flac"),
             PathBuf::from("https://cdn.example/song.mp3"),
             PathBuf::from("okpjellyfin://session/song.mp3"),
@@ -2321,6 +2478,8 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_replacement_with_identical_size_and_mtime_is_still_a_different_file() {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::Instant;
         let root = tempfile::tempdir().unwrap();
         let config = root.path();
         let queue = fixture(config);
@@ -2328,16 +2487,23 @@ pub(crate) mod tests {
         let mtime = current.metadata().unwrap().modified().unwrap();
         save(config, &queue).unwrap();
         let replacement = config.join("replacement.flac");
-        fs::write(&replacement, b"replaced").unwrap();
-        File::open(&replacement)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
-        assert_eq!(
-            replacement.metadata().unwrap().len(),
-            current.metadata().unwrap().len()
-        );
-        assert_eq!(replacement.metadata().unwrap().modified().unwrap(), mtime);
+        let changed = |meta: fs::Metadata| (meta.ctime(), meta.ctime_nsec());
+        let before = changed(current.metadata().unwrap());
+        // That time moves on in steps of up to 10 ms.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            fs::write(&replacement, b"replaced").unwrap();
+            let file = File::options().write(true).open(&replacement).unwrap();
+            file.set_modified(mtime).unwrap();
+            if changed(file.metadata().unwrap()) != before {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the clock of the disk stands");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (new, old) = (replacement.metadata().unwrap(), current.metadata().unwrap());
+        assert_eq!(new.len(), old.len());
+        assert_eq!(new.modified().unwrap(), mtime);
         fs::rename(replacement, current).unwrap();
         assert_eq!(take(config).unwrap(), None);
     }
@@ -2679,6 +2845,163 @@ pub(crate) mod tests {
         let bad = bad.to_string();
         let read = parse_with(bad.as_bytes(), Slot::Shared, |_| panic!("asked"));
         assert_eq!(read.unwrap(), None);
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_at_the_quit_costs_no_queue() {
+        type Ask = Box<dyn FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send>;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile");
+        let queue = fixture(dir.path());
+        let film = queue.current_path().unwrap().to_owned();
+        let no_answer = if cfg!(windows) { 53 } else { 5 };
+        let (silent, over) = mpsc::channel::<()>();
+        let asks: [(&str, Ask); 2] = [
+            (
+                "an error",
+                Box::new(move |_| Err(io::Error::from_raw_os_error(no_answer))),
+            ),
+            (
+                "silence",
+                Box::new(move |_| {
+                    let _ = over.recv();
+                    Ok(None)
+                }),
+            ),
+        ];
+        let wait = Some(Duration::from_millis(50));
+        for (what, ask) in asks {
+            let prepared = prepare_with(&config, Slot::Shared, &queue, wait, ask);
+            prepared.unwrap().commit().unwrap();
+            assert_eq!(read_document(&config)["current"], "no_answer", "{what}");
+            assert_eq!(take(&config).unwrap().as_ref(), Some(&queue), "{what}");
+        }
+        drop(silent);
+
+        // There was no answer, but there is one now: the film is gone, or it is something else.
+        let written = || {
+            let ask = move |_: &Path| Err(io::Error::from_raw_os_error(no_answer));
+            prepare_with(&config, Slot::Shared, &queue, None, ask)
+                .unwrap()
+                .commit()
+                .unwrap();
+        };
+        written();
+        fs::remove_file(&film).unwrap();
+        assert_eq!(take(&config).unwrap(), None);
+        written();
+        fs::create_dir(&film).unwrap();
+        assert_eq!(take(&config).unwrap(), None);
+
+        // A disk that says that the film is gone costs the queue at the quit.
+        let wait = Some(Duration::from_secs(20));
+        let gone = |_: &Path| Err(io::Error::from_raw_os_error(2));
+        assert!(prepare_with(&config, Slot::Shared, &queue, wait, gone).is_err());
+        assert!(prepare_with(&config, Slot::Shared, &queue, wait, |_| Ok(None)).is_err());
+    }
+
+    /// #1678: a drive that is not connected leaves nothing, or the empty folder it was mounted at.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_is_away_costs_no_queue_and_one_without_the_film_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile");
+        let [drive, away] = ["drive", "away"].map(|name| dir.path().join(name));
+        fs::create_dir(&drive).unwrap();
+        let film = drive.join("film.mkv");
+        fs::write(&film, b"film").unwrap();
+        fs::write(drive.join("other.mkv"), b"other").unwrap();
+        let local = |path: PathBuf| ResumeQueue {
+            entries: vec![Entry::Local(path)],
+            index: 0,
+            position: 77.0,
+            playback: None,
+        };
+        let queue = local(film.clone());
+        let unplug = || {
+            fs::rename(&drive, &away).unwrap();
+            fs::create_dir(&drive).unwrap();
+        };
+        let plug_in = || {
+            fs::remove_dir(&drive).unwrap();
+            fs::rename(&away, &drive).unwrap();
+        };
+
+        // It is away at the launch.
+        save(&config, &queue).unwrap();
+        unplug();
+        let (document, stored) = claim(&config).unwrap().unwrap();
+        assert!(stored.read().is_err());
+        drop(document);
+        plug_in();
+        assert_eq!(take(&config).unwrap(), Some(queue.clone()));
+
+        // It is pulled out while the film plays, with a limit and without one.
+        for wait in [None, Some(Duration::from_secs(20))] {
+            unplug();
+            let prepared = prepare_with(&config, Slot::Shared, &queue, wait, Fingerprint::of);
+            prepared.unwrap().commit().unwrap();
+            plug_in();
+            assert_eq!(take(&config).unwrap(), Some(queue.clone()));
+        }
+        for path in ["/Volumes/okp-not-there/a.mkv", "/run/media/okp/none/a.mkv"] {
+            assert!(prepare(&config, &local(path.into())).is_ok());
+        }
+
+        // The drive is there, and the film is not on it.
+        save(&config, &queue).unwrap();
+        fs::remove_file(&film).unwrap();
+        assert!(prepare(&config, &queue).is_err());
+        assert_eq!(take(&config).unwrap(), None);
+        assert_eq!(take(&config).unwrap(), None);
+    }
+
+    /// #1678: the numbers a drive and its files get when it is plugged in are no part of the film.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_with_other_numbers_holds_the_same_film() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile");
+        let queue = fixture(dir.path());
+        // As for a film that was copied with its time.
+        let film = File::options()
+            .write(true)
+            .open(queue.current_path().unwrap());
+        let year = Duration::from_secs(365 * 24 * 3600);
+        film.unwrap()
+            .set_modified(SystemTime::now() - year)
+            .unwrap();
+        for (at, same) in [(0, true), (1, true), (2, false), (3, false)] {
+            save(&config, &queue).unwrap();
+            let path = config.join(STATE);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let number = &mut document["current"]["identity"][at];
+            *number = (number.as_i64().unwrap() + 1).into();
+            fs::write(&path, document.to_string()).unwrap();
+            assert_eq!(take(&config).unwrap().is_some(), same, "{at}");
+        }
+    }
+
+    /// exFAT on Linux: the time of the last change is the modification time after the drive is
+    /// plugged in again.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_keeps_no_time_of_the_change_holds_the_same_film() {
+        let copied = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 120_000_000);
+        let film = |size, modified, changed: (i64, i64)| Fingerprint {
+            size,
+            modified,
+            identity: (1, 2, changed.0, changed.1),
+        };
+        let then = film(7, copied, (1_750_000_000, 5));
+        let same = |now: Fingerprint| now.is_still(&then);
+        assert!(same(film(7, copied, (1_700_000_000, 120_000_000))));
+        assert!(!same(film(7, copied, (1_700_000_000, 120_000_001))));
+        assert!(!same(film(7, copied, (1_700_000_001, 120_000_000))));
+        assert!(!same(film(8, copied, (1_700_000_000, 120_000_000))));
+        let later = copied + Duration::from_secs(1);
+        assert!(!same(film(7, later, (1_700_000_001, 120_000_000))));
     }
 
     #[test]

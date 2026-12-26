@@ -69,6 +69,57 @@ public sealed class JellyfinViewingTests : IDisposable
         Service.ViewingChanged -= Done;
     }
 
+    /// <summary>The server is away when the private session begins (#1673): the film goes on, and nobody hears of it.</summary>
+    [Fact]
+    public async Task A_film_in_a_private_session_without_a_policy_is_not_reported()
+    {
+        await WatchAsync();
+        Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
+        _app.Private = true;
+        await Assert.ThrowsAsync<JellyfinException>(Service.PrivateChangedAsync);
+        int before = Observed.Count;
+
+        Service.Observe(700, Length, playing: true);
+        Service.Observe(800, Length, playing: false);
+        Service.StopWatching();
+        Service.Watch(Other);
+        Service.Observe(10, Length, playing: true);
+        Service.StopWatching();
+        Assert.True(Service.Saved(Soon));
+        Assert.Equal(before, Observed.Count);
+
+        _app.Private = false;
+        await Assert.ThrowsAsync<JellyfinException>(Service.PrivateChangedAsync);
+        Assert.Equal("Progress sharing waits for your Jellyfin server.", Service.ReportingSummary);
+        Assert.False(Service.CanChangeSync);
+    }
+
+    /// <summary>The first of two policies gets through, and the second does not.</summary>
+    [Fact]
+    public Task Nothing_of_an_earlier_policy_stays_when_a_later_one_fails() => Ui.RunAsync(async () =>
+    {
+        await _app.SignInAsync();
+        using var release = new ManualResetEventSlim();
+        int asked = 0;
+        Core["visibility"] = _ =>
+        {
+            release.Wait(Soon);
+            return Interlocked.Increment(ref asked) == 1 ? Policy(sync: true) : FakeJellyfin.Error("Unreachable.");
+        };
+        _app.Private = true;
+        Task first = Service.PrivateChangedAsync();
+        _app.Private = false;
+        Task second = Service.PrivateChangedAsync();
+        release.Set();
+        foreach (Task one in new[] { first, second })
+            await Record.ExceptionAsync(() => one);
+
+        Assert.True(Service.AwaitsServer);
+        Assert.False(Service.CanChangeSync);
+        Assert.False(Service.SyncEnabled);
+        Assert.Null(Service.PlaylistProfile);
+    });
+
     [Fact]
     public async Task A_title_of_a_queue_that_came_back_is_followed_from_its_first_play()
     {

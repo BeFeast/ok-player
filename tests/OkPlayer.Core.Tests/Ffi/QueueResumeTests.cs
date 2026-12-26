@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using OkPlayer.App.Services;
 using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.Core.Tests.Ffi;
@@ -197,6 +198,7 @@ public sealed class QueueResumeTests : IDisposable
         player.FileLeft(_files[0].ToUpperInvariant()); // Windows reads no case in names
         player.FileLeft(_files[0]);
         player.HistoryRemoved([_files[0]], null); // its entry goes too
+        player.FilesLeft();
         Quit(player, new FrontQueue(null, null, null, AutoAdvance: true));
 
         using var next = Start();
@@ -208,6 +210,32 @@ public sealed class QueueResumeTests : IDisposable
         player.HistoryRemoved([_files[0]], null);
         Quit(player, new FrontQueue(null, null, null, AutoAdvance: true));
         Assert.False(Saved);
+    }
+
+    /// <summary>The disk is full, say, and the entry stays. The viewer restores the file, and then removes the entry.</summary>
+    [Fact]
+    public async Task What_the_viewer_removes_counts_also_after_the_Recycle_Bin_when_History_could_not_be_saved()
+    {
+        Leave();
+        var player = Start();
+        var trash = new HistoryTrash(new Bin(), _ => HistoryEditResult.NotSaved, _ => null, _ => player.FileLeft(_files[0]), over: player.FilesLeft);
+        TrashOutcome outcome = await trash.MoveAsync(@"C:\films\a.mkv", () => Task.FromResult(true)); // a name for any system
+        Assert.Equal(TrashEnd.MovedHistoryNotSaved, outcome.End);
+        Assert.Equal(_files[1..], Taken(player)!.Playlist.Items);
+
+        var queue = Queue();
+        player.HistoryRemoved([_files[0]], queue);
+        Quit(player, Playing(queue));
+        Assert.False(Saved);
+    }
+
+    private sealed class Bin : IRecycleBin
+    {
+        private static readonly TrashFacts Film = new(Size: 1, BinRoom: 1000, File: new FileIdentity(1, 7, 0));
+
+        public TrashFacts Look(string path) => Film;
+
+        public RecycleResult Recycle(string path, FileIdentity? expected) => RecycleResult.InBin;
     }
 
     [Fact]
