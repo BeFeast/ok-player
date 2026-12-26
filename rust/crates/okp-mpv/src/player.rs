@@ -6977,6 +6977,69 @@ mod tests {
     }
 
     #[test]
+    fn last_load_wins_on_a_busy_engine() {
+        if !enter_real_mpv_case(
+            "ordered-loads",
+            "player::tests::last_load_wins_on_a_busy_engine",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-ordered-loads");
+        let first = root.path().join("first.wav");
+        let second = root.path().join("second.wav");
+        write_silent_wav(&first);
+        write_silent_wav(&second);
+        let target = second.to_str().unwrap();
+        let url = format!("file://{target}");
+        let mut mpv = test_mpv();
+        mpv.start_event_pump_without_audio_devices();
+        for round in 0..64 {
+            // Leave work ahead of the first load on the core's command queue.
+            for _ in 0..128 {
+                mpv.command_async(&["set", "pause", "yes"]).unwrap();
+            }
+            let first_id = mpv.load_file_async(&first).unwrap().unwrap();
+            let (expected, reserved) = if round % 2 == 0 {
+                mpv.load_url(&url).unwrap();
+                (url.as_str(), None)
+            } else {
+                let id = mpv
+                    .load_with_file_options(target, &[("start", "0.2".into())])
+                    .unwrap();
+                (target, id)
+            };
+            // Both commands must have run. The first FileLoaded alone can be transient.
+            let deadline = Instant::now() + LOAD_LIMIT;
+            loop {
+                let loaded = mpv
+                    .take_lifecycle_events_with_entries()
+                    .iter()
+                    .any(|event| {
+                        matches!(event.event, MpvEvent::FileLoaded { .. })
+                            && event.playlist_entry_id == Some(first_id + 1)
+                    });
+                if loaded {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "round {round}: second entry never loaded"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                mpv.reader().get_string("path").unwrap().as_deref(),
+                Some(expected),
+                "round {round}"
+            );
+            if round % 2 == 1 {
+                assert_eq!(reserved, Some(first_id + 1));
+                assert_eq!(mpv.reader().get_double("start").unwrap(), Some(0.2));
+            }
+        }
+    }
+
+    #[test]
     fn load_file_async_reserves_entry_ids_below_the_ids_libmpv_assigns() {
         let root = unique_temp_dir("okp-mpv-load-file-async-entry");
         let clip_a = root.path().join("a.avi");
