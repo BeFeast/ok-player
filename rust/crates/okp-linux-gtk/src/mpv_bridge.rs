@@ -3196,6 +3196,49 @@ fn overlay_drag_blocked(root: &gtk::Overlay, target: &gtk::Widget) -> bool {
 mod window_drag_tests {
     use super::*;
 
+    /// The window manager can take the pointer in a drag, and the release then never comes. The next
+    /// press is a click of its own.
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_release_of_a_drag_is_no_click_and_the_next_press_is_one_again() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            let picture = gtk::DrawingArea::new();
+            window.set_child(Some(&picture));
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let dragged = Rc::new(Cell::new(false));
+            connect_video_clicks(
+                picture.upcast_ref(),
+                &window,
+                Rc::clone(&state),
+                Rc::clone(&dragged),
+            );
+            let click = picture
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .filter_map(Result::ok)
+                .find_map(|controller| controller.downcast::<gtk::GestureClick>().ok())
+                .expect("the picture takes clicks");
+            let is_full = || state.borrow().fullscreen_toggle.generation() > 0;
+            let before = state.borrow().fullscreen_toggle.generation();
+            assert_eq!(before, 0);
+
+            // A second release asks for the full screen, unless it ends a drag.
+            click.emit_by_name::<()>("pressed", &[&2, &0.0, &0.0]);
+            dragged.set(true);
+            click.emit_by_name::<()>("released", &[&2, &0.0, &0.0]);
+            assert!(!is_full(), "the release of a drag was taken for a click");
+            assert!(!dragged.get(), "it is used up");
+
+            dragged.set(true); // this drag has no release
+            click.emit_by_name::<()>("pressed", &[&2, &0.0, &0.0]);
+            assert!(!dragged.get(), "the next press begins anew");
+            click.emit_by_name::<()>("released", &[&2, &0.0, &0.0]);
+            assert!(is_full(), "a click after a drag does nothing");
+            window.destroy();
+        });
+    }
+
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
     fn the_title_bar_and_canvas_never_both_own_one_drag() {
