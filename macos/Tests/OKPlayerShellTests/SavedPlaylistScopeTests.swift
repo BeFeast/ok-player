@@ -166,6 +166,11 @@ final class SavedPlaylistScopeTests: XCTestCase {
         library.signOut()
         XCTAssertEqual(parent.ended, 1)
         XCTAssertNil(model.selection)
+        // Another account is no return of the one before.
+        model.query = "Clips"
+        library.connect(password: "fixture")
+        XCTAssertNotNil(library.playlistProfile)
+        XCTAssertEqual(model.query, "")
     }
 
     /// A song is withdrawn by the core with the policy it was given under.

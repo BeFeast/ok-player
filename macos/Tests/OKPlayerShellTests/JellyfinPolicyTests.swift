@@ -340,6 +340,20 @@ final class JellyfinPolicyTests: XCTestCase {
             play(.paused, at: 60)
             XCTAssertEqual(places, [], "never: \(never)")
         }
+
+        // A local file plays by now. Its place is not that of the film.
+        library = JellyfinLibrary(send: server)
+        policy = there
+        signIn()
+        play(at: 100)
+        policy = away
+        library.setShowAdult(true)
+        places = []
+        let file = MediaSource(kind: .local, location: "/m/film.mkv")
+        library.observePlayback(SessionSnapshot(status: .playing, source: file, timePos: 300, duration: 400), privateSession: false)
+        policy = there
+        try passTime()
+        XCTAssertEqual(places, [])
     }
 
     func testTryAgainInAPrivateSessionAsksAlsoWhileAFilmIsOpen() {

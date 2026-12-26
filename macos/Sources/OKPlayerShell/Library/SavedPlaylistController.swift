@@ -82,10 +82,9 @@ final class SavedPlaylistController {
             else { model.save = nil }
         }
         app.upNext.panel.librarySavingAllowed = !guest && !guestQueue
-        if !stays { awaitsPolicy = false }
+        let isBack = awaitsPolicy && stays && active != nil
+        awaitsPolicy = stays && active == nil && (awaitsPolicy || profile != nil)
         guard guest != model.isPrivate || active != profile else { return }
-        let isBack = awaitsPolicy && active != nil
-        awaitsPolicy = stays && active == nil
         profile = active
         if isBack {
             // The same account, and nobody touched the player: only what is listed changes.
