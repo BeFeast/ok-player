@@ -83,7 +83,8 @@ pub(crate) fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistI
             if parked.queue.is_private() {
                 state.remote.parked_again(true);
             }
-            state.parked_row_was_out = state.history.marks(row).removed;
+            let source = crate::queue_resume::history_source(row);
+            state.parked_row_was_out = state.history.marks(&source).removed;
             state.parked_row_is_new = true;
         } else {
             state.lanes.drop_parked();
@@ -482,8 +483,8 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         drop_withdrawn_album(&mut state.borrow_mut());
         // The row did not open, and the pause that the player had set for it ends with it.
         let failed = was_held && !state.borrow().history.is_held();
-        // Only its card is back, and the engine has nothing. A pause would be nobody's.
-        let card = crate::queue_resume::title_waits(&state.borrow());
+        // It was a card before as well, so its pause is nobody's. One that has played has the viewer's.
+        let card = !arrived && crate::queue_resume::title_waits(&state.borrow());
         set_paused(state, paused && !failed && !card);
         log_lane(state, "swap");
         return true;

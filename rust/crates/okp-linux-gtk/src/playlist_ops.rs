@@ -1861,6 +1861,20 @@ pub(crate) fn opens_late<T>(state: &Rc<RefCell<PlayerState>>, open: impl FnOnce(
     result
 }
 
+/// [`opens_late`], for what a private session may have chosen that is `over` by now. That is still of
+/// the session, so the saved queue that nobody has seen stays.
+pub(crate) fn opens_late_after<T>(
+    state: &Rc<RefCell<PlayerState>>,
+    over: bool,
+    open: impl FnOnce() -> T,
+) -> T {
+    if !over {
+        return opens_late(state, open);
+    }
+    crate::queue_resume::opens_late_from_private(&mut state.borrow_mut());
+    opens_late(state, || open_from_private(state, open))
+}
+
 /// Run `apply` as the launch queue applying a request: the opens it makes are not the user's
 /// own, so they never make a waiting link stand down.
 pub(crate) fn while_applying_launch<R>(

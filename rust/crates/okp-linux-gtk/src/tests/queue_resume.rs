@@ -4153,3 +4153,32 @@ fn next_from_a_card_that_was_under_a_song_plays() {
     run.plays_on(true);
     run.stop();
 }
+
+/// History knows the link without its start time, and so does what the viewer has removed there.
+#[test]
+fn a_removed_link_with_a_start_time_stays_out_when_it_moves_up_under_a_song() {
+    use crate::music_lane::{LaneReturn, drop_parked_file, start_lane, swap_lanes};
+
+    // A closed port on the loopback address: nothing is fetched.
+    let known = PlaylistItem::Url("http://127.0.0.1:9/clips/A001.MP4".to_owned());
+    for removed in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        if removed {
+            run.state.borrow_mut().history.suppress_source(&known);
+        }
+        let link = PlaylistItem::Url("http://127.0.0.1:9/clips/A001.MP4#t=60".to_owned());
+        let rows = vec![folder.item(0), link];
+        assert!(start_lane(&run.state, MediaLane::Video, rows, 0, 0.0));
+        run.until_loaded();
+        run.plays_on(true);
+        run.play_a_song(&folder);
+        drop_parked_file(&mut run.state.borrow_mut(), &folder.item(0));
+        assert_eq!(swap_lanes(&run.state), LaneReturn::Swapped);
+        let state = run.state.borrow();
+        assert_eq!(current_history_source(&state), Some(known.clone()));
+        assert_eq!(state.history.is_source_suppressed(&known), removed);
+        drop(state);
+        run.stop();
+    }
+}

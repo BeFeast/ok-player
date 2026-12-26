@@ -3720,11 +3720,8 @@ impl LibrarySurface {
             let pos = crate::jellyfin_viewing::start_position(start, &reply, private);
             match reply["stream"].as_str() {
                 Some(stream) => {
-                    if late {
-                        crate::queue_resume::opens_late_from_private(&mut me.state.borrow_mut());
-                    }
                     let start = || me.start_at(MediaLane::Video, stream, pos);
-                    if !crate::playlist_ops::opens_late(&me.state, start) {
+                    if !crate::playlist_ops::opens_late_after(&me.state, late, start) {
                         failed("OK Player could not start this Jellyfin stream.");
                         return;
                     }
@@ -4044,11 +4041,8 @@ impl LibrarySurface {
                     me.append_album(items);
                     return;
                 }
-                if late {
-                    crate::queue_resume::opens_late_from_private(&mut me.state.borrow_mut());
-                }
                 let before = me.state.borrow().chosen_open_serial;
-                let starts = crate::playlist_ops::opens_late(&me.state, || {
+                let starts = crate::playlist_ops::opens_late_after(&me.state, late, || {
                     crate::music_lane::start_lane(&me.state, MediaLane::Music, items, index, 0.0)
                 });
                 // A film that was asked for after the album still comes.
