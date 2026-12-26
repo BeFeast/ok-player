@@ -11,6 +11,8 @@ fn session_at(root: &Path) -> (Session, Arc<FakeState>) {
         SessionHistory::open(&root.join("data")),
         Some(SettingsStore::open_at(root.join("settings.json"))),
     );
+    let answer = session.set_quit_answer_timeout(WAIT_LIMIT);
+    assert_eq!(answer, QUIT_SAVE_TIMEOUT / 2);
     // These tests check what a quit saves, not how fast the disk syncs it. They
     // lift the bound, so make sure that an application session starts with it.
     let bound = session.set_quit_save_timeout(WAIT_LIMIT);
@@ -737,7 +739,9 @@ fn relaunch_a_disk_that_does_not_answer_at_the_quit_costs_no_queue() {
     let queue = fixture(dir.path());
     let (session, engine) = session_at(dir.path());
     open_queue(&session, &engine, &queue);
-    session.set_quit_save_timeout(Duration::from_secs(6));
+    // The document has all the time of a busy host, and the disk is not waited for that long.
+    let answer = session.set_quit_answer_timeout(Duration::from_millis(500));
+    assert_eq!(answer, WAIT_LIMIT / 2);
     let silence = queue_resume::silent_disk::Silence::of(queue.current_path().unwrap());
     let result = session.dispatch(&Command::CloseForQuit {
         queue_incomplete: false,
@@ -786,6 +790,55 @@ fn relaunch_a_quit_before_the_restored_film_loads_keeps_the_queue_and_its_place(
             place(queue_resume::take(dir.path()).unwrap()),
             place(Some(queue))
         );
+    }
+}
+
+/// #1678: Retry on the failure card opens the same row again, and its server is still silent.
+#[test]
+fn relaunch_a_quit_after_retry_of_the_restored_film_keeps_the_queue_and_its_place() {
+    let jump = |index| Command::Playlist {
+        action: PlaylistAction::Jump { index },
+    };
+    // The rows, whether the last one is the film once more, what Retry sends, and what stays.
+    for (rows, twice, retry, stays) in [
+        (6, false, Some(jump(5)), true),
+        (1, false, None, true),
+        (6, true, Some(jump(5)), true),
+        (6, true, Some(jump(0)), false), // the other row of that film
+        (6, false, Some(jump(4)), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = fixture(dir.path());
+        queue.entries.truncate(rows);
+        queue.index = rows - 1;
+        if twice {
+            queue.entries[0] = queue.entries[rows - 1].clone();
+        }
+        queue_resume::save(dir.path(), &queue).unwrap();
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&Command::RestoreQueue {});
+        assert!(wait_for(|| session.snapshot().status == Status::Opening));
+        engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+        assert!(wait_for(|| session.snapshot().status != Status::Opening));
+        let retry = retry.unwrap_or_else(|| Command::Open {
+            source: MediaSource::local(queue.current_path().unwrap()),
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        });
+        let result = session.dispatch(&retry);
+        assert!(
+            matches!(result, DispatchResult::Accepted { .. }),
+            "{retry:?}: {result:?}"
+        );
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        let saved = place(queue_resume::take(dir.path()).unwrap());
+        // A row that has not loaded has no place of its own, and never that of the film.
+        let left = stays.then_some(queue);
+        assert_eq!(saved, place(left), "{retry:?}");
     }
 }
 

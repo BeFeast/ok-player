@@ -1166,16 +1166,29 @@ pub mod silent_disk {
 
 impl Fingerprint {
     /// Whether this is the file of `then`. A drive that is plugged in again can be another device,
-    /// and exFAT and FAT number their files anew each time, so neither number counts.
+    /// and exFAT and FAT number their files anew each time, so neither number counts. They do not
+    /// keep the time of the last change either: Linux then shows the modification time in its place.
     fn is_still(&self, then: &Self) -> bool {
         #[cfg(unix)]
         let same = {
             let changed = |it: &Self| (it.identity.2, it.identity.3);
-            changed(self) == changed(then)
+            changed(self) == changed(then) || self.modified_when_changed()
         };
         #[cfg(windows)]
         let same = self.created == then.created;
         same && self.size == then.size && self.modified == then.modified
+    }
+
+    #[cfg(unix)]
+    fn modified_when_changed(&self) -> bool {
+        let (_, _, seconds, nanoseconds) = self.identity;
+        let since = self.modified.duration_since(SystemTime::UNIX_EPOCH);
+        since.is_ok_and(|modified| {
+            (
+                i64::try_from(modified.as_secs()),
+                i64::from(modified.subsec_nanos()),
+            ) == (Ok(seconds), nanoseconds)
+        })
     }
 
     /// `None` when there is something else than a regular file.
@@ -1616,7 +1629,7 @@ impl WaitingQueue {
 }
 
 /// Whether this error of the current file says that it is not there. Any other one says only that
-/// its disk cannot be asked now, or is not connected, and the document stays for the next launch.
+/// its disk cannot be asked now, or may not be connected, and the document stays for the next launch.
 /// It may ask that disk once more.
 fn says_gone(error: &io::Error, path: &Path) -> bool {
     if cfg!(windows) {
@@ -1628,7 +1641,7 @@ fn says_gone(error: &io::Error, path: &Path) -> bool {
         windows_says_gone(error.raw_os_error(), root)
     } else {
         matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-            && crate::drive::is_there(path)
+            && crate::drive::is_surely_there(path)
     }
 }
 
@@ -2465,6 +2478,8 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_replacement_with_identical_size_and_mtime_is_still_a_different_file() {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::Instant;
         let root = tempfile::tempdir().unwrap();
         let config = root.path();
         let queue = fixture(config);
@@ -2472,16 +2487,23 @@ pub(crate) mod tests {
         let mtime = current.metadata().unwrap().modified().unwrap();
         save(config, &queue).unwrap();
         let replacement = config.join("replacement.flac");
-        fs::write(&replacement, b"replaced").unwrap();
-        File::open(&replacement)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
-        assert_eq!(
-            replacement.metadata().unwrap().len(),
-            current.metadata().unwrap().len()
-        );
-        assert_eq!(replacement.metadata().unwrap().modified().unwrap(), mtime);
+        let changed = |meta: fs::Metadata| (meta.ctime(), meta.ctime_nsec());
+        let before = changed(current.metadata().unwrap());
+        // That time moves on in steps of up to 10 ms.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            fs::write(&replacement, b"replaced").unwrap();
+            let file = File::options().write(true).open(&replacement).unwrap();
+            file.set_modified(mtime).unwrap();
+            if changed(file.metadata().unwrap()) != before {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the clock of the disk stands");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (new, old) = (replacement.metadata().unwrap(), current.metadata().unwrap());
+        assert_eq!(new.len(), old.len());
+        assert_eq!(new.modified().unwrap(), mtime);
         fs::rename(replacement, current).unwrap();
         assert_eq!(take(config).unwrap(), None);
     }
@@ -2941,6 +2963,14 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("profile");
         let queue = fixture(dir.path());
+        // As for a film that was copied with its time.
+        let film = File::options()
+            .write(true)
+            .open(queue.current_path().unwrap());
+        let year = Duration::from_secs(365 * 24 * 3600);
+        film.unwrap()
+            .set_modified(SystemTime::now() - year)
+            .unwrap();
         for (at, same) in [(0, true), (1, true), (2, false), (3, false)] {
             save(&config, &queue).unwrap();
             let path = config.join(STATE);
@@ -2951,6 +2981,27 @@ pub(crate) mod tests {
             fs::write(&path, document.to_string()).unwrap();
             assert_eq!(take(&config).unwrap().is_some(), same, "{at}");
         }
+    }
+
+    /// exFAT on Linux: the time of the last change is the modification time after the drive is
+    /// plugged in again.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_keeps_no_time_of_the_change_holds_the_same_film() {
+        let copied = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 120_000_000);
+        let film = |size, modified, changed: (i64, i64)| Fingerprint {
+            size,
+            modified,
+            identity: (1, 2, changed.0, changed.1),
+        };
+        let then = film(7, copied, (1_750_000_000, 5));
+        let same = |now: Fingerprint| now.is_still(&then);
+        assert!(same(film(7, copied, (1_700_000_000, 120_000_000))));
+        assert!(!same(film(7, copied, (1_700_000_000, 120_000_001))));
+        assert!(!same(film(7, copied, (1_700_000_001, 120_000_000))));
+        assert!(!same(film(8, copied, (1_700_000_000, 120_000_000))));
+        let later = copied + Duration::from_secs(1);
+        assert!(!same(film(7, later, (1_700_000_001, 120_000_000))));
     }
 
     #[test]

@@ -108,6 +108,8 @@ pub(super) struct Relaunch {
     generation: u64,
     // `QUIT_SAVE_TIMEOUT`, unless a test lifted it.
     quit_save_timeout: Duration,
+    // How long of it the disk of the current file has to answer. The rest is for the document.
+    quit_answer_timeout: Duration,
     // Only a successful new open may release a forgotten queue.
     forgotten: bool,
     pub(super) privacy_serial: u64,
@@ -119,6 +121,7 @@ impl Relaunch {
         Self {
             profile: settings.and_then(|s| s.path().parent()).map(Path::to_owned),
             quit_save_timeout: QUIT_SAVE_TIMEOUT,
+            quit_answer_timeout: QUIT_SAVE_TIMEOUT / 2,
             ..Self::default()
         }
     }
@@ -387,8 +390,9 @@ impl State {
 
     /// A step to another row replaces a queue that waits for authorization.
     /// A step in an empty Up Next plays nothing, and one to an unavailable
-    /// row only reports that, so neither replaces it.
-    pub(super) fn step_replaces_queue(&mut self, result: &DispatchResult) {
+    /// row only reports that, so neither replaces it. `from` is the row it left: Retry opens the
+    /// same one again.
+    pub(super) fn step_replaces_queue(&mut self, from: Option<usize>, result: &DispatchResult) {
         let opened = matches!(
             result,
             DispatchResult::Accepted { .. } | DispatchResult::Failed { .. }
@@ -400,8 +404,38 @@ impl State {
         );
         if opened && !unavailable {
             let private = self.history.is_private() || self.playlist.is_guest();
+            let list = self.playlist.list();
+            let again = !private && from.is_some() && list.current_index() == from;
+            let restoring = self.restoring_row().filter(|_| again);
             self.relaunch.replaced(!private);
+            self.relaunch.restoring = restoring;
         }
+    }
+
+    /// The film that came back, while it is the current row, and where it starts.
+    fn restoring_row(&self) -> Option<(PlaylistItem, f64)> {
+        let restoring = self.relaunch.restoring.clone();
+        restoring.filter(|(row, _)| self.playlist.list().current() == Some(row))
+    }
+
+    /// Retry of the film that came back alone in Up Next, which opens it as anything else.
+    pub(super) fn retries_restored(&self, command: &Command) -> Option<(PlaylistItem, f64)> {
+        let Command::Open {
+            source,
+            resume_from: None,
+            ..
+        } = command
+        else {
+            return None;
+        };
+        let private = self.history.is_private() || self.playlist.is_guest();
+        self.restoring_row().filter(|(row, _)| {
+            !private && self.playlist.list().len() == 1 && source.to_item() == *row
+        })
+    }
+
+    pub(super) fn retry_restored(&mut self, restoring: Option<(PlaylistItem, f64)>) {
+        self.relaunch.restoring = restoring;
     }
 
     pub(super) fn begin_relaunch(&mut self, signal: Arc<Signal>) -> DispatchResult {
@@ -1019,15 +1053,20 @@ impl Session {
     #[cfg(any(test, feature = "loopback-fixtures"))]
     #[doc(hidden)]
     pub fn set_quit_save_timeout(&self, timeout: Duration) -> Duration {
-        std::mem::replace(
-            &mut lock(&self.shared.state).relaunch.quit_save_timeout,
-            timeout,
-        )
+        let relaunch = &mut lock(&self.shared.state).relaunch;
+        relaunch.quit_answer_timeout = timeout / 2;
+        std::mem::replace(&mut relaunch.quit_save_timeout, timeout)
+    }
+
+    /// Returns the limit it replaces.
+    #[cfg(test)]
+    pub(super) fn set_quit_answer_timeout(&self, timeout: Duration) -> Duration {
+        let relaunch = &mut lock(&self.shared.state).relaunch;
+        std::mem::replace(&mut relaunch.quit_answer_timeout, timeout)
     }
 
     pub(super) fn close_for_quit(&self, queue_incomplete: bool) -> DispatchResult {
-        // The other half is for writing the document: a disk that says nothing costs no queue.
-        let answer = lock(&self.shared.state).relaunch.quit_save_timeout / 2;
+        let answer = lock(&self.shared.state).relaunch.quit_answer_timeout;
         self.close_preparing(queue_incomplete, move |profile, queue| {
             queue_resume::prepare_within(profile, slot(queue), queue, answer)
         })

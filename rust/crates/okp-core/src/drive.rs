@@ -13,6 +13,13 @@ pub fn is_there(path: &Path) -> bool {
     Places::of_this_system().have_drive_of(path)
 }
 
+/// [`is_there`], and no other drive can have taken its place. Drives are mounted under the names
+/// they carry, and two can carry the same one, such as `/Volumes/NO NAME`.
+#[must_use]
+pub fn is_surely_there(path: &Path) -> bool {
+    Places::of_this_system().surely_have_drive_of(path)
+}
+
 /// What tells a deleted file from one whose drive is away. In doubt a file counts as
 /// offline: a wrong "gone" would cost its history or the saved queue, a wrong "offline" costs nothing.
 struct Places {
@@ -57,6 +64,10 @@ impl Places {
             && !unreadable(path)
             && !behind_link(path)
             && self.folder_was_there(path)
+    }
+
+    fn surely_have_drive_of(&self, path: &Path) -> bool {
+        self.mount_folder(path).is_none() && self.have_drive_of(path)
     }
 
     fn folder_was_there(&self, path: &Path) -> bool {
@@ -206,6 +217,21 @@ mod tests {
         fs::write(dir.join("Volumes/Disk/.DS_Store"), b"x").unwrap();
         assert!(!gone("Volumes/Disk/film.mkv"));
         assert!(!places.have_drive_of(Path::new("film.mkv")));
+    }
+
+    /// `/dev` is a volume of its own on every Unix.
+    #[cfg(unix)]
+    #[test]
+    fn a_mounted_drive_may_be_another_one_of_the_same_name() {
+        let places = |mounts| Places {
+            mounts,
+            own: Vec::new(),
+        };
+        let film = Path::new("/dev/okp-not-there.mkv");
+        let mounted = places(vec![("/".into(), 1)]);
+        assert!(mounted.have_drive_of(film));
+        assert!(!mounted.surely_have_drive_of(film));
+        assert!(places(Vec::new()).surely_have_drive_of(film));
     }
 
     #[cfg(target_os = "linux")]
