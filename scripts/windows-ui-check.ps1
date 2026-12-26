@@ -7416,7 +7416,9 @@ Scenario 'waiting-queue-kept' {
       (Find "$($Films[1])*" 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
       Press (Find 'Play Next' 'MenuItem')
       Find "$([char]0x201C)$($Films[1])$([char]0x201D) plays next*" 'Text' $MainWindow | Out-Null
-      Press (Find 'Return to video*' 'Button' $MainWindow); Start-Sleep -Seconds 1
+      # By the bar, which only shows the video again. Its card is a choice: the queue is an ordinary one after it, and does not
+      # wait once it is closed, as without a session (#1675). See 'queue-after-choice'.
+      Press (Find 'Return to video' 'Button' $MainWindow); Start-Sleep -Seconds 1
       [Desk]::SetForegroundWindow($MainWindow) | Out-Null
       Send-Key 'PageDown'
       Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
@@ -7679,6 +7681,390 @@ Scenario 'closing-sign-in' {
       Assert ($Kept * 3 -le $Closed) "It was left after $Kept of $Closed closings."
     }
   } finally { [IO.File]::WriteAllText($hosts, $was) }
+}
+
+# --- Repeat and Shuffle: what the buttons show, and what plays ---------------------------------------------------
+$Walk = Join-Path $Media 'Eight episodes'
+function Save-Modes { # how both buttons look, on and off, with the queue open
+  $look = { param($Id) [Desk]::Move(200, 200); Start-Sleep -Milliseconds 500; Get-Mark $Id }
+  $script:Marks = @{ Repeat = @(& $look 'RepeatButton'); Shuffle = @(& $look 'ShuffleButton') }
+  foreach ($turn in 1..2) { Press (Find-Id 'RepeatButton' $MainWindow); $Marks.Repeat += & $look 'RepeatButton' }
+  Press (Find-Id 'RepeatButton' $MainWindow)
+  Press (Find-Id 'ShuffleButton' $MainWindow); $Marks.Shuffle += & $look 'ShuffleButton'
+  Press (Find-Id 'ShuffleButton' $MainWindow)
+  Assert ((Get-Difference $Marks.Repeat[0] $Marks.Repeat[1]) -gt 0 -and (Get-Difference $Marks.Repeat[1] $Marks.Repeat[2]) -gt 0 -and
+    (Get-Difference $Marks.Shuffle[0] $Marks.Shuffle[1]) -gt 0) 'The buttons look the same, on and off.'
+}
+function Get-Modes { # 'Repeat off, Shuffle on', from the picture of the buttons
+  if (-not (Test-Modes)) { Open-UpNext | Out-Null } # a queue of one has no list
+  [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+  $at = { param($Id, $Looks) $mark = Get-Mark $Id; (0..($Looks.Count - 1) | Sort-Object { Get-Difference $Looks[$_] $mark })[0] }
+  "Repeat $(('off', 'all', 'one')[(& $at 'RepeatButton' $Marks.Repeat)]), Shuffle $(('off', 'on')[(& $at 'ShuffleButton' $Marks.Shuffle)])"
+}
+function Set-Modes([string]$Wanted) {
+  foreach ($turn in 1..4) {
+    $now = Get-Modes
+    if ($now -eq $Wanted) { return }
+    Press (Find-Id (($now -split ',')[0] -ne ($Wanted -split ',')[0] ? 'RepeatButton' : 'ShuffleButton') $MainWindow)
+    Start-Sleep -Milliseconds 500
+  }
+  throw "The buttons do not come to '$Wanted'."
+}
+function Test-Modes { [bool](Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'RepeatButton' }) }
+function Hide-UpNext { if (Test-Modes) { Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 700 } }
+function Get-Playing([string]$Titles) { # the title over the video, which comes with the controls
+  Get-PlayingTime | Out-Null
+  $names = @(Find-All $Titles 'Text' $MainWindow | ForEach-Object { $_.Current.Name } | Sort-Object -Unique)
+  Assert ($names.Count -eq 1) "What plays is not clear: '$($names -join ', ')'."
+  $names[0]
+}
+# Goes through the queue by Page Down, and says what the player does: 'in order' or 'mixed', and whether it begins anew.
+function Read-Behaviour([string]$Titles, [int]$Count) {
+  Hide-UpNext
+  $seen = @(Get-Playing $Titles); $again = $false
+  foreach ($turn in 1..$Count) {
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'PageDown'
+    Start-Sleep -Milliseconds 2200
+    $now = Get-Playing $Titles
+    if ($now -eq $seen[-1]) { break }
+    if ($now -in $seen) { $again = $true; break }
+    $seen += $now
+  }
+  Write-Line "  it plays: $($seen -join ' / ')$($again ? ", then $now again" : '')"
+  $sorted = ($seen -join '|') -eq (($seen | Sort-Object) -join '|')
+  [pscustomobject]@{ Order = ($sorted ? 'in order' : 'mixed'); Again = $again; Seen = $seen }
+}
+function Assert-Plays([string]$Modes, $Did, [int]$Count) {
+  Assert ($Did.Again -eq ($Modes -match 'Repeat all')) "The button says '$Modes', and the queue $($Did.Again ? 'begins anew' : 'ends')."
+  if ($Count -gt 4) { Assert (($Did.Order -eq 'mixed') -eq ($Modes -match 'Shuffle on')) "The button says '$Modes', and it plays $($Did.Order)." }
+}
+function Start-Walk { # the first of eight files of one folder, played and closed once, so that it leads Home
+  if (-not (Test-Path $Walk)) {
+    New-Item -ItemType Directory -Force $Walk | Out-Null
+    foreach ($n in 1..8) { New-Item -ItemType HardLink (Join-Path $Walk "Lighthouse S01E0$n.mkv") -Target (Get-FilmPath $Films[0]) | Out-Null }
+  }
+  New-Profile
+  Start-Player
+  Set-Size $MainWindow 1280 800
+  Open-InPlayer @((Join-Path $Walk 'Lighthouse S01E01.mkv')) 'Lighthouse S01E01'
+  Step-Forward 2
+  Assert (Open-UpNext) 'Up Next has not opened.'
+  Save-Modes
+}
+function Choose-Card([string]$Name) { # the large card or a small one, whatever its button says
+  Hide-UpNext
+  Open-HomePage
+  $card = Wait-For "the card '$Name'" { Find-All "*$Name*" 'Button' $MainWindow | Where-Object { $_.Current.Name -notlike 'More*' -and $_.Current.AutomationId -ne 'ParkedButton' } | Select-Object -First 1 } 10
+  Write-Line "  the card: '$($card.Current.Name)'"
+  Press $card
+  Start-Sleep -Seconds 4
+}
+
+Scenario 'modes-ordinary' {
+  if (-not $StandIn) { Skip 'Repeat and Shuffle after a click on Home' $NoStandIn; return }
+  foreach ($modes in 'Repeat off, Shuffle off', 'Repeat all, Shuffle off', 'Repeat one, Shuffle on', 'Repeat all, Shuffle on') {
+    foreach ($over in $false, $true) {
+      Step "${modes}: a click on the card of the film$($over ? ' that a song has parked' : '') changes neither them nor Up Next" {
+        Start-Walk
+        Open-HomePage
+        (Find "$($Films[1])*" 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+        Press (Find 'Play Next' 'MenuItem')
+        Press (Find 'Return to video*' 'Button' $MainWindow); Start-Sleep -Seconds 1
+        Set-Modes $modes
+        $rows = (Get-UpNext) -join ' / '
+        Save-Picture "$modes, before$($over ? ' the song' : '')" $MainWindow
+        if ($over) {
+          Hide-UpNext
+          Open-HomePage
+          $music = Open-Other 'Music'
+          (Wait-For 'the album' { Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1 } 30).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+          Press (Find 'Play Slow Water' 'Button' $music)
+          Start-Sleep -Seconds 3
+          Close-Window $music
+        }
+        Choose-Card 'Lighthouse S01E01'
+        $now = Get-Modes; $after = (Get-UpNext) -join ' / '
+        Save-Picture "$modes, after$($over ? ' the song' : '')" $MainWindow
+        Write-Line "  before: $modes | $rows"
+        Write-Line "  after:  $now | $after"
+        Assert ($now -eq $modes) "The buttons say '$now'."
+        Assert ($after -eq $rows) 'Up Next is another one.'
+      }
+    }
+  }
+  Stop-Player
+}
+
+Scenario 'modes-private-folder' {
+  if (-not $StandIn) { Skip 'Repeat and Shuffle of a private session, with a folder' $NoStandIn; return }
+  foreach ($turn in @('Repeat off, Shuffle off', 'Repeat all, Shuffle on'), @('Repeat all, Shuffle on', 'Repeat off, Shuffle off'), @('Repeat off, Shuffle off', 'Repeat one, Shuffle off')) {
+    Step "a folder with '$($turn[0])', and '$($turn[1])' in the session: the buttons say what plays" {
+      Start-Walk
+      Set-Modes $turn[0]
+      Hide-UpNext
+      Close-Media
+      Switch-PrivateTo $true
+      Choose-Card 'Lighthouse S01E01'
+      Set-Modes $turn[1]
+      Hide-UpNext
+      Switch-PrivateTo $false -Playing
+      Write-Line "  after the session: $(Get-Modes)"
+      Choose-Card 'Lighthouse S01E01'
+      $now = Get-Modes
+      Write-Line "  after the click: $now | $((Get-UpNext) -join ' / ')"
+      Save-Picture "after the click, $($turn[1])" $MainWindow
+      Assert-Plays $now (Read-Behaviour 'Lighthouse S01E0*' 8) 8
+      Assert ((Get-Modes) -eq $now) 'The buttons have changed while it played on.'
+    }
+  }
+  Stop-Player
+}
+
+Scenario 'modes-private-waiting' {
+  if (-not $StandIn) { Skip 'Repeat and Shuffle of a private session, with a video that waited' $NoStandIn; return }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  try {
+    foreach ($turn in @('Repeat off, Shuffle off', 'Repeat all, Shuffle on'), @('Repeat all, Shuffle off', 'Repeat off, Shuffle on')) {
+      foreach ($cleared in $false, $true) {
+        Step "a video that waited with '$($turn[0])', and '$($turn[1])'$($cleared ? ' and an empty Up Next' : '') in the session: it plays as before" {
+          Start-InWaitingVideo $server
+          Start-Waiting
+          Assert (Open-UpNext) 'Up Next has not opened.'
+          Save-Modes
+          Set-Modes $turn[0]
+          $rows = (Get-UpNext) -join ' / '
+          Hide-UpNext
+          Stop-Player # a video that is closed by hand does not wait
+          Start-Player
+          Set-Size $MainWindow 1280 800
+          Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+          Switch-PrivateTo $true
+          Start-Waiting
+          Set-Modes $turn[1]
+          if ($cleared) {
+            Press (Find-Id 'QueueFilesButton' $MainWindow); Start-Sleep -Milliseconds 700
+            Press (Find 'Clear queue' 'MenuItem'); Start-Sleep -Milliseconds 700
+          }
+          Save-Picture "in the session, $($turn[1])$($cleared ? ', cleared' : '')" $MainWindow
+          Hide-UpNext
+          Switch-PrivateTo $false -Playing
+          Choose-Card 'uicheck0001'
+          if ($cleared) { # it is alone in front, and the queue comes back once it is closed
+            $now = Get-Modes
+            Write-Line "  after the click: $now"
+            Hide-UpNext
+            Close-Media
+            Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+            Start-Waiting
+          }
+          $now = Get-Modes; $after = (Get-UpNext) -join ' / '
+          Save-Picture "after the click, $($turn[1])$($cleared ? ', cleared' : '')" $MainWindow
+          Write-Line "  before: $($turn[0]) | $rows"
+          Write-Line "  after:  $now | $after"
+          Assert ($now -eq $turn[0]) "The buttons say '$now'."
+          Assert (@($after -split ' / ').Count -eq 2) 'Up Next is another one.'
+          Assert-Plays $now (Read-Behaviour 'The page of uicheck*' 3) 2
+        }
+      }
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
+}
+
+# --- the close of a player that is at work --------------------------------------------------------------------------
+$Clips = Join-Path $env:TEMP 'ui-check-clips'
+$Heavy = Join-Path $Media 'Heavy\A film that takes long.mkv'
+$Busy = [System.Collections.Generic.List[object]]::new()
+function Get-Everything { # where a save, a clip and the audio for Scribe are made
+  @([Environment]::GetFolderPath('MyDocuments'), $Clips, (Join-Path $env:TEMP 'OkPlayer'), (Split-Path $Heavy) | Where-Object { Test-Path $_ } |
+    ForEach-Object { Get-ChildItem $_ -Recurse -Force -File } | Where-Object FullName -notlike '*\OkPlayer\thumbs\*' | ForEach-Object FullName | Sort-Object)
+}
+function Close-AtWork([string]$What, [string[]]$Files) {
+  $made = @(Get-Everything | Where-Object { $_ -notin $Files } | ForEach-Object { Split-Path $_ -Leaf })
+  $tools = @(Get-Process ffmpeg, yt-dlp -ErrorAction Ignore | ForEach-Object Name)
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  [Desk]::PostMessage($MainWindow, 0x10, 0, 0) | Out-Null
+  $ended = $Player.WaitForExit(25000)
+  $took = $watch.Elapsed.TotalSeconds
+  $script:Told = $Player.Id
+  $left = @(Get-Everything | Where-Object { $_ -notin $Files }); $on = @(Get-Process ffmpeg, yt-dlp -ErrorAction Ignore | ForEach-Object Name)
+  Write-Line ("  ${What}: at the close '$($made -join ', ')' and '$($tools -join ', ')'; closed in {0:n2} s; left '$($left -join ', ')' and '$($on -join ', ')'" -f $took)
+  $Busy.Add([pscustomobject]@{ What = $What; Took = $took })
+  Assert $ended 'The player did not end within 25 s.'
+  Assert ($made.Count + $tools.Count -gt 0) 'Nothing was at work at the close.'
+  Assert (-not $left) "Left behind: $($left -join ', ')."
+  Assert (-not $on) "Still at work: $($on -join ', ')."
+  Assert ($Player.ExitCode -eq 0) ('It ended with 0x{0:X8}.' -f $Player.ExitCode)
+  Assert ($took -le 8) ('It took {0:n1} s.' -f $took)
+}
+Scenario 'closing-at-work' {
+  if (-not $StandIn) { Skip 'the close of a player that is at work' $NoStandIn; return }
+  New-Item -ItemType Directory -Force $Clips, (Split-Path $Heavy) | Out-Null
+  & (Join-Path (Split-Path $App) 'ffmpeg.exe') -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=1920x1080:rate=30' -f lavfi -i 'sine=440' -t 120 '-c:v' libx264 -preset ultrafast -crf 40 '-c:a' aac $Heavy
+  if ($LASTEXITCODE) { throw 'The heavy film was not made.' }
+  $address = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)' } | Select-Object -First 1).IPAddress
+  $silent = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Any, 0); $silent.Start() # takes the call, and never says a word
+  $env:OKP_UI_CHECK_YOUTUBE = 'http://127.0.0.1:1'
+  $text = { param($Id) $UIA::FromHandle($MainWindow).FindFirst($Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $Id)) }
+  try {
+    foreach ($turn in 1..3) {
+      Step "$turn, nothing at work" {
+        New-Profile
+        Start-Player @($Heavy)
+        Start-Sleep -Seconds 2
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        [Desk]::PostMessage($MainWindow, 0x10, 0, 0) | Out-Null
+        Assert ($Player.WaitForExit(25000)) 'It did not end.'
+        $Busy.Add([pscustomobject]@{ What = 'nothing at work'; Took = $watch.Elapsed.TotalSeconds })
+        $script:Told = $Player.Id
+      }
+      foreach ($stage in 'the download', 'the chapters') {
+        Step "$turn, Save Video, during $stage" {
+          New-Profile
+          Save-YtDlp 1 300
+          Start-Player
+          $files = Get-Everything
+          Open-ByRightClick (Find 'A walk by the sea*' 'Button' $MainWindow)
+          Press (Find 'Save Video…' 'MenuItem')
+          $dialog = Wait-For 'the dialog of Windows' { [Desk]::WindowsOf($Player.Id) | Where-Object { [Desk]::ClassOf($_) -eq '#32770' } | Select-Object -First 1 } 20
+          Start-Sleep -Seconds 1
+          [Desk]::PostMessage((Find-Id '1' $dialog).Current.NativeWindowHandle, 0xF5, 0, 0) | Out-Null
+          Wait-For $stage { $now = & $text 'StageText'; $now -and $now.Current.Name -match '\d' -and ($now.Current.Name -match 'chapters') -eq ($stage -match 'chapters') } 40 | Out-Null
+          Start-Sleep -Milliseconds 300
+          if ($turn -eq 1) { Save-Picture "Save Video, $stage" $MainWindow }
+          Close-AtWork "Save Video, $stage" $files
+        }
+      }
+      Step "$turn, the export of a clip" {
+        New-Profile
+        Start-Player @($Heavy)
+        Start-Sleep -Seconds 1
+        $files = Get-Everything
+        Open-ByRightClick $UIA::FromHandle($MainWindow)
+        Press (Find 'Export clip/GIF…' 'MenuItem')
+        foreach ($field in @('StartBox', '0:00'), @('EndBox', '2:00')) { (Find-Id $field[0] $MainWindow).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($field[1]) }
+        Press (Find 'Export…' 'Button' $MainWindow)
+        Wait-For 'the dialog of Windows' { [Desk]::WindowsOf($Player.Id) | Where-Object { [Desk]::ClassOf($_) -eq '#32770' } | Select-Object -First 1 } 20 | Out-Null
+        Set-Clipboard (Join-Path $Clips "clip $turn.mp4")
+        Start-Sleep -Seconds 2
+        Send-Key 'Ctrl+A'; Send-Key 'Ctrl+V'; Start-Sleep -Milliseconds 300; Send-Key 'Enter'
+        Wait-For 'the export' { (Get-ChildItem $Clips -Force -Filter '*.partial.*') -and (Get-Process ffmpeg -ErrorAction Ignore) } 20 | Out-Null
+        Start-Sleep -Seconds 1
+        if ($turn -eq 1) { Save-Picture 'the export of a clip' $MainWindow }
+        Close-AtWork 'a clip' $files
+      }
+      foreach ($stage in 'the extraction', 'the upload') {
+        Step "$turn, Send to Scribe, during $stage" {
+          New-Profile
+          @{ server = "https://${address}:$($silent.LocalEndpoint.Port)"; ip = '' } | ConvertTo-Json | Set-Content (Join-Path $Profiles 'scribe-lan.json')
+          Start-Player @(Get-FilmPath $Films[0])
+          Start-Sleep -Seconds 1
+          $files = Get-Everything
+          Open-ByRightClick $UIA::FromHandle($MainWindow)
+          Press (Find 'Send to Scribe…' 'MenuItem')
+          $window = Wait-Window 'Send to Scribe'
+          Press (Find 'Send' 'Button' $window)
+          if ($stage -like '*extraction') { Wait-For 'the extraction' { (Get-Process ffmpeg -ErrorAction Ignore) -and (Get-ChildItem (Join-Path $env:TEMP 'OkPlayer\scribe') -ErrorAction Ignore) } 15 | Out-Null }
+          else { Find 'Sending the audio*' 'Text' $window -Seconds 40 | Out-Null; Start-Sleep -Milliseconds 700 }
+          if ($turn -eq 1 -and $stage -like '*upload') { Save-Picture "Send to Scribe, $stage" $window }
+          Close-AtWork "Scribe, $stage" $files
+        }
+      }
+    }
+    foreach ($group in $Busy | Group-Object What) { Write-Line ("CLOSE $($group.Name): $(@($group.Group | ForEach-Object { '{0:n2}' -f $_.Took }) -join ', ') s") }
+  } finally { $silent.Stop(); $env:OKP_UI_CHECK_YOUTUBE = $null; Remove-Item $Heavy -ErrorAction Ignore }
+}
+
+# --- the words after Remove for files that are missing ----------------------------------------------------------------
+Scenario 'missing-words' {
+  $away = Join-Path $Media 'Films\Moved Away.mkv'
+  try {
+    foreach ($look in $Looks) {
+      $where = Get-LookName $look
+      foreach ($back in $true, $false) {
+        Step "${where}: $($back ? 'the file is back while the question is open' : 'the file is removed from History')" {
+          Set-TextSize $look.Size
+          if (Test-Path $away) { Remove-Item $away }
+          New-Profile -Theme $look.Theme
+          Start-Player
+          Set-Size $MainWindow $look.Width $look.Height
+          Close-Notice
+          Press (Find 'History' 'Button' $MainWindow)
+          Press (Find 'Show missing 1' 'Button' $MainWindow)
+          Press (Find 'Show as list' 'Button' $MainWindow)
+          Press (Find-Id 'RemoveMissingButton' $MainWindow)
+          Find 'Remove 1 missing file from history?' '' $MainWindow | Out-Null
+          if (-not $back) { Save-Picture "$where, the question" $MainWindow }
+          if ($back) { Copy-Item (Get-FilmPath $Films[0]) $away }
+          $words = $back ? 'Nothing removed: the files may still be there' : 'Missing files removed from history'
+          Press (Find 'Remove' 'Button' $MainWindow)
+          $said = Find $words 'Text' $MainWindow -Seconds 6
+          $box = $said.Current.BoundingRectangle
+          Save-Picture "$where, $($back ? 'the file is back' : 'removed')" $MainWindow
+          $frame = [Desk]::FrameOf($MainWindow)
+          Write-Line "  the words at $box in $($frame.Left),$($frame.Top) to $($frame.Right),$($frame.Bottom)"
+          Assert ($box.Left -ge $frame.Left + 16 -and $box.Right -le $frame.Right - 16 -and $box.Height -gt 10) "The words do not fit: $box."
+          Start-Sleep -Seconds 2
+          Assert ((Read-History).ContainsKey($away) -eq $back) "Its entry is $($back ? 'gone' : 'still there')."
+        }
+      }
+    }
+  } finally { Stop-Player; Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; if (Test-Path $away) { Remove-Item $away } }
+}
+
+# After a private session: the way back to the video, and what is there once the film that was added has gone.
+Scenario 'queue-after-choice' {
+  if (-not $StandIn) { Skip 'the queue after the video is chosen' $NoStandIn; return }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  $kept = Join-Path $env:RUNNER_TEMP 'kept.mkv'
+  Copy-Item (Get-FilmPath $Films[1]) $kept -Force
+  $script:Ends = @{}
+  try {
+    foreach ($end in 'closed', 'in the Trash') {
+      foreach ($way in 'no session', 'the card', 'the bar') {
+        Step "${way}, and the film that was added is $end" {
+          Start-InWaitingVideo $server
+          if ($way -ne 'no session') { Switch-PrivateTo $true }
+          Start-Waiting
+          if ($way -ne 'no session') { Switch-PrivateTo $false -Playing }
+          Get-PlayingTime | Out-Null
+          Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+          (Find "$($Films[1])*" 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+          Press (Find 'Play Next' 'MenuItem')
+          Start-Sleep -Seconds 1
+          $all = @(Find-All 'Return to video*' 'Button' $MainWindow | ForEach-Object { $_.Current.Name })
+          Write-Line "  the ways back: '$($all -join "', '")'"
+          Press ($way -eq 'the card' ? (Find 'Return to video, *' 'Button' $MainWindow) : (Find 'Return to video' 'Button' $MainWindow))
+          Start-Sleep -Seconds 1
+          [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+          Send-Key 'PageDown'
+          Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+          Start-Sleep -Seconds 2
+          if ($end -eq 'closed') { Close-Media } else {
+            Get-PlayingTime | Out-Null
+            Press (Find 'Home' 'Button' $MainWindow)
+            Press (Find 'History' 'Button' $MainWindow)
+            Press (Find "More, $($Films[1])" 'Button' $MainWindow)
+            Press (Find 'Move to Trash…' 'MenuItem')
+            Press (Find 'Move to Trash' 'Button' $MainWindow)
+            Find 'Moved to Trash*' 'Text' $MainWindow | Out-Null
+            Press (Find 'Home' 'Button' $MainWindow)
+          }
+          Start-Sleep -Seconds 2
+          $waits = Test-Shown 'You stopped in a YouTube video' 'Text' $MainWindow
+          $what = $waits ? "waits: $((Get-Waiting).Rows)" : 'nothing waits'
+          Save-Picture "$way, $end" $MainWindow
+          Write-Line "  ${way}, ${end}: $what"
+          $Ends["$way, $end"] = $what
+          if ($way -eq 'the bar') { Assert $waits 'The queue from before the session is gone, and the viewer has not chosen the video.' }
+          if ($way -eq 'the card') { Assert ($what -eq $Ends["no session, $end"]) 'A video that was chosen ends otherwise than one without a session.' }
+        }
+        if (-not (Test-Path (Get-FilmPath $Films[1]))) { Copy-Item $kept (Get-FilmPath $Films[1]) }
+      }
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null; Copy-Item $kept (Get-FilmPath $Films[1]) -Force }
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return } # the update check takes the functions alone
