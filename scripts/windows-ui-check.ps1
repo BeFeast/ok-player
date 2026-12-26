@@ -777,9 +777,9 @@ public sealed class FakeServer : IDisposable
         lock (Rules) Rules.Add(new Rule { Pattern = pattern, Inside = inside, Status = status, Type = "application/json", Body = Encoding.UTF8.GetBytes(body) });
     }
     /// <summary>From now on this is refused, whatever was said of it before.</summary>
-    public void Refuse(string pattern)
+    public void Refuse(string pattern, int status = 403)
     {
-        lock (Rules) Rules.Insert(0, new Rule { Pattern = pattern, Status = 403, Type = "application/json", Body = Encoding.UTF8.GetBytes("{}") });
+        lock (Rules) Rules.Insert(0, new Rule { Pattern = pattern, Status = status, Type = "application/json", Body = Encoding.UTF8.GetBytes("{}") });
     }
     /// <summary>The last <see cref="Refuse"/> is over.</summary>
     public void Allow() { lock (Rules) Rules.RemoveAt(0); }
@@ -961,7 +961,7 @@ function New-JellyfinServer([switch]$Playable, [switch]$Refusing) {
   $views = @((& $view 1 'Films' 'movies'), (& $view 2 'Records' 'music'), (& $view 3 'Empty shelf' 'music'))
   if ($Refusing) {
     $views += & $view 4 'Closed shelf' 'movies'
-    $server.Json("^GET /Items\?.*parentId=$(& $id 4)\b", '{}', 403)
+    $server.Json("^GET /Items\?.*parentId=$(& $id 4)\b", '"Ada is not permitted to access Library Closed shelf."', 401) # as a real server says it
     $saved = @()
     foreach ($n in 301..303) {
       $file = Get-ChildItem (Join-Path $Media 'Music\Evening Tide') -Filter "0$($n - 300) *.mp3"
@@ -986,6 +986,7 @@ function New-JellyfinServer([switch]$Playable, [switch]$Refusing) {
   )
   $user = '"User":{"Name":"Ada","Id":"' + (& $id 9) + '"}'
   $server.Json('^POST /Users/AuthenticateByName', "{$user,`"AccessToken`":`"token`",`"ServerId`":`"$(& $id 8)`"}")
+  $server.Json('^GET /Users/Me\b', ('{"Id":"' + (& $id 9) + '","Name":"Ada"}')) # asked when a library is refused: the account itself is let in
   $server.Json('^GET /System/Info/Public', "{`"Id`":`"$(& $id 8)`",`"ServerName`":`"Shelf`",`"Version`":`"10.11.0`"}")
   $server.Json('^GET /UserViews', (& $page $views))
   $server.Json('^GET /UserItems/Resume', (& $page $films))
@@ -5916,7 +5917,7 @@ Scenario 'jellyfin-refused-own' {
           }
           [Desk]::SetForegroundWindow($window) | Out-Null
           foreach ($press in 1..2) { Press (Find 'Back' 'Button' $window); Start-Sleep -Milliseconds 500 }
-          $server.Refuse("^GET /Items\?.*parentId=$(Get-Item32 2)\b")
+          $server.Refuse("^GET /Items\?.*parentId=$(Get-Item32 2)\b", 401)
           Open-Row 'Records' $window
           $watch = [Diagnostics.Stopwatch]::StartNew()
           try { Find 'Your Jellyfin account cannot open this album any more' 'Text' $MainWindow -Seconds 6 | Out-Null }
@@ -5979,7 +5980,7 @@ function Open-HomePage {
 function Refuse-Album($Server) {
   [Desk]::SetForegroundWindow($JellyfinBrowser) | Out-Null
   foreach ($press in 1..2) { Press (Find 'Back' 'Button' $JellyfinBrowser); Start-Sleep -Milliseconds 500 }
-  $Server.Refuse("^GET /Items\?.*parentId=$(Get-Item32 2)\b")
+  $Server.Refuse("^GET /Items\?.*parentId=$(Get-Item32 2)\b", 401)
   Open-Row 'Records' $JellyfinBrowser
   Find $Refused 'Text' $JellyfinBrowser | Out-Null
   Start-Sleep -Seconds 1
