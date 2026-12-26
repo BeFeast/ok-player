@@ -379,16 +379,9 @@ impl Libraries {
         self.folders.contains_key(folder)
     }
 
-    fn close(&mut self, root: Uuid, parent: Uuid) -> HashSet<(Uuid, Uuid)> {
-        self.inside.remove(&(root, parent));
-        if root != parent {
-            // Listed again by one of them, it is open through that one only.
-            let folders = self.inside.iter_mut().filter(|(key, _)| key.0 == root);
-            let listings = folders.flat_map(|(_, listings)| listings.values_mut());
-            listings.for_each(|listed| listed.remove(parent));
-        }
-        let mut open = HashSet::from([root]);
-        let mut next = vec![root];
+    fn reachable(&self, root: Uuid, start: Uuid) -> HashSet<Uuid> {
+        let mut open = HashSet::from([start]);
+        let mut next = vec![start];
         while let Some(folder) = next.pop() {
             let listings = self.inside.get(&(root, folder)).into_iter().flatten();
             for child in listings.flat_map(|(_, listed)| listed.folders()) {
@@ -397,9 +390,26 @@ impl Libraries {
                 }
             }
         }
+        open
+    }
+
+    fn close(&mut self, root: Uuid, parent: Uuid) -> HashSet<(Uuid, Uuid)> {
+        // A reread can omit an open folder. Only a refusal of its whole library
+        // can revoke that grant when there is no longer a path to it.
+        let branch = (parent != root).then(|| self.reachable(root, parent));
+        self.inside.remove(&(root, parent));
+        if root != parent {
+            // Listed again by one of them, it is open through that one only.
+            let folders = self.inside.iter_mut().filter(|(key, _)| key.0 == root);
+            let listings = folders.flat_map(|(_, listings)| listings.values_mut());
+            listings.for_each(|listed| listed.remove(parent));
+        }
+        let open = self.reachable(root, root);
         let mut closed = HashSet::from([(root, parent)]);
         self.folders.retain(|&(library, folder), _| {
-            let stays = library != root || open.contains(&folder);
+            let stays = library != root
+                || open.contains(&folder)
+                || branch.as_ref().is_some_and(|ids| !ids.contains(&folder));
             if !stays {
                 closed.insert((library, folder));
             }

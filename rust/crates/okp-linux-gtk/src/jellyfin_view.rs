@@ -76,6 +76,8 @@ pub(crate) fn backdrop_key(id: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RemoteMusicAlbum {
+    /// Other libraries that listed this album on the Music page.
+    other_roots: Vec<String>,
     pub(crate) root_id: String,
     pub(crate) id: String,
     pub(crate) title: String,
@@ -1303,17 +1305,20 @@ impl LibrarySurface {
             {
                 let mut model = me.model.borrow_mut();
                 for entry in entries {
-                    if model.music_albums.len() >= MUSIC_ALBUM_PAGE_LIMIT {
-                        reached_limit = true;
-                        break;
-                    }
                     if entry["kind"] != "MusicAlbum" {
                         continue;
                     }
                     let Some(id) = entry["id"].as_str() else {
                         continue;
                     };
-                    if model.music_albums.iter().any(|a| a.id == id) {
+                    if let Some(album) = model.music_albums.iter_mut().find(|a| a.id == id) {
+                        if album.root_id != root_id && !album.other_roots.contains(&root_id) {
+                            album.other_roots.push(root_id.clone());
+                        }
+                        continue;
+                    }
+                    if model.music_albums.len() >= MUSIC_ALBUM_PAGE_LIMIT {
+                        reached_limit = true;
                         continue;
                     }
                     let artist = entry["artists"]
@@ -1342,6 +1347,7 @@ impl LibrarySurface {
                         art_ids.push(id.to_owned());
                     }
                     model.music_albums.push(RemoteMusicAlbum {
+                        other_roots: Vec::new(),
                         root_id: root_id.clone(),
                         id: id.to_owned(),
                         title: entry_title(&entry).to_owned(),
@@ -2636,10 +2642,19 @@ impl LibrarySurface {
                 entries.retain(|row| !row["id"].as_str().is_some_and(|id| gone(root, id)));
                 page_changed |= entries.len() != before;
             }
-            let albums = model.music_albums.len();
-            model
-                .music_albums
-                .retain(|album| !gone(&album.root_id, &album.id));
+            let mut albums_changed = false;
+            model.music_albums.retain_mut(|album| {
+                album.other_roots.retain(|root| !gone(root, &album.id));
+                if !gone(&album.root_id, &album.id) {
+                    return true;
+                }
+                albums_changed = true;
+                let Some(root) = album.other_roots.pop() else {
+                    return false;
+                };
+                album.root_id = root;
+                true
+            });
             if films {
                 model.shelves.movies.clear();
             }
@@ -2658,11 +2673,7 @@ impl LibrarySurface {
                     self.albums_did_not_come(id.to_owned());
                 }
             }
-            (
-                !left.is_empty(),
-                page_changed,
-                model.music_albums.len() != albums,
-            )
+            (!left.is_empty(), page_changed, albums_changed)
         };
         if left_page {
             self.epoch.set(self.epoch.get() + 1);

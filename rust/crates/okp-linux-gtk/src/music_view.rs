@@ -943,7 +943,16 @@ impl MusicSurface {
         let before = self.remote_albums.replace(albums);
         {
             // The client plays only what it has listed since a library was refused.
-            let known = |id: &String| before.iter().any(|album| album.id == *id);
+            // Track grants belong to a library, even when another one lists the same album.
+            let current = self.remote_albums.borrow();
+            let known = |id: &String| {
+                let previous = before.iter().find(|album| album.id == *id);
+                previous.is_some_and(|old| {
+                    current
+                        .iter()
+                        .any(|a| a.id == *id && a.root_id == old.root_id)
+                })
+            };
             self.remote_tracks.borrow_mut().retain(|id, _| known(id));
             self.remote_tracks_failed
                 .borrow_mut()
