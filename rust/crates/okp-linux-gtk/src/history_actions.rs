@@ -1400,6 +1400,29 @@ pub(crate) mod tests {
         });
     }
 
+    /// #1664: unlike that film, a folder is read and not looked for.
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn close_in_an_empty_player_gives_up_a_folder_that_is_being_read() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let state = player_with(root.path(), &PlaylistItem::Local(FILM.into()));
+            let films = root.path().join("films");
+            fs::create_dir(&films).unwrap();
+            fs::write(films.join("film.mkv"), b"fixture").unwrap();
+            assert!(!has_loaded_media(&state));
+            assert!(crate::load_selected_local_paths(&state, vec![films]));
+            assert!(state.borrow().playlist.is_opening());
+            assert!(state.borrow().playlist.looks_for().is_none());
+            let toast = StatusToast::new();
+            assert!(crate::playback::close_current_media(&state, &toast));
+            assert_eq!(toast.label.text(), "No longer waiting for the disk");
+            crate::playlist_ops::settle_playlist(&state);
+            assert_eq!(playing(&state), "");
+            assert!(!crate::playback::close_current_media(&state, &toast));
+        });
+    }
+
     #[test]
     fn a_film_clicked_in_a_private_session_stays_private_when_it_opens_after_it() {
         let private = |state: &Rc<RefCell<PlayerState>>, on: bool| {
