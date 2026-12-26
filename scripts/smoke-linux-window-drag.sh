@@ -307,29 +307,27 @@ if [[ "${1:-}" == "--inner" ]]; then
     exit 1
   }
 
-  # What Escape did, 1 or 0: whether the window is back where the drag began, and whether the
-  # player went to Home. Measured only: neither fails the check.
+  # Under xfwm4 the window manager has the keys while it moves the window: Escape puts the window
+  # back where the drag began, and the player never hears it, so the film stays in front.
   if moved_from "$window_id" "$from_x" "$from_y"; then
-    measured escape_returned_window 0
-  else
-    measured escape_returned_window 1
+    echo "Escape did not put the window back" >&2
+    tell_drag "$window_id" "$from_x" "$from_y" "$OUT_DIR/playback-app.log"
+    exit 1
+  fi
+  if home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from"; then
+    echo "Escape that cancelled a drag also took the viewer to Home" >&2
+    exit 1
   fi
 
-  # A fresh drag must still work after cancellation. Escape can reach the player as well, which
-  # then goes from the video to Home; "Return to video" is the first button of its lead. The page
-  # may still settle, so its place is read again for each click.
-  for _ in $(seq 1 60); do
-    home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" && break
-    sleep 0.25
-  done
+  # Escape with no drag under way is the player's own: from the video to Home. "Return to video" is
+  # the first button of its lead, and a fresh drag must work after it. The page may still settle,
+  # so its place is read again for each click.
+  xdotool key Escape
+  wait_until "Escape with no drag opens Home" "$OUT_DIR/playback-app.log" \
+    home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from"
+  wait_until "Home shows its buttons" "$OUT_DIR/playback-app.log" \
+    home_buttons_are_published "$OUT_DIR/playback-app.log"
   returns=0
-  if ! home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from"; then
-    measured escape_opened_home 0
-  else
-    measured escape_opened_home 1
-    wait_until "Home shows its buttons" "$OUT_DIR/playback-app.log" \
-      home_buttons_are_published "$OUT_DIR/playback-app.log"
-  fi
   for _ in 1 2 3; do
     home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" || break
     read -r actions_x actions_y _ actions_h < <(part idle-actions-0 "$OUT_DIR/playback-app.log")
@@ -413,6 +411,9 @@ if [[ "${1:-}" == "--inner" ]]; then
     'video_surface_drag_handoff=observed' \
     'compositor_cancel_survival=pass' \
     'compositor_cancel_drag_handoff=observed' \
+    'compositor_cancel_window_returned=observed' \
+    'compositor_cancel_kept_the_film=observed' \
+    'plain_escape_opened_home=observed' \
     'post_cancel_drag=pass' \
     'post_cancel_drag_handoff=observed' \
     'fresh_drag_begin_boundaries=observed' \
