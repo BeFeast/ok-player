@@ -7681,6 +7681,8 @@ Scenario 'closing-sign-in' {
   } finally { [IO.File]::WriteAllText($hosts, $was) }
 }
 
+if ($MyInvocation.InvocationName -eq '.') { return } # the update check takes the functions alone
+
 $counts = $Journal | Group-Object Result -NoElement | ForEach-Object { "$($_.Count) $($_.Name)" }
 Write-Line "Steps: $($counts -join ', ')"
 ConvertTo-Json @($Journal) | Set-Content (Join-Path $Out 'journal.json')

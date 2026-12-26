@@ -174,7 +174,7 @@ jobs:
       - name: Walk the windows
         timeout-minutes: 12
         shell: pwsh
-        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check -MaySkip 'stand-in', 'google', 'engine' -Only ${{ matrix.part.scenarios }}-GoogleSignIn:$${{ inputs.google-sign-in == true }} -Dumps "$env:RUNNER_TEMP/ui-check-dumps"
+        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check -MaySkip 'stand-in', 'google', 'engine' -Only ${{ matrix.part.scenarios }} -GoogleSignIn:$${{ inputs.google-sign-in == true }} -Dumps "$env:RUNNER_TEMP/ui-check-dumps"
 
       - name: Read the dump of a crash
         if: always()
