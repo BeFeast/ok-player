@@ -331,8 +331,11 @@ fn a_shell_hands_its_jellyfin_client_to_a_session_that_already_restored_the_queu
         "Id": "000000000000000000000000000000a1", "Name": "Feature", "Type": "Movie",
         "MediaSources": [{"Id": "cut-a", "Protocol": "File", "Container": "mkv",
                           "SupportsDirectPlay": true, "Size": 1024}]}]});
-    let (server, worker) =
-        jellyfin_server(vec![sign_in.clone(), items.clone(), sign_in.clone(), items]);
+    // Both the preparation of the list and its restoration ask what the account may open.
+    let account = json!({"Id": "00000000000000000000000000000001",
+                         "Policy": {"EnableAllFolders": true}});
+    let one_sign_in = [sign_in, items, account];
+    let (server, worker) = jellyfin_server([one_sign_in.clone(), one_sign_in].concat());
     let config = headless_config(root.path());
 
     let (client, profile) = signed_in(&server, &viewing);

@@ -9841,14 +9841,17 @@ impl State {
                 {
                     self.playlist.end_of_file();
                 }
-                if let Some(message) = error {
+                if let Some(mut message) = error {
                     if let Some(source) = self.machine.machine().snapshot().source.clone() {
-                        let diagnostic = status::diagnose_end(reason, &diagnostic_messages)
-                            .unwrap_or_else(|| {
-                                okp_core::playback_failure::PlaybackFailureDiagnostic::application(
-                                    message.clone(),
-                                )
-                            });
+                        let diagnostic = if let PlaylistItem::Url(url) = &source
+                            && let Some(refusal) = okp_core::jellyfin::saved_open_failure(url)
+                        {
+                            message.clone_from(&refusal.message);
+                            refusal
+                        } else {
+                            status::diagnose_end(reason, &diagnostic_messages)
+                                .unwrap_or_else(|| okp_core::playback_failure::PlaybackFailureDiagnostic::application(message.clone()))
+                        };
                         self.status.failed(&source, &diagnostic);
                     }
                     self.machine.apply_event(PlayerEvent::Error(PlayerError {

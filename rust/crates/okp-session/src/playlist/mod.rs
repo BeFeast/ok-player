@@ -1748,6 +1748,7 @@ impl SessionPlaylist {
         self.automatic_open
             && self.list.current() == Some(ended)
             && unavailable_reason(ended).is_some()
+            && !matches!(ended, PlaylistItem::Url(url) if okp_core::jellyfin::saved_account_closed(url))
     }
 
     /// The current item reached its end of file. [`Self::poll`] decides what

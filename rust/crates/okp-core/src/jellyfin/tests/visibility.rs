@@ -388,3 +388,131 @@ fn parallel_checks_are_bounded_and_cached_per_id() {
     policy.prepare(server, &rows[..72]).unwrap();
     assert_eq!(calls.join().unwrap().len(), 74);
 }
+
+#[test]
+fn guard_1667_movies_retry_absent_ancestry() {
+    reopened("movies");
+}
+
+#[test]
+fn guard_1667_history_retries_absent_ancestry() {
+    reopened("history");
+}
+
+#[test]
+fn guard_1667_title_retries_absent_ancestry() {
+    reopened("play");
+}
+
+fn reopened(action: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let login_data = json!({"User":{"Name":"Viewer","Id":Uuid::from_u128(9)},
+        "ServerId":Uuid::from_u128(50),"AccessToken":"private-token"});
+    let mut row = film(1);
+    row["UserData"] = json!({"LastPlayedDate":"2026-01-01T00:00:00Z"});
+    let replies = [
+        body(&login_data.to_string()),
+        page(vec![root(800)]),
+        page(vec![row.clone()]),
+        (404, vec![]),
+        page(vec![row.clone()]),
+        ancestry(vec![root(800)]),
+    ];
+    let mut replies: Vec<_> = replies
+        .into_iter()
+        .map(|(status, body)| (status, body, ""))
+        .collect();
+    if action == "play" {
+        replies.extend([(200, playback_info("cut"), ""), (206, vec![1], PROBE)]);
+    }
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = scope(false);
+    settings["viewing"] = json!({"directory":dir.path()});
+    request(&mut client, settings);
+    let ask = match action {
+        "play" => json!({"action":"play","lookup":true,"id":row["Id"]}),
+        "movies" => json!({"action":"movies","browse":true}),
+        _ => json!({"action":"history"}),
+    };
+    let first = request(&mut client, ask.clone());
+    let second = request(&mut client, ask);
+    if action == "play" {
+        assert!(first["error"].is_string(), "{first}");
+        assert!(second["stream"].is_string(), "{second}");
+    } else {
+        assert_eq!(first["items"], json!([]), "{first}");
+        assert_eq!(second["items"][0]["title"], "Film 1", "{second}");
+    }
+    assert_eq!(
+        calls
+            .join()
+            .unwrap()
+            .iter()
+            .filter(|r| r.line.contains("/Ancestors"))
+            .count(),
+        2
+    );
+}
+
+/// Every answer comes in time, and all of them together would take too long.
+#[test]
+fn a_long_list_is_confirmed_in_parts() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const TITLES: usize = 80;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (asked, over) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (count, end) = (Arc::clone(&asked), Arc::clone(&over));
+    let host = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if end.load(Ordering::SeqCst) {
+                break;
+            }
+            let (mut stream, count) = (stream.unwrap(), Arc::clone(&count));
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let line = lines.next().unwrap_or_default();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                let path = line.split(' ').nth(1).unwrap_or_default();
+                let reply = if path == "/Users/Me" {
+                    json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false}})
+                } else {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(100));
+                    json!({"Id":path.trim_start_matches("/Items/")})
+                };
+                let reply = reply.to_string();
+                let size = reply.len();
+                // Whoever asked may have given up.
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{reply}"
+                );
+            });
+        }
+    });
+    let mut server = Server::new(&format!("http://{address}")).unwrap();
+    server.patience = Duration::from_secs(1);
+    let policy = Visibility::default();
+    let confirm = || {
+        let before = asked.load(Ordering::SeqCst);
+        let titles = (1..=TITLES as u128).map(Uuid::from_u128);
+        let missing = policy.confirm_titles(&server, titles).unwrap();
+        assert!(missing.is_empty(), "what was not asked in time is shown");
+        asked.load(Ordering::SeqCst) - before
+    };
+    assert!(confirm() < TITLES);
+    assert!(
+        (0..60).any(|_| confirm() == 0),
+        "what was answered is not asked again"
+    );
+    over.store(true, Ordering::SeqCst);
+    drop(TcpStream::connect(address));
+    host.join().unwrap();
+}

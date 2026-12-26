@@ -64,7 +64,7 @@ extension TVSession {
         state.item = presentation.item.video?.id
         if playback.phase == .failed {
             state.status = .error
-            state.message = (playback.failureStage ?? .player).message
+            state.message = streamRefusal ?? (playback.failureStage ?? .player).message
             return state
         }
         // A pause to load more later on is still playing.

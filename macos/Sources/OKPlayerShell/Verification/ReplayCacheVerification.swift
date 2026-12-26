@@ -60,8 +60,9 @@ extension VerifyRun {
             }
             try await wait("replay cache stored disposable online item", timeout: 10) {
                 guard let view = queryReplayCache() else { return false }
+                // The clip is short. Once it has ended nothing is active, and the copy is there.
                 return view.entryCount == 1 && view.usedBytes > 0
-                    && view.activeSourceState == .cachedReady
+                    && (view.activeSourceState == .cachedReady || self.snapshot.source == nil)
             }
             // Add a local file to Up Next so the scenario has a known queue and history entry.
             _ = app.client?.dispatch(.playlist(action: .queue(

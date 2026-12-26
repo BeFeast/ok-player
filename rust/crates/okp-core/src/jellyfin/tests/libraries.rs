@@ -1553,3 +1553,86 @@ fn shows_beside_a_library_that_hangs(patience: std::time::Duration) -> usize {
     }
     found.found.len()
 }
+
+#[test]
+fn narrow_1667_only_the_requested_library_is_closed() {
+    let login_reply = json!({"User":{"Name":"Ada","Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false,"EnabledFolders":[Uuid::from_u128(3)]}},"AccessToken":"private-token"});
+    let (address, calls) = serve(vec![
+        body(&login_reply.to_string()),
+        page(vec![
+            root(1, "First", "movies"),
+            root(2, "Second", "movies"),
+            root(3, "Third", "movies"),
+        ]),
+        refusal(),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let reply = children(&mut client, 1, 1, 0);
+    let closed = reply["closed"].as_array().unwrap();
+    assert_eq!(closed.len(), 1);
+    assert!(
+        closed
+            .iter()
+            .any(|folder| folder["root"] == format!("{:032x}", 1))
+    );
+    calls.join().unwrap();
+}
+
+#[test]
+fn review_1667_closed_ancestry_is_checked_again_after_reopening() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Films", "movies")]),
+        page(vec![node(8, "Film", "Movie")]),
+        (404, vec![]),
+        page(vec![node(8, "Film", "Movie")]),
+        body(&json!([root(1, "Films", "movies")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let browse = json!({"action":"recent","browse":true});
+    assert_eq!(request(&mut client, browse.clone())["items"], json!([]));
+    assert_eq!(request(&mut client, browse)["items"][0]["title"], "Film");
+    calls.join().unwrap();
+}
+
+#[test]
+fn review_1667_history_does_not_withdraw_a_folder_entry() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Films", "movies")]),
+        page(vec![child(1, 2, "Clip", "Movie")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let page = children(&mut client, 1, 1, 0);
+    let id = page["entries"][0]["video"]["id"].as_str().unwrap();
+    client.catalogue.withdraw_title(id);
+    assert_eq!(client.catalogue.title(id).unwrap(), "Clip");
+    calls.join().unwrap();
+}
+
+#[test]
+fn review_1667_no_tv_source_is_not_a_policy_refusal() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Films", "movies")]),
+        page(vec![child(1, 2, "Clip", "Movie")]),
+        body(r#"{"MediaSources":[]}"#),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    children(&mut client, 1, 1, 0);
+    let reply = request(
+        &mut client,
+        json!({"action":"tvplay","id":format!("{:032x}",2)}),
+    );
+    assert_eq!(reply["error"], Failure::NoDirectPlay.message(), "{reply}");
+    assert!(reply["policyRefusal"].is_null());
+    calls.join().unwrap();
+}

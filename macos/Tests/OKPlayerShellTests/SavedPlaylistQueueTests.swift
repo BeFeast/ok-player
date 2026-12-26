@@ -68,6 +68,26 @@ final class SavedPlaylistQueueTests: XCTestCase {
     }
 
     @MainActor
+    func testSavedPlaylistShowsTheAccountRefusal() async throws {
+        let reason = "Outside the allowed hours."
+        let library = JellyfinLibrary { [profile] request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(viewing: true, playlistProfile: profile))
+            case "prepareplaylist": reply(JellyfinReply(error: reason, policyRefusal: true))
+            default: break
+            }
+        }
+        library.connect(password: "fixture")
+        do {
+            _ = try await library.playlistRequest(["action": "prepareplaylist"])
+            XCTFail("The account is outside its hours")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, reason)
+        }
+    }
+
+    @MainActor
     func testTitleOfAnotherProfileRefusesTheSaveWithItsReason() async throws {
         let library = JellyfinLibrary { [profile] request, reply in
             switch request["action"] as? String {

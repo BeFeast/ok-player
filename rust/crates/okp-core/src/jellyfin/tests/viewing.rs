@@ -893,6 +893,7 @@ fn home_saves_an_early_pause_before_the_periodic_checkpoint() {
         (206, vec![0], PROBE),
         (200, br#"{"Items":[]}"#.to_vec(), ""),
         (200, rows, ""),
+        all_folders(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &url);
@@ -1056,6 +1057,16 @@ fn a_film_with_several_editions_seen_to_the_end_here_has_no_place_on_home() {
     assert_eq!(home["recent"][0]["progress"], 0.0);
     assert!(home["recent"][0].get("edition").is_none());
     never_reported(calls);
+}
+
+fn all_folders() -> (u16, Vec<u8>, &'static str) {
+    (
+        200,
+        json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":true}})
+            .to_string()
+            .into_bytes(),
+        "",
+    )
 }
 
 /// The one stream of a saved row, prepared and activated.
@@ -1348,7 +1359,8 @@ fn a_song_of_a_saved_row_has_no_place_and_says_so_quietly() {
     let row = json!({"Id":ID,"Name":"A Song","Type":"Audio","MediaSources":[
         {"Id":"edit","Protocol":"File","SupportsDirectPlay":true,"Container":"mp3"}]});
     let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
-    let (url, calls) = serve_with_headers(vec![(200, account(1), ""), (200, rows, "")]);
+    let (url, calls) =
+        serve_with_headers(vec![(200, account(1), ""), (200, rows, ""), all_folders()]);
     let mut client = Jellyfin::default();
     login(&mut client, &url);
     let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
@@ -1358,4 +1370,113 @@ fn a_song_of_a_saved_row_has_no_place_and_says_so_quietly() {
         json!({})
     );
     calls.join().unwrap();
+}
+
+#[test]
+fn closed_local_history_does_not_trust_a_name_from_ids() {
+    local_history(false, 404);
+}
+
+#[test]
+fn review_1667_all_folders_needs_only_the_batched_answer() {
+    local_history(true, 200);
+}
+
+#[test]
+fn narrow_1667_an_unreachable_title_stays_in_history() {
+    local_history(false, 503);
+}
+
+#[test]
+fn narrow_1667_account_outage_keeps_history() {
+    local_history(false, 502);
+}
+
+fn local_history(all: bool, status: u16) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies = vec![
+        (200, account(1), ""),
+        (200, item_page(), ""),
+        (200, original(&["cut"]), ""),
+        (206, vec![0], PROBE),
+        (200, br#"{"Items":[]}"#.to_vec(), ""),
+        (200, page(), ""),
+        (
+            200,
+            serde_json::to_vec(&json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":all}}))
+                .unwrap(),
+            "",
+        ),
+    ];
+    if status == 502 {
+        *replies.last_mut().unwrap() = (502, vec![], "");
+    } else if !all {
+        replies.push((status, vec![], ""));
+    }
+    let mut count = 0;
+    let (url, calls) = serve_with_hook(replies, move |request| {
+        count += 1;
+        if count == 7 {
+            assert!(request.line.contains("/Users/Me "), "{}", request.line);
+        }
+    });
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"recent","browse":true}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    assert_eq!(
+        request(&mut client, observe(&play["stream"], 1200.0, false))["saved"],
+        true
+    );
+    let reply = request(&mut client, json!({"action":"history"}));
+    if status != 404 {
+        assert_eq!(reply["items"][0]["id"], ID, "{reply}");
+    } else {
+        assert_eq!(reply["items"], json!([]), "{reply}");
+        assert!(!reply.to_string().contains("Night at Sea"));
+    }
+    let calls = calls.join().unwrap();
+    assert!(calls[6].line.contains("/Users/Me "));
+    if !all && status != 502 {
+        assert!(calls[7].line.contains(&format!("/Items/{ID} ")));
+    }
+}
+
+#[test]
+fn a_rate_limit_stops_checks_and_preserves_completed_answers() {
+    let policy =
+        body(&json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false}}).to_string());
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        policy.clone(),
+        body(&json!({"Id":Uuid::from_u128(1)}).to_string()),
+        (404, vec![]),
+        (429, vec![]),
+        policy,
+        (503, vec![]),
+        (404, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let Session::Ready(server) = &client.session else {
+        panic!("expected a session")
+    };
+    let visibility = server.visibility().unwrap();
+    let missing = || {
+        visibility
+            .confirm_titles(server, (1..=4).map(Uuid::from_u128))
+            .unwrap()
+    };
+    assert_eq!(
+        missing(),
+        std::collections::HashSet::from([Uuid::from_u128(2)])
+    );
+    assert_eq!(
+        missing(),
+        std::collections::HashSet::from([Uuid::from_u128(2), Uuid::from_u128(4)])
+    );
+    let calls = calls.join().unwrap();
+    assert!(calls[5].line.contains("/Users/Me "));
+    assert!(calls[6].line.contains(&format!("/Items/{:032x} ", 3)));
 }

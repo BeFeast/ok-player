@@ -162,6 +162,9 @@ class SessionTest {
         assertEquals(listOf(FakeCore.FILM), core.session.entries)
         assertEquals(36, core.session.nextOffset)
         assertEquals(listOf("movies 0", "shows 0"), core.asked())
+        answer = Reply(error = "Offline")
+        core.session.open(listOf(shows))
+        assertEquals("Offline", core.session.error)
         answer = Reply(entries = listOf(series))
         core.session.open(listOf(shows))
         assertNull(core.session.error)
@@ -391,6 +394,33 @@ class SessionTest {
         assertFalse(session.presentation!!.paused)
         session.leave()
         assertEquals("tried again, and left before the picture", Phase.AWAY, session.phase)
+    }
+
+    @Test
+    fun aClosedTitleAfterSleepStopsAtTheFirstRefusal() = runTest {
+        val core = FakeCore(this)
+        val session = core.session
+        session.pair()
+        session.present(FakeCore.FILM)
+        val film = session.presentation!!
+        session.stream(film)
+        session.attach(FakeTransport(30.0), film)
+        session.showing(film)
+        session.leave()
+        session.comeBack()
+        var asked = 0
+        core.replies["tvplay"] = {
+            asked++
+            Reply.parse("""{"error":"Closed","policyRefusal":true}""")
+        }
+        assertNull(session.stream(film))
+        assertEquals(1, asked)
+        assertEquals(Phase.FAILED, session.phase)
+        assertEquals(Failure.OPEN, session.failure)
+        assertEquals("Closed", session.hostState().message)
+        assertEquals(film, session.presentation)
+        session.tryAgain(film)
+        assertEquals(30.0, session.presentation!!.start, 0.01)
     }
 
     @Test

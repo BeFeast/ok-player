@@ -184,6 +184,7 @@ fn a_saved_disc_is_refused_alone_and_skipped_among_files() {
         body(&account.to_string()),
         page(json!([image()])),
         page(json!([folder, file()])),
+        body(&json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":true}}).to_string()),
     ]);
     let dir = tempfile::tempdir().unwrap();
     let mut client = Jellyfin::default();

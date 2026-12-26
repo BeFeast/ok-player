@@ -120,11 +120,13 @@ impl Failure {
                 "Quick Connect is unavailable. Use HTTPS to sign in with a username and password."
             }
             Self::CodeExpired => "This Quick Connect code has expired. Request a new code.",
-            Self::LoginFailed => "Jellyfin rejected this sign-in. Check your credentials.",
+            Self::LoginFailed => {
+                "Jellyfin rejected this sign-in. Check your credentials or ask the administrator whether the account is enabled and within its allowed hours."
+            }
             Self::Expired => "Sign in to Jellyfin again.",
             Self::Denied => "This Jellyfin account cannot access that resource.",
             Self::AccountClosed => {
-                "The Jellyfin server does not let this account in at the moment. Try again later."
+                "Jellyfin does not let this account in now. Its hours may be limited."
             }
             Self::RateLimited => "Too many Jellyfin requests. Wait a moment and try again.",
             Self::Redirect => "Enter the final Jellyfin server address. Redirects are disabled.",
@@ -372,21 +374,33 @@ impl Server {
     /// The title `item`, when the account may open it now. A list by ids does not tell: the server
     /// does not look at the libraries of the account then.
     pub(super) fn item(&self, item: Uuid) -> Result<Value, Failure> {
-        self.of_title(&format!("/Items/{}", item.simple()))
+        self.of_title(&format!("/Items/{}", item.simple()), false)
+    }
+
+    /// An HTTP 5xx answers this probe, so the other items can still be checked.
+    pub(super) fn probe_item(&self, item: Uuid) -> Result<Value, Failure> {
+        self.of_title(&format!("/Items/{}", item.simple()), true)
     }
 
     /// The files of `item`. Every way to a stream begins here, and must: a server gives the bytes of
     /// any title to anybody, also of a library that is closed to the account. Only this answer tells.
     pub(super) fn playback_info(&self, item: Uuid) -> Result<Value, Failure> {
-        self.of_title(&format!("/Items/{}/PlaybackInfo", item.simple()))
+        self.of_title(&format!("/Items/{}/PlaybackInfo", item.simple()), false)
     }
 
-    fn of_title(&self, path: &str) -> Result<Value, Failure> {
+    fn of_title(&self, path: &str, probe: bool) -> Result<Value, Failure> {
         let reply = self
             .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone());
         let reply = self.ask(reply, self.patience);
+        if probe
+            && reply
+                .as_ref()
+                .is_ok_and(|reply| reply.status().is_server_error())
+        {
+            return Err(Failure::InvalidReply);
+        }
         if reply.as_ref().is_ok_and(|reply| reply.status() == 404) {
             return Err(Failure::NotListed);
         }
@@ -453,7 +467,11 @@ impl Server {
             .query("format", "Jpg")
             .query("maxWidth", width)
             .query("maxHeight", height);
-        Self::read(path, self.ask(response, self.patience))
+        Self::read(path, self.ask(response, self.patience)).map_err(|error| match error {
+            // An image may come through a separate gateway. It cannot revoke a login.
+            Failure::Expired => Failure::Denied,
+            other => other,
+        })
     }
 
     pub(super) fn stop_streams(&self) {
@@ -600,7 +618,7 @@ impl Server {
             .iter()
             .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
             .find_map(|s| super::direct::file_source_id(s).map(|id| (s, id)))
-            .ok_or(Failure::Denied)?;
+            .ok_or(Failure::NoDirectPlay)?;
         let tv = tv.unwrap_or_else(|| super::tv_format::Tv::apple(hdr));
         let format = super::tv_format::choose(source, &tv, safe);
         let session = Uuid::new_v4().simple();
@@ -739,7 +757,11 @@ impl Server {
                 .timeout_global(None)
                 .build();
         }
-        let response = Self::checked(&path, request.call())?;
+        let response = Self::checked(&path, request.call()).map_err(|error| match error {
+            // The schedule can close between PlaybackInfo and the first range.
+            Failure::Denied => Failure::AccountClosed,
+            other => other,
+        })?;
         if matches!(route, MediaRoute::Sidecar(_))
             && (response
                 .headers()
@@ -770,6 +792,14 @@ impl Server {
             200..=299 => {}
             300..=399 => return Err(Failure::Redirect),
             429 => return Err(Failure::RateLimited),
+            403 if matches!(
+                path,
+                "/Users/AuthenticateByName" | "/Users/AuthenticateWithQuickConnect"
+            ) =>
+            {
+                return Err(Failure::AccountClosed);
+            }
+            404 if path.ends_with("/Ancestors") => return Err(Failure::NotListed),
             400..=499 if path == "/QuickConnect/Initiate" => {
                 return Err(Failure::QuickConnectDisabled);
             }
@@ -813,6 +843,10 @@ impl Server {
 
     /// Ask for the account, which needs the sign-in and nothing else.
     pub(super) fn account(&self) -> Result<(), Failure> {
+        self.account_details().map(drop)
+    }
+
+    pub(super) fn account_details(&self) -> Result<Value, Failure> {
         let response = self
             .agent()
             .get(format!("{}{ACCOUNT}", self.base))
@@ -825,9 +859,12 @@ impl Server {
         // A gateway can answer anything with a page of its own.
         serde_json::from_slice::<Value>(&body)
             .ok()
-            .and_then(|user| Uuid::parse_str(user["Id"].as_str()?).ok())
-            .filter(|user| self.user.is_none_or(|signed_in| signed_in == *user))
-            .map(drop)
+            .filter(|user| {
+                user["Id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .is_some_and(|id| self.user.is_none_or(|signed_in| signed_in == id))
+            })
             .ok_or(Failure::InvalidReply)
     }
 

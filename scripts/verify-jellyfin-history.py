@@ -85,6 +85,9 @@ class History(hover.Fixture):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path == f"/Items/{hover.MOVIE}" and 'Token="fixture"' in self.headers.get("Authorization", ""):
+            self.reply(self.server.fixture[0])
+            return
         if path == f"/Items/{hover.MOVIE}/PlaybackInfo":
             self.server.playback_info += 1
         if path == f"/UserItems/{hover.MOVIE}/UserData":
@@ -165,6 +168,9 @@ class Series(History):
             self.episodes([4, 5] if anchor == 4 else [5])
         else:
             for n, item in EPISODES.items():
+                if path == f"/Items/{item}":
+                    self.reply(self.episode(n))
+                    return
                 if path == f"/Items/{item}/PlaybackInfo":
                     self.reply({"MediaSources": [{"Id": EDITIONS[n], "Protocol": "File",
                                 "SupportsDirectPlay": True, "Container": "mp4",
@@ -279,6 +285,9 @@ class Libraries(History):
             self.send_error(403)
             return
         viewer = self.server.account == "Viewer"
+        if uri.path == "/Users/Me" and not args:
+            self.reply({"Id": self.accounts[self.server.account][0], "Name": self.server.account})
+            return
         if uri.path == "/UserViews" and args == {"includeExternalContent": "false"}:
             renamed = viewer and "Viewer/Live Sessions" in self.server.events
             roots = [self.cinema]
@@ -289,6 +298,9 @@ class Libraries(History):
             self.reply({"Items": roots, "TotalRecordCount": len(roots)})
             return
         movie = self.pages[self.cinema["Id"]][1][0]
+        if viewer and uri.path == f"/Items/{movie['Id']}" and not args:
+            self.reply(movie)
+            return
         if viewer and uri.path == f"/Items/{movie['Id']}/PlaybackInfo" and not args:
             self.record("edition")
             self.reply({"MediaSources": [{"Id": hover.EDITION, "Protocol": "File", "SupportsDirectPlay": True,
@@ -315,7 +327,7 @@ class Libraries(History):
             parent = args["parentId"]
             if parent not in self.pages or (not viewer and parent != self.cinema["Id"]):
                 self.record("forbidden-parent")
-                self.send_error(403)
+                self.send_error(401)
                 return
             name, rows = self.pages[parent]
             start = args.get("startIndex")
