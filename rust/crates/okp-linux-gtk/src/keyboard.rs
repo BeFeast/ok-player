@@ -568,7 +568,7 @@ pub(crate) fn connect_progress_persistence(
     window: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     launch_delivery: LaunchDeliveryGate,
-) {
+) -> Rc<Cell<bool>> {
     let timer_state = Rc::clone(&state);
     // Progress itself is saved by the session history on its own cadence (`refresh_history`
     // on every engine poll); this keeps the observed choices and the companion reporter.
@@ -580,6 +580,7 @@ pub(crate) fn connect_progress_persistence(
     let close_state = Rc::clone(&state);
     let close_app = app.clone();
     let close_started = Rc::new(Cell::new(false));
+    let closing = Rc::clone(&close_started);
     window.connect_close_request(move |window| {
         // A logout or `kill` does not wait for an answer.
         let terminated = TERMINATION_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) != 0;
@@ -702,6 +703,7 @@ pub(crate) fn connect_progress_persistence(
     });
 
     connect_termination_signals(window);
+    closing
 }
 
 /// The termination signal that arrived, or 0. Written only by [`on_termination_signal`].
