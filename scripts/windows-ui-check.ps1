@@ -6317,7 +6317,8 @@ function Use-SavedQueue {
     Start-Sleep -Seconds 2
     Save-Picture $When $MainWindow
     Write-Line "  ${When}: on disk '$(& $documents)'"
-    Assert (Test-Shown 'Pick up where you left off*' 'Text' $MainWindow) 'It is not on Home.'
+    # With an empty History, Home welcomes the viewer.
+    Assert ((Test-Shown 'Pick up where you left off*' 'Text' $MainWindow) -or (Test-Shown 'Welcome to OK Player' 'Text' $MainWindow)) 'It is not on Home.'
     Assert (-not (Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ChaptersButton' })) 'A film is open.'
   }
 }
