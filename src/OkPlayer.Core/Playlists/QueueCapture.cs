@@ -133,8 +133,11 @@ internal static class QueueCapture
     {
         var found = new Dictionary<string, PlaylistEntry>();
         var problems = new Dictionary<string, string>();
+        string? failure = null;
         if (streams.Count == 0 || await AskAsync(streams) || streams.Count == 1)
             return (found, problems);
+        if (jellyfin.AwaitsServer && failure is not null) // it would not answer for any of them
+            return (found, streams.ToDictionary(stream => stream, _ => failure));
         foreach (string stream in streams) // the core answers for all or for none
             await AskAsync([stream]);
         return (found, problems);
@@ -150,6 +153,7 @@ internal static class QueueCapture
             }
             catch (Exception e) when (e is JellyfinException or OperationCanceledException)
             {
+                failure = e is JellyfinException ? e.Message : null;
                 if (some.Count == 1 && e is JellyfinException { Kind: JellyfinFailureKind.Failed }
                     && e.Message != JellyfinRequests.Refused)
                     problems[some[0]] = e.Message; // a title of another account, for one

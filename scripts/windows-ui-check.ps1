@@ -5707,7 +5707,7 @@ Scenario 'jellyfin-refused' {
 Scenario 'jellyfin-away' {
   if (-not $StandIn) { Skip 'a server that is away when the private session is switched' $NoStandIn; return }
   $server = New-JellyfinServer -Playable
-  $away = $false
+  $script:Away = $false
   try {
     New-Profile
     Start-Player
@@ -5723,25 +5723,31 @@ Scenario 'jellyfin-away' {
       Open-Row 'Harbour Bell' $JellyfinBrowser
       Find 'Harbour Bell*' 'Text' $MainWindow -Seconds 20 | Out-Null
       Start-Sleep -Seconds 3
-      $server.Refuse('^GET /UserViews', 503); $away = $true
-      Switch-PrivateTo $true
+      $server.Refuse('^GET /UserViews', 503); $script:Away = $true
+      Switch-PrivateTo $true -Playing
       Start-Sleep -Seconds 3
       Save-Picture 'the film while the server is away' $MainWindow
       & $playsOn
     }
     Step 'the window says so, lists nothing, and the viewer is still signed in' {
       Write-Page 'the server is away' $JellyfinBrowser
+      [Desk]::SetForegroundWindow($JellyfinBrowser) | Out-Null; Start-Sleep -Milliseconds 700
       Save-Picture 'the server is away' $JellyfinBrowser
       Assert (-not (Test-Shown 'Password*' '' $JellyfinBrowser)) 'It asks for a sign-in.'
       Find 'Try again' 'Button' $JellyfinBrowser | Out-Null
+      Find '*You are still signed in.' 'Text' $JellyfinBrowser | Out-Null
       Assert (-not (Find-All 'Films' 'ListItem' $JellyfinBrowser)) 'It still lists a library.'
     }
     Step 'Try again lists all once the server is back, and the film plays on' {
-      Assert $away 'The server was not away.'
+      Assert $script:Away 'The server was not away.'
       $server.Allow()
       Press (Find 'Try again' 'Button' $JellyfinBrowser)
       Find 'Films' 'ListItem' $JellyfinBrowser -Seconds 15 | Out-Null
+      Start-Sleep -Seconds 1
+      [Desk]::SetForegroundWindow($JellyfinBrowser) | Out-Null; Start-Sleep -Milliseconds 700
       Save-Picture 'the server is back' $JellyfinBrowser
+      Assert (-not (Test-Shown '*You are still signed in.' 'Text' $JellyfinBrowser)) 'It still says that the server is away.'
+      Assert (-not (Find-All 'Try again' 'Button' $JellyfinBrowser)) 'It still offers to try again.'
       & $playsOn
     }
     Write-Calls $server

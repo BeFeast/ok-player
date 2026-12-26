@@ -399,8 +399,14 @@ public sealed class JellyfinServiceTests : IDisposable
         Assert.Equal(["Unreachable."], heard);
         Assert.Equal(before + 1, Core.Requests("visibility").Count);
 
-        Core["visibility"] = works;
+        using var release = new ManualResetEventSlim(); // all three ask before the answer
+        Core["visibility"] = request =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return works(request);
+        };
         Task[] three = [Service.RecentAsync(), Service.ContinueWatchingAsync(), Service.SearchAsync("Fog")];
+        release.Set();
         foreach (Task one in three)
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => one);
         Assert.Equal(before + 2, Core.Requests("visibility").Count);
@@ -418,6 +424,81 @@ public sealed class JellyfinServiceTests : IDisposable
         Assert.False(Service.AwaitsServer);
         Assert.Null(_app.Store.Saved);
     }
+
+    [Fact]
+    public async Task A_core_that_is_gone_ends_the_account()
+    {
+        await _app.SignInAsync();
+        Core["visibility"] = _ => throw new OkpCoreException(OkpCoreFailure.LibraryMissing, "x");
+
+        Assert.Equal(JellyfinFailureKind.CoreUnavailable, (await Fails(Service.RefreshAsync)).Kind);
+
+        Assert.Null(Service.User);
+        Assert.Equal(Saved, _app.Store.Saved);
+    }
+
+    /// <summary>The private session was switched, and whoever asks before the answer sends no policy of their own.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task A_policy_on_its_way_is_the_one_for_all(bool refresh) => Ui.RunAsync(async () =>
+    {
+        await _app.SignInAsync();
+        var works = Core["visibility"];
+        Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
+        await Fails(Service.RefreshAsync);
+        using var release = new ManualResetEventSlim();
+        Core["visibility"] = request =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return works(request);
+        };
+        int before = Core.Requests("visibility").Count, changes = 0;
+        Service.Changed += () => changes++;
+        _app.Private = !refresh;
+
+        Task sent = refresh ? Service.RefreshAsync() : Service.PrivateChangedAsync();
+        Task[] others = [Service.RecentAsync(), Service.AskServerAsync(), Service.RefreshAsync()];
+        release.Set();
+        await sent;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => others[0]);
+        await Task.WhenAll(others[1..]);
+
+        Assert.Equal((before + 1, 1), (Core.Requests("visibility").Count, changes));
+    });
+
+    /// <summary>The server of the account that was left still has not answered.</summary>
+    [Fact]
+    public Task Another_account_asks_its_own_server() => Ui.RunAsync(async () =>
+    {
+        await _app.SignInAsync();
+        var works = Core["visibility"];
+        Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
+        await Fails(Service.RefreshAsync);
+        using var release = new ManualResetEventSlim();
+        using var arrived = new ManualResetEventSlim();
+        Core["visibility"] = _ =>
+        {
+            arrived.Set();
+            release.Wait(TimeSpan.FromSeconds(30));
+            return FakeJellyfin.Error("Too late.");
+        };
+        Task old = Service.AskServerAsync();
+        Assert.True(arrived.Wait(TimeSpan.FromSeconds(10)));
+        Core["visibility"] = works;
+        await Service.SignOutAsync();
+        await _app.SignInAsync();
+        Core["visibility"] = _ => FakeJellyfin.Error("The new one is away.");
+        await Fails(Service.RefreshAsync);
+
+        Assert.Equal("The new one is away.", (await Fails(Service.AskServerAsync)).Message);
+        Core["visibility"] = works;
+        Task again = Service.AskServerAsync();
+        release.Set();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => old);
+        await again;
+        Assert.False(Service.AwaitsServer);
+    });
 
     [Fact]
     public async Task Another_account_does_not_wait_for_the_server_of_the_one_before()

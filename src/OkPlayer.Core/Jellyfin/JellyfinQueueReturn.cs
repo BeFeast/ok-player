@@ -222,7 +222,8 @@ public sealed class JellyfinQueueReturn(
     {
         if (!Waits(row))
             return NotOffered(row);
-        return isPrivate() || !canPlay() || (_account?.User is null && !_signInWaits) || Refused(row) || OfAnother(player.Queue, row);
+        return isPrivate() || !canPlay() || (_account?.User is null && !_signInWaits) || Refused(row) || OfAnother(player.Queue, row)
+            || (_goesOn && _account?.AwaitsServer == true); // it has been asked just now
     }
 
     private bool Refused(string row) => _refusedAt == player.Choice && _refused.Contains(row);
@@ -247,7 +248,7 @@ public sealed class JellyfinQueueReturn(
 
     /// <summary>This entry waits for another account than the one that is signed in.</summary>
     private bool OfAnother(Playlist? queue, string row) =>
-        Waits(row) && queue is not null && !isPrivate() && _account is { User: not null } account
+        Waits(row) && queue is not null && !isPrivate() && _account is { User: not null, AwaitsServer: false } account // else nobody knows whose it is
         && (_goesOn || Asking.IsCompleted) // the core remembers the last question until its answer
         && resume.JellyfinRows(queue, account.PlaylistProfile, _profiles, row).Count == 0;
 
@@ -874,8 +875,9 @@ public sealed class JellyfinQueueReturn(
         }
         catch (JellyfinException e) when (turn == _turn)
         {
-            _signInWaits = (_account?.User is null || _account.AwaitsServer) && e.Kind == JellyfinFailureKind.Failed;
-            bool goesOn = WantedWish() is { Automatic: true } wish && (_signInWaits || Refused(wish.Row));
+            _signInWaits = _account?.User is null && e.Kind == JellyfinFailureKind.Failed;
+            bool goesOn = WantedWish() is { Automatic: true } wish
+                && (_signInWaits || _account?.AwaitsServer == true || Refused(wish.Row));
             Say(e.Kind == JellyfinFailureKind.Expired ? SignIn : $"{e.Message} Your place is kept. Retry later.");
             if (goesOn)
             {

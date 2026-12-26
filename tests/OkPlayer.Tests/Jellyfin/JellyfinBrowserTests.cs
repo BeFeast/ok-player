@@ -72,6 +72,32 @@ public sealed class JellyfinBrowserTests : IDisposable
         Assert.Null(_browser.Current.Error);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the page of the search says that the server is away, and the viewer tries again
+    public async Task A_search_that_finds_the_server_back_ends_with_its_results(bool again)
+    {
+        await SignInAsync();
+        var works = Core["visibility"];
+        Core["visibility"] = _ => Error("Unreachable.");
+        await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync);
+        await _browser.Background;
+        if (again)
+        {
+            await _browser.SearchAsync("tide");
+            Assert.Equal(("tide", "Unreachable."), (_browser.Current.Title, _browser.Current.Error));
+        }
+
+        Core["visibility"] = works;
+        await (again ? _browser.RetryAsync() : _browser.SearchAsync("tide"));
+        await _browser.Background;
+
+        Assert.Equal((JellyfinPageKind.Search, "tide", null), (_browser.Current.Kind, _browser.Current.Title, _browser.Current.Error));
+        Assert.Equal(["Found tide"], Titles);
+        Assert.True(_browser.GoBack());
+        Assert.Equal(["Movies", "Shows", "Half seen", "Fresh"], Titles);
+    }
+
     [Fact]
     public async Task An_empty_shelf_is_left_out()
     {

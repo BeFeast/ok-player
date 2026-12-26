@@ -42,7 +42,8 @@ public sealed partial class JellyfinService(
     private volatile Session? _session;
     private bool _ready;
     private JellyfinException? _owed; // why the core has no policy, and shows nothing: the server did not answer (#1673)
-    private Task? _paying;            // the policy is sent once more
+    private bool _toldPrivate;        // the private session as it was when Changed said so
+    private Task? _sending;           // a policy that is on its way
     private bool _telling;            // Changed is on its way: no policy is sent again by those who hear it
     private Task<bool>? _restoring;
 
@@ -157,7 +158,7 @@ public sealed partial class JellyfinService(
     {
         if (_watching is not null || PlaylistPlays) // the core would lose track of the film, or withdraw the queue
             throw new JellyfinException(JellyfinFailureKind.Failed, "Library refresh is available after playback finishes.");
-        await ApplyPolicyAsync(Current());
+        await SendPolicyAsync(Current());
     }
 
     /// <summary>The private session was switched on or off.</summary>
@@ -176,7 +177,7 @@ public sealed partial class JellyfinService(
         }
         ViewingChanged?.Invoke();
         if (_ready && _session is { } session && session.Private != isPrivate())
-            await ApplyPolicyAsync(session);
+            await SendPolicyAsync(session);
     }
 
     public async Task<IReadOnlyList<JellyfinVideo>> ContinueWatchingAsync() =>
@@ -219,6 +220,8 @@ public sealed partial class JellyfinService(
     /// <param name="version">One of the editions an earlier answer offered.</param>
     public async Task<JellyfinPlayResult> PlayAsync(JellyfinVideo video, string? version = null)
     {
+        if (AwaitsServer && Current().Private == isPrivate())
+            await AskServerAsync(); // what the core listed is gone, and it is searched for below
         JellyfinPlayReply reply;
         string? edition = video.Edition;
         int clearings = _clearings, policies = _policies;
@@ -259,7 +262,7 @@ public sealed partial class JellyfinService(
     public void Dispose()
     {
         Session? session = _session;
-        (_session, _ready, _owed, Libraries, _viewing, _watching, _last) = (null, false, null, [], null, null, null);
+        (_session, _ready, _owed, _sending, Libraries, _viewing, _watching, _last) = (null, false, null, null, [], null, null, null);
         session?.Transport.Dispose();
     }
 
@@ -327,9 +330,9 @@ public sealed partial class JellyfinService(
             }
             // Without a policy the core shows nothing, and what was listed may be what the new one hides. The sign-in is still
             // good, and a film that is open goes on. An expired sign-in does not get here.
-            bool told = _owed is not null;
-            _owed = e;
-            Libraries = [];
+            bool told = _owed is not null && _toldPrivate == session.Private;
+            (_owed, _toldPrivate) = (e, session.Private);
+            (_viewing, Libraries) = (null, []); // also of a policy that went out before this one
             Notice = e.Message + StillSignedIn;
             if (!told)
                 TellChanged();
@@ -361,25 +364,33 @@ public sealed partial class JellyfinService(
         Session session = Current();
         if (_owed is not { } why)
             return Task.CompletedTask;
-        if (_telling) // it has failed just now
+        if (_telling && session.Private == isPrivate()) // it has failed just now
             return Task.FromException(new JellyfinException(why.Kind, why.Message));
-        if (_paying is { } running)
-            return running;
-        Task paying = PayAsync(session);
-        if (!paying.IsCompleted)
-            _paying = paying;
-        return paying;
+        return SendPolicyAsync(session);
     }
 
-    private async Task PayAsync(Session session)
+    /// <summary>Send the policy, once for all who want the same one meanwhile.</summary>
+    private Task SendPolicyAsync(Session session)
     {
-        try
+        if (_sending is { } running && session.Private == isPrivate())
+            return running;
+        Task? sent = null;
+        sent = OnceAsync();
+        if (!sent.IsCompleted)
+            _sending = sent;
+        return sent;
+
+        async Task OnceAsync()
         {
-            await ApplyPolicyAsync(session);
-        }
-        finally
-        {
-            _paying = null;
+            try
+            {
+                await ApplyPolicyAsync(session);
+            }
+            finally
+            {
+                if (_sending == sent) // else it is of another account, or a later one
+                    _sending = null;
+            }
         }
     }
 
@@ -429,7 +440,7 @@ public sealed partial class JellyfinService(
         }
         if (session.Private != isPrivate())
         {
-            await ApplyPolicyAsync(session);
+            await SendPolicyAsync(session);
             throw new OperationCanceledException(); // what the caller refers to is gone
         }
         return Decode(await SendAsync(session, request), type);
@@ -551,7 +562,7 @@ public sealed partial class JellyfinService(
             return;
         EndWatching(finished: false); // goes out before the logout
         bool listed = _ready;
-        (_session, _ready, _owed, Libraries, _viewing) = (null, false, null, [], null);
+        (_session, _ready, _owed, _sending, Libraries, _viewing) = (null, false, null, null, [], null);
         var retired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Retiring = retired.Task;
         session.Places.Post(() =>

@@ -132,19 +132,19 @@ public sealed class SavedPlaylists : IDisposable
             return; // nobody looks at it
         Loaded = true;
         ShowPermitted(fresh, select);
-        if (!_askedAccount && _all.Count > Playlists.Count && _jellyfin.User is null)
+        if (!_askedAccount && _all.Count > Playlists.Count && (_jellyfin.User is null || _jellyfin.AwaitsServer))
         {
             _askedAccount = true;
             _ = RestoreAccountAsync();
         }
     }
 
-    /// <summary>A saved sign-in may be all that is missing to show a playlist.</summary>
+    /// <summary>A saved sign-in, or an answer of the server, may be all that is missing to show a playlist.</summary>
     private async Task RestoreAccountAsync()
     {
         try
         {
-            await _jellyfin.RestoreAsync(); // its Changed event does the rest
+            await (_jellyfin.AwaitsServer ? _jellyfin.AskServerAsync() : _jellyfin.RestoreAsync()); // its Changed event does the rest
         }
         catch (Exception e) when (e is JellyfinException or OperationCanceledException)
         {
