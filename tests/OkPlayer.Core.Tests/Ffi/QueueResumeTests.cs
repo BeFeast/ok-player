@@ -265,7 +265,9 @@ public sealed class QueueResumeTests : IDisposable
         if (what.StartsWith("a film chosen", StringComparison.Ordinal))
             player.OpensAcross(before);
         player.Cancel(); // it is closed, or its next entry opens, or something else
-        if (what.Contains(" opens ", StringComparison.Ordinal))
+        // As the player does it: a step within the queue in front opens no new one.
+        bool steps = what.Contains(" moves on ", StringComparison.Ordinal);
+        if (what.Contains(" opens ", StringComparison.Ordinal) || (steps && !player.GoesOn(Queue(), _files[2], inQueue: true)))
             player.QueueOpened(privateSession: false);
         if (what.StartsWith("a film chosen", StringComparison.Ordinal))
             player.OpenedSince(before);

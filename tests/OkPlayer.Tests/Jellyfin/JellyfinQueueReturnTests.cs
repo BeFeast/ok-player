@@ -2304,6 +2304,30 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Null(_return.Front);
     }
 
+    /// <summary>A film of the session was parked under a song before its folder was listed, so its queue is new when it comes
+    /// back after the session.</summary>
+    [Fact]
+    public void A_film_of_the_session_that_is_brought_back_after_it_replaces_nothing()
+    {
+        StartInAVideo();
+        Private(true);
+        OpenInPrivate();
+        Private(false);
+        const string Film = "/films/private.mkv";
+        var parked = new ParkedLane(MediaLane.Video, Film, null) { Withheld = true, Guest = true };
+        _player.Opens(Film, new Playlist([Film], Film, sort: false));
+        _return.QueueOpened(MediaLane.Video, parked);
+        Resume.QueueReturned(parked.Withheld, parked.Guest);
+        Assert.Equal((true, false), (_core.OnDisk, _core.Replaced));
+        _player.Closes();
+        AssertTheVideoWaits();
+
+        // Chosen by the viewer, it does.
+        _player.Opens(Film, new Playlist([Film], Film, sort: false));
+        _return.QueueOpened(MediaLane.Video);
+        Assert.True(_core.Replaced);
+    }
+
     /// <summary>What only waited is put away whole, so the session makes no private queue of it.</summary>
     [Fact]
     public void A_video_that_only_waited_through_a_private_session_has_a_queue_like_any_other()

@@ -2937,7 +2937,7 @@ public sealed partial class PlayerView : UserControl
             && _queueResume.BeginsAnew(_queueStep);
         if (!anew && _playlist?.SetCurrent(key) == true)
             return;
-        _queueReturn.QueueOpened(_lanes.Active);
+        _queueReturn.QueueOpened(_lanes.Active, _returning);
         _privateQueues.Opened();
         if (isUrl)
         {

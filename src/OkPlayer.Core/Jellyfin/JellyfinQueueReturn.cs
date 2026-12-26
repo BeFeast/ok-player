@@ -663,8 +663,12 @@ public sealed class JellyfinQueueReturn(
 
     /// <summary>A new queue replaced the one in front, which is of <paramref name="lane"/> now. A song replaces no film: after a
     /// private session it plays over the queue that was put away, as it would without the session.</summary>
-    public void QueueOpened(MediaLane lane)
+    /// <param name="returning">What was parked and is brought back, or null. It replaces nothing: that was settled when it was
+    /// opened, perhaps in a private session. Its queue may be new, when its folder was not listed by then.</param>
+    public void QueueOpened(MediaLane lane, ParkedLane? returning = null)
     {
+        if (returning is not null)
+            return;
         BringOver();
         if (!resume.InPrivate && !resume.Across && resume.PutAway is { } away && away.Lane != lane)
             PutUnderASong(away);

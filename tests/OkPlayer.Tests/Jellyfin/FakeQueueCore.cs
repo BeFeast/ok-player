@@ -18,6 +18,9 @@ internal sealed class FakeQueueCore
     /// <summary>The queue that waits is still on disk, as the last start left it.</summary>
     public bool OnDisk { get; private set; }
 
+    /// <summary>A new queue has replaced one that nobody has seen.</summary>
+    public bool Replaced { get; private set; }
+
     /// <summary>What the last quit left for the next start: the entries and the place.</summary>
     public (string[] Items, string Current, double Position)? Kept { get; private set; }
 
@@ -79,6 +82,9 @@ internal sealed class FakeQueueCore
                 (_saved, _place) = (null, null);
                 if (!_private)
                     DropKept();
+                break;
+            case "replaces":
+                Replaced = true;
                 break;
             case "leaveUnread":
                 _saved = null;

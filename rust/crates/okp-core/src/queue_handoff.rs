@@ -56,7 +56,7 @@ use serde_json::{Value, json};
 use crate::jellyfin;
 use crate::media_lanes::MediaLane;
 use crate::playlist::{Playlist, PlaylistItem};
-use crate::queue_resume::{self, Fingerprint, JellyfinRef, ResumeQueue, Slot, Unshown};
+use crate::queue_resume::{self, Fingerprint, JellyfinRef, ResumeQueue, Slot, TRIED, Unshown};
 use crate::url_start::url_identity;
 
 /// The queue in front when the shell closes.
@@ -220,7 +220,7 @@ impl ShellQueueResume {
             return;
         };
         if private_session {
-            self.unshown = queue_resume::all_unshown(&profile);
+            self.show_none(&profile);
             return;
         }
         // Claimed or opened here, so that a slow reader never takes a later quit's queue.
@@ -238,7 +238,7 @@ impl ShellQueueResume {
                 }
                 Ok(None) => return,
                 Err(_) => {
-                    self.unshown = queue_resume::all_unshown(&profile);
+                    self.show_none(&profile);
                     return;
                 }
             }
@@ -247,7 +247,7 @@ impl ShellQueueResume {
                 Ok(Some(stored)) => Box::new(move || stored.read()),
                 Ok(None) => return,
                 Err(_) => {
-                    self.unshown = queue_resume::all_unshown(&profile);
+                    self.show_none(&profile);
                     return;
                 }
             }
@@ -370,20 +370,32 @@ impl ShellQueueResume {
     /// What nobody has seen does not come back.
     fn discard_unshown(&mut self) {
         self.leave_unread();
-        let unshown = std::mem::take(&mut self.unshown);
+        let mut unshown = std::mem::take(&mut self.unshown);
         if !self.has_quit {
-            self.doomed.extend(unshown);
             self.remove_doomed();
+            unshown.retain(|document| Self::refuses(document, 0));
+            self.doomed.append(&mut unshown);
         }
     }
 
+    /// Try once more, without a wait: this runs where the shell draws its window.
     fn remove_doomed(&mut self) {
-        self.doomed.retain(|document| {
-            let removed = document.take_away().map(drop);
-            let refused = removed.is_err();
-            drop_all(removed);
-            refused
-        });
+        self.doomed
+            .retain(|document| Self::refuses(document, TRIED));
+    }
+
+    fn refuses(document: &Unshown, tries: u32) -> bool {
+        let removed = document.take_away_with(tries).map(drop);
+        let refused = removed.is_err();
+        drop_all(removed);
+        refused
+    }
+
+    /// The documents of a launch that shows none of them. One that must not come back is not of them.
+    fn show_none(&mut self, profile: &Path) {
+        let mut unshown = queue_resume::all_unshown(profile);
+        unshown.retain(|document| !self.doomed.contains(document));
+        self.unshown = unshown;
     }
 
     /// The local file `gone` went to the Trash. Unlike what leaves History it costs a queue that is
@@ -395,27 +407,26 @@ impl ShellQueueResume {
         if self.pending.is_some() {
             self.gone.push(gone.to_owned());
         }
+        self.remove_doomed(); // first: a document that is changed is another one
+        let tries = if self.rows_left.is_empty() { 0 } else { TRIED };
         self.rows_left.push(gone.to_owned());
-        self.take_rows_out();
+        self.take_rows_out(tries);
     }
 
-    fn take_rows_out(&mut self) {
-        for gone in std::mem::take(&mut self.rows_left) {
-            if !self.take_out(&gone) {
-                self.rows_left.push(gone);
-            }
+    /// Take the rows of all files in [`Self::rows_left`] out of the documents, each of which is
+    /// written once.
+    fn take_rows_out(&mut self, tries: u32) {
+        if self.rows_left.is_empty() {
+            return;
         }
-    }
-
-    /// Whether no document has rows of `gone` any more.
-    fn take_out(&mut self, gone: &Path) -> bool {
+        let gone = std::mem::take(&mut self.rows_left);
         let mut done = true;
         let mut refused = |error: std::io::Error| {
             eprintln!("Could not change the saved queue: {}", error.kind());
             done = false;
         };
         for document in std::mem::take(&mut self.unshown) {
-            match document.without_file(gone) {
+            match document.without_files(&gone, tries) {
                 Ok(left) => self.unshown.extend(left),
                 Err(error) => {
                     refused(error);
@@ -427,12 +438,20 @@ impl ShellQueueResume {
             && let Some(profile) = &self.profile
         {
             for slot in WAITING {
-                if let Err(error) = queue_resume::leave_out(profile, slot, gone) {
+                // One that must not come back is removed whole, and is known by what is in it now.
+                if queue_resume::at_its_place(profile, slot)
+                    .is_some_and(|document| self.doomed.contains(&document))
+                {
+                    continue;
+                }
+                if let Err(error) = queue_resume::leave_all_out(profile, slot, &gone, tries) {
                     refused(error);
                 }
             }
         }
-        done
+        if !done {
+            self.rows_left = gone;
+        }
     }
 
     /// History was cleared or something was removed from it. A queue that is
@@ -713,10 +732,14 @@ impl ShellQueueResume {
             return;
         };
         for slot in slots {
-            let removed = queue_resume::clear_in(profile, slot);
-            if removed.is_err() {
-                self.doomed
-                    .extend(queue_resume::at_its_place(profile, slot));
+            // One that was refused before is not waited for again.
+            let refused = self.doomed.iter().any(|document| document.is_in(slot));
+            let removed = queue_resume::clear_with(profile, slot, if refused { TRIED } else { 0 });
+            if removed.is_err()
+                && let Some(document) = queue_resume::at_its_place(profile, slot)
+                && !self.doomed.contains(&document)
+            {
+                self.doomed.push(document);
             }
             drop_all(removed);
         }
@@ -732,11 +755,11 @@ impl ShellQueueResume {
     }
 
     fn keep(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
+        let deadline = Instant::now() + grace;
         self.remove_doomed();
-        self.take_rows_out();
+        self.take_rows_out(TRIED);
         let unread = self.pending.take().is_some() || !self.unshown.is_empty();
         let profile = self.profile.clone()?;
-        let deadline = Instant::now() + grace;
         let stays = |list: Option<&Playlist>| {
             Some(Saved {
                 list: list.cloned(),
@@ -1588,6 +1611,147 @@ mod tests {
                 assert_eq!(shown.unwrap().0.items(), [url(PAGE)], "{quits}");
             }
         }
+    }
+
+    /// Windows: an older document was held at the last quit and at this start.
+    #[test]
+    fn a_file_in_the_trash_makes_no_older_document_the_newest() {
+        use crate::queue_resume::tests::{HELD, WAITS};
+
+        let shelf = shelf();
+        let film = PlaylistItem::Local(shelf.films[0].clone());
+        for released in [true, false] {
+            let dir = closed_in_a_page();
+            let (jellyfin, page) = (
+                dir.path().join("queue-resume-jellyfin.json"),
+                dir.path().join("queue-resume-youtube.json"),
+            );
+            let title = JellyfinRef {
+                profile: "a".repeat(64),
+                item: uuid::Uuid::from_u128(3),
+                edition: "cut".into(),
+            };
+            let title = url(&title.unavailable_row());
+            let list = Playlist::from_items(vec![title.clone(), film.clone()], Some(&title), false);
+            let queue = ResumeQueue::capture_waiting(&list, 5.0).unwrap();
+            let before = std::time::SystemTime::now() - Duration::from_secs(3600);
+            queue_resume::prepare_in(dir.path(), Slot::Jellyfin, &queue)
+                .unwrap()
+                .commit()
+                .unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(&jellyfin)
+                .unwrap();
+            file.set_modified(before).unwrap();
+            drop(file);
+            assert_eq!(queue_resume::latest(dir.path()), Some(Slot::YouTube));
+
+            let mut side = ShellQueueResume {
+                profile: Some(dir.path().to_owned()),
+                kept: true,
+                ..ShellQueueResume::default()
+            };
+            HELD.set(true);
+            side.remove([Slot::Jellyfin]); // as the start does it
+            HELD.set(!released);
+            WAITS.set(0);
+            side.file_left(&shelf.films[0]);
+            HELD.set(false);
+            // Only the page is waited for: the other one goes whole.
+            assert_eq!(WAITS.get(), if released { 0 } else { TRIED });
+            let modified = |path: &Path| {
+                path.symlink_metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+            };
+            if released {
+                assert!(!jellyfin.exists(), "it was let go by then");
+            } else {
+                assert_eq!(modified(&jellyfin), Some(before));
+            }
+            // An empty window in a private session: nothing is written.
+            side.set_private(true);
+            let empty = Playlist::default();
+            let front = FrontQueue {
+                private_session: true,
+                ..idle(&empty)
+            };
+            side.quit(&front, WAIT);
+            assert!(!jellyfin.exists() && page.exists());
+            let (_, shown) = start(dir.path());
+            assert_eq!(shown.unwrap().0.current(), Some(&url(PAGE)));
+        }
+    }
+
+    #[test]
+    fn a_document_that_loses_a_row_stays_as_old_as_it_is() {
+        let shelf = shelf();
+        let path = shelf.profile.path().join("queue-resume.json");
+        let before = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(before).unwrap();
+        drop(file);
+        let (mut side, answer) = shelf.silent();
+        side.file_left(&shelf.films[0]);
+        let modified = path.symlink_metadata().unwrap().modified().unwrap();
+        assert_eq!(modified, before);
+        answer.send(Some(shelf.queue.clone())).unwrap();
+        assert!(
+            side.take().is_some() && !shelf.on_disk(),
+            "it is still this one"
+        );
+    }
+
+    /// Windows: the window stands still while the player waits for a document.
+    #[test]
+    fn a_held_document_is_waited_for_once() {
+        use crate::queue_resume::tests::{HELD, WAITS};
+
+        let count = |act: &mut dyn FnMut()| {
+            WAITS.set(0);
+            act();
+            WAITS.get()
+        };
+        let films: Vec<PathBuf> = (0..5)
+            .map(|n| PathBuf::from(format!("/media/{n}.mkv")))
+            .collect();
+        let empty = Playlist::default();
+        let shelf = shelf();
+        let (mut side, _answer) = shelf.silent();
+        HELD.set(true);
+        assert_eq!(count(&mut || side.file_left(&films[0])), TRIED);
+        for film in &films[1..] {
+            assert_eq!(
+                count(&mut || side.file_left(film)),
+                0,
+                "it was refused before"
+            );
+        }
+        assert_eq!(count(&mut || drop(side.quit(&idle(&empty), WAIT))), 0);
+        HELD.set(false);
+        assert_eq!(shelf.next(), ["one.mkv", "two.mkv"]);
+
+        // One that must not come back.
+        shelf.save();
+        let (mut side, _answer) = shelf.silent();
+        HELD.set(true);
+        assert_eq!(count(&mut || side.cancel()), TRIED);
+        assert_eq!(count(&mut || side.cancel()), 0);
+        assert_eq!(count(&mut || drop(side.quit(&idle(&empty), WAIT))), 0);
+        HELD.set(false);
+        assert!(shelf.on_disk(), "it could not be removed");
+
+        // Every file has left at once, as soon as it is let go.
+        shelf.save();
+        let (mut side, _answer) = shelf.silent();
+        HELD.set(true);
+        for film in [&films[0], &shelf.films[0], &films[1]] {
+            side.file_left(film);
+        }
+        HELD.set(false);
+        side.file_left(&films[2]);
+        assert_eq!(shelf.next(), ["two.mkv"]);
     }
 
     /// Windows, while a virus scanner has the document open.
