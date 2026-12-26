@@ -694,6 +694,16 @@ impl LeadModel {
     }
 }
 
+/// Whether the viewer is pressing something in `widget`, with the pointer or a key. A button that
+/// is taken away then loses the click, and the viewer pressed what they saw.
+pub(crate) fn is_pressed(widget: &impl IsA<gtk::Widget>) -> bool {
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    widget.state_flags().contains(gtk::StateFlags::ACTIVE)
+        || widget.has_css_class("keyboard-activating")
+        || std::iter::successors(widget.first_child(), gtk::Widget::next_sibling)
+            .any(|child| is_pressed(&child))
+}
+
 /// The media loaded in this window, as a lead, and the history item it is when it has one.
 ///
 /// Loaded media leads Home whether or not history lists it: a private session and an empty
@@ -1102,6 +1112,12 @@ impl HomePage {
         if let (Some((old, _)), Some(new)) = (shown.as_ref(), lead.as_ref())
             && old.shows_the_same(new)
         {
+            return;
+        }
+        if shown.as_ref().is_some_and(|(_, old)| is_pressed(old)) {
+            // The next poll of the window comes back to it.
+            surface.model.borrow_mut().take();
+            surface.mark_stale();
             return;
         }
         if let Some((_, old)) = shown.take() {
@@ -2291,6 +2307,122 @@ mod tests {
                     "poster widened the lead from {plain_least} to {least} at {width}x{height}"
                 );
                 window.close();
+            }
+        });
+    }
+
+    fn xdotool(arguments: &[&str]) {
+        let status = Command::new("xdotool").args(arguments).status();
+        assert!(status.expect("xdotool runs").success());
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            crate::tests::settle_main_loop(1);
+        }
+    }
+
+    /// Put the pointer on the middle of `target`. Where the window is on the screen is not known
+    /// without a window manager, so the first place only tells how far it is.
+    fn point_at(target: &gtk::Widget) {
+        let window = target.root().unwrap();
+        let place = target.compute_bounds(&window).expect("it is laid out");
+        let surface = target.native().and_then(|native| native.surface()).unwrap();
+        let pointer = target.display().default_seat().and_then(|s| s.pointer());
+        let pointer = pointer.expect("a pointer");
+        let (mut x, mut y) = (400.0, 300.0);
+        for _ in 0..3 {
+            xdotool(&["mousemove", &format!("{x:.0}"), &format!("{y:.0}")]);
+            crate::tests::settle_main_loop(20);
+            let (at_x, at_y, _) = surface.device_position(&pointer).expect("over the window");
+            x += f64::from(place.x() + place.width() / 2.0) - at_x;
+            y += f64::from(place.y() + place.height() / 2.0) - at_y;
+        }
+    }
+
+    /// The film changes while the viewer presses "Return to video": the click counts, and Home
+    /// names the new film as soon as nothing is pressed.
+    #[test]
+    #[ignore = "needs an X display and xdotool; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_lead_that_changes_under_a_press_does_not_lose_the_click() {
+        crate::tests::on_gtk_thread(|| {
+            for press in ["the button", "the button with a key", "the title"] {
+                let folder = tempfile::tempdir().unwrap();
+                let films = [("First", 900.0, 1), ("Second", 600.0, 2)];
+                let state = Rc::new(RefCell::new(PlayerState {
+                    settings: settings::SettingsStore::open_at(folder.path().join("settings.json")),
+                    history: crate::tests::history_of(folder.path(), "one", &films),
+                    current_file: Some(folder.path().join("First.mkv")),
+                    ..PlayerState::default()
+                }));
+                let window = gtk::ApplicationWindow::builder()
+                    .default_width(1000)
+                    .default_height(600)
+                    .build();
+                let toast = Rc::new(crate::StatusToast::new());
+                let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+                window.set_child(Some(surface.widget()));
+                window.present();
+                surface.set_has_media(true);
+                surface.open_browse(
+                    IdlePage::Welcome,
+                    &window,
+                    Rc::clone(&state),
+                    Rc::clone(&toast),
+                );
+                let part = |class: &str| {
+                    let found =
+                        crate::tests::descendants_with_class(surface.widget().upcast_ref(), class);
+                    assert_eq!(found.len(), 1, "{class}");
+                    found[0].clone()
+                };
+                let title = || {
+                    let title = part("okp-lead-title").downcast::<gtk::Label>().unwrap();
+                    title.text().to_string()
+                };
+                let poll = || surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+                until("Home is on screen", || part("okp-lead-primary").width() > 0);
+                crate::tests::settle_main_loop(40);
+                assert_eq!(title(), "First");
+
+                let target = part(if press == "the title" {
+                    "okp-lead-title"
+                } else {
+                    "okp-lead-primary"
+                });
+                let by_key = press == "the button with a key";
+                if by_key {
+                    // GTK holds the button down for a moment, and clicks then.
+                    assert!(target.activate());
+                    assert!(is_pressed(&part("okp-lead")));
+                } else {
+                    point_at(&target);
+                    xdotool(&["mousedown", "1"]);
+                    until("the press arrives", || is_pressed(&part("okp-lead")));
+                }
+                state.borrow_mut().current_file = Some(folder.path().join("Second.mkv"));
+                surface.mark_stale();
+                poll();
+                if !by_key {
+                    crate::tests::settle_main_loop(5);
+                    poll(); // it is still pressed
+                }
+                assert!(target.is_ancestor(&window), "{press}: its widget is gone");
+                if !by_key {
+                    xdotool(&["mouseup", "1"]);
+                }
+                if press != "the title" {
+                    until("the click returns to the video", || {
+                        !surface.is_browsing_overlay()
+                    });
+                } else {
+                    until("the release arrives", || !is_pressed(&part("okp-lead")));
+                    poll();
+                    assert_eq!(title(), "Second", "nobody has to touch Home for it");
+                }
+                window.destroy();
             }
         });
     }

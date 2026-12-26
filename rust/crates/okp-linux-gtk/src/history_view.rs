@@ -703,6 +703,13 @@ impl EmptySurface {
         if host.widget_name() == shown && host.first_child().is_some() {
             return;
         }
+        if crate::home_view::is_pressed(&host) {
+            let surface = self.clone();
+            glib::timeout_add_local_once(Duration::from_millis(100), move || {
+                surface.render_home_jellyfin_lead();
+            });
+            return;
+        }
         while let Some(child) = host.first_child() {
             host.remove(&child);
         }
