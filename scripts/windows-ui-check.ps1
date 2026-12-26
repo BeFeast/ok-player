@@ -7631,6 +7631,34 @@ function Test-Closings([string]$What, [scriptblock]$Before, [scriptblock]$After)
   Write-Line "  good closings: $Closed of 30"
 }
 
+# The window and the media panel of Windows ask for the cover of a song at the same moment, and the first song after a start
+# was left with an empty place now and then (#1689).
+Scenario 'first-cover' {
+  if (-not $StandIn) { Skip 'the cover of the first song after a start' $NoStandIn; return }
+  $song = Join-Path (New-Item -ItemType Directory -Force (Join-Path $Media 'One song')) 'Many Colours.mp3'
+  # A picture with a pattern, always the same: one of a single colour is written too quickly to be met half done.
+  & (Join-Path (Split-Path $App) 'ffmpeg.exe') -hide_banner -loglevel error -y -f lavfi -i 'sine=440' -f lavfi `
+    -i 'gradients=size=640x360:c0=0x204080:c1=0xE09050:x0=0:y0=0:x1=640:y1=360:duration=1:rate=1:seed=1,hue=h=108' `
+    -map '0:a' -map '1:v' -t 60 '-c:a' libmp3lame '-c:v' mjpeg '-frames:v' 1 '-disposition:v' attached_pic -id3v2_version 3 -metadata 'title=Many Colours' $song
+  if ($LASTEXITCODE) { throw 'The song was not made.' }
+  Step 'the first song after a start has its cover, 10 times' {
+    $seen = foreach ($turn in 1..10) {
+      Stop-Player # it looks at the song once more as it closes
+      (Get-Item $song).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-$turn) # another file for the player, whose cover it has not got yet
+      Start-WithOneFilm
+      Open-InPlayer @($song) 'Many Colours'
+      $frame = [Desk]::FrameOf($MainWindow)
+      $look = Get-Look ([System.Windows.Rect]::new(($frame.Left + $frame.Right) / 2 - 90, $frame.Top + 235, 180, 180))
+      $what = $look.Coloured -gt 10000 ? 'the cover' : -not $look.Coloured -and $look.Contrast -lt 12 ? 'nothing' : 'the note'
+      Write-Line "  start ${turn}: $what ($($look.Coloured) coloured, contrast $($look.Contrast))"
+      if ($what -ne 'the cover' -or $turn -eq 1) { Save-Picture "start $turn, $what" $MainWindow }
+      $what
+    }
+    $bad = @($seen | Where-Object { $_ -ne 'the cover' })
+    Assert (-not $bad) "Not the cover $($bad.Count) times of 10: $($bad -join ', ')."
+  }
+}
+
 Scenario 'closing' { Test-Closings 'a plain close' { } { } }
 
 # The browser of the sign-in window holds its profile a moment longer than the window lives. The page of Google is not
