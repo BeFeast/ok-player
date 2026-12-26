@@ -57,8 +57,14 @@ fn create_headless_decoder(frugal: bool) -> Option<Mpv> {
         ("demuxer-lavf-o", "protocol_whitelist=file"),
     ];
     if frugal {
-        // One frame needs a tenth of what is read ahead for playback.
-        options.extend([("cache", "no"), ("demuxer-readahead-secs", "0")]);
+        // One frame needs a tenth of what is read ahead for playback. The key frame before
+        // the asked moment does as well: the exact one takes all that lies in between.
+        options.retain(|(name, _)| *name != "hr-seek");
+        options.extend([
+            ("cache", "no"),
+            ("demuxer-readahead-secs", "0"),
+            ("hr-seek", "no"),
+        ]);
     }
     let options = options
         .into_iter()
@@ -428,13 +434,13 @@ mod tests {
         assert!(decode_frame_at(bright.to_str().unwrap(), f64::NAN).is_none());
     }
 
-    /// Forty lit seconds, a key frame every one of them, each second a quarter of a megabyte.
+    /// Forty lit seconds, a key frame every ten, each second a quarter of a megabyte.
     fn long_clip(root: &std::path::Path) -> String {
         let path = root.join("long.mkv");
         let made = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg("color=c=white:s=320x180:r=10:d=40,noise=alls=60:allf=t")
-            .args(["-c:v", "mpeg4", "-g", "10", "-b:v", "2M", "-minrate", "2M"])
+            .args(["-c:v", "mpeg4", "-g", "100", "-b:v", "2M", "-minrate", "2M"])
             .args(["-maxrate", "2M", "-bufsize", "2M"])
             .arg(&path)
             .status()
@@ -460,7 +466,7 @@ mod tests {
         assert!(mean_bgra(&frame, DEFAULT_STRIDE) > 100.0);
         assert!(!frugal.has_refused());
         let read = frugal.bytes();
-        assert!(read > 0 && read < size / 4, "{read} of {size} bytes");
+        assert!(read > 0 && read < size / 8, "{read} of {size} bytes");
     }
 
     fn soon() -> Instant {

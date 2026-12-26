@@ -190,6 +190,15 @@ behaves identically on both sides.
 - **A poster goes with its History entry.** On macOS and Linux, Remove deletes the poster of a
   local file or an address (unless another entry is the same online video), and Clear deletes
   all of them. Retention pruning leaves them until the next Clear.
+- **Films on a network volume (macOS).** History, Home and the Library make their posters too, one
+  at a time on each volume. The decoder reads through its own stream without read-ahead, from key
+  frames, and stops at 64 MB or 6 seconds. No new one begins while a film from a network volume
+  opens or plays; a paused film leaves the line free. A film without a usable frame gets the
+  `<key>.none` marker; a volume that did not answer is asked again after a minute, then every ten,
+  and at once when it was mounted again. Music covers, bookmark and chapter thumbnails stay
+  local-only there. Linux and Windows do not tell network volumes apart here.
+- **Kept posters (macOS).** History keeps its posters as long as their entries, since the film of
+  an old one can be gone. The Library keeps the newest 500 MB.
 - **Audio cover art is out of scope here.** Windows' poster pass also fills audio recents from
   sidecar/embedded cover art (`PosterQueue`); the Linux poster path classifies audio
   (and URL/network) sources as a non-video fallback and generates no frame for them. This
