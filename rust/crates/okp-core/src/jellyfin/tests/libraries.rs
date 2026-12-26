@@ -1485,7 +1485,10 @@ fn a_library_that_hangs_leaves_what_was_found_in_the_one_before() {
     );
     let mut client = Jellyfin::default();
     login(&mut client, &address);
-    configure(&mut client, false);
+    // Without a private library, so that nobody asks where a title is from.
+    let policy = json!({"action":"visibility","libraries":true,"show_adult":false,
+        "private_libraries":[]});
+    assert!(request(&mut client, policy)["error"].is_null());
     let Session::Ready(server) = &mut client.session else {
         panic!("not signed in");
     };
