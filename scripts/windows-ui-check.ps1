@@ -6524,6 +6524,61 @@ Scenario 'saved-queue' {
   }
 }
 
+# The disk of the last queue is silent, so nobody has seen that queue when the private session begins. The folder of the film
+# cannot be listed, so the film has no queue of its own when a song parks it, and gets a new one when it comes back (#1678).
+Scenario 'silent-disk-session' {
+  if (-not $StandIn) { Skip 'a film of a private session is brought back over a queue that nobody has seen' $NoStandIn; return }
+  . Use-SavedQueue
+  Connect-SilentDrive
+  $folder = Join-Path $Media 'not listed'
+  $film = Join-Path $folder 'Hidden Harbor.mkv'
+  New-Item -ItemType Directory -Force $folder | Out-Null
+  Copy-Item (Get-FilmPath $Films[0]) $film
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  try {
+    Step 'a film of a private session that is brought back after it costs no queue that nobody has seen' {
+      icacls $folder /deny "${me}:(RD)" | Out-Null
+      $listed = try { [IO.Directory]::GetFiles($folder).Count } catch { -1 }
+      Assert ($listed -eq -1 -and [IO.File]::Exists($film)) "The folder can be listed ($listed files)."
+      Start-OnSilentDisk
+      Set-Size $MainWindow 1280 800
+      Switch-PrivateTo $true
+      $then = $Asked.Elapsed.TotalSeconds
+      Assert (& $documents) 'The document went with the start of the session.'
+      Open-InPlayer @($film) 'Hidden Harbor'
+      Save-Picture 'the film in the private session' $MainWindow
+      $music = Open-Other 'Music'
+      Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
+      (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+      Press (Find 'Play First Light' 'Button' $music)
+      Start-Sleep -Seconds 3
+      Close-Window $music
+      Switch-PrivateTo $false -Playing
+      Assert-StillSilent $then
+      Write-Line "  after the session, on disk: '$(& $documents)'"
+      Assert (& $documents) 'The document went with the end of the session.'
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300
+      Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+      Save-Picture 'the song over the film' $MainWindow
+      Press (Find-Id 'ParkedButton' $MainWindow)
+      Find 'Hidden Harbor*' 'Text' $MainWindow -Seconds 15 | Out-Null
+      Start-Sleep -Seconds 2
+      Save-Picture 'the film is back' $MainWindow
+      Write-Line "  the film is back, on disk: '$(& $documents)'"
+      Close-Media
+      Stop-Player
+      $there = & $documents
+      Write-Line "  after the player was closed, on disk: '$there'"
+      Assert $there 'The queue of the last start is gone.'
+      $Kept | Set-Content $Document -NoNewline # the disk is back
+      Start-Player
+      & $assertBack 'the start with the disk'
+      Stop-Player
+    }
+  } finally { icacls $folder /remove:d $me | Out-Null }
+}
+
 Scenario 'silent-disk' {
   if (-not $StandIn) { Skip 'a queue whose disk is silent' $NoStandIn; return }
   . Use-SavedQueue
