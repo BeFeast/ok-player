@@ -136,6 +136,11 @@ impl HistoryStore {
         self.0.awaiting_play()
     }
 
+    /// Whether a picture of `source` may be stored; see [`ShellHistory::keeps_pictures_of`].
+    pub fn keeps_pictures_of(&self, source: &PlaylistItem) -> bool {
+        self.0.keeps_pictures_of(source)
+    }
+
     /// Get the remembered choices for a repeat from the start.
     pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<PlaybackPreferences> {
         self.0.repeat_choices(source)
@@ -162,6 +167,11 @@ impl HistoryStore {
     /// Record the choices the engine shows; see [`ShellHistory::observe_choices`].
     pub fn observe_choices(&mut self, choices: PlaybackPreferences) {
         self.0.observe_choices(choices);
+    }
+
+    /// See [`ShellHistory::waits_with_choices`].
+    pub fn waits_with_choices(&self) -> bool {
+        self.0.waits_with_choices()
     }
 
     /// Save the progress of the open media now; see [`ShellHistory::save_progress`].
