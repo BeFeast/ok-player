@@ -420,11 +420,21 @@ fn a_folder_opened_in_a_private_session_over_an_album_does_not_come_back() {
     assert!(!folder.document().exists());
 }
 
+/// The file that `arg` opens when the player is started in `folder`.
+fn named_on_the_command_line(arg: &str, folder: &Path) -> PathBuf {
+    let args = std::iter::once(arg.into());
+    let launch = crate::window::parse_launch_args_from_cwd(args, Some(folder));
+    match launch.items.as_slice() {
+        [PlaylistItem::Local(path)] => path.clone(),
+        items => panic!("{items:?}"),
+    }
+}
+
 #[test]
 fn a_file_named_from_the_folder_above_comes_back() {
     let folder = Folder::new();
     let songs = folder.root.path().join("config");
-    let named = launch_path_arg("../media/track-1.wav".into(), Some(&songs));
+    let named = named_on_the_command_line("../media/track-1.wav", &songs);
     assert_eq!(named, folder.files[1]);
     let run = Run::start(folder.root.path(), &[&named]);
     run.until_loaded();
@@ -598,10 +608,10 @@ fn a_step_up_from_a_linked_folder_names_the_file_the_system_opens() {
     fs::create_dir_all(root.join("disk/films")).unwrap();
     fs::write(root.join("disk/film.mkv"), b"media").unwrap();
     std::os::unix::fs::symlink(root.join("disk/films"), root.join("link")).unwrap();
-    let named = launch_path_arg("../film.mkv".into(), Some(&root.join("link")));
+    let named = named_on_the_command_line("../film.mkv", &root.join("link"));
     assert_eq!(named, root.canonicalize().unwrap().join("disk/film.mkv"));
     // What cannot be resolved stays as it was typed.
-    let missing = launch_path_arg("gone/../film.mkv".into(), Some(root));
+    let missing = named_on_the_command_line("gone/../film.mkv", root);
     assert_eq!(missing, root.join("gone/../film.mkv"));
 }
 
@@ -3641,4 +3651,66 @@ fn an_album_that_comes_late_leaves_the_viewer_on_the_page_they_went_to() {
             run.stop();
         }
     });
+}
+
+/// #1663: the click came before the queue of the last start, and the film may be gone.
+#[test]
+fn a_film_that_is_looked_for_does_not_cost_the_saved_queue() {
+    use crate::history_actions::tests::SilentDisk;
+    use crate::history_view::open_history_source;
+
+    for there in [false, true] {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        let (disk, answers) = std::sync::mpsc::channel();
+        let reader = SilentDisk(std::sync::Mutex::new(answers));
+        let reader = std::sync::Arc::new(reader);
+        run.state.borrow_mut().playlist =
+            SessionPlaylist::with_reader(std::sync::Arc::new(|| {}), reader);
+        open_history_source(&run.state, folder.item(4));
+        let deadline = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < deadline {
+            run.poll();
+            assert!(!has_loaded_media(&run.state));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(folder.document().exists(), "a crash now");
+        disk.send(Some(there)).unwrap();
+        run.until("something loads", |run| {
+            crate::playlist_ops::poll_playlist(&run.state);
+            has_loaded_media(&run.state)
+        });
+        let plays = folder.item(if there { 4 } else { 1 });
+        assert_eq!(current_history_source(&run.state.borrow()), Some(plays));
+        assert_eq!(run.items().len(), if there { 1 } else { 3 });
+        assert!(!folder.document().exists());
+        run.stop();
+    }
+}
+
+/// #1663: the viewer plays the page that waits while the film they chose before is looked for.
+#[test]
+fn play_of_the_page_that_waits_wins_over_a_film_chosen_before_it() {
+    use crate::history_actions::tests::SilentDisk;
+
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    let (_disk, answers) = std::sync::mpsc::channel();
+    let reader = std::sync::Arc::new(SilentDisk(std::sync::Mutex::new(answers)));
+    {
+        let mut state = run.state.borrow_mut();
+        let list = state.playlist.list().clone();
+        state.playlist = SessionPlaylist::with_reader(std::sync::Arc::new(|| {}), reader);
+        state.playlist.followed_open(
+            list.current().unwrap().clone(),
+            okp_session::playlist::OpenOutcome::Opened,
+        );
+    }
+    crate::history_view::open_history_source(&run.state, folder.item(4));
+    assert!(run.state.borrow().playlist.looks_for().is_some());
+    crate::queue_resume::play_page(&run.state, None);
+    assert!(run.state.borrow().playlist.looks_for().is_none());
 }

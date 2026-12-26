@@ -270,6 +270,17 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     retire_all_but_a_read(state);
 }
 
+/// [`retire_loaded_media`] when a server or its account took the media away: a film that the viewer
+/// has chosen since, and whose disk has not answered, still opens.
+pub(crate) fn retire_but_the_file_looked_for(state: &Rc<RefCell<PlayerState>>) {
+    let looks = state.borrow().playlist.looks_for().is_some();
+    if looks {
+        retire_all_but_a_read(state);
+    } else {
+        retire_loaded_media(state);
+    }
+}
+
 /// The same when the viewer did not end it: what they have chosen meanwhile, and is still being read,
 /// opens.
 pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
@@ -665,7 +676,13 @@ pub(crate) fn play_chosen_media(state: &Rc<RefCell<PlayerState>>) {
 pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
     let ended = current_history_source(&state.borrow());
     let steps = state.borrow_mut().playlist.poll(ended.as_ref());
-    let mut outcome = PlaylistPoll::default();
+    let mut outcome = PlaylistPoll {
+        toast: state.borrow_mut().kept_notice.take(),
+        ..PlaylistPoll::default()
+    };
+    if state.borrow_mut().playlist.waits_for_disk(TELL_OF_DISK) {
+        outcome.toast = Some(WAITING_FOR_DISK_NOTICE);
+    }
     for step in steps {
         match step {
             Background::Open(open) => {
@@ -724,6 +741,10 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     );
     state.url_resolver.prefetch_queue(target.as_deref());
 }
+
+/// The viewer is told after this time why the file they chose does not open.
+const TELL_OF_DISK: Duration = Duration::from_secs(1);
+pub(crate) const WAITING_FOR_DISK_NOTICE: &str = "Waiting for the disk…";
 
 /// What a [`poll_playlist`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -886,6 +907,7 @@ pub(crate) fn open_from_private<T>(
 /// Retry on the failure card. The viewer repeats what they chose: what a private session chose is
 /// still private.
 pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
+    crate::queue_resume::give_up_the_file_looked_for(state); // this is the later choice
     let (source, private) = {
         let state = state.borrow();
         let private = state.remote.is_unnamed(state.source_generation);
@@ -1993,6 +2015,7 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
         // The second click of two finds the page opening already.
         let opening = crate::queue_resume::page_opening(&state.borrow());
         if opening {
+            crate::queue_resume::give_up_the_file_looked_for(state);
             play_chosen_media(state); // also when it was paused meanwhile
         }
         if opening || crate::queue_resume::play_page(state, None) {
@@ -2012,7 +2035,11 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
 /// (#1031), and [`poll_playlist`] carries it out when it lands.
 pub(crate) fn advance_playlist_on_eof(state: &Rc<RefCell<PlayerState>>) -> bool {
     state.borrow_mut().playlist.end_of_file();
-    poll_playlist(state).played
+    let answer = poll_playlist(state);
+    if answer.toast.is_some() {
+        state.borrow_mut().kept_notice = answer.toast; // the next poll shows it
+    }
+    answer.played
 }
 
 /// The engine played the current item to its end. Returns whether something follows it.

@@ -40,7 +40,7 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
         if let Some(mpv) = state.borrow().mpv.as_ref() {
             let _ = mpv.stop();
         }
-        crate::playlist_ops::retire_loaded_media(state);
+        crate::playlist_ops::retire_but_the_file_looked_for(state);
         state.borrow_mut().lanes.set_loaded(false);
     }
     let mut state = state.borrow_mut();

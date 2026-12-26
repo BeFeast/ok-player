@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -10,7 +10,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc::Sender};
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use okp_core::image_luma;
 use okp_core::playlist::PlaylistItem;
@@ -20,6 +20,7 @@ use okp_core::poster_frame::{
 };
 use okp_core::recents_shelf::HistoryItem;
 use okp_mpv::Chapter;
+use okp_session::history::disk::{Volume, volume_of};
 
 const THUMB_WIDTH: u32 = 144;
 const THUMB_HEIGHT: u32 = 81;
@@ -36,6 +37,11 @@ const EARLIER_POSTER_SUFFIXES: [&str; 2] = [".p960", ""];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThumbnailEvent {
+    /// Where the pictures of the open file are kept: its disk has answered.
+    Folder {
+        generation: u64,
+        folder: PathBuf,
+    },
     ChapterReady,
     StoryboardBatch {
         generation: u64,
@@ -43,9 +49,11 @@ pub enum ThumbnailEvent {
     },
 }
 
+/// Touches no disk: an open forgets the key of the one before, so a file that changed since is
+/// asked for anew.
 pub fn request_key(media_path: &Path, chapters: &[Chapter]) -> String {
     let mut hasher = DefaultHasher::new();
-    media_fingerprint(media_path).hash(&mut hasher);
+    media_path.hash(&mut hasher);
     for chapter in chapters {
         chapter.index.hash(&mut hasher);
         chapter_time_key(chapter.time).hash(&mut hasher);
@@ -55,24 +63,27 @@ pub fn request_key(media_path: &Path, chapters: &[Chapter]) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-pub fn thumbnail_path(media_path: &Path, chapter: &Chapter) -> PathBuf {
-    cache_root()
-        .join(media_fingerprint(media_path))
-        .join(format!(
-            "chapter-{:04}-{}.jpg",
-            chapter.index.max(0),
-            chapter_time_key(chapter.time)
-        ))
+/// The place in the cache for the pictures of a file. Asks its disk: never on the window's thread.
+fn pictures_folder(media_path: &Path) -> PathBuf {
+    cache_root().join(media_fingerprint(media_path))
 }
 
-pub fn existing_thumbnail_path(media_path: &Path, chapter: &Chapter) -> Option<PathBuf> {
-    let path = thumbnail_path(media_path, chapter);
+fn thumbnail_path(folder: &Path, chapter: &Chapter) -> PathBuf {
+    folder.join(format!(
+        "chapter-{:04}-{}.jpg",
+        chapter.index.max(0),
+        chapter_time_key(chapter.time)
+    ))
+}
+
+/// The picture of `chapter` in the [`ThumbnailEvent::Folder`] of its file.
+pub fn existing_thumbnail_path(folder: &Path, chapter: &Chapter) -> Option<PathBuf> {
+    let path = thumbnail_path(folder, chapter);
     path.exists().then_some(path)
 }
 
 pub fn hover_thumbnail_path(media_path: &Path, seconds: f64) -> PathBuf {
-    cache_root()
-        .join(media_fingerprint(media_path))
+    pictures_folder(media_path)
         .join("hover")
         .join(format!("hover-{}.jpg", chapter_time_key(seconds)))
 }
@@ -108,11 +119,18 @@ fn make_chapter_pictures(
     decode: impl Fn(&Path, f64) -> Option<Vec<u8>>,
     send: impl Fn(ThumbnailEvent),
 ) {
+    let folder = pictures_folder(media_path);
+    if !cancel.load(Ordering::Acquire) {
+        send(ThumbnailEvent::Folder {
+            generation,
+            folder: folder.clone(),
+        });
+    }
     for chapter in chapters {
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        let output = thumbnail_path(media_path, chapter);
+        let output = thumbnail_path(&folder, chapter);
         let keeps = keeps_pictures(media_path);
         if keeps && output.exists() {
             continue;
@@ -324,13 +342,33 @@ struct PosterJob {
     poster: PathBuf,
     /// The durable "no usable frame" sentinel written when even the brightest sample is black.
     sentinel: PathBuf,
+    /// The one that holds the media.
+    volume: Volume,
 }
+
+/// How long a decoder may take for one frame. A drive that wakes up needs some seconds.
+const DECODER_LIMIT: Duration = Duration::from_secs(30);
+/// A file whose decoder took longer is tried again after this.
+const LATE_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// A decoder that is not gone this long after it was killed hangs in a question to its disk.
+const KILL_LIMIT: Duration = Duration::from_secs(2);
+/// So many posters are made at a time, each from another volume: one that hangs leaves the others
+/// a place.
+const POSTER_WORKERS: usize = 2;
 
 #[derive(Default)]
 struct PosterController {
     generation: AtomicU64,
     shutdown: AtomicBool,
-    active_child: Mutex<Option<u32>>,
+    /// The decoders that run. Each leads a process group of its own.
+    active_children: Mutex<HashSet<u32>>,
+}
+
+/// End a decoder and whatever it has started.
+fn kill_group(pid: u32) {
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
 }
 
 /// A cheap, cloneable lifecycle token handed to the worker's processor so a long sampling run
@@ -339,44 +377,58 @@ struct PosterController {
 struct PosterCancel {
     controller: Arc<PosterController>,
     generation: u64,
+    limit: Duration,
+    /// A decoder took longer than `limit`: this file is given up.
+    late: Arc<AtomicBool>,
+    /// The decoder that did not go when it was killed.
+    hung: Arc<Mutex<Option<Child>>>,
 }
 
 impl PosterCancel {
     fn is_cancelled(&self) -> bool {
+        self.is_superseded() || self.late.load(Ordering::Acquire)
+    }
+
+    /// The posters are not wanted any more.
+    fn is_superseded(&self) -> bool {
         self.controller.shutdown.load(Ordering::Acquire)
             || self.controller.generation.load(Ordering::Acquire) != self.generation
     }
 
-    fn register_child(&self, pid: u32) {
+    fn leave_hanging(&self, child: Child) {
+        self.late.store(true, Ordering::Release);
+        self.children().remove(&child.id());
         *self
-            .controller
-            .active_child
+            .hung
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pid);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(child);
+    }
+
+    fn take_hung(&self) -> Option<Child> {
+        self.hung
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    fn children(&self) -> std::sync::MutexGuard<'_, HashSet<u32>> {
+        self.controller
+            .active_children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn register_child(&self, pid: u32) {
+        self.children().insert(pid);
     }
 
     fn try_wait_child(&self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
-        let pid = child.id();
-        let mut active = self
-            .controller
-            .active_child
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if *active == Some(pid) {
-                    *active = None;
-                }
-                Ok(Some(status))
-            }
-            Ok(None) => Ok(None),
-            Err(error) => {
-                if *active == Some(pid) {
-                    *active = None;
-                }
-                Err(error)
-            }
+        let mut active = self.children();
+        let answer = child.try_wait();
+        if !matches!(answer, Ok(None)) {
+            active.remove(&child.id());
         }
+        answer
     }
 }
 
@@ -385,22 +437,23 @@ impl PosterController {
         PosterCancel {
             controller: Arc::clone(self),
             generation: self.generation.load(Ordering::Acquire),
+            limit: DECODER_LIMIT,
+            late: Arc::default(),
+            hung: Arc::default(),
         }
     }
 
     fn cancel_active(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         let active = self
-            .active_child
+            .active_children
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(pid) = *active {
-            // The worker still owns and reaps this one registered child; the signal only
-            // interrupts its blocking decoder promptly. Holding the registration lock through
+        for pid in active.iter() {
+            // The workers still own and reap the registered children; the signal only
+            // interrupts a blocking decoder promptly. Holding the registration lock through
             // kill prevents a reaped PID from being reused between lookup and signal delivery.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            }
+            kill_group(*pid);
         }
     }
 }
@@ -415,9 +468,21 @@ struct PosterQueue {
     /// loop). It is in-memory only, so a genuinely transient failure still retries next launch,
     /// while a durable black-film verdict is remembered by the on-disk sentinel across launches.
     done: HashSet<String>,
-    in_flight: Option<String>,
+    /// When a decoder took too long for these. Their disk may be back later.
+    late: HashMap<String, Instant>,
+    in_flight: HashSet<String>,
+    /// A poster is being made from these, or a decoder hangs there. Nothing else is, until then.
+    busy: HashSet<Volume>,
     suspended: bool,
     shutdown: bool,
+}
+
+impl PosterQueue {
+    fn next(&mut self) -> Option<PosterJob> {
+        let free = |job: &PosterJob| !self.busy.contains(&job.volume);
+        let next = self.pending.iter().position(free)?;
+        self.pending.remove(next)
+    }
 }
 
 struct PosterShared {
@@ -425,11 +490,20 @@ struct PosterShared {
     wake: Condvar,
 }
 
-/// Bounded, asynchronous poster generation for the idle surfaces. Owns a single worker thread
-/// (decoder concurrency of one, so a burst of resumable videos never spawns a pile of native
+impl PosterShared {
+    fn state(&self) -> std::sync::MutexGuard<'_, PosterQueue> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Bounded, asynchronous poster generation for the idle surfaces. Owns [`POSTER_WORKERS`] threads
+/// (one decoder for each volume, so a burst of resumable videos never spawns a pile of native
 /// decodes) and the cache directory the projection reads from.
 pub(crate) struct PosterShelf {
     dir: PathBuf,
+    volume_of: Box<dyn Fn(&Path) -> Volume + Send + Sync>,
     shared: Arc<PosterShared>,
     controller: Arc<PosterController>,
 }
@@ -437,68 +511,107 @@ pub(crate) struct PosterShelf {
 impl PosterShelf {
     /// The production shelf: decode with ffmpeg and score with the shared luma policy.
     fn production(dir: PathBuf) -> Self {
-        Self::with_processor(dir, process_poster)
+        Self::on_volumes(dir, volume_of, process_poster)
     }
 
     /// Construct a shelf with an injected processor so the queue/dedup/cancellation behaviour
-    /// can be unit-tested without a decoder.
-    fn with_processor<F>(dir: PathBuf, mut process: F) -> Self
+    /// can be unit-tested without a decoder. It makes one poster at a time.
+    #[cfg(test)]
+    fn with_processor<F>(dir: PathBuf, process: F) -> Self
     where
         F: FnMut(&PosterJob, &PosterCancel) + Send + 'static,
+    {
+        let process = Mutex::new(process);
+        let one = |_: &Path| Volume::default();
+        Self::on_volumes(dir, one, move |job, cancel| {
+            (process.lock().unwrap())(job, cancel);
+        })
+    }
+
+    fn on_volumes<F>(
+        dir: PathBuf,
+        volume_of: impl Fn(&Path) -> Volume + Send + Sync + 'static,
+        process: F,
+    ) -> Self
+    where
+        F: Fn(&PosterJob, &PosterCancel) + Send + Sync + 'static,
     {
         let shared = Arc::new(PosterShared {
             state: Mutex::new(PosterQueue::default()),
             wake: Condvar::new(),
         });
         let controller = Arc::new(PosterController::default());
-        let worker_shared = Arc::clone(&shared);
-        let worker_controller = Arc::clone(&controller);
-        thread::spawn(move || {
-            loop {
-                let (job, worker_cancel) = {
-                    let mut state = worker_shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    while state.pending.is_empty() && !state.shutdown {
-                        state = worker_shared
-                            .wake
-                            .wait(state)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    }
-                    if state.shutdown {
-                        return;
-                    }
-                    let job = state
-                        .pending
-                        .pop_front()
-                        .expect("pending job checked above");
-                    state.in_flight = Some(poster_key_of(&job));
-                    let cancel = worker_controller.token();
-                    (job, cancel)
-                };
-
-                process(&job, &worker_cancel);
-                let cancelled = worker_cancel.is_cancelled();
-
-                let mut state = worker_shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.active.remove(&poster_key_of(&job));
-                state.in_flight = None;
-                if !cancelled {
-                    state.done.insert(poster_key_of(&job));
-                    // Welcome and History rebuild to show it.
-                    POSTERS_FINISHED.fetch_add(1, Ordering::Release);
-                }
-            }
-        });
+        let process = Arc::new(process);
+        for _ in 0..POSTER_WORKERS {
+            let (shared, controller, process) = (
+                Arc::clone(&shared),
+                Arc::clone(&controller),
+                Arc::clone(&process),
+            );
+            thread::spawn(move || Self::work(&shared, &controller, &*process));
+        }
 
         Self {
             dir,
+            volume_of: Box::new(volume_of),
             shared,
             controller,
+        }
+    }
+
+    fn work(
+        shared: &Arc<PosterShared>,
+        controller: &Arc<PosterController>,
+        process: &dyn Fn(&PosterJob, &PosterCancel),
+    ) {
+        loop {
+            let (job, cancel) = {
+                let mut state = shared.state();
+                let job = loop {
+                    if state.shutdown {
+                        return;
+                    }
+                    if let Some(job) = state.next() {
+                        break job;
+                    }
+                    state = shared
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                };
+                state.in_flight.insert(poster_key_of(&job));
+                state.busy.insert(job.volume.clone());
+                (job, controller.token())
+            };
+
+            process(&job, &cancel);
+
+            let key = poster_key_of(&job);
+            let hung = cancel.take_hung();
+            let mut state = shared.state();
+            state.active.remove(&key);
+            state.in_flight.remove(&key);
+            if let Some(mut child) = hung {
+                // Its disk is silent. The poster is made once the disk is back and it is listed.
+                let (shared, volume) = (Arc::clone(shared), job.volume.clone());
+                thread::spawn(move || {
+                    let _ = child.wait();
+                    shared.state().busy.remove(&volume);
+                    shared.wake.notify_all();
+                });
+                continue;
+            }
+            state.busy.remove(&job.volume);
+            if !cancel.is_superseded() {
+                if cancel.late.load(Ordering::Acquire) {
+                    state.late.insert(key, Instant::now());
+                } else {
+                    state.done.insert(key);
+                }
+                // Welcome and History rebuild to show it.
+                POSTERS_FINISHED.fetch_add(1, Ordering::Release);
+            }
+            shared.wake.notify_all(); // the volume is free for the other worker
         }
     }
 
@@ -516,9 +629,7 @@ impl PosterShelf {
         state.suspended = true;
         state.pending.clear();
         let in_flight = state.in_flight.clone();
-        state
-            .active
-            .retain(|key| in_flight.as_ref().is_some_and(|active| active == key));
+        state.active.retain(|key| in_flight.contains(key));
         // Invalidate the worker token before releasing the queue lock so a fast idle resume
         // cannot admit a new job into the generation being retired.
         self.controller.cancel_active();
@@ -657,7 +768,11 @@ impl PosterShelf {
             return None; // durably no usable frame — keep the placeholder, never re-derive
         }
 
+        // Behind a link it is on another volume. Its disk has just answered.
+        let real = media_path.canonicalize();
+        let volume = (self.volume_of)(real.as_deref().unwrap_or(&media_path));
         let job = PosterJob {
+            volume,
             media_path,
             duration: item.duration,
             poster,
@@ -679,17 +794,28 @@ impl PosterShelf {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Its share was mounted anew while it waited behind a decoder that hangs on the old mount.
+        let waits = state.pending.iter_mut();
+        if let Some(waiting) = waits.into_iter().find(|job| poster_key_of(job) == key) {
+            waiting.volume = job.volume;
+            self.shared.wake.notify_all();
+            return;
+        }
         if state.shutdown
             || state.suspended
             || !permit.holds()
             || state.active.contains(&key)
             || state.done.contains(&key)
+            || state
+                .late
+                .get(&key)
+                .is_some_and(|late| late.elapsed() < LATE_AGAIN)
         {
             return;
         }
         state.active.insert(key);
         state.pending.push_back(job);
-        self.shared.wake.notify_one();
+        self.shared.wake.notify_all();
     }
 }
 
@@ -775,7 +901,8 @@ fn poster_shelf() -> &'static PosterShelf {
 }
 
 /// Lookup-only poster check for the active playback surface. Never initializes or resumes
-/// the idle `PosterShelf` worker and never enqueues ffmpeg generation (#1090).
+/// the idle `PosterShelf` worker and never enqueues ffmpeg generation (#1090). Asks the disk for
+/// the media: never on the window's thread.
 pub(crate) fn lookup_cached_poster(item: &HistoryItem) -> Option<String> {
     lookup_cached_poster_in_dir(&poster_cache_dir(), item)
 }
@@ -1175,14 +1302,14 @@ fn run_poster_command_with_output(command: &mut Command, cancel: &PosterCancel) 
         let mut output = Vec::new();
         stdout.read_to_end(&mut output).map(|_| output)
     });
-    let status = wait_for_poster_command(&mut child, cancel);
-    let output = reader.join().ok()?.ok()?;
-    status.filter(ExitStatus::success).map(|_| output)
+    // Without a status nobody waits for the reader either: the decoder may still hold the pipe.
+    wait_for_poster_command(child, cancel).filter(ExitStatus::success)?;
+    reader.join().ok()?.ok()
 }
 
 fn run_poster_command(command: &mut Command, cancel: &PosterCancel) -> Option<ExitStatus> {
-    let mut child = spawn_poster_command(command, Stdio::null(), cancel).ok()?;
-    wait_for_poster_command(&mut child, cancel)
+    let child = spawn_poster_command(command, Stdio::null(), cancel).ok()?;
+    wait_for_poster_command(child, cancel)
 }
 
 fn spawn_poster_command(
@@ -1193,7 +1320,8 @@ fn spawn_poster_command(
     command
         .stdin(Stdio::null())
         .stdout(stdout)
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     // The decoder must never outlive the GTK process or inherit its log/IPC descriptors. The
     // post-prctl parent check closes the small fork/exec race where the parent exits first.
     unsafe {
@@ -1207,21 +1335,30 @@ fn spawn_poster_command(
             Ok(())
         });
     }
-    let mut child = command.spawn()?;
+    let child = command.spawn()?;
     let pid = child.id();
     cancel.register_child(pid);
     if cancel.is_cancelled() {
-        let _ = child.kill();
+        kill_group(pid);
     }
     Ok(child)
 }
 
-fn wait_for_poster_command(child: &mut Child, cancel: &PosterCancel) -> Option<ExitStatus> {
+fn wait_for_poster_command(mut child: Child, cancel: &PosterCancel) -> Option<ExitStatus> {
+    let begun = Instant::now();
+    let mut killed: Option<Instant> = None;
     loop {
-        if cancel.is_cancelled() {
-            let _ = child.kill();
+        if begun.elapsed() >= cancel.limit {
+            cancel.late.store(true, Ordering::Release);
         }
-        match cancel.try_wait_child(child) {
+        if cancel.is_cancelled() {
+            kill_group(child.id());
+            if killed.get_or_insert_with(Instant::now).elapsed() >= KILL_LIMIT {
+                cancel.leave_hanging(child);
+                return None;
+            }
+        }
+        match cancel.try_wait_child(&mut child) {
             Ok(Some(status)) => {
                 return (!cancel.is_cancelled()).then_some(status);
             }
@@ -1379,8 +1516,12 @@ mod tests {
             generation: 7,
             frames: vec![(i64::from(time) * 1000, vec![time])],
         };
-        assert_eq!(made(false), [alone(0), alone(60)]);
-        assert!(!thumbnail_path(&film, &chapters[0]).exists());
+        let place = ThumbnailEvent::Folder {
+            generation: 7,
+            folder: pictures_folder(&film),
+        };
+        assert_eq!(made(false), [place, alone(0), alone(60)]);
+        assert!(!thumbnail_path(&pictures_folder(&film), &chapters[0]).exists());
         assert_eq!(made(true), [], "it has closed");
     }
 
@@ -1603,6 +1744,167 @@ mod tests {
             done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
             "only one generation should have run"
         );
+    }
+
+    fn volume_by_folder(path: &Path) -> Volume {
+        (path.parent().unwrap().to_owned(), 0)
+    }
+
+    /// A film in the folder of a volume.
+    fn film_on(dir: &Path, volume: &str, name: &str) -> PathBuf {
+        let path = dir.canonicalize().unwrap().join(volume).join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        touch(&path, name.as_bytes());
+        path
+    }
+
+    fn list(shelf: &PosterShelf, films: &[&PathBuf]) {
+        let item = |film: &&PathBuf| video_item(&film.to_string_lossy(), 600.0);
+        let mut items: Vec<_> = films.iter().map(item).collect();
+        shelf.project(&mut items, false);
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_volume_that_hangs_does_not_stop_the_posters_of_the_others() {
+        let dir = unique_dir("hangs");
+        let [silent, behind] = ["1.mkv", "2.mkv"].map(|name| film_on(&dir, "nas", name));
+        let [first, second] = ["3.mkv", "4.mkv"].map(|name| film_on(&dir, "disk", name));
+        let (made, posters) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let shelf = PosterShelf::on_volumes(dir.clone(), volume_by_folder, move |job, _| {
+            let _ = made.send(job.media_path.clone());
+            if job.volume.0.ends_with("nas") {
+                let _ = held.lock().unwrap().recv_timeout(PATIENCE);
+            }
+        });
+        list(&shelf, &[&silent, &behind, &first, &second]);
+        let mut begun: Vec<_> = (0..3)
+            .map(|_| posters.recv_timeout(PATIENCE).unwrap())
+            .collect();
+        begun.sort();
+        assert_eq!(begun, [first, second, silent]);
+        assert!(posters.recv_timeout(Duration::from_millis(50)).is_err());
+        release.send(()).unwrap();
+        assert_eq!(posters.recv_timeout(PATIENCE), Ok(behind));
+    }
+
+    #[test]
+    fn a_decoder_that_cannot_be_killed_holds_its_volume_and_no_place() {
+        let dir = unique_dir("unkillable");
+        let [silent, behind] = ["1.mkv", "2.mkv"].map(|name| film_on(&dir, "nas", name));
+        let [disk, other] = ["disk", "other"].map(|volume| film_on(&dir, volume, "3.mkv"));
+        let (made, posters) = mpsc::channel();
+        let decoder = || Command::new("sleep").arg("60").spawn().unwrap();
+        let hung = Mutex::new(Some(decoder()));
+        let pid = hung.lock().unwrap().as_ref().unwrap().id();
+        // Two posters at a time are only possible when the one that hangs has given up its place.
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let shelf = PosterShelf::on_volumes(dir.clone(), volume_by_folder, move |job, cancel| {
+            if !job.volume.0.ends_with("nas") {
+                both.wait();
+            } else if let Some(child) = hung.lock().unwrap().take() {
+                cancel.leave_hanging(child);
+            }
+            let _ = made.send(job.media_path.clone());
+        });
+        list(&shelf, &[&silent]);
+        assert_eq!(posters.recv_timeout(PATIENCE), Ok(silent.clone()));
+        list(&shelf, &[&behind, &disk, &other]);
+        for _ in 0..2 {
+            assert_ne!(posters.recv_timeout(PATIENCE), Ok(behind.clone()));
+        }
+        assert!(posters.recv_timeout(Duration::from_millis(50)).is_err());
+        // The disk is back, and the decoder ends.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        assert_eq!(posters.recv_timeout(PATIENCE), Ok(behind));
+        list(&shelf, &[&silent]);
+        assert_eq!(posters.recv_timeout(PATIENCE), Ok(silent), "tried again");
+    }
+
+    #[test]
+    fn a_poster_that_waits_for_an_old_mount_is_made_from_the_new_one() {
+        let dir = unique_dir("remount");
+        let [hangs, behind] = ["1.mkv", "2.mkv"].map(|name| film_on(&dir, "nas", name));
+        let mount = Arc::new(AtomicU64::new(1));
+        let now = Arc::clone(&mount);
+        let (made, posters) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let first = hangs.clone();
+        let volume = move |path: &Path| {
+            let folder = path.parent().unwrap().to_owned();
+            (folder, now.load(Ordering::SeqCst))
+        };
+        let shelf = PosterShelf::on_volumes(dir.clone(), volume, move |job, _| {
+            let _ = made.send(job.media_path.clone());
+            if job.media_path == first {
+                let _ = held.lock().unwrap().recv_timeout(PATIENCE);
+            }
+        });
+        list(&shelf, &[&hangs, &behind]);
+        assert_eq!(posters.recv_timeout(PATIENCE), Ok(hangs));
+        assert!(posters.recv_timeout(Duration::from_millis(50)).is_err());
+        mount.store(2, Ordering::SeqCst);
+        list(&shelf, &[&behind]);
+        let answer = posters.recv_timeout(Duration::from_secs(5));
+        let _ = release.send(());
+        assert_eq!(answer, Ok(behind));
+    }
+
+    #[test]
+    fn a_film_whose_disk_was_too_slow_gets_its_poster_later() {
+        let dir = unique_dir("late");
+        let film = film_on(&dir, "nas", "1.mkv");
+        let (made, posters) = mpsc::channel();
+        let shelf = PosterShelf::on_volumes(dir.clone(), volume_by_folder, move |job, cancel| {
+            cancel.late.store(true, Ordering::Release);
+            let _ = made.send(job.media_path.clone());
+        });
+        list(&shelf, &[&film]);
+        assert_eq!(posters.recv_timeout(PATIENCE), Ok(film.clone()));
+        let deadline = Instant::now() + PATIENCE;
+        while shelf.shared.state().late.is_empty() {
+            assert!(Instant::now() < deadline, "it is taken for done");
+            thread::sleep(Duration::from_millis(2));
+        }
+        list(&shelf, &[&film]);
+        assert!(posters.recv_timeout(Duration::from_millis(50)).is_err());
+        for late in shelf.shared.state().late.values_mut() {
+            *late = late.checked_sub(LATE_AGAIN).unwrap();
+        }
+        list(&shelf, &[&film]);
+        assert_eq!(posters.recv_timeout(PATIENCE), Ok(film));
+    }
+
+    #[test]
+    fn a_decoder_that_takes_too_long_is_ended_with_what_it_has_started() {
+        let dir = unique_dir("too-long");
+        let note = dir.join("pid");
+        let controller = Arc::new(PosterController::default());
+        let mut cancel = controller.token();
+        cancel.limit = Duration::from_secs(1);
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 60 & echo $! > \"$0\"; wait"])
+            .arg(&note);
+        assert_eq!(run_poster_command_with_output(&mut command, &cancel), None);
+        assert!(cancel.is_cancelled() && !cancel.is_superseded());
+        assert!(cancel.take_hung().is_none(), "it is gone");
+        assert!(cancel.children().is_empty());
+        let child = fs::read_to_string(&note).unwrap();
+        let state = PathBuf::from(format!("/proc/{}/stat", child.trim()));
+        let runs = || {
+            // Ended, but nobody has asked for its status: that is up to the system.
+            fs::read_to_string(&state).is_ok_and(|text| !text.contains(") Z "))
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while runs() {
+            assert!(Instant::now() < deadline, "its child runs on");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

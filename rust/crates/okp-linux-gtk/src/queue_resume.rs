@@ -150,7 +150,9 @@ pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
     }
     let queue = {
         let mut state = state.borrow_mut();
-        if state.mpv.is_none() {
+        // A film that was chosen in History or on Home, and whose disk is silent, may be gone. Then
+        // the queue comes back after all, so it is not taken yet.
+        if state.mpv.is_none() || state.playlist.looks_for().is_some() {
             return false;
         }
         let Some(queue) = state.queue_resume.take() else {
@@ -297,9 +299,21 @@ pub(crate) fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<
     same_row(row, source).then(|| row.clone())
 }
 
+/// The viewer plays the page now: a film they had chosen before, whose disk has not answered, does
+/// not come over it. A folder that is still being read opens all the same.
+pub(crate) fn give_up_the_file_looked_for(state: &Rc<RefCell<PlayerState>>) {
+    let looks = state.borrow().playlist.looks_for().is_some();
+    if looks {
+        crate::playlist_ops::drop_earlier_open(state);
+    }
+}
+
 /// Open the page `row`, the current one of the queue, and play it from `place`. `chosen`: the
 /// viewer asked for it. Otherwise its saved copy failed, and it goes on from the network.
 fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, chosen: bool) {
+    if chosen {
+        give_up_the_file_looked_for(state);
+    }
     {
         let mut state = state.borrow_mut();
         state.next_launch_directives = Some(LaunchDirectives {
@@ -388,6 +402,7 @@ pub(crate) fn plays_waiting_page(
     if !in_front && !parked && !back {
         return false;
     }
+    give_up_the_file_looked_for(state);
     // The second a link names comes with the launch.
     let named = {
         let state = state.borrow();
@@ -637,7 +652,7 @@ pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
         let state = state.borrow();
         state.remote.is_unnamed(state.source_generation)
     };
-    crate::playlist_ops::retire_loaded_media(state);
+    crate::playlist_ops::retire_but_the_file_looked_for(state);
     {
         // The phone hears of the card too, before anything loads.
         let mut state = state.borrow_mut();
@@ -1289,7 +1304,7 @@ pub(crate) fn save_queue_for_next_start(
 pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
     state.queue_resume.forget_saved(source); // the player may be closing
     forget_queues(state, |queue| {
-        queue.is_reading() || okp_core::queue_resume::contains_source(queue.list(), source)
+        queue.may_gain_rows() || okp_core::queue_resume::contains_source(queue.list(), source)
     });
     if current_history_source(state).is_some_and(|front| same_video(&front, source)) {
         forget_place_to_open_at(state);

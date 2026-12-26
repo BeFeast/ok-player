@@ -504,7 +504,7 @@ pub(crate) fn mpris_tracklist_from_state(
                 title: playlist_item_title(state, item),
                 uri,
                 duration_us: is_current.then_some(current_duration_us).flatten(),
-                art_url: mpris_playlist_item_art_url(item),
+                art_url: mpris_playlist_item_art_url(state, item),
             }
         })
         .collect();
@@ -616,11 +616,15 @@ fn mpris_public_url(url: &str) -> Option<String> {
     (!okp_core::jellyfin::is_direct_play(url)).then(|| url.to_owned())
 }
 
-pub(crate) fn mpris_playlist_item_art_url(item: &PlaylistItem) -> Option<String> {
+pub(crate) fn mpris_playlist_item_art_url(
+    state: &PlayerState,
+    item: &PlaylistItem,
+) -> Option<String> {
     match item {
-        PlaylistItem::Local(path) => mpris_local_art_url(path),
-        PlaylistItem::Url(_) => mpris_app_icon_art_url(),
+        PlaylistItem::Local(path) => state.local_art.of(path),
+        PlaylistItem::Url(_) => None,
     }
+    .or_else(mpris_app_icon_art_url)
 }
 
 pub(crate) fn mpris_title_uri_and_art(
@@ -635,8 +639,9 @@ pub(crate) fn mpris_title_uri_and_art(
     if let Some(path) = state.current_file.as_ref() {
         let title = current_media_title(state);
         let uri = local_file_uri(path);
-        let art_url = mpris_sidecar_art_url(path)
-            .or_else(|| mpris_embedded_art_url(path))
+        let art_url = state
+            .local_art
+            .of_open(path, state.source_generation)
             .or_else(details_art)
             .or_else(mpris_app_icon_art_url);
         return (title, Some(uri), art_url);
@@ -661,70 +666,16 @@ pub(crate) fn local_file_uri(path: &Path) -> String {
     gtk::gio::File::for_path(path).uri().to_string()
 }
 
-pub(crate) fn mpris_local_art_url(media_path: &Path) -> Option<String> {
-    mpris_sidecar_art_url(media_path)
-        .or_else(|| mpris_embedded_art_url(media_path))
-        .or_else(mpris_app_icon_art_url)
-}
-
-pub(crate) fn mpris_sidecar_art_url(media_path: &Path) -> Option<String> {
-    let cache = MPRIS_SIDECAR_ART_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut cache) = cache.lock() {
-        if let Some(cached) = cache.get(media_path) {
-            return cached.clone();
-        }
-        let resolved = mpris_sidecar_art_path(media_path).map(|path| local_file_uri(&path));
-        cache.insert(media_path.to_path_buf(), resolved.clone());
-        return resolved;
-    }
-
-    mpris_sidecar_art_path(media_path).map(|path| local_file_uri(&path))
-}
-
-pub(crate) fn mpris_embedded_art_url(media_path: &Path) -> Option<String> {
-    if !media_formats::is_audio(media_path) {
-        return None;
-    }
-
-    let key = mpris_embedded_art_cache_key(media_path)?;
-    let cache = MPRIS_EMBEDDED_ART_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut cache) = cache.lock() else {
-        return None;
-    };
-
-    match cache.get(&key) {
-        Some(MprisEmbeddedArtCacheEntry::Pending) => return None,
-        Some(MprisEmbeddedArtCacheEntry::Ready(path)) => {
-            return path.as_ref().map(|path| local_file_uri(path));
-        }
-        None => {}
-    }
-
-    cache.insert(key.clone(), MprisEmbeddedArtCacheEntry::Pending);
-    drop(cache);
-    spawn_mpris_embedded_art_extraction(key);
-    None
-}
-
-pub(crate) fn spawn_mpris_embedded_art_extraction(key: MprisEmbeddedArtCacheKey) {
-    let thread_key = key.clone();
-    let spawn_result = thread::Builder::new()
-        .name("okp-mpris-art".to_owned())
-        .spawn(move || {
-            let resolved = mpris_extract_embedded_art_path(&thread_key);
-            let cache = MPRIS_EMBEDDED_ART_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-            if let Ok(mut cache) = cache.lock() {
-                cache.insert(thread_key, MprisEmbeddedArtCacheEntry::Ready(resolved));
-            }
-        });
-
-    if let Err(error) = spawn_result {
-        eprintln!("Failed to spawn MPRIS embedded artwork extraction: {error}");
-        let cache = MPRIS_EMBEDDED_ART_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut cache) = cache.lock() {
-            cache.insert(key, MprisEmbeddedArtCacheEntry::Ready(None));
-        }
-    }
+/// The address of the picture beside `media_path`, or of the one inside a song. Asks its disk:
+/// never on the window's thread.
+pub(crate) fn find_local_art(media_path: &Path) -> Option<String> {
+    let picture = mpris_sidecar_art_path(media_path).or_else(|| {
+        media_formats::is_audio(media_path)
+            .then(|| mpris_embedded_art_cache_key(media_path))
+            .flatten()
+            .and_then(|key| mpris_extract_embedded_art_path(&key))
+    });
+    picture.map(|path| local_file_uri(&path))
 }
 
 pub(crate) fn mpris_extract_embedded_art_path(key: &MprisEmbeddedArtCacheKey) -> Option<PathBuf> {

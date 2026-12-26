@@ -1121,6 +1121,9 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     }
     crate::queue_resume::forget_queues(state, |_| true);
     crate::queue_resume::forget_places(state);
+    if state.playlist.looks_for().is_some() {
+        state.playlist.stop_opening(); // the row it was chosen from is gone
+    }
     // The places in Jellyfin films are part of the history (#1584).
     let films = crate::queue_resume::open_films(state);
     let library = state.library.upgrade();
@@ -1141,7 +1144,13 @@ pub(crate) fn close_current_media(
     status_toast: &StatusToast,
 ) -> bool {
     if !has_loaded_media(state) {
-        return false;
+        // A film whose disk has not answered would begin by itself, maybe minutes later.
+        let waits = state.borrow().playlist.looks_for().is_some();
+        if waits {
+            crate::playlist_ops::drop_earlier_open(state);
+            status_toast.show("No longer waiting for the disk");
+        }
+        return waits;
     }
 
     save_current_progress(state);

@@ -1174,17 +1174,46 @@ pub(crate) fn recent_card(
 /// What a Recents card and a History row say when their local file has gone away.
 pub(crate) const MISSING_HISTORY_FILE_NOTICE: &str = "History file is no longer available";
 
-/// Reopen a persisted History identity through the same load route as its original open.
-/// Returns `false` only when a local file disappeared after the History model was built.
-pub(crate) fn load_history_source(state: &Rc<RefCell<PlayerState>>, source: PlaylistItem) -> bool {
-    match source {
-        PlaylistItem::Local(path) if !path.is_file() => false,
-        PlaylistItem::Local(path) => {
-            load_media_path(state, path);
-            true
+/// A disk that is awake answers within this, and the file opens with the click. The window waits
+/// no longer than that.
+const DISK_PATIENCE: Duration = Duration::from_millis(100);
+
+/// Reopen a persisted History identity. The disk is asked whether a local file is still there, and
+/// may answer late or never: [`crate::playlist_ops::poll_playlist`] opens the file then, or says
+/// that it is gone, unless the viewer has opened something else.
+pub(crate) fn open_history_source(
+    state: &Rc<RefCell<PlayerState>>,
+    source: PlaylistItem,
+) -> crate::playlist_ops::PlaylistPoll {
+    let path = match source {
+        PlaylistItem::Local(path) => path,
+        PlaylistItem::Url(url) => {
+            let played = load_history_url(state, url);
+            return crate::playlist_ops::PlaylistPoll {
+                played,
+                toast: (!played).then_some(MISSING_HISTORY_FILE_NOTICE),
+            };
         }
-        PlaylistItem::Url(url) => load_history_url(state, url),
+    };
+    crate::playlist_ops::note_choice(state);
+    {
+        let mut state = state.borrow_mut();
+        state.open_nothing_message = MISSING_HISTORY_FILE_NOTICE;
+        state.playlist.open_remembered(path, DISK_PATIENCE);
     }
+    crate::playlist_ops::poll_playlist(state)
+}
+
+/// Whether [`open_history_source`] opened it, once the disk has answered.
+#[cfg(test)]
+pub(crate) fn load_history_source(state: &Rc<RefCell<PlayerState>>, source: PlaylistItem) -> bool {
+    let mut played = open_history_source(state, source).played;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while state.borrow().playlist.looks_for().is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+        played |= crate::playlist_ops::poll_playlist(state).played;
+    }
+    played
 }
 
 /// Returns `(visible_count, remaining_count)` for a bounded History page.

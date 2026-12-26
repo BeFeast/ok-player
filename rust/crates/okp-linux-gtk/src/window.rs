@@ -28,40 +28,48 @@ pub(crate) fn parse_launch_args_from_cwd(
         ..LaunchArgs::default()
     };
 
-    for text in parsed.files {
-        add_launch_text_arg(&mut launch, &text, cwd);
-    }
+    let mut named: Vec<PlaylistItem> = parsed
+        .files
+        .into_iter()
+        .filter_map(|text| launch_text_arg(&text, cwd))
+        .collect();
 
     // Preserve non-UTF-8 POSIX paths. The portable parser intentionally handles strings only;
     // raw filesystem arguments still follow the existing path classification in the shell.
     for arg in args.into_iter().filter(|arg| arg.to_str().is_none()) {
         if !ok_player_uri::is_link(&arg) {
-            add_launch_path_arg(&mut launch, launch_path_arg(arg, cwd));
+            named.push(PlaylistItem::Local(absolute_arg(arg.into(), cwd)));
+        }
+    }
+
+    // A file named with `..` would have other History entries than the same file opened elsewhere.
+    // All are asked together: there is no window yet, and their disk may be silent.
+    okp_core::parent_steps::drop_parent_steps(named.iter_mut().filter_map(|item| match item {
+        PlaylistItem::Local(path) => Some(path),
+        PlaylistItem::Url(_) => None,
+    }));
+    for item in named {
+        match item {
+            PlaylistItem::Local(path) => add_launch_path_arg(&mut launch, path),
+            url => push_unique_playlist_item(&mut launch.items, url),
         }
     }
 
     launch
 }
 
-pub(crate) fn add_launch_text_arg(launch: &mut LaunchArgs, text: &str, cwd: Option<&Path>) {
+fn launch_text_arg(text: &str, cwd: Option<&Path>) -> Option<PlaylistItem> {
     // A command line carrying an ok-player: link never reaches this parser (see
     // `command_line_launch`). Should one arrive here anyway it is dropped before the URL/path
     // branches, so a link is never mistaken for a stream URL and handed to the engine.
     if ok_player_uri::is_link(std::ffi::OsStr::new(text)) {
-        return;
+        return None;
     }
-
     if media_formats::is_playable_url(Some(text)) {
-        push_unique_playlist_item(&mut launch.items, PlaylistItem::Url(text.to_owned()));
-        return;
+        return Some(PlaylistItem::Url(text.to_owned()));
     }
-
-    if let Some(path) = file_uri_path(text) {
-        add_launch_path_arg(launch, path);
-        return;
-    }
-
-    add_launch_path_arg(launch, launch_path_arg(text.into(), cwd));
+    let path = file_uri_path(text).unwrap_or_else(|| absolute_arg(text.into(), cwd));
+    Some(PlaylistItem::Local(path))
 }
 
 pub(crate) fn file_uri_path(text: &str) -> Option<PathBuf> {
@@ -69,15 +77,11 @@ pub(crate) fn file_uri_path(text: &str) -> Option<PathBuf> {
     gtk::gio::File::for_uri(text).path()
 }
 
-/// A file named with `..` would have other History entries than the same file opened elsewhere.
-pub(crate) fn launch_path_arg(arg: std::ffi::OsString, cwd: Option<&Path>) -> PathBuf {
-    let path = PathBuf::from(arg);
-    if path.is_relative()
-        && let Some(cwd) = cwd
-    {
-        return okp_core::parent_steps::without_parent_steps(cwd.join(path));
+fn absolute_arg(path: PathBuf, cwd: Option<&Path>) -> PathBuf {
+    match cwd {
+        Some(cwd) if path.is_relative() => cwd.join(path),
+        _ => path,
     }
-    okp_core::parent_steps::without_parent_steps(path)
 }
 
 pub(crate) fn add_launch_path_arg(launch: &mut LaunchArgs, path: PathBuf) {
