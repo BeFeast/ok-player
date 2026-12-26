@@ -253,13 +253,16 @@ final class HistoryIntegration: NSObject {
     }
 
     /// The Find panel opens in the closest folder that is still there. A network disk can take its
-    /// time to tell, or for ever: then the panel opens without one, for a file on another disk.
+    /// time to tell, or for ever: then the panel opens in the home folder.
     private func chooseFile(for entry: HistoryEntry, chosen: @escaping (URL) -> Void) {
         let old = URL(fileURLWithPath: entry.source.location, isDirectory: false)
-        ClosestFolder.find(for: old) { [weak self] in self?.chooseFile(replacing: old, in: $0, chosen: chosen) }
+        ClosestFolder.find(for: old) { [weak self] folder in
+            // Without one macOS would choose, perhaps the last one on that very disk.
+            self?.chooseFile(replacing: old, in: folder ?? FileManager.default.homeDirectoryForCurrentUser, chosen: chosen)
+        }
     }
 
-    private func chooseFile(replacing old: URL, in folder: URL?, chosen: @escaping (URL) -> Void) {
+    private func chooseFile(replacing old: URL, in folder: URL, chosen: @escaping (URL) -> Void) {
         guard showsHistory, let window = confirmationWindow(preferred: nil), window.attachedSheet == nil else { return }
         let panel = NSOpenPanel()
         panel.message = "Where is “\(old.lastPathComponent)” now?"
