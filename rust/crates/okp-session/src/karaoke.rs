@@ -291,6 +291,34 @@ impl Working {
     }
 }
 
+/// A cancelled job that still has to tell the service, once the player closes.
+pub struct KaraokeFarewell(Arc<Workers>);
+
+impl KaraokeFarewell {
+    /// Whether the service has been told and no unfinished file is left within `limit`.
+    pub fn wait(&self, limit: Duration) -> bool {
+        let running = lock(&self.0.running);
+        let (running, _) = self
+            .0
+            .finished
+            .wait_timeout_while(running, limit, |running| *running > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        *running == 0
+    }
+
+    /// The wait on a thread of its own. `None` when there is no thread for it: closing goes on
+    /// without.
+    #[must_use]
+    pub fn wait_aside(self, limit: Duration) -> Option<thread::JoinHandle<()>> {
+        thread::Builder::new()
+            .name("okp-karaoke-farewell".to_owned())
+            .spawn(move || {
+                self.wait(limit);
+            })
+            .ok()
+    }
+}
+
 impl Drop for Working {
     fn drop(&mut self) {
         *lock(&self.0.running) -= 1;
@@ -364,14 +392,15 @@ impl SessionKaraoke {
     /// service has been told and no unfinished file is left. False when that took longer
     /// than `limit`; the end of the process then breaks the connection.
     pub fn shutdown(&mut self, limit: Duration) -> bool {
+        self.shutdown_detached()
+            .is_none_or(|farewell| farewell.wait(limit))
+    }
+
+    /// The same without the wait, which is what comes back. `None` when no job runs: then
+    /// there is nothing to wait for.
+    pub fn shutdown_detached(&mut self) -> Option<KaraokeFarewell> {
         self.dispatch(&KaraokeAction::Cancel {});
-        let running = lock(&self.workers.running);
-        let (running, _) = self
-            .workers
-            .finished
-            .wait_timeout_while(running, limit, |running| *running > 0)
-            .unwrap_or_else(PoisonError::into_inner);
-        *running == 0
+        (*lock(&self.workers.running) > 0).then(|| KaraokeFarewell(Arc::clone(&self.workers)))
     }
 
     /// The directory of the stems this file plays or can switch to.

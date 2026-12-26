@@ -612,6 +612,10 @@ pub(crate) fn connect_progress_persistence(
         let _ = history::report_history_events(close_state.borrow_mut().history.finish());
         shutdown_replay_cache(&close_state);
         let save_worker = shutdown_save_video(&close_state);
+        let karaoke_worker = close_state
+            .borrow_mut()
+            .karaoke
+            .shutdown_detached(crate::save_video::SHUTDOWN_GRACE);
         let scribe_worker = shutdown_scribe_send(&close_state);
         let trash_worker = crate::history_actions::finish_trash(&close_state);
         let default_worker = crate::integration::finish_making_default();
@@ -622,6 +626,7 @@ pub(crate) fn connect_progress_persistence(
         let workers: Vec<_> = [
             queue_worker,
             save_worker,
+            karaoke_worker,
             scribe_worker,
             trash_worker,
             default_worker,

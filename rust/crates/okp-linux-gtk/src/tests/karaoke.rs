@@ -17,7 +17,7 @@ use okp_mpv::{Track, TrackKind};
 use okp_session::karaoke::{EngineStep, KaraokeAction, KaraokeMode, KaraokeState};
 
 #[derive(Clone, Debug)]
-enum ServerBehavior {
+pub(super) enum ServerBehavior {
     Complete {
         include_vocals: bool,
         lyrics: Option<String>,
@@ -26,12 +26,14 @@ enum ServerBehavior {
         include_vocals: bool,
     },
     HoldUntilCancelled,
+    /// Takes the cancel and says nothing for this long.
+    HoldAndTakeCancelsSilently(Duration),
     Unauthorized,
     DelayThenComplete(Duration),
 }
 
-struct LocalKaraokeServer {
-    base_url: String,
+pub(super) struct LocalKaraokeServer {
+    pub(super) base_url: String,
     uploads: Arc<AtomicUsize>,
     cancels: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
@@ -39,7 +41,7 @@ struct LocalKaraokeServer {
 }
 
 impl LocalKaraokeServer {
-    fn start(behavior: ServerBehavior) -> Self {
+    pub(super) fn start(behavior: ServerBehavior) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test service");
         listener
             .set_nonblocking(true)
@@ -91,7 +93,7 @@ impl LocalKaraokeServer {
         self.uploads.load(Ordering::Acquire)
     }
 
-    fn cancel_count(&self) -> usize {
+    pub(super) fn cancel_count(&self) -> usize {
         self.cancels.load(Ordering::Acquire)
     }
 }
@@ -164,7 +166,9 @@ fn handle_connection(
         }
         let status = match behavior {
             ServerBehavior::FailOnceThenComplete { .. } if n == 1 => "failed",
-            ServerBehavior::HoldUntilCancelled => "separating",
+            ServerBehavior::HoldUntilCancelled | ServerBehavior::HoldAndTakeCancelsSilently(_) => {
+                "separating"
+            }
             _ => "completed",
         };
         let error = if status == "failed" {
@@ -181,6 +185,9 @@ fn handle_connection(
 
     if method == "POST" && path.starts_with("/jobs/") && path.ends_with("/cancel") {
         cancels.fetch_add(1, Ordering::AcqRel);
+        if let ServerBehavior::HoldAndTakeCancelsSilently(silence) = behavior {
+            thread::sleep(*silence);
+        }
         if let Some(id_str) = path
             .strip_prefix("/jobs/")
             .and_then(|rest| rest.strip_suffix("/cancel"))
@@ -201,7 +208,10 @@ fn handle_connection(
         let is_cancelled = cancelled_jobs.lock().unwrap().contains(&id);
         let status = if is_cancelled {
             "cancelled"
-        } else if matches!(behavior, ServerBehavior::HoldUntilCancelled) {
+        } else if matches!(
+            behavior,
+            ServerBehavior::HoldUntilCancelled | ServerBehavior::HoldAndTakeCancelsSilently(_)
+        ) {
             "separating"
         } else {
             "completed"
