@@ -3804,6 +3804,15 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
         drop_parked_file(&mut run.state.borrow_mut(), &folder.item(0));
         clear_history_state(&mut run.state.borrow_mut()).unwrap();
         assert_eq!(swap_lanes(&run.state), LaneReturn::Swapped);
+        // Until the engine has the pause, it still tells of the film, which plays.
+        let deadline = Instant::now() + LIMIT;
+        while !run.playback().paused {
+            assert!(
+                Instant::now() < deadline,
+                "the pause never reached the engine"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
         run.until_loaded();
         assert_eq!(
             run.state.borrow().current_file,
