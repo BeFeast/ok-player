@@ -376,5 +376,6 @@ assert_contains "$missing_output/results.tsv" \
 
 printf 'Linux window regression smoke runner tests passed.\n'
 
-# The workflow names its tests one by one. This one is of the same check.
+# The workflow names its tests one by one. These are of the same kind of check.
 "$ROOT/scripts/tests/linux-window-drag-waits.Tests.sh"
+"$ROOT/scripts/tests/smoke-waits.Tests.sh"
