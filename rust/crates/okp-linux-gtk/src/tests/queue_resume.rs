@@ -3828,3 +3828,120 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
         run.stop();
     }
 }
+
+/// The rule of `okp_core::queue_resume::Unshown`: the queue of the last start was never on screen, and
+/// what a private session opens does not cost it, whatever becomes of that after the session.
+#[test]
+fn a_film_of_a_private_session_leaves_the_queue_that_nobody_has_seen() {
+    type Then = fn(&Run, &Folder);
+    let ways: [(&str, Then, bool); 5] = [
+        (
+            "closed",
+            |run, _| clear_loaded_media_state(&run.state),
+            true,
+        ),
+        (
+            "ended",
+            |run, _| {
+                assert!(!advance_playlist_on_eof(&run.state));
+                assert!(!has_loaded_media(&run.state));
+            },
+            true,
+        ),
+        (
+            "the next one follows",
+            |run, _| {
+                assert!(navigate_playlist(&run.state, 1));
+                run.until_loaded();
+            },
+            true,
+        ),
+        ("it plays on", |_, _| {}, true),
+        (
+            "a film is opened in public",
+            |run, folder| {
+                load_media_path(&run.state, folder.files[4].clone());
+                run.until_loaded();
+            },
+            false,
+        ),
+    ];
+    for (way, then, stays) in ways {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        run.private(true); // before the queue could be shown
+        let mut films = vec![folder.item(3)];
+        if way == "the next one follows" {
+            films.push(folder.item(0));
+        }
+        assert!(play_list(&run.state, films));
+        run.until_loaded();
+        assert!(folder.document().exists(), "{way}");
+        run.private(false);
+        run.poll();
+        then(&run, &folder);
+        run.poll();
+        assert_eq!(folder.document().exists(), stays, "{way}: a crash now");
+    }
+}
+
+/// Answers for a folder when the test says so, with the files that it holds.
+struct SlowFolder {
+    answers: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    holds: Vec<PathBuf>,
+}
+
+impl okp_session::playlist::FolderReader for SlowFolder {
+    fn read_dir(&self, _: &Path) -> std::io::Result<Box<dyn Iterator<Item = PathBuf> + '_>> {
+        let answers = self.answers.lock().unwrap();
+        let _ = answers.recv_timeout(LIMIT);
+        Ok(Box::new(self.holds.iter().cloned()))
+    }
+
+    fn is_dir(&self, _: &Path) -> bool {
+        true
+    }
+
+    fn read_to_string(&self, _: &Path) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
+/// The folder was chosen while the window was still empty, and takes longer than the saved queue.
+#[test]
+fn a_folder_that_holds_nothing_to_play_does_not_cost_the_saved_queue() {
+    for plays in [false, true] {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        let (disk, answers) = std::sync::mpsc::channel();
+        let holds = if plays {
+            vec![folder.files[4].clone()]
+        } else {
+            vec![folder.root.path().join("notes.txt")]
+        };
+        let reader = SlowFolder {
+            answers: std::sync::Mutex::new(answers),
+            holds,
+        };
+        run.state.borrow_mut().playlist =
+            SessionPlaylist::with_reader(std::sync::Arc::new(|| {}), std::sync::Arc::new(reader));
+        let chosen = folder.root.path().join("pictures");
+        assert!(open_selected_local_paths(&run.state, vec![chosen], ""));
+        let deadline = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < deadline {
+            run.poll();
+            assert!(!has_loaded_media(&run.state));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(folder.document().exists(), "a crash now");
+        disk.send(()).unwrap();
+        run.until("something loads", |run| has_loaded_media(&run.state));
+        let current = folder.item(if plays { 4 } else { 1 });
+        assert_eq!(current_history_source(&run.state.borrow()), Some(current));
+        assert_eq!(run.items().len(), if plays { 1 } else { 3 });
+        assert!(!folder.document().exists());
+        drop(disk);
+    }
+}

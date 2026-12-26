@@ -150,9 +150,10 @@ pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
     }
     let queue = {
         let mut state = state.borrow_mut();
-        // A film that was chosen in History or on Home, and whose disk is silent, may be gone. Then
-        // the queue comes back after all, so it is not taken yet.
-        if state.mpv.is_none() || state.playlist.looks_for().is_some() {
+        // What the viewer has chosen is still looked for or read: a film on a silent disk may be gone,
+        // and a folder may hold nothing that plays. Then the queue comes back after all, so it is not
+        // taken yet.
+        if state.mpv.is_none() || state.playlist.is_opening() {
             return false;
         }
         let Some(queue) = state.queue_resume.take() else {
@@ -716,7 +717,7 @@ pub(crate) fn parked_queue_goes(state: &mut PlayerState) {
         return;
     };
     state.queue_resume.restoring(row, position);
-    state.queue_resume.cancel();
+    state.queue_resume.leaves();
 }
 
 /// Whether the title in front is one that came back and plays or can play now. Asking the
