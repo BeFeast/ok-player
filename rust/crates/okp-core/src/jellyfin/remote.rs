@@ -8,7 +8,7 @@ use super::libraries::{self, Libraries};
 use super::visibility::Visibility;
 use super::{
     Catalogue, Failure, Jellyfin, Scope, Server, Session, Shelf, allowed, catalogue, discover,
-    movies, posters,
+    movies, posters, turn_is_over,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -361,7 +361,9 @@ impl Jellyfin {
     ) -> Result<Result<T, Failure>, Failure> {
         match &answer {
             Err(Failure::Denied) => self.libraries.refuse(root),
-            // The others would not answer either, each only after its time is up.
+            // It hangs. It is not asked for anything else now, and what was found is shown.
+            Err(Failure::Unavailable) if turn_is_over() => {}
+            // When it is away, the others would not answer either.
             Err(Failure::Unavailable) => server.account()?,
             Err(Failure::InvalidReply) | Ok(_) => {}
             Err(_) => return answer.map(Ok),
@@ -421,6 +423,13 @@ fn library_ids(policy: &Visibility, collection: &str) -> Vec<Uuid> {
         .iter()
         .filter_map(|root| Uuid::try_parse(root["id"].as_str()?).ok())
         .collect()
+}
+
+impl RemoteFailure {
+    /// What a phone is told of a server that does not answer.
+    pub(crate) fn away() -> &'static str {
+        Failure::Unavailable.message()
+    }
 }
 
 impl From<Failure> for RemoteFailure {

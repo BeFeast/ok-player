@@ -159,12 +159,11 @@ impl SessionUrlPosters {
         lock(&self.state).held = Some(held);
     }
 
-    /// `url` plays now. What was held for another page is over.
-    pub fn fetch_held(&self, url: &str) {
+    /// `url` plays now. What was held for another page is over. Returns as [`Self::fetch`].
+    pub fn fetch_held(&self, url: &str) -> bool {
         let held = lock(&self.state).held.take();
-        if let Some((_, thumbnail)) = held.filter(|(page, _)| page == url) {
-            self.fetch(url, thumbnail.as_deref());
-        }
+        held.filter(|(page, _)| page == url)
+            .is_some_and(|(_, thumbnail)| self.fetch(url, thumbnail.as_deref()))
     }
 
     /// Returns whether a cache check or download started.
@@ -742,7 +741,8 @@ mod tests {
         posters.hold(SHARED, None);
         finish(&posters);
         assert!(!stored(), "it waits");
-        posters.fetch_held(CLIP); // another page plays instead
+        posters.hold(SHARED, Some("https://127.0.0.1:9/picture.jpg")); // nobody is there
+        assert!(!posters.fetch_held(CLIP), "another page plays instead");
         posters.fetch_held(SHARED);
         finish(&posters);
         assert!(!stored());

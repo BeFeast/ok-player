@@ -483,8 +483,12 @@ fn note_page_plays(state: &mut PlayerState) {
 
 /// Whether the card in front tells that the video `row` did not open.
 pub(crate) fn video_failed(state: &PlayerState, row: &PlaylistItem) -> bool {
+    is_video(row) && failed_in_front(state, row)
+}
+
+/// Whether the card in front tells that `row` did not open.
+pub(crate) fn failed_in_front(state: &PlayerState, row: &PlaylistItem) -> bool {
     state.media_load_state == network_media::MediaLoadState::Failed
-        && is_video(row)
         && current_history_source(state).is_some_and(|front| same_row(&front, row))
 }
 
@@ -1106,7 +1110,7 @@ fn chosen_anew(state: &mut PlayerState) {
 }
 
 /// Where a public open of `row` starts: what History has, or the beginning.
-fn place_in_history(state: &PlayerState, row: &PlaylistItem) -> f64 {
+pub(crate) fn place_in_history(state: &PlayerState, row: &PlaylistItem) -> f64 {
     let resumes = state.settings.resume_enabled();
     let history = &state.history;
     let place = history.restore_for_open(&history_source(row), false, resumes);

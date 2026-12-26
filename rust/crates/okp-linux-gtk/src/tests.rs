@@ -10129,6 +10129,42 @@ fn url_poster_waits_for_the_current_sources_first_presentable_frame() {
     assert!(may_capture_url_poster(&state.borrow()));
 }
 
+/// #1655: a picture is a trace as well.
+#[test]
+fn a_page_that_waits_for_play_leaves_no_picture_before_it_plays() {
+    use okp_session::history::EngineReport;
+    let root = tempfile::tempdir().unwrap();
+    let posters = okp_session::url_poster::SessionUrlPosters::new(Some(root.path().join("p")));
+    let state = Rc::new(RefCell::new(PlayerState {
+        history: history::HistoryStore::open_test(root.path().join("history.json")),
+        url_posters: Some(posters),
+        ..PlayerState::default()
+    }));
+    let page = "https://example.com/watch/clip";
+    remember_loaded_url(&state, page.to_owned());
+    state.borrow_mut().history.restored_item_loads();
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    let picture = Some("http://127.0.0.1:9/clip.jpg"); // nobody is there
+    let stores =
+        || crate::playlist_ops::store_thumbnail(&mut state.borrow_mut(), page, picture, false);
+    let report = |loaded, status| {
+        let report = EngineReport {
+            loaded,
+            status,
+            ..EngineReport::default()
+        };
+        let _ = state.borrow_mut().history.refresh(report);
+    };
+    report(true, okp_core::player::PlaybackStatus::Paused);
+    state.borrow_mut().url_history_load_confirmed = true;
+    record_ready_url_poster(&state, Some(page));
+    assert!(!may_capture_url_poster(&state.borrow()));
+    assert!(!stores());
+    report(false, okp_core::player::PlaybackStatus::Playing);
+    assert!(may_capture_url_poster(&state.borrow()));
+    assert!(stores());
+}
+
 #[test]
 fn a_direct_play_film_leaves_no_poster_as_it_leaves_no_entry() {
     let root = tempfile::tempdir().unwrap();

@@ -3042,6 +3042,8 @@ fn an_open_of_the_waiting_row_ends_the_wait() {
         ..Preferences::default()
     };
     history.record_choice(faster.clone(), now);
+    let _ = history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
+    // The second click comes before it has loaded.
     let remembered = history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
     assert!(!history.awaiting_play());
     assert_eq!(remembered, Some(faster.clone()), "it goes on as chosen");
@@ -3051,9 +3053,16 @@ fn an_open_of_the_waiting_row_ends_the_wait() {
             .playback_preferences_for_source(&film)
             .is_none()
     );
-    history.observe(loaded(), &mut queue, now);
+    // The viewer thinks again before it has loaded.
+    let slower = Preferences {
+        speed: Some(1.25),
+        ..Preferences::default()
+    };
+    history.record_choice(slower.clone(), now);
+    let applied = history.observe(loaded(), &mut queue, now).apply;
+    assert_eq!(applied, Some(slower.clone()));
     let stored = history.store().playback_preferences_for_source(&film);
-    assert_eq!(stored, Some(faster));
+    assert_eq!(stored, Some(slower));
 }
 
 /// #1655: the viewer turns a private session on and off while a row waits for Play.
@@ -3097,6 +3106,145 @@ fn what_a_private_session_chose_for_a_waiting_row_is_told_to_nobody() {
             }
             let stored = history.store().playback_preferences_for_source(&clip);
             assert_eq!(stored, of_the_viewer.filter(|_| clicked), "{chosen_before}");
+        }
+    }
+}
+
+/// The row was clicked, and a private session comes and goes before it has loaded.
+#[test]
+fn what_a_private_session_chose_for_a_clicked_row_is_not_carried_to_the_next_open() {
+    use okp_core::history::HistoryOpenIntent::{Explicit, QueueAdvance};
+    let clip = PlaylistItem::Url("https://media.example/clip.mp4".to_owned());
+    let speed = |speed: f64| Preferences {
+        speed: Some(speed),
+        ..Preferences::default()
+    };
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    let mut queue = Coalescer::new();
+    let now = Instant::now();
+    history.open_dispatched(clip.clone(), true, QueueAdvance);
+    history.defer_restored_open();
+    history.record_choice(speed(1.25), now);
+    history.open_dispatched(clip.clone(), true, Explicit);
+    for enabled in [true, false] {
+        history.act(&HistoryAction::SetPrivate { enabled }, &mut queue);
+        history.record_choice(speed(1.75), now);
+    }
+    let applied = history.open_dispatched(clip.clone(), true, Explicit);
+    assert_eq!(applied, Some(speed(1.25)));
+    let loaded = waiting_report(true, PlaybackStatus::Playing);
+    history.observe(loaded, &mut queue, now);
+    let stored = history.store().playback_preferences_for_source(&clip);
+    assert_eq!(stored, Some(speed(1.25)));
+}
+
+/// A song of an album went on in a private session. After it the viewer opens the same file from
+/// History, and goes back to the album, where it is at the place of the session.
+#[test]
+fn a_place_reached_in_private_stays_private_when_the_same_file_was_open_in_public_meanwhile() {
+    use okp_core::history::HistoryOpenIntent::Explicit;
+    let book = PlaylistItem::Local("/media/book.flac".into());
+    for private in [false, true] {
+        let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+        let mut queue = Coalescer::new();
+        let now = Instant::now();
+        let loaded = || waiting_report(true, PlaybackStatus::Playing);
+        history.open_dispatched(book.clone(), true, Explicit);
+        history.observe(loaded(), &mut queue, now);
+        if private {
+            for enabled in [true, false] {
+                history.act(&HistoryAction::SetPrivate { enabled }, &mut queue);
+            }
+        }
+        let opened = history.opened_as().unwrap();
+        history.open_dispatched(book.clone(), true, Explicit);
+        history.observe(loaded(), &mut queue, now);
+        assert!(
+            !history.store().marks(&book).private,
+            "it is open in public"
+        );
+        history.open_dispatched(book.clone(), true, Explicit);
+        history.returned_as(&opened);
+        assert_eq!(history.store().marks(&book).private, private);
+    }
+}
+
+/// Something else is refused at once, so the engine still has what waits, in the player's own pause.
+#[test]
+fn what_waits_is_held_also_behind_a_refusal() {
+    let song = PlaylistItem::Local("/media/song.flac".into());
+    let other = PlaylistItem::Local("/media/other.flac".into());
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    history.open_dispatched(song, true, HistoryOpenIntent::QueueAdvance);
+    assert!(!history.is_held());
+    history.hold_for_play();
+    history.open_dispatched(other, false, HistoryOpenIntent::Explicit);
+    assert!(history.is_held());
+    history.release_hold();
+    assert!(!history.is_held(), "the viewer has pressed Pause");
+}
+
+/// The queue is of a private session that is over, and a row of it waits.
+#[test]
+fn a_choice_in_the_queue_of_a_private_session_does_not_reach_a_public_open() {
+    use okp_core::history::HistoryOpenIntent::{Automatic, Explicit};
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    let off = Preferences {
+        subtitle_enabled: Some(false),
+        ..Preferences::default()
+    };
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    let mut queue = Coalescer::new();
+    let now = Instant::now();
+    let loaded = || waiting_report(true, PlaybackStatus::Paused);
+    history.open_dispatched(film.clone(), true, Automatic);
+    history.defer_restored_open();
+    history.record_choice(off.clone(), now);
+    history.suppress_guest_item(&film);
+    history.observe(loaded(), &mut queue, now);
+    history.record_choice(off.clone(), now);
+    // It is set aside under a film, and comes back.
+    let opened = history.opened_as().unwrap();
+    let marks = history.store().marks(&film);
+    let other = PlaylistItem::Local("/media/other.mkv".into());
+    history.open_dispatched(other, true, Explicit);
+    history.open_dispatched(film.clone(), true, Explicit);
+    history.restore_marks(&film, marks);
+    history.returned_as(&opened);
+    history.observe(loaded(), &mut queue, now);
+    history.record_choice(off, now);
+    assert_eq!(history.open_dispatched(film.clone(), true, Explicit), None);
+    history.observe(loaded(), &mut queue, now);
+    let stored = history.store().playback_preferences_for_source(&film);
+    assert_eq!(stored, None);
+}
+
+/// The viewer clears History, or removes the row, and then plays it.
+#[test]
+fn play_after_a_removal_is_a_new_choice_of_what_waited() {
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    for removed_before in [false, true] {
+        for private in [false, true] {
+            let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+            let mut queue = Coalescer::new();
+            let now = Instant::now();
+            history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
+            if private {
+                history.suppress_guest_item(&film);
+            }
+            if removed_before {
+                history.store.suppress_source(&film);
+            }
+            history.defer_restored_open();
+            let loaded = waiting_report(true, PlaybackStatus::Paused);
+            history.observe(loaded, &mut queue, now);
+            history.store.suppress_source(&film);
+            history.defer_restored_open(); // it goes on waiting
+            history.play_restored(&mut queue, now);
+            let marks = history.store().marks(&film);
+            // What is played in private says nothing about what the viewer removed.
+            let removed = removed_before || private;
+            assert_eq!((marks.removed, marks.private), (removed, private));
         }
     }
 }

@@ -2,8 +2,8 @@
 //! YouTube manager's read-only client. Ids are opaque to the phone.
 use super::http::ApiError;
 use super::{PlayMedia, RemoteHost, YoutubeAccount};
-use crate::jellyfin::Jellyfin;
 use crate::jellyfin::remote::{RemoteFailure, RemotePage};
+use crate::jellyfin::{Jellyfin, in_turn, turn_is_over};
 use crate::youtube_access::WebCookie;
 use crate::youtube_browse::{
     BrowseError, BrowseIdentity, BrowsePage, FeedVideo, YoutubeBrowseClient, is_video_id,
@@ -61,6 +61,9 @@ impl Node {
 fn folder_id(root: Uuid, parent: Uuid) -> String {
     format!("jellyfin.folder.{}.{}", root.simple(), parent.simple())
 }
+
+/// A phone gives up after 20 s, and the window waits for the same client all that time.
+const TURN: Duration = Duration::from_secs(16);
 
 fn movies_id(library: Uuid) -> String {
     format!("jellyfin.movies.{}", library.simple())
@@ -213,14 +216,12 @@ impl RemoteCatalogue {
         }
         match source {
             "jellyfin" => {
-                let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
-                let mut missing = shows.missing;
-                let films = self.jellyfin(host, |client| match client.remote_search(query) {
-                    Err(RemoteFailure::Refused(why) | RemoteFailure::Unavailable(why)) => {
-                        Ok(Err(why))
-                    }
-                    answer => answer.map(|page| Ok(page.rows)),
+                let (shows, films) = in_turn(TURN, || {
+                    let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
+                    let films = self.films(host, query)?;
+                    Ok::<_, ApiError>((shows, films))
                 })?;
+                let mut missing = shows.missing;
                 let films = films.unwrap_or_else(|why| {
                     missing = Some(why);
                     Vec::new()
@@ -331,20 +332,40 @@ impl RemoteCatalogue {
         }
     }
 
-    fn jellyfin<T>(
+    /// The films of a search, or why they are missing. After a turn that is over nobody waits for the
+    /// client again.
+    pub(super) fn films(
+        &self,
+        host: &dyn RemoteHost,
+        query: &str,
+    ) -> Result<Result<Vec<Value>, &'static str>, ApiError> {
+        if turn_is_over() {
+            return Ok(Err(RemoteFailure::away()));
+        }
+        self.jellyfin(host, |client| match client.remote_search(query) {
+            Err(RemoteFailure::Refused(why) | RemoteFailure::Unavailable(why)) => Ok(Err(why)),
+            answer => answer.map(|page| Ok(page.rows)),
+        })
+    }
+
+    pub(super) fn jellyfin<T>(
         &self,
         host: &dyn RemoteHost,
         work: impl FnOnce(&mut Jellyfin) -> Result<T, RemoteFailure>,
     ) -> Result<T, ApiError> {
         let client = host.jellyfin().ok_or_else(signed_out)?;
-        let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let result = match client.lock() {
-            Ok(mut client) => work(&mut client),
-            Err(_) => return Err(unavailable("Jellyfin is unavailable.")),
-        };
-        // The lock is not fair. Give a waiting window the time to take it.
-        std::thread::sleep(Duration::from_millis(1));
-        drop(turn);
+        // The phone waits for the others too.
+        let result = in_turn(TURN, || {
+            let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = match client.lock() {
+                Ok(mut client) => work(&mut client),
+                Err(_) => return Err(unavailable("Jellyfin is unavailable.")),
+            };
+            // The lock is not fair. Give a waiting window the time to take it.
+            std::thread::sleep(Duration::from_millis(1));
+            drop(turn);
+            Ok(result)
+        })?;
         result.map_err(|failure| match failure {
             RemoteFailure::SignedOut => signed_out(),
             RemoteFailure::Unknown => stale(),

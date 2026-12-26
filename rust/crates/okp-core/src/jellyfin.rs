@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use visibility::Visibility;
 
@@ -62,7 +63,9 @@ pub use films::{
     film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
 };
 pub use focus::{focus, focus_portrait};
+use server::end_turn;
 use server::{Failure, Server};
+pub(crate) use server::{in_turn, turn_is_over, turn_left};
 pub use viewing::Places;
 
 /// What the viewer reads when the place in the open film is not kept any more.
@@ -399,7 +402,14 @@ pub struct Jellyfin {
     page_preview: Option<trickplay::PreviewLease>,
     scout: Option<scout::Scout>,
     remote: remote::Remote,
+    /// The stream for which the server said last that the account is outside its hours.
+    out_of_hours: Option<(String, Instant)>,
 }
+
+/// A film goes on playing outside the hours of the account, and its place is reported every second.
+/// The server is asked as seldom as this whether the account is let in again. A film whose server was
+/// away for less than a minute is still reported to it, so there are two questions in that time.
+const ASK_FOR_HOURS: Duration = Duration::from_secs(20);
 
 impl Jellyfin {
     /// The handle remains valid across logins for the lifetime of this client.
@@ -843,7 +853,20 @@ impl Jellyfin {
                         {
                             return Ok(viewing::unknown());
                         }
-                        if let Some(item) = self.viewing.unproven(sample.stream()) {
+                        let unproven = self.viewing.unproven(sample.stream());
+                        let unseen = follows
+                            && (sample.plays() || self.viewing.played_unseen(sample.stream()));
+                        let closed = self.out_of_hours.as_ref().is_some_and(|(stream, at)| {
+                            stream == sample.stream() && at.elapsed() < ASK_FOR_HOURS
+                        });
+                        if closed && !sample.stopped() && (unproven.is_some() || unseen) {
+                            if unseen {
+                                self.viewing.plays_unseen(sample.stream(), arrival);
+                            }
+                            return Ok(json!({"error":Failure::AccountClosed.message(),
+                                "expired":false, "watching":true}));
+                        }
+                        if let Some(item) = unproven {
                             // The policy changed over the film. Nothing is written before the new
                             // one is known to allow it.
                             let answer = if self.viewing.settled() {
@@ -864,6 +887,7 @@ impl Jellyfin {
                                     }
                                 }
                                 Err(error) if later(&error) && !sample.stopped() => {
+                                    self.out_of_hours = refused_at(&error, sample.stream());
                                     return Ok(
                                         json!({"error":error.message(), "expired":false, "watching":true}),
                                     );
@@ -889,6 +913,7 @@ impl Jellyfin {
                                     return Err(error);
                                 }
                                 self.viewing.plays_unseen(sample.stream(), arrival);
+                                self.out_of_hours = refused_at(&error, sample.stream());
                                 return Ok(
                                     json!({"error":error.message(), "expired":false, "watching":true}),
                                 );
@@ -1269,6 +1294,10 @@ fn fields(browse: bool) -> &'static str {
     } else {
         "Overview,Genres,Tags,CustomRating"
     }
+}
+
+fn refused_at(error: &Failure, stream: &str) -> Option<(String, Instant)> {
+    matches!(error, Failure::AccountClosed).then(|| (stream.to_owned(), Instant::now()))
 }
 
 /// The next request may do better.

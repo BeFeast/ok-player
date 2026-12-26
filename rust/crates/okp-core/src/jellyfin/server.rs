@@ -5,19 +5,60 @@
 use super::visibility::Visibility;
 use serde_json::Value;
 use std::{
+    cell::Cell,
     io::Read,
     net::Ipv4Addr,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ureq::http::{HeaderValue, Response, Uri};
 use uuid::Uuid;
 
 const MAX_BODY: u64 = 2 * 1024 * 1024;
 const MAX_PREVIEW_BODY: u64 = 4 * 1024 * 1024;
+
+thread_local! {
+    /// When the turn of this thread is over.
+    static TURN: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Do `work`, whose lists and titles take no longer than `limit` together. Somebody waits for all of
+/// it at once. When one of them does not come in time, no other one is asked for: a server that hangs
+/// would hang again.
+pub(crate) fn in_turn<T>(limit: Duration, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // What used up its time in a part of the turn would do it in the next part too.
+            let over = self.0.is_some() && turn_is_over();
+            TURN.set(if over { Some(Instant::now()) } else { self.0 });
+        }
+    }
+    let outer = Restore(TURN.get());
+    let end = Instant::now() + limit;
+    TURN.set(Some(outer.0.map_or(end, |outer| outer.min(end))));
+    work()
+}
+
+/// What is left of the turn, when this thread is in one.
+pub(crate) fn turn_left() -> Option<Duration> {
+    TURN.get()
+        .map(|end| end.saturating_duration_since(Instant::now()))
+}
+
+/// Whether a turn has used up its time, or something in it has.
+pub(crate) fn turn_is_over() -> bool {
+    turn_left().is_some_and(|left| left.is_zero())
+}
+
+pub(super) fn end_turn() {
+    if TURN.get().is_some() {
+        TURN.set(Some(Instant::now()));
+    }
+}
 
 #[derive(Debug)]
 pub(super) enum Failure {
@@ -125,6 +166,8 @@ pub(super) struct Server {
     device_id: Uuid,
     /// Who signed in, when the server said it.
     pub(super) user: Option<Uuid>,
+    /// How long a request for a list may take.
+    pub(super) patience: Duration,
     stopped: AtomicBool,
     visibility: RwLock<Arc<Visibility>>,
 }
@@ -193,6 +236,7 @@ impl Server {
             auth: Self::client_header(device_id)?,
             device_id,
             user: None,
+            patience: Duration::from_secs(12),
             stopped: AtomicBool::new(false),
             visibility: RwLock::default(),
         })
@@ -339,10 +383,10 @@ impl Server {
 
     fn of_title(&self, path: &str) -> Result<Value, Failure> {
         let reply = self
-            .agent
+            .agent()
             .get(format!("{}{path}", self.base))
-            .header("Authorization", self.auth.clone())
-            .call();
+            .header("Authorization", self.auth.clone());
+        let reply = self.ask(reply, self.patience);
         if reply.as_ref().is_ok_and(|reply| reply.status() == 404) {
             return Err(Failure::NotListed);
         }
@@ -362,9 +406,8 @@ impl Server {
             .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone())
-            .query_pairs(params.iter().copied())
-            .call();
-        let response = Self::checked(path, reply)?;
+            .query_pairs(params.iter().copied());
+        let response = Self::checked(path, self.ask(reply, self.patience))?;
         if response.status() != 200 {
             return Err(Failure::InvalidReply);
         }
@@ -409,9 +452,8 @@ impl Server {
             .header("Authorization", self.auth.clone())
             .query("format", "Jpg")
             .query("maxWidth", width)
-            .query("maxHeight", height)
-            .call();
-        Self::read(path, response)
+            .query("maxHeight", height);
+        Self::read(path, self.ask(response, self.patience))
     }
 
     pub(super) fn stop_streams(&self) {
@@ -748,16 +790,34 @@ impl Server {
         Ok(response)
     }
 
+    /// Send `request`, which may take `usual`, or what is left of the turn.
+    fn ask(
+        &self,
+        request: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+        usual: Duration,
+    ) -> Result<Response<ureq::Body>, ureq::Error> {
+        let left = turn_left().map_or(usual, |left| left.min(usual));
+        if left.is_zero() {
+            return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+        }
+        let config = request.config().timeout_global(Some(left));
+        let asked = Instant::now();
+        let reply = config.build().call();
+        // A host that is switched off can end as a refused connection, and only after a while.
+        let waited = asked.elapsed() > Duration::from_secs(2);
+        if reply.is_err() && waited || matches!(reply, Err(ureq::Error::Timeout(_))) {
+            end_turn();
+        }
+        reply
+    }
+
     /// Ask for the account, which needs the sign-in and nothing else.
     pub(super) fn account(&self) -> Result<(), Failure> {
         let response = self
-            .agent
+            .agent()
             .get(format!("{}{ACCOUNT}", self.base))
-            .header("Authorization", self.auth.clone())
-            .config()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .call();
+            .header("Authorization", self.auth.clone());
+        let response = self.ask(response, self.patience.min(Duration::from_secs(5)));
         let body = Self::read(ACCOUNT, response).map_err(|error| match error {
             Failure::Denied => Failure::AccountClosed,
             other => other,
@@ -794,7 +854,13 @@ impl Server {
             .into_reader()
             .take(limit + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| Failure::Unavailable)?;
+            .map_err(|error| {
+                let cause = error.get_ref().and_then(|it| it.downcast_ref());
+                if matches!(cause, Some(ureq::Error::Timeout(_))) {
+                    end_turn();
+                }
+                Failure::Unavailable
+            })?;
         if bytes.len() as u64 > limit {
             return Err(Failure::InvalidReply);
         }
@@ -804,7 +870,66 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
-    use super::Server;
+    use super::*;
+    use std::net::TcpListener;
+
+    /// The connection breaks in the middle of an answer. That is quick, and the next one may do.
+    #[test]
+    fn an_answer_that_breaks_off_does_not_end_the_turn() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let answers = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .unwrap();
+        });
+        let server = Server::new(&address).unwrap();
+        in_turn(Duration::from_secs(3600), || {
+            assert!(server.get("/Items", &[]).is_err());
+            assert!(!turn_is_over());
+        });
+        answers.join().unwrap();
+    }
+
+    /// The server accepts every connection and answers none.
+    #[test]
+    fn after_one_request_that_got_no_answer_in_time_a_turn_asks_for_nothing() {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", silent.local_addr().unwrap());
+        let mut server = Server::new(&address).unwrap();
+        server.patience = Duration::from_secs(1);
+        let asked = || {
+            silent.set_nonblocking(true).unwrap();
+            std::iter::from_fn(|| silent.accept().ok()).count()
+        };
+        in_turn(Duration::from_secs(3600), || {
+            let list = in_turn(Duration::from_secs(3600), || server.get("/Items", &[]));
+            assert!(matches!(list, Err(Failure::Unavailable)));
+            assert_eq!(asked(), 1);
+            assert!(matches!(server.account(), Err(Failure::Unavailable)));
+            assert!(server.item(Uuid::from_u128(1)).is_err());
+            assert!(server.image("/Items/1/Images/Primary", false).is_err());
+            in_turn(Duration::from_secs(3600), || {
+                assert!(
+                    server.account().is_err(),
+                    "a part of it has no time of its own"
+                );
+            });
+            assert_eq!(asked(), 0, "it would hang again");
+        });
+        // Whoever asks alone has the usual time.
+        assert!(server.account().is_err());
+        assert_eq!(asked(), 1);
+        server.patience = Duration::from_secs(3600);
+        in_turn(Duration::from_secs(1), || {
+            assert!(server.get("/Items", &[]).is_err(), "the turn is short");
+        });
+        assert_eq!(asked(), 1);
+        assert_eq!(turn_left(), None);
+    }
 
     #[test]
     fn bare_addresses_use_https_for_password_and_quick_connect() {

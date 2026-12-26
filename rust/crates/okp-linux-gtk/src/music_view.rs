@@ -1025,6 +1025,22 @@ impl MusicSurface {
         Self::texts(self.detail_host.upcast_ref())
     }
 
+    #[cfg(test)]
+    pub(crate) fn click_next(&self) {
+        self.bar_next.emit_clicked();
+    }
+
+    /// Click the song `index` in the Up Next drawer, which has headings between them.
+    #[cfg(test)]
+    pub(crate) fn click_in_queue(&self, index: usize) {
+        let rows = (0..).map_while(|row| self.queue_list.row_at_index(row));
+        let mut songs = rows.filter_map(|row| row.child()?.downcast::<gtk::Button>().ok());
+        songs
+            .nth(index)
+            .expect("a song of the queue")
+            .emit_clicked();
+    }
+
     /// Every text of the Up Next drawer.
     #[cfg(test)]
     pub(crate) fn queue_text(&self) -> Vec<String> {
@@ -1122,18 +1138,14 @@ impl MusicSurface {
         {
             let me = Rc::clone(&me);
             self.bar_prev.connect_clicked(move |_| {
-                if !crate::music_lane::step_music(&me.state, -1) {
-                    crate::music_lane::toggle_music(&me.state);
-                }
+                crate::music_lane::step_music(&me.state, -1);
                 me.refresh_after_action();
             });
         }
         {
             let me = Rc::clone(&me);
             self.bar_next.connect_clicked(move |_| {
-                if !crate::music_lane::step_music(&me.state, 1) {
-                    crate::music_lane::toggle_music(&me.state);
-                }
+                crate::music_lane::step_music(&me.state, 1);
                 me.refresh_after_action();
             });
         }
@@ -1729,11 +1741,7 @@ impl MusicSurface {
             content.append(&row_title);
             row.set_child(Some(&content));
             let state = Rc::clone(&self.state);
-            row.connect_clicked(move |_| {
-                if !crate::music_lane::jump_music(&state, index) {
-                    crate::music_lane::toggle_music(&state);
-                }
-            });
+            row.connect_clicked(move |_| crate::music_lane::jump_music(&state, index));
             self.queue_list.append(&row);
         }
         if items.is_empty() {
@@ -2917,11 +2925,7 @@ impl MusicSurface {
                     content.append(&name);
                     row.set_child(Some(&content));
                     let state = Rc::clone(&self.state);
-                    row.connect_clicked(move |_| {
-                        if !crate::music_lane::jump_music(&state, index) {
-                            crate::music_lane::toggle_music(&state);
-                        }
-                    });
+                    row.connect_clicked(move |_| crate::music_lane::jump_music(&state, index));
                     text.append(&row);
                 }
                 let more = upcoming.len().saturating_sub(layout.upcoming_rows);
