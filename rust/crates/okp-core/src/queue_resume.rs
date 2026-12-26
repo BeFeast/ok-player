@@ -1439,18 +1439,25 @@ impl Unshown {
                 Err(e) => return Err(e),
             }
         }
-        if Generation::of(&taken.symlink_metadata()?) != self.generation {
+        // On Windows a rename that is under way follows the file to its new name: another launch may
+        // have taken it from this one at any step from here on.
+        let found = match taken.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            found => found?,
+        };
+        if Generation::of(&found) != self.generation {
             // Saved since, and only a still newer one goes before it.
             let _ = taken.persist_noclobber(&self.path);
             return Ok(false);
         }
-        let taken = taken.keep().map_err(|e| e.error)?;
+        let taken = match taken.keep() {
+            Err(e) if e.error.kind() == ErrorKind::NotFound => return Ok(false),
+            taken => taken.map_err(|e| e.error)?,
+        };
         let mut tries = 0;
         loop {
             match remove(&taken) {
                 Ok(()) => return Ok(true),
-                // On Windows a rename that is under way follows the file to its new name: another
-                // launch has taken it from this one.
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
                 Err(e) if refused_for_now(&e, &mut tries) => {}
                 Err(_) => break,
