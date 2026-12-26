@@ -23,6 +23,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   export LIBGL_ALWAYS_SOFTWARE=1
   export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
   export OKP_DEBUG_INTERACTIONS=1
+  export OKP_DEBUG_PLAYLIST_SMOKE=1
   export OKP_FIXED_VIEWPORT_SMOKE=1
   export OKP_DISABLE_MPRIS=1
   export OKP_SKIP_OPEN_INSTALLER=1
@@ -78,6 +79,43 @@ if [[ "${1:-}" == "--inner" ]]; then
     '
   }
 
+  # Wait until "$@" holds. A busy machine needs its time; a player that never gets there says so.
+  wait_until() {
+    local what="$1" log="$2"
+    shift 2
+    for _ in $(seq 1 300); do
+      "$@" && return 0
+      kill -0 "$app_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    echo "the player did not get to this point: $what. Its last words:" >&2
+    tail -n 25 "$log" >&2
+    exit 1
+  }
+
+  # The engine has the film, and no page is over it. The window exists before that.
+  film_is_in_front() {
+    grep -q '^playlist-smoke: file-loaded' "$1" &&
+      grep -q '^interaction: geometry part=welcome ' "$1" &&
+      ! home_is_shown "$1" 1
+  }
+
+  home_bar_is_published() {
+    part idle-footer-0 "$1" >/dev/null 2>&1 && part idle-footer-button-0 "$1" >/dev/null 2>&1
+  }
+
+  # The window takes the shape of the film once it knows it. Whether that is over: the size is the
+  # same for a second.
+  size_has_settled() {
+    local before now
+    before="$(window_geometry "$1")"
+    for _ in $(seq 1 10); do
+      sleep 0.1
+      now="$(window_geometry "$1")"
+      [[ "$now" == "$before" ]] || return 1
+    done
+  }
+
   # Whether the window left the place "X Y" it had before.
   moved_from() {
     local x y
@@ -130,7 +168,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     local previous_sequence current_sequence
     previous_sequence="$(latest_drag_sequence "$log")"
     xdotool mousemove --window "$id" "$x" "$y" mousedown 1
-    for _ in $(seq 1 40); do
+    for _ in $(seq 1 200); do
       current_sequence="$(latest_drag_sequence "$log")"
       if [[ "$current_sequence" -gt "$previous_sequence" ]]; then
         printf '%s\n' "$current_sequence"
@@ -139,6 +177,7 @@ if [[ "${1:-}" == "--inner" ]]; then
       sleep 0.05
     done
     xdotool mouseup 1 >/dev/null 2>&1 || true
+    tail -n 25 "$log" >&2
     return 1
   }
 
@@ -183,14 +222,16 @@ if [[ "${1:-}" == "--inner" ]]; then
     }
   }
 
-  timeout 70s "$BINARY" "$FIXTURE" >"$OUT_DIR/playback-app.log" 2>&1 &
+  timeout 180s "$BINARY" "$FIXTURE" >"$OUT_DIR/playback-app.log" 2>&1 &
   app_pid=$!
   window_id="$(wait_for_window)" || {
     cat "$OUT_DIR/playback-app.log" >&2
     exit 1
   }
   xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
-  sleep 3
+  wait_until "the film is in front" "$OUT_DIR/playback-app.log" \
+    film_is_in_front "$OUT_DIR/playback-app.log"
+  wait_until "the window keeps its size" "$OUT_DIR/playback-app.log" size_has_settled "$window_id"
   read -r _ _ window_width window_height < <(window_geometry "$window_id")
   center_x=$((window_width / 2))
   center_y=$((window_height / 2))
@@ -257,14 +298,16 @@ if [[ "${1:-}" == "--inner" ]]; then
   }
   # This start is about Home, not about the queue the last one left.
   rm -f "$XDG_CONFIG_HOME/ok-player/queue-resume.json"
-  timeout 40s "$BINARY" >"$OUT_DIR/idle-app.log" 2>&1 &
+  timeout 120s "$BINARY" >"$OUT_DIR/idle-app.log" 2>&1 &
   app_pid=$!
   idle_window_id="$(wait_for_window)" || {
     cat "$OUT_DIR/idle-app.log" >&2
     exit 1
   }
   xdotool windowactivate "$idle_window_id" >/dev/null 2>&1 || true
-  sleep 2
+  wait_until "Home shows its top bar" "$OUT_DIR/idle-app.log" \
+    home_bar_is_published "$OUT_DIR/idle-app.log"
+  wait_until "the window keeps its size" "$OUT_DIR/idle-app.log" size_has_settled "$idle_window_id"
   # Home scrolls, so its canvas does not drag the window; its top bar does. Between the page
   # tabs and the first control on the right the bar is empty.
   read -r _ bar_y _ bar_h < <(part idle-footer-0 "$OUT_DIR/idle-app.log")
