@@ -1489,7 +1489,8 @@ pub fn all_unshown(config_dir: &Path) -> Vec<Unshown> {
 
 /// Take the rows of the local file `gone` out of one of the documents.
 pub fn leave_out(config_dir: &Path, slot: Slot, gone: &Path) -> io::Result<()> {
-    if let Some((document, _)) = unshown(config_dir, slot)? {
+    if let Some((document, stored)) = unshown(config_dir, slot)? {
+        drop(stored); // Windows replaces no file that is open, also here
         document.without_file(gone)?;
     }
     Ok(())
@@ -3035,7 +3036,9 @@ pub(crate) mod tests {
         let mut queue = fixture(dir.path());
         let gone = dir.path().join("gone.flac");
         queue.entries.insert(0, Entry::Local(gone.clone()));
-        queue.entries.push(Entry::Local("/other.flac".into()));
+        queue
+            .entries
+            .push(Entry::Local(dir.path().join("other.flac")));
         queue.index = 1;
         save(&config, &queue).unwrap();
         let (document, _) = claim(&config).unwrap().unwrap();

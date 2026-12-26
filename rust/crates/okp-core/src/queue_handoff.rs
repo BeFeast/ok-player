@@ -1485,7 +1485,13 @@ mod tests {
                 side.file_left(&shelf.films[0]);
                 HELD.set(false);
                 if quits {
-                    side.quit(&front, WAIT);
+                    // The shell has taken the film out of the queue on screen.
+                    let page = Playlist::from_items(vec![url(PAGE)], Some(&url(PAGE)), false);
+                    let waits = FrontQueue {
+                        private_session,
+                        ..idle(&page)
+                    };
+                    side.quit(&waits, WAIT);
                 } else {
                     side.file_left(Path::new("/media/other.mkv"));
                 }
