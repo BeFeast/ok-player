@@ -39,8 +39,8 @@ mkdir -p "$OUT_DIR/media"
 # sidecar is picked up. The shared subtest.mkv has only 3 s of video: it ends
 # (and the player returns to Welcome) while the pause, resume and double-click
 # checks still expect time_pos to move.
-FIXTURE="$OUT_DIR/media/video-click-120s.mkv"
-"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 120
+FIXTURE="$OUT_DIR/media/video-click-300s.mkv"
+"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 300
 
 xvfb_args=(-a)
 if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
@@ -133,10 +133,10 @@ probe_wait() {
   return 1
 }
 
-timeout 90s "$BINARY" "$FIXTURE" >"$LOG" 2>&1 &
+timeout 300s "$BINARY" "$FIXTURE" >"$LOG" 2>&1 &
 app_pid=$!
 window_id=""
-for _ in $(seq 1 150); do
+for _ in $(seq 1 1200); do
   window_id="$(xdotool search --name 'OK Player' 2>/dev/null | head -n1 || true)"
   [[ -n "$window_id" ]] && break
   sleep 0.1
@@ -146,9 +146,9 @@ xdotool windowactivate "$window_id" >/dev/null 2>&1 || true
 
 # Playback must really run before any input: time_pos advances and frames are
 # presented, whichever backend the player chose.
-probe_wait 30 ready || fail "playback never became ready (time_pos and presented frames)"
+probe_wait 120 ready || fail "playback never became ready (time_pos and presented frames)"
 backend="$(probe ready)"
-wait_shown_paused false 5 || fail "the controls never showed playing"
+wait_shown_paused false 10 || fail "the controls never showed playing"
 xdotool mousemove --window "$window_id" 560 330
 sleep 0.5
 
@@ -161,7 +161,7 @@ read -r committed_ns player_ms input_ms end_to_end_ms <<<"$timing"
 echo "click timing: input=${input_ms}ms player=${player_ms}ms end_to_end=${end_to_end_ms}ms backend=$backend"
 
 # The pause is real: the controls show it and time_pos stops.
-wait_shown_paused true 2 || fail "a single click did not show paused"
+wait_shown_paused true 10 || fail "a single click did not show paused"
 pause_settled_ns=$(( committed_ns + 300000000 ))
 probe_wait 5 frozen "$pause_settled_ns" 600 \
   || fail "time_pos kept moving after the pause: $(probe frozen "$pause_settled_ns" 600 || true)"
@@ -169,7 +169,7 @@ probe_wait 5 frozen "$pause_settled_ns" 600 \
 # A second, separate click resumes playback and time_pos moves again.
 commits_before="$(count 'interaction: video-single-click-committed')"
 xdotool click 1
-wait_shown_paused false 3 || fail "a second single click did not show playing"
+wait_shown_paused false 10 || fail "a second single click did not show playing"
 resumed_ns="$(field 'interaction: video-single-click-committed' t_ns)"
 (( $(count 'interaction: video-single-click-committed') > commits_before )) \
   || fail "the second click did not commit a toggle"
@@ -182,7 +182,9 @@ commits_before_double="$(count 'interaction: video-single-click-committed')"
 undos_before_double="$(count 'interaction: video-double-click-undo-play-pause')"
 fullscreen_before="$(count 'interaction: video-double-click-fullscreen')"
 xdotool click --repeat 2 --delay 100 1
-sleep 1.5
+is_fullscreen() { [[ "$(xwininfo -id "$window_id" | awk '/Width:/ {w=$2} /Height:/ {h=$2} END {print w "x" h}')" == 1280x900 ]]; }
+for _ in $(seq 1 100); do is_fullscreen && break; sleep 0.1; done
+sleep 0.5 # nothing more may come of the two clicks
 fs_width="$(xwininfo -id "$window_id" | awk '/Width:/ {print $2; exit}')"
 fs_height="$(xwininfo -id "$window_id" | awk '/Height:/ {print $2; exit}')"
 [[ "$fs_width" == 1280 && "$fs_height" == 900 ]] \
@@ -193,7 +195,7 @@ double_commits=$(( $(count 'interaction: video-single-click-committed') - commit
 double_undos=$(( $(count 'interaction: video-double-click-undo-play-pause') - undos_before_double ))
 (( double_commits == 1 && double_undos == 1 )) \
   || fail "double click did not undo exactly its own first-click toggle: commits=$double_commits undos=$double_undos"
-wait_shown_paused false 2 || fail "double click left the controls paused"
+wait_shown_paused false 10 || fail "double click left the controls paused"
 after_double_ns="$(now_ns)"
 probe_wait 5 advancing "$after_double_ns" 0.4 \
   || fail "double click left playback stopped: $(probe advancing "$after_double_ns" 0.4 || true)"

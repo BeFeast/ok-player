@@ -347,6 +347,9 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
         // The window manager takes the pointer late, and the button is still down.
         ("late-1", ""),
         ("late-3", ""),
+        // What Escape does is measured, and fails nothing.
+        ("escape-stays", ""),
+        ("escape-unseen", ""),
         ("stays-1", "video-surface-drag did not move the window"),
         (
             "stays-2",
@@ -375,9 +378,9 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
         assert_eq!(results.exists(), passed, "{fault}");
         if passed {
             let results = run.read("results.txt");
-            let (measured, verdicts): (Vec<_>, Vec<_>) = results
-                .lines()
-                .partition(|line| line.contains("_ms=") || line.contains("_clicks="));
+            let (measured, verdicts): (Vec<_>, Vec<_>) = results.lines().partition(|line| {
+                line.contains("_ms=") || line.contains("_clicks=") || line.starts_with("escape_")
+            });
             let measured: Vec<_> = measured
                 .iter()
                 .map(|line| line.split_once('=').unwrap())
@@ -387,6 +390,8 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
                 [
                     "video_surface_drag_moved_after_ms",
                     "cancelled_drag_moved_after_ms",
+                    "escape_returned_window",
+                    "escape_opened_home",
                     "return_to_video_clicks",
                     "post_cancel_drag_moved_after_ms",
                     "home_top_bar_moved_after_ms",
@@ -398,6 +403,8 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
                     number.parse::<u64>().is_ok_and(|number| number <= 10_000)
                 })
             );
+            assert_eq!(measured[2].1 == "0", fault == "escape-stays", "{fault}");
+            assert_eq!(measured[3].1 == "0", fault == "escape-unseen", "{fault}");
             assert_eq!(
                 verdicts.join(" "),
                 "video_surface_handoff_survival=pass video_surface_drag_handoff=observed \
@@ -1035,7 +1042,8 @@ case "$name" in
         [[ "$FAULT" != "dies-in-$drag" ]] || die ;;
       *Escape*)
         [[ "$FAULT" != crash ]] || { die; exit; }
-        echo "$(((drag - 1) * 90))" >"$WORLD/left"
+        [[ "$FAULT" == escape-stays ]] || echo "$(((drag - 1) * 90))" >"$WORLD/left"
+        [[ "$FAULT" != escape-unseen ]] || exit 0
         : >"$WORLD/on-home"
         actions='geometry part=idle-actions-0 local-x=150.0 local-y=300.0 w=300.0 h=40.0'
         echo "interaction: $actions" >>"$(<"$WORLD/app-log")"

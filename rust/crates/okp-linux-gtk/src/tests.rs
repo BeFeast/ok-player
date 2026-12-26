@@ -4342,12 +4342,8 @@ fn player_window_move_drags_the_whole_non_interactive_surface() {
     assert!(bridge.contains("move_window.is_fullscreen()"));
     assert!(bridge.contains("move_window.is_maximized()"));
     assert!(bridge.contains("window_compact_mode_active(&move_window)"));
-    // A shared one-shot suppressor prevents the drag release from becoming
-    // play/pause if the compositor cancels first.
-    assert!(
-        bridge.contains("click.connect_pressed(move |_, _, _, _| reset_suppression.set(false))")
-    );
-    assert!(bridge.contains("video-click-suppressed-by-window-drag"));
+    // The release of a drag is no click: see
+    // `the_release_of_a_drag_is_no_click_and_the_next_press_is_one_again`.
     // Both normal completion and cancellation release the per-drag state without
     // unwrap/expect paths that could abort inside a GTK callback.
     assert!(bridge.contains("drag.connect_drag_end"));

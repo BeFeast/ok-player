@@ -136,6 +136,12 @@ jobs:
           - { name: silent-disk-trash, scenarios: "'silent-disk-trash'" }
           - { name: film-choices, scenarios: "'film-choices', 'jellyfin-film-waits', 'second-subtitles', 'stopped-queue-panel', 'waiting-bar-button'" }
           - { name: tracks, scenarios: "'tracks-of-a-film', 'chosen-jellyfin-tracks', 'waiting-queue-kept'" }
+          - { name: queue-after-choice, scenarios: "'queue-after-choice'" }
+          - { name: modes-ordinary, scenarios: "'modes-ordinary'" }
+          - { name: modes-private-folder, scenarios: "'modes-private-folder'" }
+          - { name: modes-private-waiting, scenarios: "'modes-private-waiting'" }
+          - { name: closing-at-work, scenarios: "'closing-at-work'" }
+          - { name: missing-words, scenarios: "'missing-words'" }
           - { name: play-next, scenarios: "'play-next'" }
           - { name: karaoke, scenarios: "'karaoke'" }
           - { name: newer-settings, scenarios: "'newer-settings'" }

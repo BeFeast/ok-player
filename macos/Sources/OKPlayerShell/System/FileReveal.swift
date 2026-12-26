@@ -20,6 +20,28 @@ enum FileRevealError: Error, Equatable {
     }
 }
 
+/// The closest folder of a file that has moved, for the panel that asks where it is now.
+enum ClosestFolder {
+    /// `found` is called once, on the main thread, with nothing when the disk has not answered within `patience`.
+    static func find(for file: URL, patience: TimeInterval = 1,
+                     exists: @escaping @Sendable (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+                     found: @escaping (URL?) -> Void) {
+        var answered = false // main thread only
+        func answer(_ folder: URL?) {
+            guard !answered else { return }
+            answered = true
+            found(folder)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var folder = file.deletingLastPathComponent()
+            while folder.path != "/" && !exists(folder.path) { folder.deleteLastPathComponent() }
+            let closest = folder
+            DispatchQueue.main.async { answer(closest) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + patience) { answer(nil) }
+    }
+}
+
 /// Validates a local media path and reveals it in Finder via `NSWorkspace`.
 final class FileReveal {
     private let fileExists: @Sendable (String) -> Bool

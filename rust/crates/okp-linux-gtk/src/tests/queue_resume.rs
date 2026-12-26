@@ -1,7 +1,9 @@
 //! Up Next across a stop and a new start (#993): the shell's own start, launch queue, engine and
 //! close code over one profile directory.
 
+use super::karaoke::{LocalKaraokeServer, ServerBehavior};
 use super::*;
+use crate::karaoke::ShellKaraoke;
 use crate::queue_resume::{
     begin_queue_resume, forget_source, poll_queue_resume, save_queue_for_next_start,
 };
@@ -3719,6 +3721,69 @@ fn play_of_the_page_that_waits_wins_over_a_film_chosen_before_it() {
 }
 
 impl Run {
+    /// The viewer clicks `film` in History, and its disk does not answer while the result lives.
+    fn looks_for(&self, film: PlaylistItem) -> std::sync::mpsc::Sender<Option<bool>> {
+        use crate::history_actions::tests::SilentDisk;
+
+        let (disk, answers) = std::sync::mpsc::channel();
+        let reader = std::sync::Arc::new(SilentDisk(std::sync::Mutex::new(answers)));
+        {
+            let mut state = self.state.borrow_mut();
+            let row = state.playlist.list().current().cloned().unwrap();
+            state.playlist = SessionPlaylist::with_reader(std::sync::Arc::new(|| {}), reader);
+            let opened = okp_session::playlist::OpenOutcome::Opened;
+            state.playlist.followed_open(row, opened);
+        }
+        crate::history_view::open_history_source(&self.state, film);
+        assert!(self.state.borrow().playlist.looks_for().is_some());
+        disk
+    }
+}
+
+/// #1663: what waits for Play and the film that was chosen after it, whose disk is silent. Play
+/// that starts something is the last choice. A pause is not, and neither is a press over a failure.
+#[test]
+fn only_play_that_starts_something_gives_up_a_film_whose_disk_is_silent() {
+    type Press = fn(&Rc<RefCell<PlayerState>>);
+    let key: Press = crate::playback::toggle_play_pause;
+    let play: Press = |state| set_playback_paused(state, false);
+    let pause: Press = |state| set_playback_paused(state, true);
+    for (what, press, plays_already, failed, given_up) in [
+        ("Play", key, false, false, true),
+        ("Play of the phone", play, false, false, true),
+        ("a pause while it loads", key, true, false, false),
+        ("a pause of the phone", pause, true, false, false),
+        ("Play over a failure", key, false, true, false),
+    ] {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        run.until("the row is back", |run| has_loaded_media(&run.state));
+        // From here on nobody polls: History has not heard that it is loaded.
+        let paused_is = |paused: bool| {
+            let deadline = Instant::now() + LIMIT;
+            while run.playback().paused != paused {
+                assert!(Instant::now() < deadline, "{what}: paused is not {paused}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        paused_is(true);
+        if plays_already {
+            crate::playback::toggle_play_pause(&run.state);
+            paused_is(false);
+        }
+        if failed {
+            run.state.borrow_mut().media_load_state = network_media::MediaLoadState::Failed;
+        }
+        let _disk = run.looks_for(folder.item(4));
+        assert!(run.state.borrow().history.awaiting_play(), "{what}");
+        press(&run.state);
+        let looks = run.state.borrow().playlist.looks_for().is_some();
+        assert_eq!(looks, !given_up, "{what}");
+    }
+}
+
+impl Run {
     /// The engine plays on, or is paused where it is.
     fn plays_on(&self, plays: bool) {
         self.until("the engine says so", |run| run.playback().paused != plays);
@@ -3786,7 +3851,7 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
     use crate::music_lane::{LaneReturn, drop_parked_file, start_lane, swap_lanes};
 
     // Taken out of History by the viewer before that, it stays out, as ever.
-    for removed_before in [false, true] {
+    for (removed_before, paused) in [(false, true), (true, true), (false, false), (true, false)] {
         let folder = Folder::new();
         let run = folder.start();
         let songs = vec![folder.item(0), folder.item(1)];
@@ -3796,8 +3861,10 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
         }
         assert!(start_lane(&run.state, MediaLane::Music, songs, 0, 0.0));
         run.until_loaded();
-        toggle_play_pause(&run.state);
-        run.plays_on(false);
+        if paused {
+            toggle_play_pause(&run.state);
+            run.plays_on(false);
+        }
         let film = vec![folder.item(3)];
         assert!(start_lane(&run.state, MediaLane::Video, film, 0, 0.0));
         run.until_loaded();
@@ -3806,7 +3873,7 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
         assert_eq!(swap_lanes(&run.state), LaneReturn::Swapped);
         // Until the engine has the pause, it still tells of the film, which plays.
         let deadline = Instant::now() + LIMIT;
-        while !run.playback().paused {
+        while paused && !run.playback().paused {
             assert!(
                 Instant::now() < deadline,
                 "the pause never reached the engine"
@@ -3818,13 +3885,300 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
             run.state.borrow().current_file,
             Some(folder.files[1].clone())
         );
-        run.plays_on(false);
-        assert!(run.state.borrow().history.is_source_suppressed(&next));
-        toggle_play_pause(&run.state);
+        if paused {
+            run.plays_on(false);
+            assert!(run.state.borrow().history.is_source_suppressed(&next));
+            toggle_play_pause(&run.state);
+        }
         run.plays_on(true);
         run.poll();
         let out = run.state.borrow().history.is_source_suppressed(&next);
-        assert_eq!(out, removed_before);
+        assert_eq!(out, removed_before, "{paused}");
+        run.stop();
+    }
+}
+
+/// #1685: the window closes while a service works on a song and says nothing about the cancel.
+#[test]
+fn a_silent_karaoke_service_takes_nothing_from_what_a_close_saves() {
+    use okp_session::karaoke::{KaraokeAction, KaraokeState};
+    const GRACE: Duration = crate::save_video::SHUTDOWN_GRACE;
+    let folder = Folder::new();
+    let service = LocalKaraokeServer::start(ServerBehavior::HoldAndTakeCancelsSilently(
+        Duration::from_secs(12),
+    ));
+    let run = folder.playing();
+    seek_absolute(&run.state, 60.0);
+    run.until("the track plays past 60 s", |run| run.position() > 60.0);
+    let song = MediaSource::local(&folder.files[4]);
+    {
+        let mut state = run.state.borrow_mut();
+        let cache = folder.root.path().join("cache");
+        state.karaoke = ShellKaraoke::new(Some(cache), Some(service.base_url.clone()), None, 0);
+        state.karaoke.observe(Some(&song), true, None, false);
+        let _ = state.karaoke.dispatch(&KaraokeAction::Start {});
+    }
+    run.until("the service has the song", |run| {
+        let mut state = run.state.borrow_mut();
+        state.karaoke.poll();
+        state.karaoke.view().state == KaraokeState::Processing
+    });
+    let items = run.items();
+
+    // In the order of the window.
+    // Only the farewell has the time that a close has: a busy disk may need longer for the rest.
+    save_current_progress(&run.state);
+    let queue = save_queue_for_next_start(&run.state, LIMIT).expect("a queue to write");
+    let _ = run.state.borrow_mut().history.finish();
+    let start = Instant::now();
+    let farewell = run.state.borrow_mut().karaoke.shutdown_detached(GRACE);
+    farewell.expect("a service to tell").join().unwrap();
+    let took = start.elapsed();
+    queue.join().unwrap();
+
+    assert!(took >= GRACE && took < Duration::from_secs(10), "{took:?}");
+    run.until("the service has heard of it", |_| {
+        service.cancel_count() == 1
+    });
+    assert!(folder.document().exists());
+    run.state.borrow_mut().mpv.take();
+    let run = folder.start();
+    run.until_loaded();
+    assert_eq!(run.items(), items);
+    run.until("the place is back", |run| {
+        (59.0..70.0).contains(&run.position())
+    });
+    // Nobody works on a song now.
+    let nobody = run.state.borrow_mut().karaoke.shutdown_detached(GRACE);
+    assert!(nobody.is_none());
+    run.stop();
+}
+
+/// #1663: a double click for the full screen on the queue of the last start. The window tells History
+/// that it plays between the two clicks, and what is paused again still waits for Play, also when the
+/// window looks before the engine has told of that pause. A pause of the player stays its own.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_restored_row_waits_for_play_again_after_a_double_click() {
+    on_gtk_thread(|| {
+        for held in [false, true] {
+            let folder = Folder::new();
+            folder.playing().stop();
+            let run = folder.start();
+            run.until_loaded();
+            run.plays_on(false);
+            let waits = || run.state.borrow().history.awaiting_play();
+            assert!(waits());
+            // The queue of the last start waits in a pause of the player. Other rows wait in one that
+            // is not.
+            assert!(run.state.borrow().history.is_held());
+            if !held {
+                run.state.borrow_mut().history.release_hold();
+            }
+            assert!(waits());
+
+            let window = gtk::ApplicationWindow::builder().build();
+            let picture = gtk::DrawingArea::new();
+            window.set_child(Some(&picture));
+            crate::mpv_bridge::connect_video_clicks(
+                picture.upcast_ref(),
+                &window,
+                Rc::clone(&run.state),
+                Rc::new(Cell::new(false)),
+            );
+            let click = picture
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .filter_map(Result::ok)
+                .find_map(|controller| controller.downcast::<gtk::GestureClick>().ok())
+                .expect("the picture takes clicks");
+            for count in [1, 2] {
+                click.emit_by_name::<()>("pressed", &[&count, &0.0, &0.0]);
+                click.emit_by_name::<()>("released", &[&count, &0.0, &0.0]);
+                run.plays_on(count == 1);
+                if count == 1 {
+                    run.until("History hears that it plays", |_| !waits());
+                }
+            }
+            for _ in 0..5 {
+                run.poll();
+            }
+            click.emit_by_name::<()>("stopped", &[]);
+            assert!(waits(), "the viewer has only asked for the full screen");
+            assert_eq!(run.state.borrow().history.is_held(), held);
+            window.destroy();
+
+            let _disk = run.looks_for(folder.item(4));
+            crate::playback::toggle_play_pause(&run.state);
+            assert!(
+                run.state.borrow().playlist.looks_for().is_none(),
+                "Play is the last choice"
+            );
+        }
+    });
+}
+
+/// The rule of `okp_core::queue_resume::Unshown`: the queue of the last start was never on screen, and
+/// what a private session opens does not cost it, whatever becomes of that after the session.
+#[test]
+fn a_film_of_a_private_session_leaves_the_queue_that_nobody_has_seen() {
+    type Then = fn(&Run, &Folder);
+    let ways: [(&str, Then, bool); 5] = [
+        (
+            "closed",
+            |run, _| clear_loaded_media_state(&run.state),
+            true,
+        ),
+        (
+            "ended",
+            |run, _| {
+                assert!(!advance_playlist_on_eof(&run.state));
+                assert!(!has_loaded_media(&run.state));
+            },
+            true,
+        ),
+        (
+            "the next one follows",
+            |run, _| {
+                assert!(navigate_playlist(&run.state, 1));
+                run.until_loaded();
+            },
+            true,
+        ),
+        ("it plays on", |_, _| {}, true),
+        (
+            "a film is opened in public",
+            |run, folder| {
+                load_media_path(&run.state, folder.files[4].clone());
+                run.until_loaded();
+            },
+            false,
+        ),
+    ];
+    for (way, then, stays) in ways {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        run.private(true); // before the queue could be shown
+        let mut films = vec![folder.item(3)];
+        if way == "the next one follows" {
+            films.push(folder.item(0));
+        }
+        assert!(play_list(&run.state, films));
+        run.until_loaded();
+        assert!(folder.document().exists(), "{way}");
+        run.private(false);
+        run.poll();
+        then(&run, &folder);
+        run.poll();
+        assert_eq!(folder.document().exists(), stays, "{way}: a crash now");
+    }
+}
+
+/// Answers for a folder when the test says so, with the files that it holds.
+struct SlowFolder {
+    answers: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    holds: Vec<PathBuf>,
+}
+
+impl okp_session::playlist::FolderReader for SlowFolder {
+    fn read_dir(&self, _: &Path) -> std::io::Result<Box<dyn Iterator<Item = PathBuf> + '_>> {
+        let answers = self.answers.lock().unwrap();
+        let _ = answers.recv_timeout(LIMIT);
+        Ok(Box::new(self.holds.iter().cloned()))
+    }
+
+    fn is_dir(&self, _: &Path) -> bool {
+        true
+    }
+
+    fn read_to_string(&self, _: &Path) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
+/// The folder was chosen while the window was still empty, and takes longer than the saved queue.
+#[test]
+fn a_folder_that_holds_nothing_to_play_does_not_cost_the_saved_queue() {
+    for plays in [false, true] {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        let (disk, answers) = std::sync::mpsc::channel();
+        let holds = if plays {
+            vec![folder.files[4].clone()]
+        } else {
+            vec![folder.root.path().join("notes.txt")]
+        };
+        let reader = SlowFolder {
+            answers: std::sync::Mutex::new(answers),
+            holds,
+        };
+        run.state.borrow_mut().playlist =
+            SessionPlaylist::with_reader(std::sync::Arc::new(|| {}), std::sync::Arc::new(reader));
+        let chosen = folder.root.path().join("pictures");
+        assert!(open_selected_local_paths(&run.state, vec![chosen], ""));
+        let deadline = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < deadline {
+            run.poll();
+            assert!(!has_loaded_media(&run.state));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(folder.document().exists(), "a crash now");
+        disk.send(()).unwrap();
+        run.until("something loads", |run| has_loaded_media(&run.state));
+        let current = folder.item(if plays { 4 } else { 1 });
+        assert_eq!(current_history_source(&run.state.borrow()), Some(current));
+        assert_eq!(run.items().len(), if plays { 1 } else { 3 });
+        assert!(!folder.document().exists());
+        drop(disk);
+    }
+}
+
+/// #1660: a song plays over the card of the video that waits, and the viewer goes back to it.
+#[test]
+fn next_from_a_card_that_was_under_a_song_plays() {
+    use crate::music_lane::{LaneReturn, swap_lanes};
+
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    run.play_a_song(&folder);
+    run.until_loaded();
+    assert_eq!(swap_lanes(&run.state), LaneReturn::Swapped);
+    run.until_the_video_waits();
+    assert!(navigate_playlist(&run.state, 1));
+    run.until_loaded();
+    run.plays_on(true);
+    run.stop();
+}
+
+/// History knows the link without its start time, and so does what the viewer has removed there.
+#[test]
+fn a_removed_link_with_a_start_time_stays_out_when_it_moves_up_under_a_song() {
+    use crate::music_lane::{LaneReturn, drop_parked_file, start_lane, swap_lanes};
+
+    // A closed port on the loopback address: nothing is fetched.
+    let known = PlaylistItem::Url("http://127.0.0.1:9/clips/A001.MP4".to_owned());
+    for removed in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        if removed {
+            run.state.borrow_mut().history.suppress_source(&known);
+        }
+        let link = PlaylistItem::Url("http://127.0.0.1:9/clips/A001.MP4#t=60".to_owned());
+        let rows = vec![folder.item(0), link];
+        assert!(start_lane(&run.state, MediaLane::Video, rows, 0, 0.0));
+        run.until_loaded();
+        run.plays_on(true);
+        run.play_a_song(&folder);
+        drop_parked_file(&mut run.state.borrow_mut(), &folder.item(0));
+        assert_eq!(swap_lanes(&run.state), LaneReturn::Swapped);
+        let state = run.state.borrow();
+        assert_eq!(current_history_source(&state), Some(known.clone()));
+        assert_eq!(state.history.is_source_suppressed(&known), removed);
+        drop(state);
         run.stop();
     }
 }

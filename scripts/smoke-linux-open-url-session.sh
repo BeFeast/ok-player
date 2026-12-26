@@ -78,12 +78,13 @@ PYTHON
 if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" \
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$ROOT/scripts/smoke-wait.sh" \
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
+source "$3"
 
 export GDK_BACKEND=x11
 export GDK_DEBUG=no-portals
@@ -116,11 +117,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPReq
     server.serve_forever()
 SERVER
 server_pid=$!
-for _ in $(seq 1 50); do
-  [[ -s "$OUT_DIR/port" ]] && break
-  sleep 0.1
-done
-[[ -s "$OUT_DIR/port" ]]
+smoke_wait_server "$server_pid" "$OUT_DIR/port"
 
 app_pid=""
 stop_app() {
@@ -136,6 +133,21 @@ stop_app() {
 }
 trap 'stop_app; kill "$server_pid" 2>/dev/null || true' EXIT
 
+window_named() {
+  xdotool search --onlyvisible --name "$1" >/dev/null 2>&1
+}
+
+# Home takes keys: the last word about its place is that the pointer finds it.
+home_is_up() {
+  grep -F 'interaction: geometry part=welcome ' "$1" 2>/dev/null | tail -n1 | grep -q ' interactive=1'
+}
+
+one_poster() {
+  local posters
+  posters="$(compgen -G "$1/cache/ok-player/continue-watching-posters/*.jpg")" || return 1
+  [[ "$(wc -l <<<"$posters")" == 1 && -s "$posters" ]]
+}
+
 # Run the app with `path` as its whole PATH and submit through the Open URL dialog.
 submit() {
   local name="$1" path="$2" url="$3"
@@ -147,41 +159,37 @@ submit() {
     XDG_CACHE_HOME="$state/cache" XDG_DATA_HOME="$state/data" HOME="$state/home" "$BINARY" >"$log" 2>&1 &
   app_pid=$!
   local window_id=""
-  for _ in $(seq 1 60); do
-    window_id="$(xdotool search --name "OK Player" 2>/dev/null | head -n1 || true)"
-    [[ -n "$window_id" ]] && break
-    sleep 0.25
+  smoke_wait "$name: the player's window" "$app_pid" window_named "OK Player" || return 1
+  window_id="$(xdotool search --onlyvisible --name "OK Player" | head -n1)"
+  smoke_wait "$name: Home" "$app_pid" home_is_up "$log" || return 1
+  # Home is drawn a moment before the window takes keys, and nothing says when it does. So the key is
+  # pressed again when no dialog came, and said how often.
+  local press
+  for press in 1 2 3; do
+    xdotool windowfocus --sync "$window_id" 2>/dev/null || xdotool windowfocus "$window_id" || true
+    xdotool key --clearmodifiers u
+    within 5 smoke_wait "$name: the Open URL dialog" "$app_pid" \
+      smoke_file_has "$log" 'interaction: open-url-state=' && break
+    ((press < 3)) || return 1
   done
-  [[ -n "$window_id" ]] || { echo "no player window ($name)" >&2; return 1; }
-  sleep 2
-  xdotool windowfocus --sync "$window_id" 2>/dev/null || xdotool windowfocus "$window_id" || true
-  xdotool key --clearmodifiers u
-  for _ in $(seq 1 40); do
-    grep -qF 'interaction: open-url-state=' "$log" 2>/dev/null && break
-    sleep 0.25
-  done
-  sleep 1
+  echo "$name: key_presses=$press"
+  within 10 smoke_wait "$name: the window of the dialog" "$app_pid" window_named '^Open URL$' || return 1
   local dialog_id
-  dialog_id="$(xdotool search --name "^Open URL$" 2>/dev/null | head -n1 || true)"
-  if [[ -n "$dialog_id" ]]; then
-    xdotool windowfocus --sync "$dialog_id" 2>/dev/null || xdotool windowfocus "$dialog_id" || true
-  fi
+  dialog_id="$(xdotool search --onlyvisible --name "^Open URL$" | head -n1)"
+  xdotool windowfocus --sync "$dialog_id" 2>/dev/null || xdotool windowfocus "$dialog_id" || true
+  sleep 1 # its address field takes the focus in the frame after that, and says so nowhere
+  xdotool key --clearmodifiers ctrl+a # a second press that came late has written there
   xdotool type --delay 15 "$url"
   xdotool key --clearmodifiers Return
-  for _ in $(seq 1 40); do
-    grep -qF 'interaction: open-url-plan=' "$log" 2>/dev/null && break
-    sleep 0.25
-  done
+  within 10 smoke_wait "$name: what the dialog does with the address" "$app_pid" \
+    smoke_file_has "$log" 'interaction: open-url-plan=' || return 1
   if [[ "$name" != missing ]]; then
-    for _ in $(seq 1 100); do
-      if grep -qF 'playlist-smoke: file-loaded' "$log" \
-        && compgen -G "$state/cache/ok-player/continue-watching-posters/*.jpg" >/dev/null; then
-        break
-      fi
-      sleep 0.1
-    done
-    grep -qF 'playlist-smoke: file-loaded' "$log" ||
-      { echo "Resolved page never loaded" >&2; return 1; }
+    # The player answers the viewer here. One that gets its own yt-dlp first has more to do.
+    local answer=10
+    [[ "$name" != managed ]] || answer=30
+    within "$answer" smoke_wait "$name: the resolved page is loaded" "$app_pid" \
+      smoke_file_has "$log" 'playlist-smoke: file-loaded' || return 1
+    within 10 smoke_wait "$name: one URL poster" "$app_pid" one_poster "$state" || return 1
     local posters=("$state/cache/ok-player/continue-watching-posters/"*.jpg)
     [[ "${#posters[@]}" == 1 && -s "${posters[0]}" ]] ||
       { echo "Expected one URL poster" >&2; return 1; }
@@ -272,7 +280,7 @@ then
   echo "--- session log ---" >&2
   tail -60 "$OUT_DIR/session.log" >&2
   for log in missing available reopened managed; do
-    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'open-url|panic|rror' "$OUT_DIR/$log.log" | tail -20 >&2; }
+    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'open-url|panic|rror|focus target|load-step|part=welcome|keyboard=' "$OUT_DIR/$log.log" | tail -20 >&2; }
   done
   exit 1
 fi

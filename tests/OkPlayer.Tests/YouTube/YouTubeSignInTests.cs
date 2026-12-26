@@ -912,6 +912,27 @@ public class YouTubeAccountTests
         Assert.True(account.SignedIn); // closing is not signing out
     }
 
+    /// <summary>#1688: their own end needs a thread of the pool, which may come too late.</summary>
+    [Fact]
+    public void Closing_the_player_ends_the_programs_of_those_runs_itself_once_they_are_called_off()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        int ended = 0;
+        Assert.True(account.Shutdown(Briefly, () => ended++));
+        Assert.Equal(0, ended); // no run has the sign-in, and the others are not this one's
+        YouTubeSignInRun run = account.Begin()!;
+
+        Assert.True(account.Shutdown(Briefly, () =>
+        {
+            ended++;
+            Assert.True(run.Stopped.IsCancellationRequested); // or it would start the next program
+            run.Dispose();
+        }));
+
+        Assert.Equal(1, ended);
+    }
+
     [Fact]
     public void Starting_removes_what_a_player_that_ended_too_early_left()
     {
@@ -1617,6 +1638,63 @@ public class YouTubeSignInResolveTests
         // First the list is cleared, then the player's own is named: the other order would clear that too.
         Assert.True(runs[2].ToList().IndexOf("--no-js-runtimes") < runs[2].ToList().IndexOf("--js-runtimes"));
         Assert.Equal(1, runs[2].Count(argument => argument == "--js-runtimes"));
+    }
+
+    /// <summary>#1686: the time of the lookup is up once YouTube has refused. The viewer still gets the refusal, with what they
+    /// can do about it. A sign-in has its turn all the same, and when that takes too long it is only a matter of time.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)] // no time is left even to begin
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_refusal_is_not_forgotten_when_the_other_clients_run_out_of_time(bool signedIn, bool over)
+    {
+        foreach (bool isPrivate in new[] { false, true })
+        {
+            int runs = 0;
+            var resolver = new YouTubeResolver(() => [new YouTubeToolset("yt-dlp.exe", null, Own: true)], async (_, _, _, _) =>
+            {
+                if (++runs > 1)
+                    throw new TimeoutException();
+                if (over)
+                    await Task.Delay(100);
+                return await Refuse(BotCheck);
+            }, Soon, null, new FakeSignIn(signedIn ? SignInSamples.SignedIn() : null), over ? TimeSpan.FromMilliseconds(50) : null);
+
+            var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link(), isPrivate));
+
+            Assert.Equal(isPrivate ? (YouTubeErrorKind.BotCheck, YouTubeSignInOffer.PrivateSession)
+                : signedIn ? (YouTubeErrorKind.TimedOut, YouTubeSignInOffer.Unavailable)
+                : (YouTubeErrorKind.BotCheck, YouTubeSignInOffer.Offered), (error.Kind, error.Offer));
+            Assert.Equal((over ? 1 : 2) + (signedIn && !isPrivate ? 1 : 0), runs);
+        }
+    }
+
+    /// <summary>It comes last, and two silent connections in each run before it used to leave it too little (#1686).</summary>
+    [Theory]
+    [InlineData(BotCheck)] // the other clients are asked before it
+    [InlineData(AgeGate)]
+    public async Task The_run_with_the_sign_in_has_its_time_whatever_the_others_took(string refusal)
+    {
+        TimeSpan? had = null;
+        async Task<YouTubeVideo> PlaysAsync(TimeSpan timeout, TimeSpan limit) => await new YouTubeResolver(
+            () => [new YouTubeToolset("yt-dlp.exe", null, Own: true)], async (_, arguments, time, _) =>
+            {
+                if (CookiesPath(arguments) is null)
+                {
+                    await Task.Delay(30);
+                    return await Refuse(refusal);
+                }
+                had = time;
+                return await Play();
+            }, timeout, null, new FakeSignIn(SignInSamples.SignedIn()), limit).ResolveAsync(Link(), privateSession: false);
+
+        await PlaysAsync(TimeSpan.FromSeconds(45), TimeSpan.FromMilliseconds(10)); // nothing is left
+        Assert.Equal(TimeSpan.FromSeconds(25), had);
+        await PlaysAsync(TimeSpan.FromSeconds(45), TimeSpan.FromSeconds(40)); // more is left than that
+        Assert.InRange(had!.Value, TimeSpan.FromSeconds(26), TimeSpan.FromSeconds(40));
+        await PlaysAsync(TimeSpan.FromSeconds(45), TimeSpan.FromHours(1)); // never more than any run
+        Assert.Equal(TimeSpan.FromSeconds(45), had);
     }
 
     [Fact]

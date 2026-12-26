@@ -28,6 +28,9 @@ internal sealed class QueueChanges
         live.Follower = this;
     }
 
+    /// <summary>The queue that plays on.</summary>
+    public Playlist Live => _live;
+
     /// <summary>Remember no more.</summary>
     public void Stop()
     {

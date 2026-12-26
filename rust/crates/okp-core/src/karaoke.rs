@@ -14,6 +14,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,8 @@ pub const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
 /// Timeout of a single status, cancel or lyrics request.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often a request that waits for its answer looks whether it is still wanted.
+const CANCEL_LOOK: Duration = Duration::from_millis(100);
 /// Extensions the service accepts for an upload.
 pub const UPLOAD_EXTENSIONS: [&str; 5] = ["mp3", "m4a", "wav", "flac", "ogg"];
 
@@ -729,6 +732,75 @@ fn open_live_socket(url: &str, token: Option<&str>) -> Result<LiveEvents, Transp
     Ok(LiveEvents { socket })
 }
 
+/// Wait for `ask` no longer than somebody wants its answer. A service may be silent for many
+/// seconds, and a job that is cancelled meanwhile, as the player closes, has to tell it at
+/// once. What it still says then is dropped.
+///
+/// `start` runs the question on a thread of its own. When it cannot, the question is asked
+/// here, and a cancel waits for its answer.
+fn while_wanted<T: Send + 'static>(
+    cancel: &AtomicBool,
+    start: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool,
+    ask: impl Fn() -> Result<T, TransportError> + Send + Sync + 'static,
+) -> Result<T, TransportError> {
+    let ask = Arc::new(ask);
+    let (tell, told) = mpsc::channel();
+    let aside = Arc::clone(&ask);
+    let answer = if start(Box::new(move || drop(tell.send(aside())))) {
+        loop {
+            match told.recv_timeout(CANCEL_LOOK) {
+                Ok(answer) => break answer,
+                Err(_) if cancel.load(Ordering::Acquire) => break Err(TransportError::Cancelled),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(TransportError::Network("the request broke off".to_owned()));
+                }
+            }
+        }
+    } else {
+        ask()
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Err(TransportError::Cancelled);
+    }
+    answer
+}
+
+fn on_its_own_thread(ask: Box<dyn FnOnce() + Send>) -> bool {
+    std::thread::Builder::new()
+        .name("okp-karaoke-request".to_owned())
+        .spawn(ask)
+        .is_ok()
+}
+
+/// A small request, without a look at any cancel: [`while_wanted`] has that.
+fn exchange(post: bool, url: &str, token: Option<&str>) -> Result<KaraokeResponse, TransportError> {
+    let agent = agent(url, Some(REQUEST_TIMEOUT));
+    let auth = token.map(|token| format!("Bearer {token}"));
+    let result = if post {
+        let mut request = agent
+            .post(url)
+            .header("User-Agent", KARAOKE_USER_AGENT)
+            .header("Accept", "application/json");
+        if let Some(auth) = &auth {
+            request = request.header("Authorization", auth);
+        }
+        request.send_empty()
+    } else {
+        let mut request = agent
+            .get(url)
+            .header("User-Agent", KARAOKE_USER_AGENT)
+            .header("Accept", "application/json");
+        if let Some(auth) = &auth {
+            request = request.header("Authorization", auth);
+        }
+        request.call()
+    };
+    let wanted = AtomicBool::new(false);
+    let response = result.map_err(|error| map_ureq(&error, &wanted))?;
+    UreqKaraokeTransport::finish(response, &wanted)
+}
+
 impl KaraokeTransport for UreqKaraokeTransport {
     fn open_events(
         &self,
@@ -739,7 +811,11 @@ impl KaraokeTransport for UreqKaraokeTransport {
         if cancel.load(Ordering::Acquire) {
             return Err(TransportError::Cancelled);
         }
-        open_live_socket(url, token).map(|events| Box::new(events) as Box<dyn KaraokeEventStream>)
+        let (url, token) = (url.to_owned(), token.map(str::to_owned));
+        while_wanted(cancel, on_its_own_thread, move || {
+            open_live_socket(&url, token.as_deref())
+        })
+        .map(|events| Box::new(events) as Box<dyn KaraokeEventStream>)
     }
 
     fn upload(
@@ -804,29 +880,14 @@ impl KaraokeTransport for UreqKaraokeTransport {
         if cancel.load(Ordering::Acquire) {
             return Err(TransportError::Cancelled);
         }
-        let agent = agent(url, Some(REQUEST_TIMEOUT));
-        let auth = token.map(|token| format!("Bearer {token}"));
-        let result = if method.eq_ignore_ascii_case("POST") {
-            let mut request = agent
-                .post(url)
-                .header("User-Agent", KARAOKE_USER_AGENT)
-                .header("Accept", "application/json");
-            if let Some(auth) = &auth {
-                request = request.header("Authorization", auth);
-            }
-            request.send_empty()
-        } else {
-            let mut request = agent
-                .get(url)
-                .header("User-Agent", KARAOKE_USER_AGENT)
-                .header("Accept", "application/json");
-            if let Some(auth) = &auth {
-                request = request.header("Authorization", auth);
-            }
-            request.call()
-        };
-        let response = result.map_err(|error| map_ureq(&error, cancel))?;
-        Self::finish(response, cancel)
+        // The one that asks for something to be done is not dropped halfway.
+        if method.eq_ignore_ascii_case("POST") {
+            return exchange(true, url, token);
+        }
+        let (url, token) = (url.to_owned(), token.map(str::to_owned));
+        while_wanted(cancel, on_its_own_thread, move || {
+            exchange(false, &url, token.as_deref())
+        })
     }
 
     fn download(
@@ -1756,6 +1817,7 @@ mod tests {
     }
 
     mod compact_upload;
+    mod silent_service;
 
     #[test]
     fn service_url_normalization() {

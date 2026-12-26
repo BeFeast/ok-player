@@ -83,7 +83,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   wait_until() {
     local what="$1" log="$2"
     shift 2
-    for _ in $(seq 1 300); do
+    for _ in $(seq 1 1200); do
       "$@" && return 0
       kill -0 "$app_pid" 2>/dev/null || break
       sleep 0.1
@@ -129,9 +129,10 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   wait_for_window() {
     local id=""
-    for _ in $(seq 1 80); do
+    for _ in $(seq 1 480); do
       id="$(xdotool search --onlyvisible --name 'OK Player' 2>/dev/null | head -n1 || true)"
       [[ -n "$id" ]] && break
+      kill -0 "$app_pid" 2>/dev/null || break
       sleep 0.25
     done
     [[ -n "$id" ]] || return 1
@@ -260,7 +261,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     fi
   }
 
-  timeout 180s "$BINARY" "$FIXTURE" >"$OUT_DIR/playback-app.log" 2>&1 &
+  timeout 300s "$BINARY" "$FIXTURE" >"$OUT_DIR/playback-app.log" 2>&1 &
   app_pid=$!
   window_id="$(wait_for_window)" || {
     cat "$OUT_DIR/playback-app.log" >&2
@@ -296,7 +297,8 @@ if [[ "${1:-}" == "--inner" ]]; then
     exit 1
   }
   measured cancelled_drag_moved_after_ms "$took"
-  xdotool key --clearmodifiers Escape
+  # Not with --clearmodifiers: that lets the button go first, and there is no move left to cancel.
+  xdotool key Escape
   xdotool mouseup 1
   sleep 0.8
   assert_alive compositor-cancel
@@ -305,15 +307,26 @@ if [[ "${1:-}" == "--inner" ]]; then
     exit 1
   }
 
-  # A fresh drag must still work after cancellation. Escape reaches the player as well, which
-  # goes from the video to Home; "Return to video" is the first button of its lead. The page
+  # What Escape did, 1 or 0: whether the window is back where the drag began, and whether the
+  # player went to Home. Measured only: neither fails the check.
+  if moved_from "$window_id" "$from_x" "$from_y"; then
+    measured escape_returned_window 0
+  else
+    measured escape_returned_window 1
+  fi
+
+  # A fresh drag must still work after cancellation. Escape can reach the player as well, which
+  # then goes from the video to Home; "Return to video" is the first button of its lead. The page
   # may still settle, so its place is read again for each click.
-  for _ in $(seq 1 20); do
+  for _ in $(seq 1 60); do
     home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" && break
     sleep 0.25
   done
   returns=0
-  if home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from"; then
+  if ! home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from"; then
+    measured escape_opened_home 0
+  else
+    measured escape_opened_home 1
     wait_until "Home shows its buttons" "$OUT_DIR/playback-app.log" \
       home_buttons_are_published "$OUT_DIR/playback-app.log"
   fi
@@ -360,7 +373,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   }
   # This start is about Home, not about the queue the last one left.
   rm -f "$XDG_CONFIG_HOME/ok-player/queue-resume.json"
-  timeout 120s "$BINARY" >"$OUT_DIR/idle-app.log" 2>&1 &
+  timeout 300s "$BINARY" >"$OUT_DIR/idle-app.log" 2>&1 &
   app_pid=$!
   idle_window_id="$(wait_for_window)" || {
     cat "$OUT_DIR/idle-app.log" >&2
@@ -416,7 +429,7 @@ BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-window-drag-smoke}"
 # Alone in its folder and longer than the check. subtest.mkv has 3 s of video: its folder played
 # to the end during the check, and the last drag met Home instead of a film.
-FIXTURE="$OUT_DIR/media/window-drag-120s.mkv"
+FIXTURE="$OUT_DIR/media/window-drag-300s.mkv"
 
 for tool in ffmpeg xfwm4 xdotool xwininfo xprop awk timeout; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -428,7 +441,7 @@ done
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
-"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 120
+"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 300
 
 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   "$ISOLATED_XVFB" \

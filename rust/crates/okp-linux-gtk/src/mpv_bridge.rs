@@ -2912,15 +2912,40 @@ pub(crate) fn connect_video_clicks(
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
     let reset_suppression = Rc::clone(&suppress_video_click);
-    click.connect_pressed(move |_, _, _, _| reset_suppression.set(false));
+    // Play of what waits gives up a film that is still looked for (see `play_or_pause`), but a click
+    // can be the first of two, which ask for the full screen and choose nothing. This is the choice
+    // that such a click would give up, until GTK says that no second one follows.
+    let gives_up = Rc::new(Cell::new(None::<u64>));
+    // Whether GTK has said so of the press that is not released yet.
+    let is_single = Rc::new(Cell::new(false));
+    {
+        let (gives_up, is_single) = (Rc::clone(&gives_up), Rc::clone(&is_single));
+        click.connect_pressed(move |_, press_count, _, _| {
+            reset_suppression.set(false);
+            is_single.set(false);
+            if press_count > 1 {
+                gives_up.set(None);
+            }
+        });
+    }
+    {
+        let (gives_up, is_single) = (Rc::clone(&gives_up), Rc::clone(&is_single));
+        let state = Rc::clone(&state);
+        click.connect_stopped(move |_| {
+            is_single.set(true);
+            give_up_the_choice(&state, gives_up.take());
+        });
+    }
 
     let click_window = window.clone();
     let click_state = Rc::clone(&state);
     // A single click toggles play/pause at once; the second click of a
     // double-click undoes it before toggling fullscreen (#1182).
     let arbiter = Cell::new(video_click::ClickArbiter::new());
-    // Whether the first click has ended a pause that was the player's own.
+    // Whether the first click has ended a pause that was the player's own, and whether what it
+    // played had waited for Play. The window can have told History of the play between the two.
     let was_held = Cell::new(false);
+    let had_waited = Cell::new(false);
     click.connect_released(move |_, press_count, _, _| {
         let debug = env::var_os("OKP_DEBUG_INTERACTIONS").is_some();
         if suppress_video_click.replace(false) {
@@ -2945,9 +2970,15 @@ pub(crate) fn connect_video_clicks(
             video_click::ClickAction::Ignore => {}
             video_click::ClickAction::TogglePlayPause => {
                 was_held.set(click_state.borrow().history.is_held());
+                had_waited.set(click_state.borrow().history.awaiting_play());
+                let starts = crate::playback::would_start_what_waits(&click_state);
                 if !crate::playback::switch_pause(&click_state) {
                     arbiter.set(video_click::ClickArbiter::new());
                     return;
+                }
+                gives_up.set(starts.then(|| click_state.borrow().chosen_open_serial));
+                if is_single.get() {
+                    give_up_the_choice(&click_state, gives_up.take());
                 }
                 if debug {
                     eprintln!(
@@ -2961,11 +2992,12 @@ pub(crate) fn connect_video_clicks(
                 if action == video_click::ClickAction::UndoPlayPauseAndToggleFullscreen {
                     // The arbiter already consumed the first click. Never retry a
                     // toggle or block fullscreen if the undo cannot be submitted.
-                    let sent = crate::playback::switch_pause(&click_state);
-                    if sent && was_held.get() {
-                        // The viewer wanted the full screen, and has paused nothing.
-                        click_state.borrow_mut().history.holds_for_play();
-                    }
+                    // The viewer wanted the full screen, and has paused nothing.
+                    let sent = crate::playback::take_play_back(
+                        &click_state,
+                        had_waited.get(),
+                        was_held.get(),
+                    );
                     if debug {
                         if sent {
                             eprintln!("interaction: video-double-click-undo-play-pause");
@@ -2989,6 +3021,14 @@ pub(crate) fn connect_video_clicks(
     });
 
     video_area.add_controller(click);
+}
+
+/// The viewer has played what waits: the film that was looked for then does not open over it. One
+/// that was chosen since is the later choice.
+fn give_up_the_choice(state: &Rc<RefCell<PlayerState>>, choice: Option<u64>) {
+    if choice.is_some_and(|choice| choice == state.borrow().chosen_open_serial) {
+        crate::queue_resume::give_up_the_file_looked_for(state);
+    }
 }
 
 pub(crate) fn connect_player_context_menu(
@@ -3152,42 +3192,6 @@ fn overlay_drag_blocked(root: &gtk::Overlay, target: &gtk::Widget) -> bool {
         || player_context_menu_target_is_interactive(root, target)
 }
 
-#[cfg(test)]
-mod window_drag_tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "requires GTK on Wayland or X11"]
-    fn the_title_bar_and_canvas_never_both_own_one_drag() {
-        crate::tests::on_gtk_thread(|| {
-            let window = gtk::ApplicationWindow::builder().build();
-            let root = gtk::Overlay::new();
-            let canvas = gtk::DrawingArea::new();
-            root.set_child(Some(&canvas));
-            let chrome = build_player_window_chrome(&window, Rc::new(StatusToast::new()));
-            let title = gtk::Label::new(Some("Title"));
-            chrome.drag_zone.append(&title);
-            root.add_overlay(chrome.widget());
-            window.set_child(Some(&root));
-
-            assert!(!overlay_drag_blocked(&root, canvas.upcast_ref()));
-            assert!(overlay_drag_blocked(
-                &root,
-                chrome.browse_button.upcast_ref()
-            ));
-            // A non-interactive label keeps the context menu and delegates
-            // movement to the title strip, never to both drag gestures.
-            assert!(!player_context_menu_target_is_interactive(
-                &root,
-                title.upcast_ref()
-            ));
-            assert!(overlay_drag_blocked(&root, title.upcast_ref()));
-            assert!(overlay_drag_blocked(&root, chrome.drag_zone.upcast_ref()));
-            window.close();
-        });
-    }
-}
-
 pub(crate) fn player_context_menu_target_is_interactive(
     player_root: &gtk::Overlay,
     target: &gtk::Widget,
@@ -3269,6 +3273,85 @@ pub(crate) fn show_player_context_menu(
     );
     popover.connect_closed(|popover| popover.unparent());
     popover.popup();
+}
+
+#[cfg(test)]
+mod window_drag_tests {
+    use super::*;
+
+    /// The window manager can take the pointer in a drag, and the release then never comes. The next
+    /// press is a click of its own.
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_release_of_a_drag_is_no_click_and_the_next_press_is_one_again() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            let picture = gtk::DrawingArea::new();
+            window.set_child(Some(&picture));
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let dragged = Rc::new(Cell::new(false));
+            connect_video_clicks(
+                picture.upcast_ref(),
+                &window,
+                Rc::clone(&state),
+                Rc::clone(&dragged),
+            );
+            let click = picture
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .filter_map(Result::ok)
+                .find_map(|controller| controller.downcast::<gtk::GestureClick>().ok())
+                .expect("the picture takes clicks");
+            let is_full = || state.borrow().fullscreen_toggle.generation() > 0;
+            let before = state.borrow().fullscreen_toggle.generation();
+            assert_eq!(before, 0);
+
+            // A second release asks for the full screen, unless it ends a drag.
+            click.emit_by_name::<()>("pressed", &[&2, &0.0, &0.0]);
+            dragged.set(true);
+            click.emit_by_name::<()>("released", &[&2, &0.0, &0.0]);
+            assert!(!is_full(), "the release of a drag was taken for a click");
+            assert!(!dragged.get(), "it is used up");
+
+            dragged.set(true); // this drag has no release
+            click.emit_by_name::<()>("pressed", &[&2, &0.0, &0.0]);
+            assert!(!dragged.get(), "the next press begins anew");
+            click.emit_by_name::<()>("released", &[&2, &0.0, &0.0]);
+            assert!(is_full(), "a click after a drag does nothing");
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_title_bar_and_canvas_never_both_own_one_drag() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            let root = gtk::Overlay::new();
+            let canvas = gtk::DrawingArea::new();
+            root.set_child(Some(&canvas));
+            let chrome = build_player_window_chrome(&window, Rc::new(StatusToast::new()));
+            let title = gtk::Label::new(Some("Title"));
+            chrome.drag_zone.append(&title);
+            root.add_overlay(chrome.widget());
+            window.set_child(Some(&root));
+
+            assert!(!overlay_drag_blocked(&root, canvas.upcast_ref()));
+            assert!(overlay_drag_blocked(
+                &root,
+                chrome.browse_button.upcast_ref()
+            ));
+            // A non-interactive label keeps the context menu and delegates
+            // movement to the title strip, never to both drag gestures.
+            assert!(!player_context_menu_target_is_interactive(
+                &root,
+                title.upcast_ref()
+            ));
+            assert!(overlay_drag_blocked(&root, title.upcast_ref()));
+            assert!(overlay_drag_blocked(&root, chrome.drag_zone.upcast_ref()));
+            window.close();
+        });
+    }
 }
 
 #[cfg(test)]

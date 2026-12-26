@@ -1154,6 +1154,7 @@ fn remember_opened_media_source(
     let source = PlaylistItem::Local(path.clone());
     crate::file_choices::opens(&mut state, &source, intent, private);
     advance_source_generation(&mut state, None);
+    replaces_saved_queue(&mut state, private);
     count_chosen_open(&mut state, intent);
     let told = history_intent(&state, intent, private);
     state
@@ -1778,6 +1779,7 @@ fn remember_url_source(
     let source = PlaylistItem::Url(url.clone());
     crate::file_choices::opens(&mut state, &source, intent, private);
     advance_source_generation(&mut state, resolves.then_some(url.as_str()));
+    replaces_saved_queue(&mut state, private);
     count_chosen_open(&mut state, intent);
     let told = history_intent(&state, intent, private);
     state
@@ -1857,6 +1859,20 @@ pub(crate) fn opens_late<T>(state: &Rc<RefCell<PlayerState>>, open: impl FnOnce(
     let result = open();
     state.borrow_mut().window_open_serial = before;
     result
+}
+
+/// [`opens_late`], for what a private session may have chosen that is `over` by now. That is still of
+/// the session, so the saved queue that nobody has seen stays.
+pub(crate) fn opens_late_after<T>(
+    state: &Rc<RefCell<PlayerState>>,
+    over: bool,
+    open: impl FnOnce() -> T,
+) -> T {
+    if !over {
+        return opens_late(state, open);
+    }
+    crate::queue_resume::opens_late_from_private(&mut state.borrow_mut());
+    opens_late(state, || open_from_private(state, open))
 }
 
 /// Run `apply` as the launch queue applying a request: the opens it makes are not the user's
@@ -2306,11 +2322,20 @@ pub(crate) fn reset_storyboard_state(state: &mut PlayerState) {
     state.storyboard_timeline = None;
 }
 
+/// Something else opens. The saved queue that nobody has seen goes, unless that is of a private
+/// session: such a film costs it nothing, also when it opens, moves on or is closed after the session.
+fn replaces_saved_queue(state: &mut PlayerState, private: bool) {
+    if !private && !state.opening_from_private {
+        state.queue_resume.replaces();
+    }
+}
+
 /// `resolving` names the page the resolver starts on next, whose Open URL dialog prefetch
 /// survives for that start to adopt (#1340); every other new source ends the prefetch.
 fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
-    // Whatever opens or closes wins over a queue that is still coming back.
-    state.queue_resume.cancel();
+    // Whatever opens or closes wins over a queue that is still coming back. One that nobody has seen
+    // stays on disk: see `replaces_saved_queue`.
+    state.queue_resume.leaves();
     state.resolved_playback.clear();
     match resolving {
         Some(url) => state.url_resolver.cancel_for_open(url),
@@ -2540,6 +2565,7 @@ pub(crate) fn look_at_waiting_choices(state: &mut PlayerState) {
 pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     keep_pictures_with_history(&mut state.borrow_mut());
     look_at_waiting_choices(&mut state.borrow_mut());
+    crate::playback::keep_waiting_after_play_was_taken_back(&mut state.borrow_mut());
     let (report, jellyfin) = {
         let state = state.borrow();
         let source = current_history_source(&state);

@@ -461,6 +461,10 @@ fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
         assert_eq!(player.state.borrow().playlist.list().len(), 2);
         player.sign_in(&server);
         player.until("it is back again", || player.paused_at(40.0));
+        assert!(
+            !player.state.borrow().history.is_held(),
+            "the viewer's pause"
+        );
         assert_eq!(
             player.library.playing_item(&player.stream()).as_deref(),
             Some(OTHER)
@@ -473,7 +477,7 @@ fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn retry_of_a_restored_film_plays_when_it_has_played() {
     on_gtk_thread(|| {
-        for played in [true, false] {
+        for (played, tries) in [(true, 1), (true, 3), (false, 1)] {
             let server = server();
             let folder = tempfile::tempdir().unwrap();
             let (player, left) = Player::returned(&server, folder.path());
@@ -489,6 +493,13 @@ fn retry_of_a_restored_film_plays_when_it_has_played() {
             player.until("the pause ends with what waited", || {
                 !player.playback().paused
             });
+            for _ in 1..tries {
+                // The server is still away.
+                crate::playlist_ops::retry_failed_media(&player.state);
+                let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+                let state = &player.state;
+                crate::playlist_ops::apply_endfile_error(state, -13, entry, Some(&path), &[]);
+            }
             crate::playlist_ops::retry_failed_media(&player.state);
             player.until("it is back", || {
                 let playback = player.playback();
@@ -1901,6 +1912,59 @@ fn a_late_private_film_is_not_what_the_next_start_brings_back() {
         player.close();
         assert!(!folder.path().join(DOCUMENT).exists());
         Player::plain_start(folder.path()).the_video_waits(&rows);
+    });
+}
+
+/// #1650: the queue of the last start was never on screen. What a private session chose does not
+/// cost it, also when the server answers after the session.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_late_private_choice_leaves_the_queue_that_nobody_has_seen() {
+    on_gtk_thread(|| {
+        for (album, private) in [(false, true), (true, true), (false, false), (true, false)] {
+            let way = format!("album {album}, private {private}");
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let rows = ["first.wav", "second.wav"].map(|name| {
+                let file = folder.path().join(name);
+                fs::write(&file, wav(LENGTH as u32)).unwrap();
+                PlaylistItem::Local(file)
+            });
+            let list =
+                okp_core::playlist::Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+            let queue = okp_core::queue_resume::ResumeQueue::capture(&list, 77.0).unwrap();
+            okp_core::queue_resume::prepare_in(folder.path(), queue.slot(), &queue)
+                .unwrap()
+                .commit()
+                .unwrap();
+            let document = folder.path().join("queue-resume.json");
+            assert!(document.exists());
+
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            if private {
+                player.set_private(true);
+                poll_queue_resume(&player.state); // so it is not shown
+            }
+            if album {
+                player.play_album(); // the client plays only what it has listed
+                let ids = vec![SONG.to_owned()];
+                player
+                    .library
+                    .queue_songs(MUSIC.to_owned(), ALBUM.to_owned(), ids, 0, false);
+            } else {
+                player.library.play_home_movie(FILM.to_owned(), 0.0);
+            }
+            assert_eq!(document.exists(), private || !album, "{way}: asked for");
+            crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+            player.settle();
+            let opened = player.stream();
+            assert_eq!(opened.ends_with("/Music.audio"), album, "{way}");
+            assert_eq!(player.is_unnamed(), private, "{way}");
+            assert_eq!(document.exists(), private, "{way}: a crash now");
+            player.close();
+            assert_eq!(document.exists(), private, "{way}: closed");
+        }
     });
 }
 

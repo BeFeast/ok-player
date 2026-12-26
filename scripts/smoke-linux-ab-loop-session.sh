@@ -3,6 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export OKP_SMOKE_WAIT="$ROOT/scripts/smoke-wait.sh" # for the session below
 BINARY="$(realpath "${1:-$ROOT/rust/target/debug/okp-linux-gtk}")"
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
@@ -15,6 +16,7 @@ if ! env LIBGL_ALWAYS_SOFTWARE=1 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd
   xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp' \
   dbus-run-session -- bash -s -- "$BINARY" "$WORK" <<'SMOKE'
 set -euo pipefail
+source "$OKP_SMOKE_WAIT"
 BINARY="$1"
 WORK="$2"
 export GDK_BACKEND=x11 GDK_DEBUG=no-portals GSK_RENDERER=cairo GTK_A11Y=none
@@ -31,28 +33,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-wait_for() {
-  local deadline=$((SECONDS + 10))
-  while ((SECONDS < deadline)); do
-    if grep -Eq -- "$1" "$LOG"; then return 0; fi
-    kill -0 "$app_pid" 2>/dev/null || break
-    sleep 0.1
-  done
-  printf 'Missing player outcome: %s\n' "$1" >&2
-  return 1
-}
+log_has() { grep -Eq -- "$1" "$LOG"; }
+wait_for() { smoke_wait "$1" "$app_pid" log_has "$1"; }
 
 wait_for 'playlist-smoke: file-loaded loop\.mkv'
 windows="$(xdotool search --onlyvisible --pid "$app_pid")"
 window="${windows%%$'\n'*}"
 xdotool windowfocus --sync "$window"
 xdotool key --clearmodifiers l
-wait_for 'ab-loop-smoke: A-B loop: start at [0-9:]+'
+within 10 wait_for 'ab-loop-smoke: A-B loop: start at [0-9:]+'
 sleep 1.2
 xdotool key --clearmodifiers l
-wait_for 'ab-loop-smoke: A-B loop: [0-9:]+ - [0-9:]+'
+within 10 wait_for 'ab-loop-smoke: A-B loop: [0-9:]+ - [0-9:]+'
 xdotool key --clearmodifiers l
-wait_for 'ab-loop-smoke: A-B loop cleared'
+within 10 wait_for 'ab-loop-smoke: A-B loop cleared'
 printf '%s\n' 'GTK A–B loop smoke passed'
 SMOKE
 then

@@ -1023,6 +1023,179 @@ fn retry_leaves_only_a_file_alone_that_was_opened_alone() {
     assert_eq!(state.retry_alone(&open_one(&clip)), None);
 }
 
+/// The drive is away, and the folder it was mounted at stays: that answers, and is empty.
+#[test]
+fn an_empty_mount_point_is_not_the_folder_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let [nas, away] = ["nas", "away"].map(|name| dir.path().join(name));
+    fs::create_dir(&nas).unwrap();
+    let queue = fixture(&nas);
+    let episode = MediaSource::local(queue.entries[2].local_path().unwrap());
+    // What another program has left there meanwhile says nothing either.
+    for other in [false, true] {
+        fs::rename(&nas, &away).unwrap();
+        fs::create_dir(&nas).unwrap();
+        if other {
+            fs::write(nas.join("other.wav"), b"media").unwrap();
+        }
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&open_one(&episode));
+        assert!(wait_for(|| !lock(&session.shared.state)
+            .playlist
+            .is_reading()));
+        assert_eq!(playlist(&session).items.len(), 1 + usize::from(other));
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::ClearQueue {},
+        });
+        fail(&session, &engine);
+        fs::remove_dir_all(&nas).unwrap();
+        fs::rename(&away, &nas).unwrap();
+        session.dispatch(&open_one(&episode));
+        assert!(
+            wait_for(|| playlist(&session).items.len() == 6),
+            "other: {other}"
+        );
+    }
+}
+
+/// A slow folder: the viewer goes on to another film and takes the file out whose folder it is.
+#[test]
+fn a_folder_that_is_still_read_does_not_fill_the_queue_that_its_file_has_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let [shows, films] = ["shows", "films"].map(|name| dir.path().join(name));
+    for folder in [&shows, &films] {
+        fs::create_dir(folder).unwrap();
+    }
+    let [episodes, others] = [&shows, &films].map(|folder| fixture(folder).entries);
+    let source = |entry: &queue_resume::Entry| MediaSource::local(entry.local_path().unwrap());
+    let (episode, film) = (source(&episodes[2]), source(&others[0]));
+    for (moves_on, action) in [
+        (true, PlaylistAction::ClearQueue {}),
+        (true, PlaylistAction::Remove { index: 0 }),
+        (false, PlaylistAction::ClearQueue {}),
+        (false, PlaylistAction::Remove { index: 1 }),
+    ] {
+        let (session, _engine) = session_at(dir.path());
+        {
+            // What was read is taken with this lock only.
+            let mut state = lock(&session.shared.state);
+            let engine = &*session.shared.engine;
+            state.dispatch_player_with_resume(engine, &open_one(&episode), false);
+            let add = PlaylistAction::Queue {
+                sources: vec![film.clone()],
+                mode: QueueMode::Append,
+            };
+            state.dispatch_playlist(engine, &add);
+            if moves_on {
+                state.dispatch_playlist(engine, &PlaylistAction::Jump { index: 1 });
+            }
+            assert!(state.playlist.is_reading());
+            state.dispatch_playlist(engine, &action);
+            assert_eq!(state.playlist.list().len(), 1);
+            assert_eq!(state.playlist.is_reading(), !moves_on, "{action:?}");
+        }
+        assert!(wait_for(|| !lock(&session.shared.state)
+            .playlist
+            .is_reading()));
+        // The folder of the file that is still there comes, as it was opened with it.
+        let rows = if moves_on { 1 } else { 6 };
+        assert_eq!(playlist(&session).items.len(), rows, "{action:?}");
+    }
+}
+
+/// What the viewer has taken out of Up Next does not come back with Retry, and the folder of a row
+/// that was only added does not come at all.
+#[test]
+fn retry_brings_nothing_back_that_was_taken_out_of_up_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let [shows, films] = ["shows", "films"].map(|name| dir.path().join(name));
+    for folder in [&shows, &films] {
+        fs::create_dir(folder).unwrap();
+    }
+    let [episodes, others] = [&shows, &films].map(|folder| fixture(folder).entries);
+    let source = |entry: &queue_resume::Entry| MediaSource::local(entry.local_path().unwrap());
+    let (episode, film) = (source(&episodes[2]), source(&others[0]));
+    let act = |action| Command::Playlist { action };
+    let settled = |session: &Session| {
+        assert!(wait_for(|| !lock(&session.shared.state)
+            .playlist
+            .is_reading()));
+    };
+    let add = act(PlaylistAction::Queue {
+        sources: vec![film.clone()],
+        mode: QueueMode::Append,
+    });
+    // Whether the film from the other folder plays, and how the queue comes down to one row.
+    for (moves_on, takes_out) in [
+        (false, "clear"),
+        (true, "clear"),
+        (true, "remove"),
+        (true, "trash"),
+    ] {
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&open_one(&episode));
+        assert!(wait_for(|| playlist(&session).items.len() == 6));
+        let mut front = &episode;
+        if moves_on {
+            session.dispatch(&add);
+            session.dispatch(&act(PlaylistAction::Jump { index: 6 }));
+            front = &film;
+        }
+        match takes_out {
+            "clear" => drop(session.dispatch(&act(PlaylistAction::ClearQueue {}))),
+            "remove" => (0..6).for_each(|_| {
+                session.dispatch(&act(PlaylistAction::Remove { index: 0 }));
+            }),
+            _ => episodes
+                .iter()
+                .for_each(|entry| trash(&session, source(entry))),
+        }
+        assert_eq!(playlist(&session).items.len(), 1, "{takes_out}");
+        fail(&session, &engine);
+        session.dispatch(&open_one(front));
+        settled(&session);
+        let left = playlist(&session);
+        assert_eq!(left.items.len(), 1, "{moves_on}, {takes_out}");
+        assert_eq!(left.items[0].source, *front);
+    }
+
+    // A folder that was never read is still owed to its own file, whatever was added and taken out.
+    let away = dir.path().join("away");
+    for moves_on in [false, true] {
+        fs::rename(&shows, &away).unwrap();
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&open_one(&episode));
+        settled(&session);
+        session.dispatch(&add);
+        if moves_on {
+            session.dispatch(&act(PlaylistAction::Jump { index: 1 }));
+        }
+        session.dispatch(&act(PlaylistAction::ClearQueue {}));
+        fail(&session, &engine);
+        fs::rename(&away, &shows).unwrap();
+        let front = if moves_on { &film } else { &episode };
+        session.dispatch(&open_one(front));
+        settled(&session);
+        let rows = if moves_on { 1 } else { 6 };
+        assert!(
+            wait_for(|| playlist(&session).items.len() == rows),
+            "{moves_on}"
+        );
+    }
+
+    // Nor is it owed any more once the viewer has opened that file alone.
+    fs::rename(&shows, &away).unwrap();
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&open_one(&episode));
+    settled(&session);
+    session.dispatch(&open_title(&episode));
+    fail(&session, &engine);
+    fs::rename(&away, &shows).unwrap();
+    session.dispatch(&open_one(&episode));
+    settled(&session);
+    assert_eq!(playlist(&session).items.len(), 1);
+}
+
 /// An episode was opened with its folder while the drive was away for a moment: neither could be
 /// read. Once the drive is back, Retry brings the folder too.
 #[test]

@@ -347,6 +347,12 @@ impl EmptySurface {
             page.update(self, parent, state, status_toast, items);
             return;
         }
+        if hold && crate::home_view::is_pressed(&self.welcome_host) {
+            // The next poll of the window comes back to it.
+            self.model.borrow_mut().take();
+            self.mark_stale();
+            return;
+        }
         let content = welcome_content(self, parent, state, status_toast, model);
         // Between the start page and Home nothing is shared, but the view on screen still
         // does not scroll by itself.
@@ -701,6 +707,13 @@ impl EmptySurface {
         // The band names the place, so a new place is a new band.
         let shown = format!("{}@{:.0}", movie.id, movie.position.unwrap_or(0.0));
         if host.widget_name() == shown && host.first_child().is_some() {
+            return;
+        }
+        if crate::home_view::is_pressed(&host) {
+            let surface = self.clone();
+            glib::timeout_add_local_once(Duration::from_millis(100), move || {
+                surface.render_home_jellyfin_lead();
+            });
             return;
         }
         while let Some(child) = host.first_child() {

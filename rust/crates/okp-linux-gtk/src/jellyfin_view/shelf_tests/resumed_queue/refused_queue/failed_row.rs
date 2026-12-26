@@ -439,6 +439,95 @@ fn a_double_click_for_the_full_screen_leaves_the_pause_to_whom_it_belongs() {
     });
 }
 
+/// The viewer clicks a film in History whose disk is silent, goes back to what waits, and clicks its
+/// picture. One click is Play, and the last choice. Two are the full screen, and choose nothing.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_double_click_for_the_full_screen_does_not_give_up_a_film_whose_disk_is_silent() {
+    use crate::history_actions::tests::SilentDisk;
+
+    on_gtk_thread(|| {
+        for (what, given_up) in [
+            ("one click", true),
+            ("one long press", true),
+            ("one click, and then another film", false),
+            ("a double click", false),
+        ] {
+            let queue = Queue::of([REFUSED, SECOND, THIRD]);
+            let state = &queue.player.state;
+            state.borrow_mut().playlist.set_auto_advance(false);
+            queue.refuse();
+            queue.is_loaded(true);
+            let (_disk, answers) = std::sync::mpsc::channel();
+            let reader = std::sync::Arc::new(SilentDisk(std::sync::Mutex::new(answers)));
+            {
+                let mut state = state.borrow_mut();
+                let row = state.playlist.list().current().cloned().unwrap();
+                state.playlist = okp_session::playlist::SessionPlaylist::with_reader(
+                    std::sync::Arc::new(|| {}),
+                    reader,
+                );
+                let opened = okp_session::playlist::OpenOutcome::Opened;
+                state.playlist.followed_open(row, opened);
+            }
+            let look_for = |name: &str| {
+                let film = PlaylistItem::Local(format!("/media/share/{name}.mkv").into());
+                crate::history_view::open_history_source(state, film);
+            };
+            look_for("film");
+            let looks = || state.borrow().playlist.looks_for().is_some();
+            assert!(looks());
+
+            let window = gtk::ApplicationWindow::builder().build();
+            let picture = gtk::DrawingArea::new();
+            window.set_child(Some(&picture));
+            crate::mpv_bridge::connect_video_clicks(
+                picture.upcast_ref(),
+                &window,
+                Rc::clone(state),
+                Rc::new(Cell::new(false)),
+            );
+            let click = picture
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .filter_map(Result::ok)
+                .find_map(|controller| controller.downcast::<gtk::GestureClick>().ok())
+                .expect("the picture takes clicks");
+            // As GTK tells it: "stopped" comes once no second press can follow the first.
+            let pressed = |count: i32| click.emit_by_name::<()>("pressed", &[&count, &0.0, &0.0]);
+            let released = |count: i32| click.emit_by_name::<()>("released", &[&count, &0.0, &0.0]);
+            let stopped = || click.emit_by_name::<()>("stopped", &[]);
+            pressed(1);
+            if what == "one long press" {
+                stopped();
+                assert!(looks(), "nothing is chosen before the release");
+            }
+            released(1);
+            queue
+                .player
+                .until("the click plays", || !queue.player.playback().paused);
+            match what {
+                "one click" => {
+                    assert!(looks(), "a second click can follow");
+                    stopped();
+                }
+                "one click, and then another film" => {
+                    look_for("another film");
+                    stopped();
+                }
+                "a double click" => {
+                    pressed(2);
+                    released(2);
+                    stopped();
+                }
+                _ => {}
+            }
+            assert_eq!(looks(), !given_up, "{what}");
+            window.destroy();
+        }
+    });
+}
+
 /// The row that waits is dragged to its end, or its library is refused while it is set aside. What
 /// takes its place waits in the same pause.
 #[test]

@@ -48,12 +48,13 @@ ffmpeg -hide_banner -loglevel error -y \
 if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" \
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$ROOT/scripts/smoke-wait.sh" \
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
+source "$3"
 
 export GDK_BACKEND=x11
 export GDK_DEBUG=no-portals
@@ -69,6 +70,7 @@ export OKP_SKIP_UPDATE_CHECK=1
 export OKP_SKIP_OPEN_INSTALLER=1
 export OKP_SKIP_DEB_SELF_INSTALL=1
 export OKP_DEBUG_INTERACTIONS=1
+export OKP_DEBUG_PLAYLIST_SMOKE=1
 export XDG_RUNTIME_DIR="$OUT_DIR/runtime"
 export XDG_CONFIG_HOME="$OUT_DIR/config"
 export XDG_STATE_HOME="$OUT_DIR/state"
@@ -99,21 +101,14 @@ stop_app() {
 }
 trap stop_app EXIT
 
-window_id=""
-for _ in $(seq 1 60); do
-  window_id="$(xdotool search --name "OK Player" 2>/dev/null | head -n1 || true)"
-  [[ -n "$window_id" ]] && break
-  sleep 0.25
-done
-[[ -n "$window_id" ]] || { echo "no player window" >&2; exit 1; }
-# Let the file load and the engine report its streams and a few statistics samples.
+smoke_wait "the film is loaded" "$app_pid" smoke_file_has "$LOG" 'playlist-smoke: file-loaded'
+window_id="$(xdotool search --name "OK Player" | head -n1)"
+# The engine reports its streams and a few statistics samples after that, and says so nowhere.
 sleep 4
 xdotool windowfocus --sync "$window_id" 2>/dev/null || xdotool windowfocus "$window_id" || true
 xdotool key --clearmodifiers i
-for _ in $(seq 1 60); do
-  grep -qF 'interaction: media-info-sheet=' "$LOG" 2>/dev/null && break
-  sleep 0.25
-done
+# What the log has is judged below, also when this did not come.
+within 15 smoke_wait "the media information" "$app_pid" smoke_file_has "$LOG" 'interaction: media-info-sheet=' || true
 sleep 0.5
 stop_app
 trap - EXIT
