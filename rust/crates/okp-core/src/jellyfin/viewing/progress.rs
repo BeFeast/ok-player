@@ -432,7 +432,7 @@ impl Playback {
         if (duration as f64 / 10_000_000.0 - sample.duration).abs() > 2.0 {
             return Ok(Some(false));
         }
-        let info = server.get(&format!("/Items/{}/PlaybackInfo", self.item.simple()), &[])?;
+        let info = server.playback_info(self.item)?;
         if self.report_generation != reports.generation() {
             return Ok(None);
         }

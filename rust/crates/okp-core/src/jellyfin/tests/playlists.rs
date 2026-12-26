@@ -111,7 +111,7 @@ fn playlist_songs_play_in_server_order_without_granting_video_or_other_ids() {
         (206, vec![b'f'], PROBE),
         info(),
         (206, vec![b'f'], PROBE),
-        (403, vec![], ""),
+        (401, NOT_PERMITTED.to_vec(), ""),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);

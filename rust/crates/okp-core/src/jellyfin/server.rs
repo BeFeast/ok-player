@@ -32,7 +32,10 @@ pub(super) enum Failure {
     CodeExpired,
     LoginFailed,
     Expired,
+    /// The account may not open this folder or title.
     Denied,
+    /// The server lets the account do nothing now, as outside the hours that are set for it.
+    AccountClosed,
     RateLimited,
     Redirect,
     NoDirectPlay,
@@ -41,7 +44,8 @@ pub(super) enum Failure {
     HistoryStore,
     /// The content policy in force does not allow the film that plays, or the server has it no more.
     NotKept,
-    /// A title asked for by its id is not there, or the content policy hides it. Which one is not said.
+    /// A title asked for by its id is not there, or it is in a library that is closed to the account, or
+    /// the content policy hides it. Which one is not said.
     NotListed,
 }
 
@@ -78,6 +82,9 @@ impl Failure {
             Self::LoginFailed => "Jellyfin rejected this sign-in. Check your credentials.",
             Self::Expired => "Sign in to Jellyfin again.",
             Self::Denied => "This Jellyfin account cannot access that resource.",
+            Self::AccountClosed => {
+                "The Jellyfin server does not let this account in at the moment. Try again later."
+            }
             Self::RateLimited => "Too many Jellyfin requests. Wait a moment and try again.",
             Self::Redirect => "Enter the final Jellyfin server address. Redirects are disabled.",
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
@@ -91,6 +98,9 @@ impl Failure {
         }
     }
 }
+
+/// Answers every signed-in account, whatever libraries it may open.
+const ACCOUNT: &str = "/Users/Me";
 
 #[derive(Clone, Copy)]
 pub(super) enum MediaRoute {
@@ -113,6 +123,8 @@ pub(super) struct Server {
     agent: ureq::Agent,
     auth: HeaderValue,
     device_id: Uuid,
+    /// Who signed in, when the server said it.
+    pub(super) user: Option<Uuid>,
     stopped: AtomicBool,
     visibility: RwLock<Arc<Visibility>>,
 }
@@ -180,6 +192,7 @@ impl Server {
             lan,
             auth: Self::client_header(device_id)?,
             device_id,
+            user: None,
             stopped: AtomicBool::new(false),
             visibility: RwLock::default(),
         })
@@ -275,7 +288,63 @@ impl Server {
     }
 
     pub(super) fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
-        serde_json::from_slice(&self.get_bytes(path, params)?).map_err(|_| Failure::InvalidReply)
+        let bytes = match self.get_bytes(path, params) {
+            Err(refusal @ (Failure::Expired | Failure::Denied))
+                if params.iter().any(|(name, _)| *name == "parentId") && !self.stopped() =>
+            {
+                self.refused_folder(&refusal, || self.get_bytes(path, params))?
+            }
+            // Nothing but the hours of the account, or a gateway, answers so here.
+            Err(Failure::Denied) => return Err(Failure::AccountClosed),
+            answer => answer?,
+        };
+        serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidReply)
+    }
+
+    /// The server did not list a folder. It closes a library to the account with the same 401 that ends
+    /// a sign-in, so the account is asked for first. For one library it never says 403. That comes
+    /// from the hours of the account, or from a gateway, and may be over by now.
+    fn refused_folder(
+        &self,
+        refusal: &Failure,
+        again: impl FnOnce() -> Result<Vec<u8>, Failure>,
+    ) -> Result<Vec<u8>, Failure> {
+        self.account()?;
+        if matches!(refusal, Failure::Expired) {
+            return Err(Failure::Denied);
+        }
+        again().map_err(|error| match error {
+            Failure::Expired => Failure::Denied,
+            other => other,
+        })
+    }
+
+    /// The title `item`, when the account may open it now. A list by ids does not tell: the server
+    /// does not look at the libraries of the account then.
+    pub(super) fn item(&self, item: Uuid) -> Result<Value, Failure> {
+        self.of_title(&format!("/Items/{}", item.simple()))
+    }
+
+    /// The files of `item`. Every way to a stream begins here, and must: a server gives the bytes of
+    /// any title to anybody, also of a library that is closed to the account. Only this answer tells.
+    pub(super) fn playback_info(&self, item: Uuid) -> Result<Value, Failure> {
+        self.of_title(&format!("/Items/{}/PlaybackInfo", item.simple()))
+    }
+
+    fn of_title(&self, path: &str) -> Result<Value, Failure> {
+        let reply = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .call();
+        if reply.as_ref().is_ok_and(|reply| reply.status() == 404) {
+            return Err(Failure::NotListed);
+        }
+        let bytes = Self::read(path, reply).map_err(|error| match error {
+            Failure::Denied => Failure::AccountClosed, // for one title it is 404
+            other => other,
+        })?;
+        serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidReply)
     }
 
     pub(super) fn get_bytes(
@@ -476,7 +545,7 @@ impl Server {
         tv: Option<super::tv_format::Tv>,
         safe: bool,
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
-        let info = self.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+        let info = self.playback_info(item)?;
         let (source, id) = info["MediaSources"]
             .as_array()
             .ok_or(Failure::InvalidReply)?
@@ -671,6 +740,29 @@ impl Server {
             _ => return Err(Failure::InvalidReply),
         }
         Ok(response)
+    }
+
+    /// Ask for the account, which needs the sign-in and nothing else.
+    pub(super) fn account(&self) -> Result<(), Failure> {
+        let response = self
+            .agent
+            .get(format!("{}{ACCOUNT}", self.base))
+            .header("Authorization", self.auth.clone())
+            .config()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .call();
+        let body = Self::read(ACCOUNT, response).map_err(|error| match error {
+            Failure::Denied => Failure::AccountClosed,
+            other => other,
+        })?;
+        // A gateway can answer anything with a page of its own.
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|user| Uuid::parse_str(user["Id"].as_str()?).ok())
+            .filter(|user| self.user.is_none_or(|signed_in| signed_in == *user))
+            .map(drop)
+            .ok_or(Failure::InvalidReply)
     }
 
     fn read(

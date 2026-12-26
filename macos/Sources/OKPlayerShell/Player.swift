@@ -151,7 +151,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
         receivedOpenEvent = true
-        cancelPendingQueueRestore()
         guard let raw = event.paramDescriptor(forKeyword: AppleEventCodes.directObject)?.stringValue else { return }
         if HandoffRouter.isOkPlayerURI(raw) {
             _ = handoffRouter.handleLink(raw, origin: .launchServices)

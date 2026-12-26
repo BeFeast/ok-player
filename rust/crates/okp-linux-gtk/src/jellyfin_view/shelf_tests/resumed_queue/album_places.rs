@@ -77,14 +77,14 @@ fn the_music_page_and_the_library_read_the_albums_side_by_side() {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_page_of_albums_that_did_not_come_is_asked_for_when_the_viewer_looks() {
     on_gtk_thread(|| {
-        for (status, page) in [(500, 0), (500, 72), (403, 0), (403, 72)] {
+        for (status, page) in [(500, 0), (500, 72), (401, 0), (401, 72)] {
             let server = many_albums();
             server.host.bad_page.store(page, Ordering::SeqCst);
             server.host.bad_status.store(status, Ordering::SeqCst);
             let folder = tempfile::tempdir().unwrap();
             let player = Player::plain_start(folder.path());
             player.sign_in(&server);
-            let stay = if status == 403 { 0 } else { page };
+            let stay = if status == 401 { 0 } else { page };
             assert_eq!(player.albums_on_page(), stay, "{status}");
             let start = format!("startIndex={page}&");
             let tries = if status == 500 { 2 } else { 1 };
@@ -122,7 +122,7 @@ fn a_refused_library_does_not_close_the_others() {
             view(MUSIC, "Music", "music"),
             view(MOVIES, "Movies", "movies"),
         ];
-        server.host.bad_status.store(403, Ordering::SeqCst);
+        server.host.bad_status.store(401, Ordering::SeqCst);
         let folder = tempfile::tempdir().unwrap();
         let player = Player::plain_start(folder.path());
         player.sign_in(&server);
@@ -203,7 +203,7 @@ fn the_music_page_begins_anew_after_a_refusal_took_its_place() {
         player.library.model.borrow_mut().music_albums.clear();
         player.library.fetch_music_albums_for_shell();
         player.until("the page has begun", || player.albums_on_page() == 36);
-        server.host.bad_status.store(403, Ordering::SeqCst); // the page that starts at 0
+        server.host.bad_status.store(401, Ordering::SeqCst); // the page that starts at 0
         player.library.open_root(MUSIC);
         player.settle();
         assert_eq!(player.albums_on_page(), 0, "the account may not open it");
@@ -603,7 +603,7 @@ fn covers_that_waited_at_a_refusal_are_asked_for_again() {
         folders.insert(MUSIC.to_owned(), albums);
         drop(folders);
         server.host.bad_page.store(36, Ordering::SeqCst);
-        server.host.bad_status.store(403, Ordering::SeqCst);
+        server.host.bad_status.store(401, Ordering::SeqCst);
         let folder = tempfile::tempdir().unwrap();
         let player = Player::plain_start(folder.path());
         player.sign_in(&server);

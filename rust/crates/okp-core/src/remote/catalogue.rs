@@ -214,13 +214,15 @@ impl RemoteCatalogue {
         match source {
             "jellyfin" => {
                 let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
-                let mut refused = shows.refused;
+                let mut missing = shows.missing;
                 let films = self.jellyfin(host, |client| match client.remote_search(query) {
-                    Err(RemoteFailure::Refused(why)) => Ok(Err(why)),
+                    Err(RemoteFailure::Refused(why) | RemoteFailure::Unavailable(why)) => {
+                        Ok(Err(why))
+                    }
                     answer => answer.map(|page| Ok(page.rows)),
                 })?;
                 let films = films.unwrap_or_else(|why| {
-                    refused = Some(why);
+                    missing = Some(why);
                     Vec::new()
                 });
                 // A show comes before its own episodes, and says what it is.
@@ -236,7 +238,7 @@ impl RemoteCatalogue {
                     .collect();
                 items.extend(films.iter().filter_map(|row| video(row, true)));
                 // Nothing was found, but not everything was searched.
-                if let Some(why) = refused.filter(|_| items.is_empty()) {
+                if let Some(why) = missing.filter(|_| items.is_empty()) {
                     return Err(unavailable(why));
                 }
                 Ok(self.page(query, "list", items, None))

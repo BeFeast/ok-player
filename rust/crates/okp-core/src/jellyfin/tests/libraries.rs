@@ -268,7 +268,7 @@ fn music_album_pages_order_discs_and_tracks_and_reject_cross_library_audio() {
         ),
         body(&json!([records]).to_string()),
         page(vec![child(6, 17, "Another", "Audio")]),
-        (403, Vec::new()),
+        refusal(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &url);
@@ -521,8 +521,8 @@ fn refusing_a_folder_retires_its_cached_navigation_and_video_actions() {
             child(5, 9, "Pilot", "Movie"),
             child(5, 10, "Extras", "Folder"),
         ]),
-        (403, vec![]),
-        (403, vec![]),
+        refusal(),
+        refusal(),
         page(vec![child(3, 11, "Holiday", "Movie")]),
         page(vec![child(2, 7, "Feature", "Movie")]),
     ]);
@@ -984,9 +984,9 @@ fn a_folder_that_two_others_list_stays_open_until_both_are_refused() {
         ]),
         page(vec![show()]),
         page(vec![show()]),
-        (403, vec![]),
+        refusal(),
         season(),
-        (403, vec![]),
+        refusal(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -1020,8 +1020,8 @@ fn a_queued_title_ends_only_with_the_folder_it_came_from() {
         ]),
         page(vec![child(3, 7, "Feature", "Movie")]),
         page(vec![child(3, 8, "Holiday", "Movie")]),
-        (403, vec![]),
-        (403, vec![]),
+        refusal(),
+        refusal(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -1054,7 +1054,7 @@ fn a_refused_folder_is_closed_in_every_library_that_lists_it() {
         ]),
         set(),
         set(),
-        (403, vec![]),
+        refusal(),
         set(),
     ]);
     let mut client = Jellyfin::default();
@@ -1129,8 +1129,8 @@ fn a_tv_stream_ends_only_with_the_folder_it_came_from() {
                 "Container":"mov","MediaStreams":[{"Type":"Video","Codec":"prores"}]}]})
             .to_string(),
         ),
-        (403, vec![]),
-        (403, vec![]),
+        refusal(),
+        refusal(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -1159,9 +1159,9 @@ fn a_queued_title_that_outlived_its_folder_is_not_lost_to_another_library() {
         page(vec![set()]),
         page(vec![feature(5)]),
         page(vec![set(), feature(3)]),
-        (403, vec![]),
+        refusal(),
         page(vec![set()]),
-        (403, vec![]),
+        refusal(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -1205,7 +1205,7 @@ fn a_folder_that_its_parent_let_go_closes_with_the_last_one_that_lists_it() {
         set(vec![show()]),
         page(vec![child(10, 11, "Pilot", "Episode")]),
         set(vec![]),
-        (403, vec![]),
+        refusal(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -1246,10 +1246,10 @@ fn a_folder_on_a_page_that_was_not_read_again_stays_open() {
         one(0, 2, 5),
         one(1, 2, 6),
         one(0, 2, 5),
-        (403, vec![]),
+        refusal(),
         page(vec![]),
         one(0, 1, 7),
-        (403, vec![]),
+        refusal(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -1275,7 +1275,7 @@ fn an_album_that_only_the_other_reader_listed_stays_open() {
         page(vec![root(1, "Records", "music")]),
         page(vec![album(10), album(11)]),
         page(vec![album(10)]),
-        (403, vec![]),
+        refusal(),
         page(vec![]),
     ]);
     let mut client = Jellyfin::default();
@@ -1311,8 +1311,8 @@ fn a_film_whose_page_was_opened_ends_with_its_folder() {
             page(vec![feature()]),
             page(vec![child(9, 8, "Holiday", "Movie")]),
             page(again),
-            (403, vec![]),
-            (403, vec![]),
+            refusal(),
+            refusal(),
         ]);
         let mut client = Jellyfin::default();
         login(&mut client, &address);
@@ -1353,8 +1353,8 @@ fn a_film_whose_page_was_opened_is_not_lost_to_another_library() {
         page(vec![child(2, 7, "Feature", "Movie")]),
         page(vec![]),
         page(vec![]),
-        (403, vec![]),
-        (403, vec![]),
+        refusal(),
+        refusal(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -1368,4 +1368,91 @@ fn a_film_whose_page_was_opened_is_not_lost_to_another_library() {
     assert_eq!(children(&mut client, 2, 2, 0)["accessDenied"], true);
     assert!(client.catalogue.title(id).is_err());
     assert_eq!(calls.join().unwrap().len(), 7);
+}
+
+/// A server closes one library with the status that also ends a sign-in, and an account outside its
+/// hours gets 403 for everything. The account itself tells them apart.
+#[test]
+fn a_refusal_is_of_the_library_only_when_the_account_is_let_in() {
+    enum Then {
+        Denied,
+        Expired,
+        Open,
+        Kept(Failure),
+    }
+    const USER: u128 = 21;
+    let login_reply = json!({"User":{"Name":"Ada","Id":Uuid::from_u128(USER)},
+        "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"});
+    let film = || page(vec![child(3, 7, "Feature", "Movie")]);
+    let passing = || (403, vec![]);
+    for (answers, then) in [
+        (vec![refusal()], Then::Denied),
+        // One that is over at the next question was not about the library.
+        (vec![passing(), passing()], Then::Denied),
+        (vec![passing(), refusal()], Then::Denied),
+        (vec![passing(), film()], Then::Open),
+        (vec![(401, vec![])], Then::Expired),
+        (
+            vec![(403, OUT_OF_HOURS.to_vec())],
+            Then::Kept(Failure::AccountClosed),
+        ),
+        (
+            vec![(401, THEN_AWAY.to_vec())],
+            Then::Kept(Failure::Unavailable),
+        ),
+        (
+            vec![(403, THEN_AWAY.to_vec())],
+            Then::Kept(Failure::Unavailable),
+        ),
+        (
+            vec![(401, THEN_ANOTHER.to_vec())],
+            Then::Kept(Failure::InvalidReply),
+        ),
+    ] {
+        let expired = matches!(then, Then::Expired);
+        let mut replies = vec![
+            body(&login_reply.to_string()),
+            page(vec![
+                root(2, "Screen", "movies"),
+                root(3, "Trips", "movies"),
+            ]),
+            film(),
+        ];
+        // The second one is asked again by itself, and that needs no question about the account.
+        replies.extend(answers);
+        if !expired {
+            replies.push(film());
+        }
+        let (address, calls) = serve(replies);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        configure(&mut client, false);
+        let listed = children(&mut client, 3, 3, 0);
+        let id = listed["entries"][0]["video"]["id"].as_str().unwrap();
+        request(
+            &mut client,
+            json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+        );
+        let reply = children(&mut client, 3, 3, 0);
+        let message = match &then {
+            Then::Denied => Some(Failure::Denied.message()),
+            Then::Expired => Some(Failure::Expired.message()),
+            Then::Open => None,
+            Then::Kept(why) => Some(why.message()),
+        };
+        assert_eq!(reply["error"].as_str(), message, "{reply}");
+        let denied = matches!(then, Then::Denied);
+        assert_eq!(reply["accessDenied"] == true, denied, "{reply}");
+        assert_eq!(reply["expired"] == true, expired, "{reply}");
+        let kept = !denied && !expired;
+        assert_eq!(client.queue.next(id).is_ok(), kept, "{reply}");
+        assert_eq!(client.catalogue.title(id).is_ok(), kept, "{reply}");
+        if !expired {
+            assert!(
+                children(&mut client, 3, 3, 0)["error"].is_null(),
+                "it is asked again"
+            );
+        }
+        calls.join().unwrap();
+    }
 }

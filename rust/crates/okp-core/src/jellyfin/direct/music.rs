@@ -156,7 +156,7 @@ fn original(
     edition: Option<&str>,
     scope: Weak<()>,
 ) -> Result<(Original, String), Failure> {
-    let info = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+    let info = server.playback_info(item)?;
     let sources = info["MediaSources"]
         .as_array()
         .ok_or(Failure::InvalidReply)?;

@@ -115,9 +115,9 @@ fn serve_with_writer(
     listener.set_nonblocking(true).unwrap();
     let handle = thread::spawn(move || {
         let mut requests = Vec::new();
-        for (status, body, headers) in replies {
+        let accept = || {
             let deadline = Instant::now() + SERVER_WAIT;
-            let mut stream = loop {
+            let stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
                     Err(e)
@@ -131,6 +131,46 @@ fn serve_with_writer(
             };
             stream.set_nonblocking(false).unwrap();
             let request = read_request(&stream);
+            (stream, request)
+        };
+        // After a refusal the client asks for the account, once for each. That is answered here, and
+        // is not among the replies or the requests.
+        let mut questions = 0;
+        let mut asked_again = None;
+        let mut account = (200, String::new());
+        let mut user = json!({"Id":Uuid::from_u128(33),"Name":"Ada"});
+        let answer = |mut stream: TcpStream, (status, body): &(u16, String)| {
+            let length = body.len();
+            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
+        };
+        for (status, body, headers) in replies {
+            let (mut stream, request) = loop {
+                let (stream, request) = accept();
+                if questions == 0 || !request.line.contains("/Users/Me ") {
+                    break (stream, request);
+                }
+                answer(stream, &account);
+                questions -= 1;
+            };
+            if request.line.contains("/Users/AuthenticateByName")
+                && let Ok(login) = serde_json::from_slice::<Value>(&body)
+                && login["User"]["Id"].is_string()
+            {
+                user = login["User"].clone();
+            }
+            // A folder that was refused with 403 is asked for once more, and then nothing else is.
+            let repeats = asked_again.take() == Some(request.line.clone());
+            if matches!(status, 401 | 403) && request.line.contains("parentId=") && !repeats {
+                asked_again = (status == 403).then(|| request.line.clone());
+                questions += 1;
+                account = match (status, body.as_slice()) {
+                    (_, OUT_OF_HOURS) => (403, String::new()),
+                    (_, THEN_AWAY) => (503, String::new()),
+                    (_, THEN_ANOTHER) => (200, json!({"Id":Uuid::from_u128(99)}).to_string()),
+                    (401, NOT_PERMITTED) | (403, _) => (200, user.to_string()),
+                    _ => (401, String::new()),
+                };
+            }
             before_response(&request);
             requests.push(request);
             let location = if status == 307 {
@@ -141,9 +181,27 @@ fn serve_with_writer(
             write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{location}{headers}Connection: close\r\n\r\n",body.len()).unwrap();
             write_body(&mut stream, &body);
         }
+        for _ in 0..questions {
+            let (stream, request) = accept();
+            assert!(request.line.contains("/Users/Me "), "{}", request.line);
+            answer(stream, &account);
+        }
         requests
     });
     (address, handle)
+}
+
+/// What a server answers for a folder that it closes to the account, with 401.
+pub(crate) const NOT_PERMITTED: &[u8] = br#""Ada is not permitted to access Library Screen.""#;
+/// The body of a 403 that the account gets for everything. A real one has none.
+pub(crate) const OUT_OF_HOURS: &[u8] = b"outside the access schedule";
+/// The body of a refusal after which the server fails.
+const THEN_AWAY: &[u8] = b"and then it is away";
+/// The body of a refusal after which the sign-in is that of somebody else.
+const THEN_ANOTHER: &[u8] = b"and then it is somebody else";
+
+fn refusal() -> (u16, Vec<u8>) {
+    (401, NOT_PERMITTED.to_vec())
 }
 
 fn body(text: &str) -> (u16, Vec<u8>) {
@@ -938,4 +996,57 @@ fn ffmpeg_container_aliases_play_only_finite_supported_originals() {
             .count(),
         4
     );
+}
+
+/// Without a folder in the question, 403 is about the account and not about a title.
+#[test]
+fn a_list_of_titles_outside_the_hours_of_the_account_closes_nothing() {
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (403, vec![], ""),
+    ]);
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"movies","browse":true}));
+    assert_eq!(reply["error"], Failure::AccountClosed.message(), "{reply}");
+    assert!(reply["accessDenied"].is_null() && reply["expired"] == false);
+    assert!(client.catalogue.title(ID).is_ok());
+    assert_eq!(calls.join().unwrap().len(), 3, "and nothing else is asked");
+}
+
+/// A real server gives the bytes of a film to anybody who knows its id, also when the library is
+/// closed to the account. What it says of its files comes first, whatever is to be opened.
+#[test]
+fn no_stream_is_asked_for_before_the_server_says_that_the_title_is_there() {
+    for ask in [
+        json!({"action":"play","id":ID}),
+        json!({"action":"play","id":ID,"version":"edition1"}),
+        json!({"action":"details","id":ID}),
+        json!({"action":"enqueue","id":ID}),
+        json!({"action":"tvplay","id":ID}),
+    ] {
+        for (status, message) in [
+            (404, Failure::NotListed.message()),
+            (403, Failure::AccountClosed.message()),
+            (500, Failure::Unavailable.message()),
+        ] {
+            let (address, calls) = serve_with_headers(vec![
+                (200, LOGIN.as_bytes().to_vec(), ""),
+                (200, item_page(), ""),
+                (status, vec![], ""),
+            ]);
+            let mut client = signed_in(&address);
+            // Anything more would find nobody there, and say so.
+            let reply = request(&mut client, ask.clone());
+            assert_eq!(reply["error"], message, "{ask}");
+            assert_eq!(reply["expired"], false, "{ask}");
+            assert!(
+                client.catalogue.title(ID).is_ok(),
+                "{ask}: only that is closed"
+            );
+            let calls = calls.join().unwrap();
+            let info = format!("/Items/{ID}/PlaybackInfo ");
+            assert!(calls[2].line.contains(&info), "{}", calls[2].line);
+        }
+    }
 }

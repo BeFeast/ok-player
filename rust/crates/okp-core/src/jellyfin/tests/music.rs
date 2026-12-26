@@ -109,8 +109,8 @@ fn music_reads_authenticated_originals_while_browsing_another_album() {
         (206, vec![b'f'], PROBE),
         (206, b"fLaC1234".to_vec(), READ),
         (206, b"fLaC5678".to_vec(), READ),
-        (403, vec![], ""),
-        (403, vec![], ""),
+        (401, NOT_PERMITTED.to_vec(), ""),
+        (401, NOT_PERMITTED.to_vec(), ""),
     ]);
     let (address, calls) = serve_with_headers(replies);
     let mut client = album(&address);
@@ -415,9 +415,9 @@ fn a_song_goes_on_when_another_library_is_refused_and_ends_with_its_own() {
         ]),
         info(vec![source()]),
         (206, vec![b'f'], PROBE),
-        (403, vec![], ""),
+        (401, NOT_PERMITTED.to_vec(), ""),
         (206, b"fLaC1234".to_vec(), READ),
-        (403, vec![], ""),
+        (401, NOT_PERMITTED.to_vec(), ""),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -445,7 +445,7 @@ fn a_song_that_two_albums_hold_ends_only_with_its_own() {
         ])
     };
     let mut replies = catalogue();
-    replies.extend([song(6), (403, vec![], "")]);
+    replies.extend([song(6), (401, NOT_PERMITTED.to_vec(), "")]);
     let (address, calls) = serve_with_headers(replies);
     let mut client = album(&address);
     browse(&mut client, 6);
@@ -462,4 +462,26 @@ fn a_song_that_two_albums_hold_ends_only_with_its_own() {
     assert!(!is_withdrawn_song(&first));
     assert!(is_withdrawn_song(&second));
     calls.join().unwrap();
+}
+
+/// The same for a song of an album, at once and when its turn comes in the queue.
+#[test]
+fn no_song_is_asked_for_before_the_server_says_that_it_is_there() {
+    let mut replies = catalogue();
+    replies.extend([(404, vec![], ""), (404, vec![], "")]);
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    let refused = request(&mut client, play(1, 2, 3));
+    assert_eq!(refused["error"], Failure::NotListed.message());
+    let queued = request(
+        &mut client,
+        json!({"action":"queuemusic","root":item(1),"parent":item(2),"ids":[item(4)]}),
+    );
+    let stream = queued["streams"][0].as_str().unwrap();
+    assert!(DirectStream::open(stream).is_none());
+    let calls = calls.join().unwrap();
+    for (call, song) in calls[calls.len() - 2..].iter().zip([3, 4]) {
+        let info = format!("/Items/{}/PlaybackInfo ", item(song));
+        assert!(call.line.contains(&info), "{}", call.line);
+    }
 }
