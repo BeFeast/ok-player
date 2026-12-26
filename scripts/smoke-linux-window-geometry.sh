@@ -474,6 +474,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   timeout 300s env OKP_DEBUG_INTERACTIONS=1 OKP_START_COMPACT=1 "$BINARY" "$FIXTURE" \
     >"$OUT_DIR/compact-app.log" 2>&1 &
   app_pid=$!
+  wait_for_marker "$OUT_DIR/compact-app.log" 'load-step=playing' || true # judged below
   compact_window_id="$(wait_for_window)" || {
     cat "$OUT_DIR/compact-app.log" >&2
     exit 1

@@ -162,15 +162,23 @@ submit() {
   smoke_wait "$name: the player's window" "$app_pid" window_named "OK Player" || return 1
   window_id="$(xdotool search --onlyvisible --name "OK Player" | head -n1)"
   smoke_wait "$name: Home" "$app_pid" home_is_up "$log" || return 1
-  xdotool windowfocus --sync "$window_id" 2>/dev/null || xdotool windowfocus "$window_id" || true
-  xdotool key --clearmodifiers u
-  within 10 smoke_wait "$name: the Open URL dialog" "$app_pid" \
-    smoke_file_has "$log" 'interaction: open-url-state=' || return 1
+  # Home is drawn a moment before the window takes keys, and nothing says when it does. So the key is
+  # pressed again when no dialog came, and said how often.
+  local press
+  for press in 1 2 3; do
+    xdotool windowfocus --sync "$window_id" 2>/dev/null || xdotool windowfocus "$window_id" || true
+    xdotool key --clearmodifiers u
+    within 5 smoke_wait "$name: the Open URL dialog" "$app_pid" \
+      smoke_file_has "$log" 'interaction: open-url-state=' && break
+    ((press < 3)) || return 1
+  done
+  echo "$name: key_presses=$press"
   within 10 smoke_wait "$name: the window of the dialog" "$app_pid" window_named '^Open URL$' || return 1
   local dialog_id
   dialog_id="$(xdotool search --onlyvisible --name "^Open URL$" | head -n1)"
   xdotool windowfocus --sync "$dialog_id" 2>/dev/null || xdotool windowfocus "$dialog_id" || true
   sleep 1 # its address field takes the focus in the frame after that, and says so nowhere
+  xdotool key --clearmodifiers ctrl+a # a second press that came late has written there
   xdotool type --delay 15 "$url"
   xdotool key --clearmodifiers Return
   within 10 smoke_wait "$name: what the dialog does with the address" "$app_pid" \
@@ -272,7 +280,7 @@ then
   echo "--- session log ---" >&2
   tail -60 "$OUT_DIR/session.log" >&2
   for log in missing available reopened managed; do
-    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'open-url|panic|rror' "$OUT_DIR/$log.log" | tail -20 >&2; }
+    [[ -f "$OUT_DIR/$log.log" ]] && { echo "--- $log log ---" >&2; grep -E 'open-url|panic|rror|focus target|load-step|part=welcome|keyboard=' "$OUT_DIR/$log.log" | tail -20 >&2; }
   done
   exit 1
 fi

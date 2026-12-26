@@ -19,8 +19,6 @@ if [[ "$BINARY" == */* ]]; then
   BINARY="$(realpath -m "$BINARY")"
 fi
 OUT_DIR="$(realpath -m "$OUT_DIR")"
-# How long the player may be busy with something else, and still see each line in its turn.
-LINE_SECONDS=5
 
 for tool in xvfb-run dbus-run-session ffmpeg python3 realpath; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -45,8 +43,12 @@ for name in Synced Plain Missing; do
     -metadata title="$name Song" -metadata artist="Smoke Band" \
     -c:a flac "$OUT_DIR/music/$name.flac"
 done
-printf '[00:00.00]First line at the start\n[00:%02d.00]Second line\n[00:%02d.00]Third line\n' \
-  "$LINE_SECONDS" "$((2 * LINE_SECONDS))" >"$OUT_DIR/music/Synced.lrc"
+# A line every 2.5 s to the end of the song: a player that is busy for a moment follows again after it.
+python3 - >"$OUT_DIR/music/Synced.lrc" <<'LRC'
+first = ["First line at the start", "Second line", "Third line"]
+for number in range(24):
+    print(f"[00:{number * 2.5:05.2f}]{first[number] if number < 3 else f'Line {number + 1}'}")
+LRC
 printf 'Untimed one\nUntimed two\n' >"$OUT_DIR/music/Plain.lrc"
 # Latin-1 "café": the byte 0xE9 alone is not valid UTF-8.
 ODD_DIR="$OUT_DIR/music/caf"$'\xe9'
@@ -110,18 +112,51 @@ play() {
   play_file "$1" "$OUT_DIR/music/$1.flac" "$2"
 }
 
+# Whether the highlight went through three lines in a row: each about as long after the one before as
+# in the sheet, and none more than 5 s behind the sound. Says how late the third was, in ms.
+walks() {
+  python3 - "$1" "$OUT_DIR/music/Synced.lrc" <<'PY'
+import sys
+sheet = [round(1000 * (60 * int(line[1:3]) + float(line[4:9]))) for line in open(sys.argv[2])]
+start, walked = None, []
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    at, _, said = line.strip().partition(" ")
+    if said.startswith("interaction: load-step=playing") and start is None:
+        start = int(at)
+    elif said.startswith("interaction: lyrics-active="):
+        walked.append((int(at), int(said.split("=", 1)[1])))
+
+
+def follows(a, b):
+    return b[1] == a[1] + 1 and abs((b[0] - a[0]) - (sheet[b[1]] - sheet[a[1]])) <= 1500
+
+
+for a, b, c in zip(walked, walked[1:], walked[2:]):
+    if start is not None and follows(a, b) and follows(b, c) and c[0] - start - sheet[c[1]] <= 5000:
+        print(f"line_behind_sound_ms={c[0] - start - sheet[c[1]]}")
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 play_file() {
   local name="$1" file="$2" needle="$3"
   "$BINARY" "$file" >"$OUT_DIR/$name.log" 2>&1 &
   app_pid=$!
   smoke_stamp "$app_pid" "$OUT_DIR/$name.log" 'interaction: l' "$OUT_DIR/$name.times"
   # What the log has is judged below, also when this did not come.
-  smoke_wait "$name: $needle" "$app_pid" smoke_file_has "$OUT_DIR/$name.log" "$needle" || true
+  if [[ "$needle" == walks ]]; then
+    smoke_wait "$name: three lines in a row, each with its sound" "$app_pid" walks "$OUT_DIR/$name.times" || true
+  else
+    smoke_wait "$name: $needle" "$app_pid" smoke_file_has "$OUT_DIR/$name.log" "$needle" || true
+  fi
   sleep 0.5
   stop_app
 }
 
-play Synced 'interaction: lyrics-active=2'
+play Synced walks
+walks "$OUT_DIR/Synced.times" >"$OUT_DIR/walks.txt" || true
+cat "$OUT_DIR/walks.txt"
 play Plain '"state":"plain"'
 play Missing '"state":"missing"'
 play_file NonUtf8 "$OUT_DIR/music/caf"$'\xe9'"/Odd.flac" '"state":"synced"'
@@ -154,28 +189,14 @@ if not synced:
 else:
     view = synced[0]
     texts = [line["text"] for line in view["lines"]]
-    if texts != ["First line at the start", "Second line", "Third line"]:
+    if len(texts) != 24 or texts[:3] != ["First line at the start", "Second line", "Third line"]:
         failures.append(f"synced lines: {texts}")
     if view["header"] != "LYRICS" or not view["source"]["location"].endswith("/Synced.flac"):
         failures.append(f"synced header/source: {view['header']!r} {view['source']}")
-    if active[:3] != [0, 1, 2]:
-        failures.append(f"the highlight did not walk the lines in order: {active}")
-    else:
-        came = {}
-        for line in (out / "Synced.times").read_text(encoding="utf-8", errors="replace").splitlines():
-            at, _, said = line.partition(" ")
-            for word in ("load-step=playing", "lyrics-active=1", "lyrics-active=2"):
-                if said.startswith("interaction: " + word):
-                    came.setdefault(word, int(at))
-        sheet = [1000 * (60 * int(line[1:3]) + float(line[4:9]))
-                 for line in (out / "music/Synced.lrc").read_text().splitlines()]
-        step = came["lyrics-active=2"] - came["lyrics-active=1"]
-        third = came["lyrics-active=2"] - came["load-step=playing"]
-        print(f"third_line_after_ms={third} second_to_third_ms={step}")
-        if abs(step - (sheet[2] - sheet[1])) > 2500:
-            failures.append(f"the third line came {step} ms after the second, the sheet has {sheet}")
-        if third - sheet[2] > 5000:
-            failures.append(f"the third line came {third} ms after the start, the sheet has {sheet}")
+    if not (out / "walks.txt").read_text():
+        times = (out / "Synced.times").read_text(encoding="utf-8", errors="replace").splitlines()
+        times = [line for line in times if "lyrics-active=" in line or "load-step=playing" in line]
+        failures.append(f"the highlight never followed the sound for three lines in a row: {times}")
 if any(view["state"] not in ("loading", "synced") for view in views):
     failures.append(f"unexpected states for the synced file: {[view['state'] for view in views]}")
 

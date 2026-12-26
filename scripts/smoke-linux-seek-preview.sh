@@ -25,6 +25,7 @@ ffmpeg \
   -i 'testsrc2=size=640x360:rate=30' \
   -t 300 \
   -c:v libx264 \
+  -preset ultrafast \
   -pix_fmt yuv420p \
   -g 30 \
   -an \
@@ -95,8 +96,8 @@ window_id="$(head -n1 "$OUT_DIR/window.ids")"
 
 # Reveal the OSC, then move inside the seek scale from its published geometry.
 xdotool mousemove --window "$window_id" 400 400
-for attempt in $(seq 1 35); do
-  coords="$(awk '/geometry part=osc-timeline-0 .*interactive=1/ {
+timeline_place() {
+  awk '/geometry part=osc-timeline-0 .*interactive=1/ {
     delete fields
     for (i = 1; i <= NF; i++) {
       split($i, pair, "=")
@@ -106,7 +107,12 @@ for attempt in $(seq 1 35); do
       x = int(fields["local-x"] + fields["w"] / 2)
       y = int(fields["local-y"] + fields["h"] / 2)
     }
-  } END { if (x > 0 && y > 0) print x, y }' "$OUT_DIR/app.log")"
+  } END { if (x > 0 && y > 0) print x, y; exit !(x > 0 && y > 0) }' "$OUT_DIR/app.log"
+}
+# The first frames are the work of the machine. What the pointer brings after that is not.
+smoke_wait 'the place of the timeline' "$app_pid" timeline_place >/dev/null
+for attempt in $(seq 1 35); do
+  coords="$(timeline_place || true)"
   if [[ -n "$coords" ]]; then
     read -r seek_x seek_y <<< "$coords"
     xdotool mousemove --window "$window_id" "$((seek_x + attempt % 3))" "$seek_y"

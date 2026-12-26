@@ -57,7 +57,7 @@ while IFS='|' read -r check reason; do
     wrong=1
   }
 done <<'CHECKS'
-smoke-linux-lyrics-session.sh|this never came: Synced: interaction: lyrics-active=2
+smoke-linux-lyrics-session.sh|this never came: Synced: three lines in a row, each with its sound
 smoke-linux-lyrics-lookup.sh|this never came: echo-lookup.log: interaction: lyrics-view=
 smoke-linux-open-url-session.sh|this never came: missing: the player's window
 smoke-linux-media-info-session.sh|this never came: the film is loaded
