@@ -444,8 +444,10 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
             crate::playlist_ops::save_current_progress(state);
             let after = queue.in_history(&item);
             assert!(after.is_some() && after != before, "{what}: {after:?}");
-            let kept = state.borrow();
-            let kept = kept.history.playback_preferences_for_source(&item);
+            let kept = {
+                let state = state.borrow();
+                state.history.playback_preferences_for_source(&item)
+            };
             assert_eq!(kept.and_then(|kept| kept.speed), Some(1.5), "{what}");
             crate::playlist_ops::refresh_history(state);
             assert_eq!(state.borrow().kept_pictures.is_some(), local, "{what}");
