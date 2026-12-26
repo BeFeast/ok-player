@@ -218,16 +218,7 @@ impl RemoteCatalogue {
             "jellyfin" => {
                 let (shows, films) = in_turn(TURN, || {
                     let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
-                    if turn_is_over() {
-                        return Ok((shows, Ok(Vec::new()))); // and it says what is missing
-                    }
-                    let films =
-                        self.jellyfin(host, |client| match client.remote_search(query) {
-                            Err(RemoteFailure::Refused(why) | RemoteFailure::Unavailable(why)) => {
-                                Ok(Err(why))
-                            }
-                            answer => answer.map(|page| Ok(page.rows)),
-                        })?;
+                    let films = self.films(host, query)?;
                     Ok::<_, ApiError>((shows, films))
                 })?;
                 let mut missing = shows.missing;
@@ -339,6 +330,22 @@ impl RemoteCatalogue {
                 store.items.remove(&oldest);
             }
         }
+    }
+
+    /// The films of a search, or why they are missing. After a turn that is over nobody waits for the
+    /// client again.
+    pub(super) fn films(
+        &self,
+        host: &dyn RemoteHost,
+        query: &str,
+    ) -> Result<Result<Vec<Value>, &'static str>, ApiError> {
+        if turn_is_over() {
+            return Ok(Err(RemoteFailure::away()));
+        }
+        self.jellyfin(host, |client| match client.remote_search(query) {
+            Err(RemoteFailure::Refused(why) | RemoteFailure::Unavailable(why)) => Ok(Err(why)),
+            answer => answer.map(|page| Ok(page.rows)),
+        })
     }
 
     pub(super) fn jellyfin<T>(

@@ -1665,6 +1665,22 @@ fn what_a_phone_asks_of_the_library_has_one_time_limit() {
     calls.join().unwrap();
 }
 
+/// The shows took all the time there was. The client is busy, and it is not waited for.
+#[test]
+fn films_that_there_was_no_time_for_are_said_to_be_missing() {
+    let (client, calls) = library(&[], vec![root(1, "Films", "movies")], vec![]);
+    let (player, _) = Player::with_library(&client);
+    let catalogue = super::catalogue::RemoteCatalogue::new(YoutubeBrowseClient::default());
+    let busy = client.lock().unwrap();
+    let films = crate::jellyfin::in_turn(Duration::ZERO, || {
+        catalogue.films(&*player.shell, "space").ok().unwrap()
+    });
+    let why = films.expect_err("nobody has looked");
+    assert!(why.starts_with("Could not reach Jellyfin"), "{why}");
+    drop(busy);
+    calls.join().unwrap();
+}
+
 /// Another request of the phone holds the client. The time of this one runs meanwhile.
 #[test]
 fn a_phone_waits_for_the_client_within_the_same_limit() {

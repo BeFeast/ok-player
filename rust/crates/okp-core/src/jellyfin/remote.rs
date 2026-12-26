@@ -425,6 +425,13 @@ fn library_ids(policy: &Visibility, collection: &str) -> Vec<Uuid> {
         .collect()
 }
 
+impl RemoteFailure {
+    /// What a phone is told of a server that does not answer.
+    pub(crate) fn away() -> &'static str {
+        Failure::Unavailable.message()
+    }
+}
+
 impl From<Failure> for RemoteFailure {
     fn from(failure: Failure) -> Self {
         match failure {
