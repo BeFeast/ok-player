@@ -225,6 +225,13 @@ async fn trash_history_source(
         Entry::Occupied(_) => return TrashHistoryResult::Cancelled,
         Entry::Vacant(place) => place.insert(Some(answer)),
     };
+    {
+        // Clicked before, and its disk has not answered: it does not open any more.
+        let playlist = &mut state.borrow_mut().playlist;
+        if playlist.looks_for() == Some(source) {
+            playlist.stop_opening();
+        }
+    }
     on_its_way();
     let asked = path.clone();
     // Without names the poster stays until History is cleared, as for a file already gone.
@@ -1283,6 +1290,85 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_film_on_its_way_to_the_trash_does_not_open_when_its_disk_answers() {
+        let (_root, state, disk) = clicked(|_| {});
+        let context = glib::MainContext::new();
+        let (trash, answer, asked) = slow_trash();
+        let result = begin(&context, &state, &PlaylistItem::Local(FILM.into()), trash);
+        until(&context, "it is on its way", || {
+            asked.load(Ordering::SeqCst) == 1
+        });
+        disk.send(Some(true)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(crate::playlist_ops::settle_playlist(&state), None);
+        assert_eq!(playing(&state), OTHER);
+        answer.send(Ok(())).unwrap();
+        until(&context, "the answer", || result.borrow().is_some());
+        assert_eq!(playing(&state), OTHER);
+    }
+
+    const LIBRARY_FILM: &str = "okpjellyfin://fixture/Film.video";
+
+    #[test]
+    fn retry_of_a_library_film_wins_over_a_film_chosen_before_it() {
+        let (_root, state, disk) = clicked(|_| {});
+        state.borrow_mut().retry_load_source =
+            Some(network_media::LoadFailureSource::url(LIBRARY_FILM));
+        crate::playlist_ops::retry_failed_media(&state);
+        assert!(state.borrow().playlist.looks_for().is_none());
+        disk.send(Some(true)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        crate::playlist_ops::settle_playlist(&state);
+        assert_ne!(playing(&state), FILM);
+    }
+
+    #[test]
+    fn a_film_still_opens_when_the_library_takes_away_what_played() {
+        let (_root, state, disk) = clicked(|_| {});
+        {
+            let mut state = state.borrow_mut();
+            state.current_file = None;
+            state.current_url = Some(LIBRARY_FILM.to_owned());
+        }
+        crate::music_lane::retire_jellyfin(&state);
+        assert!(!has_loaded_media(&state));
+        disk.send(Some(true)).unwrap();
+        crate::playlist_ops::settle_playlist(&state);
+        assert_eq!(playing(&state), FILM);
+    }
+
+    #[test]
+    fn what_the_disk_says_at_the_end_of_a_film_is_still_said() {
+        let (_root, state, disk) = clicked(|_| {});
+        disk.send(Some(false)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // Only the end of the film polls here.
+        while state.borrow().playlist.looks_for().is_some() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+            crate::playlist_ops::advance_playlist_on_eof(&state);
+        }
+        let toast = crate::playlist_ops::poll_playlist(&state).toast;
+        assert_eq!(toast, Some(MISSING_HISTORY_FILE_NOTICE));
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn close_in_an_empty_player_gives_up_a_film_whose_disk_is_silent() {
+        crate::tests::on_gtk_thread(|| {
+            let (_root, state, disk) = clicked(|_| {});
+            state.borrow_mut().current_file = None;
+            let toast = StatusToast::new();
+            assert!(crate::playback::close_current_media(&state, &toast));
+            assert!(!crate::playback::close_current_media(&state, &toast));
+            disk.send(Some(true)).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            crate::playlist_ops::settle_playlist(&state);
+            assert_eq!(playing(&state), "");
+        });
     }
 
     #[test]

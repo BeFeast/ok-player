@@ -301,7 +301,7 @@ pub(crate) fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<
 
 /// The viewer plays the page now: a film they had chosen before, whose disk has not answered, does
 /// not come over it. A folder that is still being read opens all the same.
-fn give_up_the_file_looked_for(state: &Rc<RefCell<PlayerState>>) {
+pub(crate) fn give_up_the_file_looked_for(state: &Rc<RefCell<PlayerState>>) {
     let looks = state.borrow().playlist.looks_for().is_some();
     if looks {
         crate::playlist_ops::drop_earlier_open(state);
@@ -652,7 +652,7 @@ pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
         let state = state.borrow();
         state.remote.is_unnamed(state.source_generation)
     };
-    crate::playlist_ops::retire_loaded_media(state);
+    crate::playlist_ops::retire_but_the_file_looked_for(state);
     {
         // The phone hears of the card too, before anything loads.
         let mut state = state.borrow_mut();

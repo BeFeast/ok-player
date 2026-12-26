@@ -1144,7 +1144,13 @@ pub(crate) fn close_current_media(
     status_toast: &StatusToast,
 ) -> bool {
     if !has_loaded_media(state) {
-        return false;
+        // A film whose disk has not answered would begin by itself, maybe minutes later.
+        let waits = state.borrow().playlist.looks_for().is_some();
+        if waits {
+            crate::playlist_ops::drop_earlier_open(state);
+            status_toast.show("No longer waiting for the disk");
+        }
+        return waits;
     }
 
     save_current_progress(state);

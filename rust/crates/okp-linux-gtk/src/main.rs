@@ -387,6 +387,8 @@ struct PlayerState {
     /// What the toast says if the chooser or drop open being read (#1031) finds nothing
     /// playable.
     open_nothing_message: &'static str,
+    /// What a read said at the end of a film: the next [`playlist_ops::poll_playlist`] shows it.
+    kept_notice: Option<&'static str>,
     source_generation: u64,
     /// libmpv `playlist_entry_id` of the current open source, used to reject
     /// stale asynchronous lifecycle events (`EndFile`, `DecoderWarning`, ...)

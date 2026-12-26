@@ -1204,10 +1204,16 @@ pub(crate) fn open_history_source(
     crate::playlist_ops::poll_playlist(state)
 }
 
-/// Whether [`open_history_source`] opened it at once.
+/// Whether [`open_history_source`] opened it, once the disk has answered.
 #[cfg(test)]
 pub(crate) fn load_history_source(state: &Rc<RefCell<PlayerState>>, source: PlaylistItem) -> bool {
-    open_history_source(state, source).played
+    let mut played = open_history_source(state, source).played;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while state.borrow().playlist.looks_for().is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+        played |= crate::playlist_ops::poll_playlist(state).played;
+    }
+    played
 }
 
 /// Returns `(visible_count, remaining_count)` for a bounded History page.

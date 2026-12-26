@@ -794,6 +794,13 @@ impl PosterShelf {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Its share was mounted anew while it waited behind a decoder that hangs on the old mount.
+        let waits = state.pending.iter_mut();
+        if let Some(waiting) = waits.into_iter().find(|job| poster_key_of(job) == key) {
+            waiting.volume = job.volume;
+            self.shared.wake.notify_all();
+            return;
+        }
         if state.shutdown
             || state.suspended
             || !permit.holds()
@@ -1815,6 +1822,36 @@ mod tests {
         assert_eq!(posters.recv_timeout(PATIENCE), Ok(behind));
         list(&shelf, &[&silent]);
         assert_eq!(posters.recv_timeout(PATIENCE), Ok(silent), "tried again");
+    }
+
+    #[test]
+    fn a_poster_that_waits_for_an_old_mount_is_made_from_the_new_one() {
+        let dir = unique_dir("remount");
+        let [hangs, behind] = ["1.mkv", "2.mkv"].map(|name| film_on(&dir, "nas", name));
+        let mount = Arc::new(AtomicU64::new(1));
+        let now = Arc::clone(&mount);
+        let (made, posters) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let first = hangs.clone();
+        let volume = move |path: &Path| {
+            let folder = path.parent().unwrap().to_owned();
+            (folder, now.load(Ordering::SeqCst))
+        };
+        let shelf = PosterShelf::on_volumes(dir.clone(), volume, move |job, _| {
+            let _ = made.send(job.media_path.clone());
+            if job.media_path == first {
+                let _ = held.lock().unwrap().recv_timeout(PATIENCE);
+            }
+        });
+        list(&shelf, &[&hangs, &behind]);
+        assert_eq!(posters.recv_timeout(PATIENCE), Ok(hangs));
+        assert!(posters.recv_timeout(Duration::from_millis(50)).is_err());
+        mount.store(2, Ordering::SeqCst);
+        list(&shelf, &[&behind]);
+        let answer = posters.recv_timeout(Duration::from_secs(5));
+        let _ = release.send(());
+        assert_eq!(answer, Ok(behind));
     }
 
     #[test]

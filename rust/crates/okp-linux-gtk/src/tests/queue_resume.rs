@@ -420,11 +420,21 @@ fn a_folder_opened_in_a_private_session_over_an_album_does_not_come_back() {
     assert!(!folder.document().exists());
 }
 
+/// The file that `arg` opens when the player is started in `folder`.
+fn named_on_the_command_line(arg: &str, folder: &Path) -> PathBuf {
+    let args = std::iter::once(arg.into());
+    let launch = crate::window::parse_launch_args_from_cwd(args, Some(folder));
+    match launch.items.as_slice() {
+        [PlaylistItem::Local(path)] => path.clone(),
+        items => panic!("{items:?}"),
+    }
+}
+
 #[test]
 fn a_file_named_from_the_folder_above_comes_back() {
     let folder = Folder::new();
     let songs = folder.root.path().join("config");
-    let named = launch_path_arg("../media/track-1.wav".into(), Some(&songs));
+    let named = named_on_the_command_line("../media/track-1.wav", &songs);
     assert_eq!(named, folder.files[1]);
     let run = Run::start(folder.root.path(), &[&named]);
     run.until_loaded();
@@ -598,10 +608,10 @@ fn a_step_up_from_a_linked_folder_names_the_file_the_system_opens() {
     fs::create_dir_all(root.join("disk/films")).unwrap();
     fs::write(root.join("disk/film.mkv"), b"media").unwrap();
     std::os::unix::fs::symlink(root.join("disk/films"), root.join("link")).unwrap();
-    let named = launch_path_arg("../film.mkv".into(), Some(&root.join("link")));
+    let named = named_on_the_command_line("../film.mkv", &root.join("link"));
     assert_eq!(named, root.canonicalize().unwrap().join("disk/film.mkv"));
     // What cannot be resolved stays as it was typed.
-    let missing = launch_path_arg("gone/../film.mkv".into(), Some(root));
+    let missing = named_on_the_command_line("gone/../film.mkv", root);
     assert_eq!(missing, root.join("gone/../film.mkv"));
 }
 

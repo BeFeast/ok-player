@@ -494,6 +494,7 @@ fn execute_link(
                 open_link_target(state, validated.target().clone(), Some(start));
                 ("open", None)
             } else {
+                crate::playlist_ops::drop_earlier_open(state); // this is the later choice
                 seek_current_media_to(state, start);
                 ("seek", None)
             }

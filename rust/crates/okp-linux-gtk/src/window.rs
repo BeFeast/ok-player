@@ -84,14 +84,6 @@ fn absolute_arg(path: PathBuf, cwd: Option<&Path>) -> PathBuf {
     }
 }
 
-/// The name a file has on the command line.
-#[cfg(test)]
-pub(crate) fn launch_path_arg(arg: std::ffi::OsString, cwd: Option<&Path>) -> PathBuf {
-    let mut path = absolute_arg(arg.into(), cwd);
-    okp_core::parent_steps::drop_parent_steps([&mut path]);
-    path
-}
-
 pub(crate) fn add_launch_path_arg(launch: &mut LaunchArgs, path: PathBuf) {
     if is_subtitle_path(&path) {
         add_unique_launch_subtitle(launch, path);
