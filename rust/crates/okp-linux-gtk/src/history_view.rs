@@ -354,6 +354,12 @@ impl EmptySurface {
             return;
         }
         let content = welcome_content(self, parent, state, status_toast, model);
+        let restore_focus = gtk::prelude::GtkWindowExt::focus(parent)
+            .is_some_and(|focus| focus.is_ancestor(&self.welcome_host));
+        if restore_focus {
+            // GTK can keep the removed widget as its key target until after the next paint.
+            gtk::prelude::GtkWindowExt::set_focus(parent, gtk::Widget::NONE);
+        }
         // Between the start page and Home nothing is shared, but the view on screen still
         // does not scroll by itself.
         let viewport = self
@@ -372,6 +378,9 @@ impl EmptySurface {
             replace_box_child(&self.welcome_host, &scroller);
         }
         self.render_home_movies();
+        if restore_focus {
+            content.child_focus(gtk::DirectionType::TabForward);
+        }
     }
 
     pub(crate) fn show_history(
@@ -2885,6 +2894,41 @@ pub(crate) fn history_location_line(location: &str, duration: f64, when: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn home_replacement_keeps_keyboard_focus_in_the_window_before_the_next_frame() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let toast = Rc::new(StatusToast::new());
+            let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+            window.set_child(Some(surface.widget()));
+            window.present();
+            crate::tests::settle_main_loop(20);
+
+            for hold in [true, false] {
+                assert!(
+                    surface
+                        .welcome_host
+                        .child_focus(gtk::DirectionType::TabForward)
+                );
+                let old_focus = gtk::prelude::GtkWindowExt::focus(&window).unwrap();
+                assert!(old_focus.is_ancestor(&surface.welcome_host));
+
+                surface.show_home_content(&window, &state, &toast, &WelcomeShelf::Empty, hold);
+
+                // A key delivered now follows GtkWindow's focus before the next frame can repair it.
+                assert!(old_focus.root().is_none());
+                let focus = gtk::prelude::GtkWindowExt::focus(&window).expect("Home keeps focus");
+                assert!(
+                    focus.is_ancestor(&surface.welcome_host),
+                    "focus still points outside Home"
+                );
+            }
+            window.close();
+        });
+    }
 
     #[test]
     fn a_narrow_history_row_trades_the_runtime_for_the_time() {
