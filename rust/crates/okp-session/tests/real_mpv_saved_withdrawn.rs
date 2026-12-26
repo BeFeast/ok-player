@@ -109,6 +109,14 @@ fn lookup() -> Step {
     })
 }
 
+/// What the account may open: every library, so no title is asked for by itself.
+fn account() -> Step {
+    Box::new(|request, _| {
+        assert!(request.starts_with("GET /Users/Me "), "{request}");
+        ok(json!({"Id":"00000000000000000000000000000004","Policy":{"EnableAllFolders":true}}))
+    })
+}
+
 /// PlaybackInfo naming one edition.
 fn info(edition: &'static str) -> Step {
     Box::new(move |request, _| {
@@ -229,6 +237,7 @@ fn saved_edition_withdrawn_after_play_is_skipped_and_retried() {
     let (url, worker) = serve(vec![
         login(),
         lookup(),
+        account(),
         // Automatic advance reaches the row after only its edition was replaced.
         Box::new(move |request, headers| {
             assert!(
@@ -306,7 +315,7 @@ fn saved_queue_ends_cleanly_when_nothing_after_the_local_track_can_play() {
     let root = unique_temp_dir("okp-session-1309-end");
     write_two_audio_fixture(root.path());
     let first = MediaSource::local(&root.path().join("first.wav"));
-    let (url, worker) = serve(vec![login(), lookup(), info("remastered")]);
+    let (url, worker) = serve(vec![login(), lookup(), account(), info("remastered")]);
     let (mut library, prepared) = prepare(&url, root.path());
     let ticket = prepared["playlistStreams"][0].as_str().unwrap().to_owned();
     let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
