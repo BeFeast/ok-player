@@ -34,8 +34,29 @@ pub(crate) fn with_mpv(
 
 pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
     if !crate::queue_resume::play_page(state, None) {
-        switch_pause(state);
+        play_or_pause(state);
     }
+}
+
+/// The viewer presses Play or Pause. Play of what waits for it is the last choice: a film that was
+/// chosen before, and whose disk has not answered, does not open over it.
+pub(crate) fn play_or_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
+    if would_start_what_waits(state) {
+        crate::queue_resume::give_up_the_file_looked_for(state);
+    }
+    switch_pause(state)
+}
+
+/// Whether the switch of the pause would now start what waits for Play. A pause starts nothing, and
+/// neither does a press over a failure.
+pub(crate) fn would_start_what_waits(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let state = state.borrow();
+    state.history.awaiting_play()
+        && state.media_load_state != network_media::MediaLoadState::Failed
+        && state
+            .mpv
+            .as_ref()
+            .is_some_and(|mpv| mpv.observed_playback_state().paused)
 }
 
 /// The viewer pauses, or ends a pause, and the pause is theirs from now on.

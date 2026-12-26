@@ -2912,7 +2912,30 @@ pub(crate) fn connect_video_clicks(
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
     let reset_suppression = Rc::clone(&suppress_video_click);
-    click.connect_pressed(move |_, _, _, _| reset_suppression.set(false));
+    // Play of what waits gives up a film that is still looked for (see `play_or_pause`), but a click
+    // can be the first of two, which ask for the full screen and choose nothing. This is the choice
+    // that such a click would give up, until GTK says that no second one follows.
+    let gives_up = Rc::new(Cell::new(None::<u64>));
+    // Whether GTK has said so of the press that is not released yet.
+    let is_single = Rc::new(Cell::new(false));
+    {
+        let (gives_up, is_single) = (Rc::clone(&gives_up), Rc::clone(&is_single));
+        click.connect_pressed(move |_, press_count, _, _| {
+            reset_suppression.set(false);
+            is_single.set(false);
+            if press_count > 1 {
+                gives_up.set(None);
+            }
+        });
+    }
+    {
+        let (gives_up, is_single) = (Rc::clone(&gives_up), Rc::clone(&is_single));
+        let state = Rc::clone(&state);
+        click.connect_stopped(move |_| {
+            is_single.set(true);
+            give_up_the_choice(&state, gives_up.take());
+        });
+    }
 
     let click_window = window.clone();
     let click_state = Rc::clone(&state);
@@ -2945,9 +2968,14 @@ pub(crate) fn connect_video_clicks(
             video_click::ClickAction::Ignore => {}
             video_click::ClickAction::TogglePlayPause => {
                 was_held.set(click_state.borrow().history.is_held());
+                let starts = crate::playback::would_start_what_waits(&click_state);
                 if !crate::playback::switch_pause(&click_state) {
                     arbiter.set(video_click::ClickArbiter::new());
                     return;
+                }
+                gives_up.set(starts.then(|| click_state.borrow().chosen_open_serial));
+                if is_single.get() {
+                    give_up_the_choice(&click_state, gives_up.take());
                 }
                 if debug {
                     eprintln!(
@@ -2989,6 +3017,14 @@ pub(crate) fn connect_video_clicks(
     });
 
     video_area.add_controller(click);
+}
+
+/// The viewer has played what waits: the film that was looked for then does not open over it. One
+/// that was chosen since is the later choice.
+fn give_up_the_choice(state: &Rc<RefCell<PlayerState>>, choice: Option<u64>) {
+    if choice.is_some_and(|choice| choice == state.borrow().chosen_open_serial) {
+        crate::queue_resume::give_up_the_file_looked_for(state);
+    }
 }
 
 pub(crate) fn connect_player_context_menu(
