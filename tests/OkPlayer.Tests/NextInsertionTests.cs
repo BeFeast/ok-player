@@ -43,6 +43,16 @@ public sealed class NextInsertionTests
     }
 
     [Fact]
+    public void Nothing_is_added_when_the_private_session_was_switched_since_it_was_chosen()
+    {
+        Playlist films = Films();
+        var insertion = NextInsertion.Insert(new MediaLanes(), films, Film, New, "New", switched: true);
+        Assert.Equal(NextInsertionOutcome.Switched, insertion.Outcome);
+        Assert.StartsWith("\u201CNew\u201D was not added", insertion.Message);
+        Assert.Equal([Film, Later], films.Items);
+    }
+
+    [Fact]
     public void One_that_is_in_the_queue_moves_up()
     {
         Playlist films = new([Film, Later, New], Film, sort: false);

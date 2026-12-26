@@ -137,9 +137,15 @@ final class RemoteCommandTests: XCTestCase {
         let other = MediaSource(kind: .url, location: "https://example.org/other")
         let tracks = [song, other, song, other].map { PlaylistEntry(source: $0, title: "Track") }
         let queue = PlaylistState(items: tracks, currentIndex: 2)
-        XCTAssertEqual(queue.retryURL(song), .playlist(action: .jump(index: 2)))
-        XCTAssertEqual(queue.retryURL(other), .open(source: other))
-        XCTAssertEqual(PlaylistState().retryURL(song), .open(source: song))
+        XCTAssertEqual(queue.retry(song), .playlist(action: .jump(index: 2)))
+        XCTAssertNil(queue.retry(other))
+        XCTAssertNil(PlaylistState().retry(song))
+        // A file of a folder or of a list too.
+        let files = ["a.mkv", "b.mkv"].map { MediaSource(kind: .local, location: "/m/\($0)") }
+        let folder = PlaylistState(items: files.map { PlaylistEntry(source: $0, title: "") }, currentIndex: 1)
+        XCTAssertEqual(folder.retry(files[1]), .playlist(action: .jump(index: 1)))
+        XCTAssertNil(folder.retry(files[0]), "another one plays by now")
+        XCTAssertNil(PlaylistState(items: [folder.items[0]], currentIndex: 0).retry(files[0]), "alone")
     }
 
     func testNextAndPreviousTrackSendTheSessionPlaylistCommands() {

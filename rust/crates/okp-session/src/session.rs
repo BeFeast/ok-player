@@ -1437,6 +1437,7 @@ impl Session {
                 if opens || steps {
                     state.user_open_serial = state.user_open_serial.wrapping_add(1);
                 }
+                let from = state.playlist.list().current_index();
                 let result = state.dispatch_playlist(engine, action);
                 if may_read
                     && matches!(
@@ -1447,7 +1448,7 @@ impl Session {
                     state.relaunch.replaced(public);
                 }
                 if steps {
-                    state.step_replaces_queue(&result);
+                    state.step_replaces_queue(from, &result);
                 }
                 result
             }
@@ -3245,7 +3246,9 @@ impl State {
         if matches!(command, Command::Open { .. } | Command::Close {}) {
             self.user_open_serial = self.user_open_serial.wrapping_add(1);
             if matches!(command, Command::Open { .. }) {
+                let again = self.retries_restored(command);
                 self.relaunch.replaced(!private);
+                self.retry_restored(again);
             } else if quitting {
                 self.relaunch.cancel();
             } else if private || self.playlist.is_guest() {
@@ -3437,8 +3440,8 @@ impl State {
         if lyrics_polled || lyrics_observed {
             self.queue.push_once(Event::LyricsChanged {});
         }
-        let missing_changed = self.history.take_missing_changed();
-        if self.karaoke_badges.take_changed() || missing_changed {
+        let missing_changed = self.history.take_missing_changed(now);
+        if self.karaoke_badges.take_changed(now) || missing_changed {
             self.queue.push_once(Event::History {
                 event: crate::protocol::HistoryEvent::Changed {},
             });
@@ -3603,6 +3606,8 @@ impl State {
             held,
             wait,
             self.history.next_save(),
+            self.history.next_missing_report(),
+            self.karaoke_badges.next_report(),
             self.dialogue.deadline(),
             match self.guest_start {
                 Some(GuestStart::Checking(at) | GuestStart::Releasing(at)) => Some(at),
@@ -9132,6 +9137,7 @@ impl State {
                         let own = fresh || !self.playlist.is_guest();
                         self.relaunch.replaced(own && !self.history.is_private());
                     }
+                    self.retry_restored(None); // another row, also of the same film
                     let result = self.open_planned(engine, open, fresh);
                     if fresh {
                         self.new_queue_open(&result);
@@ -9164,10 +9170,12 @@ impl State {
         }
         match command {
             Command::Open {
+                source,
                 audio_track,
                 subtitle_track,
                 ..
             } => {
+                self.opened_film(source);
                 self.load = load;
                 self.pending_tracks = [
                     (TrackKind::Audio, *audio_track),

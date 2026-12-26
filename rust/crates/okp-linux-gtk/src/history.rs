@@ -130,6 +130,21 @@ impl HistoryStore {
         self.0.restored_item_loads();
     }
 
+    /// It waits in a pause of the player's own; see [`ShellHistory::holds_for_play`].
+    pub fn holds_for_play(&mut self) {
+        self.0.holds_for_play();
+    }
+
+    /// See [`ShellHistory::release_hold`].
+    pub fn release_hold(&mut self) {
+        self.0.release_hold();
+    }
+
+    /// See [`ShellHistory::is_held`].
+    pub fn is_held(&self) -> bool {
+        self.0.is_held()
+    }
+
     /// Whether a restored item still waits for Play; see
     /// [`ShellHistory::awaiting_play`].
     pub fn awaiting_play(&self) -> bool {

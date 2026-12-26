@@ -135,6 +135,7 @@ public sealed class JellyfinQueueReturn(
     private string? _page;            // the YouTube video that came back and has not played
     private bool _pageOpens;
     private Playlist? _waited;        // the queue that was put away, as the player has it: the other one is a copy
+    private QueueChanges? _since;     // the session, while both are there
     private bool _pageOfSession;      // it was started in a private session, which may be over
     private string _pageReason = "";  // why it did not, once it was tried
     private (string Row, double Position)? _lastPlayed; // where what is open was last
@@ -163,6 +164,7 @@ public sealed class JellyfinQueueReturn(
     /// <returns>Whether it is that one, and is opening.</returns>
     public bool PlaysPage(string address, bool fromStart = false, bool inQueue = false)
     {
+        BringOver();
         // While something of a private session that is over is still open, its queue is put away.
         if (!(inQueue && resume.Guest) && !resume.InPrivate && resume.PutAway is { } away && away.Source == address && Front is null && !LooksUpPage)
             PutInFront(away);
@@ -220,7 +222,8 @@ public sealed class JellyfinQueueReturn(
     {
         if (!Waits(row))
             return NotOffered(row);
-        return isPrivate() || !canPlay() || (_account?.User is null && !_signInWaits) || Refused(row) || OfAnother(player.Queue, row);
+        return isPrivate() || !canPlay() || (_account?.User is null && !_signInWaits) || Refused(row) || OfAnother(player.Queue, row)
+            || (_goesOn && _account?.AwaitsServer == true); // it has been asked just now
     }
 
     private bool Refused(string row) => _refusedAt == player.Choice && _refused.Contains(row);
@@ -245,7 +248,7 @@ public sealed class JellyfinQueueReturn(
 
     /// <summary>This entry waits for another account than the one that is signed in.</summary>
     private bool OfAnother(Playlist? queue, string row) =>
-        Waits(row) && queue is not null && !isPrivate() && _account is { User: not null } account
+        Waits(row) && queue is not null && !isPrivate() && _account is { User: not null, AwaitsServer: false } account // else nobody knows whose it is
         && (_goesOn || Asking.IsCompleted) // the core remembers the last question until its answer
         && resume.JellyfinRows(queue, account.PlaylistProfile, _profiles, row).Count == 0;
 
@@ -407,6 +410,7 @@ public sealed class JellyfinQueueReturn(
     /// parked.</summary>
     public void HistoryRemoved(IReadOnlyCollection<string> paths, ParkedLane? parked)
     {
+        BringOver(); // it may hold them only since the session
         resume.HistoryRemoved(paths, player.Queue);
         if (_page is { } page && paths.Contains(page, StringComparer.OrdinalIgnoreCase))
         {
@@ -468,7 +472,7 @@ public sealed class JellyfinQueueReturn(
         {
             _lastPlayed = (row, duration > 0 && position >= duration - 1 ? 0 : position);
             // Started in a private session and watched on after it: its queue comes back there.
-            if (!resume.InPrivate && resume.PutAway is { } away && away.Source == row)
+            if (!resume.InPrivate && resume.PutAway is { } away && RowOf(away.Source) == RowOf(row))
                 away.MoveTo(_lastPlayed.Value.Position);
         }
         if (!_opened.ContainsKey(row))
@@ -490,8 +494,13 @@ public sealed class JellyfinQueueReturn(
         // may take its time, and what is watched meanwhile is private.
         if (privateSession && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))
             WaitAgain(all: true);
+        if (privateSession)
+            BringOver(); // what this session does is not brought over
+        _since = null;
         resume.PrivateChanged(privateSession, privateSession ? WhatWaits() : null);
         SettlePutAway();
+        if (!privateSession && resume.PutAway is not null && _waited is { } waited)
+            _since = new QueueChanges(waited, RowOf);
         if (!AnyWaits())
             return; // when a title that is open loses its location, the account says so
         if (privateSession)
@@ -536,9 +545,28 @@ public sealed class JellyfinQueueReturn(
             resume.Hold(WhatWaits());
     }
 
+    /// <summary>What the viewer has done to the queue since the private session holds for the one from before it too, of which
+    /// this one is a copy.</summary>
+    private void BringOver()
+    {
+        if (_since is not { } since || _waited is not { } waited || resume.PutAway is not { Queue: { } kept } away)
+            return;
+        if (since.TookOut(kept))
+        {
+            _since = null;
+            resume.LetPutAwayGo();
+            return;
+        }
+        if (since.Onto(kept) is not { } changed)
+            return;
+        resume.Changed(away.With(changed));
+        _since = new QueueChanges(waited, RowOf);
+    }
+
     /// <summary>A file is gone, also from the queue that is put away or was not shown yet.</summary>
     public void RemoveMedia(string path)
     {
+        BringOver(); // else it would come there afterwards, as something new
         resume.FileLeft(path);
         resume.PutAway?.Queue?.RemoveMedia(path);
         Settle();
@@ -548,10 +576,11 @@ public sealed class JellyfinQueueReturn(
     public void Withdraw(IReadOnlySet<string> songs) => resume.PutAway?.Queue?.Withdraw(songs);
 
     /// <summary>The queue that a private session has put away is shown again, once nothing of the session is open. What the
-    /// session added to it is gone.</summary>
+    /// session added to it is gone, and what the viewer has changed since is there.</summary>
     /// <returns>Whether another queue than before is shown.</returns>
     private bool SettlePutAway()
     {
+        BringOver();
         if (resume.InPrivate || resume.PutAway is not { } away)
             return false;
         if (LooksUpPage && _pageOfSession)
@@ -559,7 +588,8 @@ public sealed class JellyfinQueueReturn(
         bool waits = Front is not null || LooksUpPage;
         double place = away.Position ?? 0;
         if (waits && player.Queue is { } now && away.Queue is { } before && now.Items.SequenceEqual(before.Items)
-            && now.CurrentIndex == before.CurrentIndex && (PlaceOf(player.Shown!) ?? 0) == place)
+            && now.CurrentIndex == before.CurrentIndex && now.Repeat == before.Repeat
+            && now.ShuffledOrder.SequenceEqual(before.ShuffledOrder) && (PlaceOf(player.Shown!) ?? 0) == place)
         {
             GiveBack(away, parked: false); // nothing of it was played or changed
             if (_pageReason.Length > 0 && !LooksUpPage)
@@ -601,6 +631,7 @@ public sealed class JellyfinQueueReturn(
 
     private void GiveBack(ParkedLane away, bool parked)
     {
+        _since = null;
         resume.GiveBack(away, parked);
         if (!away.Guest) // else it is of an earlier session
             titles.History?.OnlyWaited(away.Source);
@@ -622,6 +653,7 @@ public sealed class JellyfinQueueReturn(
     /// private session it plays over the queue that was put away, as it would without the session.</summary>
     public void QueueOpened(MediaLane lane)
     {
+        BringOver();
         if (!resume.InPrivate && !resume.Across && resume.PutAway is { } away && away.Lane != lane)
             PutUnderASong(away);
         resume.QueueOpened(resume.InPrivate);
@@ -638,7 +670,8 @@ public sealed class JellyfinQueueReturn(
     {
         if (resume.InPrivate || resume.Across)
             return false;
-        if (player.Active && resume.PutAway is { } before && before.Lane == lane && before.Source == player.Shown)
+        if (player.Active && resume.PutAway is { } before && before.Lane == lane
+            && player.Shown is { } shown && RowOf(before.Source) == RowOf(shown))
         {
             bool same = IsInFront(before), alone = player.Queue is { Count: 1 };
             if (!same && !alone)
@@ -683,6 +716,7 @@ public sealed class JellyfinQueueReturn(
         _turn++;
         if (_account is { } account)
             account.Changed -= OnAccountChanged;
+        BringOver();
         if (resume.PutAway is { } away)
         {
             // The private session is on, or something of it is still open. This queue is from before.
@@ -766,6 +800,7 @@ public sealed class JellyfinQueueReturn(
             player.Queue?.Rename(stream, row);
             player.ParkedQueue?.Rename(stream, row);
             resume.PutAway?.Queue?.Rename(stream, row);
+            _waited?.Rename(stream, row); // unless it is one of these
             titles.History?.Renamed(stream, row, ofPrivate.Contains(row));
             if (_left.Remove(stream, out FilmLeft? kept))
                 _left[row] = kept; // it did not load
@@ -818,6 +853,11 @@ public sealed class JellyfinQueueReturn(
                 Say(JellyfinBrowser.PlaybackUnavailable);
                 return;
             }
+            if (account.AwaitsServer)
+            {
+                await account.AskServerAsync(); // its event asks again
+                return;
+            }
             if (account.PlaylistProfile is { } profile)
                 _profiles.Add(profile);
             Identify(account, player.ParkedQueue);
@@ -836,7 +876,8 @@ public sealed class JellyfinQueueReturn(
         catch (JellyfinException e) when (turn == _turn)
         {
             _signInWaits = _account?.User is null && e.Kind == JellyfinFailureKind.Failed;
-            bool goesOn = WantedWish() is { Automatic: true } wish && (_signInWaits || Refused(wish.Row));
+            bool goesOn = WantedWish() is { Automatic: true } wish
+                && (_signInWaits || _account?.AwaitsServer == true || Refused(wish.Row));
             Say(e.Kind == JellyfinFailureKind.Expired ? SignIn : $"{e.Message} Your place is kept. Retry later.");
             if (goesOn)
             {

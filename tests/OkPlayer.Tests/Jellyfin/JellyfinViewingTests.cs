@@ -69,6 +69,57 @@ public sealed class JellyfinViewingTests : IDisposable
         Service.ViewingChanged -= Done;
     }
 
+    /// <summary>The server is away when the private session begins (#1673): the film goes on, and nobody hears of it.</summary>
+    [Fact]
+    public async Task A_film_in_a_private_session_without_a_policy_is_not_reported()
+    {
+        await WatchAsync();
+        Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
+        _app.Private = true;
+        await Assert.ThrowsAsync<JellyfinException>(Service.PrivateChangedAsync);
+        int before = Observed.Count;
+
+        Service.Observe(700, Length, playing: true);
+        Service.Observe(800, Length, playing: false);
+        Service.StopWatching();
+        Service.Watch(Other);
+        Service.Observe(10, Length, playing: true);
+        Service.StopWatching();
+        Assert.True(Service.Saved(Soon));
+        Assert.Equal(before, Observed.Count);
+
+        _app.Private = false;
+        await Assert.ThrowsAsync<JellyfinException>(Service.PrivateChangedAsync);
+        Assert.Equal("Progress sharing waits for your Jellyfin server.", Service.ReportingSummary);
+        Assert.False(Service.CanChangeSync);
+    }
+
+    /// <summary>The first of two policies gets through, and the second does not.</summary>
+    [Fact]
+    public Task Nothing_of_an_earlier_policy_stays_when_a_later_one_fails() => Ui.RunAsync(async () =>
+    {
+        await _app.SignInAsync();
+        using var release = new ManualResetEventSlim();
+        int asked = 0;
+        Core["visibility"] = _ =>
+        {
+            release.Wait(Soon);
+            return Interlocked.Increment(ref asked) == 1 ? Policy(sync: true) : FakeJellyfin.Error("Unreachable.");
+        };
+        _app.Private = true;
+        Task first = Service.PrivateChangedAsync();
+        _app.Private = false;
+        Task second = Service.PrivateChangedAsync();
+        release.Set();
+        foreach (Task one in new[] { first, second })
+            await Record.ExceptionAsync(() => one);
+
+        Assert.True(Service.AwaitsServer);
+        Assert.False(Service.CanChangeSync);
+        Assert.False(Service.SyncEnabled);
+        Assert.Null(Service.PlaylistProfile);
+    });
+
     [Fact]
     public async Task A_title_of_a_queue_that_came_back_is_followed_from_its_first_play()
     {
@@ -832,6 +883,235 @@ public sealed class JellyfinViewingTests : IDisposable
             Assert.True(await Task.Run(() => Service.Saved(Soon)).WaitAsync(Soon));
         }
         Assert.True(Observed[^1].Stopped);
+    }
+
+    // ---- the place goes ahead of requests that wait for the server (#1661) ----
+
+    /// <summary>The core writes places at once.</summary>
+    private void PlacesGoAhead() =>
+        Core.OnAhead = request => request.GetProperty("action").GetString() == "observe" ? """{"saved":true}""" : null;
+
+    [Fact]
+    public async Task Closing_the_app_saves_the_place_although_another_request_hangs()
+    {
+        PlacesGoAhead();
+        await _app.SignInAsync();
+        using var stuck = new Stuck(Core, "recent", FakeJellyfin.Items());
+        var recent = Service.RecentAsync();
+        await stuck.Arrived;
+        Service.Watch(Film); // it has only just opened
+        Service.Observe(600, Length, playing: true);
+        Service.Observe(640, Length, playing: true);
+        var clock = Stopwatch.StartNew();
+        await Task.Run(() => Service.Shutdown(Soon * 2)).WaitAsync(Soon * 3);
+
+        Assert.True(clock.Elapsed < Soon, $"It waited for the server for {clock.Elapsed}.");
+        Assert.Equal(["observe", "observe"], Core.Passed.Where(action => action == "observe"));
+        Assert.Empty(Observed); // nothing was left for the request that waits
+        Assert.DoesNotContain("jellyfin: closed without waiting for the server", _app.Log);
+        stuck.Release();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recent);
+    }
+
+    [Fact]
+    public async Task Nothing_overtakes_a_place_that_is_being_written()
+    {
+        await WatchAsync(600);
+        using var arrived = new ManualResetEventSlim();
+        using var written = new ManualResetEventSlim();
+        Core.OnAhead = request =>
+        {
+            if (request.GetProperty("action").GetString() != "observe")
+                return null;
+            arrived.Set();
+            Assert.True(written.Wait(Soon)); // a slow disk
+            return """{"saved":true}""";
+        };
+        Service.StopWatching();
+        var recent = Service.RecentAsync();
+        var left = Service.SignOutAsync();
+        Assert.True(await Task.Run(() => arrived.Wait(Soon)));
+        await Task.Delay(100);
+        Assert.DoesNotContain("recent", Core.Actions);
+        Assert.DoesNotContain("logout", Core.Actions);
+        Assert.Equal("observe", Core.Passed[^1]);
+
+        written.Set();
+        await left;
+        await Service.Retiring;
+        Assert.Equal(["observe", "logout"], Core.Passed.TakeLast(2));
+        Assert.Equal("logout", Core.Actions[^1]);
+        Assert.DoesNotContain("recent", Core.Actions); // its account was left meanwhile
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recent);
+    }
+
+    [Fact]
+    public async Task A_request_that_the_core_gave_a_number_is_sent_with_it_and_that_answer_counts()
+    {
+        int number = 0;
+        Core.OnAhead = request => request.GetProperty("action").GetString() switch
+        {
+            "observe" => $$"""{"saved":true,"ask":{{Interlocked.Increment(ref number)}}}""",
+            "visibility" or "logout" => $$"""{"ask":{{Interlocked.Increment(ref number)}}}""",
+            _ => null,
+        };
+        Core["observe"] = _ => """{"saved":true,"reported":false}""";
+        await WatchAsync(600);
+        await Until(() => Service.Notice is not null);
+        Assert.Equal("The Jellyfin edition or progress changed. Your local position is saved.", Service.Notice);
+        await Service.SignOutAsync();
+        await Service.Retiring;
+
+        ulong[] sent = [.. Core.Requests().Where(r => r.TryGetProperty("ask", out _)).Select(r => r.GetProperty("ask").GetUInt64())];
+        Assert.Equal([1, 2, 3, 4], sent); // the policy, the place, the stop and the logout
+        Assert.All(Core.Requests("login"), request => Assert.False(request.TryGetProperty("ask", out _)));
+    }
+
+    [Fact]
+    public async Task A_place_that_is_not_wanted_any_more_is_neither_written_nor_sent()
+    {
+        await WatchAsync(600);
+        using var arrived = new ManualResetEventSlim();
+        using var goOn = new ManualResetEventSlim();
+        Core.OnAhead = request =>
+        {
+            if (request.GetProperty("action").GetString() == "recent")
+            {
+                arrived.Set();
+                Assert.True(goOn.Wait(Soon));
+            }
+            return null;
+        };
+        var recent = Service.RecentAsync();
+        Assert.True(await Task.Run(() => arrived.Wait(Soon)));
+        int passed = Core.Passed.Count(action => action == "observe");
+        Service.StopWatching();
+        _app.Private = true; // and nobody has told the service yet
+        goOn.Set();
+        await recent;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(Service.RecentAsync);
+
+        Assert.Equal(passed, Core.Passed.Count(action => action == "observe"));
+        Assert.Single(Observed);
+    }
+
+    /// <summary>The pool can be busy when the player closes, and then it gives out no thread for seconds.</summary>
+    [Fact]
+    public async Task Neither_the_place_nor_a_request_needs_a_thread_of_the_pool()
+    {
+        ConcurrentBag<bool> pool = [];
+        Core.OnAhead = _ =>
+        {
+            pool.Add(Thread.CurrentThread.IsThreadPoolThread);
+            return null;
+        };
+        Core["observe"] = _ =>
+        {
+            pool.Add(Thread.CurrentThread.IsThreadPoolThread);
+            return """{"saved":true}""";
+        };
+        await WatchAsync(600);
+        Service.StopWatching();
+        Assert.True(Service.Saved(Soon));
+        Assert.True(pool.Count >= 4);
+        Assert.DoesNotContain(true, pool);
+    }
+
+    [Fact]
+    public async Task A_place_that_cannot_be_written_ahead_is_told_and_does_not_end_the_queue()
+    {
+        await WatchAsync(600);
+        Core.OnAhead = request => request.GetProperty("action").GetString() == "observe"
+            ? throw new InvalidOperationException() : null;
+        Service.StopWatching();
+        Assert.True(Service.Saved(Soon));
+        await Until(() => Service.Notice is not null);
+        Assert.Equal("Could not save your place in this film.", Service.Notice);
+        Assert.NotEmpty(await Service.RecentAsync());
+    }
+
+    /// <summary>The viewer stops the sharing and closes the player or signs out at once. The core is still busy with something
+    /// before that.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_consent_that_is_taken_back_reaches_the_core_before_the_account_is_gone(bool closes)
+    {
+        Core["visibility"] = _ => Policy(sync: true);
+        await _app.SignInAsync();
+        Assert.True(Service.SyncEnabled);
+        using var arrived = new ManualResetEventSlim();
+        using var goOn = new ManualResetEventSlim();
+        Core.OnAhead = request =>
+        {
+            switch (request.GetProperty("action").GetString())
+            {
+                case "recent":
+                    arrived.Set();
+                    Assert.True(goOn.Wait(Soon));
+                    return null;
+                case "consent":
+                    Thread.Sleep(200); // the disk
+                    return """{"sync":false}""";
+                default:
+                    return null;
+            }
+        };
+        var recent = Service.RecentAsync();
+        Assert.True(await Task.Run(() => arrived.Wait(Soon)));
+        var off = Service.SetSyncAsync(false, Service.ConsentScope);
+        if (closes)
+        {
+            var closing = Task.Run(() => Service.Shutdown(Soon));
+            await Task.Delay(100);
+            Assert.False(closing.IsCompleted, "It closed before that was saved.");
+            goOn.Set();
+            await closing;
+        }
+        else
+        {
+            var left = Service.SignOutAsync();
+            goOn.Set();
+            await left;
+            await Service.Retiring;
+        }
+        Assert.Contains("consent", Core.Passed);
+        Assert.Empty(Core.Requests("consent")); // that was all
+        foreach (Task asked in new Task[] { recent, off }) // the answer may come just before the account goes
+        {
+            Exception? ends = await Record.ExceptionAsync(() => asked);
+            Assert.True(ends is null or OperationCanceledException, $"{ends}");
+        }
+    }
+
+    [Fact]
+    public async Task Closing_does_not_fail_with_a_consent_that_could_not_be_taken_back()
+    {
+        Core["visibility"] = _ => Policy(sync: true);
+        await _app.SignInAsync();
+        Core.OnAhead = request => request.GetProperty("action").GetString() == "consent"
+            ? throw new InvalidOperationException() : null;
+        var off = Service.SetSyncAsync(false, Service.ConsentScope);
+        Assert.True(Service.Saved(Soon));
+        await Assert.ThrowsAsync<JellyfinException>(() => off);
+        Assert.True(Service.RevokePending);
+    }
+
+    /// <summary>An update restarts the app: nothing else is called after this.</summary>
+    [Fact]
+    public async Task The_place_is_saved_before_the_process_ends_without_a_shutdown()
+    {
+        await WatchAsync(600);
+        Service.Observe(640, Length, playing: true);
+        Core["observe"] = _ =>
+        {
+            Thread.Sleep(200);
+            return """{"saved":true}""";
+        };
+        Service.StopWatching();
+        Assert.True(Service.Saved(Soon));
+        Assert.Equal(new(Film.Stream, 640, false, true, false), Observed[^1]);
+        Assert.Equal(0, Core.Closed);
     }
 
     // ---- 5. only the end is the end ----

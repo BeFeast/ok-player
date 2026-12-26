@@ -760,6 +760,121 @@ fn no_open_forwarded(engine: &FakeState) -> bool {
         .any(|cmd| matches!(cmd, Command::Open { .. }))
 }
 
+/// A server for one play from the library: the sign-in, a shelf, the editions and the first byte.
+fn library_film(viewing: &Path) -> (okp_core::jellyfin::Jellyfin, Value, String) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let row = jellyfin_item_row(ITEM_A, "Feature", EDITION_A);
+    let answers = [
+        login_reply(USER_A, "ViewerA", "tok-1").to_string(),
+        json!({ "Items": [row] }).to_string(),
+        json!({ "MediaSources": row["MediaSources"] }).to_string(),
+        "x".to_owned(),
+    ];
+    let server = std::thread::spawn(move || {
+        for (at, body) in answers.into_iter().enumerate() {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut size = 0usize;
+            for line in (&mut reader).lines().map(Result::unwrap) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(length) = line.to_lowercase().strip_prefix("content-length:") {
+                    size = length.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; size]).unwrap();
+            let status = if at == 3 {
+                "206 Partial Content\r\nContent-Range: bytes 0-0/2097155\r\nETag: \"one\""
+            } else {
+                "200 OK"
+            };
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let mut client = okp_core::jellyfin::Jellyfin::default();
+    let mut ask = |request: Value| {
+        let reply = client.request(request.to_string().as_bytes());
+        assert!(reply.get("error").is_none(), "{request}: {reply}");
+        reply
+    };
+    let policy = json!({"action": "visibility", "show_adult": true, "private_libraries": [],
+        "viewing": {"directory": viewing}, "private_session": false});
+    ask(json!({"action": "login", "server": address, "username": "ViewerA", "password": "pw"}));
+    ask(policy.clone());
+    let shelf = ask(json!({"action": "resume"}));
+    let film = ask(json!({"action": "play", "id": shelf["items"][0]["id"]}));
+    let stream = film["stream"].as_str().unwrap().to_owned();
+    server.join().unwrap();
+    (client, policy, stream)
+}
+
+/// #1673: a film of the library plays on under a new content policy, which takes the reference of
+/// its address away. The quit still saves all of Up Next, also from the title behind the film.
+#[test]
+fn a_film_that_plays_on_under_a_new_policy_costs_no_queue() {
+    for moves_on in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let viewing = dir.path().join("jf-view");
+        fs::create_dir_all(&viewing).unwrap();
+        let (mut client, policy, stream) = library_film(&viewing);
+        let file = dir.path().join("after.flac");
+        fs::write(&file, b"local").unwrap();
+        let (session, engine) = session_at(dir.path());
+        let rows = [url_source(&stream), MediaSource::local(&file)];
+        open_working_queue(&session, &engine, &rows, usize::from(moves_on));
+        client.request(policy.to_string().as_bytes());
+        assert!(okp_core::jellyfin::resume_pin(&stream).is_none());
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        assert_eq!(saved_jellyfin_items(dir.path()), [ITEM_A], "{moves_on}");
+        let document: Value =
+            serde_json::from_slice(&fs::read(pending(dir.path())).unwrap()).unwrap();
+        assert_eq!(document["paths"].as_array().unwrap().len(), 2);
+        assert_eq!(document["index"], usize::from(moves_on));
+        assert_eq!(document["position"], 77.0);
+        assert!(!document.to_string().contains("okpjellyfin"));
+    }
+}
+
+/// It is remembered only while it is in Up Next, and never from a private session.
+#[test]
+fn a_film_is_forgotten_with_its_row_and_not_remembered_in_a_private_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let viewing = dir.path().join("jf-view");
+    fs::create_dir_all(&viewing).unwrap();
+    let (_client, _, stream) = library_film(&viewing);
+    let file = dir.path().join("after.flac");
+    fs::write(&file, b"local").unwrap();
+    let films = |session: &Session| lock(&session.shared.state).relaunch.films_known();
+    for closes in [true, false] {
+        let (session, engine) = session_at(dir.path());
+        let rows = [url_source(&stream), MediaSource::local(&file)];
+        open_working_queue(&session, &engine, &rows, 1);
+        assert_eq!(films(&session), 1);
+        session.dispatch(&if closes {
+            Command::Close {}
+        } else {
+            // As the shell does at a sign-out.
+            Command::Playlist {
+                action: PlaylistAction::Remove { index: 0 },
+            }
+        });
+        assert!(wait_for(|| films(&session) == 0), "closes: {closes}");
+    }
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&private(true));
+    open_working_queue(&session, &engine, &[url_source(&stream)], 0);
+    assert_eq!(films(&session), 0);
+}
+
 #[test]
 fn a_shell_without_an_authorizer_restores_a_mixed_queue_and_saves_its_jellyfin_rows_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -1452,6 +1567,65 @@ fn a_quit_saves_the_waiting_queue_even_if_its_document_never_got_back_on_disk() 
     });
     drop(session);
     assert_eq!(saved_jellyfin_items(saved.root()), vec![ITEM_A.to_owned()]);
+}
+
+/// #1678: the queue waits for Jellyfin, and one of its files goes to the Trash. The document of
+/// a queue that this launch then gives up is the only thing the next one has.
+#[test]
+fn a_file_in_the_trash_does_not_come_back_with_a_queue_that_was_given_up() {
+    let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
+    server.join().unwrap();
+    let root = saved.root().to_owned();
+    let [gone, stays] = ["gone.flac", "stays.flac"].map(|name| {
+        let path = root.join(name);
+        fs::write(&path, b"local").unwrap();
+        path
+    });
+    // The rows around the Jellyfin one, as a quit would have written them.
+    let mut queue = queue_resume::claim(&root)
+        .unwrap()
+        .unwrap()
+        .1
+        .read()
+        .unwrap()
+        .unwrap();
+    queue
+        .entries
+        .extend([&gone, &stays].map(|path| queue_resume::Entry::Local(path.clone())));
+    let _ = queue_resume::clear(&root);
+    queue_resume::save(&root, &queue).unwrap();
+    let document = fs::read(pending(&root)).unwrap();
+    for written in [true, false] {
+        for private_first in [false, true] {
+            fs::write(pending(&root), &document).unwrap();
+            let (session, _) = session_at(&root);
+            session.dispatch(&Command::RestoreQueue {});
+            assert!(wait_for(|| {
+                let state = lock(&session.shared.state);
+                !state.relaunch.reading() && state.relaunch.holding()
+            }));
+            assert!(wait_for(|| pending(&root).exists()));
+            if !written {
+                // As when the worker has not come to it yet.
+                fs::remove_file(pending(&root)).unwrap();
+            }
+            if private_first {
+                session.dispatch(&private(true));
+            }
+            trash(&session, MediaSource::local(&gone));
+            session.dispatch(&private(true));
+            assert!(wait_for(|| pending(&root).exists()));
+            session.dispatch(&Command::CloseForQuit {
+                queue_incomplete: false,
+            });
+            drop(session);
+            let kept = fs::read_to_string(pending(&root)).unwrap();
+            assert!(
+                kept.contains("stays.flac") && !kept.contains("gone.flac"),
+                "written: {written}, private first: {private_first}: {kept}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -164,10 +164,16 @@ final class UpNextController: NSObject {
     /// The saved list and Up Next have separate lifetimes. Revoking a
     /// Jellyfin profile invalidates its playback grants in both. Never edit
     /// by a cached index, as a more recent open can be waiting to drain.
-    func revokeJellyfinStreams(onStop: () -> Void) -> PlaylistState? {
+    /// With `keepsFilm` a film that the core lets play on stays, alone of them.
+    func revokeJellyfinStreams(keepsFilm: Bool = false, onStop: () -> Void) -> PlaylistState? {
         let cached = panel.list.rows.contains { $0.source.isJellyfinStream }
         let live = currentPlaylist ?? PlaylistState()
-        let indices = live.items.indices.filter { live.items[$0].source.isJellyfinStream }
+        let kept = live.currentIndex.flatMap { index in
+            keepsFilm && live.items.indices.contains(index) && live.items[index].source.outlivesPolicy ? live.items[index].source : nil
+        }
+        let indices = live.items.indices.filter {
+            live.items[$0].source.isJellyfinStream && (kept == nil || $0 != live.currentIndex)
+        }
         guard cached || !indices.isEmpty else { return nil }
         if let current = live.currentIndex, indices.contains(current) {
             // A playing item cannot be removed. Stop its revoked reader.
@@ -183,9 +189,9 @@ final class UpNextController: NSObject {
         shownPlaylist = PlaylistState()
         shownTitle = nil
         guard let updated = currentPlaylist,
-              !updated.items.contains(where: { $0.source.isJellyfinStream }),
+              !updated.items.contains(where: { $0.source.isJellyfinStream && $0.source != kept }),
               case .queueView(let view)? = query?(.queueView),
-              !view.rows.contains(where: { $0.source.isJellyfinStream }) else {
+              !view.rows.contains(where: { $0.source.isJellyfinStream && $0.source != kept }) else {
             panel.show(UpNextList())
             return shownPlaylist
         }

@@ -68,6 +68,30 @@ public sealed class JellyfinShelfTests : IDisposable
         Assert.All(_drawn, drawn => Assert.True(drawn.Shown));
     });
 
+    /// <summary>The server stays away while the private session begins and ends, and comes back later (#1673).</summary>
+    [Fact]
+    public Task The_row_says_what_is_wrong_and_not_that_a_private_session_is_on() => Ui.RunAsync(async () =>
+    {
+        await OpenAsync();
+        Assert.Equal(["a", "b"], Ids);
+        var works = Core["visibility"];
+        Core["visibility"] = _ => Error("Unreachable.");
+        foreach (bool on in new[] { true, false })
+        {
+            _app.Private = on;
+            _shelf.PrivateChanged();
+            await Assert.ThrowsAsync<JellyfinException>(_app.Service.PrivateChangedAsync);
+            await SettleAsync();
+            Assert.Empty(Ids);
+        }
+        Assert.Equal("Unreachable.", _shelf.Message);
+
+        Core["visibility"] = works;
+        await OpenAsync();
+        await SettleAsync();
+        Assert.Equal(["a", "b"], Ids);
+    });
+
     /// <summary>As when the server is so quick that the account is there before the first wait: its films are what the
     /// tests here wait for, and not the load that only restored it.</summary>
     [Fact]

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use okp_core::ok_player_uri::{
     self, Action, FsKind, FsProbe, LaunchShape, ParsedTarget, PathFlavor, Plan, PlaybackSummary,
-    QueueMode, Reason, Request, StdFsProbe, Target,
+    QueueMode, Reason, Request, Target,
 };
 use serde::Deserialize;
 
@@ -520,7 +520,7 @@ fn the_real_probe_drives_the_policy_on_a_real_filesystem() {
     // SAFETY: `fifo_c` is a valid NUL-terminated path that outlives the call.
     assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
 
-    let probe = StdFsProbe::default();
+    let probe = ok_player_uri::StdFsProbe::default();
     let judge = |path: &Path| {
         let link = format!(
             "ok-player://open{}",

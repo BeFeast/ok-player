@@ -40,8 +40,12 @@ public class M3uTests
     [InlineData(@"C:\..\..\a.mkv", @"C:\a.mkv")]
     [InlineData(@"\\nas\films\lists\..\a.mkv", @"\\nas\films\a.mkv")]
     [InlineData(@"\\nas\films\..\..\a.mkv", @"\\nas\films\a.mkv")] // nothing above the share
-    // Left alone: no step, a name with dots, a device path, an address.
-    [InlineData(@"C:/v/a.mkv", @"C:/v/a.mkv")]
+    // Other programs write the other slash.
+    [InlineData(@"C:/v/a.mkv", @"C:\v\a.mkv")]
+    [InlineData(@"C:\v/a.mkv", @"C:\v\a.mkv")]
+    [InlineData(@"//nas/films/a.mkv", @"\\nas\films\a.mkv")]
+    // Left alone: a name with dots, a device path, an address.
+    [InlineData("https://host//x/a.mp4", "https://host//x/a.mp4")]
     [InlineData(@"\\nas\films\a..b\c.mkv", @"\\nas\films\a..b\c.mkv")]
     [InlineData(@"\\?\C:\v\..\a.mkv", @"\\?\C:\v\..\a.mkv")]
     [InlineData("https://host/x/../a.mp4", "https://host/x/../a.mp4")]

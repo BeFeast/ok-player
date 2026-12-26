@@ -86,6 +86,28 @@ fn a_film_the_new_policy_allows_keeps_its_place_to_the_end() {
     assert!(calls.iter().all(|call| !call.line.contains("/Sessions/")));
 }
 
+/// The hours of the account end as the new policy is there, before the film was asked for.
+#[test]
+fn a_film_under_a_new_policy_is_not_asked_for_every_second_outside_the_hours() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = opened();
+    answers.push(rows(&json!([]))); // the libraries, for the policy
+    answers.push((403, vec![], ""));
+    answers.push(rows(&json!([movie()])));
+    let (url, calls) = serve_with_headers(answers);
+    let (mut client, stream) = plays(dir.path(), &url);
+    request(&mut client, policy(dir.path(), false, false));
+    for second in 0..5 {
+        let at = 2400.0 + f64::from(second);
+        let reply = request(&mut client, observe(&stream, at, false));
+        assert_eq!(reply["error"], Failure::AccountClosed.message(), "{reply}");
+        assert_eq!(reply["watching"], true, "{reply}");
+    }
+    let stopped = request(&mut client, observe(&stream, 4800.0, true));
+    assert_eq!(stopped["saved"], true, "{stopped}");
+    assert_eq!(calls.join().unwrap().len(), 7);
+}
+
 /// The film plays with progress sharing on, the policy changes as the Mac app does it, and the
 /// film is closed at 4800. `during` runs while the server is asked for the new policy.
 fn shared_over_a_policy(

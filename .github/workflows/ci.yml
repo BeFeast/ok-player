@@ -82,6 +82,20 @@ jobs:
       - name: Test
         run: dotnet test tests/OkPlayer.IntegrationTests/OkPlayer.IntegrationTests.csproj -c Debug --logger "console;verbosity=normal"
 
+  rust-lint-windows:
+    name: Clippy of the Rust core on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy
+
+      # The required check runs Clippy on Linux, which does not see what is compiled on Windows alone.
+      - name: Clippy
+        run: cargo clippy --locked --keep-going --manifest-path rust/Cargo.toml -p okp-core -p okp-ffi --all-targets -- -D warnings
+
   powershell-lint:
     name: PowerShell lint (bootstrap + repo scripts)
     runs-on: ubuntu-latest # pwsh is preinstalled; the scripts are parsed/analyzed, not executed

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using OkPlayer.Core.Ffi;
+using OkPlayer.Core.Jellyfin;
 using OkPlayer.Core.Playlists;
 using OkPlayer.Tests.Jellyfin;
 
@@ -95,6 +96,24 @@ public sealed class QueueCaptureTests : IDisposable
 
         Assert.Equal("Night", Assert.Single(queue.Entries).Label);
         Assert.Equal(new LeftOutItem("Jellyfin title", Reason), Assert.Single(queue.LeftOut));
+    }
+
+    /// <summary>Each question may take as long as the server is given to answer.</summary>
+    [Fact]
+    public async Task A_server_that_does_not_answer_is_asked_once_for_all_titles()
+    {
+        await _app.SignInAsync();
+        _app.Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
+        await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync);
+        int before = _app.Core.Requests("visibility").Count;
+
+        var queue = await TakeAsync([new("/films/a.mkv", "a"), .. Enumerable.Range(1, 5)
+            .Select(n => new QueuedItem(FakeJellyfin.Stream.Replace("ticket", "ticket" + n), "Night " + n))]);
+
+        Assert.Equal("a", Assert.Single(queue.Entries).Label);
+        Assert.Equal(Enumerable.Range(1, 5).Select(n => new LeftOutItem("Night " + n, "Unreachable.")), queue.LeftOut);
+        Assert.Equal(before + 1, _app.Core.Requests("visibility").Count);
+        Assert.Empty(_app.Core.Requests("captureplaylist"));
     }
 
     [Fact]

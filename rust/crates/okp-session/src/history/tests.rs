@@ -1482,6 +1482,12 @@ fn history_windows_keep_the_same_prefix_and_report_missing_rows() {
             answer => panic!("unexpected history window: {answer:?}"),
         }
     };
+    // The disk is asked in the background.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while page("", 1).0[0].available.is_none() {
+        assert!(Instant::now() < deadline, "the missing file is not marked");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let (first, end) = page("", 1);
     assert!(end.is_empty());
     assert_eq!(first[0].source.location, paths[0].to_str().unwrap());
@@ -2285,9 +2291,17 @@ fn missing_files_can_be_found_or_removed_together_and_offline_ones_stay() {
             && entry.offline.is_none()
             && entry.source.location != offline
     }));
-    let all = listed(false);
-    let away = all.iter().find(|e| e.source.location == offline).unwrap();
-    assert_eq!((away.available, away.offline), (Some(false), Some(true)));
+    // Its drive has a thread of its own.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let all = listed(false);
+        let away = all.iter().find(|e| e.source.location == offline).unwrap();
+        if (away.available, away.offline) == (Some(false), Some(true)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not offline: {away:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     assert!(matches!(
         harness.act(HistoryAction::Relocate {
@@ -2349,13 +2363,13 @@ fn missing_files_can_be_found_or_removed_together_and_offline_ones_stay() {
 fn a_late_answer_from_the_disk_removes_nothing() {
     static RELEASED: AtomicBool = AtomicBool::new(false);
     static ANSWERED: AtomicBool = AtomicBool::new(false);
-    fn sleeping_disk(_: &str) -> missing::Verdict {
+    fn sleeping_disk(_: &str) -> Option<missing::Verdict> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
         ANSWERED.store(true, Ordering::Release);
-        missing::Verdict::Gone
+        Some(missing::Verdict::Gone)
     }
 
     let root = unique_temp_dir("okp-session-history-late-disk");
@@ -2382,7 +2396,7 @@ fn a_late_answer_from_the_disk_removes_nothing() {
         panic!("unexpected timeline")
     };
     let row = &sections[0].entries[0];
-    assert_eq!((row.available, row.offline), (Some(false), Some(true)));
+    assert_eq!((row.available, row.offline), (None, None));
 
     let asked = Instant::now();
     let reply = harness.act(HistoryAction::RemoveMissing {
@@ -2418,6 +2432,183 @@ fn a_late_answer_from_the_disk_removes_nothing() {
         hidden: true,
     });
     assert_eq!(harness.saved(film).map(|entry| entry.position), Some(30.0));
+}
+
+/// The drive of one film does not answer. History opens and is searched all the same, with every
+/// row as it was, and what the drive says later changes its row.
+#[test]
+fn history_does_not_wait_for_a_silent_drive() {
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    const SILENT: &str = "/okp-silent/evening.mkv";
+    fn disk(key: &str) -> Option<missing::Verdict> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while key == SILENT && !RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Some(missing::Verdict::Gone)
+    }
+
+    let root = unique_temp_dir("okp-session-history-silent-drive");
+    // Asked about after the silent one, which would hold a common thread up.
+    let near = "/private/okp-nobody/morning.mkv";
+    seed(root.path(), &[(SILENT, 30.0, 100.0), (near, 40.0, 100.0)]);
+    let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
+    history.missing = MissingFiles::with_places(disk, &["/", "/okp-silent"]);
+    let harness = Harness::with_history(history, root.path());
+    let timeline = |search: &str| HistoryQuery::Timeline {
+        search: search.to_owned(),
+        utc_offset_seconds: 0,
+        limit: 20,
+        category: None,
+        remote: Vec::new(),
+        missing: false,
+    };
+    let window = |search: &str| HistoryQuery::PageWindow {
+        search: search.to_owned(),
+        utc_offset_seconds: 0,
+        limit: 20,
+    };
+    // Whether the film can be opened and where, as far as the page says.
+    let film = |query: HistoryQuery, location: &str| {
+        let asked = Instant::now();
+        let answer = harness
+            .session
+            .query(&crate::protocol::Query::History { query });
+        assert!(asked.elapsed() < Duration::from_secs(5), "the page waited");
+        let crate::protocol::QueryResult::History {
+            result: HistoryQueryResult::Page { sections, .. },
+        } = answer
+        else {
+            panic!("unexpected page: {answer:?}")
+        };
+        let mut rows = sections.iter().flat_map(|section| &section.entries);
+        let row = rows.find(|row| row.source.location == location);
+        let row = row.unwrap_or_else(|| panic!("{location} is not listed: {sections:?}"));
+        (row.available, row.resume_from)
+    };
+    for query in [
+        timeline(""),
+        timeline("evening"),
+        window(""),
+        window("evening"),
+    ] {
+        assert_eq!(film(query, SILENT), (None, Some(30.0)));
+    }
+
+    let changes = |what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let _ = harness.session.snapshot();
+            if harness.history_events().contains(&HistoryEvent::Changed {}) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    // Another drive answers meanwhile.
+    changes("the other drive waits for the silent one");
+    for query in [timeline(""), window("")] {
+        assert_eq!(film(query.clone(), near), (Some(false), None));
+        assert_eq!(film(query, SILENT), (None, Some(30.0)));
+    }
+
+    // So soon after the last report this one waits, and nothing but the session itself brings it.
+    let (wake, woken) = std::sync::mpsc::channel();
+    harness.session.set_wakeup(Some(Box::new(move || {
+        let _ = wake.send(());
+    })));
+    harness.history_events();
+    RELEASED.store(true, Ordering::Release);
+    loop {
+        let heard = woken.recv_timeout(Duration::from_secs(10));
+        heard.expect("nobody heard what the drive has said");
+        if harness.history_events().contains(&HistoryEvent::Changed {}) {
+            break;
+        }
+    }
+    for query in [timeline(""), window("")] {
+        assert_eq!(film(query, SILENT), (Some(false), None));
+    }
+}
+
+/// A film that was gone is back, and plays or was found by the viewer. Its row says so, although its
+/// drive has not answered yet.
+#[test]
+fn a_film_that_plays_or_was_found_is_not_missing_in_history() {
+    static SILENT: AtomicBool = AtomicBool::new(false);
+    fn disk(_: &str) -> Option<missing::Verdict> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while SILENT.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Some(missing::Verdict::Gone)
+    }
+
+    let root = unique_temp_dir("okp-session-history-back");
+    let film = root.path().join("back.mkv");
+    let (film, old) = (film.to_str().unwrap(), "/Users/okp-nobody/old.mkv");
+    seed(root.path(), &[(film, 30.0, 100.0), (old, 60.0, 100.0)]);
+    let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
+    history.missing = MissingFiles::with_check(disk);
+    let harness = Harness::with_history(history, root.path());
+    // Each of the two asks the disk itself.
+    let available = |timeline: bool| {
+        let query = if timeline {
+            HistoryQuery::Timeline {
+                search: String::new(),
+                utc_offset_seconds: 0,
+                limit: 20,
+                category: None,
+                remote: Vec::new(),
+                missing: false,
+            }
+        } else {
+            HistoryQuery::PageWindow {
+                search: String::new(),
+                utc_offset_seconds: 0,
+                limit: 20,
+            }
+        };
+        match harness
+            .session
+            .query(&crate::protocol::Query::History { query })
+        {
+            crate::protocol::QueryResult::History {
+                result: HistoryQueryResult::Page { sections, .. },
+            } => {
+                let mut rows = sections.iter().flat_map(|section| &section.entries);
+                let row = rows.find(|row| row.source.location == film);
+                row.expect("the film is listed").available
+            }
+            answer => panic!("unexpected page: {answer:?}"),
+        }
+    };
+    let gone = |timeline| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while available(timeline).is_none() {
+            assert!(Instant::now() < deadline, "not marked, timeline {timeline}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        SILENT.store(true, Ordering::Release);
+    };
+    for timeline in [true, false] {
+        gone(timeline);
+        harness.open(film);
+        harness.load(100.0, Vec::new());
+        assert_eq!(available(timeline), None, "timeline {timeline}");
+        SILENT.store(false, Ordering::Release);
+    }
+    fs::write(film, b"media").unwrap();
+    gone(true);
+    let source = |path: &str| local(Path::new(path));
+    let found = harness.act(HistoryAction::Relocate {
+        source: source(old),
+        to: source(film),
+    });
+    assert_eq!(found, HistoryActionResult::Done {});
+    assert_eq!(available(true), None, "Find File");
+    SILENT.store(false, Ordering::Release);
 }
 
 fn local(path: &Path) -> MediaSource {
@@ -2851,6 +3042,8 @@ fn an_open_of_the_waiting_row_ends_the_wait() {
         ..Preferences::default()
     };
     history.record_choice(faster.clone(), now);
+    let _ = history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
+    // The second click comes before it has loaded.
     let remembered = history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
     assert!(!history.awaiting_play());
     assert_eq!(remembered, Some(faster.clone()), "it goes on as chosen");
@@ -2860,9 +3053,16 @@ fn an_open_of_the_waiting_row_ends_the_wait() {
             .playback_preferences_for_source(&film)
             .is_none()
     );
-    history.observe(loaded(), &mut queue, now);
+    // The viewer thinks again before it has loaded.
+    let slower = Preferences {
+        speed: Some(1.25),
+        ..Preferences::default()
+    };
+    history.record_choice(slower.clone(), now);
+    let applied = history.observe(loaded(), &mut queue, now).apply;
+    assert_eq!(applied, Some(slower.clone()));
     let stored = history.store().playback_preferences_for_source(&film);
-    assert_eq!(stored, Some(faster));
+    assert_eq!(stored, Some(slower));
 }
 
 /// #1655: the viewer turns a private session on and off while a row waits for Play.
@@ -2906,6 +3106,145 @@ fn what_a_private_session_chose_for_a_waiting_row_is_told_to_nobody() {
             }
             let stored = history.store().playback_preferences_for_source(&clip);
             assert_eq!(stored, of_the_viewer.filter(|_| clicked), "{chosen_before}");
+        }
+    }
+}
+
+/// The row was clicked, and a private session comes and goes before it has loaded.
+#[test]
+fn what_a_private_session_chose_for_a_clicked_row_is_not_carried_to_the_next_open() {
+    use okp_core::history::HistoryOpenIntent::{Explicit, QueueAdvance};
+    let clip = PlaylistItem::Url("https://media.example/clip.mp4".to_owned());
+    let speed = |speed: f64| Preferences {
+        speed: Some(speed),
+        ..Preferences::default()
+    };
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    let mut queue = Coalescer::new();
+    let now = Instant::now();
+    history.open_dispatched(clip.clone(), true, QueueAdvance);
+    history.defer_restored_open();
+    history.record_choice(speed(1.25), now);
+    history.open_dispatched(clip.clone(), true, Explicit);
+    for enabled in [true, false] {
+        history.act(&HistoryAction::SetPrivate { enabled }, &mut queue);
+        history.record_choice(speed(1.75), now);
+    }
+    let applied = history.open_dispatched(clip.clone(), true, Explicit);
+    assert_eq!(applied, Some(speed(1.25)));
+    let loaded = waiting_report(true, PlaybackStatus::Playing);
+    history.observe(loaded, &mut queue, now);
+    let stored = history.store().playback_preferences_for_source(&clip);
+    assert_eq!(stored, Some(speed(1.25)));
+}
+
+/// A song of an album went on in a private session. After it the viewer opens the same file from
+/// History, and goes back to the album, where it is at the place of the session.
+#[test]
+fn a_place_reached_in_private_stays_private_when_the_same_file_was_open_in_public_meanwhile() {
+    use okp_core::history::HistoryOpenIntent::Explicit;
+    let book = PlaylistItem::Local("/media/book.flac".into());
+    for private in [false, true] {
+        let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+        let mut queue = Coalescer::new();
+        let now = Instant::now();
+        let loaded = || waiting_report(true, PlaybackStatus::Playing);
+        history.open_dispatched(book.clone(), true, Explicit);
+        history.observe(loaded(), &mut queue, now);
+        if private {
+            for enabled in [true, false] {
+                history.act(&HistoryAction::SetPrivate { enabled }, &mut queue);
+            }
+        }
+        let opened = history.opened_as().unwrap();
+        history.open_dispatched(book.clone(), true, Explicit);
+        history.observe(loaded(), &mut queue, now);
+        assert!(
+            !history.store().marks(&book).private,
+            "it is open in public"
+        );
+        history.open_dispatched(book.clone(), true, Explicit);
+        history.returned_as(&opened);
+        assert_eq!(history.store().marks(&book).private, private);
+    }
+}
+
+/// Something else is refused at once, so the engine still has what waits, in the player's own pause.
+#[test]
+fn what_waits_is_held_also_behind_a_refusal() {
+    let song = PlaylistItem::Local("/media/song.flac".into());
+    let other = PlaylistItem::Local("/media/other.flac".into());
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    history.open_dispatched(song, true, HistoryOpenIntent::QueueAdvance);
+    assert!(!history.is_held());
+    history.hold_for_play();
+    history.open_dispatched(other, false, HistoryOpenIntent::Explicit);
+    assert!(history.is_held());
+    history.release_hold();
+    assert!(!history.is_held(), "the viewer has pressed Pause");
+}
+
+/// The queue is of a private session that is over, and a row of it waits.
+#[test]
+fn a_choice_in_the_queue_of_a_private_session_does_not_reach_a_public_open() {
+    use okp_core::history::HistoryOpenIntent::{Automatic, Explicit};
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    let off = Preferences {
+        subtitle_enabled: Some(false),
+        ..Preferences::default()
+    };
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    let mut queue = Coalescer::new();
+    let now = Instant::now();
+    let loaded = || waiting_report(true, PlaybackStatus::Paused);
+    history.open_dispatched(film.clone(), true, Automatic);
+    history.defer_restored_open();
+    history.record_choice(off.clone(), now);
+    history.suppress_guest_item(&film);
+    history.observe(loaded(), &mut queue, now);
+    history.record_choice(off.clone(), now);
+    // It is set aside under a film, and comes back.
+    let opened = history.opened_as().unwrap();
+    let marks = history.store().marks(&film);
+    let other = PlaylistItem::Local("/media/other.mkv".into());
+    history.open_dispatched(other, true, Explicit);
+    history.open_dispatched(film.clone(), true, Explicit);
+    history.restore_marks(&film, marks);
+    history.returned_as(&opened);
+    history.observe(loaded(), &mut queue, now);
+    history.record_choice(off, now);
+    assert_eq!(history.open_dispatched(film.clone(), true, Explicit), None);
+    history.observe(loaded(), &mut queue, now);
+    let stored = history.store().playback_preferences_for_source(&film);
+    assert_eq!(stored, None);
+}
+
+/// The viewer clears History, or removes the row, and then plays it.
+#[test]
+fn play_after_a_removal_is_a_new_choice_of_what_waited() {
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    for removed_before in [false, true] {
+        for private in [false, true] {
+            let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+            let mut queue = Coalescer::new();
+            let now = Instant::now();
+            history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
+            if private {
+                history.suppress_guest_item(&film);
+            }
+            if removed_before {
+                history.store.suppress_source(&film);
+            }
+            history.defer_restored_open();
+            let loaded = waiting_report(true, PlaybackStatus::Paused);
+            history.observe(loaded, &mut queue, now);
+            history.store.suppress_source(&film);
+            history.defer_restored_open(); // it goes on waiting
+            history.play_restored(&mut queue, now);
+            let marks = history.store().marks(&film);
+            // What is played in private says nothing about what the viewer removed.
+            let removed = removed_before || private;
+            assert_eq!((marks.removed, marks.private), (removed, private));
         }
     }
 }

@@ -9,7 +9,6 @@ extension PlayerApp {
     @objc func application(_ application: NSApplication, open urls: [URL]) {
         if !urls.isEmpty {
             receivedOpenEvent = true
-            cancelPendingQueueRestore()
         }
         if verification?.scenarioID == "open-files-folders" {
             print("OKP_VERIFY received native Open Documents with \(urls.count) URL(s)")
@@ -33,19 +32,12 @@ extension PlayerApp {
     }
 
     /// Open `urls` through the router and show the outcome; returns whether
-    /// anything was opened (or held for the launch).
+    /// anything was opened (or held for the launch). A choice that opens nothing says nothing to
+    /// the session, so the queue of the last launch goes on waiting for its disk. An open that
+    /// plays something replaces that queue there.
     @discardableResult
     func open(_ urls: [URL]) -> Bool {
-        if !urls.isEmpty { cancelPendingQueueRestore() }
-        return showOpenOutcome(openRouter.open(urls))
-    }
-
-    /// Cancel before planning. A late event can take time to validate or
-    /// yield no playable file and send no open command at all.
-    func cancelPendingQueueRestore() {
-        guard queueRestorePending else { return }
-        queueRestorePending = false
-        _ = openRouter.session?.dispatch(.discardQueueResume)
+        showOpenOutcome(openRouter.open(urls))
     }
 
     /// File > Open: several media, subtitle or playlist files.
@@ -193,8 +185,8 @@ extension PlayerApp {
             } else {
                 open([URL(fileURLWithPath: path)])
             }
-        } else if normalProfile, case .applied = lifecycle.dispatch(.restoreQueue) {
-            queueRestorePending = true
+        } else if normalProfile {
+            _ = lifecycle.dispatch(.restoreQueue)
         }
     }
 

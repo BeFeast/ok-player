@@ -221,7 +221,7 @@ final class HistoryIntegration: NSObject {
     }
 
     private func confirmMoveToTrash(entry: HistoryEntry, confirmed: @escaping () -> Void) {
-        let filename = URL(fileURLWithPath: entry.source.location).lastPathComponent
+        let filename = (entry.source.location as NSString).lastPathComponent
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Move “\(filename)” to Trash?"
@@ -255,7 +255,7 @@ final class HistoryIntegration: NSObject {
     /// The Find panel opens in the closest folder that is still there. A network disk
     /// can take its time to tell, so the window does not wait for it.
     private func chooseFile(for entry: HistoryEntry, chosen: @escaping (URL) -> Void) {
-        let old = URL(fileURLWithPath: entry.source.location)
+        let old = URL(fileURLWithPath: entry.source.location, isDirectory: false)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var folder = old.deletingLastPathComponent()
             while folder.path != "/" && !FileManager.default.fileExists(atPath: folder.path) {

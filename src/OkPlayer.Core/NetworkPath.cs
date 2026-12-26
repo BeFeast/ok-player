@@ -29,7 +29,8 @@ public static class NetworkPath
         // Peel the extended-length / device prefix (\\?\ or \\.\) first, so an extended-length UNC path
         // (\\?\UNC\server\share — network) is told apart from an extended-length LOCAL path (\\?\C:\dir\file —
         // a drive, NOT network). A bare "\\" check alone misclassifies \\?\C:\… as a share.
-        string p = path;
+        // Windows takes either slash: //server/share is a share as well.
+        string p = path.Length > 1 && path[0] is '\\' or '/' && path[1] is '\\' or '/' ? path.Replace('/', '\\') : path;
         if (p.StartsWith(@"\\?\", StringComparison.Ordinal) || p.StartsWith(@"\\.\", StringComparison.Ordinal))
         {
             p = p[4..];

@@ -11,6 +11,8 @@ fn session_at(root: &Path) -> (Session, Arc<FakeState>) {
         SessionHistory::open(&root.join("data")),
         Some(SettingsStore::open_at(root.join("settings.json"))),
     );
+    let answer = session.set_quit_answer_timeout(WAIT_LIMIT);
+    assert_eq!(answer, QUIT_SAVE_TIMEOUT / 2);
     // These tests check what a quit saves, not how fast the disk syncs it. They
     // lift the bound, so make sure that an application session starts with it.
     let bound = session.set_quit_save_timeout(WAIT_LIMIT);
@@ -30,6 +32,16 @@ fn fixture(root: &Path) -> ResumeQueue {
         index: 2,
         position: 77.0,
         playback: None,
+    }
+}
+
+/// An open of one file adds the others of its folder, whenever they have been read. A test that is
+/// about the open alone leaves only that file there.
+fn leave_only(queue: &ResumeQueue, index: usize) {
+    for (at, entry) in queue.entries.iter().enumerate() {
+        if at != index {
+            fs::remove_file(entry.local_path().unwrap()).unwrap();
+        }
     }
 }
 
@@ -421,6 +433,46 @@ fn relaunch_a_queue_whose_disk_has_not_answered_stays_for_the_next_launch() {
     }
 }
 
+/// #1670: the drive is still silent, and the viewer chooses something in the app. The shell says
+/// nothing of a file that opens nothing.
+#[test]
+fn relaunch_a_queue_whose_disk_has_not_answered_is_lost_only_to_what_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let film = dir.path().join("chosen.mkv");
+    fs::write(&film, b"media").unwrap();
+    let film = MediaSource::from_item(&PlaylistItem::Local(film));
+    let subtitle = Command::AddSubtitle {
+        path: "/m/film.srt".to_owned(),
+    };
+    let open = Command::Playlist {
+        action: PlaylistAction::Open {
+            sources: vec![film],
+            subtitles: Vec::new(),
+        },
+    };
+    for (command, stays) in [(subtitle, true), (open, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = fixture(dir.path());
+        queue_resume::save(dir.path(), &queue).unwrap();
+        let (session, _) = session_at(dir.path());
+        let (unshown, _) = queue_resume::claim(dir.path()).unwrap().unwrap();
+        let read = lock(&session.shared.state)
+            .relaunch
+            .start_silent_read(unshown);
+        session.query(&Query::OpenPaths {
+            paths: vec!["/m/report.pdf".to_owned()],
+            folders: Vec::new(),
+        });
+        session.dispatch(&command);
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop((read, session));
+        let saved = queue_resume::take(dir.path()).unwrap();
+        assert_eq!(saved == Some(queue), stays, "{command:?}: {saved:?}");
+    }
+}
+
 #[test]
 fn relaunch_a_queue_that_nobody_has_seen_outlives_a_quit_after_a_private_session() {
     // Also one whose disk has failed, which the worker does not tell.
@@ -682,6 +734,275 @@ fn relaunch_replacement_commits_only_if_still_current() {
             let saved = saved.unwrap();
             assert_eq!((saved.index, saved.position), (2, 77.0));
         }
+    }
+}
+
+/// The rows, the current one and where it starts, without the modes of Up Next.
+fn place(queue: Option<ResumeQueue>) -> Option<(Vec<queue_resume::Entry>, usize, f64)> {
+    queue.map(|queue| (queue.entries, queue.index, queue.position))
+}
+
+/// #1678: the disk of what plays says nothing, and the document is still written in time.
+#[test]
+fn relaunch_a_disk_that_does_not_answer_at_the_quit_costs_no_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    // The document has all the time of a busy host, and the disk is not waited for that long.
+    let answer = session.set_quit_answer_timeout(Duration::from_millis(500));
+    assert_eq!(answer, WAIT_LIMIT / 2);
+    let silence = queue_resume::silent_disk::Silence::of(queue.current_path().unwrap());
+    let result = session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    assert!(
+        matches!(result, DispatchResult::Accepted { .. }),
+        "{result:?}"
+    );
+    let document = fs::read_to_string(dir.path().join("queue-resume.json")).unwrap();
+    assert!(document.contains("no_answer"), "{document}");
+    drop((silence, session));
+    assert_eq!(
+        place(queue_resume::take(dir.path()).unwrap()),
+        place(Some(queue))
+    );
+}
+
+/// #1678: a quit while the film that came back still loads cost all of Up Next.
+#[test]
+fn relaunch_a_quit_before_the_restored_film_loads_keeps_the_queue_and_its_place() {
+    for fails in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = fixture(dir.path());
+        if fails {
+            // Nothing follows that would play in its place.
+            queue.index = 5;
+        }
+        queue_resume::save(dir.path(), &queue).unwrap();
+        // And again at the next launch.
+        for _ in 0..2 {
+            let (session, engine) = session_at(dir.path());
+            session.dispatch(&Command::RestoreQueue {});
+            assert!(wait_for(|| session.snapshot().status == Status::Opening));
+            if fails {
+                engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+                assert!(wait_for(|| session.snapshot().status != Status::Opening));
+            }
+            session.dispatch(&Command::CloseForQuit {
+                queue_incomplete: false,
+            });
+            drop(session);
+            let document = dir.path().join("queue-resume.json");
+            assert!(document.exists(), "fails: {fails}");
+        }
+        assert_eq!(
+            place(queue_resume::take(dir.path()).unwrap()),
+            place(Some(queue))
+        );
+    }
+}
+
+/// #1678: Retry on the failure card opens the same row again, and its server is still silent.
+#[test]
+fn relaunch_a_quit_after_retry_of_the_restored_film_keeps_the_queue_and_its_place() {
+    let jump = |index| Command::Playlist {
+        action: PlaylistAction::Jump { index },
+    };
+    // The rows, whether the last one is the film once more, what Retry sends, and what stays.
+    for (rows, twice, retry, stays) in [
+        (6, false, Some(jump(5)), true),
+        (1, false, None, true),
+        (6, true, Some(jump(5)), true),
+        (6, true, Some(jump(0)), false), // the other row of that film
+        (6, false, Some(jump(4)), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = fixture(dir.path());
+        if rows == 1 {
+            leave_only(&queue, 0);
+        }
+        queue.entries.truncate(rows);
+        queue.index = rows - 1;
+        if twice {
+            queue.entries[0] = queue.entries[rows - 1].clone();
+        }
+        queue_resume::save(dir.path(), &queue).unwrap();
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&Command::RestoreQueue {});
+        assert!(wait_for(|| session.snapshot().status == Status::Opening));
+        engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+        assert!(wait_for(|| session.snapshot().status != Status::Opening));
+        let retry = retry.unwrap_or_else(|| Command::Open {
+            source: MediaSource::local(queue.current_path().unwrap()),
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        });
+        let result = session.dispatch(&retry);
+        assert!(
+            matches!(result, DispatchResult::Accepted { .. }),
+            "{retry:?}: {result:?}"
+        );
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        let saved = place(queue_resume::take(dir.path()).unwrap());
+        // A row that has not loaded has no place of its own, and never that of the film.
+        let left = stays.then_some(queue);
+        assert_eq!(saved, place(left), "{retry:?}");
+    }
+}
+
+/// Retry on the failure card. An open of the same file replaces all of Up Next, so a shell jumps.
+#[test]
+fn retry_of_a_local_file_keeps_up_next_only_as_a_jump() {
+    for jumps in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = fixture(dir.path());
+        let (session, engine) = session_at(dir.path());
+        open_queue(&session, &engine, &queue);
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        });
+        engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+        assert!(wait_for(|| session.snapshot().status == Status::Ended));
+        if !jumps {
+            leave_only(&queue, 3);
+        }
+        let result = session.dispatch(&if jumps {
+            Command::Playlist {
+                action: PlaylistAction::Jump { index: 3 },
+            }
+        } else {
+            Command::Open {
+                source: MediaSource::local(queue.entries[3].local_path().unwrap()),
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            }
+        });
+        assert!(matches!(result, DispatchResult::Accepted { .. }));
+        let left = playlist(&session);
+        let expected = if jumps { (6, Some(3)) } else { (1, Some(0)) };
+        assert_eq!((left.items.len(), left.current_index), expected);
+    }
+}
+
+/// #1673: the address of a Jellyfin title ends with the content policy it was given under. Up Next
+/// stops at that title and says so. It does not go on to the one behind it.
+#[test]
+fn up_next_stops_at_a_jellyfin_title_whose_address_was_withdrawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let film = MediaSource {
+        kind: SourceKind::Url,
+        location: "okpjellyfin://withdrawn/Film.mkv".into(),
+        path_bytes: None,
+    };
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    // As a row of a saved playlist once its policy is over.
+    let row = MediaSource::local(queue.entries[3].local_path().unwrap()).to_item();
+    lock(&session.shared.state)
+        .playlist
+        .authorized_row(&row, film.to_item());
+    engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+    assert!(wait_for(
+        || session.snapshot().source.as_ref() == Some(&film)
+    ));
+    engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    let left = playlist(&session);
+    assert_eq!((left.items.len(), left.current_index), (6, Some(3)));
+    assert_eq!(session.snapshot().source, Some(film));
+}
+
+/// #1678: the player is started without the drive of the last film and closed again.
+#[cfg(unix)]
+#[test]
+fn relaunch_a_launch_without_the_drive_leaves_the_queue_for_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let [drive, away] = ["drive", "away"].map(|name| dir.path().join(name));
+    fs::create_dir(&drive).unwrap();
+    let queue = fixture(&drive);
+    queue_resume::save(dir.path(), &queue).unwrap();
+    fs::rename(&drive, &away).unwrap();
+    fs::create_dir(&drive).unwrap();
+    let (session, _) = session_at(dir.path());
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
+    assert_eq!(session.snapshot().status, Status::Idle);
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    drop(session);
+    fs::remove_dir(&drive).unwrap();
+    fs::rename(&away, &drive).unwrap();
+    let (session, _) = session_at(dir.path());
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    assert_eq!(playlist(&session).items.len(), queue.entries.len());
+}
+
+/// What the viewer did meanwhile counts, not the place it was to start at.
+#[test]
+fn relaunch_a_restored_film_that_loads_is_replaced_or_forgotten_is_not_saved_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let other = MediaSource::local(queue.entries[4].local_path().unwrap());
+    let history = |action| Command::History { action };
+    let cases = [
+        vec![history(HistoryAction::Clear {})],
+        vec![history(HistoryAction::Remove {
+            source: other.clone(),
+        })],
+        vec![Command::Close {}],
+        vec![resume(false)],
+        vec![private(true)],
+        vec![private(true), private(false)],
+        vec![Command::Playlist {
+            action: PlaylistAction::OpenTitle {
+                source: other,
+                resume_from: None,
+            },
+        }],
+    ];
+    let quit = |session: Session| {
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        queue_resume::take(dir.path()).unwrap()
+    };
+    let opening = || {
+        queue_resume::save(dir.path(), &queue).unwrap();
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&Command::RestoreQueue {});
+        assert!(wait_for(|| session.snapshot().status == Status::Opening));
+        (session, engine)
+    };
+    let (session, engine) = opening();
+    engine.publish(
+        |state| {
+            state.playback.time_pos = Some(120.0);
+            state.playback.duration = Some(180.0);
+        },
+        vec![file_loaded()],
+    );
+    assert!(wait_for(|| session.snapshot().status != Status::Opening));
+    assert!(wait_for(|| session.snapshot().time_pos == Some(120.0)));
+    assert_eq!(quit(session).expect("the queue").position, 120.0);
+    for commands in cases {
+        let (session, _) = opening();
+        for command in &commands {
+            session.dispatch(command);
+        }
+        let saved = place(quit(session));
+        assert_ne!(saved, place(Some(queue.clone())), "{commands:?}");
+        // The settings are kept on disk.
+        let _ = fs::remove_file(dir.path().join("settings.json"));
     }
 }
 

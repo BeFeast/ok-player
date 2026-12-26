@@ -203,6 +203,25 @@ impl ShellHistory {
         self.history.defer_restored_open();
     }
 
+    /// As [`ShellHistory::restored_item_loads`], and the player has paused it for that. The viewer
+    /// has paused nothing.
+    pub fn holds_for_play(&mut self) {
+        self.history.hold_for_play();
+    }
+
+    /// The viewer has pressed Play or Pause, or the player has ended its own pause: from now on the
+    /// pause is the viewer's.
+    pub fn release_hold(&mut self) {
+        self.history.release_hold();
+    }
+
+    /// Whether the open media waits for Play in a pause that is the player's own. Such a pause ends
+    /// with what waits in it.
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        self.history.is_held()
+    }
+
     /// Whether the open media came back with the queue of the last start and
     /// has not been played yet.
     #[must_use]

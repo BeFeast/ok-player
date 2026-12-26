@@ -249,6 +249,7 @@ fn apply_endfile_diagnostic(
         return false;
     }
     let mut state = state.borrow_mut();
+    end_hold(&mut state);
     state.media_load_state = network_media::MediaLoadState::Failed;
     state.retry_load_source = Some(current_source);
     state.last_load_diagnostic = Some(diagnostic);
@@ -268,6 +269,17 @@ pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
 pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.borrow_mut().playlist.stop_reading();
     retire_all_but_a_read(state);
+}
+
+/// [`retire_loaded_media`] when a server or its account took the media away: a film that the viewer
+/// has chosen since, and whose disk has not answered, still opens.
+pub(crate) fn retire_but_the_file_looked_for(state: &Rc<RefCell<PlayerState>>) {
+    let looks = state.borrow().playlist.looks_for().is_some();
+    if looks {
+        retire_all_but_a_read(state);
+    } else {
+        retire_loaded_media(state);
+    }
 }
 
 /// The same when the viewer did not end it: what they have chosen meanwhile, and is still being read,
@@ -597,7 +609,7 @@ fn prepare_history_open_at(
     url_start: Option<f64>,
 ) -> Option<f64> {
     let mut state = state.borrow_mut();
-    crate::music_lane::note_external_open(&mut state, source);
+    crate::music_lane::note_external_open(&mut state);
     let start = state
         .next_launch_directives
         .as_ref()
@@ -665,7 +677,13 @@ pub(crate) fn play_chosen_media(state: &Rc<RefCell<PlayerState>>) {
 pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
     let ended = current_history_source(&state.borrow());
     let steps = state.borrow_mut().playlist.poll(ended.as_ref());
-    let mut outcome = PlaylistPoll::default();
+    let mut outcome = PlaylistPoll {
+        toast: state.borrow_mut().kept_notice.take(),
+        ..PlaylistPoll::default()
+    };
+    if state.borrow_mut().playlist.waits_for_disk(TELL_OF_DISK) {
+        outcome.toast = Some(WAITING_FOR_DISK_NOTICE);
+    }
     for step in steps {
         match step {
             Background::Open(open) => {
@@ -725,6 +743,10 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     state.url_resolver.prefetch_queue(target.as_deref());
 }
 
+/// The viewer is told after this time why the file they chose does not open.
+const TELL_OF_DISK: Duration = Duration::from_secs(1);
+pub(crate) const WAITING_FOR_DISK_NOTICE: &str = "Waiting for the disk…";
+
 /// What a [`poll_playlist`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlaylistPoll {
@@ -761,6 +783,13 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     let new_media = open.opens_new_queue();
     let replays = open.replays_current();
     let source_before = state.borrow().source_generation;
+    // What waits in the player's own pause gives way. After the viewer's step the pause ends, and what
+    // follows by itself goes on waiting in it.
+    let held = {
+        let state = state.borrow();
+        !state.lane_opening && state.history.is_held()
+    };
+    let automatic = open.is_automatic();
     let across_private = new_media && state.borrow_mut().playlist.take_open_across_private();
     // Now, and not after the load: that can put another queue in front.
     let private_queue = !new_media && state.borrow().playlist.is_private();
@@ -797,9 +826,14 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     let subtitles = open.subtitles().to_vec();
     {
         let mut state = state.borrow_mut();
+        // Of a page elsewhere only a step tells: a queue that did not open leaves the one before it.
+        let step_failed = !new_media
+            && !state.lane_opening
+            && state.source_generation != source_before
+            && crate::queue_resume::failed_in_front(&state, open.item());
         let outcome = if loaded {
             OpenOutcome::Opened
-        } else if crate::queue_resume::video_failed(&state, open.item()) {
+        } else if step_failed || crate::queue_resume::video_failed(&state, open.item()) {
             // Its card is in front, so it is the current row for Retry and the next start.
             OpenOutcome::Failed
         } else {
@@ -827,6 +861,12 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         }
         let state = &mut *state;
         forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
+    }
+    // Unless it could not be asked for at all: the engine still has the row that waits.
+    if held && !(automatic && loaded) && state.borrow().source_generation != source_before {
+        play_chosen_media(state);
+    } else if held && loaded {
+        state.borrow_mut().history.holds_for_play();
     }
     if loaded && !subtitles.is_empty() {
         load_selected_subtitles(state, subtitles);
@@ -886,6 +926,7 @@ pub(crate) fn open_from_private<T>(
 /// Retry on the failure card. The viewer repeats what they chose: what a private session chose is
 /// still private.
 pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
+    crate::queue_resume::give_up_the_file_looked_for(state); // this is the later choice
     let (source, private) = {
         let state = state.borrow();
         let private = state.remote.is_unnamed(state.source_generation);
@@ -893,17 +934,83 @@ pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
     };
     let open = || match source {
         Some(network_media::LoadFailureSource::Url(url)) => {
-            if !crate::queue_resume::retry(state, &url) {
+            if !crate::queue_resume::retry(state, &url)
+                && !retry_row(state, &PlaylistItem::Url(url.clone()))
+            {
                 load_media_url(state, url);
             }
         }
-        Some(network_media::LoadFailureSource::Local(path)) => load_media_path(state, path),
-        None => {}
+        Some(network_media::LoadFailureSource::Local(path))
+            if !retry_row(state, &PlaylistItem::Local(path.clone())) =>
+        {
+            load_media_path(state, path);
+        }
+        _ => {}
     };
     if private {
         open_from_private(state, open);
     } else {
         open();
+    }
+}
+
+/// Retry of the current row of Up Next opens it again, and the others stay. False when what failed is
+/// not that row, or is there alone: then it opens as anew, but a song of an album stays music.
+fn retry_row(state: &Rc<RefCell<PlayerState>>, failed: &PlaylistItem) -> bool {
+    let (open, place) = {
+        let mut state = state.borrow_mut();
+        state.history.save_progress(); // the viewer can have moved since the last one
+        let state = &*state;
+        let list = state.playlist.list();
+        let music = state.lanes.active() == okp_core::media_lanes::MediaLane::Music;
+        let keeps = list.len() > 1 || music && state.lanes.is_loaded();
+        let row = crate::queue_resume::current_row(state, failed).filter(|_| keeps);
+        let index = row.as_ref().and_then(|_| list.current_index());
+        let place = row
+            .filter(|_| !state.private_session && !state.opening_from_private)
+            .map_or(0.0, |row| {
+                crate::queue_resume::place_in_history(state, &row)
+            });
+        (index.and_then(|index| state.playlist.jump(index)), place)
+    };
+    let Some(open) = open else { return false };
+    {
+        let mut state = state.borrow_mut();
+        // It goes on where it broke off, and not at the time that its address names.
+        state.next_launch_directives = (place > 0.0).then(|| LaunchDirectives {
+            resume_seconds: Some(place),
+            ..LaunchDirectives::default()
+        });
+        // It is as private as it was, whatever its queue is: see `retry_failed_media`.
+        state.lane_opening = true;
+    }
+    let loaded = play_planned(state, open);
+    {
+        let mut state = state.borrow_mut();
+        state.next_launch_directives = None;
+        state.lane_opening = false;
+    }
+    if loaded {
+        play_chosen_media(state);
+        if let PlaylistItem::Url(url) = failed {
+            arm_replay_cache_candidate(state, okp_core::url_start::url_identity(url));
+        }
+    }
+    bring_player_forward_at_next_poll(state);
+    true
+}
+
+/// What the player has paused by itself, because it waits for Play, did not open. The pause ends
+/// with it: the viewer has paused nothing, and what they choose next plays.
+fn end_hold(state: &mut PlayerState) {
+    if !state.history.is_held() {
+        return;
+    }
+    state.history.release_hold();
+    if let Some(mpv) = state.mpv.as_ref()
+        && let Err(error) = mpv.set_paused(false)
+    {
+        eprintln!("Could not end the pause: {error}");
     }
 }
 
@@ -1226,6 +1333,7 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
     let private = queue_is_private(&state.borrow());
     let intent = state.borrow().history.current_intent();
     let waits = state.borrow().history.awaiting_play();
+    let held = state.borrow().history.is_held();
     let chosen = state.borrow().chosen_open_serial;
     let loaded = in_queue(state, || {
         load_media_url_source(state, &split, intent, Some(request_id), private)
@@ -1238,6 +1346,9 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
     if loaded {
         if waits {
             player.history.restored_item_loads(); // as the page did
+        }
+        if held {
+            player.history.holds_for_play();
         }
         player.pending_subtitles = subtitles;
         player.pending_launch_tracks = tracks.map(|tracks| PendingLaunchTracks {
@@ -1514,6 +1625,7 @@ fn fail_url_resolution(
     url: String,
     diagnostic: okp_core::playback_failure::PlaybackFailureDiagnostic,
 ) {
+    end_hold(&mut state.borrow_mut());
     history_open_refused(state, PlaylistItem::Url(url.clone()));
     let mut state = state.borrow_mut();
     state.pending_resume = None;
@@ -1993,6 +2105,7 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
         // The second click of two finds the page opening already.
         let opening = crate::queue_resume::page_opening(&state.borrow());
         if opening {
+            crate::queue_resume::give_up_the_file_looked_for(state);
             play_chosen_media(state); // also when it was paused meanwhile
         }
         if opening || crate::queue_resume::play_page(state, None) {
@@ -2012,7 +2125,11 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
 /// (#1031), and [`poll_playlist`] carries it out when it lands.
 pub(crate) fn advance_playlist_on_eof(state: &Rc<RefCell<PlayerState>>) -> bool {
     state.borrow_mut().playlist.end_of_file();
-    poll_playlist(state).played
+    let answer = poll_playlist(state);
+    if answer.toast.is_some() {
+        state.borrow_mut().kept_notice = answer.toast; // the next poll shows it
+    }
+    answer.played
 }
 
 /// The engine played the current item to its end. Returns whether something follows it.
@@ -2677,10 +2794,16 @@ fn history_records(state: &PlayerState, url: &str) -> bool {
     state.history.records(&PlaylistItem::Url(url.to_owned()))
 }
 
-/// Keep the picture of a page for History, at once or when it plays.
-fn store_thumbnail(state: &mut PlayerState, url: &str, thumbnail: Option<&str>, private: bool) {
+/// Keep the picture of a page for History, at once or when it plays. Returns whether it is fetched
+/// now.
+pub(crate) fn store_thumbnail(
+    state: &mut PlayerState,
+    url: &str,
+    thumbnail: Option<&str>,
+    private: bool,
+) -> bool {
     if !history_records(state, url) {
-        return;
+        return false;
     }
     let now = state
         .history
@@ -2688,9 +2811,10 @@ fn store_thumbnail(state: &mut PlayerState, url: &str, thumbnail: Option<&str>, 
     let posters = url_posters(state);
     posters.set_private(private);
     if now {
-        posters.fetch(url, thumbnail);
+        posters.fetch(url, thumbnail)
     } else {
         posters.hold(url, thumbnail);
+        false
     }
 }
 

@@ -8,6 +8,7 @@
 use super::*;
 use okp_core::media_lanes::{LaneChange, MediaLane, ParkedLane};
 use okp_core::music_library::MusicAlbum;
+use okp_session::history::OpenedAs;
 
 pub(crate) type Lanes = okp_core::media_lanes::MediaLanes<SessionPlaylist>;
 
@@ -40,7 +41,7 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
         if let Some(mpv) = state.borrow().mpv.as_ref() {
             let _ = mpv.stop();
         }
-        crate::playlist_ops::retire_loaded_media(state);
+        crate::playlist_ops::retire_but_the_file_looked_for(state);
         state.borrow_mut().lanes.set_loaded(false);
     }
     let mut state = state.borrow_mut();
@@ -113,12 +114,15 @@ pub(crate) fn withdraw_songs(state: &Rc<RefCell<PlayerState>>) {
     let ended = current_history_source(&state.borrow()).is_some_and(|item| gone(&item));
     let follows = state.borrow_mut().playlist.withdraw_matching(gone);
     if ended {
-        let paused = {
+        let (paused, held) = {
             let state = state.borrow();
             let mpv = state.mpv.as_ref();
-            mpv.is_some_and(|mpv| mpv.observed_playback_state().paused)
+            let paused = mpv.is_some_and(|mpv| mpv.observed_playback_state().paused);
+            // What waited for Play already may wait in the player's own pause.
+            let held = state.history.is_held();
+            (paused && !held, held)
         };
-        let waits = paused || follows.as_ref().is_some_and(|next| !next.plays_on);
+        let waits = paused || held || follows.as_ref().is_some_and(|next| !next.plays_on);
         if waits {
             set_paused(state, true); // ahead of the load, so that nothing of it is heard
         }
@@ -127,10 +131,15 @@ pub(crate) fn withdraw_songs(state: &Rc<RefCell<PlayerState>>) {
         if follows.is_some_and(|next| crate::playlist_ops::play_planned(state, next.open)) {
             if waits {
                 // History changes once the viewer presses Play.
-                state.borrow_mut().history.restored_item_loads();
+                let history = &mut state.borrow_mut().history;
+                if paused {
+                    history.restored_item_loads();
+                } else {
+                    history.holds_for_play();
+                }
             }
         } else {
-            if row.is_none_or(|row| !crate::queue_resume::video_failed(&state.borrow(), &row)) {
+            if row.is_none_or(|row| !crate::queue_resume::failed_in_front(&state.borrow(), &row)) {
                 if let Some(mpv) = state.borrow().mpv.as_ref() {
                     let _ = mpv.stop();
                 }
@@ -400,6 +409,7 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     let first_shown = row_is_new && state.borrow().private_session;
     let unnamed = first_shown || state.borrow().remote.parks_unnamed();
     let opened_as = state.borrow_mut().parked_opened_as.take();
+    let was_held = opened_as.as_ref().is_some_and(OpenedAs::was_held);
     let choices = std::mem::take(&mut state.borrow_mut().parked_choices);
     let outgoing = park_loaded(state);
     let Some(incoming) = state.borrow_mut().lanes.swap(outgoing) else {
@@ -442,6 +452,13 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
                 }
                 state.history.returned_as(&opened);
             }
+            // The row that was set aside is gone since. Nobody has chosen the one in its place, which
+            // comes back paused, and that pause is the viewer's or the player's as before.
+            if row_is_new && was_held {
+                state.history.holds_for_play();
+            } else if row_is_new && paused {
+                state.history.restored_item_loads();
+            }
             // The film is unnamed, but the viewer's own queue stays theirs.
             if unnamed && state.playlist.is_private() {
                 crate::playlist_ops::chosen_in_private(&mut state);
@@ -451,7 +468,9 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
             }
         }
         drop_withdrawn_album(&mut state.borrow_mut());
-        set_paused(state, paused);
+        // The row did not open, and the pause that the player had set for it ends with it.
+        let failed = was_held && !state.borrow().history.is_held();
+        set_paused(state, paused && !failed);
         log_lane(state, "swap");
         return true;
     }
@@ -504,19 +523,23 @@ pub(crate) fn toggle_music(state: &Rc<RefCell<PlayerState>>) {
     }
 }
 
-/// Previous/Next within the Music queue.
-pub(crate) fn step_music(state: &Rc<RefCell<PlayerState>>, direction: isize) -> bool {
-    if !music_is_loaded(state) {
-        return false;
+/// Previous/Next on a Music bar: a step within the loaded album, or a parked album comes back. A
+/// step that does not open is no reason to pause.
+pub(crate) fn step_music(state: &Rc<RefCell<PlayerState>>, direction: isize) {
+    if music_is_loaded(state) {
+        crate::playlist_ops::navigate_playlist(state, direction);
+    } else {
+        toggle_music(state);
     }
-    crate::playlist_ops::navigate_playlist(state, direction)
 }
 
-pub(crate) fn jump_music(state: &Rc<RefCell<PlayerState>>, index: usize) -> bool {
-    if !music_is_loaded(state) {
-        return false;
+/// A click on a row of the Music queue, as [`step_music`].
+pub(crate) fn jump_music(state: &Rc<RefCell<PlayerState>>, index: usize) {
+    if music_is_loaded(state) {
+        crate::playlist_ops::jump_playlist_index(state, index);
+    } else {
+        toggle_music(state);
     }
-    crate::playlist_ops::jump_playlist_index(state, index)
 }
 
 pub(crate) fn music_is_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
@@ -528,9 +551,10 @@ pub(crate) fn music_is_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
 
 /// A History, Home or Open File open is about to replace what plays. When it replaces an
 /// album with something outside the album's queue, the album is parked first so the return
-/// pill can bring it back. Steps within the loaded queue (Next, EOF advance) are not lane
-/// changes.
-pub(crate) fn note_external_open(state: &mut PlayerState, source: &PlaylistItem) {
+/// pill can bring it back, also when the queue holds the same address. Steps within the loaded
+/// queue (Next, EOF advance, Retry, the first video of a playlist page) are not lane changes, and
+/// they say so: see `queue_step`.
+pub(crate) fn note_external_open(state: &mut PlayerState) {
     if state.lane_opening {
         return;
     }
@@ -538,7 +562,7 @@ pub(crate) fn note_external_open(state: &mut PlayerState, source: &PlaylistItem)
         return;
     }
     let loaded = state.lanes.is_loaded();
-    if loaded && (state.queue_step || state.playlist.list().items().contains(source)) {
+    if loaded && state.queue_step {
         return;
     }
     let outgoing = if loaded { snapshot_loaded(state) } else { None };
@@ -825,8 +849,7 @@ mod tests {
     #[test]
     fn local_album_appends_to_music_while_a_video_is_in_front() {
         let (dir, mut state, items) = state_with_album(&["A.wav", "B.wav"]);
-        let film = PlaylistItem::Local(dir.path().join("Film.mp4"));
-        note_external_open(&mut state, &film);
+        note_external_open(&mut state);
         let state = Rc::new(RefCell::new(state));
         let extra = PlaylistItem::Local(dir.path().join("C.wav"));
         assert!(matches!(
@@ -842,9 +865,8 @@ mod tests {
 
     #[test]
     fn an_album_that_waited_through_a_private_session_does_not_come_back() {
-        let (dir, mut state, _items) = state_with_album(&["A.wav", "B.wav"]);
-        let film = PlaylistItem::Local(dir.path().join("Film.mp4"));
-        note_external_open(&mut state, &film);
+        let (_dir, mut state, _items) = state_with_album(&["A.wav", "B.wav"]);
+        note_external_open(&mut state);
         let comes_back = |state: &PlayerState| {
             let parked = state.lanes.parked().expect("the album is parked");
             parked.queue.for_next_start().is_some()
@@ -918,10 +940,9 @@ mod tests {
 
     #[test]
     fn opening_a_film_from_history_parks_the_playing_album_with_its_queue() {
-        let (dir, mut state, items) =
+        let (_dir, mut state, items) =
             state_with_album(&["01 - Crystal Ann.wav", "02 - Alison Hell.wav"]);
-        let film = PlaylistItem::Local(dir.path().join("Interstellar.mp4"));
-        note_external_open(&mut state, &film);
+        note_external_open(&mut state);
         assert_eq!(state.lanes.active(), MediaLane::Video);
         let parked = state.lanes.parked().expect("album parked");
         assert_eq!(parked.lane, MediaLane::Music);
@@ -939,8 +960,7 @@ mod tests {
         let (_dir, mut state, _items) =
             state_with_album(&["01 - Crystal Ann.wav", "02 - Alison Hell.wav"]);
         state.lanes.set_loaded(false);
-        let yt = PlaylistItem::Url("https://www.youtube.com/watch?v=a2K-AHeZ3o0".to_owned());
-        note_external_open(&mut state, &yt);
+        note_external_open(&mut state);
         assert_eq!(state.lanes.active(), MediaLane::Video);
         assert!(state.lanes.parked().is_none());
     }
@@ -949,20 +969,18 @@ mod tests {
     fn next_track_within_the_album_is_not_a_lane_change() {
         let (_dir, mut state, items) =
             state_with_album(&["01 - A.wav", "02 - B.wav", "03 - C.wav"]);
-        note_external_open(&mut state, &items[2]);
+        state.queue_step = true;
+        note_external_open(&mut state);
         assert_eq!(state.lanes.active(), MediaLane::Music);
         assert!(state.lanes.parked().is_none());
-        assert_eq!(state.playlist.list().len(), 3);
+        assert_eq!(state.playlist.list().items(), items);
     }
 
     #[test]
     fn a_lane_change_in_progress_is_not_an_outside_open() {
-        let (dir, mut state, _items) = state_with_album(&["01 - A.wav", "02 - B.wav"]);
+        let (_dir, mut state, _items) = state_with_album(&["01 - A.wav", "02 - B.wav"]);
         state.lane_opening = true;
-        note_external_open(
-            &mut state,
-            &PlaylistItem::Local(dir.path().join("film.mkv")),
-        );
+        note_external_open(&mut state);
         assert_eq!(state.lanes.active(), MediaLane::Music);
         assert!(state.lanes.parked().is_none());
     }

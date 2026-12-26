@@ -57,7 +57,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let openRouter = OpenRouter()
     var receivedOpenEvent = false
     var usesQueueResume = false
-    var queueRestorePending = false
     /// Arrival-ordered `ok-player://` Launch Services and companion CLI handoff router.
     let handoffRouter = HandoffRouter()
     /// Validated Finder reveal helper (`File > Open File Location` and History reveal).
@@ -151,7 +150,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
         receivedOpenEvent = true
-        cancelPendingQueueRestore()
         guard let raw = event.paramDescriptor(forKeyword: AppleEventCodes.directObject)?.stringValue else { return }
         if HandoffRouter.isOkPlayerURI(raw) {
             _ = handoffRouter.handleLink(raw, origin: .launchServices)
@@ -712,14 +710,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         play(MediaSource(kind: .local, location: path))
     }
 
-    private func retryPlayback(_ source: MediaSource) {
+    func retryPlayback(_ source: MediaSource) {
         // Sign-in can outlive the failure card and the queue it belonged to.
         guard let client, case .failed(let card)? = statusLayer.query?(), card.source == source else { return }
-        guard source.kind == .url, case .playlist(let queue)? = client.query(.playlist) else {
+        // An open would replace all of Up Next with this one.
+        guard case .playlist(let queue)? = client.query(.playlist), let jump = queue.retry(source) else {
             play(source)
             return
         }
-        let result = client.dispatch(queue.retryURL(source))
+        let result = client.dispatch(jump)
         statusLayer.opened(result)
         if case .rejected = result { return }
         showOpening(OpenNotice.displayName(for: source))
@@ -923,11 +922,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             startPhoneChoice()
             remote.setPrivateSession(client.store.privateSession)
             remote.sessionChanged(batch)
-        }
-        // The queue is back also when its YouTube video waits for Play. The session drops it when something else
-        // opens, and keeps it when the viewer opens that very video.
-        if client.store.snapshot.source != nil || client.store.privateSession || client.store.playlist.currentIndex != nil {
-            queueRestorePending = false
         }
         jellyfinLibrary.musicSession.primaryChanged(client.store.snapshot)
         if jellyfinLibrary.musicTrack != nil, client.store.snapshot.status == .playing,

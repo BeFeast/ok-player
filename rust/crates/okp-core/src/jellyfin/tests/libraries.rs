@@ -1456,3 +1456,63 @@ fn a_refusal_is_of_the_library_only_when_the_account_is_let_in() {
         calls.join().unwrap();
     }
 }
+
+/// The first library of shows has answered, and the second one hangs, as during a scan.
+#[test]
+fn a_library_that_hangs_leaves_what_was_found_in_the_one_before() {
+    // The first one has as little time as the second. On a busy host it may need more, so it is
+    // tried with more until it was in time. What was found and then dropped never comes.
+    let found = [1, 2, 4, 8, 16].into_iter().any(|patience| {
+        let found = shows_beside_a_library_that_hangs(std::time::Duration::from_secs(patience));
+        assert!(found <= 1);
+        found == 1
+    });
+    assert!(found);
+}
+
+fn shows_beside_a_library_that_hangs(patience: std::time::Duration) -> usize {
+    let login_reply = json!({"User":{"Name":"Ada","Id":Uuid::from_u128(21)},
+        "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"});
+    let shows = || page(vec![child(2, 7, "Space", "Series")]);
+    let with_kind = |(status, body): (u16, Vec<u8>)| (status, body, "");
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hangs = format!("parentId={:032x}", 3);
+    let replies = vec![
+        body(&login_reply.to_string()),
+        page(vec![
+            root(2, "Series", "tvshows"),
+            root(3, "More", "tvshows"),
+        ]),
+        shows(),
+        shows(), // too late
+    ];
+    let (address, calls) = serve_with_hook(
+        replies.into_iter().map(with_kind).collect(),
+        move |request| {
+            if request.line.contains(&hangs) {
+                let _ = released.recv();
+            }
+        },
+    );
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    // Without a private library, so that nobody asks where a title is from.
+    let policy = json!({"action":"visibility","libraries":true,"show_adult":false,
+        "private_libraries":[]});
+    assert!(request(&mut client, policy)["error"].is_null());
+    let Session::Ready(server) = &mut client.session else {
+        panic!("not signed in");
+    };
+    Arc::get_mut(server).unwrap().patience = patience;
+    let found = in_turn(std::time::Duration::from_secs(3600), || {
+        let shows = client.remote_search_shows("space").ok().unwrap();
+        assert!(turn_is_over(), "nothing else is asked");
+        shows
+    });
+    assert_eq!(found.missing, Some(Failure::Unavailable.message()));
+    drop(release);
+    if !found.found.is_empty() {
+        let _ = calls.join(); // its last answer finds nobody
+    }
+    found.found.len()
+}

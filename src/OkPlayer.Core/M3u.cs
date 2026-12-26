@@ -21,8 +21,8 @@ public static class M3u
     }
 
     /// <summary>Parse `.m3u` text into ordered entry paths. Relative entries resolve against
-    /// <paramref name="baseDir"/> (the playlist file's folder); absolute paths lose their <c>..</c> steps too, so a file has the
-    /// same path as when it is opened by itself. URLs pass through.</summary>
+    /// <paramref name="baseDir"/> (the playlist file's folder); absolute paths are written plainly too, without <c>..</c> and with
+    /// <c>\</c>, so a file has the same path as when it is opened by itself. URLs pass through.</summary>
     public static List<string> Parse(string text, string? baseDir)
     {
         var result = new List<string>();

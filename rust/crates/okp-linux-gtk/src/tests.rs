@@ -1952,10 +1952,7 @@ fn mpris_sidecar_art_prefers_same_named_image() {
     write_png_header(&same_named);
 
     assert_eq!(mpris_sidecar_art_path(&media), Some(same_named.clone()));
-    assert_eq!(
-        mpris_sidecar_art_url(&media),
-        Some(local_file_uri(&same_named))
-    );
+    assert_eq!(find_local_art(&media), Some(local_file_uri(&same_named)));
 
     root.close().expect("test folder should be removed");
 }
@@ -1983,38 +1980,10 @@ fn mpris_local_art_prefers_sidecar_before_embedded_art() {
     let media = root.path().join("Song.flac");
     let sidecar = root.path().join("Song.jpg");
     fs::write(&media, b"not a real flac").expect("test media should be written");
+    assert_eq!(find_local_art(&media), None);
+
     write_jpeg_header(&sidecar);
-
-    assert_eq!(mpris_local_art_url(&media), Some(local_file_uri(&sidecar)));
-
-    let key = mpris_embedded_art_cache_key(&media).expect("media key should be available");
-    let cache = MPRIS_EMBEDDED_ART_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    assert!(
-        !cache
-            .lock()
-            .expect("embedded art cache should lock")
-            .contains_key(&key)
-    );
-
-    root.close().expect("test folder should be removed");
-}
-
-#[test]
-fn mpris_embedded_art_is_audio_only() {
-    let root = unique_temp_dir("okp-mpris-art-video-skip");
-    let media = root.path().join("Movie.mkv");
-    fs::write(&media, b"not a real video").expect("test media should be written");
-
-    assert_eq!(mpris_embedded_art_url(&media), None);
-    // A song has no answer at first either: its picture is still being read. A video never is.
-    let key = mpris_embedded_art_cache_key(&media).expect("media key should be available");
-    let cache = MPRIS_EMBEDDED_ART_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    assert!(
-        !cache
-            .lock()
-            .expect("embedded art cache should lock")
-            .contains_key(&key)
-    );
+    assert_eq!(find_local_art(&media), Some(local_file_uri(&sidecar)));
 
     root.close().expect("test folder should be removed");
 }
@@ -10158,6 +10127,42 @@ fn url_poster_waits_for_the_current_sources_first_presentable_frame() {
     assert!(!may_capture_url_poster(&state.borrow()));
     record_ready_url_poster(&state, Some(current));
     assert!(may_capture_url_poster(&state.borrow()));
+}
+
+/// #1655: a picture is a trace as well.
+#[test]
+fn a_page_that_waits_for_play_leaves_no_picture_before_it_plays() {
+    use okp_session::history::EngineReport;
+    let root = tempfile::tempdir().unwrap();
+    let posters = okp_session::url_poster::SessionUrlPosters::new(Some(root.path().join("p")));
+    let state = Rc::new(RefCell::new(PlayerState {
+        history: history::HistoryStore::open_test(root.path().join("history.json")),
+        url_posters: Some(posters),
+        ..PlayerState::default()
+    }));
+    let page = "https://example.com/watch/clip";
+    remember_loaded_url(&state, page.to_owned());
+    state.borrow_mut().history.restored_item_loads();
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    let picture = Some("http://127.0.0.1:9/clip.jpg"); // nobody is there
+    let stores =
+        || crate::playlist_ops::store_thumbnail(&mut state.borrow_mut(), page, picture, false);
+    let report = |loaded, status| {
+        let report = EngineReport {
+            loaded,
+            status,
+            ..EngineReport::default()
+        };
+        let _ = state.borrow_mut().history.refresh(report);
+    };
+    report(true, okp_core::player::PlaybackStatus::Paused);
+    state.borrow_mut().url_history_load_confirmed = true;
+    record_ready_url_poster(&state, Some(page));
+    assert!(!may_capture_url_poster(&state.borrow()));
+    assert!(!stores());
+    report(false, okp_core::player::PlaybackStatus::Playing);
+    assert!(may_capture_url_poster(&state.borrow()));
+    assert!(stores());
 }
 
 #[test]

@@ -11,6 +11,10 @@ namespace OkPlayer.Core.Ffi;
 /// <param name="ServerChanged">The saved address now belongs to another server.</param>
 public sealed record JellyfinReply(JsonElement Body, string? Error, bool Expired, bool ServerChanged)
 {
+    /// <summary>The number the request has to carry when it is sent, after <see cref="JellyfinClient.Ahead"/>.</summary>
+    public ulong? Ask =>
+        Body.ValueKind == JsonValueKind.Object && Body.TryGetProperty("ask", out var ask) ? ask.GetUInt64() : null;
+
     /// <summary>Names no value, so a stray log line cannot leak one.</summary>
     public override string ToString() => $"{nameof(JellyfinReply)} {{ Failed = {Error is not null}, Expired = {Expired} }}";
 }
@@ -49,12 +53,32 @@ public sealed class JellyfinClient : IDisposable
                 using var reply = NativeMethods.okp_jellyfin_request(_handle, json);
                 text = reply.Read();
             }
-            var body = CoreJson.Decode(text, JellyfinJson.Default.JsonElement);
-            if (body.ValueKind != JsonValueKind.Object)
-                throw CoreJson.Unreadable();
-            var failure = CoreJson.Decode(body, JellyfinJson.Default.JellyfinFailure);
-            return new JellyfinReply(body, failure.Error, failure.Expired, failure.ServerChanged);
+            return Reply(text);
         }
+    }
+
+    /// <summary>Every request comes here first, one after another in the order they are made. The core writes the place in a
+    /// film now, whatever the request that runs waits for. It waits for the disk, so stay off the UI thread.</summary>
+    /// <returns>Null: <see cref="Request"/> takes it unchanged. With <see cref="JellyfinReply.Ask"/>, it takes it with that
+    /// number. Otherwise this is the answer and nothing is left to request.</returns>
+    /// <exception cref="OkpCoreException">The core gave no readable reply.</exception>
+    public unsafe JellyfinReply? Ahead(string request)
+    {
+        fixed (byte* json = Utf8Text.Encode(request, nameof(request)))
+        {
+            // Not under the lock of Request, which is held while the server is asked.
+            using var reply = NativeMethods.okp_jellyfin_ahead(_handle, json);
+            return reply.IsInvalid ? null : Reply(reply.Read());
+        }
+    }
+
+    private static JellyfinReply Reply(string text)
+    {
+        var body = CoreJson.Decode(text, JellyfinJson.Default.JsonElement);
+        if (body.ValueKind != JsonValueKind.Object)
+            throw CoreJson.Unreadable();
+        var failure = CoreJson.Decode(body, JellyfinJson.Default.JellyfinFailure);
+        return new JellyfinReply(body, failure.Error, failure.Expired, failure.ServerChanged);
     }
 
     /// <summary>What happens to a film whose place may have to stay out of the history. It belongs to the process and

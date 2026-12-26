@@ -85,6 +85,10 @@ fn exact_local_match_reports_only_with_both_permissions_and_never_sends_paths() 
         );
         let mut observe = json!({"action":"observe","stream":finished["stream"],"position":3333,
             "duration":6000, "playing":true, "finished":false, "stopped":false});
+        // Its file is looked at before every place, and may be on a drive that is gone.
+        let first = client.places().ahead(observe.to_string().as_bytes());
+        let first = first.unwrap();
+        assert!(first["ask"].is_u64() && first["saved"].is_null(), "{first}");
         assert_eq!(request(&mut client, observe.clone())["saved"], true);
         observe["playing"] = false.into();
         observe["stopped"] = true.into();

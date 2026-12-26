@@ -657,6 +657,8 @@ pub(crate) fn connect_progress_persistence(
         let shutdown_app = close_app.clone();
         finish_after_save_shutdown(&shutdown_app, cleanup, move || {
             let shutdown_watchdog = AppShutdownWatchdog::arm();
+            // A decoder may have started another one, which would outlive the player.
+            crate::thumbnails::suspend_poster_generation();
             crate::integration::end_tools();
             if env::var_os("OKP_DEBUG_WINDOW_FIT").is_some() {
                 eprintln!("window close lifecycle: idle quit");

@@ -1140,6 +1140,8 @@ mod tests {
         assert!(refused.installed().is_none());
     }
 
+    // Its executable is a shell script, so only Unix can run the tests of it.
+    #[cfg(unix)]
     const ONEDIR: ToolSpec = ToolSpec {
         name: "yt-dlp",
         base_url: "https://releases.invalid/yt-dlp",
@@ -1152,6 +1154,7 @@ mod tests {
 
     /// A onedir release: an executable that only works beside its
     /// `_internal/` folder, as PyInstaller lays it out.
+    #[cfg(unix)]
     fn onedir_zip(version: &str) -> Vec<u8> {
         let mut buffer = Cursor::new(Vec::new());
         {
@@ -1170,6 +1173,7 @@ mod tests {
         buffer.into_inner()
     }
 
+    #[cfg(unix)]
     fn onedir_release(archive: &[u8]) -> FakeRelease {
         FakeRelease::new(&[
             (

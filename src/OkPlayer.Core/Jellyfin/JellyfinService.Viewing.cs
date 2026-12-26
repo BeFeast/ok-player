@@ -42,7 +42,7 @@ public sealed partial class JellyfinService
     private int _policies;          // how many were applied
     private int _openedUnder;       // of these, when the film was opened
     private int _retentionDays;
-    private Task _saving = Task.CompletedTask;
+    private volatile Task[] _saving = [];
 
     /// <summary><see cref="ReportingSummary"/>, <see cref="Notice"/> or the state of the switch changed.</summary>
     public event Action? ViewingChanged;
@@ -64,6 +64,7 @@ public sealed partial class JellyfinService
     /// <summary>What happens to the place in a film, for the viewer.</summary>
     public string ReportingSummary =>
         isPrivate() ? "Private Session · No history or progress is saved."
+        : AwaitsServer ? "Progress sharing waits for your Jellyfin server."
         : _viewing is not { Available: true } ? "Direct Play · Progress sharing unavailable for this profile."
         : RevokePending ? "Sharing is paused. Retry saving before quitting or sharing may resume on your next launch."
         : !_viewing.Writable ? "Could not save viewing history for this profile."
@@ -88,7 +89,7 @@ public sealed partial class JellyfinService
         string? error = null;
         try
         {
-            var reply = await ExchangeAsync(session, JellyfinRequests.Consent(enabled));
+            var reply = await ExchangeAsync(session, JellyfinRequests.Consent(enabled), saves: !enabled);
             error = reply.Error;
             state = Decode(reply, JellyfinContract.Default.JellyfinConsentReply);
         }
@@ -244,13 +245,23 @@ public sealed partial class JellyfinService
         Dispose();
     }
 
-    /// <summary>Wait for the last place, which <see cref="StopWatching"/> sends on its way, and for a sign-out. Any thread may
-    /// do so.</summary>
+    private void Keep(Task saving) => _saving = [.. _saving.Where(earlier => !earlier.IsCompleted), saving];
+
+    /// <summary>Wait for the last place, which <see cref="StopWatching"/> sends on its way, for a consent that was taken back
+    /// and for a sign-out. Any thread may do so.</summary>
     /// <returns>False when they took longer.</returns>
     public bool Saved(TimeSpan limit)
     {
-        if (Task.WhenAll(_saving, Retiring).Wait(limit))
-            return true;
+        // Not on one task that ends after all of them: that would need a thread of the pool.
+        try
+        {
+            if (Task.WaitAll([.. _saving, Retiring], limit))
+                return true;
+        }
+        catch (AggregateException)
+        {
+            return true; // it is over, and whoever asked for it is told
+        }
         log("jellyfin: closed without waiting for the server");
         return false;
     }
@@ -288,21 +299,12 @@ public sealed partial class JellyfinService
         string request = JellyfinRequests.Observe(
             sample.Stream, sample.Position, sample.Duration, sample.Playing, stopped, finished);
         // Not SendAsync: a stop is saved also when its account has been left meanwhile.
-        var sent = InTurn(session, () =>
+        var sent = InTurn(session, request, () => epoch == Volatile.Read(ref _viewingEpoch) && !isPrivate(), e =>
         {
-            if (epoch != Volatile.Read(ref _viewingEpoch) || isPrivate())
-                return null;
-            try
-            {
-                return session.Transport.Request(request);
-            }
-            catch (Exception e)
-            {
-                log($"jellyfin: the place was not saved ({e.GetType().Name})");
-                return new JellyfinReply(default, "Could not save your place in this film.", false, false);
-            }
+            log($"jellyfin: the place was not saved ({e.GetType().Name})");
+            return new JellyfinReply(default, "Could not save your place in this film.", false, false);
         });
-        _saving = _saving.IsCompleted ? sent : Task.WhenAll(_saving, sent);
+        Keep(sent);
         var reply = await sent;
 
         if (!stopped)

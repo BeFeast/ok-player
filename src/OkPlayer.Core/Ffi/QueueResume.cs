@@ -160,6 +160,16 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// is opened after the session. See <c>okp_core::queue_handoff</c>.</summary>
     internal ParkedLane? PutAway { get; private set; }
 
+    /// <summary>The viewer has changed it since the session, in the copy that plays on.</summary>
+    internal void Changed(ParkedLane putAway) => PutAway = putAway;
+
+    /// <summary>The viewer has taken what it waits at out of that copy: it does not come back.</summary>
+    internal void LetPutAwayGo()
+    {
+        (_holds, PutAway) = (false, null);
+        Ask(new LetQueueGo());
+    }
+
     /// <summary>The process started.</summary>
     /// <param name="named">Its command line named something to open, usable or not.</param>
     public void Launch(bool named, bool privateSession, bool resume)
@@ -315,12 +325,17 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     }
 
     /// <summary>The file is in the Recycle Bin. A queue that is still being read, or that waits on disk, loses only its rows.
-    /// The entry leaves History after this, and <see cref="HistoryRemoved"/> forgets no queue for it.</summary>
+    /// The entry leaves History after this, and <see cref="HistoryRemoved"/> forgets no queue for it.
+    /// <see cref="FilesLeft"/> follows.</summary>
     public void FileLeft(string path)
     {
         _left.Add(path);
         Ask(new FileLeftQueue(path));
     }
+
+    /// <summary>History has removed the entry by now, or could not. What the viewer removes from it after this counts as
+    /// ever.</summary>
+    public void FilesLeft() => _left.Clear();
 
     private void ForgetPutAway(bool fromStart)
     {
@@ -339,7 +354,6 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     public void HistoryRemoved(IReadOnlyCollection<string> paths, Playlist? queue)
     {
         bool trashed = paths.Count > 0 && paths.All(_left.Contains);
-        _left.Clear();
         if (trashed)
             return; // FileLeft has done what a file in the Recycle Bin costs
         bool held = MayHold(queue, paths);

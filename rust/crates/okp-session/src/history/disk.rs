@@ -13,7 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Called when there is something to take.
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -22,6 +22,47 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 const MOST_LINKS: usize = 40;
 /// How often a question goes on to another volume before it is asked where it is.
 const MOST_MOVES: u8 = 8;
+
+/// Where a volume is mounted, and which mount that is. A share that hung may be mounted again at
+/// the same place: that is another volume, and the old one goes on being silent.
+pub type Volume = (PathBuf, u64);
+
+/// The volume of `path`, by its names alone. Touches no disk but the table of the kernel.
+#[must_use]
+pub fn volume_of(path: &Path) -> Volume {
+    Volumes::of_this_system().volume(path)
+}
+
+/// How far apart two reports of changed answers are at least.
+const REPORT_EVERY: Duration = Duration::from_millis(300);
+
+/// Whether an answer has changed that nobody was told about. A drive that is back answers for a
+/// thousand files one by one, and a shell that hears of a change asks for all of its rows again.
+#[derive(Debug, Default)]
+pub(super) struct News(Mutex<(bool, Option<Instant>)>);
+
+impl News {
+    pub(super) fn add(&self) {
+        lock(&self.0).0 = true;
+    }
+
+    /// True when there is something to report `now`: once for all that has changed since.
+    pub(super) fn take(&self, now: Instant) -> bool {
+        let mut news = lock(&self.0);
+        let soon = news.1.is_some_and(|last| now < last + REPORT_EVERY);
+        if !news.0 || soon {
+            return false;
+        }
+        *news = (false, Some(now));
+        true
+    }
+
+    /// When the change that waits can be reported.
+    pub(super) fn due(&self) -> Option<Instant> {
+        let news = lock(&self.0);
+        news.0.then_some(news.1? + REPORT_EVERY)
+    }
+}
 
 /// `Q` is what is asked about a file and `T` the answer.
 pub struct DiskQuestions<Q, T> {
@@ -46,13 +87,15 @@ impl<Q, T> std::fmt::Debug for DiskQuestions<Q, T> {
 struct State<Q, T> {
     asked: HashMap<String, Asked<Q>>,
     /// What each volume is still to answer. It has a thread as long as it is in here.
-    queues: HashMap<PathBuf, VecDeque<Question<Q>>>,
+    queues: HashMap<Volume, VecDeque<Question<Q>>>,
     told: Vec<(String, T)>,
     count: u64,
 }
 
 struct Asked<Q> {
     number: u64,
+    /// The one that has the question.
+    volume: Volume,
     after: Option<(Option<PathBuf>, Q)>,
 }
 
@@ -70,6 +113,21 @@ impl<Q: Send + 'static, T: Send + 'static> DiskQuestions<Q, T> {
     /// `look` finds out one answer. It runs on the threads of the volumes.
     pub fn new(look: impl Fn(&Q) -> T + Send + Sync + 'static) -> Self {
         Self::with_volumes(look, Volumes::of_this_system)
+    }
+
+    /// The volumes are those mounted at `places`, whatever this system has there.
+    #[cfg(test)]
+    pub(super) fn with_places(
+        look: impl Fn(&Q) -> T + Send + Sync + 'static,
+        places: &[&str],
+    ) -> Self {
+        let place = |path: &&str| Place {
+            path: PathBuf::from(path),
+            mount: 0,
+            names: 0,
+        };
+        let volumes = Volumes(places.iter().map(place).collect());
+        Self::with_volumes(look, move || volumes.clone())
     }
 
     fn with_volumes(
@@ -105,8 +163,11 @@ impl<Q: Send + 'static, T: Send + 'static> DiskQuestions<Q, T> {
     pub fn ask(&self, questions: impl IntoIterator<Item = (String, Option<PathBuf>, Q)>) {
         let volumes = (self.shared.volumes)();
         let mut state = lock(&self.shared.state);
+        self.shared.leave_old_mounts(&mut state, &volumes);
         for (key, file, about) in questions {
-            if let Some(asked) = state.asked.get_mut(&key) {
+            if let Some(asked) = state.asked.get_mut(&key)
+                && volumes.has(&asked.volume)
+            {
                 asked.after = Some((file, about));
                 continue;
             }
@@ -161,12 +222,15 @@ impl<Q: Send + 'static, T: Send + 'static> Shared<Q, T> {
     ) {
         state.count += 1;
         let number = state.count;
+        let volume = file
+            .as_deref()
+            .map_or_else(Volume::default, |file| volumes.volume(file));
         let asked = Asked {
             number,
+            volume: volume.clone(),
             after: None,
         };
         state.asked.insert(key.clone(), asked);
-        let volume = file.as_deref().map_or_else(PathBuf::new, |f| volumes.of(f));
         let question = Question {
             key,
             number,
@@ -177,7 +241,26 @@ impl<Q: Send + 'static, T: Send + 'static> Shared<Q, T> {
         self.queue(state, volume, question);
     }
 
-    fn queue(self: &Arc<Self>, state: &mut State<Q, T>, volume: PathBuf, question: Question<Q>) {
+    /// What waits behind a mount that is gone is asked of the one in its place. The question that
+    /// the old one has not answered goes on, and is asked anew when somebody asks again.
+    fn leave_old_mounts(self: &Arc<Self>, state: &mut State<Q, T>, volumes: &Volumes) {
+        let gone = |volume: &&Volume| !volumes.has(volume);
+        let old: Vec<Volume> = state.queues.keys().filter(gone).cloned().collect();
+        for volume in old {
+            let waiting = state.queues.get_mut(&volume).map(std::mem::take);
+            for question in waiting.into_iter().flatten() {
+                let place = question.file.as_deref().map(|file| volumes.volume(file));
+                self.queue(state, place.unwrap_or_default(), question);
+            }
+        }
+    }
+
+    fn queue(self: &Arc<Self>, state: &mut State<Q, T>, volume: Volume, question: Question<Q>) {
+        if let Some(asked) = state.asked.get_mut(&question.key)
+            && asked.number == question.number
+        {
+            asked.volume.clone_from(&volume);
+        }
         if let Some(queue) = state.queues.get_mut(&volume) {
             queue.push_back(question);
             return;
@@ -196,7 +279,7 @@ impl<Q: Send + 'static, T: Send + 'static> Shared<Q, T> {
     }
 
     /// The thread of `volume`: answers what is asked of it and ends.
-    fn answer(self: &Arc<Self>, volume: &Path) {
+    fn answer(self: &Arc<Self>, volume: &Volume) {
         let volumes = (self.volumes)();
         loop {
             let mut question = {
@@ -210,10 +293,11 @@ impl<Q: Send + 'static, T: Send + 'static> Shared<Q, T> {
             };
             if question.moves < MOST_MOVES
                 && let Some(file) = &question.file
-                && let Some((other, file)) = volumes.behind_link(file, volume, read_link)
+                && let Some((other, file)) = volumes.behind_link(file, &volume.0, read_link)
             {
                 question.file = Some(file);
                 question.moves += 1;
+                let other = volumes.numbered(other);
                 self.queue(&mut lock(&self.state), other, question);
                 continue;
             }
@@ -253,6 +337,8 @@ struct Volumes(Vec<Place>);
 #[derive(Clone, Debug)]
 struct Place {
     path: PathBuf,
+    /// The number of the mount. Another one may have it once this one is gone for good.
+    mount: u64,
     /// How many names below it make a share of its own. The desktop and the automounter have the
     /// shares of different servers at one place.
     names: usize,
@@ -260,14 +346,14 @@ struct Place {
 
 #[cfg(target_os = "linux")]
 impl Place {
-    fn new(path: PathBuf, file_system: &[u8]) -> Self {
+    fn new(path: PathBuf, file_system: &[u8], mount: u64) -> Self {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let names = if name.starts_with("kio-fuse-") {
             2 // the protocol and the server
         } else {
             usize::from(name == "gvfs" || file_system == b"autofs")
         };
-        Self { path, names }
+        Self { path, mount, names }
     }
 }
 
@@ -283,8 +369,8 @@ impl Volumes {
         Self::default()
     }
 
-    /// The fifth field of a line is the place, with blanks and backslashes as octal numbers. The
-    /// kind of file system follows a dash.
+    /// The first field of a line is the number of the mount and the fifth the place, with blanks
+    /// and backslashes as octal numbers. The kind of file system follows a dash.
     #[cfg(target_os = "linux")]
     fn parse(mountinfo: &[u8]) -> Self {
         use std::os::unix::ffi::OsStringExt;
@@ -305,17 +391,38 @@ impl Volumes {
         };
         let places = mountinfo.split(|byte| *byte == b'\n').filter_map(|line| {
             let mut fields = line.split(|byte| *byte == b' ');
-            let path = plain(fields.nth(4)?);
+            let mount = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+            let path = plain(fields.nth(3)?);
             let file_system = fields.skip_while(|field| *field != b"-").nth(1);
-            Some(Place::new(path, file_system.unwrap_or_default()))
+            Some(Place::new(path, file_system.unwrap_or_default(), mount))
         });
         Self(places.collect())
     }
 
-    /// The volume of `path`, by its names alone.
-    fn of(&self, path: &Path) -> PathBuf {
+    /// The mount that `path` is on. Of several at one place the last one hides the others.
+    fn mounted(&self, path: &Path) -> Option<&Place> {
         let mounted = self.0.iter().filter(|place| path.starts_with(&place.path));
-        if let Some(place) = mounted.max_by_key(|place| place.path.components().count()) {
+        mounted.max_by_key(|place| place.path.components().count())
+    }
+
+    fn volume(&self, path: &Path) -> Volume {
+        self.numbered(self.of(path))
+    }
+
+    /// The volume at `place`, with the number that its mount has now.
+    fn numbered(&self, place: PathBuf) -> Volume {
+        let mount = self.mounted(&place).map_or(0, |place| place.mount);
+        (place, mount)
+    }
+
+    /// Whether `volume` is still the one at its place.
+    fn has(&self, volume: &Volume) -> bool {
+        self.numbered(volume.0.clone()) == *volume
+    }
+
+    /// The place of the volume of `path`, by its names alone.
+    fn of(&self, path: &Path) -> PathBuf {
+        if let Some(place) = self.mounted(path) {
             let below = path.strip_prefix(&place.path).unwrap_or(Path::new(""));
             let share: PathBuf = below.components().take(place.names).collect();
             return if place.names == 0 {
@@ -409,7 +516,7 @@ mod tests {
     const PATIENCE: Duration = Duration::from_secs(20);
 
     fn volumes(places: &[&str]) -> Volumes {
-        let place = |path: &&str| Place::new(PathBuf::from(path), b"");
+        let place = |path: &&str| Place::new(PathBuf::from(path), b"", 0);
         Volumes(places.iter().map(place).collect())
     }
 
@@ -518,6 +625,59 @@ mod tests {
     }
 
     #[test]
+    fn a_share_that_is_mounted_again_at_its_place_does_not_wait_for_the_one_that_hangs() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let mount = Arc::new(AtomicU64::new(7));
+        let now = Arc::clone(&mount);
+        let (hang, hung) = mpsc::channel::<()>();
+        let hung = Mutex::new(Some(hung));
+        let (begin, begun) = mpsc::channel();
+        let questions = DiskQuestions::with_volumes(
+            move |file: &&'static str| {
+                let _ = begin.send(*file);
+                let hung = lock(&hung).take(); // only the first question hangs
+                hung.is_some_and(|hung| {
+                    let _ = hung.recv_timeout(PATIENCE);
+                    true
+                })
+            },
+            move || {
+                let nas = Place::new("/nas".into(), b"", now.load(Ordering::SeqCst));
+                Volumes(vec![Place::new("/".into(), b"", 1), nas])
+            },
+        );
+        let ask = |file: &'static str| {
+            questions.ask([(file.to_owned(), Some(file.into()), file)]);
+        };
+        ask("/nas/film");
+        assert_eq!(begun.recv_timeout(PATIENCE), Ok("/nas/film"));
+        ask("/nas/next");
+        mount.store(9, Ordering::SeqCst);
+        // Any question finds it: what waited behind the old mount is asked of the new one.
+        ask("/a");
+        for _ in 0..2 {
+            begun.recv_timeout(PATIENCE).expect("asked of the new one");
+        }
+        ask("/nas/film");
+        assert_eq!(begun.recv_timeout(PATIENCE), Ok("/nas/film"));
+        assert!(questions.settle(PATIENCE));
+        let mut told = questions.take();
+        told.sort_unstable();
+        let new = ["/a", "/nas/film", "/nas/next"].map(|file| (file.to_owned(), false));
+        assert_eq!(told, new);
+
+        // The old one answers after all: nobody waits for that.
+        drop(hang);
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while !lock(&questions.shared.state).queues.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "its thread stays");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(questions.take(), []);
+    }
+
+    #[test]
     fn a_wait_for_all_ends_with_the_last_answer_or_at_its_limit() {
         let disk = disk();
         assert!(disk.questions.settle(Duration::ZERO), "nothing is asked");
@@ -564,6 +724,14 @@ mod tests {
         assert_eq!(of("/mnt/My Films/a.mkv"), Path::new("/mnt/My Films"));
         assert_eq!(of("/mnt/My Films 2/a.mkv"), Path::new("/"));
         assert_eq!(of("/home/user/a.mkv"), Path::new("/home"));
+        assert_eq!(
+            volumes.volume(Path::new("/home/user/a.mkv")),
+            ("/home".into(), 41)
+        );
+        assert_eq!(
+            volumes.volume(Path::new("/mnt/home-nas/a.mkv")),
+            ("/mnt/home-nas".into(), 55)
+        );
         let gvfs = Path::new("/run/user/1000/gvfs");
         assert_eq!(
             of("/run/user/1000/gvfs/smb-share:a/b.mkv"),
@@ -631,7 +799,7 @@ mod tests {
         let (release, held) = mpsc::channel::<()>();
         let held = Mutex::new(held);
         let places = [PathBuf::from("/"), home.clone(), nas];
-        let places = places.map(|path| Place::new(path, b""));
+        let places = places.map(|path| Place::new(path, b"", 0));
         let questions = DiskQuestions::with_volumes(
             move |silent: &bool| {
                 if *silent {

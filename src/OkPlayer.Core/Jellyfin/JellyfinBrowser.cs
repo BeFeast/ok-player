@@ -351,7 +351,16 @@ public sealed class JellyfinBrowser : IDisposable
         [.. shelves.Where(shelf => shelf.Entries.Count > 0).Select(shelf => new JellyfinSection(shelf.Title, shelf.Entries))];
 
     private Task FillSearchAsync(JellyfinPage page) => LoadAsync(page, async () =>
-        page.Append((await _service.SearchAsync(page.Title)).Select(JellyfinEntry.Of)));
+    {
+        if (_service.AwaitsServer)
+        {
+            await _service.AskServerAsync(); // when it answers, the pages begin at Home, and this is searched for there
+            if (Current.Kind == JellyfinPageKind.Home && !_pages.Contains(page))
+                await SearchAsync(page.Title);
+            return;
+        }
+        page.Append((await _service.SearchAsync(page.Title)).Select(JellyfinEntry.Of));
+    });
 
     /// <summary>List all rows of the page. When that fails, the page says why.</summary>
     private async Task LoadAllAsync(JellyfinPage page, Func<bool> wanted)

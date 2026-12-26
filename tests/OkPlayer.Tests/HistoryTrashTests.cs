@@ -72,7 +72,8 @@ public sealed class HistoryTrashTests : IDisposable
         },
         _ => { _steps.Add("drop"); _onDrop(); },
         _failures.Add,
-        () => { _steps.Add("wait"); return Task.CompletedTask; })
+        () => { _steps.Add("wait"); return Task.CompletedTask; },
+        () => _steps.Add("over"))
         .MoveAsync(path, () => { _steps.Add("ask"); return Task.FromResult(_answer); });
 
     private void Answers(params TrashFacts[] looks)
@@ -94,7 +95,7 @@ public sealed class HistoryTrashTests : IDisposable
         TrashOutcome outcome = await Move();
 
         Assert.Equal(new TrashOutcome(TrashEnd.Moved, Forgotten: true), outcome);
-        Assert.Equal(new[] { "ask", "recycle", "drop", "forget" }, _steps);
+        Assert.Equal(new[] { "ask", "recycle", "drop", "forget", "over" }, _steps);
         Assert.Equal(new[] { Film }, _bin.Recycled);
         Assert.Equal(new[] { Other }, new HistoryService(JsonPath).All().Select(entry => entry.Path));
         Assert.Equal("Moved to Trash and removed from history", HistoryTrash.Say(outcome, "film.mkv"));
@@ -120,7 +121,7 @@ public sealed class HistoryTrashTests : IDisposable
 
         TrashOutcome outcome = await Move();
 
-        Assert.Equal(new[] { "ask", "recycle", "close", "drop", "forget" }, _steps);
+        Assert.Equal(new[] { "ask", "recycle", "close", "drop", "forget", "over" }, _steps);
         Assert.Equal(new TrashOutcome(TrashEnd.Moved, Closed: true, Forgotten: true), outcome);
     }
 
@@ -148,7 +149,7 @@ public sealed class HistoryTrashTests : IDisposable
 
         TrashOutcome outcome = await Move();
 
-        Assert.Equal(new[] { "ask", "close", "wait", "wait", "recycle", "drop", "forget" }, _steps);
+        Assert.Equal(new[] { "ask", "close", "wait", "wait", "recycle", "drop", "forget", "over" }, _steps);
         Assert.Equal((TrashEnd.Moved, true), (outcome.End, outcome.Closed));
     }
 
@@ -161,7 +162,7 @@ public sealed class HistoryTrashTests : IDisposable
 
         TrashOutcome outcome = await Move();
 
-        Assert.Equal(new[] { "ask", "close", "recycle", "close", "drop", "forget" }, _steps);
+        Assert.Equal(new[] { "ask", "close", "recycle", "close", "drop", "forget", "over" }, _steps);
         Assert.Equal((TrashEnd.Moved, true, false), (outcome.End, outcome.Closed, _playing));
     }
 
@@ -353,6 +354,7 @@ public sealed class HistoryTrashTests : IDisposable
         Assert.Contains("is in Trash", HistoryTrash.Say(outcome, "film.mkv"));
         Assert.Equal(2, _failures.Count);
         Assert.Contains("drop", _steps);
+        Assert.Equal("over", _steps[^1]);
     }
 
     [Theory]

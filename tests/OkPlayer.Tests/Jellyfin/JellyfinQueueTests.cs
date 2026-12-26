@@ -59,6 +59,26 @@ public sealed class JellyfinQueueTests : IDisposable
         Assert.Equal(inTheSession, _history.IsFromPrivate(again));
     }
 
+    /// <summary>The server is back when the viewer goes back to the film. Its lists are gone, so the film is searched for (#1673).</summary>
+    [Fact]
+    public async Task A_film_comes_back_with_the_answer_of_a_server_that_was_away()
+    {
+        string film = await PlayedAsync();
+        var works = _app.Core["visibility"];
+        _app.Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
+        await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync);
+        Assert.Contains("Unreachable.", (await ReopenAsync(film)).Problem);
+        _app.Core["visibility"] = works;
+        var plays = _app.Core["play"];
+        _app.Core["search"] = _ => FakeJellyfin.Items(FakeJellyfin.Video("a1", "Night"));
+        _app.Core["play"] = request => _app.Core.Requests("search").Count == 0 ? FakeJellyfin.Error(JellyfinRequests.Refused) : plays(request);
+
+        var again = await ReopenAsync(film);
+
+        Assert.Null(again.Problem);
+        Assert.Equal([again.Playback!.Stream, Song], _queue.Items);
+    }
+
     /// <summary>The viewer chose it on Home while it is open.</summary>
     [Fact]
     public async Task A_title_of_a_saved_playlist_gets_a_new_location_when_the_account_lists_it()
@@ -95,9 +115,17 @@ public sealed class JellyfinQueueTests : IDisposable
     {
         string film = await PlayedAsync();
         _titles.ChooseOpening(); // nothing opens yet
+        var play = _app.Core["play"];
+        using var clicked = new ManualResetEventSlim(); // else the server can have answered before the click
+        _app.Core["play"] = request =>
+        {
+            clicked.Wait(TimeSpan.FromSeconds(30));
+            return play(request);
+        };
         var opening = ReopenAsync(film);
         if (chosen)
             _titles.ChooseOpening();
+        clicked.Set();
         var answer = await opening;
         Assert.NotNull(answer.Playback);
         Assert.Equal(chosen, answer.Chosen);

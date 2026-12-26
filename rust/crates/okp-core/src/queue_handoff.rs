@@ -56,7 +56,7 @@ use serde_json::{Value, json};
 use crate::jellyfin;
 use crate::media_lanes::MediaLane;
 use crate::playlist::{Playlist, PlaylistItem};
-use crate::queue_resume::{self, JellyfinRef, ResumeQueue, Slot, Unshown};
+use crate::queue_resume::{self, Fingerprint, JellyfinRef, ResumeQueue, Slot, Unshown};
 use crate::url_start::url_identity;
 
 /// The queue in front when the shell closes.
@@ -725,7 +725,8 @@ impl ShellQueueResume {
             .name("queue-quit".into())
             .spawn(move || {
                 if let Some(queue) = queue
-                    && let Err(error) = save(&profile, &queue, deadline, &taken_back)
+                    && let Err(error) =
+                        save(&profile, &queue, deadline, &taken_back, Fingerprint::of)
                 {
                     eprintln!("Could not keep the queue: {}", error.kind());
                 }
@@ -789,7 +790,7 @@ impl ShellQueueResume {
             let written = queue
                 .or_else(|| stays.then(on_disk).flatten())
                 .ok_or_else(|| std::io::ErrorKind::NotFound.into())
-                .and_then(|queue| save(&profile, &queue, deadline, &taken_back));
+                .and_then(|queue| save(&profile, &queue, deadline, &taken_back, Fingerprint::of));
             if written.is_err() {
                 // Rather none than one that opens with a file that is gone.
                 drop_all(queue_resume::clear(&profile));
@@ -903,9 +904,12 @@ fn save(
     queue: &ResumeQueue,
     deadline: Instant,
     taken_back: &Mutex<bool>,
+    ask: impl FnOnce(&Path) -> std::io::Result<Option<Fingerprint>> + Send + 'static,
 ) -> std::io::Result<()> {
     let slot = queue.slot();
-    let prepared = queue_resume::prepare_in(profile, slot, queue)?;
+    // Half of the time: the document has to be written after that.
+    let wait = deadline.saturating_duration_since(Instant::now()) / 2;
+    let prepared = queue_resume::prepare_with(profile, slot, queue, Some(wait), ask)?;
     let taken_back = lock(taken_back);
     if *taken_back {
         return Ok(());
@@ -1029,6 +1033,35 @@ mod tests {
         quit(&mut side, &playing);
         let (list, position) = start(dir.path()).1.unwrap();
         assert_eq!((position, list.current_index()), (5.0, Some(1)));
+    }
+
+    #[test]
+    fn a_disk_that_is_silent_at_the_quit_leaves_time_to_write_the_queue() {
+        let shelf = shelf();
+        queue_resume::clear(shelf.profile.path()).unwrap();
+        // On a busy host the write itself can take the half that is left for it. It is not given
+        // more time than a quit has, but another try: a disk that took all of it takes it each time.
+        let mut silent = Vec::new();
+        let written = (0..10).any(|_| {
+            let (ends, over) = mpsc::channel::<()>();
+            silent.push(ends);
+            let ask = move |_: &Path| {
+                let _ = over.recv();
+                Ok(None)
+            };
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let (profile, taken_back) = (shelf.profile.path(), Mutex::default());
+            match save(profile, &shelf.queue, deadline, &taken_back, ask) {
+                Ok(()) => true,
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+                    false
+                }
+            }
+        });
+        assert!(written, "written before the player ends");
+        assert_eq!(shelf.next(), ["one.mkv", "two.mkv"]);
+        drop(silent);
     }
 
     #[test]

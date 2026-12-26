@@ -88,15 +88,22 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
             copy = Playlist.Restore([.. queue.Items], queue.CurrentIndex, [.. queue.ShuffledOrder], queue.Repeat);
             copy.Origin = queue.Origin;
         }
-        return new ParkedLane(lane, Source, copy)
+        return With(copy, position);
+    }
+
+    /// <summary>The same with another queue, which has its own play modes.</summary>
+    internal ParkedLane With(Playlist queue) => With(queue, Position, queue.Repeat, queue.Shuffle);
+
+    private ParkedLane With(Playlist? other, double? position, RepeatMode? repeat = null, bool? shuffle = null) =>
+        new(lane, Source, other)
         {
             Position = position,
             Paused = Paused,
             AwaitingPlay = AwaitingPlay,
             NotOpened = NotOpened,
             Ended = Ended,
-            Repeat = Repeat,
-            Shuffle = Shuffle,
+            Repeat = repeat ?? Repeat,
+            Shuffle = shuffle ?? Shuffle,
             ByHand = ByHand,
             Title = Title,
             Withheld = Withheld,
@@ -105,7 +112,6 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
             Reached = Reached,
             Look = Look,
         };
-    }
 
     /// <summary>"Interstellar.mp4" is "Interstellar": the way back names the film, not its file.</summary>
     public static string DisplayTitle(string title)

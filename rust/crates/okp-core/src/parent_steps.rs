@@ -51,15 +51,6 @@ pub(crate) fn folder(steps: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The same file named without `..`. A path that cannot be resolved stays as it is.
-#[must_use]
-pub fn without_parent_steps(path: PathBuf) -> PathBuf {
-    let Some((steps, rest)) = split(&path) else {
-        return path;
-    };
-    folder(&steps).map_or(path, |folder| folder.join(rest))
-}
-
 /// Where `steps` lead by `ask` (see [`folder`]), which is asked once per folder and
 /// off the caller's thread. A folder that is gone, or that did not answer within
 /// `wait`, is left out.
@@ -103,8 +94,8 @@ pub(crate) fn folders(
     folders
 }
 
-/// [`without_parent_steps`] for a list of files, with a bounded wait: a path whose
-/// folder is gone or does not answer in time stays as it is.
+/// Name the same files without `..`, with a bounded wait: a path whose folder is gone or
+/// does not answer in time stays as it is.
 pub fn drop_parent_steps<'a>(paths: impl IntoIterator<Item = &'a mut PathBuf>) {
     // Windows itself reads `..` as text, and a real path there has another form.
     if !cfg!(windows) {

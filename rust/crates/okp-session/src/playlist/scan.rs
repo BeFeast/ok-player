@@ -16,6 +16,8 @@ use std::thread;
 use okp_core::playlist::PlaylistItem;
 use okp_core::{m3u, media_formats, natural_compare, parent_steps};
 
+use crate::history::media_is_there;
+
 /// The most directory entries one listing reads. A folder with more entries is
 /// left unlisted: the opened file stays alone in Up Next, and an opened folder
 /// contributes nothing.
@@ -28,6 +30,12 @@ pub trait Filesystem: Send + Sync {
     fn read_dir(&self, dir: &Path) -> io::Result<Box<dyn Iterator<Item = PathBuf> + '_>>;
     fn is_dir(&self, path: &Path) -> bool;
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
+
+    /// Whether the file `path` is there. `None` when the disk answers with an error that does not
+    /// say so.
+    fn file_is_there(&self, path: &Path) -> Option<bool> {
+        media_is_there(&PlaylistItem::Local(path.to_owned()).history_key())
+    }
 }
 
 /// The host's filesystem.
@@ -337,6 +345,25 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// Where scan threads leave their results.
 pub(crate) type Inbox = Arc<Mutex<Vec<Finished>>>;
+
+/// A file that is looked for: through what, for which job, and its path.
+pub(crate) type Check = (Arc<dyn Filesystem>, u64, PathBuf);
+
+/// Look for a file, on the thread of its volume, and report as any job does. A disk that answers
+/// with an error has not said that the file is gone: the engine finds the reason.
+pub(crate) fn check((fs, job, file): &Check, inbox: &Inbox, notify: &Notify) {
+    let resolution = if fs.file_is_there(file) == Some(false) {
+        Resolution::Nothing
+    } else {
+        Resolution::Folder(file.clone())
+    };
+    let outcome = Outcome::Resolved(resolution);
+    inbox
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(Finished { job: *job, outcome });
+    notify();
+}
 
 /// Run `job` on a new thread. A thread is never joined: one stuck in a read of
 /// a hung mount is abandoned, and whatever it reports later is ignored by id. A

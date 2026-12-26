@@ -1,5 +1,6 @@
 use super::*;
 
+mod ahead;
 mod cancellation;
 mod films;
 mod missed;
@@ -1135,6 +1136,47 @@ fn a_film_of_a_saved_row_keeps_its_place_once_it_plays() {
             .iter()
             .all(|call| !call.line.starts_with("POST /Sessions"))
     );
+}
+
+/// The hours of the account end while a saved film is paused. It plays all the same, because the
+/// server gives the bytes to anybody.
+#[test]
+fn outside_the_hours_of_the_account_the_server_is_not_asked_every_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let info: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = info["MediaSources"].clone();
+    let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows, ""),
+        (403, vec![], ""),
+        (403, vec![], ""),
+        (200, original(&["edit"]), ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+    let stream = saved_film(&mut client, &profile);
+    let rests = |client: &mut Jellyfin| {
+        let (_, at) = client.out_of_hours.as_mut().unwrap();
+        *at -= ASK_FOR_HOURS;
+    };
+    for asks_again in [false, true] {
+        if asks_again {
+            rests(&mut client);
+        }
+        for second in 0..5 {
+            let at = 600.0 + f64::from(second);
+            let reply = request(&mut client, observe(&stream, at, false));
+            assert_eq!(reply["error"], Failure::AccountClosed.message(), "{reply}");
+            assert_eq!(reply["watching"], true, "{reply}");
+        }
+    }
+    // The end of the film does not wait, and the account is let in again.
+    let stopped = request(&mut client, observe(&stream, 3000.0, true));
+    assert_eq!(stopped["saved"], true, "{stopped}");
+    assert_eq!(calls.join().unwrap().len(), 5);
 }
 
 #[test]

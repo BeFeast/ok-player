@@ -367,6 +367,11 @@ impl HistoryStore {
         self.recording_session.suppress_private(source);
     }
 
+    /// See [`HistoryRecordingSession::played_after_removal`].
+    pub(crate) fn played_after_removal(&mut self, source: &PlaylistItem) {
+        self.recording_session.played_after_removal(source);
+    }
+
     /// See [`HistoryRecordingSession::queue_reached`].
     pub(crate) fn queue_reached(&mut self, source: &PlaylistItem) {
         self.recording_session.queue_reached(source);
@@ -664,15 +669,24 @@ impl HistoryStore {
 
     /// The History page: every entry matching `query`, newest first, with media
     /// that is gone still listed and marked unavailable, so it can be removed.
-    /// At most `limit` rows when given; the flag says whether more match. Both
-    /// shells list their History page from here.
-    pub fn page_rows(&self, query: &str, limit: Option<usize>) -> (Vec<HistoryPageRow>, bool) {
+    /// At most `limit` rows when given; the flag says whether more match. `available`
+    /// tells whether the media of a key can be opened, and must not wait for a disk.
+    pub(super) fn page_rows(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        available: impl Fn(&str) -> bool,
+    ) -> (Vec<HistoryPageRow>, bool) {
         let mut items = self.search_including_missing(query);
         let has_more = limit.is_some_and(|limit| items.len() > limit);
         if let Some(limit) = limit {
             items.truncate(limit);
         }
-        let rows = items.into_iter().map(HistoryPageRow::check).collect();
+        let row = |item: HistoryItem| HistoryPageRow {
+            available: available(&item.path),
+            item,
+        };
+        let rows = items.into_iter().map(row).collect();
         (rows, has_more)
     }
 
@@ -1035,18 +1049,6 @@ pub struct HistoryPageRow {
     pub available: bool,
 }
 
-impl HistoryPageRow {
-    /// The row of `item`. Looks for its file, which can take long on a network disk: a shell
-    /// that is not answering the user yet calls it off its window thread.
-    #[must_use]
-    pub fn check(item: HistoryItem) -> Self {
-        Self {
-            available: is_history_path_listable(&item.path),
-            item,
-        }
-    }
-}
-
 /// How long the opening of the history waits for the disk to say which files are there. One that
 /// is awake answers for all of them in less; a silent one must not keep the window away.
 const FILES_WAIT: Duration = Duration::from_millis(200);
@@ -1177,7 +1179,8 @@ fn write_atomically(
     result
 }
 
-pub(super) fn is_history_path_listable(path: &str) -> bool {
+#[cfg(test)]
+fn is_history_path_listable(path: &str) -> bool {
     media_is_there(path) == Some(true)
 }
 
@@ -1910,7 +1913,7 @@ mod tests {
         // As opened from disk: which media is there is decided when the file loads.
         let history = HistoryStore::with_data(None, data, unix_now);
 
-        let (rows, has_more) = history.page_rows("", None);
+        let (rows, has_more) = history.page_rows("", None, is_history_path_listable);
         let rows: Vec<_> = rows
             .iter()
             .map(|row| (row.item.path.clone(), row.available))
@@ -1927,10 +1930,10 @@ mod tests {
         // The listings that hide missing media still do.
         assert_eq!(history.search("").len(), 2);
 
-        let (window, has_more) = history.page_rows("", Some(2));
+        let (window, has_more) = history.page_rows("", Some(2), is_history_path_listable);
         assert_eq!(window.len(), 2);
         assert!(has_more);
-        let (found, _) = history.page_rows("gone", None);
+        let (found, _) = history.page_rows("gone", None, is_history_path_listable);
         assert_eq!(found.len(), 1);
         assert!(!found[0].available);
     }
@@ -2071,7 +2074,7 @@ mod tests {
             reloaded.resume_position_for_source(&second_source),
             Some(240.0)
         );
-        let (rows, _) = reloaded.page_rows("", None);
+        let (rows, _) = reloaded.page_rows("", None, is_history_path_listable);
         let listed: Vec<_> = rows
             .iter()
             .map(|row| (row.item.source(), row.available, row.item.title.clone()))
@@ -2086,7 +2089,7 @@ mod tests {
 
         // A deleted one is listed as missing, like any local file.
         fs::remove_file(&second).expect("remove fixture");
-        let (rows, _) = reloaded.page_rows("", None);
+        let (rows, _) = reloaded.page_rows("", None, is_history_path_listable);
         let availability: Vec<_> = rows
             .iter()
             .map(|row| (row.item.source(), row.available))
@@ -2107,7 +2110,7 @@ mod tests {
         .expect("old history document");
         let old = HistoryStore::open_path(history_path);
         assert!(!old.read_failed());
-        let (rows, _) = old.page_rows("", None);
+        let (rows, _) = old.page_rows("", None, is_history_path_listable);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].item.path, lossy);
         assert!(!rows[0].available);

@@ -1,5 +1,6 @@
 //! UserData describes the latest observation per item, not a session log.
 //! Only the signed-in server may map our stored IDs back to visible titles.
+mod kept;
 mod progress;
 mod store;
 
@@ -11,7 +12,10 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::PathBuf};
 use uuid::Uuid;
 
-pub(super) use progress::{Original, Sample};
+use kept::Kept;
+pub use kept::Places;
+pub(super) use kept::{Sample, assert_free, unknown};
+pub(super) use progress::Original;
 pub(super) use store::clear_all;
 
 const PAGE: usize = 72;
@@ -29,23 +33,12 @@ pub(super) struct Config {
 
 #[derive(Default)]
 pub(super) struct Viewing {
-    pub(super) reports: ReportCancellation,
-    pending_revocations: HashSet<PathBuf>,
+    pub(super) places: Places,
     identity: Option<String>,
     import_account: Option<(Uuid, Uuid)>,
     pub(super) private: bool,
-    profile: Option<store::Profile>,
     pub(super) posters: Option<super::posters::Cache>,
     data_directory: Option<PathBuf>,
-    active: Vec<progress::Playback>,
-    /// The document the films in `active` have their places in, while a new policy is on its way.
-    held_for: Option<PathBuf>,
-    /// How often the places had been cleared when the sample in hand arrived.
-    sampled: u64,
-    /// What played while the server could not say anything about it, and since when. It was
-    /// watched, so a pause or the stop is worth another question.
-    unseen: std::collections::HashMap<String, std::time::Instant>,
-    copies: std::collections::HashMap<Uuid, progress::CopyProof>,
 }
 
 fn digest(text: &str) -> String {
@@ -88,24 +81,9 @@ impl Viewing {
         self.identity.as_deref()
     }
 
-    pub(super) fn sample_arrives(&mut self) {
-        self.sampled = self.profile.as_ref().map_or(0, store::Profile::clearings);
-    }
-
     /// The viewer cleared the places on disk since this client read them.
-    pub(super) fn forget_cleared(&mut self) {
-        if self.profile.as_mut().is_some_and(store::Profile::renew) {
-            self.start_over();
-            self.unseen.clear();
-            self.copies.clear();
-        }
-    }
-
-    /// What was watched is not followed any more. A film that is only being opened is: it
-    /// begins, without the place that was cleared.
-    fn start_over(&mut self) {
-        let read_at = self.profile.as_ref().map(store::Profile::read_at);
-        self.active.retain_mut(|open| open.starts_over(read_at));
+    pub(super) fn forget_cleared(&self) {
+        self.places.with(Kept::forget_cleared);
     }
 
     /// A new content policy is on its way, and nothing is known under it yet. A film that the
@@ -113,42 +91,61 @@ impl Viewing {
     /// policy is known to allow it ([`Self::is_unproven`]). A private session follows nothing. The
     /// address of a saved row ends with the old policy, and its film with it.
     pub(super) fn hold(&mut self, private: bool) {
-        if let Some(profile) = self.profile.take() {
-            self.held_for = Some(profile.document_path().to_owned());
-        }
-        if private {
-            self.active.clear();
-        }
         // The app stops every report with the old policy, and a film that is still followed may
         // report again under the new one. Only here, before the server is asked: what the viewer
         // cancels while the policy is on its way stays cancelled.
-        let reports = self.reports.generation();
-        self.active.retain_mut(|open| {
-            open.unproven = true;
-            open.report_generation = reports;
-            !open.saved_row
+        let reports = self.places.reports.generation();
+        self.places.with(|kept| {
+            if private {
+                kept.active.clear();
+            }
+            kept.active.retain_mut(|open| {
+                open.unproven = true;
+                open.report_generation = reports;
+                !open.saved_row
+            });
+            kept.unseen.clear();
+            kept.copies.clear();
+            if let Some(profile) = kept.profile.take() {
+                kept.held_for = Some(profile.document_path().to_owned());
+            }
         });
         self.private = private;
         self.posters = None;
         self.data_directory = None;
-        self.unseen.clear();
-        self.copies.clear();
     }
 
     /// `profile` has the places from now on. What is still followed belongs to this account in
-    /// this folder, and begins anew when the places were cleared meanwhile.
-    fn go_on(&mut self, profile: store::Profile) {
-        if self.held_for.take().as_deref() != Some(profile.document_path()) {
-            self.active.clear();
-        }
-        let read_at = profile.read_at();
-        self.active
-            .retain_mut(|open| open.read_at == read_at || open.starts_over(Some(read_at)));
-        self.profile = Some(profile);
+    /// this folder, and begins anew when the places were cleared meanwhile. Returns what the
+    /// shell is told of it.
+    fn go_on(&self, mut profile: store::Profile) -> Value {
+        self.places.with(|kept| {
+            let file = profile.document_path().to_owned();
+            // Never rearm a failed opt-out by reloading the old preference.
+            // Retry only for this same authenticated account.
+            if kept.revocations.contains(&file) && profile.consent(false).is_ok() {
+                kept.revocations.remove(&file);
+            }
+            let mut result = json!({"viewing":true, "sync":profile.sync_enabled(), "writable":profile.writable()});
+            if kept.revocations.contains(&file) {
+                result["revokePending"] = true.into();
+            }
+            if kept.held_for.take() != Some(file) {
+                kept.active.clear();
+            }
+            let read_at = profile.read_at();
+            kept.active
+                .retain_mut(|open| open.read_at == read_at || open.starts_over(Some(read_at)));
+            kept.folder = Some(profile.folder().to_owned());
+            kept.profile = Some(profile);
+            result
+        })
     }
 
     pub(super) fn playlist_profile(&self, visibility: &Visibility) -> Option<String> {
-        self.profile.as_ref()?;
+        if !self.settled() {
+            return None;
+        }
         visibility.playlist_scope(self.identity.as_deref().filter(|_| !self.private)?)
     }
 
@@ -160,11 +157,11 @@ impl Viewing {
     }
 
     pub(super) fn reset(&mut self) {
-        // Keep the worker's cancellation handle and failed opt-outs across a
-        // sign-out. Every playback grant and all viewing data are discarded.
+        // Keep the handle of the shells, with the cancellation of reports, and failed opt-outs
+        // across a sign-out. Every playback grant and all viewing data are discarded.
+        self.places.with(Kept::leave);
         *self = Self {
-            reports: self.reports.clone(),
-            pending_revocations: std::mem::take(&mut self.pending_revocations),
+            places: self.places.clone(),
             ..Self::default()
         };
     }
@@ -186,32 +183,24 @@ impl Viewing {
                 profile
                     .import_previous(server, user, || self.home_dismissals().unwrap_or_default());
             }
-            // Never rearm a failed opt-out by reloading the old preference.
-            // Retry only for this same authenticated account.
-            if self.pending_revocations.contains(profile.document_path())
-                && profile.consent(false).is_ok()
-            {
-                self.pending_revocations.remove(profile.document_path());
-            }
-            let mut result = json!({"viewing":true, "sync":profile.sync_enabled(), "writable":profile.writable()});
-            if self.pending_revocations.contains(profile.document_path()) {
-                result["revokePending"] = true.into();
-            }
             self.posters = config
                 .cache_directory
                 .and_then(|dir| super::posters::Cache::new(dir, identity));
-            self.go_on(profile);
-            return result;
+            return self.go_on(profile);
         }
-        self.active.clear();
+        self.places.with(|kept| kept.active.clear());
         json!({})
     }
 
     // Resume and Recent can arrive before History. Use the same scoped keys
     // on all three pages, including when the server has no LastPlayedDate.
     pub(super) fn identify_home_item(&self, item: &mut Value, row: &Value) {
-        if let (Some(profile), Some(id)) = (&self.profile, uuid(row, "Id")) {
-            profile.identify(item, id, uuid(row, "SeriesId"));
+        if let Some(id) = uuid(row, "Id") {
+            self.places.with(|kept| {
+                if let Some(profile) = &kept.profile {
+                    profile.identify(item, id, uuid(row, "SeriesId"));
+                }
+            });
         }
     }
 
@@ -238,12 +227,18 @@ impl Viewing {
             .then_some(history.remote_dismissals)
     }
 
+    /// The places as they are now, for a request that asks the server too.
+    fn pages(&self) -> Option<store::Pages> {
+        self.places
+            .with(|kept| kept.profile.as_ref().map(store::Profile::pages))
+    }
+
     pub(super) fn history(
         &self,
         server: &Server,
         visibility: &Visibility,
     ) -> Result<Value, Failure> {
-        let profile = self.profile.as_ref().ok_or(Failure::InvalidRequest)?;
+        let profile = self.pages().ok_or(Failure::InvalidRequest)?;
         let mut result = Vec::new();
         let mut seen = HashSet::new();
         for offset in (0..LIMIT).step_by(PAGE) {
@@ -351,60 +346,46 @@ impl Viewing {
 
     /// Whether the content policy got through and named where the places are.
     pub(super) fn settled(&self) -> bool {
-        self.profile.is_some()
+        self.places.with(|kept| kept.profile.is_some())
     }
 
     pub(super) fn writable(&self) -> bool {
-        !self.private && self.profile.as_ref().is_some_and(store::Profile::writable)
+        !self.private
+            && self
+                .places
+                .with(|kept| kept.profile.as_ref().is_some_and(store::Profile::writable))
     }
 
-    pub(super) fn configure_sync(&mut self, enabled: bool) -> Result<Value, Failure> {
-        let profile = self.profile.as_mut().ok_or(Failure::InvalidRequest)?;
-        // Consent is prospective. Revoking it also disarms all live reports.
-        if !enabled {
-            for playback in &mut self.active {
-                playback.sync = false;
-            }
-        }
-        let result = if enabled && self.pending_revocations.contains(profile.document_path()) {
-            Err(Failure::HistoryStore)
-        } else {
-            profile.consent(enabled)
-        };
-        if let Err(error) = result {
-            if !enabled {
-                self.pending_revocations
-                    .insert(profile.document_path().to_owned());
-            }
-            return Ok(json!({
-                "error":error.message(), "expired":false, "sync":false,
-                "revokePending":self.pending_revocations.contains(profile.document_path())
-            }));
-        }
-        self.pending_revocations.remove(profile.document_path());
-        Ok(json!({"sync":enabled}))
+    pub(super) fn configure_sync(
+        &mut self,
+        enabled: bool,
+        ask: Option<u64>,
+    ) -> Result<Value, Failure> {
+        self.places.with(|kept| kept.configure_sync(enabled, ask))
     }
 
     pub(super) fn clear(&mut self) -> Result<Value, Failure> {
-        let watched = self.active.iter().filter(|open| open.was_watched());
-        let watched = watched.map(progress::Playback::stream);
-        super::films::keep_out(watched.chain(self.unseen.keys().map(String::as_str)));
-        self.start_over();
-        self.unseen.clear();
-        self.copies.clear();
-        self.profile
-            .as_mut()
-            .ok_or(Failure::InvalidRequest)?
-            .clear()?;
-        Ok(json!({}))
+        self.places.with(|kept| {
+            let watched = kept.active.iter().filter(|open| open.observed_playing);
+            let watched = watched.map(|open| open.stream.as_str());
+            super::films::keep_out(watched.chain(kept.unseen.keys().map(String::as_str)));
+            kept.start_over();
+            kept.profile
+                .as_mut()
+                .ok_or(Failure::InvalidRequest)?
+                .clear()?;
+            Ok(json!({}))
+        })
     }
 
     pub(super) fn retain(&mut self, days: u16) -> Result<Value, Failure> {
-        self.profile
-            .as_mut()
-            .ok_or(Failure::InvalidRequest)?
-            .retain(days)?;
-        Ok(json!({}))
+        self.places.with(|kept| {
+            kept.profile
+                .as_mut()
+                .ok_or(Failure::InvalidRequest)?
+                .retain(days)?;
+            Ok(json!({}))
+        })
     }
 
     pub(super) fn redact(&self, reply: &mut Value) {
@@ -423,7 +404,7 @@ impl Viewing {
     }
 }
 
-impl store::Profile {
+impl store::Pages {
     fn project(&self, row: &Value, visibility: &Visibility, id: Uuid) -> Option<Value> {
         if !visibility.permits(row) {
             return None;
@@ -541,7 +522,7 @@ impl Viewing {
         id: &str,
     ) -> Result<Value, Failure> {
         let item = Uuid::parse_str(id).map_err(|_| Failure::InvalidRequest)?;
-        let profile = self.profile.as_ref().ok_or(Failure::InvalidRequest)?;
+        let profile = self.pages().ok_or(Failure::InvalidRequest)?;
         let mark = profile
             .latest(item)
             .filter(|mark| mark.finished)
@@ -603,5 +584,29 @@ impl Viewing {
         projected["nextEpisode"] = true.into();
         projected["lastPlayed"] = mark.when.into();
         Ok(json!({"items":[projected]}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The document was read for the new policy, and is not in use yet.
+    #[test]
+    fn a_consent_that_is_taken_back_beside_the_reading_of_the_document_stays_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || store::Profile::load("account", dir.path().to_owned(), 0);
+        let mut viewing = Viewing::default();
+        viewing.go_on(read());
+        assert_eq!(viewing.configure_sync(true, None).unwrap()["sync"], true);
+        viewing.hold(false);
+        let from_before = read();
+        assert!(from_before.sync_enabled());
+        let reply = viewing
+            .places
+            .ahead(br#"{"action":"consent","enabled":false}"#);
+        assert_eq!(reply, Some(json!({"sync":false})));
+        assert_eq!(viewing.go_on(from_before)["sync"], false);
+        assert!(!read().sync_enabled());
     }
 }

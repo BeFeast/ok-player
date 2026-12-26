@@ -757,6 +757,37 @@ fn without_a_sign_in_every_library_folder_is_there_and_says_what_to_do() {
     assert_eq!(unknown.code(), "not_found");
 }
 
+/// #1673: the player stays signed in while its server does not answer a new content policy.
+#[test]
+fn a_player_whose_policy_did_not_get_through_does_not_ask_for_a_sign_in() {
+    let roots = || vec![root(1, "Films", "movies")];
+    let (client, calls) = library(
+        &[],
+        roots(),
+        vec![
+            (503, Vec::new(), ""),
+            page(roots(), 1),
+            page(vec![row(1, 11, "Tide", "Movie")], 1),
+        ],
+    );
+    let (player, token) = Player::with_library(&client);
+    let policy =
+        json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]});
+    let failed = window(&mut client.lock().unwrap(), policy.clone());
+    assert!(failed["error"].is_string() && failed["expired"] == false);
+    let answer = player.get("/v1/browse?node=jellyfin.movies", &token);
+    assert_eq!((answer.status, answer.code()), (503, "unavailable".into()));
+    let message = answer.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(message, failed["error"].as_str().unwrap());
+    window(&mut client.lock().unwrap(), policy);
+    let listed = player.get("/v1/browse?node=jellyfin.movies", &token);
+    assert_eq!(titles(&listed.json()), ["Tide"]);
+    calls.join().unwrap();
+}
+
 #[test]
 fn shows_lead_through_seasons_to_an_episode_that_plays_once() {
     let mut jpeg = Vec::new();
@@ -1595,6 +1626,7 @@ fn a_library_that_fails_does_not_stop_a_search_of_the_others() {
             root(3, "More series", "tvshows"),
         ],
         vec![
+            page(vec![row(20, 22, "Arrival", "Episode")], 1), // in the window
             // Deleted.
             failed(400),
             show(),
@@ -1614,8 +1646,22 @@ fn a_library_that_fails_does_not_stop_a_search_of_the_others() {
             // The server is away: the other library is not asked.
             failed(503),
             failed(503),
+            // It is back.
+            page(vec![], 0),
+            show(),
+            page(vec![], 0),
         ],
     );
+    opens(&client, 2, 2);
+    let entry =
+        json!({"action":"enqueue","id":hex(22),"version":"first","selection":{"revision":"pin"}});
+    window(&mut client.lock().unwrap(), entry);
+    let is_queued = || {
+        let queued = json!({"action":"unqueue","id":"another"});
+        let queued = window(&mut client.lock().unwrap(), queued);
+        queued["queued"][0]["id"] == hex(22)
+    };
+    assert!(is_queued());
     let (player, token) = Player::with_library(&client);
     let search = || player.get("/v1/search?source=jellyfin&q=space", &token);
     for _ in 0..2 {
@@ -1625,16 +1671,77 @@ fn a_library_that_fails_does_not_stop_a_search_of_the_others() {
     let row = player.get("/v1/browse?node=jellyfin.continue", &token);
     assert_eq!(titles(&row.json()), ["Landing"]);
     // It failed, and was not refused: what is in it stays open.
-    assert!(
-        client
-            .lock()
-            .unwrap()
-            .remote_roots("tvshows")
-            .unwrap()
-            .len()
-            == 2
-    );
+    assert!(is_queued());
     assert_eq!(search().status, 503);
+    assert!(is_queued());
+    assert_eq!(titles(&search().json()), ["Space"]);
+    let calls = calls.join().unwrap();
+    // The two of the server that is away are the list of one library and the account.
+    let lines: Vec<_> = calls.iter().rev().take(5).map(|call| &call.line).collect();
+    assert!(
+        lines[3].contains("/Users/Me") && lines[4].contains(&hex(2)),
+        "{lines:?}"
+    );
+}
+
+/// The phone gives up after 20 s, and the window waits for the same client.
+#[test]
+fn what_a_phone_asks_of_the_library_has_one_time_limit() {
+    let (client, calls) = library(&[], vec![root(1, "Films", "movies")], vec![]);
+    let (player, _) = Player::with_library(&client);
+    let left = || Ok(crate::jellyfin::turn_left());
+    let catalogue = super::catalogue::RemoteCatalogue::new(YoutubeBrowseClient::default());
+    let left = catalogue.jellyfin(&*player.shell, |_| left()).ok().unwrap();
+    assert!(left.is_some_and(|left| left < Duration::from_secs(20)));
+    calls.join().unwrap();
+}
+
+/// The shows took all the time there was. The client is busy, and it is not waited for.
+#[test]
+fn films_that_there_was_no_time_for_are_said_to_be_missing() {
+    let (client, calls) = library(&[], vec![root(1, "Films", "movies")], vec![]);
+    let (player, _) = Player::with_library(&client);
+    let catalogue = super::catalogue::RemoteCatalogue::new(YoutubeBrowseClient::default());
+    let busy = client.lock().unwrap();
+    let films = crate::jellyfin::in_turn(Duration::ZERO, || {
+        catalogue.films(&*player.shell, "space").ok().unwrap()
+    });
+    let why = films.expect_err("nobody has looked");
+    assert!(why.starts_with("Could not reach Jellyfin"), "{why}");
+    drop(busy);
+    calls.join().unwrap();
+}
+
+/// Another request of the phone holds the client. The time of this one runs meanwhile.
+#[test]
+fn a_phone_waits_for_the_client_within_the_same_limit() {
+    let (client, calls) = library(&[], vec![root(1, "Films", "movies")], vec![]);
+    let (player, _) = Player::with_library(&client);
+    let shell = Arc::clone(&player.shell);
+    let youtube = YoutubeBrowseClient::default();
+    let catalogue = Arc::new(super::catalogue::RemoteCatalogue::new(youtube));
+    let held = client.lock().unwrap();
+    let asks = Arc::clone(&catalogue);
+    let waits = std::thread::spawn(move || {
+        // In this order: whatever holds the thread up in between only makes it less.
+        let ends = |_: &mut Jellyfin| {
+            let now = std::time::Instant::now();
+            Ok(crate::jellyfin::turn_left().map(|left| now + left))
+        };
+        asks.jellyfin(&*shell, ends).ok().flatten().unwrap()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !catalogue.is_in_turn() {
+        assert!(std::time::Instant::now() < deadline, "it never began");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Its time runs by now, and not only from when it gets the client.
+    let begun = std::time::Instant::now();
+    std::thread::sleep(Duration::from_secs(1));
+    drop(held);
+    let ends = waits.join().unwrap();
+    let limit = Duration::from_secs(16);
+    assert!(ends <= begun + limit, "{:?} later", ends - begun - limit);
     calls.join().unwrap();
 }
 
