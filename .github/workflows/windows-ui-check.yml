@@ -123,7 +123,7 @@ jobs:
           - { name: waiting-title, scenarios: "'waiting-title'" }
           - { name: jellyfin-shelf, scenarios: "'jellyfin-shelf'" }
           - { name: jellyfin-server, scenarios: "'jellyfin-server'" }
-          - { name: jellyfin-refused, scenarios: "'jellyfin-refused', 'jellyfin-refused-film', 'jellyfin-refused-song', 'jellyfin-refused-song-end', 'jellyfin-refused-playlist'" }
+          - { name: jellyfin-refused, scenarios: "'jellyfin-refused', 'jellyfin-refused-film', 'jellyfin-away', 'jellyfin-refused-song', 'jellyfin-refused-song-end', 'jellyfin-refused-playlist'" }
           - { name: jellyfin-refused-own, scenarios: "'jellyfin-refused-own', 'jellyfin-refused-own-kept', 'jellyfin-song-private'" }
           - { name: stopped-queue, scenarios: "'stopped-queue', 'stopped-queue-later', 'jellyfin-refused-shuffle', 'jellyfin-refused-loading', 'tracks-after-restart'" }
           - { name: saved-queue, scenarios: "'saved-queue'" }

@@ -254,6 +254,28 @@ public sealed class SavedPlaylistsTests : IDisposable
 
     // ---- Jellyfin ----
 
+    /// <summary>The server was away for the policy, and this window asks it when it opens (#1673).</summary>
+    [Fact]
+    public Task A_playlist_that_waits_for_the_server_is_there_when_it_answers() => Ui.RunAsync(async () =>
+    {
+        _library.SaveSnapshot("Secret", [Title("Night", Profile)]);
+        SignsInAs(Profile);
+        await _app.SignInAsync();
+        _app.Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
+        await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync);
+        int before = _app.Core.Requests("visibility").Count;
+
+        await _playlists.ReloadAsync();
+        await Until(() => _app.Core.Requests("visibility").Count == before + 1);
+        await Record.ExceptionAsync(_app.Service.AskServerAsync); // that answer is there
+        Assert.Equal("1 playlist with Jellyfin titles is hidden. Your Jellyfin server has to answer to see it.", _playlists.HiddenNote);
+
+        SignsInAs(Profile);
+        await _playlists.PrivateChangedAsync(); // as when the window opens anew
+        await Until(() => _playlists.Playlists.Count == 1);
+        Assert.Null(_playlists.HiddenNote);
+    });
+
     [Fact]
     public async Task A_playlist_of_another_account_is_counted_but_not_named_until_that_account_is_there()
     {
