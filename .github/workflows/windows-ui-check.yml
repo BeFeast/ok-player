@@ -129,6 +129,7 @@ jobs:
           - { name: saved-queue, scenarios: "'saved-queue'" }
           - { name: silent-disk, scenarios: "'silent-disk'" }
           - { name: silent-disk-session, scenarios: "'silent-disk-session'" }
+          - { name: private-tracks, scenarios: "'private-tracks'" }
           - { name: share-queue, scenarios: "'share-queue'" }
           - { name: other-slashes, scenarios: "'other-slashes'" }
           - { name: silent-disk-clear, scenarios: "'silent-disk-clear'" }

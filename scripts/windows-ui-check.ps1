@@ -7147,6 +7147,95 @@ Scenario 'jellyfin-song-private' {
 }
 
 # The tracks that were chosen belong to one film (#1625).
+# Tracks that are chosen in a private session go on in its queue, and end when the viewer goes on outside of it (#1675).
+Scenario 'private-tracks' {
+  if (-not $StandIn) { Skip 'tracks that were chosen in a private session' $NoStandIn; return }
+  $folder = New-Item -ItemType Directory -Force (Join-Path $Media 'Two episodes')
+  $one, $two = foreach ($number in 1, 2) { Join-Path $folder "Lighthouse S01E0$number.mkv" }
+  foreach ($file in $one, $two) { Copy-Item (Get-FilmPath $Films[0]) $file -Force }
+  $all = { "the sound '$(Get-Tracks 'Audio')', the subtitles '$(Get-Tracks 'Subtitles')'" }
+  # The first episode has a card on Home, and it is opened by that in a private session.
+  $begin = {
+    New-Profile
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Open-InPlayer @($one) 'Lighthouse S01E01'
+    $script:Own = & $all
+    Step-Forward 2
+    Close-Media
+    Switch-PrivateTo $true
+    Press (Find 'Lighthouse S01E01*' 'Button' $MainWindow)
+    Find 'Lighthouse S01E01*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+  }
+  $choose = {
+    Get-Tracks 'Audio' 'fra' | Out-Null
+    Get-Tracks 'Subtitles' 'Off' | Out-Null
+    $script:Chosen = & $all
+    Write-Line "  by itself: $Own; chosen: $Chosen"
+    Assert ($Chosen -ne $Own) 'No other tracks were chosen.'
+  }
+  $next = {
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'PageDown'
+    Find 'Lighthouse S01E02*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+    & $all
+  }
+  Step 'the next episode has its own tracks once the first one is chosen after the session, and so says History' {
+    & $begin
+    & $choose
+    Switch-PrivateTo $false -Playing
+    Open-HomePage
+    Press (Find 'Lighthouse S01E01*' 'Button' $MainWindow)
+    Start-Sleep -Seconds 1
+    $second = & $next
+    Write-Line "  the next episode: $second"
+    Save-Picture 'the next episode' $MainWindow
+    Step-Forward 2
+    Close-Media
+    $entry = (Read-History)[$two]
+    Assert $entry 'The next episode is not in History.'
+    Write-Line "  in History: the sound $($entry.AudioId), the subtitles $($entry.SubtitleId)"
+    Assert ($second -eq $Own) 'The next episode goes on with the tracks of the session.'
+    Assert ($entry.SubtitleId -ne -1 -and $entry.AudioId -ne 2) 'The tracks of the session are in History.'
+  }
+  Step 'tracks that are chosen after the session go on' {
+    & $begin
+    Switch-PrivateTo $false -Playing
+    & $choose
+    Open-HomePage
+    Press (Find 'Lighthouse S01E01*' 'Button' $MainWindow)
+    Start-Sleep -Seconds 1
+    $second = & $next
+    Write-Line "  the next episode: $second"
+    Assert ($second -eq $Chosen) 'The next episode has lost what was chosen after the session.'
+  }
+  Step 'a film that a song has parked in the session opens anew when it is chosen after that' {
+    & $begin
+    & $choose
+    Get-SubtitleDelay '700' | Out-Null
+    Open-HomePage
+    $music = Open-Other 'Music'
+    (Wait-For 'the album' { Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1 } 30).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Press (Find 'Play Slow Water' 'Button' $music)
+    Start-Sleep -Seconds 3
+    Close-Window $music
+    $onHome = Test-Shown 'Pick up where you left off*' 'Text' $MainWindow
+    Switch-PrivateTo $false -Playing:(-not $onHome)
+    if (-not $onHome) { Open-HomePage }
+    Press (Find 'Lighthouse S01E01*' 'Button' $MainWindow)
+    Find 'Lighthouse S01E01*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+    $again = & $all
+    $delay = Get-SubtitleDelay
+    Write-Line "  the film again: $again, a delay of $delay ms"
+    Save-Picture 'the film from under the song' $MainWindow
+    Assert ($again -eq $Own) 'It has the tracks of the session.'
+    Assert ($delay -match '^\+?0$') "It has a delay of $delay ms."
+  }
+}
+
 Scenario 'tracks-of-a-film' {
   if (-not $StandIn) { Skip 'the tracks of one film and of the next' $NoStandIn; return }
   $mark = [char]0x2713
