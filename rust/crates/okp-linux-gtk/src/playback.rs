@@ -41,10 +41,25 @@ pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
 /// The viewer presses Play or Pause. Play of what waits for it is the last choice: a film that was
 /// chosen before, and whose disk has not answered, does not open over it.
 pub(crate) fn play_or_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
+    if is_over_a_failure(state) {
+        return false;
+    }
     if would_start_what_waits(state) {
         crate::queue_resume::give_up_the_file_looked_for(state);
     }
     switch_pause(state)
+}
+
+/// A click on the picture, which may be the first of two, does the same. The caller gives up the
+/// film that was chosen before.
+pub(crate) fn click_on_the_picture(state: &Rc<RefCell<PlayerState>>) -> bool {
+    !is_over_a_failure(state) && switch_pause(state)
+}
+
+/// Behind a failure card the engine has nothing to pause or to play. It would keep a pause without a
+/// word, and open what follows in it.
+fn is_over_a_failure(state: &Rc<RefCell<PlayerState>>) -> bool {
+    state.borrow().media_load_state == network_media::MediaLoadState::Failed
 }
 
 /// Whether the switch of the pause would now start what waits for Play. A pause starts nothing, and

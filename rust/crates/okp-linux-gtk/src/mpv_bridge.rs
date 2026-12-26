@@ -2972,7 +2972,7 @@ pub(crate) fn connect_video_clicks(
                 was_held.set(click_state.borrow().history.is_held());
                 had_waited.set(click_state.borrow().history.awaiting_play());
                 let starts = crate::playback::would_start_what_waits(&click_state);
-                if !crate::playback::switch_pause(&click_state) {
+                if !crate::playback::click_on_the_picture(&click_state) {
                     arbiter.set(video_click::ClickArbiter::new());
                     return;
                 }
