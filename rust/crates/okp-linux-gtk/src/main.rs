@@ -441,6 +441,8 @@ struct PlayerState {
     /// The row that was open in the parked queue is gone from it. The one in its place has not
     /// been in front yet.
     parked_row_is_new: bool,
+    /// Whether the viewer had removed that one from History by then.
+    parked_row_was_out: bool,
     /// What the viewer chose for the open file, and what of it goes on along the queue.
     choices: file_choices::ViewerChoices,
     /// The same for the queue that is parked.

@@ -34,12 +34,20 @@ impl LocalArt {
 
     /// The picture of `path`, as far as it is known. Asks for it when nothing is.
     pub(crate) fn of(&self, path: &Path) -> Option<String> {
-        self.known.borrow_mut().extend(self.questions.take());
+        self.of_while(path, || {})
+    }
+
+    /// `meanwhile`: the disk can answer at any moment, also in here.
+    fn of_while(&self, path: &Path, meanwhile: impl FnOnce()) -> Option<String> {
         let key = key_of(path);
+        // First this: what is not awaited any more has been answered, and is taken now.
+        let awaited = self.questions.awaits(&key);
+        meanwhile();
+        self.known.borrow_mut().extend(self.questions.take());
         if let Some(art) = self.known.borrow().get(&key) {
             return art.clone();
         }
-        if !self.questions.awaits(&key) {
+        if !awaited {
             self.ask(path, key);
         }
         None
@@ -140,6 +148,20 @@ mod tests {
         assert_ne!(shown(&state).as_deref(), Some("file:///two.jpg"));
         assert!(!art_awaits(&state.local_art));
         assert_eq!(asked.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn a_picture_that_is_found_just_as_the_panel_asks_is_not_looked_for_again() {
+        let (art, disk, asked) = silent();
+        let film = Path::new("/media/share/film.mkv");
+        assert_eq!(art.of(film), None);
+        let shown = art.of_while(film, || {
+            disk.send("file:///one.jpg").unwrap();
+            assert!(art.questions.settle(Duration::from_secs(20)));
+        });
+        assert_eq!(shown.as_deref(), Some("file:///one.jpg"));
+        assert!(!art.questions.awaits(&key_of(film)));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     fn art_awaits(art: &LocalArt) -> bool {
