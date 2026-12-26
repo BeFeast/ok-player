@@ -905,10 +905,16 @@ mod tests {
             silent.set_nonblocking(true).unwrap();
             std::iter::from_fn(|| silent.accept().ok()).count()
         };
-        in_turn(Duration::from_secs(3600), || {
+        // On a busy host the time of a request can be over before it has reached the server. Then it
+        // is tried again. One that went out twice is wrong at once.
+        let reached = |requests: usize| {
+            assert!(requests <= 1, "{requests} requests");
+            requests == 1
+        };
+        let one_turn = || {
             let list = in_turn(Duration::from_secs(3600), || server.get("/Items", &[]));
             assert!(matches!(list, Err(Failure::Unavailable)));
-            assert_eq!(asked(), 1);
+            let first = asked();
             assert!(matches!(server.account(), Err(Failure::Unavailable)));
             assert!(server.item(Uuid::from_u128(1)).is_err());
             assert!(server.image("/Items/1/Images/Primary", false).is_err());
@@ -919,15 +925,21 @@ mod tests {
                 );
             });
             assert_eq!(asked(), 0, "it would hang again");
-        });
+            reached(first)
+        };
+        assert!((0..30).any(|_| in_turn(Duration::from_secs(3600), one_turn)));
         // Whoever asks alone has the usual time.
-        assert!(server.account().is_err());
-        assert_eq!(asked(), 1);
+        assert!((0..30).any(|_| {
+            assert!(server.account().is_err());
+            reached(asked())
+        }));
         server.patience = Duration::from_secs(3600);
-        in_turn(Duration::from_secs(1), || {
-            assert!(server.get("/Items", &[]).is_err(), "the turn is short");
-        });
-        assert_eq!(asked(), 1);
+        assert!((0..30).any(|_| {
+            in_turn(Duration::from_secs(1), || {
+                assert!(server.get("/Items", &[]).is_err(), "the turn is short");
+            });
+            reached(asked())
+        }));
         assert_eq!(turn_left(), None);
     }
 

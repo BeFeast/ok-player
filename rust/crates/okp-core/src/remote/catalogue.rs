@@ -348,6 +348,12 @@ impl RemoteCatalogue {
         })
     }
 
+    /// Whether a request has its turn. Its time runs by then.
+    #[cfg(test)]
+    pub(super) fn is_in_turn(&self) -> bool {
+        self.turn.try_lock().is_err()
+    }
+
     pub(super) fn jellyfin<T>(
         &self,
         host: &dyn RemoteHost,

@@ -1718,22 +1718,30 @@ fn a_phone_waits_for_the_client_within_the_same_limit() {
     let (client, calls) = library(&[], vec![root(1, "Films", "movies")], vec![]);
     let (player, _) = Player::with_library(&client);
     let shell = Arc::clone(&player.shell);
-    let (begins, begun) = std::sync::mpsc::channel();
+    let youtube = YoutubeBrowseClient::default();
+    let catalogue = Arc::new(super::catalogue::RemoteCatalogue::new(youtube));
     let held = client.lock().unwrap();
+    let asks = Arc::clone(&catalogue);
     let waits = std::thread::spawn(move || {
-        let catalogue = super::catalogue::RemoteCatalogue::new(YoutubeBrowseClient::default());
-        let since = std::time::Instant::now();
-        begins.send(()).unwrap();
-        let left = catalogue.jellyfin(&*shell, |_| Ok(crate::jellyfin::turn_left()));
-        left.ok().flatten().unwrap() + since.elapsed()
+        // In this order: whatever holds the thread up in between only makes it less.
+        let ends = |_: &mut Jellyfin| {
+            let now = std::time::Instant::now();
+            Ok(crate::jellyfin::turn_left().map(|left| now + left))
+        };
+        asks.jellyfin(&*shell, ends).ok().flatten().unwrap()
     });
-    begun.recv().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !catalogue.is_in_turn() {
+        assert!(std::time::Instant::now() < deadline, "it never began");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Its time runs by now, and not only from when it gets the client.
+    let begun = std::time::Instant::now();
     std::thread::sleep(Duration::from_secs(1));
     drop(held);
-    // What is left and what has passed are together the limit, wherever the time went.
-    let whole = waits.join().unwrap();
+    let ends = waits.join().unwrap();
     let limit = Duration::from_secs(16);
-    assert!(whole < limit + Duration::from_millis(500), "{whole:?}");
+    assert!(ends <= begun + limit, "{:?} later", ends - begun - limit);
     calls.join().unwrap();
 }
 
