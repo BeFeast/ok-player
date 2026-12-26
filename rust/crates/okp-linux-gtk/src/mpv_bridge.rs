@@ -3775,6 +3775,9 @@ mod native_engine_start_tests {
         // Another film is open when it wakes up.
         assert_eq!(cache.resolve(true, 2, 0, false, film), None);
         disk.send("/cache/first.jpg").unwrap();
+        begun.recv_timeout(patience).expect("the other film's turn");
+        let poster = cache.resolve(true, 2, 0, false, film);
+        assert_eq!(poster, None, "it is the poster of the film before");
         disk.send("/cache/second.jpg").unwrap();
         answered(&cache);
         let poster = cache.resolve(true, 2, 0, false, film);
