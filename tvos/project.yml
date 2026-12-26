@@ -35,7 +35,9 @@ targets:
   OKPlayerTVUITests:
     type: bundle.ui-testing
     platform: tvOS
-    sources: [UITests]
+    sources:
+      - path: UITests
+        excludes: ["*.py"]
     dependencies:
       - target: OKPlayerTV
     settings:

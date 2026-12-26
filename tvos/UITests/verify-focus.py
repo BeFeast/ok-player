@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Run ReturnFocusTests in a tvOS Simulator against a synthetic Jellyfin on loopback.
+
+Usage: verify-focus.py DEVICE [XCODEBUILD ARGUMENT ...]
+
+DEVICE is the id of a Simulator from `xcrun simctl list devices tvOS`. Run
+`tvos/build.sh simulator` once before, for the static library and the Xcode project. Other
+arguments go to xcodebuild, like `-derivedDataPath .build-xcode`. No window opens.
+
+The Shows library has 120 shows in pages of 36, each with three seasons, except:
+2 is empty, 3 opens after three seconds, 4 has 72 seasons whose second page takes three
+seconds, and 5 has 72 whose second page fails the first time.
+"""
+import importlib.util
+from http.server import ThreadingHTTPServer
+import os
+from pathlib import Path
+import subprocess
+import sys
+from threading import Thread
+import time
+from urllib.parse import parse_qs, urlsplit
+import uuid
+
+TVOS = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("remote", TVOS / "verify-remote.py")
+remote = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(remote)
+SHOWS = remote.fake.SHOWS
+IDS = [uuid.UUID(int=0x3F7F511162BD420ABE5B000000000000 + number).hex for number in range(1, 121)]
+
+
+class Jellyfin(remote.Jellyfin):
+    failed = False
+
+    def log_message(self, *_):
+        pass
+
+    def page(self, params, parent, name, kind, count):
+        start, limit = int(params.get("startIndex", 0)), int(params["limit"])
+        rows = [{"Id": uuid.UUID(int=uuid.UUID(parent).int + 0x1000 * number).hex if kind == "Season" else IDS[number - 1],
+                 "ParentId": parent, "Name": f"{name} {number:03}", "Type": kind}
+                for number in range(start + 1, min(start + limit, count) + 1)]
+        self.reply({"Items": rows, "TotalRecordCount": count, "StartIndex": start})
+
+    def do_GET(self):
+        uri = urlsplit(self.path)
+        params = {key: values[0] for key, values in parse_qs(uri.query).items()}
+        parent = params.get("parentId", "").replace("-", "")
+        if uri.path != "/Items" or "startIndex" not in params or parent not in [SHOWS, *IDS]:
+            return super().do_GET()
+        if parent == SHOWS:
+            return self.page(params, parent, "Show", "Series", len(IDS))
+        number, more = IDS.index(parent) + 1, params["startIndex"] != "0"
+        if number == 3 or (number == 4 and more):
+            time.sleep(3)
+        if number == 5 and more and not Jellyfin.failed:
+            Jellyfin.failed = True
+            return self.send_error(500)
+        self.page(params, parent, "Season", "Season", {2: 0, 4: 72, 5: 72}.get(number, 3))
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+        sys.exit(__doc__)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
+        server.film, server.fixture = None, (remote.fake.movie(120), {}, b"", b"")
+        server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
+        Thread(target=server.serve_forever, daemon=True).start()
+        # xcodebuild hands variables with this prefix to the tests, without it.
+        env = dict(os.environ, TEST_RUNNER_OKP_FOCUS_PORT=str(server.server_port))
+        result = subprocess.run(
+            ["xcodebuild", "-project", "OKPlayerTV.xcodeproj", "-scheme", "OKPlayerTV", "-configuration", "Release",
+             "-destination", f"id={sys.argv[1]}", "-only-testing:OKPlayerTVUITests/ReturnFocusTests",
+             "CODE_SIGN_IDENTITY=-", "ARCHS=arm64", *sys.argv[2:], "test"], cwd=TVOS, env=env)
+        server.shutdown()
+    return result.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

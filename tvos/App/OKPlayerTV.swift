@@ -102,16 +102,23 @@ struct OKPlayerTV: App {
             Text("Jellyfin").foregroundStyle(Color(.textMuted))
             Spacer()
             // The page has its own way out, and its switch must get the focus.
-            if !showingRemote { Button("Phone Remote") { showingRemote = true } }
+            if !showingRemote { Button("Phone Remote") { showingRemote = true }.systemLabel() }
             if !showingRemote, let user = session.user {
                 Label(user, systemImage: "person.crop.circle")
                     .lineLimit(1).font(.callout)
                 Button("Refresh") { Task { await session.refresh() } }
+                    .systemLabel()
                     .disabled(session.status != nil)
-                Button("Sign Out") { confirmingSignOut = true }
+                Button("Sign Out") { confirmingSignOut = true }.systemLabel()
             }
         }
     }
+}
+
+extension View {
+    /// A plain control turns light in focus and its label dark, but not a label that has the
+    /// colour of the page. The rows and libraries keep that one.
+    func systemLabel() -> some View { foregroundStyle(Color.primary) }
 }
 
 private struct SignInScreen: View {
@@ -124,7 +131,7 @@ private struct SignInScreen: View {
                 Text(code).font(.system(size: 110, weight: .semibold, design: .monospaced))
                     .tracking(16).foregroundStyle(Color(.focus))
                 Text("In Jellyfin, open your profile and enter this code under Quick Connect.")
-                Button("Cancel") { Task { await session.signOut() } }
+                Button("Cancel") { Task { await session.signOut() } }.systemLabel()
             } else if let status = session.status {
                 ProgressView()
                 Text(status).font(.title3)
@@ -135,20 +142,23 @@ private struct SignInScreen: View {
                         .multilineTextAlignment(.center)
                 }
                 if session.saved || session.error != nil {
-                    Button("Try Again") { Task { await session.retry() } }
+                    Button("Try Again") { Task { await session.retry() } }.systemLabel()
                 }
                 if session.saved {
-                    Button("Forget This Account") { Task { await session.signOut() } }
+                    Button("Forget This Account") { Task { await session.signOut() } }.systemLabel()
                 } else {
                     TextField("Server address", text: $session.address)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .systemLabel()
                     if session.address.lowercased().hasPrefix("http://") {
                         Toggle("Allow unencrypted Quick Connect on this LAN for this session",
                                isOn: $session.allowHTTP)
+                            .systemLabel()
                     }
                     Button("Quick Connect") { Task { await session.pair() } }
                         .disabled(session.address.isEmpty)
+                        .systemLabel()
                 }
             }
         }
@@ -158,7 +168,17 @@ private struct SignInScreen: View {
 
 private struct LibraryScreen: View {
     let session: TVSession
-    @FocusState private var focusedEntry: String?
+    private enum Spot: Hashable {
+        case row(String), library(String), back, more, loading
+    }
+    @FocusState private var focus: Spot?
+    /// Where a choice leaves the focus until its page has loaded. It is only moved on from there:
+    /// once the viewer has gone elsewhere meanwhile, it is theirs.
+    @State private var left: Spot?
+    /// Whether it got there. A quick answer comes first.
+    @State private var arrived = false
+    /// The row that gets the focus. A distant one exists only after the list has scrolled to it.
+    @State private var target: String?
 
     var body: some View {
         HStack(alignment: .top, spacing: 52) {
@@ -168,7 +188,7 @@ private struct LibraryScreen: View {
                     LazyVStack(spacing: 20) {
                         ForEach(session.libraries) { library in
                             Button {
-                                Task { await session.open([library]) }
+                                open([library], from: .library(library.id))
                             } label: {
                                 HStack {
                                     Image(systemName: symbol(library))
@@ -185,6 +205,7 @@ private struct LibraryScreen: View {
                                 .background(Color(library.id == session.path.first?.id ? .accent : .surfaceRaised))
                             }
                             .buttonStyle(.card)
+                            .focused($focus, equals: .library(library.id))
                         }
                     }
                     .padding(12)
@@ -199,6 +220,8 @@ private struct LibraryScreen: View {
                 HStack {
                     if session.path.count > 1 {
                         Button("Back") { back() }
+                            .systemLabel()
+                            .focused($focus, equals: .back)
                     }
                     Text(session.path.last?.title ?? "Jellyfin").font(.title2).lineLimit(1)
                     Spacer()
@@ -206,11 +229,19 @@ private struct LibraryScreen: View {
                         Text("\(session.entries.count) loaded").foregroundStyle(Color(.textMuted))
                     }
                 }
-                if let error = session.error {
+                if loadsMore {
+                    // Told beside the button.
+                } else if let error = session.error {
                     Text(error).foregroundStyle(Color(.warning))
-                    Button("Try Again") { Task { await session.refresh() } }
+                    Button("Try Again") { Task { await session.refresh() } }.systemLabel()
                 } else if let status = session.status {
                     HStack { ProgressView(); Text(status) }
+                        // The rows are gone, and the focus would jump to the libraries.
+                        .focusable(left == .loading)
+                        .focused($focus, equals: .loading)
+                        .onChange(of: left, initial: true) { _, left in
+                            if left == .loading { focus = .loading }
+                        }
                 } else if session.entries.isEmpty {
                     Text(session.libraries.isEmpty ? "No visible libraries for this account." :
                             (session.nextOffset == nil ? "No visible items here." : "No visible items on this page."))
@@ -225,7 +256,17 @@ private struct LibraryScreen: View {
         }
         .modifier(FolderExit(enabled: session.path.count > 1 && session.presentation == nil, back: back))
         .onChange(of: session.presentation?.id) { old, current in
-            if old != nil, current == nil { focusedEntry = lastPlayed }
+            if old != nil, current == nil { focus = lastPlayed.map(Spot.row) }
+        }
+        .onChange(of: focus) { _, focus in
+            if focus == left { arrived = true }
+        }
+        .onChange(of: session.status) { _, status in
+            // Nothing to select in the folder, or it did not open.
+            if status == nil, left == .loading, mayMoveFocus, session.path.count > 1,
+               !session.entries.contains(where: { $0.folder || $0.video != nil }) {
+                focus = .back
+            }
         }
     }
 
@@ -235,7 +276,11 @@ private struct LibraryScreen: View {
         ScrollViewReader { proxy in
             rows
                 .onChange(of: session.returnFocusID, initial: true) { _, id in
-                    if let id { proxy.scrollTo(id, anchor: .center) }
+                    guard let id else { return }
+                    session.didFocusEntry(id)
+                    guard mayMoveFocus else { return }
+                    target = id
+                    proxy.scrollTo(id, anchor: .center)
                 }
         }
         .id(session.path.last?.id)
@@ -248,7 +293,7 @@ private struct LibraryScreen: View {
                 ForEach(session.entries) { item in
                     Button {
                         if item.folder {
-                            Task { await session.open(session.path + [item]) }
+                            open(session.path + [item], from: .loading)
                         } else {
                             lastPlayed = item.id
                             session.play(item)
@@ -277,16 +322,28 @@ private struct LibraryScreen: View {
                     }
                     .buttonStyle(.card)
                     .disabled(!item.folder && item.video == nil)
-                    .focused($focusedEntry, equals: item.id)
-                    // An offscreen button only exists after the lazy stack scrolls to it.
-                    .onChange(of: session.returnFocusID, initial: true) { _, id in
+                    .focused($focus, equals: .row(item.id))
+                    .onChange(of: target, initial: true) { _, id in
                         guard id == item.id else { return }
-                        focusedEntry = item.id
-                        session.didFocusEntry(item.id)
+                        focus = .row(item.id)
+                        target = nil
                     }
                 }
                 if let offset = session.nextOffset {
-                    Button("Load More") { Task { await session.open(session.path, offset: offset) } }
+                    // Above the list this would push the button off the screen, and the focus with it.
+                    HStack(spacing: 28) {
+                        Button("Load More") { open(session.path, offset: offset, from: .more) }
+                            .systemLabel()
+                            .focused($focus, equals: .more)
+                        if loadsMore {
+                            if let error = session.error {
+                                Text(error).font(.callout).foregroundStyle(Color(.warning))
+                            } else if let status = session.status {
+                                ProgressView()
+                                Text(status)
+                            }
+                        }
+                    }
                 }
             }
             .padding(18)
@@ -298,9 +355,19 @@ private struct LibraryScreen: View {
         return "\(series) · S\(season) E\(episode)"
     }
 
-    private func back() {
-        Task { await session.open(Array(session.path.dropLast())) }
+    /// The last choice was Load More, and the button is there.
+    private var loadsMore: Bool { left == .more && session.nextOffset != nil }
+
+    private var mayMoveFocus: Bool { left != nil && (focus == left || !arrived) }
+
+    private func open(_ path: [TVItem], offset: Int = 0, from spot: Spot) {
+        left = spot
+        arrived = focus == spot
+        target = nil
+        Task { await session.open(path, offset: offset) }
     }
+
+    private func back() { open(Array(session.path.dropLast()), from: .loading) }
 
     private func symbol(_ item: TVItem) -> String {
         switch (item.collection ?? item.kind).lowercased() {
