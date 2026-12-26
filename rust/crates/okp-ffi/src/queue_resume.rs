@@ -87,6 +87,8 @@ enum Request {
     Ready,
     Take,
     Cancel,
+    Leaves,
+    Replaces,
     DiscardUnread,
     LeaveUnread,
     /// The file is in the Recycle Bin: it leaves the queue on disk, and the rest of it stays.
@@ -207,6 +209,8 @@ impl State {
                 }
             }
             Request::Cancel => shell.cancel(),
+            Request::Leaves => shell.leaves(),
+            Request::Replaces => shell.replaces(),
             Request::DiscardUnread => shell.discard_unread(),
             Request::LeaveUnread => shell.leave_unread(),
             Request::FileLeft { path } => shell.file_left(&path),
@@ -343,7 +347,11 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 ///   no answer to the question, or none of the rows is in the queue any more.
 /// - `restoring` (`row`, `position`): that item of the queue is loading, or it is on
 ///   screen again and waits. A quit before it has loaded keeps this place.
-/// - `cancel`: something else was opened or closed.
+/// - `leaves`: what was in front goes, as it was closed or something else opens. A queue that
+///   nobody has seen does not come back in this process, and stays on disk.
+/// - `replaces`: a new queue is in front, opened outside of a private session and not chosen in
+///   one. The queue that nobody has seen goes.
+/// - `cancel`: both, for a shell that does not tell them apart.
 /// - `leaveUnread`: something was chosen that may open nothing. A queue still being read
 ///   does not come back in this process. It stays on disk until something opens, as one that
 ///   waits for its account does.
@@ -354,7 +362,7 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `openedFilm` (`stream`): this film was opened from the library. A quit can name it also
 ///   when a later request has withdrawn its address while it plays on.
 /// - `pageOpens` (`opens`): the shell opens the YouTube page that waits, from true until the
-///   engine has it. A `cancel` in between drops nothing: the page may fail.
+///   engine has it. A `leaves` in between drops nothing: the page may fail.
 /// - `pagePlays`: the YouTube page that waited plays. What is on disk was for it.
 /// - `setAside`: the queue that waits is parked, and something plays over it. It stays
 ///   on disk until `restoring` shows it again.
@@ -363,7 +371,7 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `setPrivate` (`private`): the private session was switched. In it nothing comes
 ///   back, and what waits stays on disk.
 /// - `hold`: a private session begins, before `setPrivate`. The shell has put away what waits,
-///   and until `giveBack` neither `cancel` nor `pagePlays` drops the document.
+///   and until `giveBack` neither `leaves` nor `pagePlays` drops the document.
 /// - `giveBack` (`row`, `position`, `parked`): the session is over, and the queue is shown as it
 ///   was: that item waits, `parked` under a song or in front.
 /// - `letGo`: instead, something else was opened outside of a private session.

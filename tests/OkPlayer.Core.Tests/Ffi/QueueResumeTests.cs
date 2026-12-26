@@ -159,7 +159,11 @@ public sealed class QueueResumeTests : IDisposable
     {
         Action<QueueResume>[] ways =
         [
-            player => player.Cancel(),
+            player =>
+            {
+                player.Cancel();
+                player.QueueOpened(privateSession: false);
+            },
             player => player.HistoryCleared(),
             player => player.HistoryRemoved([_files[0]], null),
         ];
@@ -236,6 +240,41 @@ public sealed class QueueResumeTests : IDisposable
         public TrashFacts Look(string path) => Film;
 
         public RecycleResult Recycle(string path, FileIdentity? expected) => RecycleResult.InBin;
+    }
+
+    /// <summary>Only what the viewer opens outside of a private session replaces a queue that nobody has seen.</summary>
+    [Theory]
+    [InlineData("an empty window is closed", true)]
+    [InlineData("a film of a private session is closed after it", true)]
+    [InlineData("the queue of a private session moves on after it", true)]
+    [InlineData("a film chosen in a private session opens after it", true)]
+    [InlineData("a film opens after a private session", false)]
+    public void What_a_private_session_opened_goes_without_the_queue_that_was_not_shown(string what, bool stays)
+    {
+        Leave();
+        var player = Start();
+        int before = player.PrivateSwitches;
+        if (!what.StartsWith("an empty", StringComparison.Ordinal))
+        {
+            player.PrivateChanged(true);
+            before = player.PrivateSwitches;
+            player.Cancel();
+            player.QueueOpened(privateSession: true);
+            player.PrivateChanged(false);
+        }
+        if (what.StartsWith("a film chosen", StringComparison.Ordinal))
+            player.OpensAcross(before);
+        player.Cancel(); // it is closed, or its next entry opens, or something else
+        if (what.Contains(" opens ", StringComparison.Ordinal))
+            player.QueueOpened(privateSession: false);
+        if (what.StartsWith("a film chosen", StringComparison.Ordinal))
+            player.OpenedSince(before);
+        Assert.Equal(stays, Saved); // as when the player crashes now
+        Quit(player, stays ? Playing(Queue()) with { Source = null } : new FrontQueue(null, null, null, AutoAdvance: true));
+        Assert.Equal(stays, Saved);
+
+        using var next = Start();
+        Assert.Equal(stays ? _files : null, Taken(next)?.Playlist.Items);
     }
 
     [Fact]
@@ -400,7 +439,10 @@ public sealed class QueueResumeTests : IDisposable
             if (player is null)
                 player = Start(named: !newer);
             else if (way == "something opens")
+            {
                 player.Cancel();
+                player.QueueOpened(privateSession: false);
+            }
             else
                 player.HistoryCleared();
             Assert.True(!OperatingSystem.IsWindows() || File.Exists(held)); // it was refused

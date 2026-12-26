@@ -72,10 +72,10 @@ internal sealed class FakeQueueCore
             case "pagePlays":
                 DropKept();
                 break;
-            case "cancel" when _opening:
+            case "leaves" when _opening:
                 _saved = null;
                 break;
-            case "cancel":
+            case "leaves":
                 (_saved, _place) = (null, null);
                 if (!_private)
                     DropKept();

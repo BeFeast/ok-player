@@ -192,9 +192,9 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
             queue.Lane, reply.Waits, reply.WaitsForPlay);
     }
 
-    /// <summary>Something else is opened or closed: the saved queue does not come back, and a title that waits does not
-    /// start.</summary>
-    public void Cancel() => Ask(new CancelQueueResume());
+    /// <summary>What is in front is closed, or something else opens: the saved queue does not come back now, and a title that
+    /// waits does not start. A queue that nobody has seen stays on disk until <see cref="QueueOpened"/>.</summary>
+    public void Cancel() => Ask(new QueueLeaves());
 
     /// <summary>Something was chosen that may open nothing. A queue still being read does not come back now. One that
     /// waits for its Jellyfin account stays on disk until something opens.</summary>
@@ -255,11 +255,15 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// place.</summary>
     public void Restoring(string row, double position) => Ask(new RestoreQueueRow(row, position));
 
-    /// <summary>A new queue replaced the one in front. After a private session it replaces what was put away too.</summary>
+    /// <summary>A new queue replaced the one in front, and one that nobody has seen. After a private session it replaces what
+    /// was put away too. What such a session has chosen replaces neither.</summary>
     public void QueueOpened(bool privateSession)
     {
         (_withheld, _guest) = (privateSession, privateSession);
-        if (privateSession || _private || _across || !_holds)
+        if (privateSession || _private || _across)
+            return;
+        Ask(new QueueReplaces());
+        if (!_holds)
             return;
         (_holds, PutAway) = (false, null);
         Ask(new LetQueueGo());
@@ -455,7 +459,8 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(LaunchQueueResume), "launch")]
 [JsonDerivedType(typeof(QueueResumeReady), "ready")]
 [JsonDerivedType(typeof(TakeResumedQueue), "take")]
-[JsonDerivedType(typeof(CancelQueueResume), "cancel")]
+[JsonDerivedType(typeof(QueueLeaves), "leaves")]
+[JsonDerivedType(typeof(QueueReplaces), "replaces")]
 [JsonDerivedType(typeof(DiscardUnreadQueue), "discardUnread")]
 [JsonDerivedType(typeof(LeaveUnreadQueue), "leaveUnread")]
 [JsonDerivedType(typeof(FileLeftQueue), "fileLeft")]
@@ -482,7 +487,9 @@ internal sealed record QueueResumeReady : QueueResumeRequest;
 
 internal sealed record TakeResumedQueue : QueueResumeRequest;
 
-internal sealed record CancelQueueResume : QueueResumeRequest;
+internal sealed record QueueLeaves : QueueResumeRequest;
+
+internal sealed record QueueReplaces : QueueResumeRequest;
 
 internal sealed record DiscardUnreadQueue : QueueResumeRequest;
 

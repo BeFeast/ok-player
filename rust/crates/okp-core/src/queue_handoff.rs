@@ -154,6 +154,8 @@ pub struct ShellQueueResume {
     place: Option<Place>,
     /// The document of the last start is on disk: its title waits for its account or for Play.
     kept: bool,
+    /// Nobody has seen its queue: it is still read, or was not shown.
+    kept_unseen: bool,
     /// It is, and the queue in it is parked: what opens now does not replace it.
     aside: bool,
     /// It is, and a private session has put its queue away: only [`Self::let_go`] and
@@ -259,6 +261,7 @@ impl ShellQueueResume {
                 }
             });
         self.kept = slot != Slot::Shared;
+        self.kept_unseen = self.kept;
         self.pending = reader.is_ok().then_some(queue);
     }
 
@@ -317,13 +320,31 @@ impl ShellQueueResume {
         }
     }
 
-    /// Something else was opened, closed or asked for: nothing comes back.
+    /// Something else was opened, closed or asked for: nothing comes back. For a shell that does not
+    /// tell [`Self::leaves`] from [`Self::replaces`].
     pub fn cancel(&mut self) {
+        self.replaces();
+        self.leaves();
+    }
+
+    /// A new queue is in front, which the viewer opened outside of a private session. It replaces the
+    /// one that nobody has seen. Not for what a private session has chosen, also when that opens or
+    /// moves on after it.
+    pub fn replaces(&mut self) {
         if self.private_session {
-            self.leave_unread();
-        } else {
-            self.discard_unshown();
+            return;
         }
+        self.discard_unshown();
+        if self.kept_unseen {
+            self.drop_kept();
+        }
+    }
+
+    /// What was in front goes, as it was closed or something else opens. A queue that nobody has seen
+    /// stays on disk: only what [`Self::replaces`] it costs it, and that may have been in front only
+    /// for a private session.
+    pub fn leaves(&mut self) {
+        self.leave_unread();
         if self.page_opens {
             return;
         }
@@ -333,7 +354,7 @@ impl ShellQueueResume {
         if !self.aside && !parked {
             self.page = None;
         }
-        if !self.private_session {
+        if !self.private_session && !self.kept_unseen {
             self.drop_kept();
         }
     }
@@ -446,6 +467,7 @@ impl ShellQueueResume {
         self.pending = None;
         let gone = std::mem::take(&mut self.gone);
         let queue = answer.ok()?; // its disk has failed, and may answer the next start
+        self.kept_unseen = false;
         let unshown = std::mem::take(&mut self.unshown);
         for document in unshown {
             match document.take_away() {
@@ -671,6 +693,7 @@ impl ShellQueueResume {
     }
 
     fn drop_kept(&mut self) {
+        self.kept_unseen = false;
         if std::mem::take(&mut self.kept) && !self.has_quit {
             self.remove(WAITING);
         }
@@ -1369,6 +1392,72 @@ mod tests {
             assert_eq!(side.take(), None);
             assert_eq!(shelf.on_disk(), saved_since);
         }
+    }
+
+    /// A shell that tells what goes from what replaces.
+    #[test]
+    fn what_a_private_session_opened_goes_without_the_queue_that_nobody_has_seen() {
+        let leaves: Act = |side| side.leaves();
+        let replaces: Act = |side| side.replaces();
+        let cases: [(&str, &[Act], bool); 7] = [
+            ("an empty window is closed", &[leaves], true),
+            (
+                "a choice opens nothing, and the window is closed",
+                &[|side| side.leave_unread(), leaves],
+                true,
+            ),
+            (
+                "a film of a private session is closed after it",
+                &[PRIVATE, leaves, replaces, PUBLIC, leaves],
+                true,
+            ),
+            ("something opens", &[leaves, replaces], false),
+            (
+                "something opens after such a choice",
+                &[|side| side.leave_unread(), leaves, replaces],
+                false,
+            ),
+            (
+                "something opens after a private session",
+                &[PRIVATE, PUBLIC, leaves, replaces, |side| side.let_go()],
+                false,
+            ),
+            (
+                "History is cleared",
+                &[leaves, |side| side.discard_kept()],
+                false,
+            ),
+        ];
+        for (what, acts, stays) in cases {
+            let empty = Playlist::default();
+            let shelf = shelf();
+            let (mut side, _answer) = shelf.silent();
+            for act in acts {
+                act(&mut side);
+            }
+            assert_eq!(shelf.on_disk(), stays, "{what}");
+            side.quit(&idle(&empty), WAIT);
+            assert_eq!(shelf.on_disk(), stays, "{what}, and the player is closed");
+
+            // One that waits for Play once it is shown.
+            let dir = closed_in_a_page();
+            let on_disk = || queue_resume::latest(dir.path()).is_some();
+            let mut side = ShellQueueResume::default();
+            side.launch(Some(dir.path()), false, false, true);
+            for act in acts {
+                act(&mut side);
+            }
+            assert_eq!(on_disk(), stays, "{what}: a page");
+            side.quit(&idle(&empty), WAIT);
+            assert_eq!(on_disk(), stays, "{what}: a page, and the player is closed");
+        }
+
+        // Its queue is on screen: closed, it does not come back.
+        let dir = closed_in_a_page();
+        let (mut side, shown) = start(dir.path());
+        assert!(shown.is_some());
+        side.leaves();
+        assert_eq!(queue_resume::latest(dir.path()), None);
     }
 
     /// Windows, while a virus scanner has the document open.

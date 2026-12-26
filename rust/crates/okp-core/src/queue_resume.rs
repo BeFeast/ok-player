@@ -1388,7 +1388,8 @@ pub fn take(config_dir: &Path) -> io::Result<Option<ResumeQueue>> {
 /// - it is taken away when its queue is shown, before anything of it opens: a file that ends the
 ///   player is not opened again by the next launch;
 /// - it goes when something else really opens outside of a private session, when History is cleared
-///   or loses a row of it, and when resuming is switched off;
+///   or loses a row of it, and when resuming is switched off. What such a session opened is not that,
+///   also when it is closed, ends or moves on after the session, and closing an empty window is not;
 /// - a file that went to the Trash is taken out of it, and the rest stays.
 ///
 /// Whoever takes it first has the queue, and nobody takes a document that was saved since.
