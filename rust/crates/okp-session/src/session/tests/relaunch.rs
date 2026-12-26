@@ -940,7 +940,7 @@ fn retry_of_a_file_that_is_alone_leaves_it_alone() {
     assert_eq!(rows(&session), 6);
 }
 
-/// The file was opened with its folder, and failed before that was read, or another one is asked for.
+/// Another file is asked for, or a start is.
 #[test]
 fn an_open_after_a_failure_that_is_no_retry_still_takes_the_folder_along() {
     let dir = tempfile::tempdir().unwrap();
@@ -955,24 +955,60 @@ fn an_open_after_a_failure_that_is_no_retry_still_takes_the_folder_along() {
     };
     for next in [open_one(&other), from(5.0)] {
         let (session, engine) = session_at(dir.path());
-        session.dispatch(&Command::Playlist {
-            action: PlaylistAction::OpenTitle {
-                source: film.clone(),
-                resume_from: None,
-            },
-        });
-        engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
-        assert!(wait_for(|| session.snapshot().status == Status::Ended));
+        session.dispatch(&open_title(&film));
+        fail(&session, &engine);
         session.dispatch(&next);
         assert!(wait_for(|| playlist(&session).items.len() == 6), "{next:?}");
     }
-    let (session, _engine) = session_at(dir.path());
-    let mut state = lock(&session.shared.state);
-    let engine = &*session.shared.engine;
-    state.dispatch_player_with_resume(engine, &open_one(&film), false);
-    assert!(state.playlist.is_reading());
-    state.end_failed = true;
-    assert!(state.retry_alone(&open_one(&film)).is_none());
+}
+
+fn open_title(source: &MediaSource) -> Command {
+    Command::Playlist {
+        action: PlaylistAction::OpenTitle {
+            source: source.clone(),
+            resume_from: None,
+        },
+    }
+}
+
+fn fail(session: &Session, engine: &FakeState) {
+    engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+}
+
+/// How the queue before it was opened does not count, nor does an address or one row of several.
+#[test]
+fn retry_leaves_only_a_file_alone_that_was_opened_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let [film, other] =
+        [2, 3].map(|row| MediaSource::local(queue.entries[row].local_path().unwrap()));
+    let rows = |session: &Session| playlist(session).items.len();
+    let settled = |session: &Session| {
+        assert!(wait_for(|| !lock(&session.shared.state)
+            .playlist
+            .is_reading()));
+    };
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&open_one(&other));
+    assert!(wait_for(|| rows(&session) == 6));
+    session.dispatch(&open_title(&film));
+    fail(&session, &engine);
+    session.dispatch(&open_one(&film));
+    settled(&session);
+    assert_eq!(rows(&session), 1);
+
+    // Two rows were chosen. An open of one of them is another choice.
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::OpenSaved {
+            sources: vec![film.clone(), other],
+            index: 0,
+            youtube_titles: Vec::new(),
+        },
+    });
+    fail(&session, &engine);
+    session.dispatch(&open_one(&film));
+    assert!(wait_for(|| rows(&session) == 6));
 
     // An address has no folder, and its open does more than play a row.
     let clip = MediaSource {
@@ -980,10 +1016,109 @@ fn an_open_after_a_failure_that_is_no_retry_still_takes_the_folder_along() {
         location: "https://example.org/clip.mp4".into(),
         path_bytes: None,
     };
-    state.dispatch_player_with_resume(engine, &open_one(&clip), false);
+    let mut state = lock(&session.shared.state);
+    state.dispatch_player_with_resume(&*session.shared.engine, &open_one(&clip), false);
     state.end_failed = true;
     assert_eq!(state.playlist.list().len(), 1);
-    assert!(state.retry_alone(&open_one(&clip)).is_none());
+    assert_eq!(state.retry_alone(&open_one(&clip)), None);
+}
+
+/// An episode was opened with its folder while the drive was away for a moment: neither could be
+/// read. Once the drive is back, Retry brings the folder too.
+#[test]
+fn retry_of_a_file_whose_folder_could_not_be_read_reads_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let [drive, away] = ["drive", "away"].map(|name| dir.path().join(name));
+    fs::create_dir(&drive).unwrap();
+    let queue = fixture(&drive);
+    let episode = MediaSource::local(queue.entries[2].local_path().unwrap());
+    let opens = Command::Playlist {
+        action: PlaylistAction::Open {
+            sources: vec![episode.clone()],
+            subtitles: Vec::new(),
+        },
+    };
+    for open in [opens, open_one(&episode)] {
+        fs::rename(&drive, &away).unwrap();
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&open);
+        let reading = |session: &Session| lock(&session.shared.state).playlist.is_reading();
+        assert!(wait_for(|| !reading(&session)));
+        fail(&session, &engine);
+        // And once more while it is still away.
+        session.dispatch(&open_one(&episode));
+        assert!(wait_for(|| !reading(&session)));
+        fail(&session, &engine);
+        assert_eq!(playlist(&session).items.len(), 1);
+        fs::rename(&away, &drive).unwrap();
+        session.dispatch(&open_one(&episode));
+        assert!(wait_for(|| playlist(&session).items.len() == 6), "{open:?}");
+        assert_eq!(playlist(&session).current_index, Some(2));
+    }
+}
+
+/// History was cleared, or lost the film, while its failure was shown. Retry is an open like any
+/// other: the next launch brings the film back.
+#[test]
+fn retry_after_history_was_cleared_comes_back_at_the_next_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let film = MediaSource::local(queue.entries[2].local_path().unwrap());
+    for action in [
+        HistoryAction::Clear {},
+        HistoryAction::Remove {
+            source: film.clone(),
+        },
+    ] {
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&open_title(&film));
+        fail(&session, &engine);
+        session.dispatch(&Command::History {
+            action: action.clone(),
+        });
+        session.dispatch(&open_one(&film));
+        report_loaded(&session, &engine);
+        assert_eq!(playlist(&session).items.len(), 1);
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        let saved = place(queue_resume::take(dir.path()).unwrap());
+        let film = vec![queue.entries[2].clone()];
+        assert_eq!(saved, Some((film, 0, 77.0)), "{action:?}");
+    }
+}
+
+/// The viewer has dropped another folder, and it is still read.
+#[test]
+fn retry_of_a_file_that_is_alone_leaves_it_alone_while_something_else_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let film = MediaSource::local(queue.entries[2].local_path().unwrap());
+    let other = dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&open_title(&film));
+    fail(&session, &engine);
+    {
+        // What was read is taken with this lock only.
+        let mut state = lock(&session.shared.state);
+        let engine = &*session.shared.engine;
+        let drop = PlaylistAction::Open {
+            sources: vec![MediaSource::local(&other)],
+            subtitles: Vec::new(),
+        };
+        let applied = state.dispatch_playlist(engine, &drop);
+        assert_eq!(applied, DispatchResult::Applied {});
+        assert!(state.playlist.is_opening());
+        state.dispatch_player_with_resume(engine, &open_one(&film), false);
+        assert!(
+            !state.playlist.is_reading(),
+            "neither that nor its own folder"
+        );
+    }
+    assert_eq!(playlist(&session).items.len(), 1);
+    assert_eq!(session.snapshot().source, Some(film));
 }
 
 /// #1673: the address of a Jellyfin title ends with the content policy it was given under. Up Next

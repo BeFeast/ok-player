@@ -427,11 +427,10 @@ impl State {
         restoring.filter(|(row, _)| self.playlist.list().current() == Some(row))
     }
 
-    /// Retry of a file that is alone in Up Next: an open of the source whose failure is shown. It
-    /// plays its row again, as Retry of one among several does. Opened anew it would bring the rest
-    /// of its folder along, which the viewer has not asked for. While that folder is still read, the
-    /// file was opened with it, and is again.
-    pub(super) fn retry_alone(&self, command: &Command) -> Option<Command> {
+    /// The file of a Retry that stays alone in Up Next: an open of the source whose failure is shown,
+    /// which was opened without its folder. Opened as anything else it would bring that along, which
+    /// the viewer has not asked for.
+    pub(super) fn retry_alone(&self, command: &Command) -> Option<PlaylistItem> {
         let Command::Open {
             source,
             resume_from: None,
@@ -441,17 +440,11 @@ impl State {
         else {
             return None;
         };
-        let row = source.to_item();
-        let list = self.playlist.list();
+        let file = source.to_item();
         let again = self.end_failed
-            && matches!(row, PlaylistItem::Local(_))
-            && list.len() == 1
-            && list.current() == Some(&row)
-            && self.machine.machine().snapshot().source.as_ref() == Some(&row)
-            && !self.playlist.is_reading();
-        again.then_some(Command::Playlist {
-            action: PlaylistAction::Jump { index: 0 },
-        })
+            && self.playlist.is_alone(&file)
+            && self.machine.machine().snapshot().source.as_ref() == Some(&file);
+        again.then_some(file)
     }
 
     /// Retry of the film that came back alone in Up Next, which opens it as anything else.
