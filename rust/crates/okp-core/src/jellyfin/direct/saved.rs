@@ -511,7 +511,7 @@ pub(in crate::jellyfin) fn follow(
         return Ok(());
     };
     let item = ticket.pin.item;
-    let info = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+    let info = server.playback_info(item)?;
     let sources = info["MediaSources"]
         .as_array()
         .ok_or(Failure::InvalidReply)?;

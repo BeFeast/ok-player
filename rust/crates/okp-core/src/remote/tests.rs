@@ -997,7 +997,16 @@ fn a_phone_neither_ends_the_windows_paging_nor_takes_its_rows() {
 const DENIED: &str = "This Jellyfin account cannot access that resource.";
 
 fn denied() -> (u16, Vec<u8>, &'static str) {
-    (403, Vec::new(), "")
+    (401, crate::jellyfin::tests::NOT_PERMITTED.to_vec(), "")
+}
+
+/// The server gives this title to the account, or does not.
+fn item(row: Value) -> (u16, Vec<u8>, &'static str) {
+    (200, row.to_string().into_bytes(), "")
+}
+
+fn not_there() -> (u16, Vec<u8>, &'static str) {
+    (404, Vec::new(), "")
 }
 
 fn folder_node(root: u128, folder: u128) -> String {
@@ -1052,10 +1061,10 @@ fn a_refused_library_does_not_stop_a_search_of_the_others() {
             page(vec![], 0),
             page(vec![], 0),
             page(vec![], 0),
-            // The films are refused.
+            // The server fails on the films.
             page(vec![], 0),
             page(vec![row(3, 30, "Space", "Series")], 1),
-            denied(),
+            (500, Vec::new(), ""),
         ],
     );
     let (player, token) = Player::with_library(&client);
@@ -1073,32 +1082,82 @@ fn a_refused_library_does_not_stop_a_search_of_the_others() {
     calls.join().unwrap();
 }
 
+/// What is to be continued in a closed library a server tells all the same.
 #[test]
-fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
+fn a_library_that_refused_a_search_is_asked_whether_it_is_open_before_the_row_to_continue() {
+    let film = || page(vec![row(1, 11, "Film", "Movie")], 1);
     let (client, calls) = library(
         &[],
         vec![root(1, "Films", "movies"), root(2, "Series", "tvshows")],
         vec![
-            page(vec![row(1, 11, "Film", "Movie")], 1),
+            denied(), // the shows
+            film(),
+            film(),
+            denied(), // the shows are asked first
+            // They are open again.
+            film(),
+            page(vec![], 0),
             page(vec![row(2, 22, "Arrival", "Episode")], 1),
+        ],
+    );
+    let (player, token) = Player::with_library(&client);
+    let list = || player.get("/v1/browse?node=jellyfin.continue", &token);
+    let search = player.get("/v1/search?source=jellyfin&q=film", &token);
+    assert_eq!(titles(&search.json()), ["Film"]);
+    assert_eq!(titles(&list().json()), ["Film"]);
+    assert_eq!(titles(&list().json()), ["Film", "Arrival"]);
+    calls.join().unwrap();
+}
+
+#[test]
+fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
+    let film = || page(vec![row(1, 11, "Film", "Movie")], 1);
+    let arrival = || page(vec![row(2, 22, "Arrival", "Episode")], 1);
+    let (client, calls) = library(
+        &[],
+        vec![root(1, "Films", "movies"), root(2, "Series", "tvshows")],
+        vec![
+            film(),
+            arrival(),
+            denied(), // the list of the films
+            // What is to be continued in a closed library a server tells all the same. So that one is
+            // asked first whether it is open again.
             denied(),
-            page(vec![row(2, 22, "Arrival", "Episode")], 1),
+            arrival(),
+            denied(), // the shows
             denied(),
             denied(),
+            // Both are open again.
+            page(vec![], 0),
+            film(),
+            page(vec![], 0),
+            arrival(),
         ],
     );
     let (player, token) = Player::with_library(&client);
     let list = || player.get("/v1/browse?node=jellyfin.continue", &token);
     assert_eq!(titles(&list().json()), ["Film", "Arrival"]);
+    let films = player.get("/v1/browse?node=jellyfin.movies", &token);
+    assert_eq!(films.json()["error"]["message"], DENIED);
     assert_eq!(titles(&list().json()), ["Arrival"]);
     // The phone still shows the film of the first answer.
     assert_eq!(player.taps(&token, 11), 404);
     assert_eq!(player.taps(&token, 22), 202);
+    assert_eq!(player.get(&folder_node(2, 2), &token).status, 503);
     let nothing = list();
     assert_eq!(nothing.status, 503);
     assert_eq!(nothing.json()["error"]["message"], DENIED);
     assert_eq!(player.taps(&token, 22), 404);
-    calls.join().unwrap();
+    assert_eq!(titles(&list().json()), ["Film", "Arrival"]);
+    let calls = calls.join().unwrap();
+    let resumes = calls[2..]
+        .iter()
+        .map(|call| call.line.contains("/UserItems/Resume"));
+    let resumes: Vec<_> = resumes.collect();
+    let expected = [
+        true, true, false, false, true, false, false, false, false, true, false, true,
+    ];
+    assert_eq!(resumes, expected);
 }
 
 /// The phone meets the refusal, and the window still shows what it has closed.
@@ -1114,6 +1173,7 @@ fn what_is_refused_to_a_phone_is_closed_for_the_window() {
             page(vec![row(20, 22, "Arrival", "Episode")], 1),
             page(vec![row(20, 22, "Arrival", "Episode")], 1),
             denied(),
+            item(row(1, 11, "Film", "Movie")), // the phone has no list with it
             series(),
             page(vec![row(20, 22, "Arrival", "Episode")], 1),
         ],
@@ -1315,8 +1375,8 @@ fn a_film_from_a_search_is_asked_for_again_after_a_refusal() {
         vec![
             page(vec![film(11), film(41)], 2),
             denied(),
-            page(vec![], 0),
-            page(vec![film(41)], 1),
+            not_there(),
+            item(film(41)),
         ],
     );
     let (player, token) = Player::with_library(&client);
@@ -1400,8 +1460,8 @@ fn a_film_of_a_refused_library_is_asked_for_when_only_the_window_lists_it() {
             page(vec![film(11), film(12)], 2),
             page(vec![film(11), film(12)], 2),
             denied(),
-            page(vec![], 0),
-            page(vec![film(12)], 1),
+            not_there(),
+            item(film(12)),
         ],
     );
     let recent = json!({"action":"recent","browse":true});
@@ -1441,6 +1501,180 @@ fn a_film_chosen_on_the_phone_stays_with_the_library_that_is_open() {
     assert!(row()["error"].is_null(), "the other library lists it");
     opens(&client, 4, 4);
     assert!(row()["error"].is_string());
+    calls.join().unwrap();
+}
+
+/// The server has just said that it has the film no more, and the window still lists it.
+#[test]
+fn a_film_that_the_server_denied_stays_closed_though_a_shelf_of_the_window_has_it() {
+    let film = || row(90, 11, "Film", "Movie");
+    let (client, calls) = library(
+        &[],
+        vec![root(1, "Films", "movies")],
+        vec![
+            page(vec![film()], 1),
+            page(vec![film()], 1),
+            denied(),
+            not_there(),
+            not_there(),
+        ],
+    );
+    let recent = json!({"action":"recent","browse":true});
+    assert!(window(&mut client.lock().unwrap(), recent)["error"].is_null());
+    let (player, token) = Player::with_library(&client);
+    player.get("/v1/search?source=jellyfin&q=film", &token);
+    opens(&client, 1, 1);
+    for _ in 0..2 {
+        assert_eq!(player.taps(&token, 11), 404);
+    }
+    calls.join().unwrap();
+}
+
+/// The list to continue is one of the whole library and names no show. The show is refused.
+#[test]
+fn an_episode_to_continue_is_asked_for_after_its_show_was_refused() {
+    let mut poster = row(20, 22, "Arrival", "Episode");
+    poster["ImageTags"] = json!({"Primary":"tag"});
+    let mut show = row(2, 20, "Space", "Series");
+    show["ImageTags"] = json!({"Primary":"tag"});
+    let mut other = row(2, 30, "Ground", "Series");
+    other["ImageTags"] = json!({"Primary":"tag"});
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::new(9, 16))
+        .unwrap();
+    let (client, calls) = library(
+        &[],
+        vec![root(2, "Series", "tvshows"), root(4, "More", "tvshows")],
+        vec![
+            page(vec![poster], 1),
+            page(vec![row(41, 42, "Landing", "Episode")], 1),
+            page(vec![show, other], 2),
+            denied(),
+            not_there(),
+            (200, jpeg, ""),
+        ],
+    );
+    let (player, token) = Player::with_library(&client);
+    let artwork = |n: u128| {
+        let picture = format!("/v1/artwork?id=jellyfin.{}", hex(n));
+        player.get(&picture, &token).status
+    };
+    player.get("/v1/browse?node=jellyfin.continue", &token);
+    player.get(&folder_node(2, 2), &token);
+    assert_eq!(player.get(&folder_node(2, 20), &token).status, 503);
+    // Its picture is a trace as well. The answer to that holds for the title too.
+    assert_eq!(artwork(22), 404);
+    assert_eq!(player.taps(&token, 22), 404);
+    assert_eq!(player.taps(&token, 42), 202, "that is another library");
+    assert_eq!(artwork(20), 404, "the show itself");
+    // The server is asked for a picture, and not whether the show is there.
+    assert_eq!(artwork(30), 200);
+    let calls = calls.join().unwrap();
+    assert!(
+        calls[6].line.contains(&format!("/Items/{} ", hex(22))),
+        "{}",
+        calls[6].line
+    );
+    drop(client);
+}
+
+/// One library was deleted on the server, or the server fails on it.
+#[test]
+fn a_library_that_fails_does_not_stop_a_search_of_the_others() {
+    let failed = |status: u16| (status, Vec::new(), "");
+    let signed_in = || {
+        let user = json!({"Id":hex(21),"Name":"Viewer"});
+        (200, user.to_string().into_bytes(), "")
+    };
+    let show = || page(vec![row(3, 30, "Space", "Series")], 1);
+    let (client, calls) = library(
+        &[],
+        vec![
+            root(2, "Series", "tvshows"),
+            root(3, "More series", "tvshows"),
+        ],
+        vec![
+            // Deleted.
+            failed(400),
+            show(),
+            page(vec![], 0),
+            // It fails, and the server is there.
+            failed(500),
+            signed_in(),
+            show(),
+            failed(500),
+            // The same, and nothing is found.
+            failed(400),
+            page(vec![], 0),
+            page(vec![], 0),
+            // The row to continue.
+            failed(400),
+            page(vec![row(30, 33, "Landing", "Episode")], 1),
+            // The server is away: the other library is not asked.
+            failed(503),
+            failed(503),
+        ],
+    );
+    let (player, token) = Player::with_library(&client);
+    let search = || player.get("/v1/search?source=jellyfin&q=space", &token);
+    for _ in 0..2 {
+        assert_eq!(titles(&search().json()), ["Space"]);
+    }
+    assert_eq!(search().status, 503);
+    let row = player.get("/v1/browse?node=jellyfin.continue", &token);
+    assert_eq!(titles(&row.json()), ["Landing"]);
+    // It failed, and was not refused: what is in it stays open.
+    assert!(
+        client
+            .lock()
+            .unwrap()
+            .remote_roots("tvshows")
+            .unwrap()
+            .len()
+            == 2
+    );
+    assert_eq!(search().status, 503);
+    calls.join().unwrap();
+}
+
+/// Outside its hours the account gets the same answer for everything. That closes nothing.
+#[test]
+fn an_account_outside_its_hours_loses_nothing_by_a_search_of_the_phone() {
+    let closed = || (403, crate::jellyfin::tests::OUT_OF_HOURS.to_vec(), "");
+    let (client, calls) = library(
+        &[],
+        vec![root(1, "Films", "movies"), root(2, "Series", "tvshows")],
+        vec![
+            page(vec![row(1, 11, "Film", "Movie")], 1),
+            closed(),
+            closed(),
+            closed(),
+            page(vec![row(1, 11, "Film", "Movie")], 1),
+        ],
+    );
+    opens(&client, 1, 1);
+    let entry =
+        json!({"action":"enqueue","id":hex(11),"version":"first","selection":{"revision":"pin"}});
+    window(&mut client.lock().unwrap(), entry);
+    let (player, token) = Player::with_library(&client);
+    for list in [
+        "/v1/search?source=jellyfin&q=film",
+        "/v1/browse?node=jellyfin.continue",
+        "/v1/browse?node=jellyfin.movies",
+    ] {
+        let answer = player.get(list, &token);
+        assert_eq!(answer.status, 503, "{list}");
+        let message = answer.json()["error"]["message"].to_string();
+        assert!(message.contains("at the moment"), "{list}: {message}");
+    }
+    let row = json!({"action":"row","id":hex(11)});
+    assert!(window(&mut client.lock().unwrap(), row)["error"].is_null());
+    assert_eq!(player.taps(&token, 11), 202);
+    assert!(opens(&client, 1, 1)["error"].is_null());
+    let queued = json!({"action":"unqueue","id":"another"});
+    let queued = window(&mut client.lock().unwrap(), queued);
+    assert_eq!(queued["queued"][0]["id"], hex(11));
     calls.join().unwrap();
 }
 

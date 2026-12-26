@@ -1240,6 +1240,8 @@ fn every_way_to_open_something_else_drops_the_queue_that_waits_for_jellyfin() {
             ),
             "{open:?}: {result:?}"
         );
+        // A link is looked at first, and may be refused. The queue goes when it opens.
+        assert!(wait_for(|| session.snapshot().source.is_some()), "{open:?}");
         // A crash from here on must not bring the old queue back.
         assert!(!pending(saved.root()).exists(), "{open:?}");
         // Neither must a quit in private mode, which saves nothing itself.

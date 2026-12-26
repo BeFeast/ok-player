@@ -298,6 +298,7 @@ struct Place {
     names: usize,
 }
 
+#[cfg(target_os = "linux")]
 impl Place {
     fn new(path: PathBuf, file_system: &[u8], mount: u64) -> Self {
         let name = path.file_name().unwrap_or_default().to_string_lossy();

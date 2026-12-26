@@ -159,7 +159,6 @@ public sealed class QueueResumeTests : IDisposable
         Action<QueueResume>[] ways =
         [
             player => player.Cancel(),
-            player => player.PrivateChanged(true),
             player => player.HistoryCleared(),
             player => player.HistoryRemoved([_files[0]], null),
         ];
@@ -174,6 +173,41 @@ public sealed class QueueResumeTests : IDisposable
             Quit(player, new FrontQueue(null, null, null, AutoAdvance: true));
             Assert.False(Saved);
         }
+    }
+
+    /// <summary>In the session it does not come. Whether it is there after that depends on whether its disk had answered, so
+    /// that is a test of the core, which can hold the answer back.</summary>
+    [Fact]
+    public void A_private_session_wins_over_a_queue_still_being_read()
+    {
+        Leave();
+        var player = Start();
+        Assert.True(player.Reading);
+        player.PrivateChanged(true);
+        Assert.False(player.Reading);
+        Assert.Null(Taken(player));
+        Quit(player, new FrontQueue(null, null, null, AutoAdvance: true), privateSession: true);
+    }
+
+    [Fact]
+    public void A_file_in_the_Recycle_Bin_takes_only_its_entry_from_a_queue_still_being_read()
+    {
+        Leave();
+        var player = Start();
+        player.FileLeft(_files[0].ToUpperInvariant()); // Windows reads no case in names
+        player.FileLeft(_files[0]);
+        player.HistoryRemoved([_files[0]], null); // its entry goes too
+        Quit(player, new FrontQueue(null, null, null, AutoAdvance: true));
+
+        using var next = Start();
+        Assert.Equal(_files[1..], Taken(next)!.Playlist.Items);
+
+        // What the viewer removes from History afterwards takes the queue along, as ever.
+        Leave();
+        player = Start();
+        player.HistoryRemoved([_files[0]], null);
+        Quit(player, new FrontQueue(null, null, null, AutoAdvance: true));
+        Assert.False(Saved);
     }
 
     [Fact]

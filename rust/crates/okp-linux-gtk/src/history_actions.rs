@@ -253,7 +253,8 @@ async fn trash_history_source(
             crate::thumbnails::forget_posters(cache_dir, &posters);
             crate::thumbnails::forget_media_pictures(cache_dir, &pictures);
         }
-        // First its rows, then what is forgotten: the queues that held it come back without it.
+        // The queues that held it come back without it. Unlike what the viewer removes from
+        // History it forgets none of them.
         crate::queue_resume::drop_file(&mut state, source);
         if let Some(write) = state.queue_resume.saved_without(path) {
             // The player closes, and waits for this too.
@@ -264,7 +265,7 @@ async fn trash_history_source(
                     drop(answered);
                 });
         }
-        crate::queue_resume::forget_source(&mut state, source);
+        crate::queue_resume::file_left(&mut state, path);
     }
     result
 }
@@ -1544,6 +1545,57 @@ mod tests {
         // What the viewer removes from History still takes its queue along.
         crate::queue_resume::forget_source(&mut state, &other);
         assert!(state.playlist.for_next_start().is_none());
+    }
+
+    /// The saved queue of the last start was not shown yet, or the folder of the open film is being
+    /// read. Neither says that it holds the file.
+    #[test]
+    fn a_file_in_the_trash_costs_no_queue_that_is_still_being_read() {
+        let root = tempfile::tempdir().unwrap();
+        let [gone, plays, next] = ["1.mkv", "2.mkv", "3.mkv"].map(|name| {
+            let path = root.path().join(name);
+            fs::write(&path, b"fixture").unwrap();
+            PlaylistItem::Local(path)
+        });
+        let profile = root.path().join("profile");
+        let rows = vec![gone.clone(), plays.clone(), next.clone()];
+        let list = okp_core::playlist::Playlist::from_items(rows, Some(&plays), false);
+        let saved = okp_core::queue_resume::ResumeQueue::capture(&list, 30.0).unwrap();
+        let context = glib::MainContext::new();
+        let trashed = |state: &Rc<RefCell<PlayerState>>| {
+            let (trash, answer, _) = slow_trash();
+            let result = begin(&context, state, &gone, trash);
+            answer.send(Ok(())).unwrap();
+            until(&context, "the answer", || result.borrow().is_some());
+        };
+
+        okp_core::queue_resume::save(&profile, &saved).unwrap();
+        let state = player_with(root.path(), &gone);
+        let launch = |player: &mut PlayerState| {
+            let queue = &mut player.queue_resume;
+            queue.launch(Some(&profile), false, false, true);
+        };
+        launch(&mut state.borrow_mut());
+        trashed(&state);
+        let left = okp_core::queue_resume::take(&profile).unwrap();
+        assert_eq!(left.expect("the others").entries, saved.entries[1..]);
+
+        let state = player_with(root.path(), &gone);
+        {
+            let mut state = state.borrow_mut();
+            let PlaylistItem::Local(file) = &plays else {
+                unreachable!()
+            };
+            state.current_file = Some(file.clone());
+            let opened = okp_session::playlist::OpenOutcome::Opened;
+            state.playlist.followed_open(plays.clone(), opened);
+            assert!(state.playlist.is_reading());
+        }
+        trashed(&state);
+        crate::playlist_ops::settle_playlist(&state);
+        let state = state.borrow();
+        let list = state.playlist.for_next_start().expect("it comes back");
+        assert_eq!(list.items(), [plays.clone(), next]);
     }
 
     #[test]

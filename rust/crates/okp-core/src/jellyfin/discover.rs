@@ -43,7 +43,8 @@ pub(super) enum Shelf {
 pub(super) struct Source {
     folder_only: bool,
     folders: HashSet<(uuid::Uuid, uuid::Uuid)>,
-    /// Nobody knows which library it is in, and one was refused since the server listed it.
+    /// The server listed it without its folder, and may not list it any more: something that it could
+    /// be in was refused since.
     unsure: bool,
 }
 
@@ -1035,10 +1036,14 @@ impl Catalogue {
         let pages = shelves.map(|shelf| (shelf, self.pages.remove(&shelf)));
         let mut copies = std::mem::take(&mut self.copies);
         copies.retain(|id, source| {
-            if titles.contains(id) {
-                return source.survives(closed, self, id);
+            if titles.contains(id) && !source.survives(closed, self, id) {
+                return false;
             }
-            source.unsure |= source.folder_only && source.folders.is_empty();
+            // A list of a whole library names no folder in it, and a search not even the library.
+            source.unsure |= source.folder_only
+                && source.folders.iter().all(|(root, folder)| {
+                    root == folder && closed.iter().any(|(library, _)| library == root)
+                });
             true
         });
         for (shelf, page) in pages {
