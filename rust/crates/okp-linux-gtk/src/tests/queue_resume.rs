@@ -1,7 +1,9 @@
 //! Up Next across a stop and a new start (#993): the shell's own start, launch queue, engine and
 //! close code over one profile directory.
 
+use super::karaoke::{LocalKaraokeServer, ServerBehavior};
 use super::*;
+use crate::karaoke::ShellKaraoke;
 use crate::queue_resume::{
     begin_queue_resume, forget_source, poll_queue_resume, save_queue_for_next_start,
 };
@@ -3827,4 +3829,60 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
         assert_eq!(out, removed_before);
         run.stop();
     }
+}
+
+/// #1685: the window closes while a service works on a song and says nothing about the cancel.
+#[test]
+fn a_silent_karaoke_service_takes_nothing_from_what_a_close_saves() {
+    use okp_session::karaoke::{KaraokeAction, KaraokeState};
+    const GRACE: Duration = crate::save_video::SHUTDOWN_GRACE;
+    let folder = Folder::new();
+    let service = LocalKaraokeServer::start(ServerBehavior::HoldAndTakeCancelsSilently(
+        Duration::from_secs(12),
+    ));
+    let run = folder.playing();
+    seek_absolute(&run.state, 60.0);
+    run.until("the track plays past 60 s", |run| run.position() > 60.0);
+    let song = MediaSource::local(&folder.files[4]);
+    {
+        let mut state = run.state.borrow_mut();
+        let cache = folder.root.path().join("cache");
+        state.karaoke = ShellKaraoke::new(Some(cache), Some(service.base_url.clone()), None, 0);
+        state.karaoke.observe(Some(&song), true, None, false);
+        let _ = state.karaoke.dispatch(&KaraokeAction::Start {});
+    }
+    run.until("the service has the song", |run| {
+        let mut state = run.state.borrow_mut();
+        state.karaoke.poll();
+        state.karaoke.view().state == KaraokeState::Processing
+    });
+    let items = run.items();
+
+    // In the order of the window.
+    // Only the farewell has the time that a close has: a busy disk may need longer for the rest.
+    save_current_progress(&run.state);
+    let queue = save_queue_for_next_start(&run.state, LIMIT).expect("a queue to write");
+    let _ = run.state.borrow_mut().history.finish();
+    let start = Instant::now();
+    let farewell = run.state.borrow_mut().karaoke.shutdown_detached(GRACE);
+    farewell.expect("a service to tell").join().unwrap();
+    let took = start.elapsed();
+    queue.join().unwrap();
+
+    assert!(took >= GRACE && took < Duration::from_secs(10), "{took:?}");
+    run.until("the service has heard of it", |_| {
+        service.cancel_count() == 1
+    });
+    assert!(folder.document().exists());
+    run.state.borrow_mut().mpv.take();
+    let run = folder.start();
+    run.until_loaded();
+    assert_eq!(run.items(), items);
+    run.until("the place is back", |run| {
+        (59.0..70.0).contains(&run.position())
+    });
+    // Nobody works on a song now.
+    let nobody = run.state.borrow_mut().karaoke.shutdown_detached(GRACE);
+    assert!(nobody.is_none());
+    run.stop();
 }
