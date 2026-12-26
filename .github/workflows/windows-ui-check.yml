@@ -128,7 +128,9 @@ jobs:
           - { name: stopped-queue, scenarios: "'stopped-queue', 'stopped-queue-later', 'jellyfin-refused-shuffle', 'jellyfin-refused-loading', 'tracks-after-restart'" }
           - { name: saved-queue, scenarios: "'saved-queue'" }
           - { name: silent-disk, scenarios: "'silent-disk'" }
+          - { name: share-queue, scenarios: "'share-queue'" }
           - { name: silent-disk-clear, scenarios: "'silent-disk-clear'" }
+          - { name: silent-disk-trash, scenarios: "'silent-disk-trash'" }
           - { name: film-choices, scenarios: "'film-choices', 'jellyfin-film-waits', 'second-subtitles', 'stopped-queue-panel', 'waiting-bar-button'" }
           - { name: tracks, scenarios: "'tracks-of-a-film', 'chosen-jellyfin-tracks', 'waiting-queue-kept'" }
           - { name: play-next, scenarios: "'play-next'" }

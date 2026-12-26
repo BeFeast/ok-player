@@ -88,6 +88,23 @@ public sealed class PlaylistLibraryTests : IDisposable
     }
 
     [Fact]
+    public void A_playlist_may_hold_a_file_on_a_share_and_none_of_a_device()
+    {
+        if (!OperatingSystem.IsWindows())
+            return; // a share has no such name elsewhere
+        PlaylistEntry[] entries =
+        [
+            new("Share", new PlaylistSource.Local(@"\\nas.invalid\films\a.mkv")),
+            new("Device", new PlaylistSource.Local(@"\\?\C:\films\a.mkv")),
+            new("Pipe", new PlaylistSource.Local(@"\\nas.invalid\pipe\a.mkv")),
+        ];
+        Assert.Equal([1, 2], Library.RefusedEntries(entries));
+        Library.SaveSnapshot("Films", [entries[0]]); // and the server is not asked
+        var saved = Assert.IsType<PlaylistContent.Snapshot>(Assert.Single(Library.Load()).Content);
+        Assert.Equal(entries[0], Assert.Single(saved.Entries));
+    }
+
+    [Fact]
     public void A_library_in_use_refuses_an_edit_and_loses_nothing()
     {
         var id = Library.SaveSnapshot("Queue", [LocalFile()]);

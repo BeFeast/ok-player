@@ -6269,6 +6269,7 @@ Scenario 'jellyfin-refused-loading' {
 
 # What the scenarios of the saved queue share. Dot-source it.
 function Use-SavedQueue {
+  $beforeClosing = $null
   $documents = { @(Get-ChildItem $Profiles -Filter 'queue-resume*.json' | ForEach-Object Name) -join ', ' }
   $list = Join-Path $Media 'saved-queue.m3u'
   '#EXTM3U', (Get-FilmPath $Films[1]), (Get-FilmPath $Films[3]) | Set-Content $list
@@ -6290,6 +6291,7 @@ function Use-SavedQueue {
     Send-Key 'Space' # else it plays on until it is closed
     Start-Sleep -Seconds 1
     $script:Left.Time = Get-PlayingTime
+    if ($beforeClosing) { & $beforeClosing }
     Stop-Player
     Write-Line "  left: $($Left.Rows), at $($Left.Time) s; on disk: $(& $documents)"
     Assert (& $documents) 'No document was left.'
@@ -6508,6 +6510,43 @@ Scenario 'silent-disk' {
     & $assertBack 'the start with the disk back'
   }
 }
+Scenario 'share-queue' {
+  . Use-SavedQueue
+  foreach ($all in $true, $false) {
+    Step "a queue $($all ? 'from a network share' : 'with one file from a network share') is back at the next start" {
+      $share = { param([string]$Path) '\\localhost\' + $Path[0] + '$' + $Path.Substring(2) }
+      $one = & $share (Get-FilmPath $Films[1]); $two = & $share (Get-FilmPath $Films[3])
+      Assert (Test-Path $one) "There is no share: $one."
+      '#EXTM3U', ($all ? $one : (Get-FilmPath $Films[1])), $two | Set-Content $list
+      & $leave
+      Start-Player
+      & $assertBack 'the next start'
+      Stop-Player
+    }
+  }
+  Step 'a queue whose share goes away before the player is closed is back once the share is' {
+    $folder = Split-Path (Get-FilmPath $Films[1])
+    $connect = { New-SmbShare -Name 'okp-films' -Path $folder -ReadAccess (whoami) | Out-Null }
+    & $connect
+    try {
+      $one = "\\localhost\okp-films\$(Split-Path (Get-FilmPath $Films[1]) -Leaf)"
+      Assert (Test-Path $one) "There is no share: $one."
+      '#EXTM3U', $one, (Get-FilmPath $Films[3]) | Set-Content $list
+      $beforeClosing = { Remove-SmbShare -Name 'okp-films' -Force; Assert (-not (Test-Path $one)) 'The share is still there.' }
+      & $leave
+      $beforeClosing = $null
+      Start-Player
+      Start-Sleep -Seconds 2
+      Stop-Player
+      Write-Line "  after a start without the share, on disk: '$(& $documents)'"
+      & $connect
+      Assert (Test-Path $one) 'The share has not come back.'
+      Start-Player
+      & $assertBack 'the start with the share back'
+      Stop-Player
+    } finally { Remove-SmbShare -Name 'okp-films' -Force -ErrorAction Ignore }
+  }
+}
 Scenario 'silent-disk-clear' {
   if (-not $StandIn) { Skip 'a queue whose disk is silent, and Clear history' $NoStandIn; return }
   . Use-SavedQueue
@@ -6530,6 +6569,36 @@ Scenario 'silent-disk-clear' {
     Start-Player
     & $assertNothing 'the start after Clear'
     Assert (-not $there) 'The document outlived Clear.'
+  }
+}
+Scenario 'silent-disk-trash' {
+  if (-not $StandIn) { Skip 'a queue whose disk is silent, and Move to Trash' $NoStandIn; return }
+  . Use-SavedQueue
+  Connect-SilentDrive
+  '#EXTM3U', (Get-FilmPath $Films[1]), (Get-FilmPath $Films[2]), (Get-FilmPath $Films[3]) | Set-Content $list
+  Step 'while the disk is silent, a later film of the queue is moved to the Trash: the queue comes back without it' {
+    Start-OnSilentDisk
+    Press (Find 'History' 'Button' $MainWindow)
+    $more = Find "More, $($Films[3])" 'Button' $MainWindow
+    $more.SetFocus()
+    Press $more
+    Press (Find 'Move to Trash…' 'MenuItem')
+    Press (Find 'Move to Trash' 'Button')
+    Find 'Moved to Trash and removed from history' 'Text' | Out-Null
+    Assert (-not (Test-Path (Get-FilmPath $Films[3]))) 'The film is still in its folder.'
+    Stop-Player
+    $then = $Asked.Elapsed.TotalSeconds; $there = & $documents
+    Write-Line "  on disk: '$there'"
+    Assert-StillSilent $then
+    Assert $there 'The document is gone.'
+    # The disk is back. The rest of the document stays as the player has left it.
+    $content = Get-Content $Document -Raw | ConvertFrom-Json -AsHashtable
+    Write-Line "  rows on disk: $(($content.paths | ForEach-Object { Split-Path $_ -Leaf }) -join ' / ')"
+    $content.paths[$content.index] = Get-FilmPath $Films[1]
+    $content | ConvertTo-Json -Depth 8 -Compress | Set-Content $Document -NoNewline
+    $script:Left.Rows = "$($Films[1]) / $($Films[2])"
+    Start-Player
+    & $assertBack 'the start with the disk back'
   }
 }
 

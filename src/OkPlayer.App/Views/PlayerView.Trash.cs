@@ -10,6 +10,7 @@ public sealed partial class PlayerView
     {
         HistorySurface.ClosePlayback = CloseForTrash;
         HistorySurface.DropFromQueues = DropFromQueues;
+        HistorySurface.DroppedFromQueues = _queueResume.FilesLeft;
         HistorySurface.LongToastRequested += ShowToast;
     }
 
