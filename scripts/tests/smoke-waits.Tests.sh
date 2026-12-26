@@ -33,7 +33,8 @@ grep -q 'the process ended before this came: a word of it' "$TEST_ROOT/said" || 
 
 # The checks themselves, with a player that starts, says nothing and shows no window.
 silent="$TEST_ROOT/player"
-printf '#!/bin/sh\nexec sleep 600\n' >"$silent"
+# A check may give the player a PATH of its own.
+printf '#!/bin/sh\nexec %s 600\n' "$(type -P sleep)" >"$silent"
 chmod +x "$silent"
 wrong=0
 # A check reads nothing: ffmpeg in it would take the rest of the list.
