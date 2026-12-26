@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
@@ -633,7 +634,7 @@ struct Document<'a> {
     index: usize,
     position: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    current: Option<Fingerprint>,
+    current: Option<Current>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     playback: Option<Playback>,
 }
@@ -673,11 +674,26 @@ where
     deserializer.deserialize_seq(Entries(std::marker::PhantomData))
 }
 
+/// What was known of the current file at the quit.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+enum Current {
+    Seen(Fingerprint),
+    Unknown(Unknown),
+}
+
+/// Its disk or server did not answer. The file that is there at the next launch is taken for it.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Unknown {
+    NoAnswer,
+}
+
 // As in local_catalog, Unix file identity catches a replacement even when
 // size and modification time match. No media scan or content hashing.
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Fingerprint {
+pub(crate) struct Fingerprint {
     size: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -1008,13 +1024,37 @@ impl ResumeQueue {
 
     // Check the entire list before probing just the current occurrence (when
     // local). Earlier and future entries may live on disconnected volumes.
-    fn fingerprint(&self, slot: Slot) -> io::Result<Option<Fingerprint>> {
+    /// `ask` asks for the current file. When its disk fails, or says nothing for as long as `wait`, that
+    /// costs no queue. A file that is gone does.
+    fn current(
+        &self,
+        slot: Slot,
+        wait: Option<Duration>,
+        ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send + 'static,
+    ) -> io::Result<Option<Current>> {
         self.check(slot)?;
         let Some(file) = self.current_path() else {
             return Ok(None);
         };
-        let found = Fingerprint::of(file)?.ok_or(ErrorKind::InvalidInput)?;
-        Ok(Some(found))
+        let answer = if let Some(wait) = wait {
+            let (send, receive) = mpsc::channel();
+            let path = file.to_owned();
+            // It may never end, and nobody waits for it then.
+            std::thread::Builder::new()
+                .name("queue-current".into())
+                .spawn(move || send.send(ask(&path)))?;
+            receive
+                .recv_timeout(wait)
+                .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+        } else {
+            ask(file)
+        };
+        match answer {
+            Ok(Some(found)) => Ok(Some(Current::Seen(found))),
+            Ok(None) => Err(ErrorKind::InvalidInput.into()),
+            Err(error) if says_gone(&error, file) => Err(error),
+            Err(_) => Ok(Some(Current::Unknown(Unknown::NoAnswer))),
+        }
     }
 
     /// Whether the queue may be written down and read again. Asks no disk.
@@ -1079,7 +1119,7 @@ impl ResumeQueue {
 
 impl Fingerprint {
     /// `None` when there is something else than a regular file.
-    fn of(path: &Path) -> io::Result<Option<Self>> {
+    pub(crate) fn of(path: &Path) -> io::Result<Option<Self>> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let Some((_, meta)) = open_regular(path)? else {
@@ -1188,13 +1228,24 @@ pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSav
 
 /// [`prepare`] for one of the documents.
 pub fn prepare_in(config_dir: &Path, slot: Slot, queue: &ResumeQueue) -> io::Result<PreparedSave> {
+    prepare_with(config_dir, slot, queue, None, Fingerprint::of)
+}
+
+/// [`prepare_in`], where `ask` asks for the current file, and its disk has `wait` to answer.
+pub(crate) fn prepare_with(
+    config_dir: &Path,
+    slot: Slot,
+    queue: &ResumeQueue,
+    wait: Option<Duration>,
+    ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send + 'static,
+) -> io::Result<PreparedSave> {
     // Windows paths lose `..` before they reach a queue.
     let queue = if cfg!(windows) {
         Cow::Borrowed(queue)
     } else {
         queue.without_parent_steps(parent_steps::WAIT, parent_steps::folder)
     };
-    let current = queue.fingerprint(slot)?;
+    let current = queue.current(slot, wait, ask)?;
     stage(config_dir, slot, &queue, current)
 }
 
@@ -1203,7 +1254,7 @@ fn stage(
     config_dir: &Path,
     slot: Slot,
     queue: &ResumeQueue,
-    current: Option<Fingerprint>,
+    current: Option<Current>,
 ) -> io::Result<PreparedSave> {
     let path = state_path(config_dir, slot)?;
     let bytes = serde_json::to_vec(&Document {
@@ -1388,18 +1439,25 @@ impl Unshown {
                 Err(e) => return Err(e),
             }
         }
-        if Generation::of(&taken.symlink_metadata()?) != self.generation {
+        // On Windows a rename that is under way follows the file to its new name: another launch may
+        // have taken it from this one at any step from here on.
+        let found = match taken.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            found => found?,
+        };
+        if Generation::of(&found) != self.generation {
             // Saved since, and only a still newer one goes before it.
             let _ = taken.persist_noclobber(&self.path);
             return Ok(false);
         }
-        let taken = taken.keep().map_err(|e| e.error)?;
+        let taken = match taken.keep() {
+            Err(e) if e.error.kind() == ErrorKind::NotFound => return Ok(false),
+            taken => taken.map_err(|e| e.error)?,
+        };
         let mut tries = 0;
         loop {
             match remove(&taken) {
                 Ok(()) => return Ok(true),
-                // On Windows a rename that is under way follows the file to its new name: another
-                // launch has taken it from this one.
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
                 Err(e) if refused_for_now(&e, &mut tries) => {}
                 Err(_) => break,
@@ -1541,14 +1599,21 @@ fn parse_with(
         return Ok(current.is_none().then_some(queue));
     };
     match ask(file) {
-        Ok(found) => Ok((found.is_some() && found == current).then_some(queue)),
+        Ok(found) => {
+            let same = match (found, current) {
+                (Some(found), Some(Current::Seen(then))) => found == then,
+                (Some(_), Some(Current::Unknown(_))) => true,
+                _ => false,
+            };
+            Ok(same.then_some(queue))
+        }
         Err(error) if says_gone(&error, file) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
 /// The queue of a document, and what was known of its current file. Asks no disk.
-fn decode(bytes: &[u8]) -> Option<(ResumeQueue, Option<Fingerprint>)> {
+fn decode(bytes: &[u8]) -> Option<(ResumeQueue, Option<Current>)> {
     if bytes.len() > MAX_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
         return None;
     }
@@ -2158,7 +2223,12 @@ pub(crate) mod tests {
         clear(config).unwrap();
         for bad in [
             PathBuf::from("relative.mp3"),
-            PathBuf::from("//server/share/song.mp3"),
+            // A list of the viewer may name a share on Windows.
+            PathBuf::from(if cfg!(windows) {
+                "//?/C:/song.mp3"
+            } else {
+                "//server/share/song.mp3"
+            }),
             PathBuf::from("file:///music/song.flac"),
             PathBuf::from("https://cdn.example/song.mp3"),
             PathBuf::from("okpjellyfin://session/song.mp3"),
@@ -2679,6 +2749,59 @@ pub(crate) mod tests {
         let bad = bad.to_string();
         let read = parse_with(bad.as_bytes(), Slot::Shared, |_| panic!("asked"));
         assert_eq!(read.unwrap(), None);
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_at_the_quit_costs_no_queue() {
+        type Ask = Box<dyn FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send>;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile");
+        let queue = fixture(dir.path());
+        let film = queue.current_path().unwrap().to_owned();
+        let no_answer = if cfg!(windows) { 53 } else { 5 };
+        let (silent, over) = mpsc::channel::<()>();
+        let asks: [(&str, Ask); 2] = [
+            (
+                "an error",
+                Box::new(move |_| Err(io::Error::from_raw_os_error(no_answer))),
+            ),
+            (
+                "silence",
+                Box::new(move |_| {
+                    let _ = over.recv();
+                    Ok(None)
+                }),
+            ),
+        ];
+        let wait = Some(Duration::from_millis(50));
+        for (what, ask) in asks {
+            let prepared = prepare_with(&config, Slot::Shared, &queue, wait, ask);
+            prepared.unwrap().commit().unwrap();
+            assert_eq!(read_document(&config)["current"], "no_answer", "{what}");
+            assert_eq!(take(&config).unwrap().as_ref(), Some(&queue), "{what}");
+        }
+        drop(silent);
+
+        // There was no answer, but there is one now: the film is gone, or it is something else.
+        let written = || {
+            let ask = move |_: &Path| Err(io::Error::from_raw_os_error(no_answer));
+            prepare_with(&config, Slot::Shared, &queue, None, ask)
+                .unwrap()
+                .commit()
+                .unwrap();
+        };
+        written();
+        fs::remove_file(&film).unwrap();
+        assert_eq!(take(&config).unwrap(), None);
+        written();
+        fs::create_dir(&film).unwrap();
+        assert_eq!(take(&config).unwrap(), None);
+
+        // A disk that says that the film is gone costs the queue at the quit.
+        let wait = Some(Duration::from_secs(20));
+        let gone = |_: &Path| Err(io::Error::from_raw_os_error(2));
+        assert!(prepare_with(&config, Slot::Shared, &queue, wait, gone).is_err());
+        assert!(prepare_with(&config, Slot::Shared, &queue, wait, |_| Ok(None)).is_err());
     }
 
     #[test]

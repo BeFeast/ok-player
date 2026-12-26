@@ -29,7 +29,7 @@ internal static class QueueCapture
     internal const string TemporaryAddress = "A stream address may stop working, so it cannot be saved.";
     internal const string JellyfinGone = "Sign in to Jellyfin and open this title again to save it.";
     internal const string JellyfinSong = "Songs from Jellyfin cannot be saved in a playlist here yet.";
-    internal const string Refused = "Its path cannot be saved. Files on a network share need a drive letter.";
+    internal const string Refused = "Its path cannot be saved.";
 
     /// <exception cref="PlaylistProblem">Nothing can be saved now.</exception>
     public static async Task<CapturedQueue> TakeAsync(PlayerQueue queue, JellyfinService jellyfin, IPlaylistLibrary library)
