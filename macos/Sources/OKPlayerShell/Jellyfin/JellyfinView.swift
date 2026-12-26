@@ -232,7 +232,7 @@ struct JellyfinView: View {
                         .disabled(!library.canChangeSync)
                 }.padding(.horizontal, 22).padding(.vertical, 8)
             }
-            if let problem = library.problem {
+            if !library.policyOwed, let problem = library.problem {
                 HStack {
                     Image(systemName: "exclamationmark.circle")
                     Text(problem).textSelection(.enabled)
@@ -256,6 +256,14 @@ struct JellyfinView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, inset)
+            } else if library.policyOwed {
+                // The bar above stays: a search or another shelf asks the server again too.
+                VStack(spacing: 12) {
+                    Text(library.policyProblem ?? "").textSelection(.enabled).multilineTextAlignment(.center)
+                    if library.payingPolicy { ProgressView().controlSize(.small) }
+                    else { Button("Try Again", action: library.refresh) }
+                }
+                .padding(22).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ZStack(alignment: .top) {
                     let showCollection = library.selection == nil && library.directory == nil

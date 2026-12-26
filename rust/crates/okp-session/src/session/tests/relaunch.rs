@@ -842,6 +842,35 @@ fn relaunch_a_quit_after_retry_of_the_restored_film_keeps_the_queue_and_its_plac
     }
 }
 
+/// #1673: the address of a Jellyfin title ends with the content policy it was given under. Up Next
+/// stops at that title and says so. It does not go on to the one behind it.
+#[test]
+fn up_next_stops_at_a_jellyfin_title_whose_address_was_withdrawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let film = MediaSource {
+        kind: SourceKind::Url,
+        location: "okpjellyfin://withdrawn/Film.mkv".into(),
+        path_bytes: None,
+    };
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    // As a row of a saved playlist once its policy is over.
+    let row = MediaSource::local(queue.entries[3].local_path().unwrap()).to_item();
+    lock(&session.shared.state)
+        .playlist
+        .authorized_row(&row, film.to_item());
+    engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+    assert!(wait_for(
+        || session.snapshot().source.as_ref() == Some(&film)
+    ));
+    engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    let left = playlist(&session);
+    assert_eq!((left.items.len(), left.current_index), (6, Some(3)));
+    assert_eq!(session.snapshot().source, Some(film));
+}
+
 /// #1678: the player is started without the drive of the last film and closed again.
 #[cfg(unix)]
 #[test]
