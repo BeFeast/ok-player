@@ -473,7 +473,7 @@ fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn retry_of_a_restored_film_plays_when_it_has_played() {
     on_gtk_thread(|| {
-        for played in [true, false] {
+        for (played, tries) in [(true, 1), (true, 3), (false, 1)] {
             let server = server();
             let folder = tempfile::tempdir().unwrap();
             let (player, left) = Player::returned(&server, folder.path());
@@ -489,6 +489,13 @@ fn retry_of_a_restored_film_plays_when_it_has_played() {
             player.until("the pause ends with what waited", || {
                 !player.playback().paused
             });
+            for _ in 1..tries {
+                // The server is still away.
+                crate::playlist_ops::retry_failed_media(&player.state);
+                let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+                let state = &player.state;
+                crate::playlist_ops::apply_endfile_error(state, -13, entry, Some(&path), &[]);
+            }
             crate::playlist_ops::retry_failed_media(&player.state);
             player.until("it is back", || {
                 let playback = player.playback();

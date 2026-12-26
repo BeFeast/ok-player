@@ -600,7 +600,7 @@ impl SessionHistory {
         let replaced = replaced.filter(|replaced| replaced.source == source);
         // The viewer clicked the row that waited. What they had chosen for it goes with it, until it
         // has loaded and that is written down. So it does when an open of it was refused in between.
-        let behind = behind.filter(|behind| behind.source == source && !behind.passed_private);
+        let behind = behind.filter(|behind| behind.source == source);
         let choices = replaced
             .as_ref()
             .map(|waited| waited.choices.clone())

@@ -839,6 +839,28 @@ mod tests {
         run_until(context, || Instant::now() >= until);
     }
 
+    /// Open the gate and run the main context until the check that waited there has reported.
+    /// Its timer holds the queue, which `holders` held before the check began. Left behind, the
+    /// timer fires on the thread of the next test, and that ends the whole test process.
+    fn let_the_late_check_answer(
+        context: &glib::MainContext,
+        player: &Player,
+        probe: &GatedProbe,
+        holders: usize,
+    ) {
+        assert!(
+            Rc::strong_count(&player.delivery) > holders,
+            "the check still waits"
+        );
+        probe.open();
+        run_until(context, || Rc::strong_count(&player.delivery) == holders);
+        assert_eq!(
+            Rc::strong_count(&player.delivery),
+            holders,
+            "the late check never reported"
+        );
+    }
+
     /// `encodeURIComponent` of raw bytes.
     fn encode(bytes: &[u8]) -> String {
         bytes
@@ -1518,6 +1540,7 @@ mod tests {
         let player = Player::running(probe);
         let a = player.clip("one", "A.mkv");
         let b = player.clip("two", "B.mkv");
+        let holders = Rc::strong_count(&player.delivery);
         // A link whose check outlives the apply deadline, and a file-manager launch behind it.
         release_with_deadline(
             &player,
@@ -1540,8 +1563,7 @@ mod tests {
         mark_startup_player_ready(&player.delivery, &player.state);
         settle(&context, &player.delivery);
         assert_eq!(player.current_file(), Some(b.clone()));
-        probe.open();
-        run_for(&context, Duration::from_millis(50));
+        let_the_late_check_answer(&context, &player, probe, holders);
         assert_eq!(
             player.current_file(),
             Some(b),
@@ -1879,6 +1901,7 @@ mod tests {
         let player = Player::running(probe);
         let a = player.clip("one", "A.mkv");
         let page = "http://127.0.0.1:9/watch?v=later";
+        let holders = Rc::strong_count(&player.delivery);
 
         release_with_deadline(
             &player,
@@ -1892,8 +1915,7 @@ mod tests {
 
         // A's check answers at last: its stale ticket changes nothing.
         let generation = player.generation();
-        probe.open();
-        run_for(&context, Duration::from_millis(100));
+        let_the_late_check_answer(&context, &player, probe, holders);
         assert_eq!(player.generation(), generation);
         assert_eq!(player.state.borrow().current_url.as_deref(), Some(page));
         assert_eq!(player.current_file(), None);
