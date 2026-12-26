@@ -22,7 +22,7 @@ public static partial class PlayerTools
     }
 
     /// <summary>Call it as soon as the program has started. When Windows refuses, it runs as it would without this.</summary>
-    internal static void Join(Process process)
+    public static void Join(Process process)
     {
         if (!OperatingSystem.IsWindows() || Job.Value is not { } job)
             return;
