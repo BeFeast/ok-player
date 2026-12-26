@@ -1747,6 +1747,85 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             Assert.Equal(cleared ? [] : order, front.ShuffledOrder);
     }
 
+    /// <summary>The video was closed in the session and opened again, so the queue in front is another one than before. What the
+    /// viewer sets there after the session is not taken back with what the session has set.</summary>
+    [Theory]
+    [InlineData("in the session", true)]
+    [InlineData("in the session", false)] // they set nothing: what the session has set goes
+    [InlineData("chosen in the session, opened after it", true)]
+    [InlineData("the queue comes to it after the session", true)]
+    public void What_the_viewer_sets_after_the_session_stays_also_when_the_video_was_opened_again_in_it(string opened, bool sets)
+    {
+        const string Last = "/films/last.mkv", Private = "/films/private.mkv", Added = "/films/added.mkv";
+        var waiting = _core.Take([Page, File, Last], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, Page, false);
+        _return.CameBack(waiting);
+        SetPrivate(true);
+        _return.Open(Page);
+        _return.Plays(300, 600);
+        _player.Closes();
+        int switches = Resume.PrivateSwitches;
+        bool comes = opened.StartsWith("the queue", StringComparison.Ordinal), late = opened.StartsWith("chosen", StringComparison.Ordinal);
+        var front = new Playlist(comes ? [Private, Page] : [Page], comes ? Private : Page, sort: false) { Repeat = RepeatMode.One };
+        if (!late)
+        {
+            _player.Opens(front.Current!, front);
+            _return.QueueOpened(MediaLane.Video);
+            _return.Plays(100, 600);
+        }
+        SetPrivate(false);
+        if (late)
+        {
+            _return.OpensAcross(switches);
+            _player.Opens(Page, front);
+            _return.QueueOpened(MediaLane.Video);
+            Resume.OpenedSince(switches);
+        }
+        if (comes)
+        {
+            _player.Opens(Page, front);
+            _return.Plays(100, 600);
+            Assert.True(front.Remove(0));
+        }
+        Assert.NotNull(Resume.PutAway);
+        if (sets)
+        {
+            (front.Repeat, front.Shuffle) = (RepeatMode.All, true);
+            _return.Plays(120, 600);
+        }
+
+        Assert.True(_return.ChosenAnew(MediaLane.Video));
+
+        Assert.Same(front, _player.Queue);
+        Assert.Equal((sets ? RepeatMode.All : RepeatMode.Off, sets), (front.Repeat, front.Shuffle));
+        front.QueueInsert(Page, [Added], QueueInsertMode.Append);
+        _player.Closes(); // and the one from before has it too
+        Assert.Equal([Page, File, Last, Added], _player.Queue!.Items);
+        Assert.Equal((sets ? RepeatMode.All : RepeatMode.Off, sets), (_player.Queue.Repeat, _player.Queue.Shuffle));
+    }
+
+    /// <summary>The viewer has not seen the queue from before in it, so they do not let that go.</summary>
+    [Fact]
+    public void Taking_the_video_out_of_another_queue_with_it_leaves_the_one_from_before()
+    {
+        StartInAVideo();
+        SetPrivate(true);
+        _return.Open(Page);
+        _return.Plays(300, 600);
+        _player.Closes();
+        var front = new Playlist([Page, "/films/other.mkv"], Page, sort: false);
+        _player.Opens(Page, front);
+        _return.QueueOpened(MediaLane.Video);
+        SetPrivate(false);
+        _return.Plays(310, 600);
+        _player.Opens("/films/other.mkv", front);
+        _return.Plays(5, 600);
+        Assert.True(front.Remove(0));
+        _player.Closes();
+        Assert.Equal((Page, false), (_player.Shown, _player.Active));
+        Assert.Equal([Page, File], _player.Queue!.Items);
+    }
+
     /// <summary>Whatever a session and the viewer after it do to the queue: once it is like any other, nothing of the session is
     /// in it, and without a step in the session it always is. OKP_RANDOM_CHOSEN = "seed count" tries more of them.</summary>
     [Fact]
@@ -1779,7 +1858,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Playlist front = _player.Queue!;
         var steps = new List<string>();
         var mayGo = new HashSet<string>(); // what the viewer has taken out
-        (RepeatMode Repeat, bool Shuffle) modes = (front.Repeat, front.Shuffle);
+        (RepeatMode Repeat, bool Shuffle) before = (front.Repeat, front.Shuffle), modes = before;
         bool Steps(int count, string folder)
         {
             bool any = false;
@@ -1815,6 +1894,20 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             return true;
         }
         bool touched = random.Next(3) > 0 && Steps(random.Next(1, 4), "/private/");
+        if (random.Next(4) == 0) // it is closed there and opened again
+        {
+            touched = true;
+            _player.Closes();
+            front = new Playlist([Page, .. Enumerable.Range(0, random.Next(3)).Select(i => $"/private/anew{i}.mkv")], Page, sort: false)
+            {
+                Repeat = front.Repeat, Shuffle = front.Shuffle,
+            };
+            _player.Opens(Page, front);
+            _return.QueueOpened(MediaLane.Video);
+            _return.Plays(300, 600);
+            steps.Add("opened anew");
+        }
+        modes = before;
         SetPrivate(false);
         Steps(random.Next(7), "/films/");
 
@@ -1871,7 +1964,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         if (cleared)
             Assert.Equal([Page, "/films/added.mkv"], Quit()!.Value.Items);
         _player.Closes();
-        string[]? left = cleared ? null : [Page, File]; // the viewer did not touch the other one
+        string[]? left = cleared ? null : [Page, File, "/films/added.mkv"]; // the viewer has added it since the session
         Assert.Equal(left, _player.Queue?.Items);
     }
 
