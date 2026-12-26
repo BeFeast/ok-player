@@ -605,6 +605,9 @@ mod tests {
         refused.stream.set_nonblocking(false).unwrap();
         refused.stream.peek(&mut [0]).unwrap();
         refused.stream.set_nonblocking(true).unwrap();
+        // It is taken in time, and the time stays the same.
+        assert!(refused.stays(start + LEAVING_TIME / 2));
+        assert_eq!(refused.bytes_left, LEAVING_BYTES - 1);
         assert!(!refused.stays(start + LEAVING_TIME));
     }
 
@@ -629,8 +632,14 @@ mod tests {
         let (_phones, waiting): (Vec<_>, Vec<_>) = (0..MAX_LEAVING).map(|_| leaving()).unzip();
         server.shared.connections().leaving = waiting;
         let mut phone = ask(&server);
-        // Either the answer and its end, or a reset.
-        let _ = phone.read_to_end(&mut Vec::new());
+        // Either the answer and its end, or a reset, but not a wait.
+        if let Err(error) = phone.read_to_end(&mut Vec::new()) {
+            use io::ErrorKind::{ConnectionAborted, ConnectionReset};
+            let reset = matches!(error.kind(), ConnectionReset | ConnectionAborted);
+            assert!(reset, "{error:?}");
+        }
+        // Nobody keeps the player's end either, or sending would go on.
+        soon("it is still open", || (&phone).write_all(b"a").is_err());
         let connections = server.shared.connections();
         assert_eq!(connections.leaving.len(), MAX_LEAVING);
         assert_eq!(connections.open.len(), MAX_PER_STRANGER);
@@ -653,6 +662,11 @@ mod tests {
         server.shared.connections().leaving.push(refused);
         let shared = Arc::clone(&server.shared);
         std::thread::spawn(move || close_leaving(&shared));
+        // Once it has taken something the thread runs, and only then the session begins.
+        phone.write_all(b"a").unwrap();
+        soon("nobody looks after it", || {
+            server.shared.connections().leaving[0].bytes_left < LEAVING_BYTES
+        });
         shell.private.store(true, Ordering::Release);
         assert_eq!(phone.read(&mut [0; 8]).unwrap(), 0);
         assert!(server.shared.connections().leaving.is_empty());
