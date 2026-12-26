@@ -1625,6 +1625,21 @@ mod tests {
             .collect()
     }
 
+    /// Whether a program of `group` still runs. One that has ended keeps its number until somebody
+    /// waits for it, and the first process of a container may never do that.
+    fn group_runs(group: libc::pid_t) -> bool {
+        let runs = |entry: fs::DirEntry| {
+            let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+            // `number (name) state parent group ...`, and a name may hold anything.
+            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+            let state = fields.next()?;
+            let its_group: libc::pid_t = fields.nth(1)?.parse().ok()?;
+            Some(its_group == group && !matches!(state, "Z" | "X"))
+        };
+        let mut processes = fs::read_dir("/proc").unwrap().flatten();
+        processes.any(|entry| runs(entry) == Some(true))
+    }
+
     #[test]
     fn an_xdg_mime_that_never_answers_is_ended_and_not_asked_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -1643,7 +1658,7 @@ mod tests {
         assert!(!dir.path().join("gave-up").exists(), "it ended by itself");
         let group: libc::pid_t = asked[0].split(' ').next().unwrap().parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while unsafe { libc::kill(-group, 0) } == 0 {
+        while group_runs(group) {
             assert!(Instant::now() < deadline, "a program was left behind");
             thread::sleep(Duration::from_millis(10));
         }
@@ -1719,7 +1734,7 @@ mod tests {
         tools.end();
         assert_eq!(asks.join().unwrap(), None);
         assert_eq!(asked(dir.path()).len(), 1, "another one was started");
-        while unsafe { libc::kill(-group, 0) } == 0 {
+        while group_runs(group) {
             assert!(Instant::now() < deadline, "a program was left behind");
             thread::sleep(Duration::from_millis(5));
         }
