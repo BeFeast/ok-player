@@ -367,6 +367,11 @@ impl HistoryStore {
         self.recording_session.suppress_private(source);
     }
 
+    /// See [`HistoryRecordingSession::played_after_removal`].
+    pub(crate) fn played_after_removal(&mut self, source: &PlaylistItem) {
+        self.recording_session.played_after_removal(source);
+    }
+
     /// See [`HistoryRecordingSession::queue_reached`].
     pub(crate) fn queue_reached(&mut self, source: &PlaylistItem) {
         self.recording_session.queue_reached(source);

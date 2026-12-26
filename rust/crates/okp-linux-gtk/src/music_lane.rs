@@ -8,6 +8,7 @@
 use super::*;
 use okp_core::media_lanes::{LaneChange, MediaLane, ParkedLane};
 use okp_core::music_library::MusicAlbum;
+use okp_session::history::OpenedAs;
 
 pub(crate) type Lanes = okp_core::media_lanes::MediaLanes<SessionPlaylist>;
 
@@ -444,19 +445,19 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
             if state.private_session {
                 state.playlist.keep_private(); // the session shows it from now on
             }
+            let was_held = opened_as.as_ref().is_some_and(OpenedAs::was_held);
             if let Some(mut opened) = opened_as {
                 if state.playlist.is_private() {
                     opened.in_private_queue();
                 }
                 state.history.returned_as(&opened);
-                // The row that waited was withdrawn meanwhile. The one in its place waits as it did.
-                if row_is_new {
-                    if opened.was_held() {
-                        state.history.holds_for_play();
-                    } else if opened.awaited_play() {
-                        state.history.restored_item_loads();
-                    }
-                }
+            }
+            // The row that was set aside is gone since. Nobody has chosen the one in its place, which
+            // comes back paused, and that pause is the viewer's or the player's as before.
+            if row_is_new && was_held {
+                state.history.holds_for_play();
+            } else if row_is_new && paused {
+                state.history.restored_item_loads();
             }
             // The film is unnamed, but the viewer's own queue stays theirs.
             if unnamed && state.playlist.is_private() {

@@ -3042,6 +3042,8 @@ fn an_open_of_the_waiting_row_ends_the_wait() {
         ..Preferences::default()
     };
     history.record_choice(faster.clone(), now);
+    let _ = history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
+    // The second click comes before it has loaded.
     let remembered = history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
     assert!(!history.awaiting_play());
     assert_eq!(remembered, Some(faster.clone()), "it goes on as chosen");
@@ -3097,6 +3099,69 @@ fn what_a_private_session_chose_for_a_waiting_row_is_told_to_nobody() {
             }
             let stored = history.store().playback_preferences_for_source(&clip);
             assert_eq!(stored, of_the_viewer.filter(|_| clicked), "{chosen_before}");
+        }
+    }
+}
+
+/// The queue is of a private session that is over, and a row of it waits.
+#[test]
+fn a_choice_in_the_queue_of_a_private_session_does_not_reach_a_public_open() {
+    use okp_core::history::HistoryOpenIntent::{Automatic, Explicit};
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    let off = Preferences {
+        subtitle_enabled: Some(false),
+        ..Preferences::default()
+    };
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    let mut queue = Coalescer::new();
+    let now = Instant::now();
+    let loaded = || waiting_report(true, PlaybackStatus::Paused);
+    history.open_dispatched(film.clone(), true, Automatic);
+    history.defer_restored_open();
+    history.record_choice(off.clone(), now);
+    history.suppress_guest_item(&film);
+    history.observe(loaded(), &mut queue, now);
+    history.record_choice(off.clone(), now);
+    // It is set aside under a film, and comes back.
+    let opened = history.opened_as().unwrap();
+    let marks = history.store().marks(&film);
+    let other = PlaylistItem::Local("/media/other.mkv".into());
+    history.open_dispatched(other, true, Explicit);
+    history.open_dispatched(film.clone(), true, Explicit);
+    history.restore_marks(&film, marks);
+    history.returned_as(&opened);
+    history.observe(loaded(), &mut queue, now);
+    history.record_choice(off, now);
+    assert_eq!(history.open_dispatched(film.clone(), true, Explicit), None);
+    history.observe(loaded(), &mut queue, now);
+    let stored = history.store().playback_preferences_for_source(&film);
+    assert_eq!(stored, None);
+}
+
+/// The viewer clears History, or removes the row, and then plays it.
+#[test]
+fn play_after_a_removal_is_a_new_choice_of_what_waited() {
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    for removed_before in [false, true] {
+        for private in [false, true] {
+            let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+            let mut queue = Coalescer::new();
+            let now = Instant::now();
+            history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
+            if private {
+                history.suppress_guest_item(&film);
+            }
+            if removed_before {
+                history.store.suppress_source(&film);
+            }
+            history.defer_restored_open();
+            let loaded = waiting_report(true, PlaybackStatus::Paused);
+            history.observe(loaded, &mut queue, now);
+            history.store.suppress_source(&film);
+            history.defer_restored_open(); // it goes on waiting
+            history.play_restored(&mut queue, now);
+            let marks = history.store().marks(&film);
+            assert_eq!((marks.removed, marks.private), (removed_before, private));
         }
     }
 }

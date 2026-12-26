@@ -2758,10 +2758,16 @@ fn history_records(state: &PlayerState, url: &str) -> bool {
     state.history.records(&PlaylistItem::Url(url.to_owned()))
 }
 
-/// Keep the picture of a page for History, at once or when it plays.
-fn store_thumbnail(state: &mut PlayerState, url: &str, thumbnail: Option<&str>, private: bool) {
+/// Keep the picture of a page for History, at once or when it plays. Returns whether it is fetched
+/// now.
+pub(crate) fn store_thumbnail(
+    state: &mut PlayerState,
+    url: &str,
+    thumbnail: Option<&str>,
+    private: bool,
+) -> bool {
     if !history_records(state, url) {
-        return;
+        return false;
     }
     let now = state
         .history
@@ -2769,9 +2775,10 @@ fn store_thumbnail(state: &mut PlayerState, url: &str, thumbnail: Option<&str>, 
     let posters = url_posters(state);
     posters.set_private(private);
     if now {
-        posters.fetch(url, thumbnail);
+        posters.fetch(url, thumbnail)
     } else {
         posters.hold(url, thumbnail);
+        false
     }
 }
 

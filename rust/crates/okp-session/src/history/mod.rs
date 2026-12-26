@@ -146,6 +146,8 @@ struct Current {
     awaiting_play: bool,
     /// The player has paused it for that, and not the viewer.
     held: bool,
+    /// The viewer had removed it from History before it began to wait.
+    was_removed: bool,
     /// What the viewer has chosen for it before that.
     choices: Preferences,
     /// A private session has begun since it opened. What is chosen from then on is told to nobody.
@@ -190,17 +192,15 @@ pub struct OpenedAs {
     awaits_play: bool,
     /// The pause in which it waited was the player's own.
     held: bool,
+    /// It was removed from History before it began to wait.
+    was_removed: bool,
+    /// It was of a private session by then.
+    passed_private: bool,
     /// What the viewer has chosen for it before that, which is stored nowhere.
     choices: Preferences,
 }
 
 impl OpenedAs {
-    /// It waited for the viewer to press Play.
-    #[must_use]
-    pub fn awaited_play(&self) -> bool {
-        self.awaits_play
-    }
-
     /// It waited in a pause of the player's own.
     #[must_use]
     pub fn was_held(&self) -> bool {
@@ -221,6 +221,8 @@ impl Current {
             reached: self.reached,
             awaits_play: self.awaiting_play,
             held: self.held,
+            was_removed: self.was_removed,
+            passed_private: self.passed_private,
             choices: self.choices.clone(),
         }
     }
@@ -306,6 +308,9 @@ impl SessionHistory {
             && current.source == *source
         {
             current.reached = false;
+            // What is chosen for it is of that session too, also once the session is over.
+            current.passed_private = true;
+            current.choices = Preferences::default();
         }
     }
 
@@ -324,8 +329,10 @@ impl SessionHistory {
     }
 
     pub(crate) fn defer_restored_open(&mut self) {
-        if let Some(current) = &mut self.current {
-            current.awaiting_play = true;
+        if let Some(current) = &mut self.current
+            && !std::mem::replace(&mut current.awaiting_play, true)
+        {
+            current.was_removed = self.store.marks(&current.source).removed;
         }
     }
 
@@ -338,6 +345,10 @@ impl SessionHistory {
         };
         current.awaiting_play = false;
         current.last_saved = now;
+        // To play it is a choice of its own, newer than the one that took it out of History.
+        if !current.was_removed {
+            self.store.played_after_removal(&current.source);
+        }
         if !current.loaded {
             return;
         }
@@ -377,8 +388,8 @@ impl SessionHistory {
     }
 
     pub(crate) fn hold_for_play(&mut self) {
+        self.defer_restored_open();
         if let Some(current) = &mut self.current {
-            current.awaiting_play = true;
             current.held = true;
         }
     }
@@ -581,10 +592,11 @@ impl SessionHistory {
             self.store.begin_source_open(&source, intent);
         }
         let replaced = replaced.filter(|replaced| replaced.source == source);
-        // The viewer clicked the row that waited. What they had chosen for it goes with it.
+        // The viewer clicked the row that waited. What they had chosen for it goes with it, until it
+        // has loaded and that is written down.
         let choices = replaced
             .as_ref()
-            .filter(|replaced| replaced.awaiting_play && !self.private_session)
+            .filter(|_| !self.private_session)
             .map_or_else(Preferences::default, |waited| waited.choices.clone());
         let reached = !self.private_session
             && match replaced {
@@ -611,6 +623,7 @@ impl SessionHistory {
             loaded: false,
             awaiting_play: false,
             held: false,
+            was_removed: false,
             choices,
             passed_private: self.private_session,
             duration: None,
@@ -647,6 +660,8 @@ impl SessionHistory {
             current.reached = opened.reached && !self.private_session;
             current.awaiting_play = opened.awaits_play;
             current.held = opened.held;
+            current.was_removed = opened.was_removed;
+            current.passed_private |= opened.passed_private;
             if !self.private_session && !opened.choices.is_empty() {
                 current.choices = opened.choices.clone();
                 let applied = current.file_choices.get_or_insert_default();

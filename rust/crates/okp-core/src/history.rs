@@ -155,6 +155,11 @@ impl HistoryRecordingSession {
         self.removed_sources.insert(source.history_key());
     }
 
+    /// `source` was removed from History while it waited for Play, and now the viewer plays it.
+    pub fn played_after_removal(&mut self, source: &PlaylistItem) {
+        self.removed_sources.remove(&source.history_key());
+    }
+
     /// `source` is open in a private session, or in a queue of one.
     pub fn suppress_private(&mut self, source: &PlaylistItem) {
         self.private_sources.insert(source.history_key());
