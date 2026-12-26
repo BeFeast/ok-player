@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Open a file during the old player's queue flush (#1651).
+
+Uses the supplied DISPLAY (or Xvfb), a private D-Bus session and a fresh profile.
+The preload shim slows real queue I/O; no player code is replaced. Logs remain
+in the supplied output directory, including on failure.
+OKP_SMOKE_OPEN_DELAY_SECONDS can move the launch nearer the end of the flush.
+"""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def wait_for(description, condition, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(0.02)
+    raise AssertionError(description)
+
+
+def run(binary, output):
+    config = output / "config" / "ok-player"
+    config.mkdir(parents=True)
+    (config / "settings.json").write_text(
+        '{"version":2,"playback":{"auto_advance":false},'
+        '"updates":{"auto_check":false}}'
+    )
+    shim = output / "slow-queue.c"
+    shim.write_text(r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+int fsync(int fd) {
+    static int (*real_fsync)(int);
+    if (!real_fsync) real_fsync = dlsym(RTLD_NEXT, "fsync");
+    char link[64], path[4096];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t size = readlink(link, path, sizeof path - 1);
+    if (size >= 0) {
+        path[size] = '\0';
+        if (strstr(path, "/ok-player/.tmp")) {
+            fprintf(stderr, "queue flush held for one second\n");
+            struct timespec delay = {1, 0};
+            nanosleep(&delay, NULL);
+        }
+    }
+    return real_fsync(fd);
+}
+''')
+    preload = output / "slow-queue.so"
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", preload, shim, "-ldl"], check=True)
+    media = output / "media"
+    media.mkdir()
+    first = media / "first.mkv"
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+        "testsrc2=s=320x180:r=24:d=60", "-an", "-c:v", "libx264",
+        "-threads", "2", "-preset", "ultrafast", first,
+    ], check=True)
+    other = media / "other.mkv"
+    other.hardlink_to(first)
+    next_dir = output / "next"
+    next_dir.mkdir()
+    next_file = next_dir / "next film é.mkv"
+    next_file.hardlink_to(first)
+    environment = dict(
+        os.environ,
+        XDG_CONFIG_HOME=str(output / "config"),
+        XDG_STATE_HOME=str(output / "state"),
+        XDG_CACHE_HOME=str(output / "cache"),
+        GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="none",
+        LIBGL_ALWAYS_SOFTWARE="1", OKP_SKIP_UPDATE_CHECK="1",
+        OKP_SKIP_OPEN_INSTALLER="1", OKP_SKIP_DEB_SELF_INSTALL="1",
+        OKP_DEBUG_WINDOW_FIT="1", OKP_DEBUG_PLAYLIST_SMOKE="1",
+        LD_PRELOAD=str(preload),
+    )
+    processes = []
+    logs = []
+
+    def start(name, args, cwd=None):
+        path = output / (name + ".log")
+        log = path.open("w")
+        logs.append(log)
+        process = subprocess.Popen(
+            [binary, *args], cwd=cwd, env=environment,
+            stdout=log, stderr=subprocess.STDOUT,
+        )
+        processes.append(process)
+        return process, path
+
+    def loaded(path, filename, count):
+        return f"file-loaded {filename} index=0 count={count}" in path.read_text()
+
+    def windows(process):
+        result = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--pid", str(process.pid)],
+            text=True, capture_output=True,
+        )
+        return result.stdout.split()
+
+    try:
+        old, old_log = start("old", [str(first), str(other)])
+        wait_for("the original queue did not load", lambda: loaded(old_log, first.name, 2))
+        wait_for("the original window did not appear", lambda: windows(old))
+        # SIGTERM uses the player's close-request handler, including in Xvfb
+        # without a window manager to translate Alt+F4 into a close request.
+        old.terminate()
+        wait_for("the original window did not close", lambda:
+                 "window close lifecycle: window hidden" in old_log.read_text())
+        assert "queue flush held for one second" in old_log.read_text()
+        time.sleep(float(os.environ.get("OKP_SMOKE_OPEN_DELAY_SECONDS", "0.2")))
+        assert old.poll() is None, "the launch missed the shutdown grace period"
+        new, new_log = start("new", [next_file.name], cwd=next_dir)
+        print("Opened a relative Unicode filename during the old process's queue flush", flush=True)
+        assert old.wait(timeout=10) == 0, "the original player failed during shutdown"
+        wait_for("the new file was lost when the old player quit", lambda:
+                 loaded(new_log, next_file.name, 1), timeout=10)
+        assert new.poll() is None, "the new player exited"
+        assert "GLib-GIO-CRITICAL" not in new_log.read_text()
+        assert not loaded(old_log, next_file.name, 1), "the dying player accepted the new file"
+        wait_for("the new player has no visible window", lambda: windows(new))
+        print("PASS: new process plays only the new file after the old process exits", flush=True)
+
+        # Ordinary second-instance delivery must still reuse the live player.
+        forwarded, _ = start("forwarded", [str(first), str(other)])
+        assert forwarded.wait(timeout=10) == 0
+        wait_for("normal forwarding stopped working", lambda: loaded(new_log, first.name, 2))
+        assert new.poll() is None
+        print("PASS: forwarding to the live player still replaces its queue", flush=True)
+    finally:
+        for process in reversed(processes):
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        for log in logs:
+            log.close()
+
+
+if __name__ == "__main__":
+    session = sys.argv[1:2] == ["--session"]
+    args = sys.argv[2:] if session else sys.argv[1:]
+    if len(args) != 2:
+        sys.exit("Usage: smoke-linux-open-after-close.py BINARY NEW_OUTPUT_DIRECTORY")
+    binary, output = (Path(arg).resolve() for arg in args)
+    if session:
+        run(str(binary), output)
+    else:
+        command = ["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
+                   "--session", str(binary), str(output)]
+        if not os.environ.get("DISPLAY"):
+            command = ["xvfb-run", "-a", *command]
+        sys.exit(subprocess.call(command))
