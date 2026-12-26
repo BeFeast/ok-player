@@ -120,6 +120,17 @@ that the library's build generates first; it is linked when both are done.
 workflow does the same in four steps (`library`, `shell`, `updater`, `package`), and runs the
 tests as stages of `scripts/macos-unit-tests.sh`.
 
+On a Mac that somebody works on, run tests only through `scripts/guarded-test.py`:
+
+```sh
+scripts/guarded-test.py --seconds 300 -- swift test --package-path macos
+scripts/guarded-test.py --seconds 900 -- scripts/macos-unit-tests.sh session
+```
+
+It ends a test with every program that came from it when the test takes too long, uses more than
+2 GB of memory (`--memory-mb`; compilers do not count) or leaves less than 12 GiB on the disk, and
+does not start below 20 GiB. The hosted workflow does not use it.
+
 The Swift package (`Package.swift`, no Xcode project) has three targets:
 
 | Target | What it is |

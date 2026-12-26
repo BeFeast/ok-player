@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 use crate::jellyfin;
 use crate::media_lanes::MediaLane;
 use crate::playlist::{Playlist, PlaylistItem};
-use crate::queue_resume::{self, JellyfinRef, ResumeQueue, Slot};
+use crate::queue_resume::{self, Claim, JellyfinRef, ResumeQueue, Slot};
 use crate::url_start::url_identity;
 
 /// The queue in front when the shell closes.
@@ -130,7 +130,7 @@ pub struct Answered {
 #[derive(Debug, Default)]
 pub struct ShellQueueResume {
     profile: Option<PathBuf>,
-    pending: Option<Receiver<ResumeQueue>>,
+    pending: Option<Reading>,
     ready: bool,
     private_session: bool,
     /// For a quit before the restored item has loaded: a Jellyfin title that waits for
@@ -164,11 +164,27 @@ pub struct ShellQueueResume {
     has_quit: bool,
 }
 
+/// The saved queue while it is read. Dropped, it does not come back.
+#[derive(Debug)]
+struct Reading {
+    queue: Receiver<ResumeQueue>,
+    /// The document that goes with the answer of the disk. One that waits stays anyway.
+    claim: Option<Claim>,
+}
+
 /// The queue that is written, or was, for the next start.
 #[derive(Debug)]
 struct Saved {
-    /// Nothing when it is the one of the last start, which nobody has seen.
+    /// Nothing when it is not known: the one of the last start, which nobody has seen, or the one
+    /// that waits, until [`ShellQueueResume::kept_rows`].
     list: Option<Playlist>,
+    queue: Option<ResumeQueue>,
+    /// It was not written: the document of the last start is it.
+    stays: bool,
+    /// The files that have left it since.
+    gone: Vec<PathBuf>,
+    /// Nothing is written later.
+    deadline: Instant,
     /// It must not come back. Held while the document is published.
     taken_back: Arc<Mutex<bool>>,
 }
@@ -206,11 +222,13 @@ impl ShellQueueResume {
             return;
         };
         drop_all(queue_resume::clear_others(&profile, slot));
+        let mut claim = None;
         let read: Read = if slot == Slot::Shared {
-            let Ok(Some(claim)) = queue_resume::claim(&profile) else {
+            let Ok(Some(document)) = queue_resume::claim(&profile) else {
                 return;
             };
-            Box::new(move || claim.read())
+            claim = Some(document.claim());
+            Box::new(move || document.read())
         } else {
             let Ok(Some(stored)) = queue_resume::waiting(&profile, slot) else {
                 return;
@@ -218,7 +236,7 @@ impl ShellQueueResume {
             Box::new(move || stored.read())
         };
         let waits = slot != Slot::Shared;
-        let (send, receive) = mpsc::channel();
+        let (send, queue) = mpsc::channel();
         let reader = thread::Builder::new()
             .name("queue-resume".into())
             .spawn(move || {
@@ -227,7 +245,7 @@ impl ShellQueueResume {
                 }
             });
         self.kept = waits;
-        self.pending = reader.is_ok().then_some(receive);
+        self.pending = reader.is_ok().then_some(Reading { queue, claim });
     }
 
     /// The player can take media now.
@@ -239,8 +257,9 @@ impl ShellQueueResume {
     /// changes. A title that waits for its account still waits after it.
     pub fn set_private(&mut self, private_session: bool) {
         self.private_session = private_session;
-        if private_session {
-            self.pending = None;
+        if private_session && let Some(reading) = self.pending.take() {
+            // Nobody has seen it, as after a start in a private session.
+            self.unseen |= reading.claim.is_some_and(Claim::leave);
         }
     }
 
@@ -337,7 +356,7 @@ impl ShellQueueResume {
         if !self.ready {
             return None;
         }
-        match self.pending.as_ref()?.try_recv() {
+        match self.pending.as_ref()?.queue.try_recv() {
             Err(TryRecvError::Empty) => None,
             result => {
                 self.pending = None;
@@ -593,6 +612,21 @@ impl ShellQueueResume {
         let queue = self.capture(front);
         // Closed before the queue of the last start was on screen: keep it.
         let unread = pending.filter(|_| front.source.is_none() && front.resume_enabled);
+        let mut unread = if queue.is_none() { unread } else { None };
+        if let Some(claim) = unread.as_mut().and_then(|unread| unread.claim.take())
+            && claim.leave()
+        {
+            // Its disk has not answered. The document is where the last quit left it.
+            self.saved = Some(Saved {
+                list: None,
+                queue: None,
+                stays: true,
+                gone: Vec::new(),
+                deadline,
+                taken_back: Arc::default(),
+            });
+            return None;
+        }
         if queue.is_none() && unread.is_none() {
             // What waits for its account is on disk already, unless something was opened
             // or forgotten since.
@@ -603,7 +637,11 @@ impl ShellQueueResume {
             } else if self.kept {
                 // The one in front, which waits, is on disk as it is.
                 self.saved = Some(Saved {
-                    list: Some(front.playlist.cloned().unwrap_or_default()),
+                    list: front.playlist.cloned(),
+                    queue: None,
+                    stays: true,
+                    gone: Vec::new(),
+                    deadline,
                     taken_back: Arc::default(),
                 });
             }
@@ -612,13 +650,17 @@ impl ShellQueueResume {
         let taken_back = Arc::<Mutex<bool>>::default();
         self.saved = Some(Saved {
             list: front.playlist.filter(|_| queue.is_some()).cloned(),
+            queue: queue.clone(),
+            stays: false,
+            gone: Vec::new(),
+            deadline,
             taken_back: Arc::clone(&taken_back),
         });
         thread::Builder::new()
             .name("queue-quit".into())
             .spawn(move || {
                 let Some(queue) =
-                    queue.or_else(|| unread.and_then(|read| read.recv_timeout(grace).ok()))
+                    queue.or_else(|| unread.and_then(|read| read.queue.recv_timeout(grace).ok()))
                 else {
                     return;
                 };
@@ -627,6 +669,61 @@ impl ShellQueueResume {
                 }
             })
             .ok()
+    }
+
+    /// The queue that waits stayed on disk at [`Self::quit`], while an open that would replace it
+    /// was being read. These are its rows.
+    pub fn kept_rows(&mut self, list: &Playlist) {
+        let place = self.place.as_ref().map(|place| &place.row);
+        if let Some(saved) = &mut self.saved
+            && saved.list.is_none()
+            && list
+                .current()
+                .zip(place)
+                .is_some_and(|(row, place)| same_row(row, place))
+        {
+            saved.list = Some(list.clone());
+        }
+    }
+
+    /// The local file `gone` left after [`Self::quit`]: its rows do not come back, the others do.
+    /// Returns what writes the queue anew, which takes as long as the disk does.
+    pub fn saved_without(&mut self, gone: &Path) -> Option<impl FnOnce() + Send + use<>> {
+        let source = PlaylistItem::Local(gone.to_owned());
+        let saved = self.saved.as_mut()?;
+        let list = saved.list.as_mut()?;
+        if list.remove_unavailable_source(&source) == 0 {
+            return None;
+        }
+        *lock(&saved.taken_back) = true;
+        saved.taken_back = Arc::default();
+        saved.gone.push(gone.to_owned());
+        saved.queue = saved
+            .queue
+            .take()
+            .and_then(|queue| queue.without_file(gone));
+        let profile = self.profile.clone()?;
+        let (queue, deadline) = (saved.queue.clone(), saved.deadline);
+        let gone = saved.gone.clone();
+        let stays = saved.stays;
+        let taken_back = Arc::clone(&saved.taken_back);
+        Some(move || {
+            let on_disk = || {
+                let slot = queue_resume::latest(&profile)?;
+                let queue = queue_resume::waiting(&profile, slot).ok()??.read().ok()??;
+                gone.iter()
+                    .try_fold(queue, |queue, gone| queue.without_file(gone))
+            };
+            let written = queue
+                .or_else(|| stays.then(on_disk).flatten())
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+                .and_then(|queue| save(&profile, &queue, deadline, &taken_back));
+            if written.is_err() {
+                // Rather none than one that opens with a file that is gone.
+                drop_all(queue_resume::clear(&profile));
+                drop_waiting(&profile);
+            }
+        })
     }
 
     /// `source` left History after [`Self::quit`]: as before it, a queue that holds it does not
@@ -898,6 +995,186 @@ mod tests {
                 after(&mut side);
                 side.forget_saved(&url("https://example.test/song"));
                 assert!(start(dir.path()).1.is_some(), "the queue is gone");
+            }
+        }
+    }
+
+    #[test]
+    fn a_queue_that_waits_while_a_folder_is_read_is_known_by_its_rows_at_the_quit() {
+        for (gone, comes_back) in [(NEXT, false), ("https://example.test/other", true)] {
+            let dir = closed_in_a_page();
+            let (mut side, shown) = start(dir.path());
+            let (list, _) = shown.unwrap();
+            let reading = FrontQueue {
+                playlist: None,
+                ..front(&list, None)
+            };
+            quit(&mut side, &reading);
+            side.kept_rows(&list);
+            side.forget_saved(&url(gone));
+            assert_eq!(start(dir.path()).1.is_some(), comes_back, "{gone}");
+        }
+    }
+
+    /// #1650: the disk of the last film is silent at the start.
+    #[test]
+    fn a_queue_whose_disk_has_not_answered_stays_for_the_next_start() {
+        type Meanwhile = fn(&mut ShellQueueResume) -> bool;
+        let cases: [(&str, Meanwhile, bool); 5] = [
+            ("nothing", |_| true, true),
+            (
+                "a private session",
+                |side| {
+                    side.set_private(true);
+                    side.set_private(false);
+                    true
+                },
+                true,
+            ),
+            (
+                "something opens",
+                |side| {
+                    side.cancel();
+                    true
+                },
+                false,
+            ),
+            (
+                "the history is cleared",
+                |side| {
+                    side.discard_unread();
+                    true
+                },
+                false,
+            ),
+            ("resume is switched off", |_| false, false),
+        ];
+        for (what, meanwhile, stays) in cases {
+            let films = tempfile::tempdir().unwrap();
+            let film = films.path().join("film.mkv");
+            std::fs::write(&film, b"fixture").unwrap();
+            let film = PlaylistItem::Local(film);
+            let list = Playlist::from_items(vec![film.clone()], Some(&film), false);
+            let dir = tempfile::tempdir().unwrap();
+            let queue = ResumeQueue::capture(&list, 30.0).unwrap();
+            queue_resume::save(dir.path(), &queue).unwrap();
+
+            let mut side = ShellQueueResume {
+                profile: Some(dir.path().to_owned()),
+                ..ShellQueueResume::default()
+            };
+            side.player_ready();
+            // The thread that asks the disk, which hangs there.
+            let asks = queue_resume::claim(dir.path()).unwrap().unwrap();
+            let (send, receive) = mpsc::channel();
+            side.pending = Some(Reading {
+                queue: receive,
+                claim: Some(asks.claim()),
+            });
+            let resume_enabled = meanwhile(&mut side);
+            let empty = Playlist::default();
+            let idle = FrontQueue {
+                playlist: Some(&empty),
+                lane: MediaLane::Video,
+                source: None,
+                position: None,
+                private_session: false,
+                resume_enabled,
+            };
+            assert!(side.quit(&idle, WAIT).is_none(), "{what}: it waits");
+            // The answer comes after all.
+            assert_eq!(asks.read().unwrap(), None);
+            drop(send);
+            let saved = queue_resume::take(dir.path()).unwrap();
+            assert_eq!(saved.is_some(), stays, "{what}");
+        }
+    }
+
+    /// Nothing of it was written at the quit, as a folder was still being read over it.
+    #[test]
+    fn a_queue_that_stayed_on_disk_comes_back_without_the_files_that_are_gone() {
+        let films = tempfile::tempdir().unwrap();
+        let [one, two] = ["one.mkv", "two.mkv"].map(|name| {
+            let path = films.path().join(name);
+            std::fs::write(&path, b"fixture").unwrap();
+            path
+        });
+        let rows = [
+            PlaylistItem::Local(one.clone()),
+            url(PAGE),
+            PlaylistItem::Local(two.clone()),
+            url(NEXT),
+        ];
+        let list = Playlist::from_items(rows.to_vec(), Some(&url(PAGE)), false);
+        let dir = tempfile::tempdir().unwrap();
+        let (mut side, _) = start(dir.path());
+        let playing = FrontQueue {
+            position: Some(77.5),
+            ..front(&list, list.current())
+        };
+        quit(&mut side, &playing);
+
+        let (mut side, shown) = start(dir.path());
+        let (list, _) = shown.unwrap();
+        let reading = FrontQueue {
+            playlist: None,
+            ..front(&list, None)
+        };
+        quit(&mut side, &reading);
+        side.kept_rows(&list);
+        // The second write may come first.
+        let first = side.saved_without(&one).unwrap();
+        let second = side.saved_without(&two).unwrap();
+        second();
+        first();
+        let (list, position) = start(dir.path()).1.expect("the rest comes back");
+        assert_eq!(list.items(), [url(PAGE), url(NEXT)]);
+        assert_eq!(position, 77.5);
+    }
+
+    #[test]
+    fn a_file_that_is_gone_after_the_quit_takes_only_its_own_rows_along() {
+        let films = tempfile::tempdir().unwrap();
+        let [one, two, three] = ["one", "two", "three"].map(|name| {
+            let path = films.path().join(name).with_extension("mkv");
+            std::fs::write(&path, b"fixture").unwrap();
+            path
+        });
+        let item = |path: &PathBuf| PlaylistItem::Local(path.clone());
+        let rows = vec![item(&two), item(&one), item(&two), item(&three)];
+        for (shuffle, early) in [(false, false), (false, true), (true, false)] {
+            let mut list = Playlist::from_items(rows.clone(), Some(&item(&one)), false);
+            list.set_shuffle(shuffle);
+            for (gone, left) in [(&two, Some(vec![item(&one), item(&three)])), (&one, None)] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut side = ShellQueueResume::default();
+                side.launch(Some(dir.path()), false, false, true);
+                side.player_ready();
+                let front = FrontQueue {
+                    playlist: Some(&list),
+                    lane: MediaLane::Video,
+                    source: Some(&item(&one)),
+                    position: Some(30.0),
+                    private_session: false,
+                    resume_enabled: true,
+                };
+                let writer = side.quit(&front, WAIT).unwrap();
+                if early {
+                    side.saved_without(gone).unwrap()();
+                    writer.join().unwrap();
+                } else {
+                    writer.join().unwrap();
+                    side.saved_without(gone).unwrap()();
+                }
+                assert!(side.saved_without(gone).is_none(), "once is enough");
+                let saved = queue_resume::take(dir.path()).unwrap().map(|queue| {
+                    let mut restored = Playlist::default();
+                    assert!(queue.restore(&mut restored));
+                    assert_eq!(restored.current(), Some(&item(&one)));
+                    assert_eq!(restored.shuffle(), shuffle);
+                    restored.items().to_vec()
+                });
+                assert_eq!(saved, left, "{shuffle} {early}");
             }
         }
     }

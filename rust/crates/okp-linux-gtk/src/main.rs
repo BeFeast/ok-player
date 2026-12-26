@@ -101,6 +101,7 @@ mod desktop_theme;
 mod dialogs;
 mod disk_facts;
 mod feedback;
+mod file_choices;
 mod file_reveal;
 mod geometry_diagnostics;
 mod held_buttons;
@@ -438,6 +439,13 @@ struct PlayerState {
     opening_from_private: bool,
     /// How the media that is parked came to be open: its return is no open of its own.
     parked_opened_as: Option<okp_session::history::OpenedAs>,
+    /// The row that was open in the parked queue is gone from it. The one in its place has not
+    /// been in front yet.
+    parked_row_is_new: bool,
+    /// What the viewer chose for the open file, and what of it goes on along the queue.
+    choices: file_choices::ViewerChoices,
+    /// The same for the queue that is parked.
+    parked_choices: file_choices::ViewerChoices,
     /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
     kept_pictures: Option<PathBuf>,
     pending_subtitles: Vec<PathBuf>,
@@ -1492,6 +1500,12 @@ impl EmptySurface {
 
     fn is_browsing_overlay(&self) -> bool {
         self.has_active_media.get() && self.browsing_overlay.get()
+    }
+
+    /// The viewer left Home or is typing in the search: a film that nobody asked for just now does
+    /// not cover that.
+    fn is_in_use(&self) -> bool {
+        self.page.get() != IdlePage::Welcome || self.top_bar.command.is_active()
     }
 
     /// Which surface owns the window, for the layers drawn over the canvas. An album's own

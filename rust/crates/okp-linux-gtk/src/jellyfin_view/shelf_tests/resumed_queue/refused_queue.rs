@@ -453,6 +453,58 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
     });
 }
 
+/// Subtitles turned off for the row that waits stay off along the queue. What a private session
+/// turned off is gone when the viewer opens the same files after it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_track_chosen_in_private_for_a_waiting_row_goes_no_further() {
+    on_gtk_thread(|| {
+        for private in [false, true] {
+            let queue = Queue::of([REFUSED, SECOND, THIRD]);
+            let state = &queue.player.state;
+            let clip = PlaylistItem::Url(queue.clip());
+            queue.add_next(clip.clone());
+            state.borrow_mut().playlist.set_auto_advance(false);
+            queue.refuse();
+            queue.is_loaded(true);
+            assert!(state.borrow().history.awaiting_play());
+            crate::playback::set_private_session(&mut state.borrow_mut(), private);
+            let slot = okp_core::hand_picked_tracks::TrackSlot::Subtitle;
+            assert!(crate::file_choices::pick_track(state, slot, None));
+            crate::playback::set_private_session(&mut state.borrow_mut(), false);
+            assert_eq!(queue.in_history(&clip), None);
+
+            let given = || {
+                let given = state.borrow_mut().pending_preferences.take();
+                given.and_then(|(_, choices)| choices.subtitle_enabled)
+            };
+            let stored = || {
+                let state = state.borrow();
+                let stored = state.history.playback_preferences_for_source(&clip);
+                stored.and_then(|choices| choices.subtitle_enabled)
+            };
+            if !private {
+                assert!(crate::playlist_ops::navigate_playlist(state, 1));
+                assert_eq!(queue.current().as_deref(), Some(SECOND));
+                queue.is_loaded(true);
+                assert_eq!(given(), Some(false));
+                assert_eq!(stored(), None, "nobody has played it");
+                continue;
+            }
+            // What was queued by then stays of that session. This is the viewer's own again.
+            let file = queue.player.folder.join("a file.wav");
+            fs::write(&file, wav(LENGTH as u32)).unwrap();
+            let rows = vec![clip.clone(), PlaylistItem::Local(file)];
+            assert!(crate::playlist_ops::play_list(state, rows));
+            queue.is_loaded(false);
+            assert_eq!((given(), stored()), (None, None));
+            assert!(crate::playlist_ops::navigate_playlist(state, 1));
+            queue.is_loaded(false);
+            assert_eq!((given(), stored()), (None, None));
+        }
+    });
+}
+
 /// The next row names the time it starts at. It is a step in the queue, and not something else that
 /// was opened.
 #[test]

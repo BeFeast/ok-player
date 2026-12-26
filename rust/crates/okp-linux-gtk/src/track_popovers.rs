@@ -1,4 +1,5 @@
 use super::*;
+use okp_core::hand_picked_tracks::TrackSlot;
 
 pub(crate) const SPEED_POPOVER_WIDTH: i32 = 120;
 pub(crate) const SUBTITLE_POPOVER_WIDTH: i32 = 262;
@@ -70,9 +71,7 @@ pub(crate) fn populate_subtitle_popover(
     let off_state = Rc::clone(&state);
     let off_popover = popover.clone();
     off_button.connect_clicked(move |_| {
-        if with_mpv(&off_state, |mpv| mpv.select_subtitle(None)) {
-            save_current_preferences(&off_state);
-        }
+        crate::file_choices::pick_track(&off_state, TrackSlot::Subtitle, None);
         off_popover.popdown();
     });
     content.append(&off_button);
@@ -88,9 +87,7 @@ pub(crate) fn populate_subtitle_popover(
         let track_popover = popover.clone();
         let track_id = track.id;
         button.connect_clicked(move |_| {
-            if with_mpv(&track_state, |mpv| mpv.select_subtitle(Some(track_id))) {
-                save_current_preferences(&track_state);
-            }
+            crate::file_choices::pick_track(&track_state, TrackSlot::Subtitle, Some(track_id));
             track_popover.popdown();
         });
         content.append(&button);
@@ -188,9 +185,7 @@ pub(crate) fn populate_audio_popover(popover: &gtk::Popover, state: Rc<RefCell<P
             let track_popover = popover.clone();
             let track_id = track.id;
             button.connect_clicked(move |_| {
-                if with_mpv(&track_state, |mpv| mpv.select_audio(Some(track_id))) {
-                    save_current_preferences(&track_state);
-                }
+                crate::file_choices::pick_track(&track_state, TrackSlot::Audio, Some(track_id));
                 track_popover.popdown();
             });
             content.append(&button);

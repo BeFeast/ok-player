@@ -1895,7 +1895,7 @@ fn create_regular_mpv_with<T, E: std::fmt::Display>(
     attempt(hwdec_policy::HWDEC_OFF, &[]).map(|mpv| (mpv, source))
 }
 
-fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
+pub(crate) fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
     let (subtitle_scale, subtitle_position, subtitle_style) = {
         let state = state.borrow();
         (
@@ -1909,6 +1909,10 @@ fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
         .resolved_playback
         .configure(&mpv, &thumbnails::cache_base());
     mpv.mark_ui_thread();
+    let per_file = okp_core::hand_picked_tracks::PER_FILE_OPTIONS;
+    if let Err(error) = mpv.reset_with_each_file(per_file) {
+        eprintln!("Tracks and delays will carry into the next file: {error}");
+    }
     let saved_volume = state.borrow().settings.volume();
     if let Err(error) = mpv.set_volume(saved_volume) {
         eprintln!("Failed to restore saved volume: {error}");
@@ -2069,7 +2073,7 @@ pub(crate) fn connect_state_poll(
         }
         drain_wayland_presentation_feedback(&state);
         apply_pending_nfo_titles(&state);
-        crate::queue_resume::poll_queue_resume(&state);
+        crate::queue_resume::poll_queue_resume_beside(&state, &empty_surface);
         if let Some(message) = poll_playlist(&state).toast {
             status_toast.show(message);
         }

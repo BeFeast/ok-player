@@ -2069,6 +2069,131 @@ fn an_album_added_in_a_private_session_does_not_land_in_a_public_queue_after_it(
     });
 }
 
+/// #1658: the title was opened in a private session, and waits for its server after it. A second
+/// session, in which nobody opens it, changes nothing about that.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_second_private_session_does_not_name_a_waiting_title_of_the_first() {
+    on_gtk_thread(|| {
+        // What the viewer does around the second session.
+        let meanwhile = [
+            "nothing",
+            "a song over it",
+            "a file, and closes it",
+            "a file, and then a song",
+            "a longer queue under a song",
+        ];
+        for signs_out in [true, false] {
+            for what in meanwhile {
+                let case = format!("signs out: {signs_out}, {what}");
+                let server = two_films_and_an_album();
+                let folder = tempfile::tempdir().unwrap();
+                let player = Player::plain_start(folder.path());
+                player.sign_in(&server);
+                let profile = player.library.playlist_profile.borrow().clone().unwrap();
+                let rows = [FILM, OTHER].map(|id| {
+                    let reference = okp_core::queue_resume::JellyfinRef {
+                        profile: profile.clone(),
+                        item: id.parse().unwrap(),
+                        edition: "edit1".to_owned(),
+                    };
+                    PlaylistItem::Url(reference.unavailable_row())
+                });
+                let list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+                player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+                crate::queue_resume::wait_for_account(&player.state, rows[0].clone(), 0.0);
+                player.settle();
+                let shows = |id: &str| {
+                    player.until("the title is open", || {
+                        player.library.playing_item(&player.stream()).as_deref() == Some(id)
+                            || okp_core::jellyfin::resume_pin(&player.stream())
+                                .is_some_and(|(_, item, _)| item.simple().to_string() == id)
+                                && okp_core::jellyfin::is_saved_playlist_stream(&player.stream())
+                    });
+                };
+                shows(FILM);
+                player.set_private(true);
+                assert!(crate::playlist_ops::navigate_playlist(&player.state, 1));
+                player.settle();
+                shows(OTHER);
+                player.set_private(false);
+                let is_unnamed = |when: &str| {
+                    let state = player.state.borrow();
+                    let told = state.remote.is_unnamed(state.source_generation);
+                    assert!(told, "{case}: the phone, {when}");
+                    assert!(names_nothing(&state), "{case}: the desktop, {when}");
+                    assert!(state.playlist.is_private(), "{case}: its queue, {when}");
+                };
+                is_unnamed("after the first session");
+
+                if signs_out {
+                    player.library.sign_out();
+                } else {
+                    server.host.away.store(true, Ordering::SeqCst);
+                    player.library.set_show_adult(true);
+                }
+                player.settle();
+                assert!(crate::queue_resume::title_waits(&player.state.borrow()));
+                is_unnamed("as it waits");
+
+                // As the poll of the window does. Only what is there is set aside.
+                let play_a_song = || {
+                    let shown = has_loaded_media(&player.state);
+                    crate::music_lane::sync_loaded(&player.state, shown);
+                    player.play_song("song.wav");
+                    let parked = player.state.borrow().lanes.parked_lane();
+                    parked == Some(MediaLane::Video)
+                };
+                if what == "a song over it" {
+                    assert!(play_a_song(), "{case}");
+                    assert!(player.state.borrow().remote.parks_unnamed(), "{case}");
+                }
+                player.set_private(true);
+                if what.starts_with("a file") {
+                    player.open_local("private.mkv");
+                }
+                if what.ends_with("closes it") {
+                    crate::playlist_ops::clear_loaded_media_state(&player.state);
+                }
+                if what.ends_with("under a song") {
+                    let more = PlaylistItem::Local(player.folder.join("song.wav"));
+                    let queued = crate::playlist_ops::queue_playlist_items(
+                        &player.state,
+                        vec![more],
+                        QueueInsertMode::Append,
+                    );
+                    assert!(matches!(queued, QueueOutcome::Queued(1)));
+                    assert!(play_a_song(), "{case}");
+                }
+                player.set_private(false);
+                if what.ends_with("then a song") {
+                    play_a_song();
+                }
+                poll_queue_resume(&player.state);
+                if what.contains("a song") {
+                    assert!(player.state.borrow().remote.parks_unnamed(), "{case}");
+                    player.return_to_film();
+                }
+                assert!(crate::queue_resume::title_waits(&player.state.borrow()));
+                is_unnamed("after the second session");
+                let rows = player.state.borrow().playlist.list().len();
+                assert_eq!(rows, 2, "{case}: nothing of the session is left in it");
+
+                if signs_out {
+                    player.sign_in(&server);
+                } else {
+                    server_back(&server);
+                    player.library.resume_queue(None);
+                }
+                player.settle();
+                shows(OTHER);
+                is_unnamed("once it is back");
+                assert!(!okp_core::jellyfin::keeps_place(&player.stream()), "{case}");
+            }
+        }
+    });
+}
+
 /// #1633: the task bar and the window switcher show the title of a window.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
@@ -2586,5 +2711,86 @@ fn an_album_whose_songs_are_read_first_is_chosen_at_the_click() {
         player.settle();
         settle_playlist(&player.state);
         assert!(player.plays(&film_there));
+    });
+}
+
+/// The viewer goes back to the film, opens a folder instead, and goes back again before anything
+/// has opened.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_is_asked_for_again_after_a_folder_comes_back() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.play_song("song.wav");
+        let films = folder.path().join("films");
+        fs::create_dir(&films).unwrap();
+        fs::write(films.join("film.mkv"), b"media").unwrap();
+        server.host.slow.store(true, Ordering::SeqCst);
+        player.return_to_film();
+        assert!(crate::load_selected_local_paths(&player.state, vec![films]));
+        player.return_to_film();
+        server.host.slow.store(false, Ordering::SeqCst);
+        player.settle();
+        settle_playlist(&player.state);
+        let back = player.library.playing_item(&player.stream());
+        assert_eq!(back.as_deref(), Some(FILM));
+        assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
+    });
+}
+
+/// A title of the last start is clicked, and then an album or a film. The title is answered first.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_waiting_title_gives_way_to_what_was_chosen_after_it() {
+    on_gtk_thread(|| {
+        for later in ["nothing", "an album", "a film"] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album(); // the client has listed it
+            player.open_local("before.mkv");
+            let profile = player.library.playlist_profile.borrow().clone().unwrap();
+            let rows = [FILM, OTHER].map(|id| {
+                let reference = okp_core::queue_resume::JellyfinRef {
+                    profile: profile.clone(),
+                    item: id.parse().unwrap(),
+                    edition: "edit1".to_owned(),
+                };
+                PlaylistItem::Url(reference.unavailable_row())
+            });
+            let list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+            player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+            server.host.away.store(true, Ordering::SeqCst);
+            crate::queue_resume::wait_for_account(&player.state, rows[0].clone(), 50.0);
+            player.settle();
+            server.host.away.store(false, Ordering::SeqCst);
+            crate::playlist_ops::jump_playlist_index(&player.state, 1);
+            match later {
+                "an album" => {
+                    let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+                    let library = &player.library;
+                    library.read_and_play_album(root, album, 0, false, false, |_| {});
+                }
+                "a film" => player.library.play_home_movie(FILM.to_owned(), 0.0),
+                _ => {}
+            }
+            player.settle();
+            let open = player.stream();
+            if later == "an album" {
+                assert!(open.ends_with("/Music.audio"), "{open}");
+            } else {
+                let expected = if later == "a film" { FILM } else { OTHER };
+                assert_eq!(
+                    player.library.playing_item(&open).as_deref(),
+                    Some(expected)
+                );
+            }
+        }
     });
 }

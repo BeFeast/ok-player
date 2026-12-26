@@ -12,8 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use okp_core::ab_loop::{self, AbLoopPoints};
-use okp_core::hand_picked_tracks::{HandPickedTracks, PickedTracks, TrackSlot};
-use okp_core::history::{HistoryOpenIntent, Preferences, trash_unloads_current_source};
+use okp_core::hand_picked_tracks::{HandPickedTracks, Opens, PickedTracks, TrackSlot};
+use okp_core::history::{HistoryOpenIntent, trash_unloads_current_source};
 use okp_core::integration::evaluate_integration_status;
 use okp_core::launch_args::{self, TrackSelection};
 use okp_core::ok_player_uri::{
@@ -23,7 +23,7 @@ use okp_core::osc_overflow;
 use okp_core::player::{
     ChapterInfo, CommandOutcome, CommandReply, CommandResult, EndReason as CoreEndReason,
     PlaybackStatus, PlayerCommand, PlayerError, PlayerErrorKind, PlayerEvent, PropertyChange,
-    TrackInfo, TrackKind as CoreTrackKind,
+    TrackKind as CoreTrackKind,
 };
 use okp_core::playlist::{PlaylistItem, RepeatMode as CoreRepeatMode};
 use okp_core::raw_mpv_config::startup_options;
@@ -65,9 +65,7 @@ use crate::clip_stream::ClipStream;
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, WindowState};
 use crate::engine::{Engine, MpvEngine, Observation, StagedSelectionPoll};
-use crate::history::{
-    FileChoices, HistoryAction, HistoryActionResult, KaraokeBadges, Report, SessionHistory,
-};
+use crate::history::{HistoryAction, HistoryActionResult, KaraokeBadges, Report, SessionHistory};
 use crate::integration::{self, LinkOrigin, SessionLinkDispatcher};
 use crate::karaoke::{EngineStep, SessionKaraoke};
 use crate::local_handoff::{
@@ -4353,14 +4351,18 @@ impl State {
         let result = self
             .history
             .commit_trashed(&item, unload_current, &mut self.queue);
-        if self.playlist.remove_unavailable_source(&item)
+        if self.playlist.file_left(&item)
             && let Some(playlist) = self.changed_playlist()
         {
             self.queue.set_playlist(playlist);
         }
         if unload_current {
             self.history.forget_current_if(&item);
+            // Up Next stays, and what the viewer picked goes on along it.
+            let mut hand_picked = std::mem::take(&mut self.hand_picked);
             let _ = self.forward(engine, &Command::Close {});
+            hand_picked.file_gone();
+            self.hand_picked = hand_picked;
         }
         result
     }
@@ -8546,7 +8548,10 @@ impl State {
                             .picked(TrackSlot::Subtitle, *id, in_private);
                         self.cue_sync = None;
                     }
-                    Command::AddSubtitle { .. } => self.cue_sync = None,
+                    Command::AddSubtitle { .. } => {
+                        self.hand_picked.subtitle_added(in_private);
+                        self.cue_sync = None;
+                    }
                     Command::SetSubtitleDelay { .. } => {
                         if let Some(sync) = &mut self.cue_sync {
                             sync.undo = None;
@@ -8595,17 +8600,20 @@ impl State {
             if matches!(*command, Command::Close {}) {
                 self.hand_picked.closed();
             } else {
-                // Everything but a new choice of the viewer's belongs to the queue in front:
-                // the first video of a page, another try and a copy that takes over.
-                let same_queue = match planned {
+                // Everything but a new choice of the viewer's belongs to the queue in front: the
+                // first video of a page, and what the player opens by itself.
+                let in_queue = match planned {
                     Some(open) => !open.opens_new_queue(),
-                    None => {
-                        intent != HistoryOpenIntent::Explicit
-                            || playlist_request_id.is_some()
-                            || load_options.same_page
-                    }
+                    None => intent != HistoryOpenIntent::Explicit || playlist_request_id.is_some(),
                 };
-                self.hand_picked.opening(same_queue, is_private);
+                let opens = if load_options.same_page || load_options.replaces_copy {
+                    Opens::Again
+                } else if in_queue {
+                    Opens::InQueue
+                } else {
+                    Opens::NewQueue
+                };
+                self.hand_picked.opening(opens, is_private);
             }
             self.video_click.cancel();
             self.click_undo = None;
@@ -9261,23 +9269,8 @@ impl State {
             }
             picks
         };
-        let known = self.history.own_choices().map(|own| {
-            let own = FileChoices::for_loaded_file(&own, |kind, id| {
-                tracks
-                    .iter()
-                    .any(|track| track.kind == kind && track.id == id)
-            });
-            without_named(PickedTracks {
-                audio: own.audio,
-                subtitle: own.subtitle,
-                secondary_subtitle: own.secondary_subtitle,
-            })
-        });
-        let picked = without_named(self.hand_picked.loaded(tracks, known));
-        let first = picked.subtitle.unwrap_or_else(|| {
-            let mut subtitles = tracks.iter().filter(|t| t.kind == CoreTrackKind::Subtitle);
-            subtitles.find(|track| track.selected).map(|track| track.id)
-        });
+        let known = self.history.own_tracks(tracks).map(without_named);
+        let picked = without_named(self.hand_picked.loaded(tracks, known)).fitting(tracks);
         let mut failed = None;
         for (kind, pick) in [
             (TrackKind::Audio, picked.audio),
@@ -9288,27 +9281,17 @@ impl State {
                 failed = Some(message);
                 continue;
             }
-            let choice = match kind {
+            let slot = match kind {
                 TrackKind::Audio => {
                     self.explicit_audio_off = id.is_none();
-                    Preferences {
-                        audio_enabled: Some(id.is_some()),
-                        audio_track_id: id,
-                        ..Preferences::default()
-                    }
+                    TrackSlot::Audio
                 }
-                TrackKind::Subtitle => Preferences {
-                    subtitle_enabled: Some(id.is_some()),
-                    subtitle_track_id: id,
-                    ..Preferences::default()
-                },
+                TrackKind::Subtitle => TrackSlot::Subtitle,
             };
+            let choice = PickedTracks::only(slot, id).into();
             self.history.record_choice(choice, now);
         }
-        // One track is not both: the first subtitles of this file may be its own choice.
-        if let Some(id) = picked.secondary_subtitle
-            && (id.is_none() || id != first)
-        {
+        if let Some(id) = picked.secondary_subtitle {
             match engine.select_secondary_subtitle(id) {
                 Ok(()) => {
                     self.tracks.set_asked_secondary(id);
@@ -10175,7 +10158,7 @@ impl State {
                 observation.subtitle_delay,
             )));
         self.machine.apply_event(PlayerEvent::Tracks(
-            observation.tracks.iter().map(core_track).collect(),
+            observation.tracks.iter().map(tracks::core_track).collect(),
         ));
         // The engine has no chapters of a partial copy until the session hands them over,
         // and drops them before it reports the end of a file.
@@ -10293,21 +10276,6 @@ fn is_loaded(status: PlaybackStatus) -> bool {
 /// describe no file and must not overwrite what the session preserves.
 fn engine_media_unloading(observation: &Observation) -> bool {
     observation.playback.time_pos.is_none() && observation.playback.duration.is_none()
-}
-
-fn core_track(track: &okp_mpv::Track) -> TrackInfo {
-    TrackInfo {
-        id: track.id,
-        kind: match track.kind {
-            okp_mpv::TrackKind::Audio => CoreTrackKind::Audio,
-            okp_mpv::TrackKind::Subtitle => CoreTrackKind::Subtitle,
-        },
-        selected: track.selected,
-        external: track.external,
-        default: track.default,
-        title: track.title.clone(),
-        lang: track.lang.clone(),
-    }
 }
 
 /// A title for media the engine has not named yet: the file name, or the URL.
@@ -16926,6 +16894,101 @@ exit 1
                 )),
                 "the user's external subtitle must be added back after a fresh-stream reopen"
             );
+        }
+
+        /// #1648: the page is loaded once more by itself in a private session, where History does
+        /// not say any more that it has tracks of its own.
+        #[test]
+        fn a_page_that_opens_again_by_itself_gets_no_track_that_was_picked_in_another() {
+            let root = TestDir::new();
+            let [first, second] =
+                ["first", "second"].map(|name| format!("http://127.0.0.1:9/{name}.mp4"));
+            let mut store = crate::history::HistoryStore::in_memory();
+            let own = okp_core::history::Preferences {
+                audio_enabled: Some(true),
+                audio_track_id: Some(1),
+                ..Default::default()
+            };
+            store.record_source_preferences(&PlaylistItem::Url(second.clone()), own, false);
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(store),
+                None,
+                Some(root.path().join("cache")),
+            );
+            let audio = |id| okp_mpv::Track {
+                id,
+                kind: okp_mpv::TrackKind::Audio,
+                selected: id == 1,
+                external: false,
+                external_filename: None,
+                default: id == 1,
+                title: None,
+                lang: None,
+                codec: None,
+                audio_channels: None,
+            };
+            let loads = |number| {
+                handle.publish_for_loads(
+                    |obs| {
+                        obs.tracks = vec![audio(1), audio(2)];
+                        obs.playback.duration = Some(12.0);
+                        obs.playback.time_pos = Some(1.0);
+                    },
+                    vec![(
+                        MpvEvent::FileLoaded {
+                            video_dimensions: None,
+                        },
+                        Some(number),
+                    )],
+                );
+                lock(&session.shared.state).refresh(&*session.shared.engine, Instant::now());
+            };
+            let second_track = Command::SelectTrack {
+                kind: TrackKind::Audio,
+                id: Some(2),
+            };
+            let picks = || {
+                let forwarded = handle.forwarded();
+                forwarded
+                    .iter()
+                    .filter(|command| **command == second_track)
+                    .count()
+            };
+            let url = |location: &str| MediaSource {
+                kind: SourceKind::Url,
+                location: location.to_owned(),
+                path_bytes: None,
+            };
+            let _ = session.dispatch(&Command::Playlist {
+                action: crate::protocol::PlaylistAction::Open {
+                    sources: vec![url(&first), url(&second)],
+                    subtitles: vec![],
+                },
+            });
+            loads(1);
+            let _ = session.dispatch(&second_track);
+            assert_eq!(picks(), 1);
+            let _ = session.dispatch(&Command::Playlist {
+                action: crate::protocol::PlaylistAction::Next {},
+            });
+            loads(2);
+            let open = session.snapshot().source.map(|source| source.location);
+            assert_eq!(open.as_ref(), Some(&second));
+            assert_eq!(picks(), 1, "it has its own");
+
+            let _ = session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled: true },
+            });
+            lock(&session.shared.state).reopen_with_fresh_stream_at(
+                &*session.shared.engine,
+                second,
+                Some(6.0),
+                true,
+            );
+            loads(3);
+            assert_eq!(picks(), 1, "it is the same page");
         }
 
         #[test]

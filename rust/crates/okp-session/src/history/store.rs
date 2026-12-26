@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use okp_core::history::{
     History, HistoryMarks, HistoryOpenIntent, HistoryOpenUpdate, HistoryProgressUpdate,
@@ -24,6 +24,9 @@ use okp_core::history::{
 use okp_core::nfo_metadata::HistoryTitleUpdate;
 use okp_core::playlist::PlaylistItem;
 use okp_core::recents_shelf::{HistoryItem, WelcomeShelf};
+
+use super::disk::DiskQuestions;
+use super::writer::Waker;
 
 /// File name of the history document inside the data directory, as on Linux.
 pub const HISTORY_FILE_NAME: &str = "history.json";
@@ -36,7 +39,10 @@ pub struct HistoryStore {
     /// Where the document lives; `None` keeps it in memory only.
     file: Option<HistoryFile>,
     data: History,
+    /// What Home and the search list: not the files that were gone when the history was opened.
     listable_paths: BTreeSet<String>,
+    /// Asks whether the files are there, until all are answered. A file is listed until then.
+    files: Option<DiskQuestions<String, bool>>,
     recording_session: HistoryRecordingSession,
     dirty: bool,
     read_failed: bool,
@@ -84,26 +90,77 @@ impl HistoryStore {
     }
 
     fn with_data(path: Option<PathBuf>, data: History, clock: fn() -> i64) -> Self {
-        let listable_paths = data
-            .files
-            .keys()
-            .filter(|path| is_history_path_listable(path))
-            .cloned()
-            .collect();
-        Self {
+        // A share whose server is gone answers with an error: its films stay listed.
+        let files = DiskQuestions::new(|key: &String| media_is_there(key) != Some(false));
+        Self::asking(path, data, clock, files, FILES_WAIT)
+    }
+
+    /// `files` is asked about every local file. What has not answered after `wait` answers to
+    /// [`Self::take_file_answers`].
+    fn asking(
+        path: Option<PathBuf>,
+        data: History,
+        clock: fn() -> i64,
+        files: DiskQuestions<String, bool>,
+        wait: Duration,
+    ) -> Self {
+        files.ask(
+            data.files
+                .keys()
+                .filter_map(|key| match PlaylistItem::from_history_key(key) {
+                    PlaylistItem::Local(file) => Some((key.clone(), Some(file), key.clone())),
+                    PlaylistItem::Url(_) => None,
+                }),
+        );
+        files.settle(wait);
+        let mut store = Self {
             file: path.map(|path| HistoryFile {
                 path,
                 unread: false,
                 kept: None,
             }),
+            listable_paths: data.files.keys().cloned().collect(),
+            files: Some(files),
             data,
-            listable_paths,
             recording_session: HistoryRecordingSession::default(),
             dirty: false,
             read_failed: false,
             cleared: false,
             clock,
+        };
+        store.take_file_answers();
+        store
+    }
+
+    /// Have `waker` called when a file answers that was silent when the history was opened.
+    pub(super) fn set_files_waker(&self, waker: Waker) {
+        if let Some(files) = &self.files {
+            files.set_waker(waker);
         }
+    }
+
+    /// Take in what the disk said about the files since. True when one is not listed any more.
+    pub(super) fn take_file_answers(&mut self) -> bool {
+        let Some(files) = &self.files else {
+            return false;
+        };
+        let settled = files.settle(Duration::ZERO);
+        let mut changed = false;
+        for (key, there) in files.take() {
+            changed |= !there && self.listable_paths.remove(&key);
+        }
+        if settled {
+            self.files = None;
+        }
+        changed
+    }
+
+    /// `key` was opened now, so it is there: an older answer does not count any more.
+    fn list(&mut self, key: String) {
+        if let Some(files) = &self.files {
+            files.retain(|asked| asked != key);
+        }
+        self.listable_paths.insert(key);
     }
 
     /// The file could not be read or parsed when the store was opened. It stays
@@ -235,7 +292,7 @@ impl HistoryStore {
         if result == HistoryWriteResult::Changed {
             // Device attribution belongs to a confirmed open. A progress
             // sample alone must preserve an older entry's optional metadata.
-            self.listable_paths.insert(key);
+            self.list(key);
             self.cleared = false;
             self.dirty = true;
         }
@@ -286,7 +343,7 @@ impl HistoryStore {
                 self.data.recover_youtube_titles(&Default::default());
             }
             self.mark_device(&key);
-            self.listable_paths.insert(key);
+            self.list(key);
             self.cleared = false;
             self.dirty = true;
         }
@@ -483,7 +540,7 @@ impl HistoryStore {
         if result != HistoryWriteResult::Changed {
             return (result, None);
         }
-        self.listable_paths.insert(key);
+        self.list(key);
         self.cleared = false;
         self.dirty = true;
         (result, Some(before))
@@ -571,7 +628,7 @@ impl HistoryStore {
             .data
             .record_preferences(&key, preferences, self.now_unix(), mode);
         if result == HistoryWriteResult::Changed {
-            self.listable_paths.insert(key);
+            self.list(key);
             self.cleared = false;
             self.dirty = true;
         }
@@ -711,7 +768,7 @@ impl HistoryStore {
             return Ok(false);
         }
         self.listable_paths.remove(&old);
-        self.listable_paths.insert(new);
+        self.list(new);
         if active {
             self.recording_session.suppress(from);
         }
@@ -990,6 +1047,10 @@ impl HistoryPageRow {
     }
 }
 
+/// How long the opening of the history waits for the disk to say which files are there. One that
+/// is awake answers for all of them in less; a silent one must not keep the window away.
+const FILES_WAIT: Duration = Duration::from_millis(200);
+
 /// Entries that an M3U file once named with `..` move to the name their file has now,
 /// joining the entry already there. Looks at the disk only if there are such entries,
 /// and waits only briefly; the others stay for a later start. True if any moved.
@@ -1117,17 +1178,36 @@ fn write_atomically(
 }
 
 pub(super) fn is_history_path_listable(path: &str) -> bool {
-    if let PlaylistItem::Local(local) = PlaylistItem::from_history_key(path)
+    media_is_there(path) == Some(true)
+}
+
+/// Whether the media of a history key can be opened: a URL, a network location, or a local file
+/// that is there. `None` when the disk cannot say: it answered with an error, as a share does whose
+/// server is gone, and that is no word about the file. Looks for the file, which can take long.
+#[must_use]
+pub fn media_is_there(path: &str) -> Option<bool> {
+    let local = PlaylistItem::from_history_key(path);
+    let is_there = |file: &Path| match fs::metadata(file) {
+        Ok(metadata) => Some(metadata.is_file()),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Some(false),
+            _ => None,
+        },
+    };
+    if let PlaylistItem::Local(local) = local
         && local.as_os_str().to_str().is_none()
     {
         // A path that is not UTF-8, keyed exactly (#1056). A network share is listed
         // without probing it, as for any other path.
-        return okp_core::network_path::is_network(&local.to_string_lossy(), |_| None)
-            || local.is_file();
+        if okp_core::network_path::is_network(&local.to_string_lossy(), |_| None) {
+            return Some(true);
+        }
+        return is_there(&local);
     }
-    path.contains("://")
-        || okp_core::network_path::is_network(path, |_| None)
-        || Path::new(path).is_file()
+    if path.contains("://") || okp_core::network_path::is_network(path, |_| None) {
+        return Some(true);
+    }
+    is_there(Path::new(path))
 }
 
 fn unix_now() -> i64 {
@@ -1721,6 +1801,89 @@ mod tests {
         assert_eq!(history.entry_count(), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_answers_with_an_error_keeps_its_films_listed() {
+        let root = unique_temp_dir("okp-session-history-error");
+        let [broken, gone] = ["broken.mkv", "gone.mkv"].map(|name| root.path().join(name));
+        std::os::unix::fs::symlink(&broken, &broken).expect("a link to itself");
+        let mut data = History::default();
+        for path in [&broken, &gone] {
+            data.files
+                .insert(path.to_string_lossy().into_owned(), Default::default());
+        }
+        let mut history = HistoryStore::with_data(None, data, unix_now);
+        // A busy machine may answer after the opening.
+        if let Some(files) = &history.files {
+            assert!(files.settle(Duration::from_secs(20)));
+        }
+        history.take_file_answers();
+        assert!(history.is_listed(&broken.to_string_lossy()));
+        assert!(!history.is_listed(&gone.to_string_lossy()));
+    }
+
+    /// #1650: with a drive that hangs the player did not show a window at all.
+    #[test]
+    fn a_silent_drive_keeps_nobody_waiting_and_answers_later() {
+        use std::sync::{Mutex, mpsc};
+
+        let [gone, there, opened] =
+            ["gone", "there", "opened"].map(|name| format!("/okp-test-silent/{name}.mkv"));
+        let mut data = History::default();
+        for path in [&gone, &there, &opened] {
+            let entry = okp_core::history::FileEntry {
+                position: 120.0,
+                duration: 600.0,
+                updated_at_unix: 10,
+                ..Default::default()
+            };
+            data.files.insert(path.clone(), entry);
+        }
+        let (drive, silent) = mpsc::channel::<()>();
+        let silent = Mutex::new(silent);
+        let files = DiskQuestions::new(move |key: &String| {
+            if key.starts_with("/okp-test-silent") {
+                let _ = silent.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            }
+            key.contains("there")
+        });
+        let started = std::time::Instant::now();
+        let wait = Duration::from_millis(50);
+        let mut history = HistoryStore::asking(None, data, unix_now, files, wait);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "it waited for the drive"
+        );
+        // Nobody can say yet that they are gone.
+        for path in [&gone, &there, &opened] {
+            assert!(history.is_listed(path), "{path}");
+        }
+        assert!(!history.take_file_answers());
+
+        // Opened meanwhile, so it is there, whatever the drive says about before.
+        record(&mut history, &opened, 200.0, 600.0, false);
+        let (wake, woken) = mpsc::channel();
+        history.set_files_waker(std::sync::Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        drop(drive);
+        woken
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the drive answered");
+        assert!(
+            history
+                .files
+                .as_ref()
+                .unwrap()
+                .settle(Duration::from_secs(20))
+        );
+        assert!(history.take_file_answers());
+        assert!(!history.take_file_answers(), "said once");
+        assert!(!history.is_listed(&gone));
+        assert!(history.is_listed(&there) && history.is_listed(&opened));
+        assert_eq!(history.entry_count(), 3, "nothing is forgotten");
+    }
+
     #[test]
     fn page_rows_keep_missing_media_listed_and_marked() {
         let root = unique_temp_dir("okp-session-history-page-rows");
@@ -1846,6 +2009,15 @@ mod tests {
         let existing = std::env::current_exe().expect("test executable path");
 
         assert!(is_history_path_listable(&existing.to_string_lossy()));
+        // An error is no word about the file.
+        #[cfg(unix)]
+        {
+            let root = unique_temp_dir("okp-session-history-loop");
+            let broken = root.path().join("loop.mkv");
+            std::os::unix::fs::symlink(&broken, &broken).expect("a link to itself");
+            assert_eq!(media_is_there(&broken.to_string_lossy()), None);
+            assert!(!is_history_path_listable(&broken.to_string_lossy()));
+        }
         assert!(!is_history_path_listable(
             "/definitely/missing/ok-player-history-test.mkv"
         ));

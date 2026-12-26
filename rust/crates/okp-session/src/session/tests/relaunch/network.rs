@@ -838,6 +838,46 @@ fn a_shell_without_an_authorizer_restores_a_mixed_queue_and_saves_its_jellyfin_r
     );
 }
 
+/// #1652
+#[test]
+fn a_file_in_the_trash_leaves_the_queue_that_waits_for_jellyfin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let viewing = root.join("jf-view");
+    fs::create_dir_all(&viewing).unwrap();
+    let (address, server_thread) = spawn_mock_jellyfin(vec![
+        login_reply(USER_A, "ViewerA", "tok-1"),
+        json!({ "Items": [jellyfin_item_row(ITEM_A, "Feature", EDITION_A)] }),
+    ]);
+    let (mut jf, profile) = sign_in_jellyfin(&address, &viewing, USER_A, "ViewerA", "pw");
+    let streams = prepare_and_activate(&mut jf, &profile, &[(ITEM_A, EDITION_A)]);
+    let [gone, stays] = ["gone.flac", "stays.flac"].map(|name| {
+        let path = root.join(name);
+        fs::write(&path, b"local").unwrap();
+        MediaSource::local(&path)
+    });
+    let rows = vec![gone.clone(), url_source(&streams[0]), stays];
+    quit_on(root, rows, 1);
+    drop(jf);
+    server_thread.join().unwrap();
+
+    let (session, _) = session_at(root);
+    session.dispatch(&Command::RestoreQueue {});
+    assert!(wait_for(|| {
+        let state = lock(&session.shared.state);
+        !state.relaunch.reading() && state.relaunch.holding()
+    }));
+    trash(&session, gone);
+    assert!(lock(&session.shared.state).relaunch.holding());
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    drop(session);
+    assert_eq!(saved_jellyfin_items(root), vec![ITEM_A.to_owned()]);
+    let document = fs::read_to_string(pending(root)).unwrap();
+    assert!(document.contains("stays.flac") && !document.contains("gone.flac"));
+}
+
 #[test]
 fn a_jellyfin_current_row_waits_for_a_late_authorizer_across_quits_and_then_resumes() {
     let dir = tempfile::tempdir().unwrap();

@@ -7,6 +7,9 @@ const NO_ANSWER: &str = "No answer";
 /// Diagnostics that come later than this after the press are not put into the clipboard by
 /// themselves.
 const COPY_AT_ONCE: Duration = Duration::from_secs(1);
+/// How long diagnostics that were not copied yet are taken for the present state.
+const REPORT_LASTS: Duration = Duration::from_secs(60);
+const COLLECTING: &str = "Collecting diagnostics…";
 const DIAGNOSTICS_ARE_READY: &str = "Diagnostics are ready. Press Copy Diagnostics again.";
 const XDG_MIME_IS_SILENT: &str =
     "xdg-mime does not answer, so whether it names OK Player for them is not known.";
@@ -34,17 +37,25 @@ struct IntegrationPage {
     status: gtk::Label,
     /// Counts the questions: only the answer to the last one is shown.
     asked: Cell<u64>,
-    /// The diagnostics that came too late to be copied without a further press.
-    report: RefCell<Option<String>>,
+    /// The diagnostics that came too late to be copied without a further press, and when.
+    report: RefCell<Option<(String, Instant)>>,
+    /// Counts what makes diagnostics old, also those that are still being collected.
+    changes: Cell<u64>,
 }
 
 impl IntegrationPage {
     /// What was found out before is old now.
     fn asks_anew(&self) -> u64 {
-        self.report.take();
+        self.changed();
         let asked = self.asked.get() + 1;
         self.asked.set(asked);
         asked
+    }
+
+    /// The desktop may be another one from now on.
+    fn changed(&self) {
+        self.report.take();
+        self.changes.set(self.changes.get() + 1);
     }
 
     fn copy(&self, status_toast: &StatusToast, report: &str) {
@@ -183,6 +194,7 @@ pub(crate) fn settings_integration_section(
         status: status.clone(),
         asked: Cell::new(0),
         report: RefCell::new(None),
+        changes: Cell::new(0),
     });
     section.append(&uri_links_toggle_row(
         mimeapps::user_config_home()
@@ -212,22 +224,29 @@ pub(crate) fn settings_integration_section(
     default_apps.add_css_class("okp-settings-button");
     let default_apps_status = status.clone();
     let default_apps_toast = Rc::clone(&status_toast);
-    default_apps.connect_clicked(move |_| match open_linux_default_apps_settings() {
-        Ok(()) => {
-            default_apps_status.set_text("Opened system Default Apps settings.");
-            default_apps_toast.show("Default Apps opened");
-        }
-        Err(error) => {
-            default_apps_status.set_text(&format!("Could not open Default Apps: {error}"));
-            default_apps_toast.show("Could not open Default Apps");
+    let default_apps_page = Rc::clone(&page);
+    default_apps.connect_clicked(move |_| {
+        default_apps_page.changed();
+        match open_linux_default_apps_settings() {
+            Ok(()) => {
+                default_apps_status.set_text("Opened system Default Apps settings.");
+                default_apps_toast.show("Default Apps opened");
+            }
+            Err(error) => {
+                default_apps_status.set_text(&format!("Could not open Default Apps: {error}"));
+                default_apps_toast.show("Could not open Default Apps");
+            }
         }
     });
 
     let refresh_status = status.clone();
     let refresh_toast = Rc::clone(&status_toast);
+    // The page holds this button.
+    let refresh_page = Rc::downgrade(&page);
     refresh.connect_clicked(move |button| {
         button.set_sensitive(false);
-        let (button, status, toast) = (
+        let (page, button, status, toast) = (
+            refresh_page.clone(),
             button.clone(),
             refresh_status.clone(),
             Rc::clone(&refresh_toast),
@@ -237,6 +256,9 @@ pub(crate) fn settings_integration_section(
                 .await
                 .unwrap_or_else(|_| Err("the operation ended before its answer".to_owned()));
             button.set_sensitive(true);
+            if let Some(page) = page.upgrade() {
+                page.changed();
+            }
             match answer {
                 Ok(detail) => {
                     status.set_text(&detail);
@@ -254,7 +276,9 @@ pub(crate) fn settings_integration_section(
     copy.add_css_class("okp-settings-button");
     let copy_page = Rc::clone(&page);
     copy.connect_clicked(move |button| {
-        if let Some(report) = copy_page.report.take() {
+        if let Some((report, collected)) = copy_page.report.take()
+            && collected.elapsed() < REPORT_LASTS
+        {
             copy_page.copy(&status_toast, &report);
             return;
         }
@@ -264,15 +288,21 @@ pub(crate) fn settings_integration_section(
             Rc::clone(&copy_page),
             Rc::clone(&status_toast),
         );
+        page.status.set_text(if MAKING_DEFAULT.get() {
+            STILL_MAKING_DEFAULT
+        } else {
+            COLLECTING
+        });
         let pressed = Instant::now();
         glib::spawn_future_local(async move {
             while MAKING_DEFAULT.get() {
-                page.status.set_text(STILL_MAKING_DEFAULT);
                 glib::timeout_future(Duration::from_millis(100)).await;
             }
+            let changes = page.changes.get();
             let snapshot = gtk::gio::spawn_blocking(LinuxIntegrationSnapshot::capture).await;
             button.set_sensitive(true);
-            let Ok(snapshot) = snapshot else {
+            // What changed the desktop meanwhile has its own words on the page.
+            let Some(snapshot) = snapshot.ok().filter(|_| page.changes.get() == changes) else {
                 return;
             };
             let report = linux_integration_diagnostics(&snapshot);
@@ -280,8 +310,9 @@ pub(crate) fn settings_integration_section(
                 page.copy(&toast, &report);
             } else {
                 // The clipboard may be somebody else's by now.
-                page.report.replace(Some(report));
+                page.report.replace(Some((report, Instant::now())));
                 page.status.set_text(DIAGNOSTICS_ARE_READY);
+                toast.show(DIAGNOSTICS_ARE_READY);
             }
         });
     });
@@ -565,13 +596,13 @@ impl XdgMime {
     }
 
     /// Run it with `arguments`, unless it has been silent before.
-    fn run(&self, arguments: &[&str]) -> std::io::Result<Output> {
+    fn run(&self, arguments: &[&str], limit: Duration) -> std::io::Result<Output> {
         if !self.silent.get() {
             let mut command = Command::new(&self.program);
             if let Some(environment) = &self.environment {
                 command.env_clear().envs(environment.iter().cloned());
             }
-            if let Some(output) = output_within(self.tools, command.args(arguments), self.limit)? {
+            if let Some(output) = output_within(self.tools, command.args(arguments), limit)? {
                 return Ok(output);
             }
             self.silent.set(true);
@@ -581,7 +612,7 @@ impl XdgMime {
 
     /// `xdg-mime query default <mime>`: the desktop ID it names, if any.
     pub(crate) fn query_default(&self, mime: &str) -> Option<String> {
-        let output = self.run(&["query", "default", mime]).ok()?;
+        let output = self.run(&["query", "default", mime], self.limit).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -601,23 +632,31 @@ impl XdgMime {
         (!self.silent.get()).then_some(answer)
     }
 
-    pub(crate) fn claim_for_ok_player(&self, mime: &str) -> Result<(), String> {
-        self.set_default(LINUX_DESKTOP_ID, mime)?;
-        if self.names_ok_player(mime) {
+    /// Make OK Player the default of all `mimes` with one command, so that a player that closes
+    /// meanwhile leaves none of them behind, and see whether it is.
+    pub(crate) fn claim_for_ok_player(&self, mimes: &[&str]) -> Result<(), String> {
+        self.set_default(LINUX_DESKTOP_ID, mimes)?;
+        let others: Vec<String> = mimes
+            .iter()
+            .filter(|mime| !self.names_ok_player(mime))
+            .map(|mime| format!("{mime} (the system still reports another default or no default)"))
+            .collect();
+        if others.is_empty() {
             Ok(())
         } else {
-            Err(format!(
-                "{mime} (the system still reports another default or no default)"
-            ))
+            Err(others.join(", "))
         }
     }
 
-    /// `xdg-mime default <desktop_id> <mime>`.
-    pub(crate) fn set_default(&self, desktop_id: &str, mime: &str) -> Result<(), String> {
-        match self.run(&["default", desktop_id, mime]) {
+    /// `xdg-mime default <desktop_id> <mime>…`.
+    pub(crate) fn set_default(&self, desktop_id: &str, mimes: &[&str]) -> Result<(), String> {
+        let arguments = [&["default", desktop_id], mimes].concat();
+        // It does as much as one run for each type.
+        let limit = self.limit * u32::try_from(mimes.len()).unwrap_or(1);
+        match self.run(&arguments, limit) {
             Ok(output) if output.status.success() => Ok(()),
-            Ok(output) => Err(format!("{mime} ({})", output.status)),
-            Err(error) => Err(format!("{mime} ({error})")),
+            Ok(output) => Err(format!("{} ({})", mimes.join(" "), output.status)),
+            Err(error) => Err(format!("{} ({error})", mimes.join(" "))),
         }
     }
 }
@@ -1184,22 +1223,16 @@ impl MakeDefaultOutcome {
     }
 }
 
-/// Make Default: run `make_default` (an `xdg-mime default` call in the app) for the key media
+/// Make Default: run `make_default` (one `xdg-mime default` call in the app) for the key media
 /// types and, while link handling is on in the `mimeapps.list` under `config_home`, for
 /// `x-scheme-handler/ok-player`. While links are off the scheme is left alone. The programs may
 /// take long: never on the window's thread.
 fn claim_defaults(
     config_home: Option<&Path>,
-    mut make_default: impl FnMut(&str) -> Result<(), String>,
+    make_default: impl FnOnce(&[&str]) -> Result<(), String>,
 ) -> Result<UriSchemeClaim, String> {
     let handling = config_home.is_none_or(uri_scheme_handling_enabled);
-    let failures: Vec<String> = default_app_mime_types(handling)
-        .into_iter()
-        .filter_map(|mime| make_default(mime).err())
-        .collect();
-    if !failures.is_empty() {
-        return Err(failures.join(", "));
-    }
+    make_default(&default_app_mime_types(handling))?;
     Ok(if handling {
         UriSchemeClaim::Claimed
     } else {
@@ -1228,7 +1261,7 @@ fn keep_claim(
 pub(crate) fn apply_make_default(
     config_home: Option<&Path>,
     settings: &mut settings::SettingsStore,
-    make_default: impl FnMut(&str) -> Result<(), String>,
+    make_default: impl FnOnce(&[&str]) -> Result<(), String>,
 ) -> Result<MakeDefaultOutcome, String> {
     claim_defaults(config_home, make_default).map(|claim| keep_claim(settings, claim))
 }
@@ -1397,8 +1430,8 @@ fn claim_defaults_for_user() -> Result<UriSchemeClaim, String> {
         eprintln!("Could not refresh the desktop database: {error}");
     }
 
-    claim_defaults(mimeapps::user_config_home().as_deref(), |mime| {
-        xdg_mime.claim_for_ok_player(mime)
+    claim_defaults(mimeapps::user_config_home().as_deref(), |mimes| {
+        xdg_mime.claim_for_ok_player(mimes)
     })
     // One sentence and not one for every type.
     .map_err(|error| {
@@ -1511,11 +1544,22 @@ pub(crate) fn open_linux_default_apps_settings() -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// `path` with `~` for the home folder. Reports are pasted where everybody reads them, and the
+/// folder names the user.
+fn without_home(path: &Path) -> String {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = home.filter(|home| home.is_absolute() && home.parent().is_some());
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(inside) => Path::new("~").join(inside).to_string_lossy().into_owned(),
+        None => path.to_string_lossy().into_owned(),
+    }
+}
+
 pub(crate) fn linux_integration_diagnostics(snapshot: &LinuxIntegrationSnapshot) -> String {
     let desktop_entry = snapshot
         .desktop_entry_path
         .as_ref()
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| without_home(path))
         .unwrap_or_else(|| "missing".to_owned());
     let defaults = snapshot
         .default_key_mimes
@@ -1559,13 +1603,14 @@ mod tests {
     /// The test's directory, for the process that a test starts itself in.
     const TOOLS_DIR: &str = "OKP_TEST_TOOLS_DIR";
 
-    /// An `xdg-mime` in `dir` that names OK Player, once the file `go` is there.
+    /// An `xdg-mime` in `dir` that names OK Player, once the file `go` is there. While `hold` is
+    /// there it sets no default.
     fn waiting_xdg_mime(dir: &Path) -> PathBuf {
         let program = dir.join("xdg-mime");
         okp_test_fixtures::write_executable(
             &program,
             format!(
-                "#!/bin/sh\ncd '{}'\necho $$ \"$@\" >>asked\nn=0\nwhile [ ! -e go ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n[ -e go ] || echo >>gave-up\n[ \"$1\" = query ] && echo {LINUX_DESKTOP_ID}\nexit 0\n",
+                "#!/bin/sh\ncd '{}'\necho $$ \"$@\" >>asked\nn=0\nwhile {{ [ ! -e go ] || [ \"$1\" = default -a -e hold ]; }} && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n[ -e go ] || echo >>gave-up\n[ \"$1\" = query ] && echo {LINUX_DESKTOP_ID}\nexit 0\n",
                 dir.display()
             ),
         );
@@ -1590,7 +1635,7 @@ mod tests {
         assert_eq!(xdg_mime.unless_silent(count), None);
         let state = UriSchemeState::read(None, None, Some(&xdg_mime));
         assert_eq!(state.default, None);
-        let error = xdg_mime.claim_for_ok_player("video/mp4").unwrap_err();
+        let error = xdg_mime.claim_for_ok_player(&["video/mp4"]).unwrap_err();
         assert!(error.contains("does not answer"), "{error}");
 
         let asked = asked(dir.path());
@@ -1628,13 +1673,11 @@ mod tests {
             let report = linux_integration_diagnostics(&snapshot);
             assert_eq!(report.matches("no answer").count(), 3, "{report}");
             for claim in ["unavailable", "missing", "unknown"] {
-                let lines = report
-                    .lines()
-                    .filter(|line| !line.starts_with("Desktop entry"));
-                assert!(
-                    !lines.into_iter().any(|line| line.contains(claim)),
-                    "{report}"
-                );
+                // Known without the tool. A build outside a checkout has no number.
+                let mut lines = report.lines().filter(|line| {
+                    !line.starts_with("Desktop entry") && !line.starts_with("Build")
+                });
+                assert!(!lines.any(|line| line.contains(claim)), "{report}");
             }
         }
         let change = UriSchemeHandlingChange {
@@ -1710,6 +1753,10 @@ mod tests {
         let Some(dir) = env::var_os(TOOLS_DIR).map(PathBuf::from) else {
             let dir = tempfile::tempdir().unwrap();
             waiting_xdg_mime(dir.path());
+            // No real settings are opened, and no real database is written.
+            for tool in ["gnome-control-center", "update-desktop-database"] {
+                okp_test_fixtures::write_executable(&dir.path().join(tool), "#!/bin/sh\nexit 0\n");
+            }
             let mut path = vec![dir.path().to_owned()];
             path.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
             let output = Command::new(env::current_exe().unwrap())
@@ -1832,6 +1879,16 @@ mod tests {
             until("the outcome is shown", || {
                 says(&section, "OK Player set as default")
             });
+            // One command for all of them: the end of the player leaves no half.
+            let claim = format!(" default {LINUX_DESKTOP_ID} ");
+            let claims: Vec<_> = asked(&dir)
+                .into_iter()
+                .filter(|line| line.contains(&claim))
+                .collect();
+            assert_eq!(claims.len(), 1, "{claims:?}");
+            for mime in default_app_mime_types(true) {
+                assert!(claims[0].contains(mime), "{mime}");
+            }
             ended.join().unwrap();
             until("the new page has its answers", || {
                 pills(&section).contains(&all)
@@ -1855,7 +1912,69 @@ mod tests {
             copy(&section).emit_clicked();
             assert!(copy(&section).is_sensitive());
             assert_eq!(asked(&dir).len(), asked_before);
-            assert!(copied().starts_with("OK Player Linux Integration"));
+            let report = copied();
+            assert!(report.starts_with("OK Player Linux Integration"));
+            // It is pasted in public: the home folder names the user.
+            assert!(report.contains("Desktop entry: ~/data/"), "{report}");
+            assert!(!report.contains(dir.to_str().unwrap()), "{report}");
+
+            // What is ready is old after a minute, and after what may have changed the desktop.
+            let button = |label: &str| {
+                descendants_with_class(section.upcast_ref(), "okp-settings-button")
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                    .find(|button| button.label().as_deref() == Some(label))
+                    .unwrap()
+            };
+            let page = OPEN_PAGE.with_borrow(Weak::upgrade).unwrap();
+            let collect = |meanwhile: &dyn Fn()| {
+                fs::rename(&go, &held).unwrap();
+                let asked_before = asked(&dir).len();
+                copy(&section).emit_clicked();
+                assert!(says(&section, COLLECTING));
+                until("it is being read", || asked(&dir).len() > asked_before);
+                thread::sleep(COPY_AT_ONCE);
+                meanwhile();
+                fs::rename(&held, &go).unwrap();
+                until("it is collected", || copy(&section).is_sensitive());
+            };
+            let ages: [(&str, &dyn Fn()); 3] = [
+                ("a minute", &|| {
+                    let old = Instant::now().checked_sub(REPORT_LASTS).unwrap();
+                    page.report.borrow_mut().as_mut().unwrap().1 = old;
+                }),
+                ("Default Apps", &|| button("Default Apps").emit_clicked()),
+                ("Refresh Database", &|| {
+                    button("Refresh Database").emit_clicked();
+                    until("it is refreshed", || !says(&section, DIAGNOSTICS_ARE_READY));
+                }),
+            ];
+            for (what, age) in ages {
+                collect(&|| {});
+                assert!(says(&section, DIAGNOSTICS_ARE_READY), "{what}");
+                assert_eq!(toast.label.text(), DIAGNOSTICS_ARE_READY);
+                age();
+                let asked_before = asked(&dir).len();
+                copy(&section).emit_clicked();
+                until("it is collected anew", || copy(&section).is_sensitive());
+                assert!(asked(&dir).len() > asked_before, "{what}");
+                page.report.take();
+            }
+            // One that Make Default overtakes is neither kept nor announced.
+            let hold = dir.join("hold");
+            fs::write(&hold, "").unwrap();
+            toast.show("");
+            collect(&|| {
+                button("Make Default").emit_clicked();
+                assert!(says(&section, "Setting the default apps"));
+            });
+            assert!(page.report.borrow().is_none());
+            assert!(says(&section, "Setting the default apps"));
+            assert_eq!(toast.label.text(), "");
+            fs::rename(&hold, dir.join("let-go")).unwrap();
+            until("Make Default has ended", || {
+                says(&section, "OK Player set as default")
+            });
             window.destroy();
         });
     }

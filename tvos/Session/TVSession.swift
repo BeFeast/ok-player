@@ -10,10 +10,16 @@ struct TVItem: Decodable, Identifiable, Equatable {
     var video: TVVideo?
 }
 
+/// A folder that a refusal has closed, under the library that listed it.
+struct TVClosedFolder: Decodable, Hashable {
+    let root, id: String
+}
+
 struct TVReply: Decodable {
     var error: String?
     var expired: Bool?
     var accessDenied: Bool?
+    var closed: [TVClosedFolder]?
     var code: String?
     var user: String?
     var verifiedLAN: Bool?
@@ -53,6 +59,13 @@ final class TVSession {
     private(set) var path: [TVItem] = []
     private(set) var entries: [TVItem] = []
     private(set) var nextOffset: Int?
+    /// Whether `entries` are what the server listed for `path`.
+    private var loaded = false
+    /// What refusals have closed since the libraries were loaded, until it is listed again. The core
+    /// names a folder only once, also when nobody waits for that answer any more.
+    private var refused: Set<TVClosedFolder> = []
+    /// Another account or a new list of libraries. An older answer says nothing about it.
+    private var policy = 0
     private(set) var presentation: TVPresentation? {
         didSet {
             guard presentation?.id != oldValue?.id else { return }
@@ -190,6 +203,13 @@ final class TVSession {
         path = []
         entries = []
         nextOffset = nil
+        loaded = false
+        forgetRefusals()
+    }
+
+    private func forgetRefusals() {
+        refused = []
+        policy &+= 1
     }
 
     private func signedIn(_ reply: TVReply, remember: Bool) async {
@@ -210,6 +230,8 @@ final class TVSession {
         path = []
         entries = []
         nextOffset = nil
+        loaded = false
+        forgetRefusals()
         let result = await send([
             "action": "visibility", "private_libraries": privateLibraries,
             "show_adult": false, "libraries": true,
@@ -239,25 +261,69 @@ final class TVSession {
     }
 
     func open(_ destination: [TVItem], offset: Int = 0) async {
+        _ = await load(destination, offset: offset)
+    }
+
+    /// Returns whether nothing else was asked for in the meantime.
+    private func load(_ destination: [TVItem], offset: Int) async -> Bool {
         guard let root = destination.first, let parent = destination.last,
-              libraries.contains(root), parent.folder else { return }
+              libraries.contains(root), parent.folder else { return false }
+        let asked = policy
+        let previous = (path: path, entries: entries, next: nextOffset, loaded: loaded)
         let current = begin("Loading \(parent.title)…")
         let music = root.collection?.lowercased() == "music"
         path = destination
         if offset == 0 { entries = [] }
         nextOffset = nil
+        loaded = false
         let reply = await send([
             "action": "children", "root": root.id, "parent": parent.id,
             "offset": offset, "music": music,
         ])
-        guard accept(reply, current) else { return }
+        let denied = reply.accessDenied == true && reply.expired != true
+        if denied, asked == policy {
+            refused.formUnion(reply.closed ?? [])
+            refused.insert(TVClosedFolder(root: root.id, id: parent.id))
+        }
+        guard accept(reply, current) else {
+            guard current == epoch else { return false }
+            guard denied else { return true }
+            return await goBack(to: previous, message: reply.error)
+        }
         guard let page = reply.entries else {
             error = "Jellyfin did not return the folder contents."
-            return
+            return true
         }
+        refused.subtract(([parent] + page).map { TVClosedFolder(root: root.id, id: $0.id) })
         var seen = Set(entries.map(\.id))
         entries.append(contentsOf: page.filter { seen.insert($0.id).inserted })
         nextOffset = reply.nextOffset
+        loaded = true
+        return true
+    }
+
+    /// The server refused a folder. Only what the core has closed with it goes. The viewer is again
+    /// where they chose it, and the library is asked for again when it is opened.
+    private func goBack(to page: (path: [TVItem], entries: [TVItem], next: Int?, loaded: Bool),
+                        message: String?) async -> Bool {
+        let root = page.path.first?.id ?? ""
+        let gone = { (item: TVItem) in self.refused.contains(TVClosedFolder(root: root, id: item.id)) }
+        let open = Array(page.path.prefix { !gone($0) })
+        if open.count == page.path.count, page.loaded || open.isEmpty {
+            path = open
+            entries = page.entries.filter { !$0.folder || !gone($0) }
+            nextOffset = page.next
+            loaded = page.loaded
+            return true
+        }
+        path = open
+        entries = []
+        nextOffset = nil
+        guard !open.isEmpty else { return true }
+        guard await load(open, offset: 0) else { return false }
+        // The page above can have an error of its own.
+        if user != nil, error == nil { error = message }
+        return true
     }
 
     private func begin(_ message: String) -> Int {
@@ -280,11 +346,6 @@ final class TVSession {
             } catch {
                 warning = "Could not remove the expired connection."
             }
-        } else if reply.accessDenied == true {
-            libraries = []
-            path = []
-            entries = []
-            nextOffset = nil
         }
         error = message
         return false

@@ -25,8 +25,9 @@ use std::path::PathBuf;
 
 use std::time::Instant;
 
+use okp_core::hand_picked_tracks::PickedTracks;
 use okp_core::history::{HistoryOpenIntent, HistoryWriteResult, Preferences};
-use okp_core::player::PlaybackStatus;
+use okp_core::player::{PlaybackStatus, TrackInfo};
 use okp_core::playlist::PlaylistItem;
 use okp_core::queue_resume::ResumeQueue;
 use okp_mpv::Mpv;
@@ -245,6 +246,13 @@ impl ShellHistory {
             self.history.save_progress(&mut self.queue, now);
         }
         followed
+    }
+
+    /// The tracks that History has for the open media, which has loaded with `tracks`. None when it
+    /// did not know it.
+    #[must_use]
+    pub fn own_tracks(&self, tracks: &[TrackInfo]) -> Option<PickedTracks> {
+        self.history.own_tracks(tracks)
     }
 
     /// Record choices the user made for the media the history follows; they are

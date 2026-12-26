@@ -12,7 +12,14 @@
 //!
 //! What was picked in a private session goes no further than the queue of that session.
 
+use crate::history::Preferences;
 use crate::player::{TrackInfo, TrackKind};
+
+/// What belongs to one file, for `reset-on-next-file`. libmpv keeps these as options of the
+/// engine, so without it a track turned off, or a delay set, would carry into the next file (which
+/// may then have nothing to play).
+pub const PER_FILE_OPTIONS: &str =
+    "aid,sid,secondary-sid,sub-delay,audio-delay,ab-loop-a,ab-loop-b";
 
 /// Which of the three selections of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +70,49 @@ fn layout(tracks: &[TrackInfo]) -> Vec<Track> {
     layout
 }
 
+impl From<PickedTracks> for Preferences {
+    /// As History keeps them. A slot that was not picked is left as it is.
+    fn from(picks: PickedTracks) -> Self {
+        Self {
+            audio_enabled: picks.audio.map(|id| id.is_some()),
+            audio_track_id: picks.audio.flatten(),
+            subtitle_enabled: picks.subtitle.map(|id| id.is_some()),
+            subtitle_track_id: picks.subtitle.flatten(),
+            secondary_subtitle_enabled: picks.secondary_subtitle.map(|id| id.is_some()),
+            secondary_subtitle_track_id: picks.secondary_subtitle.flatten(),
+            ..Self::default()
+        }
+    }
+}
+
 impl PickedTracks {
+    #[must_use]
+    pub fn only(slot: TrackSlot, id: Option<i64>) -> Self {
+        let mut picks = Self::default();
+        match slot {
+            TrackSlot::Audio => picks.audio = Some(id),
+            TrackSlot::Subtitle => picks.subtitle = Some(id),
+            TrackSlot::SecondarySubtitle => picks.secondary_subtitle = Some(id),
+        }
+        picks
+    }
+
+    /// One track is not both: the first subtitles may be the choice of the file, which has loaded
+    /// with `tracks`.
+    #[must_use]
+    pub fn fitting(self, tracks: &[TrackInfo]) -> Self {
+        let own = || {
+            let mut subtitles = tracks.iter().filter(|t| t.kind == TrackKind::Subtitle);
+            subtitles.find(|track| track.selected).map(|track| track.id)
+        };
+        let first = self.subtitle.unwrap_or_else(own);
+        let secondary = self.secondary_subtitle;
+        Self {
+            secondary_subtitle: secondary.filter(|id| id.is_none() || *id != first),
+            ..self
+        }
+    }
+
     /// What does not depend on the tracks of a file.
     fn off(self) -> Self {
         Self {
@@ -86,6 +135,17 @@ impl PickedTracks {
     }
 }
 
+/// How a file comes to be opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opens {
+    /// The viewer opens something else.
+    NewQueue,
+    /// An entry of the queue that is open.
+    InQueue,
+    /// The file that is open, by itself: its stream broke off, or its address ran out.
+    Again,
+}
+
 #[derive(Debug, Default)]
 pub struct HandPickedTracks {
     /// A file of this queue has loaded.
@@ -100,13 +160,22 @@ pub struct HandPickedTracks {
 }
 
 impl HandPickedTracks {
-    /// Another file opens. `same_queue`: it is an entry of the queue that was open, or the file
-    /// that was open once more. `private`: it opens in a private session, or in a queue of one.
-    pub fn opening(&mut self, same_queue: bool, private: bool) {
-        self.open = None;
-        if !same_queue || self.private && !private {
-            *self = Self::default();
+    /// A file opens. `private`: in a private session, or in a queue of one.
+    pub fn opening(&mut self, opens: Opens, private: bool) {
+        if opens == Opens::NewQueue || self.private && !private {
+            let begun = self.begun && opens != Opens::NewQueue;
+            *self = Self {
+                begun,
+                ..Self::default()
+            };
+        } else if opens == Opens::InQueue {
+            self.open = None;
         }
+    }
+
+    /// The file that was open is gone, and its queue stays.
+    pub fn file_gone(&mut self) {
+        self.open = None;
     }
 
     /// The media was closed.
@@ -115,9 +184,14 @@ impl HandPickedTracks {
     }
 
     /// The file has loaded with `tracks`. `known` is what History has for it, when it has an entry:
-    /// then the file has its own choices, or none. Returns what it gets of the picks.
+    /// then the file has its own choices, or none. Returns what it gets of the picks: nothing when
+    /// it has only loaded once more, for it had its turn, and the viewer may have chosen since.
     pub fn loaded(&mut self, tracks: &[TrackInfo], known: Option<PickedTracks>) -> PickedTracks {
         let open = layout(tracks);
+        if self.open.is_some() {
+            self.open = Some(open);
+            return PickedTracks::default();
+        }
         let begins = !std::mem::replace(&mut self.begun, true);
         let gets = match known {
             Some(own) => {
@@ -136,32 +210,48 @@ impl HandPickedTracks {
         gets
     }
 
+    /// The viewer added a file of subtitles, which is selected with that. No other file has it.
+    pub fn subtitle_added(&mut self, private: bool) {
+        self.pick(TrackSlot::Subtitle, private, |_| None);
+    }
+
     /// The viewer picked track `id`, or turned `slot` off. A track that was added to the file
     /// after it had loaded is of that file only.
     pub fn picked(&mut self, slot: TrackSlot, id: Option<i64>, private: bool) {
+        let kind = match slot {
+            TrackSlot::Audio => TrackKind::Audio,
+            TrackSlot::Subtitle | TrackSlot::SecondarySubtitle => TrackKind::Subtitle,
+        };
+        self.pick(slot, private, |open| {
+            let is_there = |id: i64| {
+                open.iter()
+                    .any(|track| track.kind == kind && track.id == id)
+            };
+            id.is_none_or(is_there).then_some(id)
+        });
+    }
+
+    fn pick(
+        &mut self,
+        slot: TrackSlot,
+        private: bool,
+        pick: impl FnOnce(&[Track]) -> Option<Option<i64>>,
+    ) {
         let Some(open) = &self.open else {
             return;
         };
+        let pick = pick(open);
         if *open != self.picked_in {
             self.picked_in.clone_from(open);
             self.picks = self.picks.off();
             self.private &= self.picks != PickedTracks::default();
         }
-        let kind = match slot {
-            TrackSlot::Audio => TrackKind::Audio,
-            TrackSlot::Subtitle | TrackSlot::SecondarySubtitle => TrackKind::Subtitle,
-        };
-        let is_there = |id: i64| {
-            open.iter()
-                .any(|track| track.kind == kind && track.id == id)
-        };
-        let pick = id.is_none_or(is_there).then_some(id);
         match slot {
             TrackSlot::Audio => self.picks.audio = pick,
             TrackSlot::Subtitle => {
                 self.picks.subtitle = pick;
                 // One track is not both.
-                if id.is_some() && self.picks.secondary_subtitle == Some(id) {
+                if pick.is_some_and(|id| id.is_some()) && self.picks.secondary_subtitle == pick {
                     self.picks.secondary_subtitle = None;
                 }
             }
@@ -211,7 +301,7 @@ mod tests {
     /// Episode 1 is open, with every slot picked by hand.
     fn all_picked(private: bool) -> (HandPickedTracks, PickedTracks) {
         let mut picked = HandPickedTracks::default();
-        picked.opening(false, private);
+        picked.opening(Opens::NewQueue, private);
         assert_eq!(picked.loaded(&episode(1), None), PickedTracks::default());
         picked.picked(TrackSlot::Audio, Some(2), private);
         picked.picked(TrackSlot::Subtitle, Some(1), private);
@@ -227,15 +317,15 @@ mod tests {
     #[test]
     fn what_was_picked_goes_on_along_the_queue_past_an_entry_with_its_own() {
         let (mut picked, all) = all_picked(false);
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(2), None), all);
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(3), KNOWN), PickedTracks::default());
         let mut other = episode(4);
         other.pop();
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&other, None), PickedTracks::default());
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(5), None), all);
     }
 
@@ -253,7 +343,7 @@ mod tests {
             let (mut picked, _) = all_picked(false);
             let mut tracks = episode(2);
             change(&mut tracks);
-            picked.opening(true, false);
+            picked.opening(Opens::InQueue, false);
             assert_eq!(picked.loaded(&tracks, None), PickedTracks::default());
         }
     }
@@ -261,10 +351,10 @@ mod tests {
     #[test]
     fn a_track_that_is_turned_off_stays_off_and_an_untouched_one_is_the_files_own() {
         let mut picked = HandPickedTracks::default();
-        picked.opening(false, false);
+        picked.opening(Opens::NewQueue, false);
         picked.loaded(&episode(1), None);
         picked.picked(TrackSlot::Subtitle, None, false);
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         let next = picked.loaded(&episode(2), None);
         assert_eq!(next.subtitle, Some(None));
         assert_eq!((next.audio, next.secondary_subtitle), (None, None));
@@ -273,25 +363,25 @@ mod tests {
     #[test]
     fn another_queue_or_a_closed_player_begins_without_picks() {
         let (mut picked, _) = all_picked(false);
-        picked.opening(false, false);
+        picked.opening(Opens::NewQueue, false);
         assert_eq!(picked.loaded(&episode(2), None), PickedTracks::default());
         let (mut picked, _) = all_picked(false);
         picked.closed();
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(2), None), PickedTracks::default());
     }
 
     #[test]
     fn what_a_private_session_picked_stays_in_its_queue() {
         let (mut picked, all) = all_picked(true);
-        picked.opening(true, true);
+        picked.opening(Opens::InQueue, true);
         assert_eq!(picked.loaded(&episode(2), None), all);
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(3), None), PickedTracks::default());
         // An ordinary pick with a private one behind it does not go on either.
         let (mut picked, _) = all_picked(false);
         picked.picked(TrackSlot::Audio, None, true);
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(2), None), PickedTracks::default());
     }
 
@@ -299,7 +389,7 @@ mod tests {
     fn a_track_added_to_one_file_is_of_that_file() {
         let (mut picked, mut all) = all_picked(false);
         picked.picked(TrackSlot::Subtitle, Some(3), false);
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         all.subtitle = None;
         assert_eq!(picked.loaded(&episode(2), None), all);
     }
@@ -308,7 +398,7 @@ mod tests {
     fn a_second_subtitle_that_becomes_the_first_one_is_no_second_one_any_more() {
         let (mut picked, mut all) = all_picked(false);
         picked.picked(TrackSlot::Subtitle, Some(2), false);
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         all.subtitle = Some(Some(2));
         all.secondary_subtitle = None;
         assert_eq!(picked.loaded(&episode(2), None), all);
@@ -321,10 +411,10 @@ mod tests {
             track(TrackKind::Audio, 1, "en", "Stereo"),
             track(TrackKind::Audio, 2, "en", "Commentary"),
         ];
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         picked.loaded(&film, None);
         picked.picked(TrackSlot::Audio, Some(2), false);
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         let next = picked.loaded(&film, None);
         assert_eq!((next.audio, next.subtitle), (Some(Some(2)), None));
     }
@@ -335,7 +425,7 @@ mod tests {
         picked.picked(TrackSlot::Subtitle, None, false);
         let mut other = episode(2);
         other.remove(1);
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         let off = PickedTracks {
             subtitle: Some(None),
             ..PickedTracks::default()
@@ -343,18 +433,18 @@ mod tests {
         assert_eq!(picked.loaded(&other, None), off);
         // Also behind a pick that is of those tracks only.
         picked.picked(TrackSlot::Audio, Some(1), false);
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         let next = picked.loaded(&other, None);
         assert_eq!((next.audio, next.subtitle), (Some(Some(1)), Some(None)));
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(3), None), off);
         // A file without any has nothing to turn off, and one with its own keeps them.
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(
             picked.loaded(&episode(4)[..2], None),
             PickedTracks::default()
         );
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&other, KNOWN), PickedTracks::default());
     }
 
@@ -366,12 +456,12 @@ mod tests {
             secondary_subtitle: Some(Some(9)),
         };
         let mut picked = HandPickedTracks::default();
-        picked.opening(false, false);
+        picked.opening(Opens::NewQueue, false);
         assert_eq!(
             picked.loaded(&episode(1), Some(own)),
             PickedTracks::default()
         );
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         let given = PickedTracks {
             secondary_subtitle: None, // there is no such track
             ..own
@@ -382,12 +472,61 @@ mod tests {
             audio: Some(Some(1)),
             ..PickedTracks::default()
         };
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(
             picked.loaded(&episode(3), Some(other)),
             PickedTracks::default()
         );
-        picked.opening(true, false);
+        picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(4), None), given);
+    }
+
+    /// #1648: "Off" is no wish any more once the viewer adds subtitles.
+    #[test]
+    fn subtitles_that_were_added_take_the_place_of_off() {
+        for other_tracks in [false, true] {
+            let (mut picked, _) = all_picked(false);
+            picked.picked(TrackSlot::Subtitle, None, false);
+            if other_tracks {
+                picked.opening(Opens::InQueue, false);
+                picked.loaded(&episode(2)[..3], None);
+            }
+            picked.subtitle_added(false);
+            picked.opening(Opens::InQueue, false);
+            assert_eq!(picked.loaded(&episode(3), None).subtitle, None);
+        }
+    }
+
+    #[test]
+    fn a_file_that_goes_leaves_the_picks_to_its_queue() {
+        let (mut picked, all) = all_picked(false);
+        picked.file_gone();
+        // It is no new queue, so what History has for the next entry stays with that.
+        picked.opening(Opens::InQueue, false);
+        let own = PickedTracks {
+            audio: Some(Some(1)),
+            ..PickedTracks::default()
+        };
+        assert_eq!(
+            picked.loaded(&episode(2), Some(own)),
+            PickedTracks::default()
+        );
+        picked.opening(Opens::InQueue, false);
+        assert_eq!(picked.loaded(&episode(3), None), all);
+    }
+
+    #[test]
+    fn a_file_that_loads_once_more_gets_nothing_unless_it_had_not_loaded() {
+        let (mut picked, all) = all_picked(false);
+        picked.opening(Opens::InQueue, false);
+        picked.opening(Opens::Again, false); // its first address was refused
+        assert_eq!(picked.loaded(&episode(2), None), all);
+        picked.opening(Opens::InQueue, false);
+        assert_eq!(picked.loaded(&episode(3), KNOWN), PickedTracks::default());
+        // History does not tell any more in a private session, or once it was removed there.
+        picked.opening(Opens::Again, true);
+        assert_eq!(picked.loaded(&episode(3), None), PickedTracks::default());
+        picked.opening(Opens::InQueue, false);
+        assert_eq!(picked.loaded(&episode(4), None), all);
     }
 }

@@ -35,18 +35,30 @@ impl Queue {
 
     pub(super) fn remove(&mut self, id: &str) -> Value {
         self.0.retain(|entry| entry.id != id);
+        self.rows()
+    }
+
+    /// The titles that came from these folders.
+    pub(super) fn titles_in(&self, closed: &HashSet<(Uuid, Uuid)>) -> HashSet<String> {
+        let entries = self.0.iter().filter(|entry| entry.source.touches(closed));
+        entries.map(|entry| entry.id.clone()).collect()
+    }
+
+    pub(super) fn rows(&self) -> Value {
         json!(self.0.iter().map(|entry| &entry.row).collect::<Vec<_>>())
     }
 
+    /// These folders are closed, and `titles` are what they have listed.
     pub(super) fn revoke_folders(
         &mut self,
         closed: &HashSet<(Uuid, Uuid)>,
+        titles: &HashSet<String>,
         catalogue: &Catalogue,
-    ) -> Value {
+    ) {
         // Preserve unrelated titles, including queued searches no longer on screen.
-        self.0
-            .retain_mut(|entry| entry.source.survives(closed, catalogue, &entry.id));
-        json!(self.0.iter().map(|entry| &entry.row).collect::<Vec<_>>())
+        self.0.retain_mut(|entry| {
+            !titles.contains(&entry.id) || entry.source.survives(closed, catalogue, &entry.id)
+        });
     }
 
     pub(super) fn insert(
@@ -82,6 +94,6 @@ impl Queue {
                 selection,
             },
         );
-        Ok(json!({"queued":self.0.iter().map(|entry| &entry.row).collect::<Vec<_>>()}))
+        Ok(json!({"queued":self.rows()}))
     }
 }

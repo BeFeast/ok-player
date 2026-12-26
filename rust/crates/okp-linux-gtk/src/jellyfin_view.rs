@@ -705,6 +705,8 @@ pub(crate) struct LibrarySurface {
     unusable_client: Cell<bool>,
     /// The waiting title the viewer chose while signed out.
     chosen_title: RefCell<Option<crate::queue_resume::Chosen>>,
+    /// [`Self::film_asked`] when a waiting title was chosen last.
+    title_asked: Cell<(u64, u64, u64)>,
     /// Bumps when the queue is asked for again: an answer to an earlier request is void.
     resume_turn: Cell<u64>,
     /// The account whose sign-in expired while its film was parked.
@@ -968,6 +970,7 @@ impl LibrarySurface {
             places_asked: Cell::new(None),
             unusable_client: Cell::new(false),
             chosen_title: RefCell::new(None),
+            title_asked: Cell::default(),
             resume_turn: Cell::new(0),
             parked_account: RefCell::new(None),
             shelf_turn: Cell::new(0),
@@ -3749,13 +3752,8 @@ impl LibrarySurface {
     /// one of the same edition, and go on where the film stopped once it is there. The song
     /// plays until then, and the film stays parked when its server does not give it.
     pub(crate) fn return_film(&self, stream: &str) {
-        if self
-            .returning
-            .borrow()
-            .as_ref()
-            .is_some_and(|film| film.stream == stream)
-        {
-            return; // on its way
+        if self.still_returns(stream) {
+            return; // on its way, and nothing was chosen since
         }
         let film = self
             .playing

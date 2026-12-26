@@ -207,7 +207,7 @@ final class JellyfinDirectoryTests: XCTestCase {
         XCTAssertEqual(page.entries.map(\.id), ["one", "two"])
     }
 
-    func testDeniedAccessClearsTheTreeUntilRefreshReturnsRenamedRoots() throws {
+    func testDeniedAccessClosesTheLibraryAndRefreshReturnsRenamedRoots() throws {
         let root = try login()
         library.openFolder(root)
         let page = try XCTUnwrap(library.directory)
@@ -217,11 +217,11 @@ final class JellyfinDirectoryTests: XCTestCase {
         library.selectVideo(video)
         XCTAssertNotNil(library.selection)
         try deliver(JellyfinReply(error: "Access denied", accessDenied: true))
-        XCTAssertTrue(library.folders.isEmpty && library.libraries.isEmpty)
+        XCTAssertTrue(library.folders.isEmpty)
+        XCTAssertTrue(library.libraries.first === root)
         XCTAssertNil(library.selection)
         XCTAssertEqual(library.problem, "Access denied")
         library.loadMore(page)
-        library.openFolder(root)
         XCTAssertTrue(pending.isEmpty)
         roots = [try folder("root", title: "Renamed")]
         library.refresh()

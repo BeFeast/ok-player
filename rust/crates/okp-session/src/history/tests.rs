@@ -2864,3 +2864,88 @@ fn an_open_of_the_waiting_row_ends_the_wait() {
     let stored = history.store().playback_preferences_for_source(&film);
     assert_eq!(stored, Some(faster));
 }
+
+/// #1655: the viewer turns a private session on and off while a row waits for Play.
+#[test]
+fn what_a_private_session_chose_for_a_waiting_row_is_told_to_nobody() {
+    use okp_core::history::HistoryOpenIntent::{Explicit, QueueAdvance};
+    let clip = PlaylistItem::Url("https://media.example/clip.mp4".to_owned());
+    let speed = |speed: f64| Preferences {
+        speed: Some(speed),
+        ..Preferences::default()
+    };
+    for chosen_before in [false, true] {
+        for clicked in [false, true] {
+            let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+            let mut queue = Coalescer::new();
+            let now = Instant::now();
+            let loaded = || waiting_report(true, PlaybackStatus::Paused);
+            let session = |history: &mut SessionHistory, queue: &mut Coalescer, enabled| {
+                history.act(&HistoryAction::SetPrivate { enabled }, queue);
+            };
+            history.open_dispatched(clip.clone(), true, QueueAdvance);
+            history.defer_restored_open();
+            history.observe(loaded(), &mut queue, now);
+            if chosen_before {
+                history.record_choice(speed(1.25), now);
+            }
+            session(&mut history, &mut queue, true);
+            history.record_choice(speed(1.75), now);
+            history.record_secondary_subtitle(Some(2), now);
+            assert!(!history.waits_with_choices());
+            session(&mut history, &mut queue, false);
+            assert!(!history.waits_with_choices(), "the engine still shows it");
+            history.save_progress(&mut queue, now);
+            let of_the_viewer = chosen_before.then(|| speed(1.25));
+            if clicked {
+                let applied = history.open_dispatched(clip.clone(), true, Explicit);
+                assert_eq!(applied, of_the_viewer);
+                history.observe(loaded(), &mut queue, now);
+            } else {
+                history.play_restored(&mut queue, now);
+            }
+            let stored = history.store().playback_preferences_for_source(&clip);
+            assert_eq!(stored, of_the_viewer.filter(|_| clicked), "{chosen_before}");
+        }
+    }
+}
+
+/// #1648: what History has for a file was not used, so it is not what the queue goes on with.
+#[test]
+fn a_file_that_a_private_session_caught_as_it_opened_passes_no_tracks_on() {
+    for private in [false, true] {
+        let root = unique_temp_dir("okp-session-history-caught");
+        let episodes = [1, 2].map(|number| root.path().join(format!("episode-{number}.mkv")));
+        for episode in &episodes {
+            fs::write(episode, b"media").unwrap();
+        }
+        let harness = Harness::new(&root.path().join("data"));
+        let second_track = Command::SelectTrack {
+            kind: TrackKind::Audio,
+            id: Some(2),
+        };
+        harness.open(&episodes[0].to_string_lossy());
+        harness.load(7200.0, two_of_each());
+        let _ = harness.dispatch(second_track.clone());
+        let _ = harness.dispatch(Command::Close {});
+
+        let _ = harness.dispatch(Command::Playlist {
+            action: crate::protocol::PlaylistAction::Open {
+                sources: episodes.iter().map(|episode| local(episode)).collect(),
+                subtitles: vec![],
+            },
+        });
+        if private {
+            for enabled in [true, false] {
+                harness.act(HistoryAction::SetPrivate { enabled });
+            }
+        }
+        harness.load(7200.0, two_of_each());
+        harness.publish(|_| {}, vec![end_of_file(vec![])]);
+        assert_eq!(opened(&harness), local(&episodes[1]));
+        let before = harness.forwarded().len();
+        harness.load(7200.0, two_of_each());
+        let given = harness.forwarded()[before..].contains(&second_track);
+        assert_eq!(given, !private);
+    }
+}

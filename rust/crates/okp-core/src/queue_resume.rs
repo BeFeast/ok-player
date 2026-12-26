@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
@@ -853,6 +854,31 @@ impl ResumeQueue {
         })
     }
 
+    /// The queue without the rows of the local file `gone`, or none when it stops in that file.
+    #[must_use]
+    pub fn without_file(mut self, gone: &Path) -> Option<Self> {
+        let stays: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| entry.local_path() != Some(gone))
+            .collect();
+        if !*stays.get(self.index)? {
+            return None;
+        }
+        // Where a row that stays is afterwards.
+        let after = |index: usize| stays[..index].iter().filter(|stays| **stays).count();
+        self.index = after(self.index);
+        if let Some(playback) = &mut self.playback {
+            playback.order.retain(|index| stays[*index]);
+            for index in &mut playback.order {
+                *index = after(*index);
+            }
+        }
+        let mut stays = stays.iter();
+        self.entries.retain(|_| stays.next() == Some(&true));
+        Some(self)
+    }
+
     /// Remember that the captured queue played in `lane`.
     #[must_use]
     pub fn in_lane(mut self, lane: MediaLane) -> Self {
@@ -1183,9 +1209,71 @@ pub fn take(config_dir: &Path) -> io::Result<Option<ResumeQueue>> {
     }
 }
 
-/// Claim a generation in the profile before handing any media I/O to a
-/// worker. A late worker must never consume a subsequent quit's document.
-pub struct PendingQueue(tempfile::TempPath, Slot);
+/// One generation of a document, opened before any media I/O is handed to a worker. The media may
+/// be on a disk that does not answer, so the document stays where it is until the worker has the
+/// answer. It is taken away then, before anything of the queue opens: a file that ends the player
+/// is not opened again by the next launch. Whoever takes it first has the queue, and nobody takes
+/// a document that was saved since.
+pub struct PendingQueue {
+    file: File,
+    meta: fs::Metadata,
+    slot: Slot,
+    claim: Arc<Mutex<Option<OnDisk>>>,
+}
+
+/// A document at its place, and which file it was.
+#[derive(Debug)]
+struct OnDisk {
+    path: PathBuf,
+    generation: Generation,
+}
+
+#[derive(Debug, PartialEq)]
+struct Generation {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+
+impl Generation {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            file: (meta.dev(), meta.ino()),
+        }
+    }
+}
+
+/// The other end of a [`PendingQueue`]. Dropped, it takes the document away when the worker has not:
+/// something else is wanted now.
+#[derive(Debug)]
+pub struct Claim(Arc<Mutex<Option<OnDisk>>>);
+
+impl Claim {
+    /// Leave the document for the next launch, without asking the disk of the media. False when the
+    /// worker has the answer, and the queue with it.
+    #[must_use]
+    pub fn leave(self) -> bool {
+        lock(&self.0).take().is_some()
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Some(document) = lock(&self.0).take() {
+            let _ = document.take_away();
+        }
+    }
+}
+
+fn lock(claim: &Mutex<Option<OnDisk>>) -> MutexGuard<'_, Option<OnDisk>> {
+    claim.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn claim(config_dir: &Path) -> io::Result<Option<PendingQueue>> {
     claim_in(config_dir, Slot::Shared)
@@ -1193,35 +1281,76 @@ pub fn claim(config_dir: &Path) -> io::Result<Option<PendingQueue>> {
 
 /// [`claim`] for one of the documents.
 pub fn claim_in(config_dir: &Path, slot: Slot) -> io::Result<Option<PendingQueue>> {
-    let path = state_path(config_dir, slot)?;
-    let mut tries = 0;
-    loop {
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) if refused_for_now(&e, &mut tries) => {}
-            Err(e) => return Err(e),
-            Ok(meta) if !meta.is_file() && !meta.is_symlink() => return Ok(None),
-            Ok(_) => break,
+    let Some(WaitingQueue(file, meta, slot)) = waiting(config_dir, slot)? else {
+        let path = state_path(config_dir, slot)?;
+        if path.is_symlink() {
+            fs::remove_file(path)?; // nobody follows it
         }
-    }
-
-    // Claim one generation before reading. Concurrent launches cannot both
-    // return it, and dropping the claim cannot unlink a newer save.
-    let claim = tempfile::NamedTempFile::new_in(config_dir)?.into_temp_path();
-    loop {
-        match fs::rename(&path, &claim) {
-            Ok(()) => return Ok(Some(PendingQueue(claim, slot))),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            // On Windows also while another launch takes it: then it is gone the next time.
-            Err(e) if refused_for_now(&e, &mut tries) => {}
-            Err(e) => return Err(e),
-        }
-    }
+        return Ok(None);
+    };
+    let document = OnDisk {
+        path: state_path(config_dir, slot)?,
+        generation: Generation::of(&meta),
+    };
+    Ok(Some(PendingQueue {
+        file,
+        meta,
+        slot,
+        claim: Arc::new(Mutex::new(Some(document))),
+    }))
 }
 
 impl PendingQueue {
+    #[must_use]
+    pub fn claim(&self) -> Claim {
+        Claim(Arc::clone(&self.claim))
+    }
+
     pub fn read(self) -> io::Result<Option<ResumeQueue>> {
-        read_claim(self.0, self.1)
+        self.read_with(parse)
+    }
+
+    /// `ask` asks for the media, and may take as long as its disk does.
+    fn read_with(
+        self,
+        ask: impl FnOnce(&[u8], Slot) -> Option<ResumeQueue>,
+    ) -> io::Result<Option<ResumeQueue>> {
+        let bytes = read_bytes(self.file, &self.meta)?;
+        let queue = bytes.and_then(|bytes| ask(&bytes, self.slot));
+        let Some(document) = lock(&self.claim).take() else {
+            return Ok(None);
+        };
+        Ok(document.take_away()?.then_some(queue).flatten())
+    }
+}
+
+impl OnDisk {
+    /// Remove this document. False when another launch has it, or a newer one is at its place.
+    fn take_away(self) -> io::Result<bool> {
+        let folder = self.path.parent().ok_or(ErrorKind::InvalidInput)?;
+        // Two launches cannot both rename it.
+        let taken = tempfile::NamedTempFile::new_in(folder)?.into_temp_path();
+        let mut tries = 0;
+        loop {
+            match fs::rename(&self.path, &taken) {
+                Ok(()) => break,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+                // On Windows also while another launch takes it: then it is gone the next time.
+                Err(e) if refused_for_now(&e, &mut tries) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if Generation::of(&taken.symlink_metadata()?) != self.generation {
+            // Saved since, and only a still newer one goes before it.
+            let _ = taken.persist_noclobber(&self.path);
+            return Ok(false);
+        }
+        // On Windows a rename that is under way follows the file to its new name: another launch
+        // has taken it from this one.
+        match taken.close() {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            removed => removed.map(|()| true),
+        }
     }
 }
 
@@ -1245,26 +1374,6 @@ impl WaitingQueue {
     pub fn read(self) -> io::Result<Option<ResumeQueue>> {
         Ok(read_bytes(self.0, &self.1)?.and_then(|bytes| parse(&bytes, self.2)))
     }
-}
-
-fn read_claim(claim: tempfile::TempPath, slot: Slot) -> io::Result<Option<ResumeQueue>> {
-    let (file, meta) = match open_regular(&claim) {
-        Ok(Some(opened)) => opened,
-        Ok(None) => return Ok(None),
-        // On Windows a rename that is under way follows the file to its new name: another launch has
-        // taken the claim from this one.
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let Some(bytes) = read_bytes(file, &meta)? else {
-        return Ok(None);
-    };
-    // Only one launch can remove the document, and the queue is that one's.
-    match claim.close() {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        removed => removed?,
-    }
-    Ok(parse(&bytes, slot))
 }
 
 fn read_bytes(file: File, meta: &fs::Metadata) -> io::Result<Option<Vec<u8>>> {
@@ -2282,6 +2391,61 @@ mod tests {
         assert_eq!(current.current_source(&rows), None);
         list.set_current_index(1);
         assert_eq!(ResumeQueue::capture(&list, 9.0), None);
+    }
+
+    #[test]
+    fn a_document_stays_until_the_disk_has_answered_and_only_that_one_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let queue = fixture(config);
+        let document = config.join(STATE);
+        save(config, &queue).unwrap();
+
+        // Asked, and no answer yet: a player that ends now, in whatever way, costs nothing.
+        drop(claim(config).unwrap().unwrap());
+        let asked = claim(config).unwrap().unwrap();
+        assert!(document.exists());
+        // It closes. The answer comes too late and gives the queue to nobody.
+        assert!(asked.claim().leave());
+        assert_eq!(asked.read().unwrap(), None);
+        assert!(document.exists());
+
+        // It is there for as long as the disk is asked, and gone with the answer.
+        let asked = claim(config).unwrap().unwrap();
+        let answer = asked.read_with(|bytes, slot| {
+            assert!(document.exists(), "it goes before the answer");
+            parse(bytes, slot)
+        });
+        assert_eq!(answer.unwrap(), Some(queue.clone()));
+        assert!(!document.exists());
+        save(config, &queue).unwrap();
+
+        // With the answer it goes, before anything of the queue can open.
+        let asked = claim(config).unwrap().unwrap();
+        let other = claim(config).unwrap().unwrap();
+        let end = asked.claim();
+        assert_eq!(asked.read().unwrap(), Some(queue.clone()));
+        assert!(!document.exists() && !end.leave());
+        assert_eq!(other.read().unwrap(), None, "two launches have it");
+
+        // What was saved since, even the same queue, is not this one.
+        for ends in [false, true] {
+            save(config, &queue).unwrap();
+            let asked = claim(config).unwrap().unwrap();
+            save(config, &queue).unwrap();
+            if ends {
+                drop(asked.claim());
+            } else {
+                assert_eq!(asked.read().unwrap(), None);
+            }
+            assert!(document.exists());
+        }
+
+        // Something else is wanted: it does not come back.
+        let asked = claim(config).unwrap().unwrap();
+        drop(asked.claim());
+        assert!(!document.exists());
+        assert_eq!(asked.read().unwrap(), None);
     }
 
     #[test]

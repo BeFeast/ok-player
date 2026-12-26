@@ -114,7 +114,8 @@ starts from libmpv's defaults again, whatever was selected or set while the
 previous file played. One thing goes on: what `select_track` and
 `select_secondary` chose, `null` included, is given to the later entries of the
 same queue that have the same tracks and no History entry, and is theirs from
-then on. Subtitles that were turned off stay off with other tracks too. A queue
+then on. Subtitles that were turned off stay off with other tracks too, until the
+viewer adds a file of them (`add_subtitle`). A queue
 that begins with a file History knows goes on with the choices of its entry.
 Tracks are the same when number, language, title and origin agree. The choices
 of a private session stay in its queue.

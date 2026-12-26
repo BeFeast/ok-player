@@ -490,6 +490,10 @@ impl KeptQueue {
         &self.list
     }
 
+    pub(crate) fn file_left(&mut self, gone: &PlaylistItem) {
+        self.list.remove_unavailable_source(gone);
+    }
+
     /// The addresses of the Jellyfin rows end with the client that gave them. The rows wait
     /// for the account again, as after a launch.
     pub(crate) fn wait_for_account(&mut self) {
@@ -938,10 +942,16 @@ impl SessionPlaylist {
     /// The local file `gone` has left the disk. What is being read may have seen it before, so it
     /// is left out of that too.
     pub fn file_left(&mut self, gone: &PlaylistItem) -> bool {
+        self.read_without(gone);
+        self.remove_unavailable_source(gone)
+    }
+
+    /// Leave the local file `gone` out of what is being read, for a queue whose rows are taken out
+    /// in another way.
+    pub fn read_without(&mut self, gone: &PlaylistItem) {
         if let Some(active) = &mut self.active {
             active.gone.push(gone.clone());
         }
-        self.remove_unavailable_source(gone)
     }
 
     pub fn remove_unavailable_matching(
@@ -1430,6 +1440,15 @@ impl SessionPlaylist {
         self.advance_due = false;
     }
 
+    /// An open that is still being read is not wanted any more. What was in front stays, and when
+    /// it has ended meanwhile, the next item follows.
+    pub fn stop_opening(&mut self) {
+        if self.is_opening() {
+            self.supersede();
+            self.touch();
+        }
+    }
+
     /// Record how the session's open of `open` went.
     pub(crate) fn opened_with(&mut self, open: PlannedOpen, result: &DispatchResult) {
         if let Some(outcome) = Self::outcome_of(result) {
@@ -1581,7 +1600,7 @@ impl SessionPlaylist {
                         ..
                     },
                     JobKind::Folder { file },
-                ) => self.merge_folder(&file, siblings),
+                ) => self.merge_folder(&file, siblings, &active.gone),
                 (Outcome::Folder { .. }, _) => {}
                 (Outcome::Resolved(resolution), kind) => {
                     let queued = match kind {
@@ -1783,8 +1802,10 @@ impl SessionPlaylist {
 
     /// Fill in a finished folder listing: the folder's media in natural order,
     /// then anything queued while it was being listed.
-    fn merge_folder(&mut self, file: &Path, siblings: Vec<PathBuf>) {
+    fn merge_folder(&mut self, file: &Path, siblings: Vec<PathBuf>, gone: &[PlaylistItem]) {
         let mut items = scan::folder_playlist(file, siblings);
+        // The file whose folder it is may have left too.
+        items.retain(|item| !gone.contains(item));
         for item in self.list.items() {
             if !items.contains(item) {
                 items.push(item.clone());

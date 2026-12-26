@@ -36,7 +36,7 @@ mod writer;
 pub(crate) use karaoke_badges::KaraokeBadges;
 pub use okp_core::settings::HistoryRetention;
 pub use shell::{ShellHistory, apply_mpv_file_choices};
-pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore, OpenRestore};
+pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore, OpenRestore, media_is_there};
 pub use wire::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
     HistoryQueryResult, HistoryRetentionOption, HistorySection, HistoryState,
@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use okp_core::hand_picked_tracks::PickedTracks;
 use okp_core::history::{HistoryMarks, HistoryOpenIntent, Preferences};
 use okp_core::history_format::{self, LocalDateTime};
 use okp_core::nfo_metadata::HistoryTitleUpdate;
@@ -145,6 +146,8 @@ struct Current {
     awaiting_play: bool,
     /// What the viewer has chosen for it before that.
     choices: Preferences,
+    /// A private session has begun since it opened. What is chosen from then on is told to nobody.
+    passed_private: bool,
     /// The length the engine has told before that.
     duration: Option<f64>,
     /// The remembered position it was opened at, announced once it has loaded.
@@ -188,12 +191,6 @@ pub struct OpenedAs {
 }
 
 impl OpenedAs {
-    /// What was open, as History knows it.
-    #[must_use]
-    pub fn source(&self) -> &PlaylistItem {
-        &self.source
-    }
-
     /// Its queue is one of a private session by now: that it came to the source ends nothing.
     pub fn in_private_queue(&mut self) {
         self.reached = false;
@@ -215,6 +212,7 @@ impl Current {
     fn forget_remembered(&mut self) {
         self.resumed_at = None;
         self.file_choices = None;
+        self.known = false;
     }
 }
 
@@ -356,9 +354,9 @@ impl SessionHistory {
 
     /// Whether the viewer has chosen something for what is loaded and waits for Play.
     pub(crate) fn waits_with_choices(&self) -> bool {
-        self.current
-            .as_ref()
-            .is_some_and(|item| item.awaiting_play && item.loaded && !item.choices.is_empty())
+        self.current.as_ref().is_some_and(|item| {
+            item.awaiting_play && item.loaded && !item.passed_private && !item.choices.is_empty()
+        })
     }
 
     pub(crate) fn awaiting_play(&self) -> bool {
@@ -381,12 +379,13 @@ impl SessionHistory {
             writer.set_waker(Waker::clone(&waker));
         }
         self.missing.set_waker(Waker::clone(&waker));
+        self.store.set_files_waker(Waker::clone(&waker));
         self.waker = Some(waker);
     }
 
     /// True once after a background check found a file gone or back.
-    pub(crate) fn take_missing_changed(&self) -> bool {
-        self.missing.take_changed()
+    pub(crate) fn take_missing_changed(&mut self) -> bool {
+        self.store.take_file_answers() | self.missing.take_changed()
     }
 
     /// Only check this profile's saved copies when History itself couldn't
@@ -444,8 +443,11 @@ impl SessionHistory {
         self.save_failing = false;
         self.unsaved_since = None;
         self.writer = self.store.take_file().map(Writer::start);
-        if let (Some(writer), Some(waker)) = (&self.writer, &self.waker) {
-            writer.set_waker(Waker::clone(waker));
+        if let Some(waker) = &self.waker {
+            self.store.set_files_waker(Waker::clone(waker));
+            if let Some(writer) = &self.writer {
+                writer.set_waker(Waker::clone(waker));
+            }
         }
         queue.push_once(Event::History {
             event: HistoryEvent::Changed {},
@@ -569,6 +571,7 @@ impl SessionHistory {
             loaded: false,
             awaiting_play: false,
             choices,
+            passed_private: self.private_session,
             duration: None,
             resumed_at,
             file_choices: remembered.clone(),
@@ -610,12 +613,21 @@ impl SessionHistory {
         }
     }
 
-    /// The choices of the open media, when History had an entry for it before it opened. They can
-    /// be none.
-    pub(crate) fn own_choices(&self) -> Option<Preferences> {
+    /// The tracks that History has for the open media, which has loaded with `tracks`, when it had
+    /// an entry for it before that opened. They can be none.
+    pub(crate) fn own_tracks(&self, tracks: &[TrackInfo]) -> Option<PickedTracks> {
         let current = self.current.as_ref().filter(|current| current.known)?;
         let choices = self.store.playback_preferences_for_source(&current.source);
-        Some(choices.unwrap_or_default())
+        let own = FileChoices::for_loaded_file(&choices.unwrap_or_default(), |kind, id| {
+            tracks
+                .iter()
+                .any(|track| track.kind == kind && track.id == id)
+        });
+        Some(PickedTracks {
+            audio: own.audio,
+            subtitle: own.subtitle,
+            secondary_subtitle: own.secondary_subtitle,
+        })
     }
 
     /// How the media the history follows was opened. The first video of a playlist page opens
@@ -652,7 +664,9 @@ impl SessionHistory {
     pub(crate) fn record_choice(&mut self, choice: Preferences, now: Instant) {
         if let Some(current) = &mut self.current {
             if current.awaiting_play {
-                current.choices.merge(choice);
+                if !current.passed_private {
+                    current.choices.merge(choice);
+                }
                 return;
             }
             self.store
@@ -1067,6 +1081,11 @@ impl SessionHistory {
 
     /// Fold in what the writer has done since the last look.
     fn collect(&mut self, queue: &mut Coalescer) {
+        if self.store.take_file_answers() {
+            queue.push_once(Event::History {
+                event: HistoryEvent::Changed {},
+            });
+        }
         if let Some(titles) = self
             .snapshot_titles
             .as_ref()
@@ -1357,6 +1376,7 @@ impl SessionHistory {
                     // Only a later explicit open can release the write guard.
                     self.store.suppress_private(&current.source);
                     current.reached = false;
+                    current.passed_private = true;
                     // Nothing remembered is applied to media opened just before.
                     current.forget_remembered();
                 }
