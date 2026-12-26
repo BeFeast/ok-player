@@ -435,6 +435,8 @@ pub struct SessionPlaylist {
     /// Display labels only. The URL remains the identity for playback and history.
     url_titles: HashMap<String, String>,
     original_url: Option<String>,
+    /// The queue is a file that was opened with its folder, also when that could not be read.
+    with_folder: bool,
     guest: bool,
     /// It was played in a private session. A queue that lost a row of the history is only `guest`.
     private: bool,
@@ -497,6 +499,7 @@ pub(crate) struct KeptQueue {
     list: Playlist,
     original_url: Option<String>,
     url_titles: scan::Titles,
+    with_folder: bool,
 }
 
 impl KeptQueue {
@@ -537,6 +540,7 @@ impl SessionPlaylist {
             list: self.list.clone(),
             original_url: self.original_url.clone(),
             url_titles: self.url_titles.clone(),
+            with_folder: self.with_folder,
         }
     }
 
@@ -551,6 +555,7 @@ impl SessionPlaylist {
         self.list = queue.list;
         self.original_url = queue.original_url;
         self.url_titles = queue.url_titles;
+        self.with_folder = queue.with_folder;
         self.list.set_repeat(modes.0);
         if self.list.shuffle() != modes.1 {
             self.list.set_shuffle(modes.1);
@@ -576,6 +581,7 @@ impl SessionPlaylist {
             list,
             url_titles: HashMap::new(),
             original_url: None,
+            with_folder: false,
             guest: false,
             private: false,
             guest_open: false,
@@ -1489,6 +1495,25 @@ impl SessionPlaylist {
         }
     }
 
+    /// Whether the local `file` is all there is, and was opened without its folder.
+    pub(crate) fn is_alone(&self, file: &PlaylistItem) -> bool {
+        !self.with_folder
+            && matches!(file, PlaylistItem::Local(_))
+            && self.list.items() == [file.clone()]
+    }
+
+    /// The session opened `file` again, which [`Self::is_alone`]. It stays so.
+    pub(crate) fn reopened_alone(&mut self, file: PlaylistItem, result: &DispatchResult) {
+        let open = PlannedOpen {
+            item: file.clone(),
+            resume_from: None,
+            effect: Effect::List(vec![file], 0, Vec::new(), scan::Titles::new()),
+            subtitles: Vec::new(),
+            automatic: false,
+        };
+        self.opened_with(open, result);
+    }
+
     /// Something other than the playlist opened `item` (History, a link, a
     /// single dropped file): it replaces the playlist. A local media file plays
     /// alone while its folder is listed; anything else plays alone.
@@ -1548,6 +1573,7 @@ impl SessionPlaylist {
         self.guest_open = false;
         self.stop_reading();
         self.list.clear();
+        self.with_folder = false;
         self.original_url = None;
         self.url_titles.clear();
         self.touch();
@@ -1640,6 +1666,7 @@ impl SessionPlaylist {
             }
             Effect::Folder { queued } => {
                 self.leave_opening();
+                self.with_folder = true;
                 self.original_url = None;
                 self.url_titles.clear();
                 let file = match &open.item {
@@ -1678,6 +1705,7 @@ impl SessionPlaylist {
                 }
             }
             Effect::List(mut items, index, labels, titles) => {
+                self.with_folder = false;
                 self.url_titles = titles;
                 self.supersede();
                 for item in &mut items {
