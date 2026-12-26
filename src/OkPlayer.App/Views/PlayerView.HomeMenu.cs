@@ -88,6 +88,7 @@ public sealed partial class PlayerView
     /// <summary>"Play Next" on Home and in History: what plays goes on.</summary>
     private async void QueueNext(string path, string title)
     {
+        int switches = _queueResume.PrivateSwitches;
         if (!path.Contains("://", StringComparison.Ordinal))
         {
             bool there = await Task.Run(() => File.Exists(path)); // a drive that is away takes its time
@@ -99,18 +100,18 @@ public sealed partial class PlayerView
                 return;
             }
         }
-        ShowToast(AddToQueue(path, title, QueueInsertMode.PlayNext));
+        ShowToast(AddToQueue(path, title, QueueInsertMode.PlayNext, switched: switches != _queueResume.PrivateSwitches));
     }
 
     /// <summary>Put a file or video into the queue of its kind.</summary>
     /// <returns>What to tell the viewer.</returns>
-    private string AddToQueue(string path, string title, QueueInsertMode mode)
+    private string AddToQueue(string path, string title, QueueInsertMode mode, bool switched = false)
     {
         ParkedLane? parked = _lanes.Parked;
         bool privateFile = parked is { Queue: null, Withheld: true }; // its folder was still being listed
         Playlist? front = (MediaActive || QueueWaits || _queueReturn.Front is not null) && _currentPath is { } current
             ? _playlist ?? new Playlist(new[] { current }, current, sort: false) { Repeat = _repeat, Shuffle = _shuffle } : null;
-        var insertion = NextInsertion.Insert(_lanes, front, _currentPath, path, title, mode);
+        var insertion = NextInsertion.Insert(_lanes, front, _currentPath, path, title, mode, switched);
         if (insertion.Outcome == NextInsertionOutcome.Queued)
         {
             if (IsYouTube(path))

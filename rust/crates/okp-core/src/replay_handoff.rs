@@ -98,8 +98,9 @@ pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = options.open(path).map_err(|err| {
-        #[cfg(unix)]
+    let file = options.open(path);
+    #[cfg(unix)]
+    let file = file.map_err(|err| {
         if err.raw_os_error() == Some(libc::ELOOP) {
             return io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -107,7 +108,8 @@ pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
             );
         }
         err
-    })?;
+    });
+    let file = file?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(

@@ -71,6 +71,21 @@ internal sealed class FakeJellyfin
         return OnFilmEvent(JsonDocument.Parse(text).RootElement);
     }
 
+    /// <summary>What the core does with a request before those that wait for the server. Null: all of it waits.</summary>
+    public Func<JsonElement, string?> OnAhead { get; set; } = _ => null;
+
+    /// <summary>What passed there, in this order.</summary>
+    public IReadOnlyList<string> Passed
+    {
+        get
+        {
+            lock (_gate)
+                return [.. _passed];
+        }
+    }
+
+    private readonly List<string> _passed = [];
+
     public Func<JsonElement, string> this[string action]
     {
         get => _answers[action];
@@ -139,7 +154,21 @@ internal sealed class FakeJellyfin
             var json = JsonDocument.Parse(request).RootElement;
             lock (owner._gate)
                 owner._requests.Add(json);
-            var body = JsonDocument.Parse(owner._answers[Action(json)](json)).RootElement;
+            return Reply(owner._answers[Action(json)](json));
+        }
+
+        public JellyfinReply? Ahead(string request)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var json = JsonDocument.Parse(request).RootElement;
+            lock (owner._gate)
+                owner._passed.Add(Action(json));
+            return owner.OnAhead(json) is { } answer ? Reply(answer) : null;
+        }
+
+        private static JellyfinReply Reply(string answer)
+        {
+            var body = JsonDocument.Parse(answer).RootElement;
             var failure = body.Deserialize(JellyfinJson.Default.JellyfinFailure)!;
             return new JellyfinReply(body, failure.Error, failure.Expired, failure.ServerChanged);
         }

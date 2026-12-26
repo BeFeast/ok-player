@@ -651,7 +651,7 @@ final class HistoryPageModel {
 
     func reveal(_ entry: HistoryEntry) {
         guard canReveal(entry) else { return }
-        revealer(URL(fileURLWithPath: entry.source.location))
+        revealer(URL(fileURLWithPath: entry.source.location, isDirectory: false)) // asks no disk
     }
 
     /// What went wrong with a history command, or `nil` when it was carried out or

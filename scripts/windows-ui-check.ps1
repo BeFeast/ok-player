@@ -777,9 +777,9 @@ public sealed class FakeServer : IDisposable
         lock (Rules) Rules.Add(new Rule { Pattern = pattern, Inside = inside, Status = status, Type = "application/json", Body = Encoding.UTF8.GetBytes(body) });
     }
     /// <summary>From now on this is refused, whatever was said of it before.</summary>
-    public void Refuse(string pattern)
+    public void Refuse(string pattern, int status = 403)
     {
-        lock (Rules) Rules.Insert(0, new Rule { Pattern = pattern, Status = 403, Type = "application/json", Body = Encoding.UTF8.GetBytes("{}") });
+        lock (Rules) Rules.Insert(0, new Rule { Pattern = pattern, Status = status, Type = "application/json", Body = Encoding.UTF8.GetBytes("{}") });
     }
     /// <summary>The last <see cref="Refuse"/> is over.</summary>
     public void Allow() { lock (Rules) Rules.RemoveAt(0); }
@@ -961,7 +961,7 @@ function New-JellyfinServer([switch]$Playable, [switch]$Refusing) {
   $views = @((& $view 1 'Films' 'movies'), (& $view 2 'Records' 'music'), (& $view 3 'Empty shelf' 'music'))
   if ($Refusing) {
     $views += & $view 4 'Closed shelf' 'movies'
-    $server.Json("^GET /Items\?.*parentId=$(& $id 4)\b", '{}', 403)
+    $server.Json("^GET /Items\?.*parentId=$(& $id 4)\b", '"Ada is not permitted to access Library Closed shelf."', 401) # as a real server says it
     $saved = @()
     foreach ($n in 301..303) {
       $file = Get-ChildItem (Join-Path $Media 'Music\Evening Tide') -Filter "0$($n - 300) *.mp3"
@@ -986,6 +986,7 @@ function New-JellyfinServer([switch]$Playable, [switch]$Refusing) {
   )
   $user = '"User":{"Name":"Ada","Id":"' + (& $id 9) + '"}'
   $server.Json('^POST /Users/AuthenticateByName', "{$user,`"AccessToken`":`"token`",`"ServerId`":`"$(& $id 8)`"}")
+  $server.Json('^GET /Users/Me\b', ('{"Id":"' + (& $id 9) + '","Name":"Ada"}')) # asked when a library is refused: the account itself is let in
   $server.Json('^GET /System/Info/Public', "{`"Id`":`"$(& $id 8)`",`"ServerName`":`"Shelf`",`"Version`":`"10.11.0`"}")
   $server.Json('^GET /UserViews', (& $page $views))
   $server.Json('^GET /UserItems/Resume', (& $page $films))
@@ -5916,7 +5917,7 @@ Scenario 'jellyfin-refused-own' {
           }
           [Desk]::SetForegroundWindow($window) | Out-Null
           foreach ($press in 1..2) { Press (Find 'Back' 'Button' $window); Start-Sleep -Milliseconds 500 }
-          $server.Refuse("^GET /Items\?.*parentId=$(Get-Item32 2)\b")
+          $server.Refuse("^GET /Items\?.*parentId=$(Get-Item32 2)\b", 401)
           Open-Row 'Records' $window
           $watch = [Diagnostics.Stopwatch]::StartNew()
           try { Find 'Your Jellyfin account cannot open this album any more' 'Text' $MainWindow -Seconds 6 | Out-Null }
@@ -5979,7 +5980,7 @@ function Open-HomePage {
 function Refuse-Album($Server) {
   [Desk]::SetForegroundWindow($JellyfinBrowser) | Out-Null
   foreach ($press in 1..2) { Press (Find 'Back' 'Button' $JellyfinBrowser); Start-Sleep -Milliseconds 500 }
-  $Server.Refuse("^GET /Items\?.*parentId=$(Get-Item32 2)\b")
+  $Server.Refuse("^GET /Items\?.*parentId=$(Get-Item32 2)\b", 401)
   Open-Row 'Records' $JellyfinBrowser
   Find $Refused 'Text' $JellyfinBrowser | Out-Null
   Start-Sleep -Seconds 1
@@ -6264,6 +6265,272 @@ Scenario 'jellyfin-refused-loading' {
     }
     Write-Calls $server
   } finally { $server.Dispose() }
+}
+
+# What the scenarios of the saved queue share. Dot-source it.
+function Use-SavedQueue {
+  $documents = { @(Get-ChildItem $Profiles -Filter 'queue-resume*.json' | ForEach-Object Name) -join ', ' }
+  $list = Join-Path $Media 'saved-queue.m3u'
+  '#EXTM3U', (Get-FilmPath $Films[1]), (Get-FilmPath $Films[3]) | Set-Content $list
+  # A film with one more behind it and Repeat on, closed at a place of its own.
+  $leave = {
+    New-Profile
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Open-InPlayer @($list) $Films[1]
+    Step-Forward 2
+    $script:Left = & $shows
+    Assert (Open-UpNext) 'Up Next has not opened.'
+    Press (Find-Id 'RepeatButton' $MainWindow); Start-Sleep -Milliseconds 700
+    [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+    $off = $Left.Repeat; $script:Left.Repeat = Get-Mark 'RepeatButton'
+    Assert ((Get-Difference $off $Left.Repeat) -gt 0) 'Repeat is not on.'
+    Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 500
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'Space' # else it plays on until it is closed
+    Start-Sleep -Seconds 1
+    $script:Left.Time = Get-PlayingTime
+    Stop-Player
+    Write-Line "  left: $($Left.Rows), at $($Left.Time) s; on disk: $(& $documents)"
+    Assert (& $documents) 'No document was left.'
+  }
+  $shows = {
+    $time = Get-PlayingTime
+    Assert (Open-UpNext) 'There is no queue.'
+    [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+    $rows = (Get-UpNext) -join ' / '; $repeat = Get-Mark 'RepeatButton'
+    Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 500
+    [pscustomobject]@{ Time = $time; Rows = $rows; Repeat = $repeat }
+  }
+  $assertBack = { param([string]$When)
+    Set-Size $MainWindow 1280 800
+    Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 2
+    $now = & $shows
+    Save-Picture $When $MainWindow
+    Write-Line "  ${When}: $($now.Rows), at $($now.Time) s, Repeat differs by $(Get-Difference $Left.Repeat $now.Repeat); on disk: '$(& $documents)'"
+    Assert ($now.Rows -eq $Left.Rows) 'The queue is another one.'
+    Assert ([Math]::Abs($now.Time - $Left.Time) -le 2) 'The place is another one.'
+    Assert ((Get-Difference $Left.Repeat $now.Repeat) -eq 0) 'Repeat is off.'
+  }
+  $assertNothing = { param([string]$When)
+    Set-Size $MainWindow 1280 800
+    Start-Sleep -Seconds 2
+    Save-Picture $When $MainWindow
+    Write-Line "  ${When}: on disk '$(& $documents)'"
+    # With an empty History, Home welcomes the viewer.
+    Assert ((Test-Shown 'Pick up where you left off*' 'Text' $MainWindow) -or (Test-Shown 'Welcome to OK Player' 'Text' $MainWindow)) 'It is not on Home.'
+    Assert (-not (Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ChaptersButton' })) 'A film is open.'
+  }
+}
+
+# The document of the queue is there until the disk of its film has answered, and gone before the film opens (#1650).
+# The film is on a drive Q that leads to a computer that does not answer: Windows asks for it for some twenty seconds, once.
+# After that it says no at once for a while, so each of these has a machine of its own. A path with the name of a computer
+# is no good here: the core keeps none in a queue.
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class Drives
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool DefineDosDevice(uint flags, string name, string target);
+    public static bool Point(string drive, string target) { return DefineDosDevice(9, drive, target); } // as it is, and nobody is told
+    public static bool Remove(string drive) { return DefineDosDevice(2, drive, null); }
+}
+'@
+function Connect-SilentDrive {
+  Assert (-not [Environment]::GetLogicalDrives().Contains('Q:\')) 'This machine has a drive Q.'
+  Assert ([Drives]::Point('Q:', '\Device\Mup\10.255.255.1\films')) 'The drive cannot be made.'
+}
+function Get-SilentAnswer { # how many seconds Windows needs to say that the film is not there
+  $watch = [Diagnostics.Stopwatch]::StartNew(); [IO.File]::Exists('Q:\films\film.mkv') | Out-Null
+  $watch.Elapsed.TotalSeconds
+}
+function Start-OnSilentDisk([string]$Film = 'Q:\films\film.mkv', [switch]$Refuses) { # with Refuses the disk says no at once
+  & $leave
+  $script:Document = (Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1).FullName
+  $script:Kept = Get-Content $Document -Raw
+  $content = $Kept | ConvertFrom-Json -AsHashtable
+  if ($Film) { $content.paths[$content.index] = $Film }
+  $content | ConvertTo-Json -Depth 8 -Compress | Set-Content $Document -NoNewline
+  if ($Film) { Assert ((Get-Content $Document -Raw).Contains(($Film | ConvertTo-Json))) 'The document has another film.' }
+  if ($Refuses) { foreach ($turn in 1..4) { if ((Get-SilentAnswer) -lt 1) { break } } }
+  $script:Asked = [Diagnostics.Stopwatch]::StartNew()
+  Start-Player
+}
+function Assert-StillSilent([double]$Then) { # it has to be silent until then, or the step says nothing
+  [IO.File]::Exists('Q:\films\film.mkv') | Out-Null
+  Write-Line "  it was needed for $([Math]::Round($Then, 1)) s, and was silent for $([Math]::Round($Asked.Elapsed.TotalSeconds, 1)) s"
+  Assert ($Asked.Elapsed.TotalSeconds -gt $Then + 1) 'The computer answered too soon.'
+}
+
+Scenario 'saved-queue' {
+  if (-not $StandIn) { Skip 'the queue of the last start' $NoStandIn; return }
+  . Use-SavedQueue
+  Step 'the queue is back at the next start, and once the viewer has closed it, at none after that' {
+    & $leave
+    Start-Player
+    & $assertBack 'the next start'
+    Assert (-not (& $documents)) 'The document is still there while the film is open.'
+    Close-Media
+    Stop-Player
+    foreach ($start in 'the start after it was closed', 'one more start') {
+      Start-Player
+      & $assertNothing $start
+      Stop-Player
+    }
+  }
+  Step 'a player that is closed as soon as it opens costs no queue' {
+    & $leave
+    foreach ($wait in 0, 300, 1200) {
+      $script:Player = [Diagnostics.Process]::Start($App)
+      $window = Wait-For 'the window of the player' { Get-AppWindows | Select-Object -First 1 } 60
+      Start-Sleep -Milliseconds $wait
+      [Desk]::PostMessage($window, 0x10, 0, 0) | Out-Null
+      Assert ($Player.WaitForExit(15000)) 'It did not end.'
+      Write-Line "  closed after $wait ms, code $($Player.ExitCode); on disk: '$(& $documents)'"
+      Assert (& $documents) 'The document is gone.'
+    }
+    Start-Player
+    & $assertBack 'the start after three short ones'
+  }
+  Step 'a file that is opened from Explorer replaces the queue, also for the next start' {
+    & $leave
+    Start-Player @((Get-FilmPath $Films[4]))
+    Set-Size $MainWindow 1280 800
+    Find "$($Films[4])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 2
+    Close-Media
+    Stop-Player
+    Start-Player
+    & $assertNothing 'the start after the file'
+  }
+  Step 'a queue that is open in a private session, and the player is closed in it, does not come back' {
+    & $leave
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 1
+    Switch-PrivateTo $true -Playing
+    Stop-Player
+    Start-Player
+    & $assertNothing 'the start after the session'
+  }
+  # The next steps write the document themselves, so first: one that is written like that is a good one.
+  Step 'a document that is written again as it was brings the queue back' {
+    Start-OnSilentDisk ''
+    & $assertBack 'the start'
+    Stop-Player
+  }
+  Step 'a queue whose drive is not connected is there again once it is' {
+    Assert (-not [Environment]::GetLogicalDrives().Contains('Q:\')) 'This machine has a drive Q.'
+    Start-OnSilentDisk
+    Start-Sleep -Seconds 2
+    Stop-Player
+    $there = & $documents
+    Write-Line "  on disk: '$there'"
+    Assert $there 'The document is gone.'
+    $Kept | Set-Content $Document -NoNewline # the drive is back
+    Start-Player
+    & $assertBack 'the start with the drive'
+    Stop-Player
+  }
+  Step 'a queue whose film was deleted does not come back' {
+    Start-OnSilentDisk (Join-Path $Media 'Films\deleted.mkv')
+    & $assertNothing 'the start without the film'
+    Stop-Player
+    $there = & $documents
+    Write-Line "  on disk: '$there'"
+    Assert (-not $there) 'The document is still there.'
+  }
+  # As a virus scanner or a backup does: it reads the document, and nobody may move or delete it meanwhile.
+  foreach ($long in $false, $true) {
+    Step "a document that another program holds $($long ? 'all the time' : 'for a moment') at the start costs no queue" {
+      & $leave
+      $file = Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1
+      $holds = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
+      try {
+        if (-not $long) {
+          $script:Player = [Diagnostics.Process]::Start($App)
+          Start-Sleep -Milliseconds 100
+          $holds.Dispose()
+          $script:MainWindow = Wait-For 'the window of the player' { Get-AppWindows | Select-Object -First 1 } 60
+          & $assertBack 'the start'
+          return
+        }
+        Start-Player
+        Set-Size $MainWindow 1280 800
+        Start-Sleep -Seconds 2
+        Assert (-not $Player.HasExited) 'The player ended.'
+        Save-Picture 'the document is held' $MainWindow
+        Write-Line "  the document is held; on Home: $(Test-Shown 'Pick up where you left off*' 'Text' $MainWindow)"
+      } finally { $holds.Dispose() }
+      Stop-Player
+      Write-Line "  after the end: '$(& $documents)'"
+      Start-Player
+      & $assertBack 'the start after it was let go'
+    }
+  }
+}
+
+Scenario 'silent-disk' {
+  if (-not $StandIn) { Skip 'a queue whose disk is silent' $NoStandIn; return }
+  . Use-SavedQueue
+  Connect-SilentDrive
+  Step 'a queue whose disk is silent is there again once the disk answers' {
+    Start-OnSilentDisk
+    Stop-Player
+    $then = $Asked.Elapsed.TotalSeconds; $there = & $documents
+    Write-Line "  on disk: '$there'"
+    Assert-StillSilent $then
+    Assert $there 'The document is gone.'
+    $Kept | Set-Content $Document -NoNewline # the disk is back
+    Start-Player
+    & $assertBack 'the start with the disk'
+    Stop-Player
+  }
+  # Once Windows knows that this network is away, it says so at once, but only for some seconds. When it still does after the
+  # player has gone, it did so all the while. Otherwise the player may have waited, as in the step before: that says nothing.
+  Step 'a queue whose disk is away is there again once the disk is back' {
+    foreach ($turn in 1..3) {
+      Start-OnSilentDisk -Refuses
+      Start-Sleep -Seconds 2
+      Stop-Player
+      $there = & $documents
+      $answer = Get-SilentAnswer
+      Write-Line "  the answer takes $([Math]::Round($answer, 1)) s; on disk: '$there'"
+      if ($answer -lt 1) { break }
+      $Kept | Set-Content $Document -NoNewline
+    }
+    Assert ($answer -lt 1) 'The disk was silent, it did not say no.'
+    Assert $there 'The document is gone.'
+    $Kept | Set-Content $Document -NoNewline
+    Start-Player
+    & $assertBack 'the start with the disk back'
+  }
+}
+Scenario 'silent-disk-clear' {
+  if (-not $StandIn) { Skip 'a queue whose disk is silent, and Clear history' $NoStandIn; return }
+  . Use-SavedQueue
+  Connect-SilentDrive
+  Step 'while the disk is silent, a private session is switched on and off and History is cleared: no queue comes back' {
+    Start-OnSilentDisk
+    $settings = Open-YouTubeSettings
+    $button = Find 'Clear watch history…' 'Button' $settings
+    Show-Element $button
+    foreach ($turn in 1..2) { Switch-Private }
+    [Desk]::SetForegroundWindow($settings) | Out-Null
+    Press $button
+    Press (Find 'Clear' 'Button' $settings)
+    Find 'Cleared * items' 'Text' $settings | Out-Null
+    Stop-Player
+    $then = $Asked.Elapsed.TotalSeconds; $there = & $documents
+    Write-Line "  on disk: '$there'"
+    Assert-StillSilent $then
+    if ($there) { $Kept | Set-Content $Document -NoNewline } # as it would come with the disk back
+    Start-Player
+    & $assertNothing 'the start after Clear'
+    Assert (-not $there) 'The document outlived Clear.'
+  }
 }
 
 Scenario 'tracks-after-restart' {
@@ -6805,6 +7072,118 @@ Scenario 'waiting-queue-kept' {
       Write-Line "  its button differs from off by $(Get-Difference $off $now), from before by $(Get-Difference $on $now)"
       Assert ((Get-Difference $on $now) -eq 0 -and (Get-Difference $off $now) -gt 0) 'Repeat has changed.'
     }
+    }
+    # The video of the last start plays in a session that ends, one more film is added after it and plays.
+    $goesOn = {
+      Start-InWaitingVideo $server
+      Switch-PrivateTo $true
+      Start-Waiting
+      Switch-PrivateTo $false -Playing
+      Get-PlayingTime | Out-Null
+      Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+      (Find "$($Films[1])*" 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+      Press (Find 'Play Next' 'MenuItem')
+      Find "$([char]0x201C)$($Films[1])$([char]0x201D) plays next*" 'Text' $MainWindow | Out-Null
+      Press (Find 'Return to video*' 'Button' $MainWindow); Start-Sleep -Seconds 1
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Send-Key 'PageDown'
+      Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+      Start-Sleep -Seconds 2
+    }
+    $document = { Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1 | Get-Content -Raw | ConvertFrom-Json }
+    Step 'a film that was added after a private session and goes to the Trash while it plays costs no queue' {
+      & $goesOn
+      Copy-Item (Get-FilmPath $Films[1]) (Join-Path $env:RUNNER_TEMP 'kept.mkv') -Force
+      try {
+        Get-PlayingTime | Out-Null # the controls come
+        Press (Find 'Home' 'Button' $MainWindow)
+        Press (Find 'History' 'Button' $MainWindow)
+        Press (Find "More, $($Films[1])" 'Button' $MainWindow)
+        Press (Find 'Move to Trash…' 'MenuItem')
+        Press (Find 'Move to Trash' 'Button' $MainWindow)
+        Find 'Moved to Trash*' 'Text' $MainWindow | Out-Null
+        Press (Find 'Home' 'Button' $MainWindow)
+        foreach ($start in 'now', 'the next start') {
+          if ($start -ne 'now') { Stop-Player; Start-Player; Set-Size $MainWindow 1280 800 }
+          $now = Get-Waiting
+          Save-Picture "after the Trash, $start" $MainWindow
+          Write-Line "  ${start}: $($now.All)"
+          Assert ($now.Rows -eq 'The page of uicheck0001 / YouTube video') 'The queue is another one.'
+        }
+      } finally { Copy-Item (Join-Path $env:RUNNER_TEMP 'kept.mkv') (Get-FilmPath $Films[1]) -Force }
+    }
+    Step 'a queue that is shuffled after a private session begins with the video that waits' {
+      foreach ($turn in 1..2) { # the order is a matter of chance
+        & $goesOn
+        Assert (Open-UpNext) 'Up Next has not opened.'
+        Press (Find-Id 'ShuffleButton' $MainWindow); Start-Sleep -Milliseconds 700
+        Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 700
+        Close-Media
+        Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+        Stop-Player
+        $kept = & $document
+        Write-Line "  it waits at $($kept.index) of $(@($kept.paths).Count), and plays in the order $($kept.playback.order -join ', ')"
+        Assert (@($kept.playback.order).Count -eq 3) 'It is not shuffled.'
+        Assert ($kept.playback.order[0] -eq $kept.index) 'It does not begin with what waits.'
+      }
+    }
+    # Of what is changed in and after the session, the second stays with the queue that comes back (#1654).
+    foreach ($way in 'the video is closed', 'a song is opened', 'the player quits') {
+      Step "what was added after a private session, and Repeat, stay when $way, and what was added in it goes" {
+        Start-InWaitingVideo $server
+        Switch-PrivateTo $true
+        Start-Waiting
+        $add = { param([string]$Name)
+          [Desk]::SetForegroundWindow($MainWindow) | Out-Null; Get-PlayingTime | Out-Null
+          Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+          (Find "$Name*" 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+          Press (Find 'Play Next' 'MenuItem')
+          Find "$([char]0x201C)$Name$([char]0x201D) plays next*" 'Text' $MainWindow | Out-Null
+          Press (Find 'Return to video*' 'Button' $MainWindow); Start-Sleep -Seconds 1
+        }
+        & $add $Films[2]
+        Switch-PrivateTo $false -Playing
+        & $add $Films[1]
+        Assert (Open-UpNext) 'Up Next has not opened.'
+        $off = Get-Mark 'RepeatButton'
+        Press (Find-Id 'RepeatButton' $MainWindow); Start-Sleep -Milliseconds 700
+        [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+        $on = Get-Mark 'RepeatButton'
+        Write-Line "  before: $((Get-UpNext) -join ' / ')"
+        Assert ((Get-Difference $off $on) -gt 0) 'Repeat is not on.'
+        Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 700
+        if ($way -like '*closed') {
+          Close-Media
+        } elseif ($way -like '*song*') {
+          Press (Find 'Home' 'Button' $MainWindow)
+          $music = Open-Other 'Music'
+          Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
+          (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+          Press (Find 'Play First Light' 'Button' $music)
+          Start-Sleep -Seconds 3
+          Close-Window $music
+          [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+          if (-not (Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ParkedButton' })) {
+            [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300
+            Press (Find 'Home' 'Button' $MainWindow)
+          }
+          Press (Find-Id 'ParkedButton' $MainWindow)
+        }
+        foreach ($start in ($way -like '*quits' ? @('the next start') : @('now', 'the next start'))) {
+          if ($start -ne 'now') { Stop-Player; Start-Player; Set-Size $MainWindow 1280 800 }
+          Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+          Press (Find-Id 'WaitingUpNextButton' $MainWindow); Start-Sleep -Milliseconds 700
+          [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+          $rows = (Get-UpNext) -join ' / '; $mark = Get-Mark 'RepeatButton'
+          Save-Picture "$way, $start" $MainWindow
+          Write-Line "  ${start}: $rows; its button differs from on by $(Get-Difference $on $mark)"
+          Assert ($rows -match [regex]::Escape($Films[1])) 'What was added after the session is gone.'
+          Assert ($rows -notmatch [regex]::Escape($Films[2])) 'What was added in the session is there.'
+          Assert ($rows -match 'YouTube video') 'The entry from before the session is gone.'
+          Assert ((Get-Difference $on $mark) -eq 0) 'Repeat is off.'
+          Press (Find-Id 'WaitingUpNextButton' $MainWindow); Start-Sleep -Milliseconds 500
+        }
+      }
     }
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
 }

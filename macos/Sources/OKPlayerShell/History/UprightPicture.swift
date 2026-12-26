@@ -9,7 +9,8 @@ enum UprightPicture {
     private static let mark = "uk.oklabs.ok-player.upright"
 
     static func isUnchecked(_ picture: URL, of video: String) -> Bool {
-        ["mov", "mp4", "m4v"].contains(URL(fileURLWithPath: video).pathExtension.lowercased())
+        // From the name alone: a file URL would ask the disk of the video whether it is a folder.
+        ["mov", "mp4", "m4v"].contains((video as NSString).pathExtension.lowercased())
             && getxattr(picture.path, mark, nil, 0, 0, XATTR_NOFOLLOW) == -1 && errno == ENOATTR
     }
 

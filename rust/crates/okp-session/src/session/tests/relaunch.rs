@@ -421,6 +421,46 @@ fn relaunch_a_queue_whose_disk_has_not_answered_stays_for_the_next_launch() {
     }
 }
 
+/// #1670: the drive is still silent, and the viewer chooses something in the app. The shell says
+/// nothing of a file that opens nothing.
+#[test]
+fn relaunch_a_queue_whose_disk_has_not_answered_is_lost_only_to_what_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let film = dir.path().join("chosen.mkv");
+    fs::write(&film, b"media").unwrap();
+    let film = MediaSource::from_item(&PlaylistItem::Local(film));
+    let subtitle = Command::AddSubtitle {
+        path: "/m/film.srt".to_owned(),
+    };
+    let open = Command::Playlist {
+        action: PlaylistAction::Open {
+            sources: vec![film],
+            subtitles: Vec::new(),
+        },
+    };
+    for (command, stays) in [(subtitle, true), (open, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = fixture(dir.path());
+        queue_resume::save(dir.path(), &queue).unwrap();
+        let (session, _) = session_at(dir.path());
+        let (unshown, _) = queue_resume::claim(dir.path()).unwrap().unwrap();
+        let read = lock(&session.shared.state)
+            .relaunch
+            .start_silent_read(unshown);
+        session.query(&Query::OpenPaths {
+            paths: vec!["/m/report.pdf".to_owned()],
+            folders: Vec::new(),
+        });
+        session.dispatch(&command);
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop((read, session));
+        let saved = queue_resume::take(dir.path()).unwrap();
+        assert_eq!(saved == Some(queue), stays, "{command:?}: {saved:?}");
+    }
+}
+
 #[test]
 fn relaunch_a_queue_that_nobody_has_seen_outlives_a_quit_after_a_private_session() {
     // Also one whose disk has failed, which the worker does not tell.

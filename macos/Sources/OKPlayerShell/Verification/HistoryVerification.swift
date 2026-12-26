@@ -117,6 +117,13 @@ extension VerifyRun {
             try await recordHistory()
         case .historyArrow:
             try await openHistoryFromShelf()
+            if options.scenarioID == "history-page" {
+                // The page does not wait for the disk: the row changes when that has answered.
+                try await wait("the missing file is marked") {
+                    self.historyRows.first { $0.title == "Missing episode" }
+                        .map { !$0.isAvailable && $0.resumeFrom == nil } == true
+                }
+            }
             try verifyHistoryRows()
             let rows = historyRows
             guard let key = rows.first?.group, key.hasPrefix("short:"),

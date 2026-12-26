@@ -63,6 +63,7 @@ pub use films::{
 };
 pub use focus::{focus, focus_portrait};
 use server::{Failure, Server};
+pub use viewing::Places;
 
 /// What the viewer reads when the place in the open film is not kept any more.
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
@@ -274,6 +275,48 @@ enum Session {
     Ready(Arc<Server>),
 }
 
+impl Action {
+    /// A request, and the number [`Places::ahead`] gave it, if it did.
+    fn read(request: &[u8]) -> Result<(Self, Option<u64>), Failure> {
+        let mut request: Value =
+            serde_json::from_slice(request).map_err(|_| Failure::InvalidRequest)?;
+        let ask = request.as_object_mut().and_then(|all| all.remove("ask"));
+        let ask = ask
+            .map(|ask| ask.as_u64().ok_or(Failure::InvalidRequest))
+            .transpose()?;
+        let action = serde_json::from_value(request).map_err(|_| Failure::InvalidRequest)?;
+        Ok((action, ask))
+    }
+
+    /// No place may be written ahead of a request that decides whose it is, whether it is kept,
+    /// or which of the earlier ones go.
+    fn changes_what_is_kept(&self) -> bool {
+        matches!(
+            self,
+            Self::Visibility { .. }
+                | Self::Connect { .. }
+                | Self::Login { .. }
+                | Self::Disconnect
+                | Self::Logout
+                | Self::ClearViewing
+                | Self::RetainViewing { .. }
+        )
+    }
+
+    /// Of these, what decides whose the places are.
+    fn changes_the_account(&self) -> bool {
+        matches!(
+            self,
+            Self::Connect { .. } | Self::Login { .. } | Self::Disconnect | Self::Logout
+        )
+    }
+}
+
+/// How a shell is told of a failure. Never the server's own words.
+fn refusal(error: &Failure) -> Value {
+    json!({"error": error.message(), "expired": error.expired()})
+}
+
 struct PairingCode {
     digits: String,
     web_url: String,
@@ -361,7 +404,12 @@ pub struct Jellyfin {
 impl Jellyfin {
     /// The handle remains valid across logins for the lifetime of this client.
     pub fn report_cancellation(&self) -> ReportCancellation {
-        self.viewing.reports.clone()
+        self.viewing.places.reports()
+    }
+
+    /// Stays valid across sign-ins too, and needs no turn among the requests.
+    pub fn places(&self) -> Places {
+        self.viewing.places.clone()
     }
 
     /// Re-authorize persisted Jellyfin queue references against the active
@@ -380,7 +428,9 @@ impl Jellyfin {
             .iter()
             .map(crate::queue_resume::JellyfinRef::to_playlist_source)
             .collect();
-        let reply = self.dispatch(Action::PreparePlaylist { sources }).ok()?;
+        let reply = self
+            .dispatch(Action::PreparePlaylist { sources }, None)
+            .ok()?;
         let batch = Uuid::parse_str(reply["playlistBatch"].as_str()?).ok()?;
         let streams = reply["playlistStreams"]
             .as_array()?
@@ -390,16 +440,20 @@ impl Jellyfin {
         if streams.len() != refs.len() {
             return None;
         }
-        self.dispatch(Action::ActivatePlaylist { batch }).ok()?;
+        self.dispatch(Action::ActivatePlaylist { batch }, None)
+            .ok()?;
         Some(streams)
     }
 
     /// The small JSON envelope is shared by every shell. Never forward raw
     /// server errors, which can contain the request URL or credentials.
     pub fn request(&mut self, request: &[u8]) -> Value {
-        let action = serde_json::from_slice(request).map_err(|_| Failure::InvalidRequest);
+        let (action, ask) = match Action::read(request) {
+            Ok((action, ask)) => (Ok(action), ask),
+            Err(error) => (Err(error), None),
+        };
         let polling = matches!(action, Ok(Action::Poll));
-        match action.and_then(|action| self.dispatch(action)) {
+        let reply = match action.and_then(|action| self.dispatch(action, ask)) {
             Ok(response) => response,
             Err(error) => {
                 // Retryable polls return the current code. A terminal failure
@@ -408,7 +462,7 @@ impl Jellyfin {
                     self.clear_playback();
                     self.session = Session::SignedOut;
                 }
-                let mut reply = json!({"error": error.message(), "expired": error.expired()});
+                let mut reply = refusal(&error);
                 if matches!(error, Failure::SavedServerChanged) {
                     reply["serverChanged"] = Value::Bool(true);
                 }
@@ -417,10 +471,14 @@ impl Jellyfin {
                 }
                 reply
             }
+        };
+        if let Some(number) = ask {
+            self.viewing.places.settle(number);
         }
+        reply
     }
 
-    fn dispatch(&mut self, action: Action) -> Result<Value, Failure> {
+    fn dispatch(&mut self, action: Action, ask: Option<u64>) -> Result<Value, Failure> {
         match action {
             Action::Connect {
                 server,
@@ -767,22 +825,23 @@ impl Jellyfin {
                         result["queued"] = self.queue.remove(&id);
                         return Ok(result);
                     }
-                    Action::Consent { enabled } => return self.viewing.configure_sync(enabled),
+                    Action::Consent { enabled } => {
+                        return self.viewing.configure_sync(enabled, ask);
+                    }
                     Action::Observe(sample) => {
                         // A shell cannot tell a song from a film that was unavailable before.
                         if direct::saved::is_music(sample.stream()) {
                             return Ok(json!({}));
                         }
+                        if let Some(reply) = self.viewing.report_owed(server, &sample, ask) {
+                            return reply;
+                        }
                         let follows = self.viewing.may_follow(&sample);
-                        self.viewing.sample_arrives();
+                        let arrival = self.viewing.arrival(ask);
                         if !films::keeps_place(sample.stream())
                             || (follows && !direct::saved::can_follow(server, sample.stream()))
                         {
-                            // Its place is not kept, or it is not this client's any more, as after
-                            // a new content policy. Not a failure of the history, and no later
-                            // sample will do better.
-                            return Ok(json!({"error":Failure::InvalidRequest.message(),
-                                "expired":false, "unknown":true}));
+                            return Ok(viewing::unknown());
                         }
                         if let Some(item) = self.viewing.unproven(sample.stream()) {
                             // The policy changed over the film. Nothing is written before the new
@@ -829,14 +888,14 @@ impl Jellyfin {
                                     self.viewing.seen(sample.stream(), sample.stopped());
                                     return Err(error);
                                 }
-                                self.viewing.plays_unseen(sample.stream());
+                                self.viewing.plays_unseen(sample.stream(), arrival);
                                 return Ok(
                                     json!({"error":error.message(), "expired":false, "watching":true}),
                                 );
                             }
                             self.viewing.seen(sample.stream(), sample.stopped());
                         }
-                        return self.viewing.observe(server, sample);
+                        return self.viewing.observe(server, &sample, arrival);
                     }
                     Action::KeepViewing { viewing } => {
                         if !matches!(self.scope, Scope::Configured) {

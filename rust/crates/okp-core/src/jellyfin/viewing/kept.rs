@@ -1,0 +1,574 @@
+//! What is kept of the films that play, behind a small lock of its own.
+//!
+//! The lock is held for memory and the profile document only, never while a server or a file of
+//! the viewer is asked: a place has to reach the disk whatever else hangs. So nothing in this
+//! file knows a [`super::Server`], the state is reached only through [`Places::with`], and a
+//! debug build panics when a thread that holds the lock asks a server.
+use super::{Failure, ReportCancellation, store};
+use crate::jellyfin::{Action, direct, films, refusal};
+use crate::local_catalog::identity::VerifiedFile;
+use crate::watch_activity::PreviewGuard;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+thread_local! {
+    static HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Called before a server is asked anything.
+pub(in crate::jellyfin) fn assert_free() {
+    debug_assert!(
+        !HELD.get(),
+        "The places are locked while a server is asked."
+    );
+}
+
+/// What a shell can reach of a client while a request of that client runs. It stays valid across
+/// sign-ins.
+#[derive(Clone, Default)]
+pub struct Places {
+    kept: Arc<Mutex<Kept>>,
+    pub(super) reports: ReportCancellation,
+}
+
+impl Places {
+    /// The only way to the state. `work` must not call this again.
+    pub(super) fn with<R>(&self, work: impl FnOnce(&mut Kept) -> R) -> R {
+        struct Held;
+        impl Drop for Held {
+            fn drop(&mut self) {
+                HELD.set(false);
+            }
+        }
+        debug_assert!(!HELD.get(), "The places are locked already.");
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        HELD.set(true);
+        let _held = Held; // dropped before the lock
+        work(&mut kept)
+    }
+
+    pub(in crate::jellyfin) fn reports(&self) -> ReportCancellation {
+        self.reports.clone()
+    }
+
+    /// Every request passes here first, in the order the shell makes them. It waits for the disk,
+    /// never for a server.
+    ///
+    /// `None`: send the request on as it is. A reply without `ask` is the final one, and the
+    /// request is not sent. With `ask`, add that number to the request as `ask` and send it: the
+    /// reply to that one counts.
+    #[must_use]
+    pub fn ahead(&self, request: &[u8]) -> Option<Value> {
+        // One that cannot be read raises nothing here, because nothing would lower it.
+        let (action, _) = Action::read(request).ok()?;
+        match action {
+            Action::Observe(sample) => Some(self.with(|kept| kept.arrives(&sample, &self.reports))),
+            Action::Consent { enabled } => Some(self.with(|kept| kept.decides(enabled))),
+            action if action.changes_what_is_kept() => Some(self.with(|kept| {
+                let number = kept.next();
+                kept.change = number;
+                if action.changes_the_account() {
+                    kept.account = number;
+                }
+                json!({"ask": number})
+            })),
+            _ => None,
+        }
+    }
+
+    /// The request with this number has been carried out, or it failed. Requests keep their
+    /// order, so whatever has an earlier number is over too, or the shell has dropped it.
+    pub(in crate::jellyfin) fn settle(&self, number: u64) {
+        self.with(|kept| {
+            kept.settled = kept.settled.max(number);
+            kept.waiting.retain(|sample| sample.arrival.number > number);
+            kept.owed.retain(|(owed, _)| *owed > number);
+        });
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::jellyfin) struct Sample {
+    pub(super) stream: String,
+    pub(super) position: f64,
+    pub(super) duration: f64,
+    pub(super) playing: bool,
+    pub(super) finished: bool,
+    pub(super) stopped: bool,
+}
+
+impl Sample {
+    pub(in crate::jellyfin) fn stream(&self) -> &str {
+        &self.stream
+    }
+
+    /// The film moves. One that is paused, still buffering or stopped is not being watched.
+    pub(in crate::jellyfin) fn plays(&self) -> bool {
+        self.playing && !self.stopped
+    }
+
+    pub(in crate::jellyfin) fn stopped(&self) -> bool {
+        self.stopped
+    }
+}
+
+/// When a sample came.
+#[derive(Clone, Copy)]
+pub(in crate::jellyfin) struct Arrival {
+    /// Among everything that got a number. Only here: it is on no disk.
+    number: u64,
+    /// By the clock, in seconds.
+    when: u64,
+    /// How often the places had been cleared by then. `None` when nobody can say: what came
+    /// before a clearing must not be taken for something newer.
+    clearings: Option<u64>,
+}
+
+impl Arrival {
+    fn cleared_since(&self, profile: &store::Profile) -> bool {
+        self.clearings
+            .is_none_or(|clearings| profile.cleared_since(clearings))
+    }
+}
+
+/// A sample that is on its way through the queue of the shell.
+struct Waiting {
+    stream: String,
+    arrival: Arrival,
+}
+
+#[derive(Clone)]
+pub(super) struct CopyProof {
+    pub(super) file: VerifiedFile,
+    pub(super) revision: String,
+}
+
+pub(super) struct Playback {
+    pub(super) stream: String,
+    pub(super) item: Uuid,
+    pub(super) source: String,
+    pub(super) revision: String,
+    pub(super) ticks: Option<u64>,
+    pub(super) baseline: Option<Value>,
+    pub(super) local: Option<VerifiedFile>,
+    pub(super) sync: bool,
+    pub(super) report_generation: u64,
+    pub(super) guard: PreviewGuard,
+    pub(super) main: f64,
+    pub(super) last_save: Option<Instant>,
+    pub(super) was_playing: bool,
+    pub(super) observed_playing: bool,
+    /// Its address is that of a saved row, which ends with the content policy.
+    pub(super) saved_row: bool,
+    /// The content policy changed since this film was opened, and has not been asked about it.
+    pub(super) unproven: bool,
+    /// How often the places had been cleared when `main` was read.
+    pub(super) read_at: u64,
+}
+
+impl Playback {
+    /// The places were cleared. Returns whether this film goes on being followed.
+    pub(super) fn starts_over(&mut self, read_at: Option<u64>) -> bool {
+        self.read_at = read_at.unwrap_or(self.read_at);
+        self.main = 0.0;
+        self.guard = PreviewGuard::new(None);
+        !self.observed_playing
+    }
+
+    /// Its file is a copy on this computer, or on a drive that may be gone. That file is looked
+    /// at before every place, and not under the lock.
+    fn has_copy(&self) -> bool {
+        self.local.is_some() || self.stream.starts_with("okpverified://")
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Kept {
+    pub(super) profile: Option<store::Profile>,
+    /// Where the places are. Also while a new policy is on its way and there is no profile.
+    pub(super) folder: Option<PathBuf>,
+    pub(super) active: Vec<Playback>,
+    /// What played while the server could not say anything about it, and since when. It was
+    /// watched, so a pause or the stop is worth another question.
+    pub(super) unseen: HashMap<String, Instant>,
+    pub(super) copies: HashMap<Uuid, CopyProof>,
+    /// The document the films in `active` have their places in, while a new policy is on its way.
+    pub(super) held_for: Option<PathBuf>,
+    /// Documents in which the consent was taken back and may still stand. It is not used again.
+    pub(super) revocations: HashSet<PathBuf>,
+    /// The last number given to a sample or a request.
+    numbers: u64,
+    /// The last request that changes what is kept, and the last number that is over. While the
+    /// first is the greater one, no place is written ahead of the queue.
+    change: u64,
+    settled: u64,
+    /// The last of these that leads to another account, or to none.
+    account: u64,
+    /// The last time the viewer took the consent back. An earlier yes does not undo that.
+    refused: u64,
+    waiting: Vec<Waiting>,
+    /// Films whose last place is on disk, and whose server is to hear of it in the queue.
+    owed: Vec<(u64, Playback)>,
+    /// The number of the sample each place came from, by film and edition.
+    placed: HashMap<(Uuid, String), u64>,
+}
+
+impl Kept {
+    fn next(&mut self) -> u64 {
+        self.numbers += 1;
+        self.numbers
+    }
+
+    /// The account is left. Numbers go on: requests with earlier ones may still come.
+    pub(super) fn leave(&mut self) {
+        *self = Self {
+            numbers: self.numbers,
+            change: self.change,
+            settled: self.settled,
+            account: self.account,
+            refused: self.refused,
+            revocations: std::mem::take(&mut self.revocations),
+            ..Self::default()
+        };
+    }
+
+    /// The viewer decides whether the server may be told. A no needs no server and does not wait
+    /// for one: it is on disk now, whatever becomes of the session. A yes takes its turn.
+    fn decides(&mut self, enabled: bool) -> Value {
+        let number = self.next();
+        if enabled || self.account > self.settled {
+            return json!({"ask": number});
+        }
+        if self.profile.is_some() {
+            return self
+                .consent(false, number)
+                .unwrap_or_else(|error| refusal(&error));
+        }
+        let Some(file) = &self.held_for else {
+            return json!({"ask": number});
+        };
+        // The document may be read for the new policy at this moment, so that one is told too.
+        self.refused = number;
+        self.revocations.insert(file.clone());
+        for playback in &mut self.active {
+            playback.sync = false;
+        }
+        match store::withdraw_consent(file) {
+            Ok(()) => json!({"sync": false}),
+            Err(error) => json!({"error": error.message(), "expired": false, "sync": false,
+                "revokePending": true}),
+        }
+    }
+
+    /// `ask`: the number the decision was given, if it was.
+    pub(super) fn configure_sync(
+        &mut self,
+        enabled: bool,
+        ask: Option<u64>,
+    ) -> Result<Value, Failure> {
+        let number = ask.unwrap_or_else(|| self.next());
+        self.consent(enabled, number)
+    }
+
+    fn consent(&mut self, enabled: bool, number: u64) -> Result<Value, Failure> {
+        let profile = self.profile.as_mut().ok_or(Failure::InvalidRequest)?;
+        let file = profile.document_path().to_owned();
+        if enabled && number < self.refused {
+            let mut reply = json!({"sync": false});
+            if self.revocations.contains(&file) {
+                reply["revokePending"] = true.into();
+            }
+            return Ok(reply);
+        }
+        let result = if enabled && self.revocations.contains(&file) {
+            Err(Failure::HistoryStore)
+        } else {
+            profile.consent(enabled)
+        };
+        if !enabled {
+            // Consent is prospective. Revoking it also disarms all live reports.
+            self.refused = self.refused.max(number);
+            for playback in &mut self.active {
+                playback.sync = false;
+            }
+            self.stop_sharing_owed();
+        }
+        if let Err(error) = result {
+            if !enabled {
+                self.revocations.insert(file.clone());
+            }
+            return Ok(json!({
+                "error":error.message(), "expired":false, "sync":false,
+                "revokePending":self.revocations.contains(&file)
+            }));
+        }
+        self.revocations.remove(&file);
+        Ok(json!({"sync":enabled}))
+    }
+
+    /// The viewer cleared the places on disk since they were read here.
+    pub(super) fn forget_cleared(&mut self) {
+        if self.profile.as_mut().is_some_and(store::Profile::renew) {
+            self.start_over();
+        }
+    }
+
+    /// What was watched is not followed any more, and no server hears of it. A film that is only
+    /// being opened is followed: it begins, without the place that was cleared.
+    pub(super) fn start_over(&mut self) {
+        let read_at = self.profile.as_ref().map(store::Profile::read_at);
+        self.active.retain_mut(|open| open.starts_over(read_at));
+        self.unseen.clear();
+        self.copies.clear();
+        self.stop_sharing_owed();
+    }
+
+    /// Their places stay. The entries do too: they say that nothing is left to write.
+    pub(super) fn stop_sharing_owed(&mut self) {
+        for (_, playback) in &mut self.owed {
+            playback.sync = false;
+        }
+    }
+
+    /// A sample as the shell makes it. It is written now when nothing has to be asked first and
+    /// nothing before it still waits. Otherwise it goes through the queue as ever.
+    fn arrives(&mut self, sample: &Sample, reports: &ReportCancellation) -> Value {
+        self.forget_cleared();
+        let arrival = self.arrives_now();
+        let number = arrival.number;
+        if self.profile.is_some() && self.change <= self.settled {
+            if direct::saved::is_music(&sample.stream) {
+                return json!({});
+            }
+            if !films::keeps_place(&sample.stream) {
+                return unknown();
+            }
+            let followed = self
+                .active
+                .iter()
+                .any(|open| open.stream == sample.stream && !open.unproven && !open.has_copy());
+            if followed && self.waiting.iter().all(|w| w.stream != sample.stream) {
+                return match self.observe(sample, arrival, true) {
+                    Ok((mut reply, due)) => {
+                        if let Some(playback) = due
+                            && playback.report_generation == reports.generation()
+                        {
+                            self.owed.push((number, playback));
+                            reply["ask"] = number.into();
+                        }
+                        reply
+                    }
+                    Err(error) => refusal(&error),
+                };
+            }
+        }
+        self.waiting.push(Waiting {
+            stream: sample.stream.clone(),
+            arrival,
+        });
+        json!({"ask": number})
+    }
+
+    fn arrives_now(&mut self) -> Arrival {
+        Arrival {
+            number: self.next(),
+            when: store::now(),
+            clearings: self.folder.as_deref().map(store::clearings_of),
+        }
+    }
+
+    /// A sample gets its turn in the queue. `ask` is the number it was given, if it was. One with
+    /// a number that is not known any more is from before the account was left.
+    pub(super) fn arrival(&mut self, ask: Option<u64>) -> Arrival {
+        let Some(number) = ask else {
+            return self.arrives_now();
+        };
+        let mut waiting = self.waiting.iter().map(|sample| sample.arrival);
+        waiting
+            .find(|arrival| arrival.number == number)
+            .unwrap_or(Arrival {
+                number,
+                when: store::now(),
+                clearings: None,
+            })
+    }
+
+    /// `stream` plays, but the server could not say anything about it.
+    pub(super) fn plays_unseen(&mut self, stream: &str, arrival: Arrival) {
+        // Not when the viewer has cleared the places since. It may have begun anew by now.
+        let profile = self.profile.as_ref();
+        if !profile.is_some_and(|profile| arrival.cleared_since(profile)) {
+            self.unseen
+                .entry(stream.to_owned())
+                .or_insert_with(Instant::now);
+        }
+    }
+
+    /// The film of a sample whose place is on disk already.
+    pub(super) fn take_owed(&mut self, ask: Option<u64>) -> Option<Playback> {
+        let index = self.owed.iter().position(|(n, _)| Some(*n) == ask)?;
+        let (_, mut playback) = self.owed.remove(index);
+        playback.sync &= self
+            .profile
+            .as_ref()
+            .is_some_and(store::Profile::sync_enabled);
+        Some(playback)
+    }
+
+    /// Write the place, if this sample calls for it. Returns the film when its server is to hear
+    /// of that.
+    /// `same_file`: the copy this film plays from is the one that was compared, or it has none.
+    pub(super) fn observe(
+        &mut self,
+        sample: &Sample,
+        arrival: Arrival,
+        same_file: bool,
+    ) -> Result<(Value, Option<Playback>), Failure> {
+        let profile = self.profile.as_mut().ok_or(Failure::InvalidRequest)?;
+        if arrival.cleared_since(profile) {
+            // The viewer cleared the history while this waited or the server was being asked. If
+            // the film is still followed, it has begun anew, and this sample is not of that.
+            return Ok((json!({}), None));
+        }
+        let index = self
+            .active
+            .iter()
+            .position(|p| p.stream == sample.stream)
+            .ok_or(Failure::InvalidRequest)?;
+        if !(sample.duration > 0.0
+            && sample.position >= 0.0
+            && sample.position <= sample.duration + 1.0)
+            || (sample.finished && !sample.stopped)
+        {
+            return Err(Failure::InvalidRequest);
+        }
+        let mut playback = self.active.remove(index);
+        if !same_file || (playback.stream.starts_with("okpverified://") && playback.local.is_none())
+        {
+            return Err(Failure::InvalidRequest);
+        }
+        let now = Instant::now();
+        playback.guard.observe(now, sample.position, sample.playing);
+        let paused = playback.was_playing && !sample.playing;
+        playback.was_playing = sample.playing;
+        playback.observed_playing |= sample.playing;
+        let save = playback.observed_playing
+            && (sample.stopped
+                || paused
+                || (playback.main == 0.0 && sample.position > 0.0)
+                || playback
+                    .last_save
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(15)));
+        let mut reply = json!({});
+        if save {
+            let protected = !sample.finished && playback.guard.protects(sample.position);
+            let position = if sample.finished {
+                0.0
+            } else if protected {
+                playback.main
+            } else {
+                sample.position.min(sample.duration)
+            };
+            if position > sample.duration {
+                return self.missed(playback, sample, Failure::InvalidRequest);
+            }
+            if !protected {
+                playback.guard = PreviewGuard::new(Some(position));
+            }
+            playback.main = position;
+            playback.last_save = Some(now);
+            // The same film can be open at two addresses, and only one of them had to wait.
+            let place = (playback.item, playback.revision.clone());
+            let placed = &self.placed;
+            let newer = |place: &(Uuid, String)| {
+                placed
+                    .get(place)
+                    .is_some_and(|placed| *placed > arrival.number)
+            };
+            let newest = !newer(&place);
+            if newest {
+                let mark = store::Mark {
+                    item: playback.item,
+                    revision: playback.revision.clone(),
+                    when: arrival.when,
+                    position,
+                    duration: sample.duration,
+                    finished: sample.finished,
+                    preview: protected.then_some(sample.position),
+                };
+                // Another edition of it, or another film, may have been written meanwhile.
+                let newer = |mark: &store::Mark| newer(&(mark.item, mark.revision.clone()));
+                if let Err(error) = profile.record(mark, newer) {
+                    return self.missed(playback, sample, error);
+                }
+                self.placed.insert(place, arrival.number);
+            }
+            reply["saved"] = true.into();
+            if newest
+                && sample.stopped
+                && playback.sync
+                && profile.sync_enabled()
+                && !protected
+                && (position > 0.0 || sample.finished)
+            {
+                return Ok((reply, Some(playback)));
+            }
+        }
+        if !sample.stopped {
+            self.active.push(playback);
+        }
+        Ok((reply, None))
+    }
+
+    /// A checkpoint that failed says nothing about the film. Follow it further,
+    /// so that the next one can save the place, and let the shell do the same.
+    fn missed(
+        &mut self,
+        playback: Playback,
+        sample: &Sample,
+        error: Failure,
+    ) -> Result<(Value, Option<Playback>), Failure> {
+        if sample.stopped {
+            return Err(error);
+        }
+        self.active.push(playback);
+        let mut reply = refusal(&error);
+        reply["watching"] = true.into();
+        Ok((reply, None))
+    }
+}
+
+/// The place of this stream is not kept, or it is not this client's any more, as after a new
+/// content policy. Not a failure of the history, and no later sample will do better.
+pub(in crate::jellyfin) fn unknown() -> Value {
+    let mut reply = refusal(&Failure::InvalidRequest);
+    reply["unknown"] = true.into();
+    reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jellyfin::server::Server;
+
+    #[test]
+    #[should_panic(expected = "The places are locked while a server is asked.")]
+    fn a_server_is_never_asked_under_the_lock() {
+        let server = Server::new("http://127.0.0.1:1").unwrap();
+        let _ = Places::default().with(|_| server.get("/Items", &[]));
+    }
+
+    #[test]
+    fn a_server_can_be_asked_after_the_lock() {
+        let server = Server::new("http://127.0.0.1:1").unwrap();
+        Places::default().with(|kept| kept.next());
+        assert!(server.get("/Items", &[]).is_err());
+    }
+}
