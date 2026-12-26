@@ -87,8 +87,12 @@ server.socket = context.wrap_socket(server.socket, server_side=True, do_handshak
 server.serve_forever()
 '@ | Set-Content $server
 $FeedServer = Start-Process python -ArgumentList '-u', "`"$server`"", "`"$Site`"", "`"$pem`"" -PassThru -WindowStyle Hidden -RedirectStandardError $served
-Start-Sleep -Seconds 2
-$answer = Invoke-RestMethod "https://$FeedHost/ok-player/updates/win/releases.win.json"
+$answer = $null
+foreach ($try in 1..30) { # Python takes its time on a fresh machine
+  Start-Sleep -Seconds 1
+  try { $answer = Invoke-RestMethod "https://$FeedHost/ok-player/updates/win/releases.win.json"; break }
+  catch { if ($try -eq 30) { throw } }
+}
 if ($answer.Assets[0].FileName -ne $OldAssets[0].FileName) { throw 'The update address is not answered here.' }
 
 # --- the steps of the other check ---------------------------------------------------------------------------------
