@@ -391,6 +391,54 @@ fn next_ends_the_pause_that_is_the_players_own() {
     });
 }
 
+/// A double click on the picture of what waits asks for the full screen. The pause is after it whose
+/// it was before.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_double_click_for_the_full_screen_leaves_the_pause_to_whom_it_belongs() {
+    on_gtk_thread(|| {
+        for paused in [false, true] {
+            let queue = Queue::of([REFUSED, SECOND, THIRD]);
+            let state = &queue.player.state;
+            state.borrow_mut().playlist.set_auto_advance(false);
+            let until = |what: &str, paused: bool| {
+                let is_paused = || queue.player.playback().paused;
+                queue.player.until(what, || is_paused() == paused);
+            };
+            if paused {
+                crate::playback::toggle_play_pause(state);
+                until("the viewer pauses", true);
+            }
+            queue.refuse();
+            queue.is_loaded(true);
+            let window = gtk::ApplicationWindow::builder().build();
+            let picture = gtk::DrawingArea::new();
+            window.set_child(Some(&picture));
+            let no_drag = Rc::new(Cell::new(false));
+            crate::mpv_bridge::connect_video_clicks(
+                picture.upcast_ref(),
+                &window,
+                Rc::clone(state),
+                no_drag,
+            );
+            let click = picture
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .filter_map(Result::ok)
+                .find_map(|controller| controller.downcast::<gtk::GestureClick>().ok())
+                .expect("the picture takes clicks");
+            click.emit_by_name::<()>("released", &[&1, &0.0, &0.0]);
+            until("the first click plays", false);
+            click.emit_by_name::<()>("released", &[&2, &0.0, &0.0]);
+            until("the second click takes that back", true);
+            assert_eq!(state.borrow().history.is_held(), !paused);
+            window.destroy();
+            let file = queue.add_short();
+            queue.next_is(&file, paused);
+        }
+    });
+}
+
 /// The row that waits is dragged to its end, or its library is refused while it is set aside. What
 /// takes its place waits in the same pause.
 #[test]
