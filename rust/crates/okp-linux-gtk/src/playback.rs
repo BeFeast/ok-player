@@ -58,8 +58,19 @@ pub(crate) fn click_on_the_picture(state: &Rc<RefCell<PlayerState>>) -> bool {
 
 /// Behind a failure card the engine has nothing to pause or to play. It would keep a pause without a
 /// word, and open what follows in it.
+///
+/// Unless something else was refused, as an old link of the library is, and what was open plays on.
+/// Of a file that has just failed the engine may still tell the place of the one before.
 fn is_over_a_failure(state: &Rc<RefCell<PlayerState>>) -> bool {
-    state.borrow().media_load_state == network_media::MediaLoadState::Failed
+    let open = crate::playlist_ops::current_load_failure_source(state);
+    let state = state.borrow();
+    let another_was_refused = state.retry_load_source.is_some() && state.retry_load_source != open;
+    let plays_on = another_was_refused
+        && state
+            .mpv
+            .as_ref()
+            .is_some_and(|mpv| mpv.observed_playback_state().time_pos.is_some());
+    state.media_load_state == network_media::MediaLoadState::Failed && !plays_on
 }
 
 /// Whether the switch of the pause would now start what waits for Play. A pause starts nothing, and

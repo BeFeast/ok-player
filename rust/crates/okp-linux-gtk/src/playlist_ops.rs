@@ -215,7 +215,7 @@ pub(crate) fn is_stale_source_event(
 
 /// The source the transport surface would arm Retry for right now, or `None`
 /// when nothing is loaded.
-fn current_load_failure_source(
+pub(crate) fn current_load_failure_source(
     state: &Rc<RefCell<PlayerState>>,
 ) -> Option<network_media::LoadFailureSource> {
     let state = state.borrow();

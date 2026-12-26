@@ -4230,3 +4230,57 @@ fn a_press_over_a_failure_pauses_nothing_that_follows() {
         }
     }
 }
+
+/// An address of the library that no client knows any more.
+const OLD_LINK: &str = "okpjellyfin://old/Film.mkv";
+
+/// Plays the row `at` of `rows`, as they stand. A list from outside would lose the old link.
+fn play_as_they_stand(run: &Run, rows: Vec<PlaylistItem>, at: usize) {
+    let list = okp_core::playlist::Playlist::from_items(rows.clone(), Some(&rows[at]), false);
+    let mut playlist = SessionPlaylist::from(list);
+    playlist.set_auto_advance(false);
+    run.state.borrow_mut().playlist = playlist;
+    assert!(jump_playlist_index(&run.state, at));
+    run.until_loaded();
+    assert_eq!(run.items(), rows);
+}
+
+/// The film before it is still open, and plays on behind the card.
+#[test]
+fn what_plays_on_behind_a_refused_link_can_be_paused() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let link = PlaylistItem::Url(OLD_LINK.to_owned());
+    play_as_they_stand(&run, vec![folder.item(0), link], 0);
+    run.plays_on(true);
+    assert!(!navigate_playlist(&run.state, 1));
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+    run.plays_on(true);
+    toggle_play_pause(&run.state);
+    run.plays_on(false);
+    toggle_play_pause(&run.state);
+    run.plays_on(true);
+    set_playback_paused(&run.state, true);
+    run.plays_on(false);
+    assert!(crate::playback::click_on_the_picture(&run.state));
+    run.plays_on(true);
+    run.stop();
+}
+
+/// The film before it has ended, so there is nothing to pause.
+#[test]
+fn a_press_over_a_refused_link_after_the_end_pauses_nothing_that_follows() {
+    let folder = Folder::new();
+    tone(&folder.files[0], 1);
+    let run = folder.start();
+    let link = PlaylistItem::Url(OLD_LINK.to_owned());
+    play_as_they_stand(&run, vec![folder.item(2), folder.item(0), link], 1);
+    run.until("it has ended", |run| run.playback().time_pos.is_none());
+    assert!(!navigate_playlist(&run.state, 1));
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+    toggle_play_pause(&run.state);
+    assert!(navigate_playlist(&run.state, -1));
+    run.until_loaded();
+    run.plays_on(true);
+    run.stop();
+}
