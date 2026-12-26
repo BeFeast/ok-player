@@ -647,20 +647,19 @@ fn a_shared_album_keeps_its_songs_when_one_library_is_refused() {
         player.settle();
         music.update();
         assert_eq!(player.stream(), song);
-        assert!(
-            music.queue_text().contains(&"A Song".to_owned()),
-            "{:?}",
-            music.queue_text()
-        );
+        assert_eq!(music.chip().unwrap().title, "A Song");
         let remaining = player.album(ALBUM).unwrap();
         assert_ne!(remaining.root_id, album.root_id);
         assert!(content_switch::found(&music).contains(&"An Album".to_owned()));
-        player
-            .library
-            .load_music_album_tracks(remaining.root_id, remaining.id, |tracks| {
-                assert!(tracks.unwrap().len() == 1)
-            });
+        player.open_local("between.mkv");
+        music.play_remote_album(&remaining, 0, false, false);
         player.settle();
+        assert_eq!(player.stream(), song);
+        player.is_on_screen(&player.stream());
+        refuse(&server, &[&album.root_id, &remaining.root_id]);
+        player.library.open_root(&remaining.root_id);
+        player.settle();
+        assert!(player.album(ALBUM).is_none());
     });
 }
 

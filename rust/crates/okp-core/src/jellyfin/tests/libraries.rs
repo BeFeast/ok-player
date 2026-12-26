@@ -1233,6 +1233,42 @@ fn a_folder_that_its_parent_let_go_closes_with_the_last_one_that_lists_it() {
     assert_eq!(calls.join().unwrap().len(), 8);
 }
 
+#[test]
+fn a_series_removed_from_a_collection_keeps_its_queue_until_its_library_is_refused() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(2, "Screen", "tvshows")]),
+        page(vec![
+            child(2, 5, "Favourites", "BoxSet"),
+            child(2, 6, "Classics", "BoxSet"),
+        ]),
+        page(vec![child(2, 10, "A Show", "Series")]),
+        page(vec![child(10, 11, "Pilot", "Episode")]),
+        page(vec![]),
+        refusal(),
+        refusal(),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    everything(&mut client);
+    children(&mut client, 2, 2, 0);
+    children(&mut client, 2, 5, 0);
+    let page = children(&mut client, 2, 10, 0);
+    let id = page["entries"][0]["video"]["id"].as_str().unwrap();
+    request(
+        &mut client,
+        json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+    );
+    assert_eq!(children(&mut client, 2, 5, 0)["entries"], json!([]));
+    let sibling = children(&mut client, 2, 6, 0);
+    assert_eq!(sibling["queued"][0]["id"], id);
+    assert!(client.catalogue.title(id).is_ok());
+    let library = children(&mut client, 2, 2, 0);
+    assert_eq!(library["queued"], json!([]));
+    assert!(client.catalogue.title(id).is_err());
+    assert_eq!(calls.join().unwrap().len(), 8);
+}
+
 /// A library that is read again from its start says nothing yet of its later pages.
 #[test]
 fn a_folder_on_a_page_that_was_not_read_again_stays_open() {
