@@ -2781,7 +2781,7 @@ pub(crate) mod tests {
 
         // There was no answer, but there is one now: the film is gone, or it is something else.
         let written = || {
-            let ask = |_: &Path| Err(io::Error::from_raw_os_error(no_answer));
+            let ask = move |_: &Path| Err(io::Error::from_raw_os_error(no_answer));
             prepare_with(&config, Slot::Shared, &queue, None, ask)
                 .unwrap()
                 .commit()

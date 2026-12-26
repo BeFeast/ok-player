@@ -46,6 +46,9 @@ public sealed partial class HistoryView : UserControl
     /// <summary>Takes a file that is in the Recycle Bin out of the queues.</summary>
     internal Action<string>? DropFromQueues { get; set; }
 
+    /// <summary>Follows <see cref="DropFromQueues"/> once the entry was removed, or could not be.</summary>
+    internal Action? DroppedFromQueues { get; set; }
+
     private readonly HistoryService _history = App.History;
     private readonly List<(HistoryRow Row, HistoryBucket Bucket)> _allRows = new();
     private readonly HistorySelection _selection = new(); // the filter and the search
@@ -608,7 +611,7 @@ public sealed partial class HistoryView : UserControl
                 {
                     foreach (string of in _history.NamesOf(path))
                         DropFromQueues?.Invoke(of);
-                }, Failed);
+                }, Failed, over: () => DroppedFromQueues?.Invoke());
             IReadOnlyList<string> before = [];
             TrashOutcome outcome = await trash.MoveAsync(row.Path, async () =>
             {
