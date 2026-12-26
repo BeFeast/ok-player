@@ -15,6 +15,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export OKP_SMOKE_WAIT="$ROOT/scripts/smoke-wait.sh" # for the session below
 BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-clip-export-session-smoke}"
 if [[ "$BINARY" == */* ]]; then
@@ -53,7 +54,8 @@ done
 printf 'PARTIAL_BYTES' > "$last"
 echo "out_time_us=1000000"
 echo "progress=continue"
-sleep 120
+# Far longer than any wait here: an export that ends with this sleep was not cancelled.
+sleep 900
 FFMPEG
 chmod +x "$OUT_DIR/slow-ffmpeg/ffmpeg"
 
@@ -64,6 +66,7 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
+source "$OKP_SMOKE_WAIT"
 BINARY="$1"
 OUT_DIR="$2"
 
@@ -111,33 +114,23 @@ stop_app() {
 }
 trap stop_app EXIT
 
-wait_for() { # timeout needle...
-  local deadline=$((SECONDS + $1))
-  shift
-  while ((SECONDS < deadline)); do
-    local line
-    while IFS= read -r line; do
-      local ok=1 needle
-      for needle in "$@"; do
-        [[ "$line" == *"$needle"* ]] || { ok=0; break; }
-      done
-      ((ok)) && return 0
-    done < <(grep -F -- "$1" "$LOG" 2>/dev/null || true)
-    kill -0 "$app_pid" 2>/dev/null || return 1
-    sleep 0.2
-  done
+line_has_all() { # needle...
+  local line
+  while IFS= read -r line; do
+    local ok=1 needle
+    for needle in "$@"; do
+      [[ "$line" == *"$needle"* ]] || { ok=0; break; }
+    done
+    ((ok)) && return 0
+  done < <(grep -F -- "$1" "$LOG" 2>/dev/null || true)
   return 1
 }
+wait_for() { smoke_wait "$*" "$app_pid" line_has_all "$@"; }
 
 dialog_window() {
-  local id=""
-  for _ in $(seq 1 50); do
-    id="$(xdotool search --onlyvisible --name '^Export Clip$' 2>/dev/null | head -n1 || true)"
-    [[ -n "$id" ]] && break
-    sleep 0.2
-  done
-  [[ -n "$id" ]] || return 1
-  printf '%s\n' "$id"
+  within 10 smoke_wait 'the Export Clip window' "$app_pid" \
+    xdotool search --onlyvisible --name '^Export Clip$' >/dev/null || return 1
+  xdotool search --onlyvisible --name '^Export Clip$' | head -n1
 }
 
 keys_to_dialog() {
@@ -178,23 +171,23 @@ launch() { # name [PATH prefix]
 
 # 1. Export a real clip.
 launch export
-if ! wait_for 40 'interaction: clip-export-dialog=open'; then
+if ! wait_for 'interaction: clip-export-dialog=open'; then
   fail "export: Export Clip never opened for the loaded file"
-elif ! wait_for 10 'interaction: clip-export-view=' '"source_eligible":true' '"ffmpeg_available":true' '"range_ready":true'; then
+elif ! within 10 wait_for 'interaction: clip-export-view=' '"source_eligible":true' '"ffmpeg_available":true' '"range_ready":true'; then
   fail "export: the session never offered a ready range for the local file"
 elif ! type_range 00:02 00:05 \
-  || ! wait_for 10 'interaction: clip-export-view=' '"evaluated_start_seconds":2.0' '"evaluated_end_seconds":5.0' '"suggested_filename":"Clip Source 00-02 to 00-05.mp4"'; then
+  || ! within 10 wait_for 'interaction: clip-export-view=' '"evaluated_start_seconds":2.0' '"evaluated_end_seconds":5.0' '"suggested_filename":"Clip Source 00-02 to 00-05.mp4"'; then
   fail "export: the typed range 00:02 - 00:05 never reached the session"
 elif ! keys_to_dialog Return \
-  || ! wait_for 10 'interaction: clip-export-action=start result=' '"started"'; then
+  || ! within 10 wait_for 'interaction: clip-export-action=start result=' '"started"'; then
   fail "export: Return did not start the export through the session"
-elif ! wait_for 60 'interaction: clip-export-view=' '"state":"completed"'; then
+elif ! wait_for 'interaction: clip-export-view=' '"state":"completed"'; then
   fail "export: the export never completed"
-elif ! wait_for 10 'interaction: clip-export-notice=Exported clip'; then
+elif ! within 10 wait_for 'interaction: clip-export-notice=Exported clip'; then
   fail "export: no Exported clip notice"
 elif ! keys_to_dialog Escape \
-  || ! wait_for 10 'interaction: clip-export-action=dismiss result=' '"dismissed"' \
-  || ! wait_for 10 'interaction: clip-export-dialog=closed'; then
+  || ! within 10 wait_for 'interaction: clip-export-action=dismiss result=' '"dismissed"' \
+  || ! within 10 wait_for 'interaction: clip-export-dialog=closed'; then
   fail "export: Escape did not dismiss the finished job and close the window"
 fi
 stop_app
@@ -202,30 +195,30 @@ stop_app
 # 2. Cancel a running export.
 mkdir -p "$OUT_DIR/cancel-exports"
 launch cancel "$OUT_DIR/slow-ffmpeg"
-if ! wait_for 40 'interaction: clip-export-dialog=open'; then
+if ! wait_for 'interaction: clip-export-dialog=open'; then
   fail "cancel: Export Clip never opened for the loaded file"
-elif ! wait_for 10 'interaction: clip-export-view=' '"range_ready":true'; then
+elif ! within 10 wait_for 'interaction: clip-export-view=' '"range_ready":true'; then
   fail "cancel: the session never offered a ready range"
 elif ! type_range 00:01 00:20 \
-  || ! wait_for 10 'interaction: clip-export-view=' '"evaluated_end_seconds":20.0'; then
+  || ! within 10 wait_for 'interaction: clip-export-view=' '"evaluated_end_seconds":20.0'; then
   fail "cancel: the typed range never reached the session"
 elif ! keys_to_dialog Return \
-  || ! wait_for 10 'interaction: clip-export-action=start result=' '"started"' \
-  || ! wait_for 10 'interaction: clip-export-view=' '"state":"running"'; then
+  || ! within 10 wait_for 'interaction: clip-export-action=start result=' '"started"' \
+  || ! within 10 wait_for 'interaction: clip-export-view=' '"state":"running"'; then
   fail "cancel: the export never started running"
 else
   sleep 1
   ls -A "$OUT_DIR/cancel-exports" >"$OUT_DIR/cancel-while-running.txt" || true
   if ! keys_to_dialog Escape \
-    || ! wait_for 10 'interaction: clip-export-action=cancel result=' '"cancelling"'; then
+    || ! within 10 wait_for 'interaction: clip-export-action=cancel result=' '"cancelling"'; then
     fail "cancel: Escape during the export did not cancel it"
-  elif ! wait_for 20 'interaction: clip-export-view=' '"state":"cancelled"'; then
+  elif ! within 20 wait_for 'interaction: clip-export-view=' '"state":"cancelled"'; then
     fail "cancel: the export never reported canceled"
-  elif ! wait_for 10 'interaction: clip-export-notice=Clip export canceled'; then
+  elif ! within 10 wait_for 'interaction: clip-export-notice=Clip export canceled'; then
     fail "cancel: no Clip export canceled notice"
   elif grep -qF 'interaction: clip-export-dialog=closed' "$LOG"; then
     fail "cancel: the first Escape closed the window instead of only canceling"
-  elif ! keys_to_dialog Escape || ! wait_for 10 'interaction: clip-export-dialog=closed'; then
+  elif ! keys_to_dialog Escape || ! within 10 wait_for 'interaction: clip-export-dialog=closed'; then
     fail "cancel: a second Escape did not close the window"
   fi
 fi

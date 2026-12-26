@@ -23,8 +23,9 @@ ffmpeg \
   -loglevel error \
   -f lavfi \
   -i 'testsrc2=size=640x360:rate=30' \
-  -t 20 \
+  -t 300 \
   -c:v libx264 \
+  -preset ultrafast \
   -pix_fmt yuv420p \
   -g 30 \
   -an \
@@ -42,11 +43,12 @@ if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
 fi
 
 if ! xvfb-run "${xvfb_args[@]}" --server-args='-screen 0 1280x900x24 -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$ROOT/scripts/smoke-wait.sh" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
+source "$3"
 
 export GDK_BACKEND=x11
 export GSK_RENDERER=cairo
@@ -80,10 +82,11 @@ sleep 1
 OKP_SKIP_OPEN_INSTALLER=1 \
 OKP_SKIP_DEB_SELF_INSTALL=1 \
 OKP_PLAYBACK_FRAME_PREVIEW=dark \
-timeout 25s "$BINARY" "$OUT_DIR/seek-preview.mp4" >"$OUT_DIR/app.log" 2>&1 &
+timeout 300s "$BINARY" "$OUT_DIR/seek-preview.mp4" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
+smoke_stamp "$app_pid" "$OUT_DIR/app.log" 'interaction: chrome revealed=' "$OUT_DIR/panel.txt"
 
-deadline=$((SECONDS + 10))
+deadline=$((SECONDS + 120))
 until grep -Fq 'playlist-smoke: file-loaded seek-preview.mp4' "$OUT_DIR/app.log"; do
   (( SECONDS < deadline ))
   sleep 0.1
@@ -93,8 +96,8 @@ window_id="$(head -n1 "$OUT_DIR/window.ids")"
 
 # Reveal the OSC, then move inside the seek scale from its published geometry.
 xdotool mousemove --window "$window_id" 400 400
-for attempt in $(seq 1 35); do
-  coords="$(awk '/geometry part=osc-timeline-0 .*interactive=1/ {
+timeline_place() {
+  awk '/geometry part=osc-timeline-0 .*interactive=1/ {
     delete fields
     for (i = 1; i <= NF; i++) {
       split($i, pair, "=")
@@ -104,10 +107,16 @@ for attempt in $(seq 1 35); do
       x = int(fields["local-x"] + fields["w"] / 2)
       y = int(fields["local-y"] + fields["h"] / 2)
     }
-  } END { if (x > 0 && y > 0) print x, y }' "$OUT_DIR/app.log")"
+  } END { if (x > 0 && y > 0) print x, y; exit !(x > 0 && y > 0) }' "$OUT_DIR/app.log"
+}
+# The first frames are the work of the machine. What the pointer brings after that is not.
+smoke_wait 'the place of the timeline' "$app_pid" timeline_place >/dev/null
+for attempt in $(seq 1 35); do
+  coords="$(timeline_place || true)"
   if [[ -n "$coords" ]]; then
     read -r seek_x seek_y <<< "$coords"
     xdotool mousemove --window "$window_id" "$((seek_x + attempt % 3))" "$seek_y"
+    rests_since="$(smoke_now_ms)"
     if grep -Fq 'interaction: seek-hover=shown' "$OUT_DIR/app.log"; then
       break
     fi
@@ -119,16 +128,33 @@ if ! grep -Fq 'interaction: seek-hover=shown' "$OUT_DIR/app.log"; then
   exit 1
 fi
 # The card goes away with the controls, so keep the pointer alive until the worker replies.
-for attempt in $(seq 1 40); do
+for attempt in $(seq 1 300); do
   grep -Fq 'interaction: seek-thumbnail=shown' "$OUT_DIR/app.log" && break
   xdotool mousemove --window "$window_id" "$((seek_x + attempt % 2 * 3))" "$seek_y"
+  rests_since="$(smoke_now_ms)"
   sleep 0.2
 done
+grep -Fq 'interaction: seek-thumbnail=shown' "$OUT_DIR/app.log" || {
+  echo 'The seek preview never got its frame' >&2
+  exit 1
+}
 import -window "$window_id" "$OUT_DIR/card.png"
-# A real pointer left on the timeline must not hold the controls up (#1565).
-sleep 4
-if [[ "$(grep -F 'interaction: chrome revealed=' "$OUT_DIR/app.log" | tail -n1)" != *'revealed=false' ]]; then
+# A real pointer left on the timeline must not hold the controls up, or bring them back (#1565). The
+# player hides them 2.5 s after the last motion.
+hidden() { [[ "$(tail -n1 "$OUT_DIR/panel.txt")" == *'revealed=false' ]]; }
+smoke_wait 'the controls hide' "$app_pid" hidden || {
   echo 'The controls stayed up under a resting pointer' >&2
+  exit 1
+}
+hidden_at="$(tail -n1 "$OUT_DIR/panel.txt" | cut -d' ' -f1)"
+echo "controls_hidden_after_ms=$((hidden_at - rests_since))"
+if ((hidden_at - rests_since > 6000)); then
+  echo "The controls stayed up under a resting pointer for $((hidden_at - rests_since)) ms" >&2
+  exit 1
+fi
+sleep 2
+if ! hidden || [[ "$(tail -n1 "$OUT_DIR/panel.txt" | cut -d' ' -f1)" != "$hidden_at" ]]; then
+  echo 'The controls came back under a resting pointer' >&2
   exit 1
 fi
 
