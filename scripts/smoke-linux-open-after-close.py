@@ -9,6 +9,7 @@ OKP_SMOKE_OPEN_DELAY_SECONDS can move the launch nearer the end of the flush.
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -45,15 +46,19 @@ int fsync(int fd) {
     char link[64], path[4096];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     ssize_t size = readlink(link, path, sizeof path - 1);
+    int queue = 0;
     if (size >= 0) {
         path[size] = '\0';
         if (strstr(path, "/ok-player/.tmp")) {
+            queue = 1;
             fprintf(stderr, "queue flush held for one second\n");
             struct timespec delay = {1, 0};
             nanosleep(&delay, NULL);
         }
     }
-    return real_fsync(fd);
+    int result = real_fsync(fd);
+    if (queue && result == 0) fprintf(stderr, "queue flush completed\n");
+    return result;
 }
 ''')
     preload = output / "slow-queue.so"
@@ -107,28 +112,55 @@ int fsync(int fd) {
         )
         return result.stdout.split()
 
+    def property_value(name):
+        result = subprocess.run([
+            "gdbus", "call", "--session", "--timeout", "2",
+            "--dest", "org.mpris.MediaPlayer2.okplayer",
+            "--object-path", "/org/mpris/MediaPlayer2",
+            "--method", "org.freedesktop.DBus.Properties.Get",
+            "org.mpris.MediaPlayer2.Player", name,
+        ], text=True, capture_output=True, timeout=3)
+        return result.stdout if result.returncode == 0 else ""
+
+    def position():
+        value = re.search(r"int64 (-?\d+)", property_value("Position"))
+        return int(value[1]) if value else -1
+
     try:
         old, old_log = start("old", [str(first), str(other)])
         wait_for("the original queue did not load", lambda: loaded(old_log, first.name, 2))
         wait_for("the original window did not appear", lambda: windows(old))
+        wait_for("the original file did not play", lambda:
+                 "'Playing'" in property_value("PlaybackStatus") and position() > 0)
         # SIGTERM uses the player's close-request handler, including in Xvfb
         # without a window manager to translate Alt+F4 into a close request.
         old.terminate()
         wait_for("the original window did not close", lambda:
                  "window close lifecycle: window hidden" in old_log.read_text())
-        assert "queue flush held for one second" in old_log.read_text()
+        wait_for("the old queue writer did not start", lambda:
+                 "queue flush held for one second" in old_log.read_text())
+        assert not windows(old), "the old window stayed visible during shutdown"
         time.sleep(float(os.environ.get("OKP_SMOKE_OPEN_DELAY_SECONDS", "0.2")))
         assert old.poll() is None, "the launch missed the shutdown grace period"
         new, new_log = start("new", [next_file.name], cwd=next_dir)
         print("Opened a relative Unicode filename during the old process's queue flush", flush=True)
         assert old.wait(timeout=10) == 0, "the original player failed during shutdown"
+        assert "queue flush completed" in old_log.read_text(), "shutdown lost the queue flush"
+        assert "Background file work did not stop" not in old_log.read_text()
         wait_for("the new file was lost when the old player quit", lambda:
                  loaded(new_log, next_file.name, 1), timeout=10)
         assert new.poll() is None, "the new player exited"
         assert "GLib-GIO-CRITICAL" not in new_log.read_text()
         assert not loaded(old_log, next_file.name, 1), "the dying player accepted the new file"
         wait_for("the new player has no visible window", lambda: windows(new))
-        print("PASS: new process plays only the new file after the old process exits", flush=True)
+        wait_for("the new file opened but did not play", lambda:
+                 "'Playing'" in property_value("PlaybackStatus") and position() >= 0)
+        initial = position()
+        assert initial >= 0
+        wait_for("the new file's playback position did not advance", lambda:
+                 position() >= initial + 300_000)
+        print("PASS: old queue flush completed; new file is Playing and its position advances",
+              flush=True)
 
         # Ordinary second-instance delivery must still reuse the live player.
         forwarded, _ = start("forwarded", [str(first), str(other)])

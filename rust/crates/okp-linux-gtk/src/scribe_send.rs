@@ -1093,6 +1093,66 @@ mod tests {
 
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
+    fn shutdown_waits_for_the_scribe_request_before_discarding_its_plan() {
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/abcdefghijk");
+            let fetched = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&fetched);
+            let dialog = open_window(
+                &parent,
+                &state,
+                "",
+                Box::new(move |_, _, _| {
+                    seen.store(true, Ordering::Release);
+                    Err("unused")
+                }),
+            );
+            let mut request = dialog.services.lock().unwrap();
+            let prepared = request.request(
+                br#"{"action":"prepare","youtube":true,
+                "private":false,"server":"https://scribe.example.invalid","token":"fixture",
+                "start":"0","end":"0","duration":19.0}"#,
+            );
+            assert_eq!(prepared["origin"], "https://scribe.example.invalid");
+
+            // The in-flight request owns this lock until it releases its audio.
+            let worker = shutdown_scribe_send(&state).expect("Scribe cleanup worker");
+            assert!(dialog.shut.get());
+            assert!(dialog.cancel.load(Ordering::Acquire));
+            let finished = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&finished);
+            finish_after_save_shutdown(&app, Some(worker), move || observed.set(true));
+            let elapsed = Rc::new(Cell::new(false));
+            let observed = Rc::clone(&elapsed);
+            glib::timeout_add_local_once(Duration::from_millis(100), move || observed.set(true));
+            run_until(|| elapsed.get());
+            assert!(
+                !finished.get(),
+                "quit ran before the request released its work"
+            );
+
+            drop(request);
+            run_until(|| finished.get());
+            dialog.cancel.store(false, Ordering::Release);
+            let reply = dialog
+                .services
+                .lock()
+                .unwrap()
+                .request(br#"{"action":"extract","youtube":true,"private":false}"#);
+            assert!(
+                reply["error"].is_string(),
+                "the pending upload was not discarded"
+            );
+            assert!(!fetched.load(Ordering::Acquire));
+            dialog.window.destroy();
+            parent.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
     fn a_window_kept_by_a_request_lets_go_of_the_closed_player() {
         on_gtk_thread(|| {
             let parent = gtk::ApplicationWindow::builder().build();
