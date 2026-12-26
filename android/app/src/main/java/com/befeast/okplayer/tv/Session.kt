@@ -72,7 +72,7 @@ class Session(
     var nextOffset by mutableStateOf<Int?>(null); private set
     /** Whether the page on screen is what the server listed. */
     private var loaded = false
-    /** Overlapping loads share the page from before the first choice. */
+    /** A repeated choice must not replace the original page with its loading screen. */
     private var returnPage: Page? = null
     /** The core may reject a later request without repeating the original refusal. */
     private val refused = mutableMapOf<ClosedFolder, String>()
@@ -241,7 +241,7 @@ class Session(
         val parent = destination.last()
         if (root !in libraries || !parent.folder) return false
         val asked = policy
-        val previous = returnPage ?: Page(path, entries, nextOffset, loaded)
+        val previous = returnPage?.takeIf { destination == path } ?: Page(path, entries, nextOffset, loaded)
         returnPage = previous
         val current = begin("Loading ${parent.title}…")
         path = destination

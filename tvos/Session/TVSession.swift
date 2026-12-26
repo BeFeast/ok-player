@@ -62,7 +62,7 @@ final class TVSession {
     /// Whether `entries` are what the server listed for `path`.
     private var loaded = false
     private typealias Page = (path: [TVItem], entries: [TVItem], next: Int?, loaded: Bool)
-    /// Overlapping loads share the page from before the first choice.
+    /// A repeated choice must not replace the original page with its loading screen.
     private var returnPage: Page?
     /// What refusals have closed since the libraries were loaded, until it is listed again. The core
     /// names a folder only once, also when nobody waits for that answer any more.
@@ -273,7 +273,8 @@ final class TVSession {
         guard let root = destination.first, let parent = destination.last,
               libraries.contains(root), parent.folder else { return false }
         let asked = policy
-        let previous = returnPage ?? (path: path, entries: entries, next: nextOffset, loaded: loaded)
+        let previous = (destination == path ? returnPage : nil)
+            ?? (path: path, entries: entries, next: nextOffset, loaded: loaded)
         returnPage = previous
         let current = begin("Loading \(parent.title)…")
         let music = root.collection?.lowercased() == "music"
