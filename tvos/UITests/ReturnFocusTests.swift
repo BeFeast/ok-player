@@ -1,0 +1,167 @@
+import XCTest
+
+/// Where the focus is after a page has loaded (#1666), with the Siri Remote's buttons.
+/// UITests/verify-focus.py starts the server and runs these; without it they are skipped.
+final class ReturnFocusTests: XCTestCase {
+    private let app = XCUIApplication()
+
+    private var focused: String {
+        let button = app.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        return button.exists ? button.label : "nothing"
+    }
+
+    private func button(_ start: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", start)).firstMatch
+    }
+
+    private func press(_ button: XCUIRemote.Button, _ times: Int = 1) {
+        for _ in 0..<times {
+            XCUIRemote.shared.press(button)
+            usleep(120_000)
+        }
+    }
+
+    /// The focus settles there, and stays.
+    private func assertFocus(_ start: String, _ why: String, line: UInt = #line) {
+        let end = Date().addingTimeInterval(6)
+        while Date() < end, !focused.hasPrefix(start) { usleep(200_000) }
+        usleep(700_000)
+        if !focused.hasPrefix(start) {
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "not-on-\(start)"
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        XCTAssertTrue(focused.hasPrefix(start), "\(why): the focus is on \(focused), not on \(start)", line: line)
+    }
+
+    /// Down the list, by the numbers in its names.
+    private func walk(to name: String, line: UInt = #line) {
+        let number = { (label: String) in Int(label.split(separator: " ").dropFirst().first?.prefix(3) ?? "") }
+        for _ in 0..<60 {
+            let now = focused
+            if now.hasPrefix(name) { return }
+            let steps = number(now).flatMap { from in number(name).map { $0 - from } } ?? 1
+            press(steps < 0 ? .up : .down, min(12, max(1, abs(steps) - 1)))
+            usleep(300_000)
+        }
+        XCTFail("no way to \(name), the focus is on \(focused)", line: line)
+    }
+
+    private func loadMore(after last: String, line: UInt = #line) {
+        walk(to: last, line: line)
+        press(.down)
+        assertFocus("Load More", "below the last row", line: line)
+        press(.select)
+    }
+
+    private func open(_ show: String, line: UInt = #line) {
+        walk(to: show, line: line)
+        press(.select)
+    }
+
+    override func setUpWithError() throws {
+        guard let port = ProcessInfo.processInfo.environment["OKP_FOCUS_PORT"] else {
+            throw XCTSkip("Run UITests/verify-focus.py")
+        }
+        continueAfterFailure = false
+        app.launchArguments = ["-OKPTestServer", "http://127.0.0.1:\(port)"]
+        app.launch()
+        XCTAssertTrue(button("Last Local").waitForExistence(timeout: 30))
+        // The app opens with the focus in its top row.
+        for way in [XCUIRemote.Button.down, .left, .left, .down, .down] where !focused.hasPrefix("Shows") {
+            press(way)
+            usleep(400_000)
+        }
+        assertFocus("Shows", "the library column")
+    }
+
+    private func enterShows() {
+        press(.select)
+        XCTAssertTrue(button("Show 001").waitForExistence(timeout: 10))
+        assertFocus("Shows", "a library is chosen beside its list")
+        press(.right)
+        assertFocus("Show 0", "in the list")
+    }
+
+    func testLoadMoreGoesOnAtTheNewRowsAndBackReturnsToTheFolder() {
+        enterShows()
+        loadMore(after: "Show 036")
+        assertFocus("Show 037", "the first new row")
+        loadMore(after: "Show 072")
+        assertFocus("Show 073", "the first new row")
+        open("Show 090")
+        assertFocus("Season 001", "the first row of the folder")
+        press(.menu)
+        assertFocus("Show 090", "Menu returns")
+        open("Show 091")
+        assertFocus("Season 001", "the first row of the folder")
+        press(.up)
+        assertFocus("Back", "above the list")
+        press(.select)
+        assertFocus("Show 091", "Back returns")
+    }
+
+    func testAnEmptyFolderHasTheFocusOnBack() {
+        enterShows()
+        open("Show 002")
+        XCTAssertTrue(app.staticTexts["No visible items here."].waitForExistence(timeout: 10))
+        assertFocus("Back", "nothing to choose")
+        press(.select)
+        assertFocus("Show 002", "Back returns")
+    }
+
+    func testAViewerWhoGoesElsewhereWhileAPageLoadsKeepsTheFocus() {
+        enterShows()
+        open("Show 003")
+        XCTAssertTrue(button("Back").waitForExistence(timeout: 2))
+        press(.left)
+        let chosen = focused
+        XCTAssertTrue(["Movies", "Shows"].contains { chosen.hasPrefix($0) }, "on \(chosen)")
+        XCTAssertFalse(button("Season 001").exists, "the page still loads")
+        XCTAssertTrue(button("Season 001").waitForExistence(timeout: 10))
+        assertFocus(chosen, "it opened after the viewer had left")
+
+        press(.menu)
+        assertFocus("Show 003", "Menu returns")
+        open("Show 004")
+        loadMore(after: "Season 036")
+        press(.up, 3)
+        let row = focused
+        XCTAssertTrue(row.hasPrefix("Season 03"), "on \(row)")
+        XCTAssertFalse(button("Season 037").exists, "the page still loads")
+        sleep(4)
+        assertFocus(row, "it came after the viewer had left")
+        walk(to: "Season 040")
+    }
+
+    func testLoadMoreThatFailsKeepsTheFocusAndCanBePressedAgain() {
+        enterShows()
+        open("Show 005")
+        loadMore(after: "Season 036")
+        let message = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Could not reach Jellyfin'")).firstMatch
+        XCTAssertTrue(message.waitForExistence(timeout: 20))
+        assertFocus("Load More", "it failed")
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "load-more-failed"
+        shot.lifetime = .keepAlways
+        add(shot)
+        press(.select)
+        assertFocus("Season 037", "the first new row")
+        XCTAssertFalse(message.exists)
+    }
+
+    func testAClosedVideoReturnsToItsRow() {
+        press(.up)
+        assertFocus("Movies", "the library column")
+        press(.select)
+        XCTAssertTrue(button("Last Local").waitForExistence(timeout: 10))
+        press(.right)
+        assertFocus("Last Local", "in the list")
+        press(.select)
+        // The server has no film to send. Only the way back counts here.
+        XCTAssertTrue(button("Back to Library").waitForExistence(timeout: 20), "the player covers the library")
+        press(.menu)
+        assertFocus("Last Local", "the video has closed")
+    }
+}

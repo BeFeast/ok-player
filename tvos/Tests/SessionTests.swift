@@ -126,6 +126,70 @@ final class SessionTests: XCTestCase {
         XCTAssertNil(session.returnFocusID, "scrolling later must not reclaim focus")
     }
 
+    @MainActor func testLoadMoreGoesOnAtTheFirstNewRow() async throws {
+        let song = TVItem(id: "song", title: "Song", kind: "Audio", folder: false, collection: nil)
+        var next: Int? = 36
+        let session = try await browsing { [self] _, offset in
+            switch offset {
+            case 0: return TVReply(entries: (0..<36).map(folder), nextOffset: 36)
+            // One that is there already, and one that cannot be chosen.
+            case 36: return TVReply(entries: [folder(35), song, folder(36), folder(37)], nextOffset: 40)
+            case 40: return TVReply(entries: [folder(36), song], nextOffset: next)
+            default: return TVReply(entries: [])
+            }
+        }
+        XCTAssertNil(session.returnFocusID, "a library is chosen beside its list")
+        await session.open([root], offset: 36)
+        XCTAssertEqual(session.returnFocusID, "36")
+        next = 44
+        await session.open([root], offset: 40)
+        XCTAssertNil(session.returnFocusID, "nothing new, and the button is still there")
+        await session.open([root], offset: 44)
+        XCTAssertNil(session.nextOffset)
+        XCTAssertEqual(session.returnFocusID, "37", "the last row, when the button has gone")
+    }
+
+    @MainActor func testLoadMoreThatFailsCanBeTriedAgain() async throws {
+        var offline = true
+        var shown: [Int?] = []
+        var session: TVSession!
+        session = try await browsing { [self] parent, offset in
+            guard parent == root.id else { return TVReply(entries: []) }
+            if offset == 0 { return TVReply(entries: [folder(1), album], nextOffset: 2) }
+            shown.append(session.nextOffset)
+            return offline ? TVReply(error: "Offline") : TVReply(entries: [folder(3)])
+        }
+        await session.open([root], offset: 2)
+        XCTAssertEqual(shown, [2], "the button stays while the page loads")
+        XCTAssertEqual(session.error, "Offline")
+        XCTAssertEqual(session.entries.count, 2)
+        XCTAssertEqual(session.nextOffset, 2)
+        XCTAssertNil(session.returnFocusID)
+        await session.open([root, album])
+        await session.open([root])
+        XCTAssertEqual(session.returnFocusID, album.id, "the list still counts as listed")
+        offline = false
+        await session.open([root], offset: 2)
+        XCTAssertNil(session.error)
+        XCTAssertEqual(session.returnFocusID, "3")
+    }
+
+    @MainActor func testAnOpenedFolderStartsAtItsFirstRowThatCanBeChosen() async throws {
+        let song = TVItem(id: "song", title: "Song", kind: "Audio", folder: false, collection: nil)
+        var reply = TVReply(entries: [song, folder(1), folder(2)])
+        let session = try await browsing { [self] parent, _ in
+            parent == root.id ? TVReply(entries: [album]) : reply
+        }
+        await session.open([root, album])
+        XCTAssertEqual(session.returnFocusID, "1")
+        for empty in [TVReply(entries: []), TVReply(entries: [song]), TVReply(error: "Offline")] {
+            await session.open([root])
+            reply = empty
+            await session.open([root, album])
+            XCTAssertNil(session.returnFocusID)
+        }
+    }
+
     @MainActor func testRefusalRestoresFocusBesideClosedFolder() async throws {
         let session = try await browsing { [self] parent, _ in
             parent == root.id ? TVReply(entries: [folder(1), album, folder(2)])

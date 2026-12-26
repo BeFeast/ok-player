@@ -59,6 +59,7 @@ final class TVSession {
     private(set) var path: [TVItem] = []
     private(set) var entries: [TVItem] = []
     private(set) var nextOffset: Int?
+    /// The row that the focus belongs on after a load, unless the viewer has moved it meanwhile.
     private(set) var returnFocusID: String?
     private struct FolderChoice {
         let id: String
@@ -286,13 +287,27 @@ final class TVSession {
            let index = entries.firstIndex(of: child) {
             choices[path.map(\.id)] = FolderChoice(id: child.id, index: index, pages: pages)
         }
+        let listed = entries.count
         guard await load(destination, offset: offset) else { return }
 
         // A refusal can land us several levels above the requested folder.
         let current = path.map(\.id)
         let choice = choices[current]
         choices = choices.filter { $0.key.count < current.count && current.starts(with: $0.key) }
-        guard let choice, loaded else { return }
+        guard loaded else { return }
+        let selectable = { [self] in entries.indices.filter { entries[$0].folder || entries[$0].video != nil } }
+        guard let choice else {
+            let rows = selectable()
+            var target: Int?
+            if offset > 0 {
+                // Without a new row the button keeps the focus, for as long as it is there.
+                target = rows.first { $0 >= listed } ?? (nextOffset == nil ? rows.last : nil)
+            } else if path.count > 1 {
+                target = rows.first // A library is chosen beside its list, and leaves the focus there.
+            }
+            returnFocusID = target.map { entries[$0].id }
+            return
+        }
 
         // Back reloads page one. Follow fresh cursors only as far as the old list.
         // A refused child already restored the parent's rows and error in goBack.
@@ -300,9 +315,9 @@ final class TVSession {
               !entries.contains(where: { $0.id == choice.id }) {
             guard await load(path, offset: next), path.map(\.id) == current else { return }
         }
-        let selectable = entries.indices.filter { entries[$0].folder || entries[$0].video != nil }
-        let target = selectable.first { entries[$0].id == choice.id }
-            ?? selectable.min { abs($0 - choice.index) < abs($1 - choice.index) }
+        let rows = selectable()
+        let target = rows.first { entries[$0].id == choice.id }
+            ?? rows.min { abs($0 - choice.index) < abs($1 - choice.index) }
         returnFocusID = target.map { entries[$0].id }
     }
 
@@ -321,8 +336,10 @@ final class TVSession {
         let current = begin("Loading \(parent.title)…")
         let music = root.collection?.lowercased() == "music"
         path = destination
-        if offset == 0 { entries = [] }
-        nextOffset = nil
+        if offset == 0 {
+            entries = []
+            nextOffset = nil // The rest of a list stays on offer while it loads, and holds the focus.
+        }
         loaded = false
         let reply = await send([
             "action": "children", "root": root.id, "parent": parent.id,
@@ -335,12 +352,16 @@ final class TVSession {
         guard current == epoch else { return false }
         returnPage = nil
         guard accept(reply, current) else {
-            guard let message = refused[folder] else { return true }
+            guard let message = refused[folder] else {
+                if offset > 0, user != nil { loaded = previous.loaded }
+                return true
+            }
             error = message
             return await goBack(to: previous, message: message)
         }
         guard let page = reply.entries else {
             error = "Jellyfin did not return the folder contents."
+            if offset > 0 { loaded = previous.loaded }
             return true
         }
         for item in page + [parent] { refused[TVClosedFolder(root: root.id, id: item.id)] = nil }

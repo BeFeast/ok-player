@@ -68,6 +68,11 @@ loopback and is not announced. `tvos/verify-remote.py` then acts as Jellyfin and
 phone. It makes an HEVC Main 10 or H.264 film and copies or encodes it with ffmpeg on
 demand, like the server. `UITests` turns the switch on with the Siri Remote's buttons.
 
+`tvos/UITests/verify-focus.py DEVICE` checks in a Simulator where the focus is after a page
+has loaded: Load More, an opened and an empty folder, the way back, a failed page and a
+viewer who goes elsewhere meanwhile. It starts its own server on loopback and takes about
+four minutes. CI does not run it, nor any other test of `tvos/`.
+
 ## Build
 
 Use Xcode with tvOS 17 or newer, XcodeGen, Python 3 and the workspace Rust
