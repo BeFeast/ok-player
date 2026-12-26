@@ -1,3 +1,6 @@
+//! The collector is a shell script of the release host, which is never Windows.
+#![cfg(unix)]
+
 use okp_test_fixtures::write_executable;
 use std::fs;
 use std::path::{Path, PathBuf};

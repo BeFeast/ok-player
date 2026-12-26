@@ -116,7 +116,12 @@ mod tests {
         let [profile, films, secret] = ["profile", "films", "secret"].map(|name| {
             let folder = root.path().join(name);
             std::fs::create_dir(&folder).unwrap();
-            folder.canonicalize().unwrap()
+            // Windows keeps a folder as it was chosen, the others by its real path.
+            if cfg!(windows) {
+                folder
+            } else {
+                folder.canonicalize().unwrap()
+            }
         });
         let profile = CString::new(profile.to_str().unwrap()).unwrap();
         let kept = |answer: &serde_json::Value| answer["folders"].as_array().map(Vec::len);

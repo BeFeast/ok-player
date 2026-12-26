@@ -3104,13 +3104,14 @@ fn web_cookie_debug_never_prints_the_value() {
 #[test]
 fn helium_cookie_spec_reads_its_chromium_user_data_dir() {
     let config = std::path::Path::new("/home/user/.config");
+    let helium = config.join("net.imput.helium");
     assert_eq!(
         expand_browser_spec("helium", Some(config)),
-        "chromium:/home/user/.config/net.imput.helium"
+        format!("chromium:{}", helium.display())
     );
     assert_eq!(
         expand_browser_spec("Helium:Profile 1", Some(config)),
-        "chromium:/home/user/.config/net.imput.helium/Profile 1"
+        format!("chromium:{}", helium.join("Profile 1").display())
     );
     assert_eq!(expand_browser_spec("firefox", Some(config)), "firefox");
     assert_eq!(expand_browser_spec("helium", None), "helium");
