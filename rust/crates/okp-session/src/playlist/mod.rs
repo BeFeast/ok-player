@@ -1196,8 +1196,13 @@ impl SessionPlaylist {
     /// [`Self::opened`], which keeps it for a file of the same folder.
     pub fn open(&mut self, sources: &[PlaylistItem], subtitles: Vec<PathBuf>) -> Opening {
         let classified = scan::classify(sources);
-        if matches!(classified, Classified::Resolved(_)) && self.is_opening() {
-            self.stop_reading();
+        // Subtitles alone open nothing over a remembered file that is looked for.
+        let adds = self.is_checking()
+            && matches!(classified, Classified::Resolved(scan::Resolution::Nothing));
+        if matches!(classified, Classified::Resolved(_)) && self.is_opening() && !adds {
+            self.leave_opening();
+            self.advance_due = false;
+            self.touch();
         }
         match classified {
             Classified::Resolved(scan::Resolution::Nothing) => Opening::Nothing,
@@ -1268,10 +1273,12 @@ impl SessionPlaylist {
     /// [`Background::NothingPlayable`] when the file is gone.
     ///
     /// Waits for the disk no longer than `patience`, so that one which is awake has answered by the
-    /// next [`Self::poll`]. The same file asked for again asks nothing anew.
+    /// next [`Self::poll`]. The same file asked for again is looked at once more: its share may be
+    /// mounted anew, and that one answers.
     pub fn open_remembered(&mut self, file: PathBuf, patience: Duration) {
         let sources = vec![PlaylistItem::Local(file.clone())];
         if let Some(ActiveJob {
+            id,
             kind:
                 JobKind::Resolve {
                     sources: asked,
@@ -1284,9 +1291,11 @@ impl SessionPlaylist {
         {
             // The new choice, as in `open`, and the viewer is told again why nothing opens.
             check.told = false;
+            let job = *id;
             if std::mem::take(&mut self.guest_open) {
                 queued.clear();
             }
+            self.ask_disk(job, file, patience);
             return;
         }
         self.leave_opening();
@@ -1310,9 +1319,20 @@ impl SessionPlaylist {
         });
         self.touch();
         self.checks.retain(|_| false); // what was asked before is not wanted any more
+        self.ask_disk(job, file, patience);
+    }
+
+    fn ask_disk(&self, job: u64, file: PathBuf, patience: Duration) {
         let about = (Arc::clone(&self.fs), job, file.clone());
         self.checks.ask([(job.to_string(), Some(file), about)]);
         self.checks.settle(patience);
+    }
+
+    /// Whether a read under way can still add rows to this queue. A remembered file that is looked
+    /// for adds none: it opens a queue of its own.
+    #[must_use]
+    pub fn may_gain_rows(&self) -> bool {
+        self.listing.is_some() || self.is_reading() && !self.is_checking()
     }
 
     /// Whether the disk has not said for `limit` if the remembered file is there. True once for
@@ -1610,7 +1630,7 @@ impl SessionPlaylist {
                         .as_ref()
                         .is_some_and(|active| matches!(active.kind, JobKind::Resolve { .. }))
                 {
-                    self.supersede();
+                    self.leave_opening();
                 }
                 if open.automatic {
                     self.list.commit_auto_advance(index);

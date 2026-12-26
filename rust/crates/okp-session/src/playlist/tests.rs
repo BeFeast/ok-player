@@ -1102,8 +1102,16 @@ fn a_remembered_file_opens_when_its_disk_answers_and_the_queue_stays_until_then(
         steps,
         "/nas/a.mkv"
     )));
-    assert_eq!(on.asked.load(Ordering::SeqCst), 1);
     assert_eq!(on.playlist.looks_for(), None);
+    // It was asked for again, so it is looked at again: the share may be another one by now.
+    let deadline = Instant::now() + crate::WAIT_LIMIT;
+    while on.asked.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "only the old share was asked");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    on.disk.send(Some(true)).unwrap();
+    on.playlist.checks.settle(crate::WAIT_LIMIT);
+    assert_eq!(on.playlist.poll(None), [], "it opens once");
 
     // One that is awake has answered when the open returns.
     let mut on = remembering();
@@ -1169,6 +1177,37 @@ fn whatever_is_chosen_after_a_remembered_file_wins() {
     assert_eq!(steps, []);
     let (_, steps) = late(&|playlist| playlist.open_remembered("/nas/b.mkv".into(), NO_WAIT));
     assert!(opens(&steps, "/nas/b.mkv"));
+}
+
+/// `/m/1.mkv` plays, its folder is being listed, and `/nas/a.mkv` is looked for meanwhile.
+#[test]
+fn the_folder_of_what_plays_is_listed_to_its_end_whatever_is_chosen_meanwhile() {
+    let mut on = remembering();
+    let both = [local("/m/1.mkv"), local("/m/0.mkv")];
+    on.playlist.queue(
+        vec![both[1].clone()],
+        QueueInsertMode::Append,
+        Some(&both[0]),
+    );
+    on.playlist.open_remembered("/nas/a.mkv".into(), NO_WAIT);
+    assert!(on.playlist.may_gain_rows());
+    // Subtitles open nothing, so the film still comes.
+    let subtitles = [local("/m/1.srt")];
+    assert!(matches!(
+        on.playlist.open(&subtitles, Vec::new()),
+        Opening::Nothing
+    ));
+    assert!(on.playlist.looks_for().is_some());
+    // A row of Up Next is the later choice.
+    let step = on.playlist.jump(1).unwrap();
+    on.playlist.opened(step, OpenOutcome::Opened);
+    assert!(on.playlist.looks_for().is_none() && on.playlist.is_reading());
+    drop(on.folders);
+    settle(&mut on.playlist);
+    assert!(on.playlist.list().items().contains(&local("/m/2.mkv")));
+
+    on.playlist.open_remembered("/nas/a.mkv".into(), NO_WAIT);
+    assert!(on.playlist.is_reading() && !on.playlist.may_gain_rows());
 }
 
 #[test]

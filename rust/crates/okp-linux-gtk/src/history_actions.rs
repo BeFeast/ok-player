@@ -376,7 +376,7 @@ pub(crate) fn reconcile_player_after_trash(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1157,7 +1157,7 @@ mod tests {
     }
 
     /// Says whether a file is there when the test sends it.
-    struct SilentDisk(Mutex<mpsc::Receiver<Option<bool>>>);
+    pub(crate) struct SilentDisk(pub(crate) Mutex<mpsc::Receiver<Option<bool>>>);
 
     impl okp_session::playlist::FolderReader for SilentDisk {
         fn read_dir(&self, _: &Path) -> std::io::Result<Box<dyn Iterator<Item = PathBuf> + '_>> {
@@ -1275,6 +1275,13 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
             crate::playlist_ops::settle_playlist(&state);
             assert_eq!(playing(&state), plays, "{what}");
+            if what == "its row removed" {
+                let state = state.borrow();
+                assert!(
+                    state.playlist.for_next_start().is_some(),
+                    "it held no such row"
+                );
+            }
         }
     }
 

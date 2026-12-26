@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -348,6 +348,8 @@ struct PosterJob {
 
 /// How long a decoder may take for one frame. A drive that wakes up needs some seconds.
 const DECODER_LIMIT: Duration = Duration::from_secs(30);
+/// A file whose decoder took longer is tried again after this.
+const LATE_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// A decoder that is not gone this long after it was killed hangs in a question to its disk.
 const KILL_LIMIT: Duration = Duration::from_secs(2);
 /// So many posters are made at a time, each from another volume: one that hangs leaves the others
@@ -466,6 +468,8 @@ struct PosterQueue {
     /// loop). It is in-memory only, so a genuinely transient failure still retries next launch,
     /// while a durable black-film verdict is remembered by the on-disk sentinel across launches.
     done: HashSet<String>,
+    /// When a decoder took too long for these. Their disk may be back later.
+    late: HashMap<String, Instant>,
     in_flight: HashSet<String>,
     /// A poster is being made from these, or a decoder hangs there. Nothing else is, until then.
     busy: HashSet<Volume>,
@@ -599,7 +603,11 @@ impl PosterShelf {
             }
             state.busy.remove(&job.volume);
             if !cancel.is_superseded() {
-                state.done.insert(key);
+                if cancel.late.load(Ordering::Acquire) {
+                    state.late.insert(key, Instant::now());
+                } else {
+                    state.done.insert(key);
+                }
                 // Welcome and History rebuild to show it.
                 POSTERS_FINISHED.fetch_add(1, Ordering::Release);
             }
@@ -791,6 +799,10 @@ impl PosterShelf {
             || !permit.holds()
             || state.active.contains(&key)
             || state.done.contains(&key)
+            || state
+                .late
+                .get(&key)
+                .is_some_and(|late| late.elapsed() < LATE_AGAIN)
         {
             return;
         }
@@ -1803,6 +1815,31 @@ mod tests {
         assert_eq!(posters.recv_timeout(PATIENCE), Ok(behind));
         list(&shelf, &[&silent]);
         assert_eq!(posters.recv_timeout(PATIENCE), Ok(silent), "tried again");
+    }
+
+    #[test]
+    fn a_film_whose_disk_was_too_slow_gets_its_poster_later() {
+        let dir = unique_dir("late");
+        let film = film_on(&dir, "nas", "1.mkv");
+        let (made, posters) = mpsc::channel();
+        let shelf = PosterShelf::on_volumes(dir.clone(), volume_by_folder, move |job, cancel| {
+            cancel.late.store(true, Ordering::Release);
+            let _ = made.send(job.media_path.clone());
+        });
+        list(&shelf, &[&film]);
+        assert_eq!(posters.recv_timeout(PATIENCE), Ok(film.clone()));
+        let deadline = Instant::now() + PATIENCE;
+        while shelf.shared.state().late.is_empty() {
+            assert!(Instant::now() < deadline, "it is taken for done");
+            thread::sleep(Duration::from_millis(2));
+        }
+        list(&shelf, &[&film]);
+        assert!(posters.recv_timeout(Duration::from_millis(50)).is_err());
+        for late in shelf.shared.state().late.values_mut() {
+            *late = late.checked_sub(LATE_AGAIN).unwrap();
+        }
+        list(&shelf, &[&film]);
+        assert_eq!(posters.recv_timeout(PATIENCE), Ok(film));
     }
 
     #[test]

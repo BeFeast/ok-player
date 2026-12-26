@@ -3642,3 +3642,65 @@ fn an_album_that_comes_late_leaves_the_viewer_on_the_page_they_went_to() {
         }
     });
 }
+
+/// #1663: the click came before the queue of the last start, and the film may be gone.
+#[test]
+fn a_film_that_is_looked_for_does_not_cost_the_saved_queue() {
+    use crate::history_actions::tests::SilentDisk;
+    use crate::history_view::open_history_source;
+
+    for there in [false, true] {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        let (disk, answers) = std::sync::mpsc::channel();
+        let reader = SilentDisk(std::sync::Mutex::new(answers));
+        let reader = std::sync::Arc::new(reader);
+        run.state.borrow_mut().playlist =
+            SessionPlaylist::with_reader(std::sync::Arc::new(|| {}), reader);
+        open_history_source(&run.state, folder.item(4));
+        let deadline = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < deadline {
+            run.poll();
+            assert!(!has_loaded_media(&run.state));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(folder.document().exists(), "a crash now");
+        disk.send(Some(there)).unwrap();
+        run.until("something loads", |run| {
+            crate::playlist_ops::poll_playlist(&run.state);
+            has_loaded_media(&run.state)
+        });
+        let plays = folder.item(if there { 4 } else { 1 });
+        assert_eq!(current_history_source(&run.state.borrow()), Some(plays));
+        assert_eq!(run.items().len(), if there { 1 } else { 3 });
+        assert!(!folder.document().exists());
+        run.stop();
+    }
+}
+
+/// #1663: the viewer plays the page that waits while the film they chose before is looked for.
+#[test]
+fn play_of_the_page_that_waits_wins_over_a_film_chosen_before_it() {
+    use crate::history_actions::tests::SilentDisk;
+
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    let (_disk, answers) = std::sync::mpsc::channel();
+    let reader = std::sync::Arc::new(SilentDisk(std::sync::Mutex::new(answers)));
+    {
+        let mut state = run.state.borrow_mut();
+        let list = state.playlist.list().clone();
+        state.playlist = SessionPlaylist::with_reader(std::sync::Arc::new(|| {}), reader);
+        state.playlist.followed_open(
+            list.current().unwrap().clone(),
+            okp_session::playlist::OpenOutcome::Opened,
+        );
+    }
+    crate::history_view::open_history_source(&run.state, folder.item(4));
+    assert!(run.state.borrow().playlist.looks_for().is_some());
+    crate::queue_resume::play_page(&run.state, None);
+    assert!(run.state.borrow().playlist.looks_for().is_none());
+}
