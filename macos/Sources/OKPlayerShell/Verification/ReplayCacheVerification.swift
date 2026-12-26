@@ -27,6 +27,11 @@ extension VerifyRun {
             }
             return nil
         }
+        func hasCompletedReplay(bytes: UInt64) -> Bool {
+            guard let view = queryReplayCache() else { return false }
+            return view.entryCount == 1 && view.usedBytes == bytes && view.stagedBytes == 0
+                && (view.activeSourceState == .cachedReady || view.activeSourceState == .playingCached)
+        }
         // Replays are saved through yt-dlp, as on Linux; the loopback fake fetches the clip.
         func useFakeYtDlp() throws {
             guard let ytDlp = options.ytDlpExecutable else {
@@ -257,6 +262,14 @@ extension VerifyRun {
                 failures.append("integration_replay_cache:plain_reopen_plays_copy")
             }
 
+            if options.control == "replay_cache_cleared_before_reopen" {
+                // The intentional miss starts a new save. Restore the cached hit that the
+                // History and eviction checks need before closing or opening another clip.
+                try await wait("clip-a cached again after the negative control", timeout: 10) {
+                    hasCompletedReplay(bytes: clipSize)
+                }
+            }
+
             // Close and reopen clip-a from the History page: must play from the local replay
             // cache with ZERO new HTTP fetches.
             _ = app.client?.dispatch(.close)
@@ -303,21 +316,26 @@ extension VerifyRun {
             }
             let statsBeforeEvict = try await fetchStats()
             let clipSize = statsBeforeEvict.clipSize
-            let tinyBudget = clipSize + max(1, clipSize / 2)
             let clipAHitsBeforeEvict = statsBeforeEvict.counts["clip-a.mp4"] ?? 0
 
-            // 1. Open clip-b -> releases clip-a pin, downloads clip-b, evicts clip-a under tiny budget.
+            // 1. Wait for clip-a's last reader. A pin at download admission would
+            // reserve clip-a's bytes and give clip-b only half the space it needs.
+            _ = app.client?.dispatch(.close)
+            try await wait("clip-a closed and unpinned before eviction", timeout: 5) {
+                self.snapshot.source == nil && queryReplayCache()?.pinnedCount == 0
+            }
             let clipB = endpoint("clip-b.mp4")
+            let clipBSource = MediaSource(kind: .url, location: clipB)
             let beforeBSwaps = swaps
+            let deadline = ProcessInfo.processInfo.systemUptime + 12
             app.openURL(clipB)
-            try await wait("clip-b playing and evicting clip-a", timeout: 12) {
-                guard self.snapshot.status == .playing,
-                      self.snapshot.source == MediaSource(kind: .url, location: clipB),
-                      self.swaps > beforeBSwaps,
-                      let view = queryReplayCache() else { return false }
-                return view.activeSourceState == .cachedReady
-                    && view.entryCount == 1
-                    && view.usedBytes <= tinyBudget
+            try await wait("clip-b playing", timeout: deadline - ProcessInfo.processInfo.systemUptime) {
+                self.snapshot.status == .playing
+                    && self.snapshot.source == clipBSource
+                    && self.swaps > beforeBSwaps
+            }
+            try await wait("clip-b cached and clip-a evicted", timeout: deadline - ProcessInfo.processInfo.systemUptime) {
+                self.snapshot.source == clipBSource && hasCompletedReplay(bytes: clipSize)
             }
 
             // 2. Reopen evicted clip-a from History -> cache miss falls back cleanly to streaming

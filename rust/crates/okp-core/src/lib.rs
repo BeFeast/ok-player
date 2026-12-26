@@ -38,6 +38,7 @@ pub mod jump_ahead;
 pub mod karaoke;
 pub mod key_layout;
 pub mod key_press;
+pub mod last_choice;
 pub mod launch_args;
 pub mod library_navigation;
 pub mod linux_renderer;

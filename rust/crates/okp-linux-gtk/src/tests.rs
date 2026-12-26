@@ -5492,7 +5492,8 @@ fn complete_held_launch_request(
         let LaunchRequest::Args(launch_args) = request else {
             panic!("the held request is a command line");
         };
-        apply_launch_args(state, &launch_args);
+        // As the launch queue does: it is no choice made in the window.
+        crate::playlist_ops::opens_late(state, || apply_launch_args(state, &launch_args));
     }
     finish_launch_request(delivery, state, ticket);
 }

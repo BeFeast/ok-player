@@ -45,6 +45,10 @@ TRANSPORT_CONTROLS = {
     "osc-status": ("copy_details_disabled", {"osc_status:copy_details"}),
     "osc-seek-and-ab": ("ab_loop_disabled", {"osc_seek_and_ab:ab_loop"}),
 }
+# The player closes a clip at its end, and nothing is being played or saved from then on. A clip
+# that ends before a wait does would shorten its limit: the waits of the replay cache, of up to
+# 12 seconds, come one after another while it plays (#1538).
+REPLAY_CLIP_SECONDS = {"integration-replay-cache": 60, "settings-integration": 6}
 TRACK_CONTROLS = {
     "audio-switcher": "track_pin_disabled",
     "subtitle-switcher": "track_pin_disabled",
@@ -520,7 +524,7 @@ def fixture(ffmpeg, temporary, spec, receipt):
         receipt["fixture"][video.name] = digest(video)
     elif video.name == "replay-cache.mp4":
         command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "color=c=0x1e3a5f:s=320x180:r=12:d=6",
+                "-f", "lavfi", "-i", f"color=c=0x1e3a5f:s=320x180:r=12:d={REPLAY_CLIP_SECONDS[spec['id']]}",
                 "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
                 "-threads", "1", "-map_metadata", "-1", "-fflags", "+bitexact",
                 "-flags", "+bitexact", "-movflags", "+faststart", str(video))
@@ -2262,7 +2266,7 @@ else:
 
 
 @contextmanager
-def replay_cache_fixture(video, folder):
+def replay_cache_fixture(video, folder, seconds):
     body = video.read_bytes()
     counts = {}
     counts_lock = Lock()
@@ -2330,7 +2334,7 @@ import json, os, sys, urllib.request
 args = sys.argv[1:]
 url = args[-1]
 if "--dump-single-json" in args:
-    print(json.dumps({"_type": "video", "title": "Loopback Replay Fixture", "duration": 6,
+    print(json.dumps({"_type": "video", "title": "Loopback Replay Fixture", "duration": CLIP_SECONDS,
                       "is_live": False, "url": url}))
     raise SystemExit(0)
 staging = args[args.index("--paths") + 1]
@@ -2340,7 +2344,7 @@ with urllib.request.urlopen(url, timeout=20) as response, open(out, "wb") as han
     handle.write(body)
 print("OKP-PROGRESS\\t%d\\t%d\\t%d" % (len(body), len(body), len(body)), flush=True)
 print("OKP-OUTPUT\\t" + json.dumps(out), flush=True)
-""",
+""".replace("CLIP_SECONDS", str(seconds)),
             encoding="utf-8",
         )
         yt_dlp_path.chmod(0o755)
@@ -2576,7 +2580,7 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                                            "karaoke-live-progress", "karaoke-history"}
                       else open_url_fixture(video, folder, scenario.stem == "open-youtube") if is_open_url
                       else save_video_fixture(video, folder) if is_save_video
-                      else replay_cache_fixture(video, folder) if is_replay_cache
+                      else replay_cache_fixture(video, folder, REPLAY_CLIP_SECONDS[scenario.stem]) if is_replay_cache
                       else http_fixture(video, scenario.stem in {"osc-status", "queue-single", "queue-modes-m3u",
                                                                  "chapter-thumbnails", "osc-seek-and-ab",
                                                                  "capture-export-clip"}))

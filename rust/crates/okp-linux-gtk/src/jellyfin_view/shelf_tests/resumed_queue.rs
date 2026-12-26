@@ -2360,26 +2360,27 @@ fn a_film_that_the_server_answers_late_replaces_nothing_that_was_opened_since() 
             player.play_album(); // the client plays only what it has listed
 
             server.host.slow.store(true, Ordering::SeqCst);
-            let links = player.state.borrow().window_open_serial;
+            let link = player.a_link();
             player.library.play_home_movie(FILM.to_owned(), 0.0);
-            // A link clicked before it gives way.
-            assert_ne!(player.state.borrow().window_open_serial, links);
+            assert!(player.has_chosen_since(link), "it gives way");
             let file = player.open_local("other.mkv");
             server.host.slow.store(false, Ordering::SeqCst);
             player.settle();
             let current = current_history_source(&player.state.borrow());
             assert_eq!(current, Some(PlaylistItem::Local(file)));
 
-            // A song asked for before the film is no later choice.
-            let albums = player.library.albums_opened.get();
+            // A song asked for before the film is no later choice, and does not play first.
+            let under_it = || {
+                let state = player.state.borrow();
+                let parked = state.lanes.parked();
+                parked.and_then(|parked| parked.queue.list().current().cloned())
+            };
+            let before = under_it();
             play_songs(&player);
             player.library.play_home_movie(FILM.to_owned(), 0.0);
             player.settle();
             assert_eq!(opened(&player), (FILM.to_owned(), player.stream()));
-            assert!(
-                player.library.albums_opened.get() > albums,
-                "the song played"
-            );
+            assert_eq!(under_it(), before);
 
             // One asked for after the film is, also when the film has several editions, which are
             // asked for behind it.
@@ -2631,7 +2632,9 @@ fn a_late_album_replaces_nothing_that_was_opened_since_and_wins_over_what_was_op
             ));
         };
         let another_program = || {
-            crate::playlist_ops::while_applying_launch(&player.state, || {
+            let launch = player.state.borrow_mut().last_choice.arrives();
+            crate::playlist_ops::counts_as_choice(&player.state, launch);
+            crate::playlist_ops::opens_late(&player.state, || {
                 crate::playlist_ops::load_media_path(&player.state, film.clone());
             });
         };
@@ -2708,18 +2711,26 @@ fn a_link_gives_way_only_to_what_was_asked_for_after_it() {
                 vec![films.clone()]
             ));
         };
-        let asks: [&dyn Fn(); 3] = [&film, &songs, &files];
-        for ask in asks {
-            // What a link compares when it has been checked.
-            let seen = || player.state.borrow().window_open_serial;
-            let (before, open) = (seen(), current_history_source(&player.state.borrow()));
+        let back = || player.return_to_film();
+        let asks: [&dyn Fn(); 4] = [&film, &songs, &back, &files];
+        for (which, ask) in asks.into_iter().enumerate() {
+            let (before, open) = (
+                player.a_link(),
+                current_history_source(&player.state.borrow()),
+            );
             ask();
-            let after = seen();
-            assert_ne!(after, before, "a link from before it");
+            let after = player.a_link();
+            assert!(
+                player.has_chosen_since(before),
+                "{which}: a link from before it"
+            );
             player.settle();
             settle_playlist(&player.state);
             assert_ne!(current_history_source(&player.state.borrow()), open);
-            assert_eq!(seen(), after, "a link from after it");
+            assert!(
+                !player.has_chosen_since(after),
+                "{which}: a link from after it"
+            );
         }
     });
 }
@@ -2802,12 +2813,12 @@ fn an_album_whose_songs_are_read_first_is_chosen_at_the_click() {
             assert!(player.plays(&file), "{read_first}");
             player.play_album();
         }
-        let links = player.state.borrow().window_open_serial;
+        let link = player.a_link();
         play_the_card();
-        let since = player.state.borrow().window_open_serial;
-        assert_ne!(since, links, "a link from before the click gives way");
+        assert!(player.has_chosen_since(link), "one from before the click");
+        let link = player.a_link();
         player.settle();
-        assert_eq!(player.state.borrow().window_open_serial, since);
+        assert!(!player.has_chosen_since(link), "one from after it");
         play_the_card();
         assert!(crate::load_selected_local_paths(
             &player.state,
@@ -2853,7 +2864,14 @@ fn a_film_that_is_asked_for_again_after_a_folder_comes_back() {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_waiting_title_gives_way_to_what_was_chosen_after_it() {
     on_gtk_thread(|| {
-        for later in ["nothing", "an album", "a film"] {
+        for (earlier, later) in [
+            ("nothing", "nothing"),
+            ("nothing", "an album"),
+            ("nothing", "a film"),
+            ("an album", "nothing"),
+            ("a film", "nothing"),
+            ("a folder", "nothing"),
+        ] {
             let server = two_films_and_an_album();
             let folder = tempfile::tempdir().unwrap();
             let player = Player::plain_start(folder.path());
@@ -2875,17 +2893,21 @@ fn a_waiting_title_gives_way_to_what_was_chosen_after_it() {
             crate::queue_resume::wait_for_account(&player.state, rows[0].clone(), 50.0);
             player.settle();
             server.host.away.store(false, Ordering::SeqCst);
-            crate::playlist_ops::jump_playlist_index(&player.state, 1);
-            match later {
+            let ask = |what: &str| match what {
                 "an album" => {
                     let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
                     let library = &player.library;
                     library.read_and_play_album(root, album, 0, false, false, |_| {});
                 }
                 "a film" => player.library.play_home_movie(FILM.to_owned(), 0.0),
+                "a folder" => player.open_a_folder(),
                 _ => {}
-            }
+            };
+            ask(earlier);
+            crate::playlist_ops::jump_playlist_index(&player.state, 1);
+            ask(later);
             player.settle();
+            settle_playlist(&player.state);
             let open = player.stream();
             if later == "an album" {
                 assert!(open.ends_with("/Music.audio"), "{open}");
@@ -2896,6 +2918,620 @@ fn a_waiting_title_gives_way_to_what_was_chosen_after_it() {
                     Some(expected)
                 );
             }
+        }
+    });
+}
+
+impl Player {
+    /// A link that is followed now. It is checked for a while, and opens if nothing was chosen
+    /// since.
+    fn a_link(&self) -> Choice {
+        self.state.borrow_mut().last_choice.arrives()
+    }
+
+    fn has_chosen_since(&self, link: Choice) -> bool {
+        self.state.borrow().last_choice.has_later_than(link)
+    }
+
+    /// It has to be read first, and opens at a later look of the window.
+    fn open_a_folder(&self) {
+        let films = self.folder.join("a-folder");
+        fs::create_dir_all(&films).unwrap();
+        fs::write(films.join("film.mkv"), b"media").unwrap();
+        assert!(crate::load_selected_local_paths(&self.state, vec![films]));
+    }
+}
+
+/// #1664: Play on its card, a click in History or on Home, and a link.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_video_of_the_last_start_wins_over_a_folder_that_is_still_being_read() {
+    on_gtk_thread(|| {
+        for on_its_card in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            let page = PlaylistItem::Url("https://www.youtube.com/watch?v=vidWaits001".to_owned());
+            {
+                let mut state = player.state.borrow_mut();
+                let list = Playlist::from_items(vec![page.clone()], Some(&page), false);
+                state.playlist = SessionPlaylist::from(list);
+                state.queue_resume.wait(page.clone(), 1.0);
+            }
+            crate::queue_resume::wait_for_play(&player.state, page.clone(), 1.0);
+            player.open_a_folder();
+            if on_its_card {
+                crate::playback::toggle_play_pause(&player.state);
+            } else {
+                crate::playlist_ops::load_media_url(&player.state, address_of(&page));
+            }
+            settle_playlist(&player.state);
+            let open = current_history_source(&player.state.borrow());
+            assert_eq!(open, Some(page), "on its card: {on_its_card}");
+        }
+    });
+}
+
+fn address_of(item: &PlaylistItem) -> String {
+    match item {
+        PlaylistItem::Url(url) => url.clone(),
+        PlaylistItem::Local(path) => panic!("no address: {}", path.display()),
+    }
+}
+
+/// #1664: the album brings a queue of its own, so what was added while it was asked for goes
+/// behind it. When it does not open, it goes where it would have gone at once.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_added_while_another_one_is_on_its_way_is_not_lost() {
+    on_gtk_thread(|| {
+        for opens in [true, false] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album(); // the client has listed it
+            let song = player.play_song("song.wav");
+            let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+            let library = &player.library;
+            library.read_and_play_album(root, album, 0, false, false, |_| {});
+            let added = PlaylistItem::Local(folder.path().join("added.wav"));
+            fs::write(folder.path().join("added.wav"), b"media").unwrap();
+            library.append_album(vec![added.clone()]);
+            if !opens {
+                player.open_local("film.mkv"); // the later choice
+            }
+            player.settle();
+            let state = player.state.borrow();
+            let queue = if opens {
+                state.playlist.list()
+            } else {
+                state.lanes.parked().unwrap().queue.list()
+            };
+            let items = queue.items();
+            assert_eq!(items.last(), Some(&added), "opens: {opens}");
+            assert_eq!(items.len(), 2, "{items:?}");
+            if opens {
+                assert!(address_of(&items[0]).ends_with("/Music.audio"));
+            } else {
+                assert_eq!(items[0], PlaylistItem::Local(song));
+            }
+        }
+    });
+}
+
+/// #1664: the page that says so is not on screen when the click was on Home or in Music.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_expired_sign_in_is_told_to_whoever_asked_for_a_film_or_an_album() {
+    on_gtk_thread(|| {
+        for film in [true, false] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album();
+            server.host.expired.store(true, Ordering::SeqCst);
+            if film {
+                player.library.play_home_movie(FILM.to_owned(), 0.0);
+            } else {
+                let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+                let library = &player.library;
+                library.read_and_play_album(root, album, 0, false, false, |_| {});
+            }
+            player.settle();
+            let message = "Your Jellyfin sign-in has expired. Sign in again.";
+            assert_eq!(player.told(message), 1, "film: {film}: {:?}", player.toasts);
+        }
+    });
+}
+
+impl Player {
+    /// Play of the album of the library, whose songs are read first.
+    fn ask_for_the_album(&self) {
+        let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+        self.library
+            .read_and_play_album(root, album, 0, false, false, |_| {});
+    }
+
+    /// "Up Next" on an album of the disk.
+    fn add_local_album(&self, name: &str) -> PlaylistItem {
+        let song = self.folder.join(name);
+        fs::write(&song, wav(5)).unwrap();
+        let song = PlaylistItem::Local(song);
+        self.library.append_album(vec![song.clone()]);
+        song
+    }
+
+    fn up_next(&self) -> Vec<PlaylistItem> {
+        self.state.borrow().playlist.list().items().to_vec()
+    }
+
+    /// Close Media, or Stop of the desktop.
+    fn close_media(&self) -> bool {
+        let toast = self.library.status_toast.borrow().clone().unwrap();
+        crate::playback::close_current_media(&self.state, &toast)
+    }
+
+    /// A film that is over, and behind it a title of the last start that waits for its server.
+    fn before_a_waiting_title(server: &Server, folder: &Path) -> Self {
+        let player = Self::plain_start(folder);
+        player.sign_in(server);
+        let first = folder.join("first.wav");
+        fs::write(&first, wav(5)).unwrap();
+        let reference = okp_core::queue_resume::JellyfinRef {
+            profile: player.library.playlist_profile.borrow().clone().unwrap(),
+            item: OTHER.parse().unwrap(),
+            edition: "edit1".to_owned(),
+        };
+        let rows = vec![
+            PlaylistItem::Local(first.clone()),
+            PlaylistItem::Url(reference.unavailable_row()),
+        ];
+        let list = Playlist::from_items(rows.clone(), Some(&rows[0]), false);
+        player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+        assert!(crate::playlist_ops::jump_playlist_index(&player.state, 0));
+        assert!(player.plays(&first));
+        assert_eq!(player.up_next(), rows);
+        player
+    }
+}
+
+/// #1664: Up Next of a public queue names nothing that a private session added.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_added_in_a_private_session_does_not_follow_an_album_chosen_after_it() {
+    on_gtk_thread(|| {
+        for something_plays in [true, false] {
+            let server = two_films_and_an_album();
+            two_songs(&server);
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album(); // the client has listed it
+            player.close_media();
+            player.set_private(true);
+            if something_plays {
+                player.play_song("private.wav");
+            }
+            player.ask_for_a_song(OTHER_SONG, true);
+            // The answers are taken by the main loop, which has not run since.
+            crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+            player.ask_for_a_song(SONG, false);
+            player.settle();
+            assert!(player.stream().ends_with("/Music.audio"));
+            assert_eq!(player.up_next().len(), 1, "plays: {something_plays}");
+            assert!(!player.state.borrow().playlist.is_private());
+        }
+    });
+}
+
+/// #1664: it is in Up Next at the click, and the viewer is told so.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_goes_into_up_next_at_once_whatever_the_server_still_owes() {
+    on_gtk_thread(|| {
+        let added = "Added album to Up Next";
+        for given_up in [true, false] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album();
+            let mut front = PlaylistItem::Local(player.play_song("first.wav"));
+            player.ask_for_the_album();
+            if given_up {
+                front = PlaylistItem::Local(player.play_song("second.wav"));
+            }
+            let album = player.add_local_album("added.wav");
+            assert_eq!(player.up_next(), [front.clone(), album.clone()]);
+            assert_eq!(player.told(added), 1, "given up: {given_up}");
+            if !given_up {
+                // Another queue, which holds only what it brings.
+                front = PlaylistItem::Local(player.play_song("third.wav"));
+            }
+            player.settle();
+            let expected = if given_up {
+                vec![front, album]
+            } else {
+                vec![front]
+            };
+            assert_eq!(player.up_next(), expected, "given up: {given_up}");
+            assert_eq!(player.told(added), 1, "given up: {given_up}");
+        }
+    });
+}
+
+/// #1664: the reason stays on screen, and nothing that was added covers it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn why_an_album_did_not_open_is_the_last_word() {
+    on_gtk_thread(|| {
+        for why in ["expired", "away", "adult content"] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.library.set_show_adult(true);
+            player.settle();
+            player.play_album();
+            player.close_media();
+            match why {
+                "expired" => server.host.expired.store(true, Ordering::SeqCst),
+                "away" => server.host.away.store(true, Ordering::SeqCst),
+                _ => {}
+            }
+            player.ask_for_the_album();
+            player.add_local_album("added.wav");
+            // Nothing plays, so it can only go behind the album.
+            assert_eq!(player.told("Added album to Up Next"), 1, "{why}");
+            if why == "adult content" {
+                player.library.set_show_adult(false);
+            }
+            player.settle();
+            let last = player.toasts.borrow().last().cloned().unwrap();
+            assert!(!last.starts_with("Added album"), "{why}: {last}");
+            assert!(!last.starts_with("Play a song"), "{why}: {last}");
+            assert_eq!(player.up_next(), [], "{why}");
+        }
+    });
+}
+
+/// #1664: the end of what plays, which may also wait for a folder that then gives way.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_waiting_title_that_was_chosen_last_outlives_the_end_of_what_plays() {
+    on_gtk_thread(|| {
+        for a_folder_first in [true, false] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::before_a_waiting_title(&server, folder.path());
+            if a_folder_first {
+                player.open_a_folder();
+                player.state.borrow_mut().playlist.end_of_file();
+                crate::playlist_ops::jump_playlist_index(&player.state, 1);
+            } else {
+                crate::playlist_ops::jump_playlist_index(&player.state, 1);
+                player.state.borrow_mut().playlist.end_of_file();
+            }
+            crate::playlist_ops::poll_playlist(&player.state);
+            let state = player.state.borrow();
+            assert!(state.current_file.is_none(), "the file is over");
+            assert_eq!(state.playlist.list().len(), 2);
+            drop(state);
+            player.settle();
+            settle_playlist(&player.state);
+            let open = player.library.playing_item(&player.stream());
+            assert_eq!(open.as_deref(), Some(OTHER), "{a_folder_first}");
+
+            // Over as well, it is not waited for any more.
+            player.state.borrow_mut().playlist.end_of_file();
+            crate::playlist_ops::poll_playlist(&player.state);
+            assert_eq!(player.up_next(), []);
+        }
+    });
+}
+
+/// #1664: Close is the later choice, and says so.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn close_gives_up_what_the_library_still_owes() {
+    on_gtk_thread(|| {
+        for what in ["a film", "an album", "a film under a song", "a title"] {
+            for plays in [true, false] {
+                if !plays && what == "a film under a song" {
+                    continue; // the song is what plays
+                }
+                let server = two_films_and_an_album();
+                let folder = tempfile::tempdir().unwrap();
+                let player = if what == "a title" {
+                    Player::before_a_waiting_title(&server, folder.path())
+                } else {
+                    let player = Player::plain_start(folder.path());
+                    player.sign_in(&server);
+                    player.play_album();
+                    player.close_media();
+                    player
+                };
+                match what {
+                    "a film under a song" => {
+                        let film = player.open(FILM);
+                        player.is_on_screen(&film);
+                        player.play_song("song.wav");
+                    }
+                    "a title" => {}
+                    _ if plays => {
+                        player.open_local("before.mkv");
+                    }
+                    _ => {}
+                }
+                match what {
+                    "a film" => player.library.play_home_movie(FILM.to_owned(), 0.0),
+                    "an album" => player.ask_for_the_album(),
+                    "a title" => {
+                        crate::playlist_ops::jump_playlist_index(&player.state, 1);
+                        if !plays {
+                            player.state.borrow_mut().playlist.end_of_file();
+                            crate::playlist_ops::poll_playlist(&player.state);
+                        }
+                    }
+                    _ => player.return_to_film(),
+                }
+                assert!(player.close_media(), "{what}, plays: {plays}");
+                let told = player.toasts.borrow().last().cloned().unwrap();
+                assert!(told.ends_with("No longer waiting for Jellyfin"), "{told}");
+                player.settle();
+                let state = player.state.borrow();
+                assert!(
+                    current_history_source(&state).is_none(),
+                    "{what}, plays: {plays}"
+                );
+                drop(state);
+                assert!(!player.close_media(), "nothing is waited for now");
+            }
+        }
+
+        // The end of the queue is no choice.
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        crate::playlist_ops::clear_loaded_media_state(&player.state);
+        player.settle();
+        let open = player.library.playing_item(&player.stream());
+        assert_eq!(open.as_deref(), Some(FILM));
+    });
+}
+
+/// #1664: the account that leaves takes only its own film away.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_was_chosen_last_opens_when_the_library_film_is_taken_away() {
+    on_gtk_thread(|| {
+        for how in ["a sign-out", "adult content"] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.library.set_show_adult(true);
+            player.settle();
+            let film = player.open(FILM);
+            player.is_on_screen(&film);
+            player.open_a_folder();
+            if how == "a sign-out" {
+                player.library.sign_out();
+            } else {
+                player.library.set_show_adult(false);
+            }
+            assert!(player.state.borrow().current_url.is_none(), "{how}");
+            settle_playlist(&player.state);
+            player.settle();
+            let chosen = folder.path().join("a-folder/film.mkv");
+            assert!(player.plays(&chosen), "{how}");
+        }
+    });
+}
+
+/// The album of the library has two songs.
+fn two_songs(server: &Server) {
+    let song = |id| json!({"Id":id,"Name":"A Song","Type":"Audio","AlbumId":ALBUM});
+    let songs = [SONG, OTHER_SONG].map(song).to_vec();
+    let mut folders = server.host.folders.lock().unwrap();
+    folders.insert(ALBUM.to_owned(), songs);
+}
+
+impl Player {
+    /// Play of one song of the album, or Up Next with `append`.
+    fn ask_for_a_song(&self, song: &str, append: bool) {
+        let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+        self.library
+            .queue_songs(root, album, vec![song.to_owned()], 0, append);
+    }
+
+    fn click_the_title(&self) {
+        crate::playlist_ops::jump_playlist_index(&self.state, 1);
+    }
+
+    fn what_plays_ends(&self) {
+        self.state.borrow_mut().playlist.end_of_file();
+        crate::playlist_ops::poll_playlist(&self.state);
+        assert!(current_history_source(&self.state.borrow()).is_none());
+    }
+
+    fn last_word(&self) -> String {
+        self.toasts.borrow().last().cloned().unwrap_or_default()
+    }
+}
+
+/// #1664: nobody is asked for it any more, so Close names no wait, and the queue ends as any does.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_waiting_title_that_was_refused_is_not_waited_for() {
+    on_gtk_thread(|| {
+        for why in ["away", "another account", "a sign-out"] {
+            for then in ["close", "the end", "the end before the answer"] {
+                let case = format!("{why}, {then}");
+                let server = two_films_and_an_album();
+                let folder = tempfile::tempdir().unwrap();
+                let player = Player::before_a_waiting_title(&server, folder.path());
+                match why {
+                    "away" => server.host.away.store(true, Ordering::SeqCst),
+                    "another account" => drop(player.library.playlist_profile.take()),
+                    _ => {}
+                }
+                player.click_the_title();
+                let early = then == "the end before the answer";
+                if early && why == "another account" {
+                    continue; // that is known at the click
+                }
+                if early {
+                    player.what_plays_ends();
+                    assert_eq!(player.up_next().len(), 2, "{case}");
+                }
+                if why == "a sign-out" {
+                    player.library.sign_out();
+                }
+                player.settle();
+                match then {
+                    "close" => {
+                        assert!(player.close_media(), "{case}");
+                        assert_eq!(player.last_word(), "Media closed", "{case}");
+                    }
+                    "the end" => player.what_plays_ends(),
+                    _ => {}
+                }
+                assert_eq!(player.up_next(), [], "{case}");
+                assert!(!player.close_media(), "{case}");
+            }
+        }
+    });
+}
+
+/// #1664: the click only says why nobody can be asked.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_waiting_title_that_nobody_can_be_asked_for_gives_up_nothing() {
+    on_gtk_thread(|| {
+        for signed_out in [true, false] {
+            for retry in [true, false] {
+                let case = format!("signed out: {signed_out}, Retry: {retry}");
+                let server = two_films_and_an_album();
+                let folder = tempfile::tempdir().unwrap();
+                let player = Player::before_a_waiting_title(&server, folder.path());
+                if signed_out {
+                    player.library.sign_out();
+                } else {
+                    crate::playback::set_private_session(&mut player.state.borrow_mut(), true);
+                }
+                player.settle();
+                let title = player.up_next()[1].clone();
+                player.open_a_folder();
+                if retry {
+                    let title = network_media::LoadFailureSource::url(address_of(&title));
+                    player.state.borrow_mut().retry_load_source = Some(title);
+                    crate::playlist_ops::retry_failed_media(&player.state);
+                } else {
+                    player.click_the_title();
+                }
+                let says = if signed_out {
+                    "Sign in to Jellyfin"
+                } else {
+                    "End the private session"
+                };
+                assert_eq!(player.told(says), 1, "{case}: {:?}", player.toasts);
+                settle_playlist(&player.state);
+                let chosen = folder.path().join("a-folder/film.mkv");
+                assert!(player.plays(&chosen), "{case}");
+            }
+        }
+    });
+}
+
+/// #1664: the viewer has turned to something else, and hears no more of the title.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_waiting_title_that_was_given_up_is_not_spoken_of() {
+    on_gtk_thread(|| {
+        for closes in [true, false] {
+            for signs_in in [true, false] {
+                let case = format!("closes: {closes}, signs in: {signs_in}");
+                let server = two_films_and_an_album();
+                let folder = tempfile::tempdir().unwrap();
+                let player = Player::before_a_waiting_title(&server, folder.path());
+                server.host.away.store(true, Ordering::SeqCst);
+                player.click_the_title();
+                if signs_in {
+                    // It was clicked while the saved sign-in was on its way.
+                    let title = player.state.borrow().title_asked.clone();
+                    *player.library.chosen_title.borrow_mut() = title;
+                }
+                if closes {
+                    player.close_media();
+                } else {
+                    player.open_local("later.mkv");
+                }
+                let said = player.toasts.borrow().len();
+                if signs_in {
+                    player.library.resume_queue(None);
+                }
+                player.settle();
+                let toasts = player.toasts.borrow();
+                assert_eq!(toasts[said..], [] as [String; 0], "{case}");
+            }
+        }
+    });
+}
+
+/// #1664: the sign-in that is saved could not be used, because the server is away.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn whoever_waits_for_a_title_hears_that_the_sign_in_failed() {
+    on_gtk_thread(|| {
+        for later_choice in [false, true] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::before_a_waiting_title(&server, folder.path());
+            player.click_the_title();
+            let title = player.state.borrow().title_asked.clone();
+            assert!(title.is_some());
+            *player.library.chosen_title.borrow_mut() = title;
+            if later_choice {
+                player.open_local("later.mkv");
+            }
+            let reply = json!({"error":"The server is away."});
+            player.library.queue_still_waits(&reply);
+            let told = player.told("The server is away. Your place is kept.");
+            assert_eq!(told, usize::from(!later_choice), "{:?}", player.toasts);
+            // It still opens after a later sign-in.
+            assert!(player.library.chosen_title.borrow().is_some());
+        }
+    });
+}
+
+/// #1664: the server answers in turn, so what was added first is known once an album is chosen.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn only_what_was_added_after_an_album_was_chosen_goes_behind_it() {
+    on_gtk_thread(|| {
+        for added_first in [true, false] {
+            let server = two_films_and_an_album();
+            two_songs(&server);
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album(); // the client has listed it
+            player.play_song("front.wav");
+            if added_first {
+                player.ask_for_a_song(OTHER_SONG, true);
+                player.ask_for_a_song(SONG, false);
+            } else {
+                player.ask_for_a_song(SONG, false);
+                player.ask_for_a_song(OTHER_SONG, true);
+            }
+            player.settle();
+            assert!(player.stream().ends_with("/Music.audio"));
+            let expected = if added_first { 1 } else { 2 };
+            assert_eq!(player.up_next().len(), expected, "first: {added_first}");
         }
     });
 }

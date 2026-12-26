@@ -58,8 +58,14 @@ impl Waits {
 #[derive(Clone, Debug)]
 pub(crate) struct Chosen {
     row: PlaylistItem,
-    /// `chosen_open_serial` then: whatever the viewer opens later wins.
-    serial: u64,
+    /// Whatever the viewer chooses later wins.
+    choice: Choice,
+}
+
+impl Chosen {
+    pub(crate) fn is_last(&self, state: &PlayerState) -> bool {
+        state.last_choice.is_last(self.choice)
+    }
 }
 
 /// The restored item moves on, so Retry after a broken source does not go back to its start.
@@ -287,8 +293,9 @@ fn open_page_in_front(state: &Rc<RefCell<PlayerState>>, from: Option<f64>, chose
         (row, from.or(place).unwrap_or(0.0))
     };
     if chosen {
-        let mut state = state.borrow_mut();
-        chosen_anew(&mut state);
+        // First: a folder that is still being read keeps the mark of the queue as it is.
+        crate::playlist_ops::choose(state);
+        chosen_anew(&mut state.borrow_mut());
     }
     open_page(state, row, place, chosen);
     true
@@ -300,20 +307,11 @@ pub(crate) fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<
     same_row(row, source).then(|| row.clone())
 }
 
-/// The viewer plays the page now: a film they had chosen before, whose disk has not answered, does
-/// not come over it. A folder that is still being read opens all the same.
-pub(crate) fn give_up_the_file_looked_for(state: &Rc<RefCell<PlayerState>>) {
-    let looks = state.borrow().playlist.looks_for().is_some();
-    if looks {
-        crate::playlist_ops::drop_earlier_open(state);
-    }
-}
-
 /// Open the page `row`, the current one of the queue, and play it from `place`. `chosen`: the
 /// viewer asked for it. Otherwise its saved copy failed, and it goes on from the network.
 fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, chosen: bool) {
     if chosen {
-        give_up_the_file_looked_for(state);
+        crate::playlist_ops::choose(state);
     }
     {
         let mut state = state.borrow_mut();
@@ -338,9 +336,6 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
         }
         _ => false,
     };
-    if copy {
-        note_window_open(state);
-    }
     let private = {
         let state = state.borrow();
         // A public video that the viewer tries again is public, whatever follows it.
@@ -403,7 +398,7 @@ pub(crate) fn plays_waiting_page(
     if !in_front && !parked && !back {
         return false;
     }
-    give_up_the_file_looked_for(state);
+    crate::playlist_ops::choose(state);
     // The second a link names comes with the launch.
     let named = {
         let state = state.borrow();
@@ -672,7 +667,7 @@ pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
         let state = state.borrow();
         state.remote.is_unnamed(state.source_generation)
     };
-    crate::playlist_ops::retire_but_the_file_looked_for(state);
+    crate::playlist_ops::retire_but_the_last_choice(state);
     {
         // The phone hears of the card too, before anything loads.
         let mut state = state.borrow_mut();
@@ -1057,14 +1052,48 @@ pub(crate) fn opens_later(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
         let state = state.borrow();
         let chosen = Chosen {
             row: PlaylistItem::Url(url.to_owned()),
-            serial: state.chosen_open_serial,
+            choice: state.last_choice.last(),
         };
         (state.library.upgrade(), chosen)
     };
+    if !refused_at_once(&state.borrow(), url) {
+        state.borrow_mut().title_asked = Some(chosen.clone());
+    }
     if let Some(library) = library {
         library.retry_queue(chosen);
     }
     true
+}
+
+/// Whether `url` is a row that nobody can be asked for now: in a private session, or without a
+/// sign-in. A click on it only says so. It is no choice, and what was chosen before still opens.
+pub(crate) fn refused_at_once(state: &PlayerState, url: &str) -> bool {
+    okp_core::jellyfin::is_resume_placeholder(url)
+        && !state
+            .library
+            .upgrade()
+            .is_some_and(|library| library.can_ask_for_a_title())
+}
+
+/// Nobody is asked for the title `chosen` any more, or for any when it is `None`. When nothing
+/// plays, the queue had stayed only for it.
+pub(crate) fn title_given_up(state: &mut PlayerState, chosen: Option<&Chosen>) {
+    if chosen.is_some_and(|chosen| !chosen.is_last(state)) || !title_on_its_way(state) {
+        return;
+    }
+    state.title_asked = None;
+    if !crate::playback::has_loaded_media_state(state) {
+        state.playlist.closed();
+    }
+}
+
+/// Whether the last choice is a title of this queue that still waits. Its row gets another address
+/// when the server answers.
+pub(crate) fn title_on_its_way(state: &PlayerState) -> bool {
+    let asked = state.title_asked.as_ref();
+    asked.is_some_and(|chosen| {
+        chosen.is_last(state) && state.playlist.list().items().contains(&chosen.row)
+    })
 }
 
 /// Retry for a restored title that did not load. An ordinary open would replace the queue and
@@ -1202,7 +1231,7 @@ pub(crate) fn answered(
         let answered = state
             .queue_resume
             .answered(asked, streams, state.playlist.list())?;
-        let chosen = chosen.filter(|chosen| chosen.serial == state.chosen_open_serial);
+        let chosen = chosen.filter(|chosen| chosen.is_last(state));
         let mut plays = None;
         for (row, stream) in answered.rows {
             let (PlaylistItem::Url(old), PlaylistItem::Url(new)) = (&row, &stream) else {
@@ -1237,7 +1266,7 @@ pub(crate) fn answered(
         let items = state.playlist.list().items();
         items.iter().position(|item| *item == chosen)?
     };
-    jump_playlist_index(state, index)
+    crate::playlist_ops::opens_late(state, || jump_playlist_index(state, index))
         .then(|| address(chosen))
         .flatten()
 }

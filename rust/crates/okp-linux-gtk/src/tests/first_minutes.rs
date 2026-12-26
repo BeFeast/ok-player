@@ -501,30 +501,64 @@ fn media_opened_from_outside_comes_forward_over_home() {
 #[test]
 fn media_picked_while_another_is_paused_plays_and_a_step_keeps_the_pause() {
     let root = tempfile::tempdir().unwrap();
-    let files = ["a.mkv", "b.mkv", "c.mkv"].map(|name| root.path().join(name));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv");
+    let files = ["a.mkv", "b.mkv", "c.mkv"].map(|name| {
+        let path = root.path().join(name);
+        fs::copy(&fixture, &path).expect("copy the video fixture");
+        path
+    });
     let state = player(root.path());
-    let mut mpv = Mpv::new().expect("libmpv is required");
-    mpv.start_event_pump();
+    let options = [("loop-file".to_owned(), "inf".to_owned())];
+    let mut mpv = Mpv::new_headless_with_options(&options).expect("libmpv is required");
+    mpv.start_event_pump_without_audio_devices();
     state.borrow_mut().mpv = Some(mpv);
-    let marks = Cell::new(0);
-    // The published pause once every command sent so far was carried out. libmpv takes queued
-    // commands in order, so the subtitle size queued last shows when that is. One pass of the
-    // event pump reads the pause before the subtitle size, so the pass that brings the first
-    // size may still carry an older pause; the pass that brings the second began after it.
-    let paused = || {
+
+    let requests = Cell::new(0);
+    let expect_pause = |file: Option<&Path>, expected: bool, message: &str| {
         let state = state.borrow();
         let mpv = state.mpv.as_ref().unwrap();
-        for _ in 0..2 {
-            marks.set(marks.get() + 1);
-            let mark = 1.0 + f64::from(marks.get()) / 64.0;
-            mpv.set_subtitle_scale_async(mark).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while mpv.observed_subtitle_scale() != mark {
-                assert!(Instant::now() < deadline, "the commands never ran");
-                thread::sleep(Duration::from_millis(5));
+        let request_id = requests.get() + 1;
+        requests.set(request_id);
+        // A reply to a command queued after the action prevents an old pause from
+        // passing a check that should preserve it. Wait for the new file and the
+        // published pause itself, since a reply can arrive before the file opens.
+        mpv.command_async_with_userdata(
+            &["script-message", "okp-test-command-barrier"],
+            request_id,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut replied = false;
+        let mut ready = file.is_none();
+        loop {
+            for event in mpv.take_lifecycle_events() {
+                match event {
+                    MpvEvent::CommandReply {
+                        request_id: id,
+                        error,
+                    } if id == request_id => {
+                        assert_eq!(error, 0, "command barrier failed");
+                        replied = true;
+                    }
+                    MpvEvent::PlaybackRestart { path: Some(path) }
+                        if file == Some(Path::new(&path)) =>
+                    {
+                        ready = true;
+                    }
+                    _ => {}
+                }
             }
+            let paused = mpv.observed_playback_state().paused;
+            if replied && ready && paused == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{message}: file={file:?}, ready={ready}, replied={replied}, paused={paused}"
+            );
+            thread::sleep(Duration::from_millis(5));
         }
-        mpv.observed_playback_state().paused
     };
     let pause = || {
         state
@@ -534,31 +568,41 @@ fn media_picked_while_another_is_paused_plays_and_a_step_keeps_the_pause() {
             .unwrap()
             .set_paused(true)
             .unwrap();
-        assert!(paused());
+        expect_pause(None, true, "the current film did not pause");
     };
 
-    pause();
     load_media_path(&state, files[0].clone());
-    assert!(!paused(), "a file opened over a paused film sat paused");
+    expect_pause(Some(&files[0]), false, "the first film did not play");
+    pause();
+    load_media_path(&state, files[1].clone());
+    expect_pause(
+        Some(&files[1]),
+        false,
+        "a file opened over a paused film sat paused",
+    );
 
     pause();
     assert!(play_list(
         &state,
         files.iter().cloned().map(PlaylistItem::Local).collect()
     ));
-    assert!(!paused(), "a new list sat paused");
+    expect_pause(Some(&files[0]), false, "a new list sat paused");
 
     pause();
     assert!(navigate_playlist(&state, 1));
-    assert!(paused(), "Next keeps the pause, as MPRIS asks");
+    expect_pause(Some(&files[1]), true, "Next did not keep the pause");
 
     assert!(jump_playlist_index(&state, 0));
-    assert!(!paused(), "an item picked in Up Next sat paused");
+    expect_pause(
+        Some(&files[0]),
+        false,
+        "an item picked in Up Next sat paused",
+    );
 
     pause();
     state.borrow_mut().settings.set_raw_mpv_config("pause=yes");
     load_media_path(&state, files[2].clone());
-    assert!(paused(), "pause=yes in mpv.conf must still win");
+    expect_pause(Some(&files[2]), true, "pause=yes in mpv.conf did not win");
 }
 
 #[test]

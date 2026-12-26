@@ -271,11 +271,11 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     retire_all_but_a_read(state);
 }
 
-/// [`retire_loaded_media`] when a server or its account took the media away: a film that the viewer
-/// has chosen since, and whose disk has not answered, still opens.
-pub(crate) fn retire_but_the_file_looked_for(state: &Rc<RefCell<PlayerState>>) {
-    let looks = state.borrow().playlist.looks_for().is_some();
-    if looks {
+/// [`retire_loaded_media`] when a server or its account took the media away: a film or a folder that
+/// the viewer has chosen since, and whose disk has not answered, still opens.
+pub(crate) fn retire_but_the_last_choice(state: &Rc<RefCell<PlayerState>>) {
+    let opening = state.borrow().playlist.is_opening();
+    if opening {
         retire_all_but_a_read(state);
     } else {
         retire_loaded_media(state);
@@ -339,7 +339,7 @@ pub(crate) fn load_media_url(state: &Rc<RefCell<PlayerState>>, url: String) {
         return;
     }
     if is_media_url(&url) {
-        note_window_open(state);
+        choose(state);
     }
     load_media_url_with_intent(
         state,
@@ -445,7 +445,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     if crate::queue_resume::plays_waiting_page(state, &split.url, split.start) {
         return true;
     }
-    note_window_open(state);
+    choose(state);
 
     if !load_saved_copy(state, &split, false) {
         let private = state.borrow().private_session;
@@ -549,7 +549,7 @@ pub(crate) fn load_media_path(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
     if !is_media_path(&path) {
         return;
     }
-    note_window_open(state);
+    choose(state);
     let source = PlaylistItem::Local(path.clone());
     let start = prepare_history_open(state, &source);
 
@@ -699,6 +699,9 @@ pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
                 // Repeat One without a cursor (its item left Up Next) still replays the file.
                 if state.borrow().playlist.list().repeat() == RepeatMode::One {
                     outcome.played |= restart_current_file(state);
+                } else if crate::queue_resume::title_on_its_way(&state.borrow()) {
+                    // It opens from this queue once its server answers.
+                    retire_loaded_media(state);
                 } else {
                     // okp-core has resolved this end to no follow-up item (auto-advance is
                     // disabled, or the queue ended without Repeat=All). Retire the ended source
@@ -927,12 +930,16 @@ pub(crate) fn open_from_private<T>(
 /// Retry on the failure card. The viewer repeats what they chose: what a private session chose is
 /// still private.
 pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
-    crate::queue_resume::give_up_the_file_looked_for(state); // this is the later choice
     let (source, private) = {
         let state = state.borrow();
         let private = state.remote.is_unnamed(state.source_generation);
         (state.retry_load_source.clone(), private)
     };
+    let refused = matches!(&source, Some(network_media::LoadFailureSource::Url(url))
+        if crate::queue_resume::refused_at_once(&state.borrow(), url));
+    if !refused {
+        choose(state);
+    }
     let open = || match source {
         Some(network_media::LoadFailureSource::Url(url)) => {
             if !crate::queue_resume::retry(state, &url)
@@ -1093,13 +1100,6 @@ fn load_media_path_source(
     }
 }
 
-/// See `chosen_open_serial`.
-fn count_chosen_open(state: &mut PlayerState, intent: okp_core::history::HistoryOpenIntent) {
-    if intent == okp_core::history::HistoryOpenIntent::Explicit {
-        state.chosen_open_serial = state.chosen_open_serial.wrapping_add(1);
-    }
-}
-
 /// What History is told of an open. Something of a private session releases nothing there: what
 /// the viewer removed stays removed after the session.
 fn history_intent(
@@ -1155,7 +1155,6 @@ fn remember_opened_media_source(
     crate::file_choices::opens(&mut state, &source, intent, private);
     advance_source_generation(&mut state, None);
     replaces_saved_queue(&mut state, private);
-    count_chosen_open(&mut state, intent);
     let told = history_intent(&state, intent, private);
     state
         .history
@@ -1337,12 +1336,10 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
     let intent = state.borrow().history.current_intent();
     let waits = state.borrow().history.awaiting_play();
     let held = state.borrow().history.is_held();
-    let chosen = state.borrow().chosen_open_serial;
     let loaded = in_queue(state, || {
         load_media_url_source(state, &split, intent, Some(request_id), private)
     });
     let mut player = state.borrow_mut();
-    player.chosen_open_serial = chosen; // the page was chosen, maybe before something else
     if player.playlist.is_private() {
         chosen_in_private(&mut player); // only the page was, so far
     }
@@ -1781,7 +1778,6 @@ fn remember_url_source(
     crate::file_choices::opens(&mut state, &source, intent, private);
     advance_source_generation(&mut state, resolves.then_some(url.as_str()));
     replaces_saved_queue(&mut state, private);
-    count_chosen_open(&mut state, intent);
     let told = history_intent(&state, intent, private);
     state
         .history
@@ -1828,37 +1824,70 @@ fn remember_url_source(
     state.last_load_diagnostic = None;
 }
 
-/// Count an open the user made in the window: the file chooser, a drop, Open URL, History, Up
-/// Next and playlist navigation, Retry. An `ok-player:` link that arrived before it never
-/// replaces what plays (#849). Opens the launch queue applies are not counted.
-pub(crate) fn note_window_open(state: &Rc<RefCell<PlayerState>>) {
+/// The viewer chooses something now: the file chooser, a drop, Open URL, History, Home, the
+/// library, Up Next, Next and Previous, Retry, a return to what is set aside. What was asked for
+/// earlier and is not there yet does not open any more, and a file or a folder that is still being
+/// read is let go. The files beside the one that plays are still listed. What the queue does by
+/// itself is no choice.
+///
+/// Returns the number for what is there only later: it opens within [`opens_late`], while that is
+/// [`is_last_choice`]. Within that this is no new choice, and within [`opens_as`] it is the one that
+/// is carried out.
+pub(crate) fn choose(state: &Rc<RefCell<PlayerState>>) -> Choice {
     let mut state = state.borrow_mut();
-    if !state.applying_launch {
-        state.window_open_serial = state.window_open_serial.wrapping_add(1);
+    let before = state.last_choice.last();
+    let choice = chooses_a_read(&mut state);
+    if choice != before {
+        state.playlist.stop_opening();
     }
+    choice
 }
 
-/// The viewer has chosen something that opens only later. The choice counts from now on.
-pub(crate) fn note_choice(state: &Rc<RefCell<PlayerState>>) {
-    note_window_open(state);
-    count_chosen_open(
-        &mut state.borrow_mut(),
-        okp_core::history::HistoryOpenIntent::Explicit,
-    );
+/// [`choose`], for a file or a folder that the playlist reads first. The playlist itself lets go of
+/// the read before it, or keeps that one when it is asked for the same again: a thread that hangs on
+/// a silent disk cannot be stopped.
+pub(crate) fn chooses_a_read(state: &mut PlayerState) -> Choice {
+    let Some(carried_out) = state.carries_out else {
+        return state.last_choice.make();
+    };
+    state.last_choice.counts(carried_out);
+    state.last_choice.last()
 }
 
-/// A file or a folder that is still being read was chosen before what the viewer chooses now, so
-/// it does not open any more. The files beside the one that plays are still listed.
-pub(crate) fn drop_earlier_open(state: &Rc<RefCell<PlayerState>>) {
-    state.borrow_mut().playlist.stop_opening();
+/// A link that arrived with this number is accepted, and opens something. Returns whether nothing
+/// was chosen since.
+pub(crate) fn counts_as_choice(state: &Rc<RefCell<PlayerState>>, choice: Choice) -> bool {
+    let mut state = state.borrow_mut();
+    let last = state.last_choice.counts(choice);
+    if last {
+        state.playlist.stop_opening();
+    }
+    last
 }
 
-/// Run `open` for what was chosen earlier and is there only now. It is no choice of this moment,
-/// so a link that was followed meanwhile is still the later one.
+pub(crate) fn is_last_choice(state: &Rc<RefCell<PlayerState>>, choice: Choice) -> bool {
+    state.borrow().last_choice.is_last(choice)
+}
+
+/// Run `open` for what was chosen earlier and is there only now: it is no choice of this moment.
 pub(crate) fn opens_late<T>(state: &Rc<RefCell<PlayerState>>, open: impl FnOnce() -> T) -> T {
-    let before = state.borrow().window_open_serial;
+    let choice = {
+        let state = state.borrow();
+        state.carries_out.unwrap_or(state.last_choice.last())
+    };
+    opens_as(state, choice, open)
+}
+
+/// Run `open` for what arrived with the number `choice`. That becomes a choice once something
+/// opens, and changes nothing when nothing does.
+pub(crate) fn opens_as<T>(
+    state: &Rc<RefCell<PlayerState>>,
+    choice: Choice,
+    open: impl FnOnce() -> T,
+) -> T {
+    let before = state.borrow_mut().carries_out.replace(choice);
     let result = open();
-    state.borrow_mut().window_open_serial = before;
+    state.borrow_mut().carries_out = before;
     result
 }
 
@@ -1874,18 +1903,6 @@ pub(crate) fn opens_late_after<T>(
     }
     crate::queue_resume::opens_late_from_private(&mut state.borrow_mut());
     opens_late(state, || open_from_private(state, open))
-}
-
-/// Run `apply` as the launch queue applying a request: the opens it makes are not the user's
-/// own, so they never make a waiting link stand down.
-pub(crate) fn while_applying_launch<R>(
-    state: &Rc<RefCell<PlayerState>>,
-    apply: impl FnOnce() -> R,
-) -> R {
-    let previous = std::mem::replace(&mut state.borrow_mut().applying_launch, true);
-    let result = apply();
-    state.borrow_mut().applying_launch = previous;
-    result
 }
 
 /// A URL stays marked to arm the replay cache when reached only while it is still in Up Next.
@@ -1935,13 +1952,15 @@ pub(crate) fn load_chosen_item(
     private: bool,
 ) -> bool {
     // An explicit open is a user-driven selection (see below), or a launch the queue applies,
-    // which `note_window_open` does not count.
+    // which `choose` does not count.
     let playable = match &item {
         PlaylistItem::Local(path) => is_media_path(path),
         PlaylistItem::Url(url) => is_playable_playlist_url(url),
     };
-    if intent == okp_core::history::HistoryOpenIntent::Explicit && playable {
-        note_window_open(state);
+    let refused = matches!(&item, PlaylistItem::Url(url)
+        if crate::queue_resume::refused_at_once(&state.borrow(), url));
+    if intent == okp_core::history::HistoryOpenIntent::Explicit && playable && !refused {
+        choose(state);
     }
     let loaded = match item {
         PlaylistItem::Local(path) => load_media_path_source(state, path, intent, private),
@@ -2123,7 +2142,7 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
         // The second click of two finds the page opening already.
         let opening = crate::queue_resume::page_opening(&state.borrow());
         if opening {
-            crate::queue_resume::give_up_the_file_looked_for(state);
+            choose(state);
             play_chosen_media(state); // also when it was paused meanwhile
         }
         if opening || crate::queue_resume::play_page(state, None) {
@@ -4037,7 +4056,7 @@ mod folder_up_next_tests {
         wait_until_entered(&reader, 1);
         assert!(!advance_playlist_on_eof(&state), "the folder may follow");
 
-        drop_earlier_open(&state);
+        choose(&state);
         assert!(poll_playlist(&state).played);
         assert_eq!(state.borrow().current_file, Some(files[1].clone()));
         reader.release();

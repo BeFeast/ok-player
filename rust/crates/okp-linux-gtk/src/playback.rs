@@ -38,20 +38,20 @@ pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
     }
 }
 
-/// The viewer presses Play or Pause. Play of what waits for it is the last choice: a film that was
-/// chosen before, and whose disk has not answered, does not open over it.
+/// The viewer presses Play or Pause. Play of what waits for it is the last choice: what was
+/// chosen before, and is not there yet, does not open over it.
 pub(crate) fn play_or_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
     if is_over_a_failure(state) {
         return false;
     }
     if would_start_what_waits(state) {
-        crate::queue_resume::give_up_the_file_looked_for(state);
+        crate::playlist_ops::choose(state);
     }
     switch_pause(state)
 }
 
-/// A click on the picture, which may be the first of two, does the same. The caller gives up the
-/// film that was chosen before.
+/// A click on the picture, which may be the first of two, does the same. The caller makes it
+/// the last choice.
 pub(crate) fn click_on_the_picture(state: &Rc<RefCell<PlayerState>>) -> bool {
     !is_over_a_failure(state) && switch_pause(state)
 }
@@ -1122,8 +1122,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
             .remote
             .private_switched(enabled, state.source_generation);
         // As in the shared session, a link that is still being checked belongs to the time before.
-        state.window_open_serial = state.window_open_serial.wrapping_add(1);
-        state.links_void_before = state.window_open_serial;
+        state.private_switches += 1;
     }
     state.private_session = enabled;
     state.remote.set_private(enabled);
@@ -1251,18 +1250,37 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     Ok(removed)
 }
 
+/// Who has to answer before the last choice of the viewer opens.
+fn what_is_waited_for(state: &PlayerState) -> Option<&'static str> {
+    let library = state.library.upgrade();
+    if state.playlist.is_opening() {
+        Some("the disk")
+    } else if crate::queue_resume::title_on_its_way(state)
+        || library.is_some_and(|library| library.has_a_choice_on_its_way())
+    {
+        Some("Jellyfin")
+    } else if state.launch_deadline.is_some() {
+        Some("the link")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn close_current_media(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &StatusToast,
 ) -> bool {
+    // What is still on its way would begin by itself, maybe minutes later. Close is the later choice.
+    let waits_for = what_is_waited_for(&state.borrow());
     if !has_loaded_media(state) {
-        // A film whose disk has not answered would begin by itself, maybe minutes later.
-        let waits = state.borrow().playlist.looks_for().is_some();
-        if waits {
-            crate::playlist_ops::drop_earlier_open(state);
-            status_toast.show("No longer waiting for the disk");
+        if let Some(waits_for) = waits_for {
+            if crate::queue_resume::title_on_its_way(&state.borrow()) {
+                state.borrow_mut().playlist.closed(); // it had stayed for that title
+            }
+            crate::playlist_ops::choose(state);
+            status_toast.show(&format!("No longer waiting for {waits_for}"));
         }
-        return waits;
+        return waits_for.is_some();
     }
 
     save_current_progress(state);
@@ -1274,11 +1292,17 @@ pub(crate) fn close_current_media(
 
     match result {
         Some(Ok(())) | None => {
+            crate::playlist_ops::choose(state);
             clear_loaded_media_state(state);
             if env::var_os("OKP_DEBUG_IDLE_RETURN_SMOKE").is_some() {
                 eprintln!("idle-return-smoke: close-idle");
             }
-            status_toast.show("Media closed");
+            match waits_for {
+                Some(waits_for) => {
+                    status_toast.show(&format!("Media closed. No longer waiting for {waits_for}"));
+                }
+                None => status_toast.show("Media closed"),
+            }
             true
         }
         Some(Err(error)) => {
