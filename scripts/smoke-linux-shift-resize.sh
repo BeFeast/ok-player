@@ -76,7 +76,7 @@ geometry() {
 # frame; a size that never changes is returned as it is.
 next_geometry() {
   local size
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 $((${OKP_SMOKE_LIMIT:-120} * 20))); do
     size="$(geometry)"
     [[ "$size" == "$1 $2" ]] || break
     sleep 0.05

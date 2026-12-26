@@ -50,6 +50,10 @@ smoke-linux-lyrics-lookup.sh|this never came: echo-lookup.log: interaction: lyri
 smoke-linux-open-url-session.sh|this never came: missing: the player's window
 smoke-linux-media-info-session.sh|this never came: the film is loaded
 smoke-linux-screenshots-session.sh|this never came: the film is loaded
+smoke-linux-ab-loop-session.sh|this never came: playlist-smoke: file-loaded loop
+smoke-linux-save-m3u-session.sh|this never came: playlist-smoke: file-loaded Clip 1.mp4
+smoke-linux-clip-export-session.sh|this never came: interaction: clip-export-dialog=open
+smoke-linux-save-video-session.sh|this never came: interaction: save-video-stage=Downloading video
 CHECKS
 
 echo "The smoke checks wait for what they need, and an event that never comes fails them."
