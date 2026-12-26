@@ -69,41 +69,52 @@ smoke-linux-save-video-session.sh|this never came: interaction: save-video-stage
 CHECKS
 # A player that answers, and too late: the checks that prove a quick answer have to see it. The
 # player and the desktop are stand-ins that say everything these checks wait for; only the word after
-# the action comes after $LATE seconds. What the checks look at after that does not matter here.
+# the action comes $LATE seconds after the last thing the check did to the window. What the checks
+# look at after that does not matter here.
 desk="$TEST_ROOT/desk"
 mkdir "$desk"
-printf '#!/bin/sh\n[ "$1" != search ] || echo 4194310\n' >"$desk/xdotool"
+printf '#!/bin/sh\n[ "$1" = search ] && { echo 4194310; exit; }\n: >"$TOUCHED"\n' >"$desk/xdotool"
 printf '#!/bin/sh\nexec %s 600\n' "$(type -P sleep)" >"$desk/xfwm4"
 printf '#!/bin/sh\nfor last; do :; done\n: >"$last"\n' >"$desk/import"
 printf '#!/bin/sh\necho "  Width: 1280"\n' >"$desk/xwininfo"
 cat >"$desk/player" <<'PLAYER'
 #!/usr/bin/env bash
 say() { printf 'interaction: %s\n' "$@"; }
+late_word() {
+  until [[ -e "$TOUCHED" ]] && (($(date +%s) - $(stat -c %Y "$TOUCHED") >= LATE)); do sleep 0.2; done
+}
 case "$1" in
   *seek-preview.mp4)
     echo 'playlist-smoke: file-loaded seek-preview.mp4'
     say 'geometry part=osc-timeline-0 local-x=10.0 local-y=700.0 w=900.0 h=20.0 interactive=1' \
       'chrome revealed=true' seek-hover=shown seek-thumbnail=shown
-    sleep "$LATE"
-    say 'chrome revealed=false' ;;
+    late_word
+    say 'chrome revealed=false'
+    if [[ -n "${COMES_BACK:-}" ]]; then sleep 1; say 'chrome revealed=true' 'chrome revealed=false'; fi ;;
   *'Clip Source.mkv')
     say clip-export-dialog=open \
       'clip-export-view={"source_eligible":true,"ffmpeg_available":true,"range_ready":true}'
     if [[ "$OKP_CLIP_EXPORT_DESTINATION_DIR" == */cancel-exports ]]; then
       say 'clip-export-view={"evaluated_end_seconds":20.0}' 'clip-export-action=start result="started"' \
         'clip-export-view={"state":"running"}' 'clip-export-action=cancel result="cancelling"'
-      sleep "$LATE"
+      late_word
       say 'clip-export-view={"state":"cancelled"}' 'clip-export-notice=Clip export canceled'
     fi ;;
   *.flac)
     say 'lyrics-view={"state":"missing","can_lookup_online":true}' 'lyrics-action-button=Look up online' \
       'geometry part=lyrics-action-0 local-x=1.0 local-y=1.0 w=9.0 h=9.0' lyrics-action=lookup \
-      'lyrics-view={"state":"synced","origin":"lrclib_exact"}' lyrics-active={0,1,2} \
+      'lyrics-view={"state":"synced","origin":"lrclib_exact"}' \
       'lyrics-view={"state":"synced","origin":"cache"}' \
       'lyrics-view={"state":"not_found","message":"No lyrics found on LRCLIB"}' \
       'lyrics-action-button=Try again' 'lyrics-view={"state":"loading","lookup_in_flight":true}' \
       lyrics-action-button=Cancel lyrics-action=cancel
-    sleep "$LATE"
+    (for line in 0 1 2; do say lyrics-active=$line; sleep 2.5; done) &
+    if [[ "$1" == */Slow.flac ]]; then
+      server="$(sed -n 's/.*"lrclib_base_url": "\([^"]*\)".*/\1/p' "$XDG_CONFIG_HOME/ok-player/settings.json")"
+      python3 -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1])' \
+        "$server/api/get?track_name=Slow+Signal" >/dev/null 2>&1 &
+    fi
+    late_word
     say 'lyrics-view={"state":"missing","message":"Lyrics lookup cancelled"}' ;;
 esac
 exec sleep 600
@@ -112,19 +123,24 @@ chmod +x "$desk"/*
 
 # late CHECK SECONDS: the output of the check with a player that takes so long.
 late() {
-  PATH="$desk:$PATH" LATE="$2" "$ROOT/scripts/smoke-linux-$1.sh" "$desk/player" "$TEST_ROOT/late-$1-$2" \
+  PATH="$desk:$PATH" LATE="$2" TOUCHED="$TEST_ROOT/touched-$1-$2" "$ROOT/scripts/smoke-linux-$1.sh" "$desk/player" "$TEST_ROOT/late-$1-$2" \
     </dev/null >"$TEST_ROOT/late-$1-$2.out" 2>&1 || true
 }
-# The times are from the start of the player. A quick answer has to pass this place, or the check
-# would be red for another reason.
+# A quick answer has to pass this place, or the check would be red for another reason.
 answers='seek-preview|3|12|The controls stayed up under a resting pointer
-clip-export-session|1|60|cancel: the export never reported canceled
-lyrics-lookup|1|18|Slow Signal: Cancel did not return to the cancelled state'
+clip-export-session|1|40|cancel: the export never reported canceled
+lyrics-lookup|1|11|Slow Signal: Cancel did not return to the cancelled state'
 while IFS='|' read -r check quick slow _; do
   late "$check" "$quick" &
   late "$check" "$slow" &
 done <<<"$answers"
+COMES_BACK=1 late seek-preview 2 &
 wait
+grep -qF 'The controls came back under a resting pointer' "$TEST_ROOT/late-seek-preview-2.out" || {
+  tail -20 "$TEST_ROOT/late-seek-preview-2.out" >&2
+  echo "seek-preview passes controls that come back" >&2
+  wrong=1
+}
 while IFS='|' read -r check quick slow reason; do
   if ! grep -qF "$reason" "$TEST_ROOT/late-$check-$slow.out"; then
     tail -20 "$TEST_ROOT/late-$check-$slow.out" >&2

@@ -47,6 +47,14 @@ smoke_now_ms() {
   echo "$((micro / 1000))"
 }
 
+# smoke_stamp PID LOG TEXT TIMES: from now on, each line of LOG that has TEXT goes to TIMES with the
+# time in ms at which it came. The player does not say when it does something, and a check that only
+# looks now and then does not know.
+smoke_stamp() {
+  tail --pid="$1" -n +1 -F "$2" 2>/dev/null | grep --line-buffered -F -- "$3" |
+    while IFS= read -r line; do echo "$(smoke_now_ms) $line"; done >"$4" &
+}
+
 smoke_file_has() {
   grep -qF -- "$2" "$1" 2>/dev/null
 }

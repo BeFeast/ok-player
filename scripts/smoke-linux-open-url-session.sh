@@ -176,9 +176,12 @@ submit() {
   within 10 smoke_wait "$name: what the dialog does with the address" "$app_pid" \
     smoke_file_has "$log" 'interaction: open-url-plan=' || return 1
   if [[ "$name" != missing ]]; then
-    smoke_wait "$name: the resolved page is loaded" "$app_pid" \
+    # The player answers the viewer here. One that gets its own yt-dlp first has more to do.
+    local answer=10
+    [[ "$name" != managed ]] || answer=30
+    within "$answer" smoke_wait "$name: the resolved page is loaded" "$app_pid" \
       smoke_file_has "$log" 'playlist-smoke: file-loaded' || return 1
-    smoke_wait "$name: one URL poster" "$app_pid" one_poster "$state" || return 1
+    within 10 smoke_wait "$name: one URL poster" "$app_pid" one_poster "$state" || return 1
     local posters=("$state/cache/ok-player/continue-watching-posters/"*.jpg)
     [[ "${#posters[@]}" == 1 && -s "${posters[0]}" ]] ||
       { echo "Expected one URL poster" >&2; return 1; }

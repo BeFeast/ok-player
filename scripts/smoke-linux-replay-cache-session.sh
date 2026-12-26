@@ -148,10 +148,8 @@ JSON
   env PATH="$path" XDG_CONFIG_HOME="$state/config" XDG_STATE_HOME="$state/state" XDG_DATA_HOME="$state/data" \
     XDG_CACHE_HOME="$state/cache" "$BINARY" "$URL" >"$log" 2>&1 &
   app_pid=$!
-  for _ in $(seq 1 120); do
-    grep -qF "$until" "$log" 2>/dev/null && break
-    sleep 0.25
-  done
+  # What the log has is judged below, also when this did not come.
+  smoke_wait "$name: $until" "$app_pid" smoke_file_has "$log" "$until" || true
   sleep "$linger"
   stop_app
 }

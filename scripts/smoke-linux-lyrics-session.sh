@@ -114,8 +114,10 @@ play_file() {
   local name="$1" file="$2" needle="$3"
   "$BINARY" "$file" >"$OUT_DIR/$name.log" 2>&1 &
   app_pid=$!
+  smoke_stamp "$app_pid" "$OUT_DIR/$name.log" 'interaction: l' "$OUT_DIR/$name.times"
   # What the log has is judged below, also when this did not come.
   smoke_wait "$name: $needle" "$app_pid" smoke_file_has "$OUT_DIR/$name.log" "$needle" || true
+  sleep 0.5
   stop_app
 }
 
@@ -158,6 +160,22 @@ else:
         failures.append(f"synced header/source: {view['header']!r} {view['source']}")
     if active[:3] != [0, 1, 2]:
         failures.append(f"the highlight did not walk the lines in order: {active}")
+    else:
+        came = {}
+        for line in (out / "Synced.times").read_text(encoding="utf-8", errors="replace").splitlines():
+            at, _, said = line.partition(" ")
+            for word in ("load-step=playing", "lyrics-active=1", "lyrics-active=2"):
+                if said.startswith("interaction: " + word):
+                    came.setdefault(word, int(at))
+        sheet = [1000 * (60 * int(line[1:3]) + float(line[4:9]))
+                 for line in (out / "music/Synced.lrc").read_text().splitlines()]
+        step = came["lyrics-active=2"] - came["lyrics-active=1"]
+        third = came["lyrics-active=2"] - came["load-step=playing"]
+        print(f"third_line_after_ms={third} second_to_third_ms={step}")
+        if abs(step - (sheet[2] - sheet[1])) > 2500:
+            failures.append(f"the third line came {step} ms after the second, the sheet has {sheet}")
+        if third - sheet[2] > 5000:
+            failures.append(f"the third line came {third} ms after the start, the sheet has {sheet}")
 if any(view["state"] not in ("loading", "synced") for view in views):
     failures.append(f"unexpected states for the synced file: {[view['state'] for view in views]}")
 

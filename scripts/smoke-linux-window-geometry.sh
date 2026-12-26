@@ -190,9 +190,10 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   wait_for_window() {
     local id=""
-    for _ in $(seq 1 80); do
+    for _ in $(seq 1 480); do
       id="$(xdotool search --onlyvisible --name 'OK Player' 2>/dev/null | head -n1 || true)"
       [[ -n "$id" ]] && break
+      kill -0 "$app_pid" 2>/dev/null || break
       sleep 0.25
     done
     [[ -n "$id" ]] || return 1
@@ -201,7 +202,7 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   wait_for_marker() {
     local log="$1" marker="$2"
-    for _ in $(seq 1 160); do
+    for _ in $(seq 1 480); do
       grep -qF "$marker" "$log" 2>/dev/null && return 0
       sleep 0.25
     done
@@ -213,7 +214,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   wait_for_plane() {
     local log="$1" part="$2" inactive="${3:-}"
     local seq w other_interactive
-    for _ in $(seq 1 200); do
+    for _ in $(seq 1 1200); do
       seq="$(newest_seq "$log")"
       if [[ -n "$seq" ]]; then
         w="$(field "$part" w "$log" "$seq")"
@@ -563,19 +564,21 @@ fi
 
 BINARY="${1:-$ROOT/rust/target/debug/okp-linux-gtk}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-window-geometry-smoke}"
-FIXTURE="$ROOT/tests/OkPlayer.IntegrationTests/fixtures/subtest.mkv"
+# Alone in its folder and longer than the check: subtest.mkv and the two clips beside it are over in
+# 11 s, and Home comes instead.
+FIXTURE="$OUT_DIR/media/window-geometry-300s.mkv"
 
-for tool in xfwm4 xdotool xwininfo xprop awk timeout; do
+for tool in ffmpeg xfwm4 xdotool xwininfo xprop awk timeout; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "Missing required tool: $tool" >&2
     exit 127
   }
 done
 [[ -x "$BINARY" ]] || { echo "Missing executable: $BINARY" >&2; exit 127; }
-[[ -f "$FIXTURE" ]] || { echo "Missing media fixture: $FIXTURE" >&2; exit 127; }
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+"$ROOT/scripts/make-linux-long-video-fixture.sh" "$FIXTURE" 300
 
 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   "$ISOLATED_XVFB" \

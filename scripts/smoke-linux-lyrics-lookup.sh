@@ -60,6 +60,7 @@ cat >"$OUT_DIR/fake-lrclib.py" <<'PY'
 import json
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -105,6 +106,7 @@ class Handler(BaseHTTPRequestHandler):
                 "path": parsed.path,
                 "query": params,
                 "user_agent": self.headers.get("User-Agent", ""),
+                "at_ms": time.time_ns() // 1_000_000,
             }) + "\n")
         track = params.get("track_name", "")
         duration = float(params.get("duration", "20") or 20)
@@ -239,14 +241,38 @@ wait_for() {
   smoke_wait "$(basename "$log"): $*" "$app_pid" has_line "$log" "$@"
 }
 
-# Whether the highlight went through three lines one after another.
+# Whether the highlight went through three lines one after another, each about when the sheet has it.
+# In a player whose highlight does not follow the sound no three lines do.
 walks() {
   python3 - "$1" <<'PY'
 import sys
-prefix = "interaction: lyrics-active="
-lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
-active = [int(line[len(prefix):]) for line in lines if line.startswith(prefix)]
-raise SystemExit(0 if any(b == a + 1 and c == b + 1 for a, b, c in zip(active, active[1:], active[2:])) else 1)
+walked = []
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    at, _, said = line.strip().partition(" ")
+    walked.append((int(at), int(said.split("=", 1)[1])))
+sheet = lambda n: n * 2500 if n <= 4 else 10000 + (n - 4) * 5000
+
+
+def follows(a, b):
+    return b[1] == a[1] + 1 and abs((b[0] - a[0]) - (sheet(b[1]) - sheet(a[1]))) <= 2000
+
+
+raise SystemExit(0 if any(follows(a, b) and follows(b, c)
+                          for a, b, c in zip(walked, walked[1:], walked[2:])) else 1)
+PY
+}
+
+# When the server got the question about "Slow Signal", in ms; 1 when it has none.
+slow_asked_at() {
+  python3 - "$OUT_DIR/lrclib-requests.jsonl" <<'PY'
+import json
+import sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    request = json.loads(line)
+    if request["query"].get("track_name") == "Slow Signal":
+        print(request["at_ms"])
+        raise SystemExit(0)
+raise SystemExit(1)
 PY
 }
 
@@ -300,6 +326,7 @@ press_until() {
 
 # 1. Look up online fetches the synced sheet from LRCLIB.
 start Echo echo-lookup
+smoke_stamp "$app_pid" "$OUT_DIR/echo-lookup.log" 'interaction: lyrics-active=' "$OUT_DIR/echo-lookup.times"
 if ! wait_for "$OUT_DIR/echo-lookup.log" 'interaction: lyrics-view=' '"state":"missing"' '"can_lookup_online":true'; then
   fail "Midnight Echo: the session never offered an online lookup"
 elif ! within 10 wait_for "$OUT_DIR/echo-lookup.log" 'interaction: lyrics-action-button=Look up online'; then
@@ -308,7 +335,7 @@ elif ! press_until "$OUT_DIR/echo-lookup.log" lookup; then
   fail "Midnight Echo: pressing Look up online reached no lookup"
 elif ! within 20 wait_for "$OUT_DIR/echo-lookup.log" 'interaction: lyrics-view=' '"state":"synced"' '"origin":"lrclib_exact"'; then
   fail "Midnight Echo: the fetched synced sheet never rendered"
-elif ! smoke_wait "echo-lookup.log: three lines in a row" "$app_pid" walks "$OUT_DIR/echo-lookup.log"; then
+elif ! smoke_wait "echo-lookup.log: three lines in a row" "$app_pid" walks "$OUT_DIR/echo-lookup.times"; then
   fail "Midnight Echo: the highlight did not walk the fetched sheet"
 fi
 stop_app
@@ -337,8 +364,10 @@ stop_app
 start Slow slow
 if ! wait_for "$OUT_DIR/slow.log" 'interaction: lyrics-action-button=Look up online'; then
   fail "Slow Signal: the surface never showed Look up online"
-elif ! { looked_up_at="$(smoke_now_ms)" && press_until "$OUT_DIR/slow.log" lookup; }; then
+elif ! press_until "$OUT_DIR/slow.log" lookup; then
   fail "Slow Signal: pressing Look up online reached no lookup"
+elif ! within 10 smoke_wait "the question about Slow Signal" "$app_pid" slow_asked_at >/dev/null; then
+  fail "Slow Signal: the lookup never asked LRCLIB"
 elif ! within 10 wait_for "$OUT_DIR/slow.log" 'interaction: lyrics-view=' '"state":"loading"' '"lookup_in_flight":true'; then
   fail "Slow Signal: the running lookup never rendered"
 elif ! within 10 wait_for "$OUT_DIR/slow.log" 'interaction: lyrics-action-button=Cancel'; then
@@ -349,7 +378,7 @@ elif ! within 5 wait_for "$OUT_DIR/slow.log" 'interaction: lyrics-view=' '"state
   fail "Slow Signal: Cancel did not return to the cancelled state"
 else
   # The player gives a lookup up by itself after 12 s. Only before that it was Cancel.
-  lookup_ms=$(($(smoke_now_ms) - looked_up_at))
+  lookup_ms=$(($(smoke_now_ms) - $(slow_asked_at)))
   echo "slow_lookup_cancelled_after_ms=$lookup_ms"
   ((lookup_ms < 11500)) ||
     fail "Slow Signal: cancelled $lookup_ms ms after the lookup began, which could be its own end"

@@ -44,12 +44,14 @@ if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.js
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp' \
   dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$ROOT/scripts/smoke-wait.sh" \
+  "$ROOT/scripts/presentation-playback-probe.py" \
   >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
 source "$3"
+PROBE="$4"
 
 export GDK_BACKEND=x11
 export GDK_DEBUG=no-portals
@@ -67,6 +69,7 @@ export OKP_SKIP_DEB_SELF_INSTALL=1
 export OKP_PICTURES_DIR="$OUT_DIR/pictures"
 export OKP_DEBUG_INTERACTIONS=1
 export OKP_DEBUG_PLAYLIST_SMOKE=1
+export OKP_PRESENT_LOG="$OUT_DIR/presentation.jsonl"
 export XDG_RUNTIME_DIR="$OUT_DIR/runtime"
 export XDG_CONFIG_HOME="$OUT_DIR/config"
 export XDG_STATE_HOME="$OUT_DIR/state"
@@ -103,6 +106,8 @@ wait_for() { # needle count
 }
 
 smoke_wait "the film is loaded" "$app_pid" smoke_file_has "$LOG" 'playlist-smoke: file-loaded'
+# The file is open before its first frame is there, and a capture needs one.
+smoke_wait "the film moves on the screen" "$app_pid" python3 -I "$PROBE" ready "$OKP_PRESENT_LOG" >/dev/null
 window_id="$(xdotool search --name "OK Player" | head -n1)"
 press() {
   xdotool windowfocus --sync "$window_id" 2>/dev/null || xdotool windowfocus "$window_id" || true
