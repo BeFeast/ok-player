@@ -7013,14 +7013,12 @@ mod tests {
                 mpv.command_async(&["set", "pause", "yes"]).unwrap();
             }
             let first_id = mpv.load_file_async(&first).unwrap().unwrap();
-            let (expected, reserved) = if round % 2 == 0 {
+            let reserved = if round % 2 == 0 {
                 mpv.load_url(&url).unwrap();
-                (url.as_str(), None)
+                None
             } else {
-                let id = mpv
-                    .load_with_file_options(target, &[("start", "0.2".into())])
-                    .unwrap();
-                (target, id)
+                mpv.load_with_file_options(target, &[("start", "0.2".into())])
+                    .unwrap()
             };
             // Both commands must have run. The first FileLoaded alone can be transient.
             let deadline = Instant::now() + LOAD_LIMIT;
@@ -7041,14 +7039,27 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(2));
             }
+            // Some versions of mpv strip the file scheme from the path.
+            let path = mpv.reader().get_string("path").unwrap().unwrap();
             assert_eq!(
-                mpv.reader().get_string("path").unwrap().as_deref(),
-                Some(expected),
+                path.strip_prefix("file://").unwrap_or(&path),
+                target,
                 "round {round}"
             );
             if round % 2 == 1 {
                 assert_eq!(reserved, Some(first_id + 1));
-                assert_eq!(mpv.reader().get_double("start").unwrap(), Some(0.2));
+                while !mpv
+                    .reader()
+                    .get_double("time-pos")
+                    .unwrap()
+                    .is_some_and(|t| (t - 0.2).abs() < 0.01)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "round {round}: did not resume at 0.2 s"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
         }
     }
