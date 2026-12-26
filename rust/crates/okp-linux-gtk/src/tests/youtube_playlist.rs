@@ -677,6 +677,9 @@ fn a_film_opened_right_before_a_page_does_not_play_under_it() {
             assert!(Instant::now() < deadline, "the engine never answered");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!plays, "the film plays under the page, yt-dlp: {has_yt_dlp}");
+        assert!(
+            !plays,
+            "the film plays under the page, yt-dlp: {has_yt_dlp}"
+        );
     }
 }
