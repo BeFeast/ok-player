@@ -1,6 +1,6 @@
 //! A visibility policy is scoped to a single authenticated catalogue. It is
 //! a convenience for browsing, never a substitute for Jellyfin parental controls.
-use super::{Failure, Server, field};
+use super::{Failure, Server, field, in_turn, turn_left};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
@@ -286,6 +286,7 @@ impl Visibility {
             return Ok(());
         }
         let failed = AtomicBool::new(false);
+        let left = turn_left();
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
             for chunk in pending.chunks(pending.len().div_ceil(WORKERS)) {
@@ -293,16 +294,22 @@ impl Visibility {
                 workers.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || -> Result<(), Failure> {
-                            for &item in chunk {
-                                if failed.load(Ordering::Acquire) {
-                                    break;
+                            let work = || {
+                                for &item in chunk {
+                                    if failed.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    if let Err(error) = self.check(server, item) {
+                                        failed.store(true, Ordering::Release);
+                                        return Err(error);
+                                    }
                                 }
-                                if let Err(error) = self.check(server, item) {
-                                    failed.store(true, Ordering::Release);
-                                    return Err(error);
-                                }
+                                Ok(())
+                            };
+                            match left {
+                                Some(left) => in_turn(left, work),
+                                None => work(),
                             }
-                            Ok(())
                         })
                         .map_err(|_| Failure::Unavailable)?,
                 );

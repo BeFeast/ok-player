@@ -361,7 +361,8 @@ impl Jellyfin {
     ) -> Result<Result<T, Failure>, Failure> {
         match &answer {
             Err(Failure::Denied) => self.libraries.refuse(root),
-            // The others would not answer either, each only after its time is up.
+            // When it is away, the others would not answer either. One that hangs is not asked again
+            // in this turn: see `in_turn`.
             Err(Failure::Unavailable) => server.account()?,
             Err(Failure::InvalidReply) | Ok(_) => {}
             Err(_) => return answer.map(Ok),
