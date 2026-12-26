@@ -1,7 +1,9 @@
 package com.befeast.okplayer.tv
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -88,6 +90,64 @@ class SessionTest {
 
     private fun FakeCore.asked() = requests.filter { it.getString("action") == "children" }
         .map { "${it.getString("parent")} ${it.getInt("offset")}" }
+
+    @Test
+    fun choosingARefusedLibraryTwiceReturnsToTheLastFolderRead() = runTest {
+        val core = twoLibraries(this) { parent, _ ->
+            if (parent == "shows") Reply(entries = listOf(series))
+            else Reply(entries = listOf(FakeCore.EPISODE), nextOffset = 36)
+        }
+        core.session.pair()
+        core.session.open(listOf(shows))
+        core.session.open(listOf(shows, series))
+        val first = CompletableDeferred<Unit>()
+        core.beforeReply = { if (core.asked().count { it == "movies 0" } == 2) first.await() }
+        core.replies["children"] = { denied }
+        val pending = launch { core.session.open(listOf(FakeCore.MOVIES)) }
+        advanceUntilIdle()
+        core.session.open(listOf(FakeCore.MOVIES))
+        first.complete(Unit)
+        pending.join()
+        assertEquals(listOf(shows, series), core.session.path)
+        assertEquals(listOf(FakeCore.EPISODE), core.session.entries)
+        assertEquals(36, core.session.nextOffset)
+        assertEquals("Access denied", core.session.error)
+    }
+
+    @Test
+    fun openingAChildClosedByLoadMoreShowsTheRefusalAndReturnsToTheLibrary() = runTest {
+        val season = Item("season", "One", "Season", true)
+        val core = twoLibraries(this) { parent, offset ->
+            when {
+                parent == "shows" -> Reply(entries = listOf(series))
+                offset == 36 -> denied.copy(closed = listOf(ClosedFolder("shows", "season")))
+                parent == "series" -> Reply(entries = listOf(season), nextOffset = 36)
+                else -> Reply(error = "Check the Jellyfin request and try again.")
+            }
+        }
+        core.session.pair()
+        core.session.open(listOf(shows))
+        core.session.open(listOf(shows, series))
+        val more = CompletableDeferred<Unit>()
+        val child = CompletableDeferred<Unit>()
+        core.beforeReply = {
+            when (it.getString("parent")) {
+                "series" -> more.await()
+                "season" -> child.await()
+            }
+        }
+        val pending = launch { core.session.open(listOf(shows, series), 36) }
+        advanceUntilIdle()
+        val chosen = launch { core.session.open(core.session.path + core.session.entries.single()) }
+        advanceUntilIdle()
+        more.complete(Unit)
+        pending.join()
+        child.complete(Unit)
+        chosen.join()
+        assertEquals("Access denied", core.session.error)
+        assertEquals(listOf(shows), core.session.path)
+        assertEquals(listOf(series), core.session.entries)
+    }
 
     @Test
     fun aRefusedLibraryLeavesTheOtherOneOnScreenAndIsAskedForAgain() = runTest {
