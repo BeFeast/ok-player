@@ -130,7 +130,7 @@ pub(crate) fn poll_queue_resume_beside(state: &Rc<RefCell<PlayerState>>, surface
         // Now, and not with the end of this poll: the controls of the player would be over the page
         // until the next one.
         surface.set_has_media(true);
-        if state.lanes.active() == MediaLane::Music {
+        if state.lanes.active() == okp_core::media_lanes::MediaLane::Music {
             surface.music_owns.set(true); // an album goes to its page only when it is chosen
         }
     }

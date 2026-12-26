@@ -1429,8 +1429,11 @@ mod tests {
 
         okp_core::queue_resume::save(&profile, &saved).unwrap();
         let state = player_with(root.path(), &gone);
-        let queue = &mut state.borrow_mut().queue_resume;
-        queue.launch(Some(&profile), false, false, true);
+        let launch = |player: &mut PlayerState| {
+            let queue = &mut player.queue_resume;
+            queue.launch(Some(&profile), false, false, true);
+        };
+        launch(&mut state.borrow_mut());
         trashed(&state);
         let left = okp_core::queue_resume::take(&profile).unwrap();
         assert_eq!(left.expect("the others").entries, saved.entries[1..]);

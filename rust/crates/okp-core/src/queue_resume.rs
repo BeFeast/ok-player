@@ -52,7 +52,7 @@ pub enum Slot {
 
 impl Slot {
     /// In the order that wins when two documents have the same time.
-    const ALL: [Self; 3] = [Self::Shared, Self::Jellyfin, Self::YouTube];
+    pub(crate) const ALL: [Self; 3] = [Self::Shared, Self::Jellyfin, Self::YouTube];
 }
 
 /// The working order, including duplicates and Play Next insertions.
