@@ -98,10 +98,18 @@ fn perform(request: &Request, tools: &[ManagedTool], setting: &ManagedToolsSetti
         let tool = tools.iter().find(|tool| tool.spec().name == name)?;
         tool.installed()
     };
+    reply(&request.data_dir, installed)
+}
+
+/// Whether a check is under way is asked before the files are. In the other order
+/// a check that ends in between gives "no copy, and nothing is being installed"
+/// while the new copy is there.
+fn reply(data_dir: &Path, installed: impl Fn(&str) -> Option<PathBuf>) -> Reply {
+    let updating = updating().contains(data_dir);
     Reply {
         yt_dlp: installed("yt-dlp"),
         deno: installed("deno"),
-        updating: updating().contains(&request.data_dir),
+        updating,
     }
 }
 
@@ -152,6 +160,7 @@ mod tests {
     use okp_core::managed_tools::{Checksums, Packaging};
     use okp_core::sha256sums::sha256_hex;
     use serde_json::{Value, json};
+    use std::cell::Cell;
     use std::fs;
     use std::time::{Duration, Instant};
 
@@ -230,6 +239,20 @@ mod tests {
         let reply = settled(data.path(), release.path());
         assert_eq!(reply.yt_dlp, None);
         assert_eq!(fs::read(reply.deno.unwrap()).unwrap(), b"runtime");
+    }
+
+    #[test]
+    fn a_check_that_ends_while_the_copies_are_looked_up_is_still_under_way_in_the_reply() {
+        let data = tempfile::tempdir().unwrap();
+        assert!(updating().insert(data.path().to_owned()));
+        let ends = Cell::new(Some(Updating(data.path().to_owned())));
+        // The look comes just before the copy is there, and the check ends right after it.
+        let too_early = |_: &str| {
+            drop(ends.take());
+            None
+        };
+        assert!(reply(data.path(), too_early).updating, "ask again");
+        assert!(!reply(data.path(), too_early).updating);
     }
 
     #[test]
