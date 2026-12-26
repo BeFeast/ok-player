@@ -1200,7 +1200,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard source.kind == .local else { return "Only local files can be removed from this card." }
             let reply = client.dispatch(.history(action: .remove(source: source)))
             if let error = HistoryPageModel.failure(of: reply) { return error }
-            history.page.onPosterEvict(source.location)
+            history.page.onPosterEvict([source.location])
             history.page.refresh()
         }
         switch client.dispatch(.close) {

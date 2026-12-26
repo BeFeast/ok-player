@@ -26,12 +26,14 @@ final class PosterDecodes: @unchecked Sendable {
     private let patience: TimeInterval
     /// The number the system gave a network volume as it was mounted, and none for a local one.
     let network: @Sendable (String) -> Int64?
+    private let isMounted: @Sendable (String) -> Bool
     /// Whether a film from a network volume opens or plays. Only under `ended`.
     private var filmComesFirst = false
 
     init(queue: DispatchQueue?, patience: TimeInterval, volumes: @escaping @Sendable () -> (String) -> String,
-         network: @escaping @Sendable (String) -> Int64?) {
+         network: @escaping @Sendable (String) -> Int64?, isMounted: @escaping @Sendable (String) -> Bool) {
         self.queue = queue
+        self.isMounted = isMounted
         self.patience = patience
         self.volumes = volumes
         self.network = network
@@ -51,6 +53,16 @@ final class PosterDecodes: @unchecked Sendable {
     func isOnNetwork(_ path: String) -> Bool { networkNumber(of: path) != nil }
 
     func networkNumber(of path: String) -> Int64? { network(volumes()(path)) }
+
+    /// Like that, and 0, which no mount has, for a volume that is not there now.
+    func mountNumber(of path: String) -> Int64? {
+        let volume = volumes()(path)
+        return network(volume) ?? (isMounted(volume) ? nil : 0)
+    }
+
+    @Sendable static func isMounted(_ volume: String) -> Bool {
+        volume == "/" || !Set(mounts()).isDisjoint(with: [volume, "/System/Volumes/Data" + volume])
+    }
 
     private func lane(_ volume: String) -> Lane {
         lock.withLock {
@@ -241,7 +253,8 @@ final class HistoryPosters: @unchecked Sendable {
          isTurned: @escaping @Sendable (String) -> Bool? = UprightPicture.isTurned,
          fingerprint: @escaping @Sendable (String) -> String? = HistoryPosters.fingerprint,
          volumes: @escaping @Sendable () -> (String) -> String = PosterDecodes.mountedVolumes,
-         network: @escaping @Sendable (String) -> Int64? = PosterDecodes.networkNumber, patience: TimeInterval = 5,
+         network: @escaping @Sendable (String) -> Int64? = PosterDecodes.networkNumber,
+         isMounted: @escaping @Sendable (String) -> Bool = PosterDecodes.isMounted, patience: TimeInterval = 5,
          pauses: (first: TimeInterval, later: TimeInterval) = (60, 600),
          mounts: NotificationCenter = NSWorkspace.shared.notificationCenter) {
         let sibling: URL? = directory.flatMap { folder in
@@ -255,7 +268,8 @@ final class HistoryPosters: @unchecked Sendable {
         }
         let shared = sibling != nil && history?.directory?.path == sibling?.path ? history : nil
         self.queue = shared?.queue ?? queue ?? DispatchQueue(label: "uk.oklabs.ok-player.history-posters", qos: .utility)
-        self.decodes = shared?.decodes ?? PosterDecodes(queue: queue, patience: patience, volumes: volumes, network: network)
+        self.decodes = shared?.decodes ?? PosterDecodes(queue: queue, patience: patience, volumes: volumes, network: network,
+                                                        isMounted: isMounted)
         self.isTurned = isTurned
         self.fingerprint = fingerprint
         self.pauses = pauses
@@ -657,15 +671,18 @@ final class HistoryPosters: @unchecked Sendable {
     /// of the open file share the decoder and the cache.
     func image(path: String, duration: Double, privateSession: Bool, retry: Bool = false) async -> CGImage? {
         guard !Task.isCancelled, !privateSession, canDecode, let allowed = revision(of: path) else { return nil }
-        let image = await lookOrMake(path: path, duration: duration, revision: allowed, retry: retry)
-        if image == nil, !Task.isCancelled { putOff(path, revision: allowed) }
-        return image
+        let cached = await preview(path: path, mounted: nil)
+        var image = cached?.image
+        if let cached, image == nil {
+            image = await make(path: path, cached, duration: duration, revision: allowed, retry: retry)
+        }
+        if image == nil, !Task.isCancelled { putOff(path, key: cached?.key, revision: allowed) }
+        return current(allowed) ? image : nil
     }
 
-    private func lookOrMake(path: String, duration: Double, revision allowed: Revision, retry: Bool) async -> CGImage? {
-        guard let cached = await preview(path: path, mounted: nil),
-              !Task.isCancelled, current(allowed) else { return nil }
-        if let image = cached.image { return image }
+    private func make(path: String, _ cached: (key: String, image: CGImage?, volume: String), duration: Double,
+                      revision allowed: Revision, retry: Bool) async -> CGImage? {
+        guard !Task.isCancelled, current(allowed) else { return nil }
         let cancelled = PosterCancellation()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { reply in
@@ -783,13 +800,17 @@ final class HistoryPosters: @unchecked Sendable {
     /// After any attempt without a picture of a video on a network volume the next one has a
     /// time to come. The attempt may never have got to the video: it can have gone with its
     /// volume, or be different each time because it is still being copied.
-    private func putOff(_ path: String, revision: Revision) {
-        let mount = decodes.networkNumber(of: path)
+    private func putOff(_ path: String, key: String?, revision: Revision) {
+        let mount = decodes.mountNumber(of: path)
         lock.withLock {
-            let last = misses[path]
-            guard holds(revision), last != nil || mount != nil, (last?.until ?? .distantPast) <= Date() else { return }
+            guard holds(revision) else { return }
+            guard let mount else { return misses[path] = nil }
+            var last = misses[path]
+            // That there is no picture was said of another version of the file.
+            if let key, last?.until == .distantFuture, last?.key != key { last = nil }
+            guard (last?.until ?? .distantPast) <= Date() else { return }
             let tries = last?.tries ?? 0
-            misses[path] = Miss(key: last?.key ?? "", mount: last?.mount ?? mount!, tries: tries + 1,
+            misses[path] = Miss(key: last?.key ?? "", mount: last?.mount ?? mount, tries: tries + 1,
                                 until: Date().addingTimeInterval(tries == 0 ? pauses.first : pauses.later))
         }
     }

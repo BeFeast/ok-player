@@ -20,9 +20,12 @@ final class NetworkPosterTests: XCTestCase {
         var asked: [String] { lock.withLock { read } }
         var together: Int { lock.withLock { most } }
         func answers(_ sample: PosterSample) { lock.withLock { answer = sample } }
+        private var away = false
+        func isMounted(_ volume: String) -> Bool { !volume.hasSuffix("/server") || lock.withLock { !away } }
+        func eject(_ value: Bool) { lock.withLock { away = value } }
         func mountAgain() { lock.withLock { number += 1 } }
         func mount(_ volume: String) -> Int64? {
-            volume.hasSuffix("/server") || volume.hasSuffix("/nas") ? lock.withLock { number } : nil
+            isMounted(volume) && (volume.hasSuffix("/server") || volume.hasSuffix("/nas")) ? lock.withLock { number } : nil
         }
         func sample(_ path: String) -> PosterSample {
             lock.withLock {
@@ -62,7 +65,7 @@ final class NetworkPosterTests: XCTestCase {
         let volumes = ["server", "nas", "disk"].map { root.appendingPathComponent($0).path }
         return HistoryPosters(directory: folder ?? saved, diskLimit: diskLimit, sampler: { path, _ in server.sample(path) }, isTurned: isTurned,
                               volumes: { { path in volumes.first { path.hasPrefix($0 + "/") } ?? "/" } },
-                              network: { server.mount($0) }, pauses: pauses, mounts: mounts)
+                              network: { server.mount($0) }, isMounted: { server.isMounted($0) }, pauses: pauses, mounts: mounts)
     }
 
     private func width(_ posters: HistoryPosters, _ film: String, retry: Bool = false) async -> Int? {
@@ -441,6 +444,61 @@ final class NetworkPosterTests: XCTestCase {
         card.cancel()
     }
 
+    func testACardOpenedWithoutItsVolumeAsksWhenThatIsMounted() async throws {
+        let server = Server(), film = try film("server/a.mkv"), center = NotificationCenter()
+        let away = root.appendingPathComponent("server"), aside = root.appendingPathComponent("aside")
+        try FileManager.default.moveItem(at: away, to: aside)
+        server.eject(true)
+        let posters = posters(server, mounts: center), entry = entry(film)
+        let shown = expectation(description: "the picture")
+        let card = Task {
+            let width = await posters.displayedImage(for: entry, privateSession: false)?.width
+            XCTAssertEqual(width, 16)
+            shown.fulfill()
+        }
+        for _ in 0..<100 where posters.nextTry(film) == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try await Task.sleep(for: .milliseconds(100))
+        try FileManager.default.moveItem(at: aside, to: away)
+        server.eject(false)
+        center.post(name: NSWorkspace.didMountNotification, object: nil)
+        await fulfillment(of: [shown], timeout: 5)
+        card.cancel()
+        XCTAssertTrue(PosterDecodes.isMounted("/"))
+        XCTAssertTrue(PosterDecodes.isMounted("/dev"))
+        XCTAssertFalse(PosterDecodes.isMounted("/Volumes/\(UUID().uuidString)"))
+    }
+
+    /// The session answers with what a disk has said last, and looks again when it is asked.
+    @MainActor
+    func testHistoryOnScreenIsAskedAgainWhenAVolumeIsMounted() async throws {
+        let session = RecordingHistorySession(), center = NotificationCenter()
+        let history = HistoryIntegration(session: session.link, open: { _, _ in }, openFile: {}, posters: HistoryPosters(canDecode: false),
+                                         mounts: center)
+        func asked() async throws -> Int {
+            let before = session.queries.count
+            center.post(name: NSWorkspace.didMountNotification, object: nil)
+            try await Task.sleep(for: .milliseconds(50))
+            return session.queries.count - before
+        }
+        let hidden = try await asked()
+        XCTAssertEqual(hidden, 0)
+        history.setWelcomeShown(true)
+        let home = try await asked()
+        XCTAssertGreaterThan(home, 0)
+    }
+
+    func testANewVersionOfAFilmWithoutAPictureIsPutOffToo() async throws {
+        let server = Server(), film = try film("server/copy.mkv"), posters = posters(server)
+        server.answers(.nothing)
+        _ = await width(posters, film)
+        XCTAssertNil(posters.nextTry(film))
+        try Data(count: 50).write(to: URL(fileURLWithPath: film))
+        server.meanwhile = { path in try? Data(count: 99).write(to: URL(fileURLWithPath: path)) }
+        server.answers(.picture(Self.picture()))
+        _ = await width(posters, film)
+        XCTAssertEqual(try XCTUnwrap(posters.nextTry(film)).timeIntervalSinceNow, 60, accuracy: 5)
+    }
+
     func testACardThatIsGoneWaitsNoMore() async throws {
         let server = Server(), film = try film("server/a.mkv"), posters = posters(server)
         server.answers(.unanswered)
@@ -529,11 +587,13 @@ final class NetworkPosterTests: XCTestCase {
         let session = RecordingHistorySession()
         var entry = entry("/Films/a.mkv"), answer = HistoryActionResult.done
         entry.available = false
+        var second = entry
+        second.source.location = "/Films/b.mkv"
         XCTAssertTrue(entry.isMissing)
-        session.answer = { _ in HistoryFixtures.page(sections: [HistorySection(bucket: .earlier, header: "", entries: [entry])]) }
+        session.answer = { _ in HistoryFixtures.page(sections: [HistorySection(bucket: .earlier, header: "", entries: [entry, second])]) }
         session.reply = { _ in .history(result: answer) }
         let model = HistoryPageModel(session: session.link, open: { _, _ in }, reveal: { _ in })
-        var gone: [String] = []
+        var gone: [[String]] = []
         model.onPosterEvict = { gone.append($0) }
         model.refresh()
         model.refreshMissing()
@@ -543,7 +603,7 @@ final class NetworkPosterTests: XCTestCase {
         XCTAssertEqual(gone, [], "they are back")
         answer = .done
         model.requestRemoveMissing()
-        XCTAssertEqual(gone, ["/Films/a.mkv"])
+        XCTAssertEqual(gone, [["/Films/a.mkv", "/Films/b.mkv"]], "all at once: each time reads the whole folder")
     }
 
     func testMarkersOfAFilmOnANetworkVolumeAreNotLookedAt() throws {

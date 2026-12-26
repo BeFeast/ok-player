@@ -34,6 +34,8 @@ pub enum PosterSample {
 /// All that one picture may take from a network volume.
 const NETWORK_BYTES: u64 = 64 * 1024 * 1024;
 const PATIENCE: Duration = Duration::from_secs(6);
+/// Up to this many seconds a clip can be shorter than the distance of its key frames.
+const SHORT_CLIP: f64 = 30.0;
 
 fn create_headless_decoder(frugal: bool) -> Option<Mpv> {
     let mut options = vec![
@@ -215,9 +217,11 @@ fn sample_frame(
     let mut previous = None;
     let offsets = poster_sample_offsets(duration);
     let looks = offsets.iter().map(|offset| (*offset, false));
-    // A short clip can have one key frame, the black one it opens with.
+    // A short clip can have one key frame, the black one it opens with. In a long film
+    // seven of them have answered, and an exact look could take all that one may read.
+    let short = duration > 0.0 && duration <= SHORT_CLIP;
     let exact = [0.38, 0.5].map(|part| (duration * part, true));
-    for (offset, exact) in looks.chain(exact.into_iter().filter(|_| duration > 0.0)) {
+    for (offset, exact) in looks.chain(exact.into_iter().filter(|_| short)) {
         if previous == Some(offset) && !exact {
             continue;
         }
@@ -556,23 +560,31 @@ mod tests {
     #[test]
     fn a_short_clip_that_opens_in_black_gets_an_exact_frame() {
         let root = unique_temp_dir("okp-network-fade");
-        for (name, light, expected) in [
-            ("fade.mkv", "between(n\\,0\\,9)", true),
-            ("dark.mkv", "1", false),
+        for (name, light, expected, length) in [
+            ("fade.mkv", "between(n\\,0\\,9)", true, 8),
+            ("dark.mkv", "1", false, 8),
+            // Black at every key frame and lit between them.
+            ("long.mkv", "eq(mod(n\\,100)\\,0)", false, 40),
         ] {
             let path = root.path().join(name);
             let made = std::process::Command::new("ffmpeg")
                 .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
                 .arg(format!(
-                    "color=c=white:s=64x36:r=10:d=8,drawbox=color=black:t=fill:enable='{light}'"
+                    "color=c=white:s=64x36:r=10:d={length},drawbox=color=black:t=fill:enable='{light}'"
                 ))
-                .args(["-c:v", "mpeg4", "-g", "300", "-sc_threshold", "1000000000"])
+                .args(["-c:v", "mpeg4", "-g", "100", "-sc_threshold", "1000000000"])
                 .arg(&path)
                 .status()
                 .expect("ffmpeg is required for this test");
             assert!(made.success());
             let clip = path.to_str().unwrap();
-            let sampled = attempt(&on_network(clip), clip, 8.0, NETWORK_BYTES, PATIENCE);
+            let sampled = attempt(
+                &on_network(clip),
+                clip,
+                f64::from(length),
+                NETWORK_BYTES,
+                PATIENCE,
+            );
             assert_eq!(
                 matches!(sampled, PosterSample::Picture(_)),
                 expected,

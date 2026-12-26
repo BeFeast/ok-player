@@ -326,7 +326,7 @@ final class HistoryPageModel {
     @ObservationIgnored var onBack: () -> Void = {}
     @ObservationIgnored var onShowSettings: () -> Void = {}
     @ObservationIgnored var onPrivacyChanged: (Bool) -> Void = { _ in }
-    @ObservationIgnored var onPosterEvict: (String) -> Void = { _ in }
+    @ObservationIgnored var onPosterEvict: ([String]) -> Void = { _ in }
     @ObservationIgnored var onHistoryCleared: () -> Void = {}
     @ObservationIgnored var onToast: (String) -> Void = { _ in }
     @ObservationIgnored var onSaveVideo: (HistoryEntry) -> Void = { _ in }
@@ -490,7 +490,7 @@ final class HistoryPageModel {
             notice = "“\(entry.title)” was not removed from history: \(message)"
         } else {
             notice = nil
-            if entry.source.kind == .local { onPosterEvict(entry.source.location) }
+            if entry.source.kind == .local { onPosterEvict([entry.source.location]) }
             onToast("Removed from history")
         }
         refresh()
@@ -510,7 +510,7 @@ final class HistoryPageModel {
             notice = "“\(entry.title)” still points to the old place: \(message)"
         } else {
             notice = nil
-            onPosterEvict(entry.source.location)
+            onPosterEvict([entry.source.location])
             onToast("Found “\(url.lastPathComponent)”")
         }
         refresh()
@@ -541,7 +541,7 @@ final class HistoryPageModel {
             if case .history(.unchanged) = reply {
                 onToast("Nothing removed: the files are back")
             } else {
-                for source in sources where source.kind == .local { onPosterEvict(source.location) }
+                onPosterEvict(sources.filter { $0.kind == .local }.map(\.location))
                 onToast("Missing files removed from history")
             }
         }
@@ -595,7 +595,7 @@ final class HistoryPageModel {
             notice = "“\(entry.title)” was moved to Trash, but history could not be updated: \(message)"
         } else {
             notice = nil
-            onPosterEvict(entry.source.location)
+            onPosterEvict([entry.source.location])
             onToast("Moved to Trash")
         }
         refresh()

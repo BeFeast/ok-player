@@ -36,6 +36,7 @@ final class HistoryIntegration: NSObject {
          chrome: BrowserChrome? = nil,
          posters: HistoryPosters = HistoryPosters(),
          pageSize: UInt32 = 24,
+         mounts: NotificationCenter = NSWorkspace.shared.notificationCenter,
          reveal: @escaping (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }) {
         let welcome = ContinueWatchingModel(session: session, open: open)
         chrome?.welcome = welcome
@@ -54,6 +55,8 @@ final class HistoryIntegration: NSObject {
         shelfView = hosts.0
         historyPane = hosts.1
         super.init()
+        // The entries of its films say Offline until the session is asked about them again.
+        mounts.addObserver(self, selector: #selector(volumeMounted), name: NSWorkspace.didMountNotification, object: nil)
         MainActor.assumeIsolated {
             hosts.0.rootView.onBounds = { [weak self] in self?.shelfBounds = $0 }
             hosts.1.rootView.onBounds = { [weak self] in self?.pageBounds = $0 }
@@ -84,7 +87,7 @@ final class HistoryIntegration: NSObject {
         welcome.onShowSettings = openSettings
         welcome.onPrivacyChanged = posters.setPrivate
         page.onPrivacyChanged = posters.setPrivate
-        page.onPosterEvict = { [weak posters] path in posters?.evict(path: path) }
+        page.onPosterEvict = { [weak posters] paths in posters?.evict(paths: paths) }
         page.onHistoryCleared = { [weak self] in
             self?.posters.clear()
             self?.onHistoryCleared()
@@ -199,6 +202,14 @@ final class HistoryIntegration: NSObject {
         for case .history(.privateSession(let enabled)) in batch.events {
             posters.setPrivate(enabled)
         }
+        refreshShown()
+    }
+
+    @objc private func volumeMounted() {
+        DispatchQueue.main.async { [weak self] in self?.refreshShown() }
+    }
+
+    private func refreshShown() {
         if showsWelcome { refreshWelcome() }
         if showsHistory {
             page.refresh()
