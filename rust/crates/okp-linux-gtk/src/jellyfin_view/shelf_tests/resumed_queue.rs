@@ -446,6 +446,8 @@ fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
         player.settle();
         player.sign_in(&server);
         player.until("the second one is back", || player.paused_at(40.0));
+        // The viewer had paused it, and that is still their pause: what follows does not end it.
+        assert!(!player.state.borrow().history.is_held());
 
         // A song over it, then the viewer signs out and goes back.
         player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
