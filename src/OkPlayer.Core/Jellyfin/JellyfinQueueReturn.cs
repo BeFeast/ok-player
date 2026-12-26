@@ -707,7 +707,8 @@ public sealed class JellyfinQueueReturn(
     /// the file would list again. A longer one may hold more of the session: it stays private, and the next start does not
     /// bring it back. When what is in front had waited with its queue before the session, that one stays put away, unless it is
     /// the queue in front, also when the viewer has taken everything else out of it, or has changed it since the session in any
-    /// other way.</summary>
+    /// other way. How the session has shuffled or repeated it does not stay: then it plays as the one from before, with what the
+    /// viewer has set since.</summary>
     /// <param name="lane">The one in front.</param>
     /// <returns>Whether the queue is one like any other.</returns>
     public bool ChosenAnew(MediaLane lane)
@@ -722,7 +723,8 @@ public sealed class JellyfinQueueReturn(
             if (!same && !alone)
                 return false;
             _pageOfSession = false;
-            if (same || ReferenceEquals(player.Queue, _waited))
+            player.Queue?.PlayLike(before.Queue?.Repeat ?? before.Repeat, before.Queue?.Shuffle ?? before.Shuffle, before.Queue);
+            if (same) // else the session has taken the others out, and they come back once this one is closed
             {
                 Follow(null);
                 resume.GiveBack(before, parked: false);

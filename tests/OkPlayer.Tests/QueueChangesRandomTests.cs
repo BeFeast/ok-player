@@ -358,6 +358,7 @@ public sealed class QueueChangesRandomTests
         "get_PeekNext()", "get_PeekPrev()", "get_HasNext()", "get_HasPrev()", "get_AutoAdvanceTarget()",
         "AutoAdvanceOver(Func`2)", "Contains(String)", "NextWithout(IReadOnlySet`1)", "get_OfFolder()",
         "set_OfFolder(Boolean)",
+        "PlayLike(RepeatMode, Boolean, Playlist)", // on purpose: the viewer has not done it, and the other one plays so already
     ];
 
     /// <summary>A new way to change a queue, also one of a name that is there, has to tell <see cref="QueueChanges"/>, and to be in the test below.</summary>

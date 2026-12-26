@@ -1580,6 +1580,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     [InlineData("in another order")]
     [InlineData("a playlist")]
     [InlineData("added to, and later too")]
+    [InlineData("in another order, and changed later")]
     public void Another_queue_with_the_waiting_video_stays_as_it_is_and_private(string queue)
     {
         var waiting = _core.Take([Page, File, "/films/last.mkv"], 0, Left);
@@ -1598,10 +1599,11 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _return.Plays(300, 600);
         if (queue.StartsWith("added to", StringComparison.Ordinal))
             _player.Queue!.QueueInsert(Page, ["/films/private.mkv"], QueueInsertMode.Append);
-        else if (queue == "in another order")
+        else if (queue.StartsWith("in another order", StringComparison.Ordinal))
             _player.Queue!.Reorder(1, 2);
+        _player.Queue!.Repeat = RepeatMode.All;
         SetPrivate(false);
-        if (queue == "added to, and later too")
+        if (queue is "added to, and later too" or "in another order, and changed later")
             _player.Queue!.QueueInsert(Page, ["/films/added.mkv"], QueueInsertMode.Append);
         Playlist before = _player.Queue!;
         string[] entries = [.. before.Items];
@@ -1609,11 +1611,13 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.False(_return.ChosenAnew(MediaLane.Video));
         Assert.Same(before, _player.Queue);
         Assert.Equal(entries, before.Items);
+        Assert.Equal(RepeatMode.All, before.Repeat); // and plays on as the session has left it
         Assert.Equal((true, true), (Resume.Withheld, Resume.Guest));
         Assert.True(Resume.OpensFromPrivate(inQueue: true));
         Assert.NotNull(Resume.PutAway);
         _player.Closes(); // the one that waited, with what the viewer has done to it since the session
-        string[] later = queue == "added to, and later too" ? ["/films/added.mkv"] : [];
+        string[] later = queue.EndsWith("later too", StringComparison.Ordinal) || queue.EndsWith("changed later", StringComparison.Ordinal)
+            ? ["/films/added.mkv"] : [];
         Assert.Equal([Page, File, "/films/last.mkv", .. later], _player.Queue!.Items);
     }
 
@@ -1677,6 +1681,72 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal(left, Quit()!.Value.Items);
     }
 
+    /// <summary>What the session has taken out of Up Next is not lost when the viewer chooses the video that is left.</summary>
+    [Theory]
+    [InlineData(false, new[] { Page, File, "/films/last.mkv" })]
+    [InlineData(true, new[] { Page, "/films/last.mkv" })] // it took one out, and the viewer has cleared the rest afterwards
+    public void A_queue_that_a_session_has_cleared_comes_back_also_when_its_video_is_chosen(bool viewerClears, string[] left)
+    {
+        var waiting = _core.Take([Page, File, "/films/last.mkv"], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, Page, false);
+        _return.CameBack(waiting);
+        SetPrivate(true);
+        _return.Open(Page);
+        _return.Plays(300, 600);
+        if (viewerClears)
+            Assert.True(_player.Queue!.Remove(2));
+        else
+            Assert.True(_player.Queue!.ClearQueue());
+        SetPrivate(false);
+        if (viewerClears)
+            Assert.True(_player.Queue!.ClearQueue());
+
+        Assert.True(_return.ChosenAnew(MediaLane.Video));
+
+        Assert.Equal([Page], _player.Queue!.Items);
+        Assert.Equal((false, false), (Resume.Withheld, Resume.Guest)); // it is written to History
+        _player.Closes();
+        Assert.Equal(left, _player.Queue!.Items);
+    }
+
+    /// <summary>The next start brings them back with the queue, so they are of the same time as its entries.</summary>
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)] // it was shuffled and repeated before the session
+    [InlineData(false, true, false)] // the viewer has set them since
+    [InlineData(false, false, true)] // the session has taken the others out
+    public void How_a_session_has_shuffled_and_repeated_a_queue_goes_once_its_video_is_chosen(bool before, bool since, bool cleared)
+    {
+        string[] rows = [Page, .. Enumerable.Range(0, 12).Select(i => $"/films/{i}.mkv")];
+        var waiting = _core.Take(rows, 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, Page, false);
+        if (before)
+            (_player.Queue!.Repeat, _player.Queue.Shuffle) = (RepeatMode.All, true);
+        int[] order = [.. _player.Queue!.ShuffledOrder];
+        _return.CameBack(waiting);
+        SetPrivate(true);
+        _return.Open(Page);
+        _return.Plays(300, 600);
+        Playlist front = _player.Queue!;
+        front.Repeat = RepeatMode.One;
+        front.Shuffle = false;
+        front.Shuffle = true;
+        if (cleared)
+            Assert.True(front.ClearQueue());
+        SetPrivate(false);
+        if (since)
+            (front.Repeat, front.Shuffle) = (RepeatMode.Off, false);
+        if (since)
+            (front.Repeat, front.Shuffle) = (RepeatMode.All, true);
+
+        Assert.True(_return.ChosenAnew(MediaLane.Video));
+
+        Assert.Same(front, _player.Queue);
+        Assert.Equal((before || since ? RepeatMode.All : RepeatMode.Off, before || since), (front.Repeat, front.Shuffle));
+        if (!since)
+            Assert.Equal(cleared ? [] : order, front.ShuffledOrder);
+    }
+
     /// <summary>Whatever a session and the viewer after it do to the queue: once it is like any other, nothing of the session is
     /// in it, and without a step in the session it always is. OKP_RANDOM_CHOSEN = "seed count" tries more of them.</summary>
     [Fact]
@@ -1708,26 +1778,41 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _return.Plays(300, 600);
         Playlist front = _player.Queue!;
         var steps = new List<string>();
+        var mayGo = new HashSet<string>(); // what the viewer has taken out
+        (RepeatMode Repeat, bool Shuffle) modes = (front.Repeat, front.Shuffle);
         bool Steps(int count, string folder)
         {
             bool any = false;
             for (; count > 0; count--)
             {
-                int at = random.Next(front.Count), to = random.Next(front.Count), kind = random.Next(folder == "/films/" ? 6 : 5);
+                int at = random.Next(front.Count), to = random.Next(front.Count), kind = random.Next(folder == "/films/" ? 8 : 7);
                 string file = $"{folder}{++added}.mkv";
+                string[] was = [.. front.Items];
                 bool done = kind switch
                 {
                     0 => front.QueueInsert(Page, [file], QueueInsertMode.Append) is not null,
                     1 => front.QueueInsert(Page, [file], QueueInsertMode.PlayNext) is not null,
                     2 => at != to && front.Reorder(at, to),
-                    3 or 5 => front.Items[at] != Page && front.Remove(at),
-                    _ => random.Next(4) == 0 && front.ClearQueue(),
+                    3 or 7 => front.Items[at] != Page && front.Remove(at),
+                    4 => Turn(() => front.Repeat = front.Repeat == RepeatMode.All ? RepeatMode.One : RepeatMode.All),
+                    5 => Turn(() => front.Shuffle = !front.Shuffle),
+                    _ => random.Next(3) == 0 && front.ClearQueue(),
                 };
-                any |= done;
+                any |= done && kind is not (4 or 5);
+                if (folder == "/films/")
+                {
+                    mayGo.UnionWith(was.Except(front.Items));
+                    modes = (kind == 4 ? front.Repeat : modes.Repeat, kind == 5 ? front.Shuffle : modes.Shuffle);
+                }
                 if (done)
                     steps.Add($"{folder} {kind} {at} {to}");
             }
             return any;
+        }
+        static bool Turn(Action turn)
+        {
+            turn();
+            return true;
         }
         bool touched = random.Next(3) > 0 && Steps(random.Next(1, 4), "/private/");
         SetPrivate(false);
@@ -1737,8 +1822,11 @@ public sealed class JellyfinQueueReturnTests : IDisposable
 
         string what = $"turn {turn}: {string.Join("; ", steps)} -> {string.Join(' ', front.Items)}";
         Assert.True(given || touched, what);
+        string[] still = Resume.PutAway?.Queue is { } waits ? [.. waits.Items] : [.. front.Items];
+        Assert.True(rows.All(row => still.Contains(row) || mayGo.Contains(row)), $"{what}; lost, there is {string.Join(' ', still)}");
         if (given)
         {
+            Assert.True(modes == (front.Repeat, front.Shuffle), $"{what}; {front.Repeat} {front.Shuffle}, not {modes}");
             Assert.False(front.Items.Any(item => item.StartsWith("/private/", StringComparison.Ordinal)), what);
             Assert.False(Quit()!.Value.Items.Any(item => item.StartsWith("/private/", StringComparison.Ordinal)), what);
         }
