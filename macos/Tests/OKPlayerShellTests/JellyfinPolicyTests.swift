@@ -61,6 +61,19 @@ final class JellyfinPolicyTests: XCTestCase {
         stops = 0
     }
 
+    /// The server answers the first policy it keeps back.
+    private func answerHeld() throws {
+        let answer = try XCTUnwrap(held.first, "no policy is on its way")
+        held.removeFirst()
+        answer()
+    }
+
+    private func passTime() throws {
+        let next = try XCTUnwrap(later.first, "nothing was put off")
+        later.removeFirst()
+        next.work()
+    }
+
     private func play(_ status: Status = .playing, at position: Double, isPrivate: Bool = false) {
         library.observePlayback(SessionSnapshot(status: status, source: film, timePos: position, duration: 7200),
                                 privateSession: isPrivate)
@@ -142,7 +155,7 @@ final class JellyfinPolicyTests: XCTestCase {
         XCTAssertEqual(library.libraries.map(\.id), ["films"])
     }
 
-    func testEverythingAskedMeanwhileWaitsForOnePolicy() {
+    func testEverythingAskedMeanwhileWaitsForOnePolicy() throws {
         owe()
         holds = true
         var found: [String] = []
@@ -153,7 +166,7 @@ final class JellyfinPolicyTests: XCTestCase {
         XCTAssertEqual(actions, ["visibility"])
         XCTAssertTrue(library.payingPolicy)
         policy = there
-        held.removeFirst()()
+        try answerHeld()
         XCTAssertEqual(policies.count, 1)
         XCTAssertEqual(found, ["tide"])
         XCTAssertEqual(library.items.map(\.title), ["sea"])
@@ -219,16 +232,16 @@ final class JellyfinPolicyTests: XCTestCase {
         library.prepareScenes(ahead: true)
         XCTAssertEqual(actions, [], "nobody asked for anything")
         XCTAssertEqual(later.map(\.after), [JellyfinLibrary.policyRetry])
-        later.removeFirst().work()
+        try passTime()
         XCTAssertEqual(actions, ["visibility"])
         XCTAssertEqual(later.count, 1)
         // The viewer was faster. What was put off before that is void.
         library.refresh()
         XCTAssertEqual(policies.count, 2)
-        later.removeFirst().work()
+        try passTime()
         XCTAssertEqual(policies.count, 2)
         policy = there
-        later.removeFirst().work()
+        try passTime()
         XCTAssertEqual(policies.count, 3)
         XCTAssertFalse(library.policyOwed)
         play(at: 105)
@@ -249,7 +262,7 @@ final class JellyfinPolicyTests: XCTestCase {
     }
 
     /// Only that answer may be shown: a library was hidden while the one before was on its way.
-    func testARefreshWhileThePolicyIsOnItsWaySendsItOnceMoreBeforeAnythingIsListed() {
+    func testARefreshWhileThePolicyIsOnItsWaySendsItOnceMoreBeforeAnythingIsListed() throws {
         owe()
         holds = true
         library.query = "sea"
@@ -259,12 +272,12 @@ final class JellyfinPolicyTests: XCTestCase {
         library.refresh()
         XCTAssertEqual(policies.count, 1)
         policy = there
-        held.removeFirst()()
+        try answerHeld()
         XCTAssertEqual(policies.count, 2)
         XCTAssertTrue(library.libraries.isEmpty && library.items.isEmpty && library.policyOwed)
         XCTAssertEqual(policies.last?["private_libraries"] as? [String], ["films"])
         policy.libraries = []
-        held.removeFirst()()
+        try answerHeld()
         XCTAssertEqual(policies.count, 2)
         XCTAssertFalse(library.policyOwed)
         XCTAssertEqual(library.items.map(\.title), ["sea"])
@@ -345,7 +358,7 @@ final class JellyfinPolicyTests: XCTestCase {
     }
 
     /// A saved playlist waits for its answer in a task, which has to go on whatever happens to the account.
-    @MainActor func testASignOutAnswersWhatWaits() async {
+    @MainActor func testASignOutAnswersWhatWaits() async throws {
         owe()
         holds = true
         let asked = expectation(description: "asked")
@@ -367,7 +380,7 @@ final class JellyfinPolicyTests: XCTestCase {
         policy = away
         library.setShowAdult(true)
         policy = there
-        held.removeFirst()()
+        try answerHeld()
         XCTAssertTrue(library.policyOwed)
         library.refresh()
         XCTAssertFalse(library.policyOwed)
