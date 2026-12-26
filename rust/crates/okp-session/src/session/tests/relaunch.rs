@@ -725,6 +725,127 @@ fn relaunch_replacement_commits_only_if_still_current() {
     }
 }
 
+/// The rows, the current one and where it starts, without the modes of Up Next.
+fn place(queue: Option<ResumeQueue>) -> Option<(Vec<queue_resume::Entry>, usize, f64)> {
+    queue.map(|queue| (queue.entries, queue.index, queue.position))
+}
+
+/// #1678: the disk of what plays says nothing, and the document is still written in time.
+#[test]
+fn relaunch_a_disk_that_does_not_answer_at_the_quit_costs_no_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    session.set_quit_save_timeout(Duration::from_secs(6));
+    let silence = queue_resume::silent_disk::Silence::of(queue.current_path().unwrap());
+    let result = session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    assert!(
+        matches!(result, DispatchResult::Accepted { .. }),
+        "{result:?}"
+    );
+    let document = fs::read_to_string(dir.path().join("queue-resume.json")).unwrap();
+    assert!(document.contains("no_answer"), "{document}");
+    drop((silence, session));
+    assert_eq!(
+        place(queue_resume::take(dir.path()).unwrap()),
+        place(Some(queue))
+    );
+}
+
+/// #1678: a quit while the film that came back still loads cost all of Up Next.
+#[test]
+fn relaunch_a_quit_before_the_restored_film_loads_keeps_the_queue_and_its_place() {
+    for fails in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = fixture(dir.path());
+        if fails {
+            // Nothing follows that would play in its place.
+            queue.index = 5;
+        }
+        queue_resume::save(dir.path(), &queue).unwrap();
+        // And again at the next launch.
+        for _ in 0..2 {
+            let (session, engine) = session_at(dir.path());
+            session.dispatch(&Command::RestoreQueue {});
+            assert!(wait_for(|| session.snapshot().status == Status::Opening));
+            if fails {
+                engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+                assert!(wait_for(|| session.snapshot().status != Status::Opening));
+            }
+            session.dispatch(&Command::CloseForQuit {
+                queue_incomplete: false,
+            });
+            drop(session);
+            let document = dir.path().join("queue-resume.json");
+            assert!(document.exists(), "fails: {fails}");
+        }
+        assert_eq!(
+            place(queue_resume::take(dir.path()).unwrap()),
+            place(Some(queue))
+        );
+    }
+}
+
+/// What the viewer did meanwhile counts, not the place it was to start at.
+#[test]
+fn relaunch_a_restored_film_that_loads_is_replaced_or_forgotten_is_not_saved_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let other = MediaSource::local(queue.entries[4].local_path().unwrap());
+    let history = |action| Command::History { action };
+    let commands = [
+        history(HistoryAction::Clear {}),
+        history(HistoryAction::Remove {
+            source: other.clone(),
+        }),
+        Command::Close {},
+        resume(false),
+        private(true),
+        Command::Playlist {
+            action: PlaylistAction::OpenTitle {
+                source: other,
+                resume_from: None,
+            },
+        },
+    ];
+    let quit = |session: Session| {
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        queue_resume::take(dir.path()).unwrap()
+    };
+    let opening = || {
+        queue_resume::save(dir.path(), &queue).unwrap();
+        let (session, engine) = session_at(dir.path());
+        session.dispatch(&Command::RestoreQueue {});
+        assert!(wait_for(|| session.snapshot().status == Status::Opening));
+        (session, engine)
+    };
+    let (session, engine) = opening();
+    engine.publish(
+        |state| {
+            state.playback.time_pos = Some(120.0);
+            state.playback.duration = Some(180.0);
+        },
+        vec![file_loaded()],
+    );
+    assert!(wait_for(|| session.snapshot().status != Status::Opening));
+    assert!(wait_for(|| session.snapshot().time_pos == Some(120.0)));
+    assert_eq!(quit(session).expect("the queue").position, 120.0);
+    for command in commands {
+        let (session, _) = opening();
+        session.dispatch(&command);
+        let saved = place(quit(session));
+        assert_ne!(saved, place(Some(queue.clone())), "{command:?}");
+        // The settings are kept on disk.
+        let _ = fs::remove_file(dir.path().join("settings.json"));
+    }
+}
+
 #[test]
 fn relaunch_timeout_cannot_publish_a_late_save() {
     check_late_save(false);

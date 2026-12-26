@@ -75,7 +75,7 @@ pub(super) struct Relaunch {
     // The shared document, which this launch has not shown.
     unshown: Option<Unshown>,
     // It holds the queue that waited for its account, and that this launch gave up.
-    waited: bool,
+    waited: Option<ResumeQueue>,
     authorizer: Option<JellyfinAuthorizer>,
     signal: Option<Arc<Signal>>,
     // A queue whose current Jellyfin row is not authorized yet. Its document
@@ -95,6 +95,9 @@ pub(super) struct Relaunch {
     // Up Next around the page as a private session found it. It comes back, and the page waits
     // again, once nothing of that session is open.
     public_queue: Option<KeptQueue>,
+    // The film that came back and the place it was loaded at, until the engine says where it is.
+    // Its document is gone already, so a quit meanwhile writes the queue from here.
+    restoring: Option<(PlaylistItem, f64)>,
     // The place of the page in the last playlist the shell was sent.
     announced: Option<u64>,
     rows: Option<Receiver<AuthorizedRows>>,
@@ -159,7 +162,9 @@ impl Relaunch {
     pub(super) fn cancel(&mut self) {
         self.attempted = true;
         self.pending = None;
-        self.waited |= self.waiting.take().is_some();
+        if let Some(queue) = self.waiting.take() {
+            self.waited = Some(queue);
+        }
         self.shown = false;
         self.page = None;
         self.reads_page = false;
@@ -186,9 +191,10 @@ impl Relaunch {
     /// Something else opens. In public it replaces the queue that waits, so the document kept
     /// for that must not come back on the next launch.
     pub(super) fn replaced(&mut self, public: bool) {
+        self.restoring = None;
         if !public {
             self.cancel_but_page();
-        } else if self.waiting.is_some() || self.waited {
+        } else if self.waiting.is_some() || self.waited.is_some() {
             self.discard();
         } else {
             self.cancel();
@@ -230,20 +236,49 @@ impl Relaunch {
         if let Some(document) = self.unshown.take() {
             // Kept as it is when it cannot be written: rather that than no queue.
             self.unshown = document.without_file(gone).unwrap_or(Some(document));
-        } else if let Some(profile) = self.profile.as_ref().filter(|_| self.waited) {
+        } else if let Some(profile) = self.profile.as_ref()
+            && (self.waited.is_some() || self.waiting.is_some())
+        {
+            // A worker may still be writing the queue with these rows.
+            let mut superseded = lock(&self.superseded);
+            *superseded = superseded.wrapping_add(1);
             let _ = queue_resume::leave_out(profile, Slot::Shared, gone);
         }
-        let waiting = self.waiting.take();
-        self.waiting = waiting.and_then(|queue| queue.without_file(gone));
+        for queue in [&mut self.waiting, &mut self.waited] {
+            *queue = queue.take().and_then(|queue| queue.without_file(gone));
+        }
+        if let Some(put_back) = self.put_back() {
+            let _ = thread::Builder::new()
+                .name("queue-resume-keep".into())
+                .spawn(put_back);
+        }
         if let Some(queue) = &mut self.public_queue {
             queue.file_left(&PlaylistItem::Local(gone.to_owned()));
         }
     }
 
+    /// Writes the document of the queue that waits or has waited, unless it is on disk or was
+    /// dropped since.
+    fn put_back(&self) -> Option<impl FnOnce() + Send + use<>> {
+        let profile = self.profile.clone().filter(|_| !self.forgotten)?;
+        let queue = self.waiting.clone().or_else(|| self.waited.clone())?;
+        let superseded = Arc::clone(&self.superseded);
+        let count = *lock(&superseded);
+        Some(move || {
+            // Probe and write outside the lock; publish under it.
+            if let Ok(prepared) = queue_resume::prepare(&profile, &queue) {
+                let superseded = lock(&superseded);
+                if *superseded == count {
+                    let _ = prepared.commit_if_absent();
+                }
+            }
+        })
+    }
+
     pub(super) fn discard(&mut self) {
         self.cancel();
         self.unshown = None;
-        self.waited = false;
+        self.waited = None;
         self.clear(&SLOTS);
     }
 }
@@ -431,6 +466,7 @@ impl State {
     pub(super) fn poll_relaunch(&mut self, engine: &dyn Engine) {
         self.poll_authorized_rows();
         self.poll_page();
+        self.poll_restoring();
         let guest = self.history.is_private() || self.playlist.is_guest();
         if guest && self.relaunch.is_reading_page() {
             return; // the queue shows once the private session is over
@@ -531,6 +567,17 @@ impl State {
         {
             self.relaunch.page = None;
             self.relaunch.clear(&SLOTS);
+        }
+    }
+
+    /// The film that came back has loaded, and the engine says where it is.
+    fn poll_restoring(&mut self) {
+        let core = self.machine.machine();
+        if core.status().is_active()
+            && core.status() != PlaybackStatus::Opening
+            && core.snapshot().time_pos.is_some()
+        {
+            self.relaunch.restoring = None;
         }
     }
 
@@ -736,9 +783,7 @@ impl State {
         else {
             return;
         };
-        let profile = self.relaunch.profile.clone().filter(|_| put_back);
-        let superseded = Arc::clone(&self.relaunch.superseded);
-        let count = *lock(&superseded);
+        let put_back = self.relaunch.put_back().filter(|_| put_back);
         let ask = self
             .relaunch
             .authorizer
@@ -747,14 +792,8 @@ impl State {
         let result = thread::Builder::new()
             .name("queue-resume-auth".into())
             .spawn(move || {
-                // Probe and write outside the lock; publish under it.
-                if let Some(profile) = &profile
-                    && let Ok(prepared) = queue_resume::prepare(profile, &queue)
-                {
-                    let superseded = lock(&superseded);
-                    if *superseded == count {
-                        let _ = prepared.commit_if_absent();
-                    }
+                if let Some(put_back) = put_back {
+                    put_back();
                 }
                 if let Some((authorizer, send)) = ask {
                     let streams = authorize(&authorizer, &queue.jellyfin_refs());
@@ -831,6 +870,7 @@ impl State {
             None,
         );
         if matches!(result, DispatchResult::Accepted { .. }) {
+            self.relaunch.restoring = Some((current, queue.position));
             self.history.defer_restored_open();
             self.playlist.restored(queue, streams, &self.history);
         }
@@ -877,6 +917,25 @@ impl State {
         Some((
             self.relaunch.profile.clone()?,
             ResumeQueue { position, ..queue },
+        ))
+    }
+
+    /// The queue that came back, whose film has not loaded yet or could not be opened.
+    fn capture_restoring(&self) -> Option<(PathBuf, ResumeQueue)> {
+        let (row, position) = self.relaunch.restoring.as_ref()?;
+        let list = self.playlist.list();
+        if !self.history.can_resume()
+            || self.relaunch.forgotten
+            || self.playlist.is_guest()
+            || self.playlist.is_opening()
+            || list.current() != Some(row)
+            || self.machine.machine().snapshot().source.as_ref() != Some(row)
+        {
+            return None;
+        }
+        Some((
+            self.relaunch.profile.clone()?,
+            ResumeQueue::capture(list, *position)?,
         ))
     }
 
@@ -967,8 +1026,10 @@ impl Session {
     }
 
     pub(super) fn close_for_quit(&self, queue_incomplete: bool) -> DispatchResult {
-        self.close_preparing(queue_incomplete, |profile, queue| {
-            queue_resume::prepare_in(profile, slot(queue), queue)
+        // The other half is for writing the document: a disk that says nothing costs no queue.
+        let answer = lock(&self.shared.state).relaunch.quit_save_timeout / 2;
+        self.close_preparing(queue_incomplete, move |profile, queue| {
+            queue_resume::prepare_within(profile, slot(queue), queue, answer)
         })
     }
 
@@ -985,13 +1046,13 @@ impl Session {
             let forgotten = state.relaunch.forgotten;
             let waiting = state.relaunch.waiting.clone().filter(|_| !forgotten);
             let page = state.capture_page();
-            let unshown = state.relaunch.unshown.is_some() || state.relaunch.waited;
+            let unshown = state.relaunch.unshown.is_some() || state.relaunch.waited.is_some();
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
             // A queue that still waits for Jellyfin authorization is saved
             // for the next launch, even if its document is not back yet.
             let capture = (!queue_incomplete)
-                .then(|| state.capture_queue())
+                .then(|| state.capture_queue().or_else(|| state.capture_restoring()))
                 .flatten()
                 .or_else(|| Some((state.relaunch.profile.clone()?, waiting?)))
                 .or(page)

@@ -1117,9 +1117,50 @@ impl ResumeQueue {
     }
 }
 
+/// Disks that do not answer, for tests. Absent from application builds.
+#[cfg(any(test, feature = "loopback-fixtures"))]
+#[doc(hidden)]
+pub mod silent_disk {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::time::Duration;
+
+    static SILENT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static ANSWERS: Condvar = Condvar::new();
+
+    /// Whoever asks for `path` waits until this is dropped.
+    #[must_use]
+    pub struct Silence(PathBuf);
+
+    impl Silence {
+        pub fn of(path: &Path) -> Self {
+            let mut silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
+            silent.push(path.to_owned());
+            Self(path.to_owned())
+        }
+    }
+
+    impl Drop for Silence {
+        fn drop(&mut self) {
+            let mut silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
+            silent.retain(|path| *path != self.0);
+            ANSWERS.notify_all();
+        }
+    }
+
+    pub(super) fn wait(path: &Path) {
+        let silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_silent = |silent: &mut Vec<PathBuf>| silent.iter().any(|it| it == path);
+        // Never for ever: a test that goes wrong must fail.
+        let _ = ANSWERS.wait_timeout_while(silent, Duration::from_secs(60), is_silent);
+    }
+}
+
 impl Fingerprint {
     /// `None` when there is something else than a regular file.
     pub(crate) fn of(path: &Path) -> io::Result<Option<Self>> {
+        #[cfg(any(test, feature = "loopback-fixtures"))]
+        silent_disk::wait(path);
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let Some((_, meta)) = open_regular(path)? else {
@@ -1229,6 +1270,16 @@ pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSav
 /// [`prepare`] for one of the documents.
 pub fn prepare_in(config_dir: &Path, slot: Slot, queue: &ResumeQueue) -> io::Result<PreparedSave> {
     prepare_with(config_dir, slot, queue, None, Fingerprint::of)
+}
+
+/// [`prepare_in`], and the disk of the current file has `wait` to answer.
+pub fn prepare_within(
+    config_dir: &Path,
+    slot: Slot,
+    queue: &ResumeQueue,
+    wait: Duration,
+) -> io::Result<PreparedSave> {
+    prepare_with(config_dir, slot, queue, Some(wait), Fingerprint::of)
 }
 
 /// [`prepare_in`], where `ask` asks for the current file, and its disk has `wait` to answer.
