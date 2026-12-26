@@ -758,6 +758,8 @@ Opening:
   is alone in the playlist while its folder is listed on a scan thread. When
   the listing finishes, the folder's media (by extension) fill in, in natural
   order of their file names, with anything queued meanwhile after them.
+  An `open` of the local file whose failure is shown, without a start or
+  tracks, is Retry: a file that is alone in the playlist stays alone.
 - Several sources play in the given order, without repeats; a folder expands to
   its media in natural order. A subtitle is not media. An `.m3u`/`.m3u8` file
   counts only when nothing else is media: its entries play in document order,
