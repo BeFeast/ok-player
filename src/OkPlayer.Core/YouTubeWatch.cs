@@ -1,4 +1,5 @@
 using OkPlayer.Core.Ffi;
+using OkPlayer.Core.Jellyfin;
 
 namespace OkPlayer.Core;
 
@@ -12,7 +13,7 @@ public sealed class YouTubeWatch(Func<IYouTubePage> open)
     /// <summary>Shorter steps are not worth a write.</summary>
     private const double Step = 5;
 
-    private Task _queue = Task.CompletedTask;
+    private readonly SerialWorker _queue = new("YouTube marks"); // not the thread pool: the last one comes as the player closes
     private IYouTubePage? _page; // used and set only inside the queue
     private (string Url, double Position, bool Finished)? _last;
 
@@ -65,7 +66,9 @@ public sealed class YouTubeWatch(Func<IYouTubePage> open)
     public void Finish(TimeSpan limit)
     {
         Release();
-        _queue.Wait(limit);
+        var written = new ManualResetEventSlim(); // not disposed: it may be set after the limit
+        _queue.Post(written.Set);
+        written.Wait(limit);
     }
 
     private void Release() => Then(() =>
@@ -74,15 +77,15 @@ public sealed class YouTubeWatch(Func<IYouTubePage> open)
         _page = null;
     });
 
-    private void Then(Action step) => _queue = _queue.ContinueWith(_ =>
+    private void Then(Action step) => _queue.Post(() =>
     {
         try
         {
             step();
         }
-        catch (Exception e) when (e is OkpCoreException or ArgumentException)
+        catch (Exception)
         {
             // The place itself is in History. Only the mark in the lists is missing.
         }
-    }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+    });
 }
