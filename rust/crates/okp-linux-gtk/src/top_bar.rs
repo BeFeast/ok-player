@@ -367,6 +367,7 @@ pub(crate) enum CommandAction {
 }
 
 /// What a result shows in front of its text. Each is drawn in the same square cell.
+#[derive(PartialEq)]
 pub(crate) enum CommandLeading {
     Icon(&'static str),
     /// A history item's picture or glyph; `false` marks media that is gone.
@@ -380,6 +381,7 @@ pub(crate) enum CommandLeading {
 }
 
 /// One result of the command field.
+#[derive(PartialEq)]
 pub(crate) struct CommandRow {
     pub(crate) leading: CommandLeading,
     pub(crate) title: String,
@@ -408,7 +410,8 @@ pub(crate) struct CommandField {
     /// The results, shown under the bar while the field is in use.
     pub(crate) results: gtk::Box,
     rows: RefCell<Vec<gtk::Button>>,
-    actions: RefCell<Vec<CommandAction>>,
+    /// What the buttons show.
+    shown: RefCell<Vec<CommandRow>>,
     selected: Cell<usize>,
     provider: RefCell<Option<CommandProvider>>,
     activator: RefCell<Option<CommandActivator>>,
@@ -469,7 +472,7 @@ impl CommandField {
             icon_button,
             results,
             rows: RefCell::new(Vec::new()),
-            actions: RefCell::new(Vec::new()),
+            shown: RefCell::new(Vec::new()),
             selected: Cell::new(0),
             provider: RefCell::new(None),
             activator: RefCell::new(None),
@@ -626,14 +629,16 @@ impl CommandField {
         let Some(provider) = provider else {
             return;
         };
-        let rows = provider(self.entry.text().as_str());
+        self.show(provider(self.entry.text().as_str()));
+    }
+
+    fn show(&self, rows: Vec<CommandRow>) {
         while let Some(child) = self.results.first_child() {
             self.results.remove(&child);
         }
         let mut buttons = Vec::with_capacity(rows.len());
-        let mut actions = Vec::with_capacity(rows.len());
         let mut group = "";
-        for (index, row) in rows.into_iter().enumerate() {
+        for (index, row) in rows.iter().enumerate() {
             if row.group != group {
                 group = row.group;
                 if !group.is_empty() {
@@ -643,7 +648,7 @@ impl CommandField {
                     self.results.append(&heading);
                 }
             }
-            let button = command_row_button(&row);
+            let button = command_row_button(row);
             let weak = self.weak_self.borrow().clone();
             button.connect_clicked(move |_| {
                 if let Some(field) = weak.upgrade() {
@@ -652,14 +657,57 @@ impl CommandField {
             });
             self.results.append(&button);
             buttons.push(button);
-            actions.push(row.action);
         }
         *self.rows.borrow_mut() = buttons;
-        *self.actions.borrow_mut() = actions;
+        *self.shown.borrow_mut() = rows;
         self.select(0);
         self.results
             .set_visible(self.active.get() && !self.rows.borrow().is_empty());
         self.results.queue_resize();
+    }
+
+    /// Bring the results on screen up to date, and keep the one that is selected. The same results
+    /// keep their buttons: one of them may be pressed just now.
+    pub(crate) fn refresh_in_place(&self) {
+        if !self.active.get() || self.entry.text().trim().is_empty() {
+            return;
+        }
+        let provider = self.provider.borrow().clone();
+        let Some(provider) = provider else {
+            return;
+        };
+        let rows = provider(self.entry.text().as_str());
+        let same = {
+            let shown = self.shown.borrow();
+            let same = |(row, shown): (&CommandRow, &CommandRow)| {
+                row.action == shown.action && row.group == shown.group
+            };
+            rows.len() == shown.len() && rows.iter().zip(shown.iter()).all(same)
+        };
+        if same {
+            let shown = self.shown.replace(rows);
+            let (buttons, rows) = (self.rows.borrow(), self.shown.borrow());
+            for ((button, row), before) in buttons.iter().zip(rows.iter()).zip(&shown) {
+                if row != before {
+                    button.set_child(Some(&command_row_content(row)));
+                }
+            }
+            return;
+        }
+        let selected = self.selected.get();
+        let selected = self
+            .shown
+            .borrow()
+            .get(selected)
+            .map(|row| row.action.clone());
+        self.show(rows);
+        let place = selected.and_then(|selected| {
+            let shown = self.shown.borrow();
+            shown.iter().position(|row| row.action == selected)
+        });
+        if let Some(place) = place {
+            self.select(place);
+        }
     }
 
     fn select(&self, index: usize) {
@@ -675,7 +723,7 @@ impl CommandField {
         }
     }
 
-    fn move_selection(&self, delta: i32) {
+    pub(crate) fn move_selection(&self, delta: i32) {
         let count = self.rows.borrow().len() as i32;
         if count == 0 {
             return;
@@ -694,7 +742,7 @@ impl CommandField {
 
     /// Run one result: the field empties, the keyboard goes back to the player.
     fn run(&self, index: usize) {
-        let action = self.actions.borrow().get(index).cloned();
+        let action = self.shown.borrow().get(index).map(|row| row.action.clone());
         let activator = self.activator.borrow().clone();
         self.previous_focus.take();
         self.entry.set_text("");
@@ -715,7 +763,14 @@ fn command_row_button(row: &CommandRow) -> gtk::Button {
     // The caret stays in the field while a result is clicked.
     button.set_focus_on_click(false);
     button.set_focusable(false);
+    button.set_child(Some(&command_row_content(row)));
+    button
+}
+
+fn command_row_content(row: &CommandRow) -> gtk::Box {
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    // A press is the button's, whose content may change before the release.
+    content.set_can_target(false);
     content.append(&command_leading(&row.leading));
     let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
     text.set_hexpand(true);
@@ -741,8 +796,7 @@ fn command_row_button(row: &CommandRow) -> gtk::Button {
         hint.set_valign(gtk::Align::Center);
         content.append(&hint);
     }
-    button.set_child(Some(&content));
-    button
+    content
 }
 
 /// The square in front of a result: an icon on a tile, a picture cropped to the square, or

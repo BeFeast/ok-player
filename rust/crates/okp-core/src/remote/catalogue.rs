@@ -214,9 +214,20 @@ impl RemoteCatalogue {
         match source {
             "jellyfin" => {
                 let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
-                let page = self.jellyfin(host, |client| client.remote_search(query))?;
+                let mut missing = shows.missing;
+                let films = self.jellyfin(host, |client| match client.remote_search(query) {
+                    Err(RemoteFailure::Refused(why) | RemoteFailure::Unavailable(why)) => {
+                        Ok(Err(why))
+                    }
+                    answer => answer.map(|page| Ok(page.rows)),
+                })?;
+                let films = films.unwrap_or_else(|why| {
+                    missing = Some(why);
+                    Vec::new()
+                });
                 // A show comes before its own episodes, and says what it is.
                 let mut items: Vec<_> = shows
+                    .found
                     .iter()
                     .filter_map(|(root, show)| {
                         let id = Uuid::try_parse(show["id"].as_str()?).ok()?;
@@ -225,7 +236,11 @@ impl RemoteCatalogue {
                         Some(item)
                     })
                     .collect();
-                items.extend(page.rows.iter().filter_map(|row| video(row, true)));
+                items.extend(films.iter().filter_map(|row| video(row, true)));
+                // Nothing was found, but not everything was searched.
+                if let Some(why) = missing.filter(|_| items.is_empty()) {
+                    return Err(unavailable(why));
+                }
                 Ok(self.page(query, "list", items, None))
             }
             "youtube" if host.features().youtube => {
@@ -333,7 +348,9 @@ impl RemoteCatalogue {
         result.map_err(|failure| match failure {
             RemoteFailure::SignedOut => signed_out(),
             RemoteFailure::Unknown => stale(),
-            RemoteFailure::Unavailable(message) => unavailable(message),
+            RemoteFailure::Refused(message) | RemoteFailure::Unavailable(message) => {
+                unavailable(message)
+            }
         })
     }
 

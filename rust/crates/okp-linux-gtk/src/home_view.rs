@@ -1300,10 +1300,8 @@ fn connect_item_open(
 ) {
     let source = item.source();
     button.connect_clicked(move |_| {
-        if load_history_source(&state, source.clone()) {
+        if open_listed(&state, &status_toast, &source) {
             surface.close_browse();
-        } else {
-            status_toast.show(MISSING_HISTORY_FILE_NOTICE);
         }
     });
 }
@@ -1610,10 +1608,8 @@ pub(crate) fn home_lead(
                 surface.library.play_home_movie(id.clone(), *position);
             }
             LeadAction::Play(source) => {
-                if load_history_source(&state, source.clone()) {
+                if open_listed(&state, &status_toast, source) {
                     surface.close_browse();
-                } else {
-                    status_toast.show(MISSING_HISTORY_FILE_NOTICE);
                 }
             }
         });

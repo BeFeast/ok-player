@@ -39,11 +39,15 @@
 //! closed, all outside of a private session, or when History forgets it
 //! ([`ShellQueueResume::discard_held`]).
 //!
+//! **A saved queue that nobody has seen yet** is a document in [`ShellQueueResume::unshown`], and
+//! nothing else says so. [`Unshown`] has the rule.
+//!
 //! Whether History may record the video is History's own mark and says nothing about the place.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -52,7 +56,7 @@ use serde_json::{Value, json};
 use crate::jellyfin;
 use crate::media_lanes::MediaLane;
 use crate::playlist::{Playlist, PlaylistItem};
-use crate::queue_resume::{self, JellyfinRef, ResumeQueue, Slot};
+use crate::queue_resume::{self, JellyfinRef, ResumeQueue, Slot, Unshown};
 use crate::url_start::url_identity;
 
 /// The queue in front when the shell closes.
@@ -129,7 +133,16 @@ pub struct Answered {
 #[derive(Debug, Default)]
 pub struct ShellQueueResume {
     profile: Option<PathBuf>,
-    pending: Option<Receiver<ResumeQueue>>,
+    /// The saved queue while it is read. The reader says nothing when its disk has failed, and
+    /// `None` when nobody can use the document.
+    pending: Option<Receiver<Option<ResumeQueue>>>,
+    /// The documents that this launch has not shown. Those of a title that waits are counted by
+    /// `kept`, `aside` and `held`.
+    unshown: Vec<Unshown>,
+    /// Those of them that must not come back and that could not be removed yet.
+    doomed: Vec<Unshown>,
+    /// Files that went to the Trash since the queue is read, which may hold them.
+    gone: Vec<PathBuf>,
     ready: bool,
     private_session: bool,
     /// For a quit before the restored item has loaded: a Jellyfin title that waits for
@@ -148,14 +161,34 @@ pub struct ShellQueueResume {
     page_opens: bool,
     /// The title that did not open before its queue was parked.
     parked: Option<PlaylistItem>,
-    /// This process started in a private session, so what is on disk was never shown.
-    unseen: bool,
     /// What the client opened of a restored queue. The addresses die with the sign-in and
     /// with the content policy; the references do not.
     opened: HashMap<String, JellyfinRef>,
     /// Films the viewer opened from the library. They play on when a new policy withdraws
     /// what they were opened with.
     films: HashMap<String, JellyfinRef>,
+    /// What [`Self::quit`] keeps, until the process ends.
+    saved: Option<Saved>,
+    /// [`Self::quit`] has decided what the next start finds. From then on only
+    /// [`Self::forget_saved`] changes it, whatever is still open or played meanwhile.
+    has_quit: bool,
+}
+
+/// The queue that is written, or was, for the next start.
+#[derive(Debug)]
+struct Saved {
+    /// Nothing when it is not known: the one of the last start, which nobody has seen, or the one
+    /// that waits, until [`ShellQueueResume::kept_rows`].
+    list: Option<Playlist>,
+    queue: Option<ResumeQueue>,
+    /// It was not written: the document of the last start is it.
+    stays: bool,
+    /// The files that have left it since.
+    gone: Vec<PathBuf>,
+    /// Nothing is written later.
+    deadline: Instant,
+    /// It must not come back. Held while the document is published.
+    taken_back: Arc<Mutex<bool>>,
 }
 
 impl ShellQueueResume {
@@ -173,17 +206,17 @@ impl ShellQueueResume {
         self.cancel();
         self.profile = profile.map(Path::to_owned);
         self.private_session = private_session;
-        self.unseen = private_session;
-        if private_session {
-            return;
-        }
-        if explicit || !resume_enabled {
+        if !private_session && (explicit || !resume_enabled) {
             self.clear();
             return;
         }
         let Some(profile) = self.profile.clone() else {
             return;
         };
+        if private_session {
+            self.unshown = queue_resume::all_unshown(&profile);
+            return;
+        }
         // Claimed or opened here, so that a slow reader never takes a later quit's queue.
         // Without a saved queue these are a few failed lookups and no thread.
         type Read = Box<dyn FnOnce() -> std::io::Result<Option<ResumeQueue>> + Send>;
@@ -192,27 +225,37 @@ impl ShellQueueResume {
         };
         drop_all(queue_resume::clear_others(&profile, slot));
         let read: Read = if slot == Slot::Shared {
-            let Ok(Some(claim)) = queue_resume::claim(&profile) else {
-                return;
-            };
-            Box::new(move || claim.read())
+            match queue_resume::claim(&profile) {
+                Ok(Some((document, stored))) => {
+                    self.unshown = vec![document];
+                    Box::new(move || stored.read())
+                }
+                Ok(None) => return,
+                Err(_) => {
+                    self.unshown = queue_resume::all_unshown(&profile);
+                    return;
+                }
+            }
         } else {
-            let Ok(Some(stored)) = queue_resume::waiting(&profile, slot) else {
-                return;
-            };
-            Box::new(move || stored.read())
+            match queue_resume::waiting(&profile, slot) {
+                Ok(Some(stored)) => Box::new(move || stored.read()),
+                Ok(None) => return,
+                Err(_) => {
+                    self.unshown = queue_resume::all_unshown(&profile);
+                    return;
+                }
+            }
         };
-        let waits = slot != Slot::Shared;
-        let (send, receive) = mpsc::channel();
+        let (send, queue) = mpsc::channel();
         let reader = thread::Builder::new()
             .name("queue-resume".into())
             .spawn(move || {
-                if let Ok(Some(queue)) = read() {
-                    let _ = send.send(queue);
+                if let Ok(answer) = read() {
+                    let _ = send.send(answer);
                 }
             });
-        self.kept = waits;
-        self.pending = reader.is_ok().then_some(receive);
+        self.kept = slot != Slot::Shared;
+        self.pending = reader.is_ok().then_some(queue);
     }
 
     /// The player can take media now.
@@ -225,7 +268,7 @@ impl ShellQueueResume {
     pub fn set_private(&mut self, private_session: bool) {
         self.private_session = private_session;
         if private_session {
-            self.pending = None;
+            self.leave_unread();
         }
     }
 
@@ -266,6 +309,7 @@ impl ShellQueueResume {
     /// History forgot the queue that was put away.
     pub fn discard_held(&mut self) {
         if std::mem::take(&mut self.held)
+            && !self.has_quit
             && let Some(profile) = &self.profile
         {
             drop_waiting(profile);
@@ -274,7 +318,11 @@ impl ShellQueueResume {
 
     /// Something else was opened, closed or asked for: nothing comes back.
     pub fn cancel(&mut self) {
-        self.pending = None;
+        if self.private_session {
+            self.leave_unread();
+        } else {
+            self.discard_unshown();
+        }
         if self.page_opens {
             return;
         }
@@ -285,23 +333,70 @@ impl ShellQueueResume {
             self.page = None;
         }
         if !self.private_session {
-            self.unseen = false;
             self.drop_kept();
         }
     }
 
     /// Something was chosen that may open nothing in the end. A queue that is still being
-    /// read does not come over it now. One that waits for its account stays on disk until
-    /// something opens.
+    /// read does not come over it now. It stays on disk until something opens, as one that waits
+    /// for its account does.
     pub fn leave_unread(&mut self) {
         self.pending = None;
+        self.gone.clear();
+    }
+
+    /// What nobody has seen does not come back.
+    fn discard_unshown(&mut self) {
+        self.leave_unread();
+        let unshown = std::mem::take(&mut self.unshown);
+        if !self.has_quit {
+            self.doomed.extend(unshown);
+            self.remove_doomed();
+        }
+    }
+
+    fn remove_doomed(&mut self) {
+        self.doomed.retain(|document| {
+            let removed = document.take_away().map(drop);
+            let refused = removed.is_err();
+            drop_all(removed);
+            refused
+        });
+    }
+
+    /// The local file `gone` went to the Trash. Unlike what leaves History it costs a queue that is
+    /// on disk only its own rows. The shell takes them out of the queues it shows.
+    pub fn file_left(&mut self, gone: &Path) {
+        if self.has_quit {
+            return; // `saved_without` does it
+        }
+        for document in std::mem::take(&mut self.unshown) {
+            match document.without_file(gone) {
+                Ok(left) => self.unshown.extend(left),
+                Err(error) => {
+                    eprintln!("Could not change the saved queue: {}", error.kind());
+                    self.unshown.push(document);
+                }
+            }
+        }
+        if self.pending.is_some() {
+            self.gone.push(gone.to_owned());
+        }
+        if (self.kept || self.aside || self.held)
+            && let Some(profile) = &self.profile
+        {
+            for slot in [Slot::Jellyfin, Slot::YouTube] {
+                drop_all(queue_resume::leave_out(profile, slot, gone));
+            }
+        }
     }
 
     /// History was cleared or something was removed from it. A queue that is
     /// still being read may hold it, so that queue does not come back.
     pub fn discard_unread(&mut self) {
-        self.unseen = false;
-        if self.pending.take().is_some() {
+        let read = self.pending.is_some();
+        self.discard_unshown();
+        if read {
             self.drop_kept();
         }
     }
@@ -321,13 +416,27 @@ impl ShellQueueResume {
         if !self.ready {
             return None;
         }
-        match self.pending.as_ref()?.try_recv() {
-            Err(TryRecvError::Empty) => None,
-            result => {
-                self.pending = None;
-                result.ok()
+        let answer = match self.pending.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            answer => answer,
+        };
+        self.pending = None;
+        let gone = std::mem::take(&mut self.gone);
+        let queue = answer.ok()?; // its disk has failed, and may answer the next start
+        let unshown = std::mem::take(&mut self.unshown);
+        for document in unshown {
+            match document.take_away() {
+                Ok(true) => {}
+                Ok(false) => return None, // another launch has it
+                Err(error) => {
+                    eprintln!("Could not take the saved queue: {}", error.kind());
+                    self.unshown.push(document);
+                    return None;
+                }
             }
         }
+        gone.iter()
+            .try_fold(queue?, |queue, gone| queue.without_file(gone))
     }
 
     /// Whether a saved queue may still come back: [`Self::take`] is worth asking again.
@@ -540,6 +649,7 @@ impl ShellQueueResume {
 
     fn drop_kept(&mut self) {
         if std::mem::take(&mut self.kept)
+            && !self.has_quit
             && let Some(profile) = &self.profile
         {
             drop_waiting(profile);
@@ -550,6 +660,7 @@ impl ShellQueueResume {
         self.kept = false;
         self.aside = false;
         self.held = false;
+        self.unshown.clear();
         let Some(profile) = &self.profile else {
             return;
         };
@@ -561,38 +672,148 @@ impl ShellQueueResume {
     /// comes back. Returns the thread that writes, which publishes nothing once
     /// `grace` has passed.
     pub fn quit(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
-        let pending = self.pending.take();
-        if front.private_session {
-            return None;
-        }
+        let writer = self.keep(front, grace);
+        self.has_quit = true;
+        writer
+    }
+
+    fn keep(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
+        self.remove_doomed();
+        let unread = self.pending.take().is_some() || !self.unshown.is_empty();
         let profile = self.profile.clone()?;
         let deadline = Instant::now() + grace;
+        let stays = |list: Option<&Playlist>| {
+            Some(Saved {
+                list: list.cloned(),
+                queue: None,
+                stays: true,
+                gone: Vec::new(),
+                deadline,
+                taken_back: Arc::default(),
+            })
+        };
+        if front.private_session {
+            self.saved = unread.then(|| stays(None)).flatten();
+            return None;
+        }
         let queue = self.capture(front);
-        // Closed before the queue of the last start was on screen: keep it.
-        let unread = pending.filter(|_| front.source.is_none() && front.resume_enabled);
-        if queue.is_none() && unread.is_none() {
+        if queue.is_none() {
             // What waits for its account is on disk already, unless something was opened
-            // or forgotten since.
-            let on_disk = self.kept || self.aside || self.unseen;
+            // or forgotten since, and so is what nobody has seen.
+            let on_disk = self.kept || self.aside || unread;
             let left = !self.held && (!on_disk || self.waiting_row_left(front));
             if left || !front.resume_enabled {
                 self.clear();
+            } else if unread {
+                self.saved = stays(None);
+            } else if self.kept {
+                // The one in front, which waits, is on disk as it is.
+                self.saved = stays(front.playlist);
             }
             return None;
         }
+        let taken_back = Arc::<Mutex<bool>>::default();
+        self.saved = Some(Saved {
+            list: front.playlist.cloned(),
+            queue: queue.clone(),
+            stays: false,
+            gone: Vec::new(),
+            deadline,
+            taken_back: Arc::clone(&taken_back),
+        });
         thread::Builder::new()
             .name("queue-quit".into())
             .spawn(move || {
-                let Some(queue) =
-                    queue.or_else(|| unread.and_then(|read| read.recv_timeout(grace).ok()))
-                else {
-                    return;
-                };
-                if let Err(error) = save(&profile, &queue, deadline) {
+                if let Some(queue) = queue
+                    && let Err(error) = save(&profile, &queue, deadline, &taken_back)
+                {
                     eprintln!("Could not keep the queue: {}", error.kind());
                 }
             })
             .ok()
+    }
+
+    /// The queue that waits stayed on disk at [`Self::quit`], while an open that would replace it
+    /// was being read. These are its rows.
+    pub fn kept_rows(&mut self, list: &Playlist) {
+        let place = self.place.as_ref().map(|place| &place.row);
+        if let Some(saved) = &mut self.saved
+            && saved.list.is_none()
+            && list
+                .current()
+                .zip(place)
+                .is_some_and(|(row, place)| same_row(row, place))
+        {
+            saved.list = Some(list.clone());
+        }
+    }
+
+    /// The local file `gone` left after [`Self::quit`]: its rows do not come back, the others do.
+    /// Returns what writes the queue anew, which takes as long as the disk does.
+    pub fn saved_without(&mut self, gone: &Path) -> Option<impl FnOnce() + Send + use<>> {
+        let source = PlaylistItem::Local(gone.to_owned());
+        let saved = self.saved.as_mut()?;
+        // What nobody has seen stayed on disk, and only its document says what is in it.
+        let unseen = saved.list.is_none().then(|| gone.to_owned());
+        if let Some(list) = &mut saved.list
+            && list.remove_unavailable_source(&source) == 0
+        {
+            return None;
+        }
+        *lock(&saved.taken_back) = true;
+        saved.taken_back = Arc::default();
+        saved.gone.push(gone.to_owned());
+        saved.queue = saved
+            .queue
+            .take()
+            .and_then(|queue| queue.without_file(gone));
+        let profile = self.profile.clone()?;
+        let (queue, deadline) = (saved.queue.clone(), saved.deadline);
+        let gone = saved.gone.clone();
+        let stays = saved.stays;
+        let taken_back = Arc::clone(&saved.taken_back);
+        Some(move || {
+            if let Some(gone) = unseen {
+                let published = lock(&taken_back);
+                for slot in Slot::ALL.into_iter().filter(|_| !*published) {
+                    drop_all(queue_resume::leave_out(&profile, slot, &gone));
+                }
+                return;
+            }
+            let on_disk = || {
+                let slot = queue_resume::latest(&profile)?;
+                let queue = queue_resume::waiting(&profile, slot).ok()??.read().ok()??;
+                gone.iter()
+                    .try_fold(queue, |queue, gone| queue.without_file(gone))
+            };
+            let written = queue
+                .or_else(|| stays.then(on_disk).flatten())
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+                .and_then(|queue| save(&profile, &queue, deadline, &taken_back));
+            if written.is_err() {
+                // Rather none than one that opens with a file that is gone.
+                drop_all(queue_resume::clear(&profile));
+                drop_waiting(&profile);
+            }
+        })
+    }
+
+    /// `source` left History after [`Self::quit`]: as before it, a queue that holds it does not
+    /// come back.
+    pub fn forget_saved(&mut self, source: &PlaylistItem) {
+        let holds = |saved: &mut Saved| {
+            let list = saved.list.as_ref();
+            list.is_none_or(|list| queue_resume::contains_source(list, source))
+        };
+        let Some(saved) = self.saved.take_if(holds) else {
+            return;
+        };
+        let mut taken_back = lock(&saved.taken_back);
+        *taken_back = true;
+        if let Some(profile) = &self.profile {
+            drop_all(queue_resume::clear(profile));
+            drop_waiting(profile);
+        }
     }
 
     /// The title that waited is not the current row any more: the viewer chose another one.
@@ -672,10 +893,23 @@ fn drop_waiting(profile: &Path) {
     }
 }
 
+fn lock(taken_back: &Mutex<bool>) -> MutexGuard<'_, bool> {
+    taken_back.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// One quit leaves one document.
-fn save(profile: &Path, queue: &ResumeQueue, deadline: Instant) -> std::io::Result<()> {
+fn save(
+    profile: &Path,
+    queue: &ResumeQueue,
+    deadline: Instant,
+    taken_back: &Mutex<bool>,
+) -> std::io::Result<()> {
     let slot = queue.slot();
     let prepared = queue_resume::prepare_in(profile, slot, queue)?;
+    let taken_back = lock(taken_back);
+    if *taken_back {
+        return Ok(());
+    }
     if Instant::now() >= deadline {
         return Err(std::io::ErrorKind::TimedOut.into());
     }
@@ -795,6 +1029,493 @@ mod tests {
         quit(&mut side, &playing);
         let (list, position) = start(dir.path()).1.unwrap();
         assert_eq!((position, list.current_index()), (5.0, Some(1)));
+    }
+
+    #[test]
+    fn what_ends_after_the_quit_does_not_cost_the_queue_that_was_saved() {
+        // A page of the last start waits. It is parked under a song, or was put away for a
+        // private session, when the player closes.
+        type Before = fn(&mut ShellQueueResume);
+        let befores: [Before; 2] = [
+            |side| side.set_aside(),
+            |side| {
+                side.set_private(true);
+                side.hold();
+                side.give_back(url(PAGE), 30.0, false);
+            },
+        ];
+        type After = fn(&mut ShellQueueResume);
+        let afters: [After; 4] = [
+            ShellQueueResume::discard_kept,
+            ShellQueueResume::discard_held,
+            ShellQueueResume::cancel,
+            |side| {
+                side.set_private(false);
+                side.page_plays();
+            },
+        ];
+        let list = pages();
+        for before in befores {
+            for after in afters {
+                let dir = closed_in_a_page();
+                let (mut side, read) = start(dir.path());
+                assert!(read.is_some());
+                side.wait(url(PAGE), 30.0);
+                before(&mut side);
+                side.wait(url(PAGE), 30.0);
+                quit(&mut side, &front(&list, None));
+                after(&mut side);
+                side.forget_saved(&url("https://example.test/song"));
+                assert!(start(dir.path()).1.is_some(), "the queue is gone");
+            }
+        }
+    }
+
+    #[test]
+    fn a_queue_that_waits_while_a_folder_is_read_is_known_by_its_rows_at_the_quit() {
+        for (gone, comes_back) in [(NEXT, false), ("https://example.test/other", true)] {
+            let dir = closed_in_a_page();
+            let (mut side, shown) = start(dir.path());
+            let (list, _) = shown.unwrap();
+            let reading = FrontQueue {
+                playlist: None,
+                ..front(&list, None)
+            };
+            quit(&mut side, &reading);
+            side.kept_rows(&list);
+            side.forget_saved(&url(gone));
+            assert_eq!(start(dir.path()).1.is_some(), comes_back, "{gone}");
+        }
+    }
+
+    /// #1650: the disk of the last film is silent at the start.
+    /// A queue of two films, the second one in front.
+    struct Shelf {
+        _films: tempfile::TempDir,
+        profile: tempfile::TempDir,
+        films: [PathBuf; 2],
+        queue: ResumeQueue,
+    }
+
+    fn shelf() -> Shelf {
+        let films = tempfile::tempdir().unwrap();
+        let paths = ["one.mkv", "two.mkv"].map(|name| films.path().join(name));
+        for path in &paths {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        let rows = paths.clone().map(PlaylistItem::Local);
+        let list = Playlist::from_items(rows.to_vec(), Some(&rows[1]), false);
+        let shelf = Shelf {
+            _films: films,
+            profile: tempfile::tempdir().unwrap(),
+            queue: ResumeQueue::capture(&list, 30.0).unwrap(),
+            films: paths,
+        };
+        shelf.save();
+        shelf
+    }
+
+    impl Shelf {
+        fn save(&self) {
+            queue_resume::save(self.profile.path(), &self.queue).unwrap();
+        }
+
+        fn on_disk(&self) -> bool {
+            queue_resume::latest(self.profile.path()).is_some()
+        }
+
+        /// The names of the films that the next start shows.
+        fn next(&self) -> Vec<String> {
+            let queue = queue_resume::take(self.profile.path()).unwrap();
+            let entries = queue.map(|queue| queue.entries).unwrap_or_default();
+            let name = |entry: &queue_resume::Entry| {
+                let name = entry.local_path()?.file_name()?;
+                Some(name.to_string_lossy().into_owned())
+            };
+            entries.iter().filter_map(name).collect()
+        }
+
+        /// A start whose disk does not answer until the test does.
+        fn silent(&self) -> (ShellQueueResume, mpsc::Sender<Option<ResumeQueue>>) {
+            let (document, _) = queue_resume::claim(self.profile.path()).unwrap().unwrap();
+            let (answer, pending) = mpsc::channel();
+            let mut side = ShellQueueResume {
+                profile: Some(self.profile.path().to_owned()),
+                pending: Some(pending),
+                unshown: vec![document],
+                ..ShellQueueResume::default()
+            };
+            side.player_ready();
+            (side, answer)
+        }
+    }
+
+    fn idle(playlist: &Playlist) -> FrontQueue<'_> {
+        front(playlist, None)
+    }
+
+    type Act = fn(&mut ShellQueueResume);
+    const PRIVATE: Act = |side| {
+        side.hold();
+        side.set_private(true);
+    };
+    const PUBLIC: Act = |side| side.set_private(false);
+
+    #[test]
+    fn a_queue_that_nobody_has_seen_stays_until_something_replaces_or_forgets_it() {
+        let cases: [(&str, &[Act], bool); 14] = [
+            ("nothing", &[], true),
+            ("a private session", &[PRIVATE, PUBLIC], true),
+            (
+                "a choice that opens nothing",
+                &[|side| side.leave_unread()],
+                true,
+            ),
+            ("something opens", &[|side| side.cancel()], false),
+            (
+                "something opens after such a choice",
+                &[|side| side.leave_unread(), |side| side.cancel()],
+                false,
+            ),
+            (
+                "something opens in a private session",
+                &[PRIVATE, |side| side.cancel(), PUBLIC],
+                true,
+            ),
+            (
+                "something opens after a private session",
+                &[PRIVATE, PUBLIC, |side| side.cancel()],
+                false,
+            ),
+            (
+                "History loses a row",
+                &[|side| side.discard_unread()],
+                false,
+            ),
+            ("History is cleared", &[|side| side.discard_kept()], false),
+            (
+                "History is cleared in a private session",
+                &[PRIVATE, |side| side.discard_kept()],
+                false,
+            ),
+            (
+                "History is cleared after such a choice",
+                &[|side| side.leave_unread(), |side| side.discard_kept()],
+                false,
+            ),
+            (
+                "another file goes to the Trash",
+                &[|side| side.file_left(Path::new("/media/other.mkv"))],
+                true,
+            ),
+            (
+                "the same in a private session",
+                &[PRIVATE, |side| {
+                    side.file_left(Path::new("/media/other.mkv"))
+                }],
+                true,
+            ),
+            (
+                "its disk fails",
+                &[|side| assert_eq!(side.take(), None)],
+                true,
+            ),
+        ];
+        for (what, acts, stays) in cases {
+            let shelf = shelf();
+            let (mut side, answer) = shelf.silent();
+            // A reader whose disk has failed says nothing.
+            let answer = (what != "its disk fails").then_some(answer);
+            for act in acts {
+                act(&mut side);
+            }
+            assert_eq!(
+                shelf.on_disk(),
+                stays,
+                "{what}: as when the player crashes now"
+            );
+            let empty = Playlist::default();
+            for private_session in [true, false] {
+                let front = FrontQueue {
+                    private_session,
+                    ..idle(&empty)
+                };
+                assert!(side.quit(&front, WAIT).is_none(), "{what}: it waits");
+                assert_eq!(shelf.on_disk(), stays, "{what}, private {private_session}");
+            }
+            drop(answer);
+            let expected: &[&str] = if stays { &["one.mkv", "two.mkv"] } else { &[] };
+            assert_eq!(shelf.next(), expected, "{what}");
+        }
+
+        // Resuming is switched off.
+        let shelf = shelf();
+        let (mut side, _answer) = shelf.silent();
+        let empty = Playlist::default();
+        let front = FrontQueue {
+            resume_enabled: false,
+            ..idle(&empty)
+        };
+        side.quit(&front, WAIT);
+        assert!(!shelf.on_disk());
+    }
+
+    #[test]
+    fn a_start_in_a_private_session_shows_nothing_and_leaves_what_a_public_open_replaces() {
+        for opens in [false, true] {
+            let shelf = shelf();
+            let mut side = ShellQueueResume::default();
+            side.launch(Some(shelf.profile.path()), true, true, true);
+            side.player_ready();
+            assert!(!side.is_reading() && side.take().is_none());
+            side.cancel(); // what is opened in the session
+            assert!(shelf.on_disk());
+            side.set_private(false);
+            if opens {
+                side.cancel();
+                assert!(!shelf.on_disk(), "as when the player crashes now");
+            }
+            let empty = Playlist::default();
+            side.quit(&idle(&empty), WAIT);
+            assert_eq!(shelf.on_disk(), !opens);
+        }
+    }
+
+    #[test]
+    fn the_document_goes_when_its_queue_is_taken_and_before_anything_opens() {
+        let shelf = shelf();
+        let (mut side, answer) = shelf.silent();
+        assert_eq!(side.take(), None);
+        answer.send(Some(shelf.queue.clone())).unwrap();
+        assert!(shelf.on_disk(), "nobody has seen it");
+        assert_eq!(side.take(), Some(shelf.queue.clone()));
+        assert!(!shelf.on_disk());
+
+        // One that nobody can use goes too, and one that was saved since does not.
+        for (saved_since, answered) in [(false, None), (true, Some(shelf.queue.clone()))] {
+            shelf.save();
+            let (mut side, answer) = shelf.silent();
+            if saved_since {
+                shelf.save();
+            }
+            answer.send(answered).unwrap();
+            assert_eq!(side.take(), None);
+            assert_eq!(shelf.on_disk(), saved_since);
+        }
+    }
+
+    /// Windows, while a virus scanner has the document open.
+    #[test]
+    fn a_document_that_cannot_be_taken_away_at_the_start_is_there_for_the_next_one() {
+        use crate::queue_resume::tests::HELD;
+
+        let trash: Act = |side| side.file_left(Path::new("/media/other.mkv"));
+        let cases: [(&str, &[Act], bool); 5] = [
+            ("the quit", &[], true),
+            ("another file goes to the Trash", &[trash], true),
+            ("History is cleared", &[|side| side.discard_kept()], false),
+            ("something opens", &[|side| side.cancel()], false),
+            (
+                "something opens in a private session",
+                &[PRIVATE, |side| side.cancel()],
+                true,
+            ),
+        ];
+        for (what, acts, stays) in cases {
+            for (released_late, opened) in [(false, true), (true, true), (false, false)] {
+                let shelf = shelf();
+                let mut side = ShellQueueResume::default();
+                if opened {
+                    let (silent, answer) = shelf.silent();
+                    side = silent;
+                    answer.send(Some(shelf.queue.clone())).unwrap();
+                    HELD.set(true);
+                } else {
+                    HELD.set(true);
+                    side.launch(Some(shelf.profile.path()), false, false, true);
+                    side.player_ready();
+                }
+                assert_eq!(side.take(), None, "{what}: it would come twice");
+                assert!(!side.is_reading() && shelf.on_disk());
+                HELD.set(released_late);
+                for act in acts {
+                    act(&mut side);
+                }
+                HELD.set(false);
+                let empty = Playlist::default();
+                // A quit in a private session writes nothing and forgets nothing.
+                let front = FrontQueue {
+                    private_session: released_late,
+                    ..idle(&empty)
+                };
+                side.quit(&front, WAIT);
+                let expected: &[&str] = if stays { &["one.mkv", "two.mkv"] } else { &[] };
+                assert_eq!(shelf.next(), expected, "{what}, {released_late}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_in_the_trash_takes_only_its_rows_from_a_queue_that_nobody_has_seen() {
+        // The disk answers afterwards.
+        let shelf = shelf();
+        let (mut side, answer) = shelf.silent();
+        side.file_left(&shelf.films[0]);
+        answer.send(Some(shelf.queue.clone())).unwrap();
+        let queue = side.take().expect("the other film");
+        assert_eq!(queue.entries, shelf.queue.entries[1..]);
+        assert!(!shelf.on_disk());
+
+        // Or the player ends before that. After a private session it is no different.
+        let trash: [Act; 2] = [|_| {}, PRIVATE];
+        for before in trash {
+            for (gone, left) in [(0, &["two.mkv"][..]), (1, &[])] {
+                shelf.save();
+                let (mut side, _answer) = shelf.silent();
+                before(&mut side);
+                side.file_left(&shelf.films[gone]);
+                let empty = Playlist::default();
+                side.quit(&idle(&empty), WAIT);
+                assert_eq!(shelf.next(), left);
+
+                // The Trash answers once the window has closed.
+                shelf.save();
+                let (mut side, _answer) = shelf.silent();
+                before(&mut side);
+                side.quit(&idle(&empty), WAIT);
+                side.file_left(&shelf.films[gone]);
+                side.saved_without(&shelf.films[gone]).unwrap()();
+                assert_eq!(shelf.next(), left);
+            }
+        }
+    }
+
+    /// Nothing of it was written at the quit, as a folder was still being read over it.
+    #[test]
+    fn a_queue_that_stayed_on_disk_comes_back_without_the_files_that_are_gone() {
+        let films = tempfile::tempdir().unwrap();
+        let [one, two] = ["one.mkv", "two.mkv"].map(|name| {
+            let path = films.path().join(name);
+            std::fs::write(&path, b"fixture").unwrap();
+            path
+        });
+        let rows = [
+            PlaylistItem::Local(one.clone()),
+            url(PAGE),
+            PlaylistItem::Local(two.clone()),
+            url(NEXT),
+        ];
+        let list = Playlist::from_items(rows.to_vec(), Some(&url(PAGE)), false);
+        let dir = tempfile::tempdir().unwrap();
+        let (mut side, _) = start(dir.path());
+        let playing = FrontQueue {
+            position: Some(77.5),
+            ..front(&list, list.current())
+        };
+        quit(&mut side, &playing);
+
+        let (mut side, shown) = start(dir.path());
+        let (list, _) = shown.unwrap();
+        let reading = FrontQueue {
+            playlist: None,
+            ..front(&list, None)
+        };
+        quit(&mut side, &reading);
+        side.kept_rows(&list);
+        // The second write may come first.
+        let first = side.saved_without(&one).unwrap();
+        let second = side.saved_without(&two).unwrap();
+        second();
+        first();
+        let (list, position) = start(dir.path()).1.expect("the rest comes back");
+        assert_eq!(list.items(), [url(PAGE), url(NEXT)]);
+        assert_eq!(position, 77.5);
+    }
+
+    #[test]
+    fn a_file_that_is_gone_after_the_quit_takes_only_its_own_rows_along() {
+        let films = tempfile::tempdir().unwrap();
+        let [one, two, three] = ["one", "two", "three"].map(|name| {
+            let path = films.path().join(name).with_extension("mkv");
+            std::fs::write(&path, b"fixture").unwrap();
+            path
+        });
+        let item = |path: &PathBuf| PlaylistItem::Local(path.clone());
+        let rows = vec![item(&two), item(&one), item(&two), item(&three)];
+        for (shuffle, early) in [(false, false), (false, true), (true, false)] {
+            let mut list = Playlist::from_items(rows.clone(), Some(&item(&one)), false);
+            list.set_shuffle(shuffle);
+            for (gone, left) in [(&two, Some(vec![item(&one), item(&three)])), (&one, None)] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut side = ShellQueueResume::default();
+                side.launch(Some(dir.path()), false, false, true);
+                side.player_ready();
+                let front = FrontQueue {
+                    playlist: Some(&list),
+                    lane: MediaLane::Video,
+                    source: Some(&item(&one)),
+                    position: Some(30.0),
+                    private_session: false,
+                    resume_enabled: true,
+                };
+                let writer = side.quit(&front, WAIT).unwrap();
+                if early {
+                    side.saved_without(gone).unwrap()();
+                    writer.join().unwrap();
+                } else {
+                    writer.join().unwrap();
+                    side.saved_without(gone).unwrap()();
+                }
+                assert!(side.saved_without(gone).is_none(), "once is enough");
+                let saved = queue_resume::take(dir.path()).unwrap().map(|queue| {
+                    let mut restored = Playlist::default();
+                    assert!(queue.restore(&mut restored));
+                    assert_eq!(restored.current(), Some(&item(&one)));
+                    assert_eq!(restored.shuffle(), shuffle);
+                    restored.items().to_vec()
+                });
+                assert_eq!(saved, left, "{shuffle} {early}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_leaves_history_after_the_quit_does_not_come_back() {
+        let films = tempfile::tempdir().unwrap();
+        let film = |name: &str| {
+            let path = films.path().join(name);
+            std::fs::write(&path, b"fixture").unwrap();
+            PlaylistItem::Local(path)
+        };
+        let (one, two) = (film("one.mkv"), film("two.mkv"));
+        let list = Playlist::from_items(vec![one.clone(), two.clone()], Some(&one), false);
+        for (gone, comes_back) in [(&one, false), (&two, false), (&film("other.mkv"), true)] {
+            // The document is published before the file leaves, or would be after it.
+            for early in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut side = ShellQueueResume::default();
+                side.launch(Some(dir.path()), false, false, true);
+                side.player_ready();
+                let front = FrontQueue {
+                    playlist: Some(&list),
+                    lane: MediaLane::Video,
+                    source: Some(&one),
+                    position: Some(30.0),
+                    private_session: false,
+                    resume_enabled: true,
+                };
+                let writer = side.quit(&front, WAIT).unwrap();
+                if early {
+                    side.forget_saved(gone);
+                    writer.join().unwrap();
+                } else {
+                    writer.join().unwrap();
+                    side.forget_saved(gone);
+                }
+                let saved = queue_resume::take(dir.path()).unwrap();
+                assert_eq!(saved.is_some(), comes_back, "{gone:?} {early}");
+            }
+        }
     }
 
     #[test]
@@ -936,7 +1657,7 @@ mod tests {
     #[test]
     fn a_private_session_puts_a_waiting_page_away_and_nothing_of_it_costs_the_document() {
         let saved = |dir: &tempfile::TempDir| queue_resume::latest(dir.path());
-        for parked in [false, true] {
+        for (parked, quits) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = closed_in_a_page();
             let (mut side, shown) = start(dir.path());
             let (list, _) = shown.unwrap();
@@ -952,15 +1673,17 @@ mod tests {
             side.cancel(); // it is closed only now
             assert!(side.is_holding());
             assert_eq!(saved(&dir), Some(Slot::YouTube));
-            // A quit while something of the session is still open.
-            quit(
-                &mut side,
-                &FrontQueue {
+            if quits {
+                // While something of the session is still open.
+                let front = FrontQueue {
                     playlist: None,
                     ..front(&list, None)
-                },
-            );
-            assert_eq!(saved(&dir), Some(Slot::YouTube));
+                };
+                quit(&mut side, &front);
+                side.discard_held(); // something of it leaves History as the player closes
+                assert_eq!(saved(&dir), Some(Slot::YouTube));
+                continue;
+            }
 
             side.give_back(url(PAGE), 77.5, parked);
             assert!(!side.is_holding() && side.waits_for_play(&url(PAGE)));

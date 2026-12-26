@@ -738,6 +738,7 @@ pub(crate) fn open_selected_local_paths(
     match opening {
         Opening::Play(open) => play_planned(state, open),
         Opening::Reading => {
+            crate::playlist_ops::note_choice(state);
             state.borrow_mut().open_nothing_message = nothing_message;
             true
         }

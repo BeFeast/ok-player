@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::hash_map::Entry;
+
 use okp_core::history::trash_unloads_current_source;
 
 /// Shell seam for the one destructive History command. Production uses GIO's recoverable
@@ -34,24 +36,16 @@ pub(crate) enum TrashHistoryResult {
     },
 }
 
-/// Execute the confirmed operation in its irreversible order: native Trash first, History
-/// persistence second. A native failure changes no History state. A History save failure after
-/// Trash is necessarily partial and remains distinguishable so the UI never claims full success.
-pub(crate) fn move_history_source_to_trash(
+/// History after the desktop's Trash has answered. A native failure changes no History state. A
+/// History save failure after Trash is necessarily partial and remains distinguishable so the UI
+/// never claims full success.
+fn record_trash_answer(
     history: &mut history::HistoryStore,
     source: &PlaylistItem,
     current_source: Option<&PlaylistItem>,
-    confirmed: bool,
-    trash: &impl NativeTrash,
+    answer: Result<(), String>,
 ) -> TrashHistoryResult {
-    if !confirmed {
-        return TrashHistoryResult::Cancelled;
-    }
-    let PlaylistItem::Local(path) = source else {
-        return TrashHistoryResult::NotLocal;
-    };
-
-    if let Err(error) = trash.move_to_trash(path) {
+    if let Err(error) = answer {
         return TrashHistoryResult::TrashFailed(error);
     }
 
@@ -134,6 +128,10 @@ pub(crate) fn open_move_to_trash_dialog(
         status_toast.show("Only local files can be moved to Trash");
         return;
     };
+    if state.borrow().trashing.contains_key(path) {
+        status_toast.show(ALREADY_MOVING_TO_TRASH);
+        return;
+    }
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -171,6 +169,7 @@ pub(crate) fn open_move_to_trash_dialog(
                 Rc::clone(&state),
                 Rc::clone(&status_toast),
                 source.clone(),
+                GioNativeTrash,
             ));
         }
         dialog.close();
@@ -178,36 +177,69 @@ pub(crate) fn open_move_to_trash_dialog(
     dialog.present();
 }
 
+pub(crate) const MOVING_TO_TRASH: &str = "Moving to Trash…";
+const ALREADY_MOVING_TO_TRASH: &str = "Already moving to Trash";
+
+/// Open `source` from a list, or say why not. The disk is not asked for a file that is on its way
+/// to the Trash: it may be the one that does not answer.
+pub(crate) fn open_listed(
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &StatusToast,
+    source: &PlaylistItem,
+) -> bool {
+    if let PlaylistItem::Local(path) = source
+        && state.borrow().trashing.contains_key(path)
+    {
+        status_toast.show(ALREADY_MOVING_TO_TRASH);
+        return false;
+    }
+    let opened = load_history_source(state, source.clone());
+    if !opened {
+        status_toast.show(MISSING_HISTORY_FILE_NOTICE);
+    }
+    opened
+}
+
 /// Move `source` to the Trash and drop its poster and its place in a saved queue. `look` names
 /// the posters while the file is still there. The file may be on a volume that does not answer,
-/// so a thread asks for it and the window does not wait.
+/// so a thread asks and moves, and the window does not wait. Until the answer the file stays
+/// wherever it is listed; `on_its_way` says that it has begun.
 async fn trash_history_source(
     state: &RefCell<PlayerState>,
     source: &PlaylistItem,
     look: impl FnOnce(&Path) -> Vec<String> + Send + 'static,
-    trash: &impl NativeTrash,
+    trash: impl NativeTrash + Send + 'static,
+    on_its_way: impl FnOnce(),
 ) -> TrashHistoryResult {
     let PlaylistItem::Local(path) = source else {
         return TrashHistoryResult::NotLocal;
     };
+    // Dropped once History has the answer: a player that closes waits for that.
+    let (answered, answer) = mpsc::channel::<()>();
     // Confirmed again while its volume wakes up: the first one says how it ended.
-    if !state.borrow_mut().trashing.insert(path.clone()) {
-        return TrashHistoryResult::Cancelled;
-    }
+    match state.borrow_mut().trashing.entry(path.clone()) {
+        Entry::Occupied(_) => return TrashHistoryResult::Cancelled,
+        Entry::Vacant(place) => place.insert(Some(answer)),
+    };
+    on_its_way();
     let asked = path.clone();
     // Without names the poster stays until History is cleared, as for a file already gone.
-    let (posters, pictures) = gtk::gio::spawn_blocking(move || {
+    let (posters, pictures, moved) = gtk::gio::spawn_blocking(move || {
         let pictures = crate::thumbnails::media_fingerprint(&asked);
-        (look(&asked), pictures)
+        let posters = look(&asked);
+        (posters, pictures, trash.move_to_trash(&asked))
     })
     .await
-    .unwrap_or_default();
+    .unwrap_or_else(|_| {
+        let error = "the operation ended before its answer".to_owned();
+        (Vec::new(), String::new(), Err(error))
+    });
 
     let mut state = state.borrow_mut();
     state.trashing.remove(path);
+    // What is open now, not what was open when the viewer confirmed.
     let current = current_history_source(&state);
-    let result =
-        move_history_source_to_trash(&mut state.history, source, current.as_ref(), true, trash);
+    let result = record_trash_answer(&mut state.history, source, current.as_ref(), moved);
     if matches!(
         result,
         TrashHistoryResult::Moved { .. } | TrashHistoryResult::MovedButHistorySaveFailed { .. }
@@ -217,9 +249,48 @@ async fn trash_history_source(
             crate::thumbnails::forget_posters(cache_dir, &posters);
             crate::thumbnails::forget_media_pictures(cache_dir, &pictures);
         }
-        crate::queue_resume::forget_source(&mut state, source);
+        // The queues that held it come back without it. Unlike what the viewer removes from
+        // History it forgets none of them.
+        crate::queue_resume::drop_file(&mut state, source);
+        if let Some(write) = state.queue_resume.saved_without(path) {
+            // The player closes, and waits for this too.
+            let _ = thread::Builder::new()
+                .name("okp-queue-without".to_owned())
+                .spawn(move || {
+                    write();
+                    drop(answered);
+                });
+        }
+        crate::queue_resume::file_left(&mut state, path);
     }
     result
+}
+
+/// On window close: what waits until the Trash has answered and History has the answers. The
+/// caller waits for it only so long. A move that ends later leaves its file listed as missing.
+pub(crate) fn finish_trash(state: &RefCell<PlayerState>) -> Option<thread::JoinHandle<()>> {
+    // The files stay marked: until the end nothing asks their volume.
+    let mut state = state.borrow_mut();
+    let answers = state.trashing.values_mut().filter_map(Option::take);
+    when_answered("okp-trash-shutdown", answers.collect())
+}
+
+/// A thread that ends when each of `answers` is disconnected, or none when nothing is waited for.
+pub(crate) fn when_answered(
+    name: &str,
+    answers: Vec<mpsc::Receiver<()>>,
+) -> Option<thread::JoinHandle<()>> {
+    if answers.is_empty() {
+        return None;
+    }
+    thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            for answer in answers {
+                let _ = answer.recv();
+            }
+        })
+        .ok()
 }
 
 async fn apply_confirmed_trash(
@@ -227,17 +298,20 @@ async fn apply_confirmed_trash(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
     source: PlaylistItem,
+    trash: impl NativeTrash + Send + 'static,
 ) {
     let look = crate::thumbnails::local_poster_keys;
-    let result = trash_history_source(&state, &source, look, &GioNativeTrash).await;
+    let result = trash_history_source(&state, &source, look, trash, || {
+        status_toast.show(MOVING_TO_TRASH);
+        surface.mark_stale(); // its row says so
+    })
+    .await;
     match result {
         TrashHistoryResult::Moved {
             unload_current,
             history_removed,
         } => {
             reconcile_player_after_trash(&state, &source, unload_current);
-            // A removed entry comes back as the history's `changed` event; a file that left
-            // for the Trash without one is shown missing on the next rebuild.
             surface.mark_stale();
             status_toast.show(moved_to_trash_notice(history_removed));
         }
@@ -252,9 +326,10 @@ async fn apply_confirmed_trash(
         }
         TrashHistoryResult::TrashFailed(error) => {
             eprintln!("Native Trash operation failed: {error}");
+            surface.mark_stale();
             status_toast.show("Could not move file to Trash; check file permissions");
         }
-        TrashHistoryResult::Cancelled => {}
+        TrashHistoryResult::Cancelled => status_toast.show(ALREADY_MOVING_TO_TRASH),
         TrashHistoryResult::NotLocal => {
             status_toast.show("Only local files can be moved to Trash");
         }
@@ -276,7 +351,7 @@ pub(crate) fn reconcile_player_after_trash(
     source: &PlaylistItem,
     unload_current: bool,
 ) {
-    crate::queue_resume::drop_from_put_away(&mut state.borrow_mut(), source);
+    crate::queue_resume::drop_file(&mut state.borrow_mut(), source);
     if unload_current {
         let stop_result = {
             let state = state.borrow();
@@ -287,35 +362,81 @@ pub(crate) fn reconcile_player_after_trash(
             // libmpv refuses its stop command. Advancing the generation drops late callbacks.
             eprintln!("Failed to stop media after moving it to Trash: {error}");
         }
-        state
-            .borrow_mut()
-            .playlist
-            .remove_unavailable_source(source);
-        retire_loaded_media(state);
-        return;
+        // What the viewer opened after they had confirmed goes on being read, and plays.
+        if state.borrow().playlist.is_opening() {
+            crate::playlist_ops::retire_all_but_a_read(state);
+        } else {
+            retire_loaded_media(state);
+        }
     }
-
-    state
-        .borrow_mut()
-        .playlist
-        .remove_unavailable_source(source);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct FakeTrash<'a> {
-        calls: &'a Cell<usize>,
-        result: Result<(), &'static str>,
+    /// Answers when the test says so: with what it sends, or a refusal when it sends nothing.
+    struct SlowTrash {
+        asked: Arc<AtomicUsize>,
+        answer: mpsc::Receiver<Result<(), String>>,
     }
 
-    impl NativeTrash for FakeTrash<'_> {
+    impl NativeTrash for SlowTrash {
         fn move_to_trash(&self, _path: &Path) -> Result<(), String> {
-            self.calls.set(self.calls.get() + 1);
-            self.result.map_err(str::to_owned)
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let answer = self.answer.recv_timeout(Duration::from_secs(60));
+            answer.unwrap_or_else(|_| Err("trash unavailable".to_owned()))
         }
+    }
+
+    type Answer = mpsc::Sender<Result<(), String>>;
+
+    fn slow_trash() -> (SlowTrash, Answer, Arc<AtomicUsize>) {
+        let (send, answer) = mpsc::channel();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let trash = SlowTrash {
+            asked: Arc::clone(&asked),
+            answer,
+        };
+        (trash, send, asked)
+    }
+
+    fn refusing_trash() -> SlowTrash {
+        slow_trash().0
+    }
+
+    /// Begin to move `source`. Its result is there once the trash has answered.
+    fn begin(
+        context: &glib::MainContext,
+        state: &Rc<RefCell<PlayerState>>,
+        source: &PlaylistItem,
+        trash: impl NativeTrash + Send + 'static,
+    ) -> Rc<RefCell<Option<TrashHistoryResult>>> {
+        let result = Rc::new(RefCell::new(None));
+        let (state, source, ended) = (Rc::clone(state), source.clone(), Rc::clone(&result));
+        context.spawn_local(async move {
+            let answer =
+                trash_history_source(&state, &source, |_: &Path| Vec::new(), trash, || {}).await;
+            *ended.borrow_mut() = Some(answer);
+        });
+        result
+    }
+
+    fn until(context: &glib::MainContext, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            while context.iteration(false) {}
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn player_with(root: &Path, source: &PlaylistItem) -> Rc<RefCell<PlayerState>> {
+        Rc::new(RefCell::new(PlayerState {
+            history: seeded_store(root.join("history.json"), source),
+            ..PlayerState::default()
+        }))
     }
 
     fn seeded_store(path: PathBuf, source: &PlaylistItem) -> history::HistoryStore {
@@ -332,48 +453,137 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_and_native_failure_leave_history_unchanged() {
+    fn a_native_failure_leaves_history_unchanged() {
         let root = tempfile::tempdir().expect("temporary history directory");
         let source = PlaylistItem::Local(root.path().join("movie.mkv"));
         let mut history = seeded_store(root.path().join("history.json"), &source);
-        let calls = Cell::new(0);
-        let successful = FakeTrash {
-            calls: &calls,
-            result: Ok(()),
-        };
-
         assert_eq!(
-            move_history_source_to_trash(&mut history, &source, None, false, &successful),
-            TrashHistoryResult::Cancelled
-        );
-        assert_eq!(calls.get(), 0);
-        assert_eq!(history.search("").len(), 1);
-
-        let failing = FakeTrash {
-            calls: &calls,
-            result: Err("trash unavailable"),
-        };
-        assert_eq!(
-            move_history_source_to_trash(&mut history, &source, None, true, &failing),
+            record_trash_answer(
+                &mut history,
+                &source,
+                Some(&source),
+                Err("trash unavailable".to_owned())
+            ),
             TrashHistoryResult::TrashFailed("trash unavailable".to_owned())
         );
-        assert_eq!(calls.get(), 1);
-        assert_eq!(history.search("").len(), 1);
+        assert_eq!(history.search_including_missing("").len(), 1);
         assert!(!history.is_source_suppressed(&source));
+    }
+
+    #[test]
+    fn the_film_that_is_open_when_the_trash_answers_is_the_one_that_ends() {
+        let film = PlaylistItem::Local(PathBuf::from("/media/film.mkv"));
+        let other = PathBuf::from("/media/other.mkv");
+        for (opened_meanwhile, ends) in [(None, true), (Some(other), false)] {
+            let root = tempfile::tempdir().unwrap();
+            let state = player_with(root.path(), &film);
+            state.borrow_mut().current_file = Some(PathBuf::from("/media/film.mkv"));
+            let context = glib::MainContext::new();
+            let (trash, answer, asked) = slow_trash();
+            let result = begin(&context, &state, &film, trash);
+            until(&context, "the trash is asked", || {
+                asked.load(Ordering::SeqCst) == 1
+            });
+            // Until the answer it is where it was.
+            assert!(result.borrow().is_none());
+            assert!(current_history_source(&state.borrow()) == Some(film.clone()));
+            assert_eq!(state.borrow().history.search_including_missing("").len(), 1);
+
+            if let Some(other) = opened_meanwhile {
+                state.borrow_mut().current_file = Some(other);
+            }
+            answer.send(Ok(())).unwrap();
+            until(&context, "the answer", || result.borrow().is_some());
+            assert_eq!(
+                result.take(),
+                Some(TrashHistoryResult::Moved {
+                    unload_current: ends,
+                    history_removed: true,
+                })
+            );
+            assert!(state.borrow().trashing.is_empty());
+            assert!(
+                state
+                    .borrow()
+                    .history
+                    .search_including_missing("")
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn a_film_forgotten_while_it_moves_does_not_come_back_with_the_answer() {
+        let film = PlaylistItem::Local(PathBuf::from("/media/film.mkv"));
+        type Forget = fn(&mut PlayerState, &PlaylistItem);
+        let ways: [Forget; 2] = [
+            |state, film| assert!(forget_history_source(state, film).unwrap()),
+            |state, _| assert_eq!(clear_history_state(state).unwrap(), 1),
+        ];
+        for forget in ways {
+            for private in [false, true] {
+                for moved in [Ok(()), Err("trash unavailable".to_owned())] {
+                    let root = tempfile::tempdir().unwrap();
+                    let state = player_with(root.path(), &film);
+                    let context = glib::MainContext::new();
+                    let (trash, answer, asked) = slow_trash();
+                    let result = begin(&context, &state, &film, trash);
+                    until(&context, "the trash is asked", || {
+                        asked.load(Ordering::SeqCst) == 1
+                    });
+                    state.borrow_mut().private_session = private;
+                    state.borrow_mut().history.set_private(private);
+                    forget(&mut state.borrow_mut(), &film);
+                    answer.send(moved.clone()).unwrap();
+                    until(&context, "the answer", || result.borrow().is_some());
+                    let expected = match moved {
+                        Ok(()) => TrashHistoryResult::Moved {
+                            unload_current: false,
+                            history_removed: false,
+                        },
+                        // The viewer is told of a refusal all the same.
+                        Err(error) => TrashHistoryResult::TrashFailed(error),
+                    };
+                    assert_eq!(result.take(), Some(expected));
+                    state.borrow_mut().history.set_private(false);
+                    let left = state.borrow().history.search_including_missing("");
+                    assert!(left.is_empty(), "{left:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_player_that_closes_waits_until_history_has_the_answer() {
+        let root = tempfile::tempdir().unwrap();
+        let film = PlaylistItem::Local(PathBuf::from("/media/film.mkv"));
+        let state = player_with(root.path(), &film);
+        assert!(finish_trash(&state).is_none(), "nothing is on its way");
+
+        let context = glib::MainContext::new();
+        let (trash, answer, asked) = slow_trash();
+        let result = begin(&context, &state, &film, trash);
+        until(&context, "the trash is asked", || {
+            asked.load(Ordering::SeqCst) == 1
+        });
+        let _ = state.borrow_mut().history.finish();
+        let waits = finish_trash(&state).expect("a file is on its way");
+        answer.send(Ok(())).unwrap();
+        // The system has moved it, and the window's thread has not heard of it yet.
+        thread::sleep(Duration::from_millis(50));
+        assert!(!waits.is_finished());
+        until(&context, "the answer", || result.borrow().is_some());
+        waits.join().unwrap();
+        let saved = history::HistoryStore::open_test(root.path().join("history.json"));
+        assert!(saved.search_including_missing("").is_empty());
     }
 
     #[test]
     fn trash_notice_claims_history_removal_only_when_this_trash_removed_the_record() {
         let root = tempfile::tempdir().expect("temporary history directory");
         let source = PlaylistItem::Local(root.path().join("movie.mkv"));
-        let calls = Cell::new(0);
-        let trash = FakeTrash {
-            calls: &calls,
-            result: Ok(()),
-        };
-
         let mut recorded = seeded_store(root.path().join("history.json"), &source);
-        let removed_now = move_history_source_to_trash(&mut recorded, &source, None, true, &trash);
+        let removed_now = record_trash_answer(&mut recorded, &source, None, Ok(()));
         assert_eq!(
             removed_now,
             TrashHistoryResult::Moved {
@@ -394,13 +604,12 @@ mod tests {
         );
         let TrashHistoryResult::Moved {
             history_removed, ..
-        } = move_history_source_to_trash(&mut already_gone, &source, None, true, &trash)
+        } = record_trash_answer(&mut already_gone, &source, None, Ok(()))
         else {
             panic!("the file still goes to Trash");
         };
         assert!(!history_removed);
         assert_eq!(moved_to_trash_notice(history_removed), "Moved to Trash");
-        assert_eq!(calls.get(), 2);
     }
 
     #[test]
@@ -441,33 +650,21 @@ mod tests {
     fn url_never_reaches_the_native_trash_adapter() {
         let root = tempfile::tempdir().expect("temporary history directory");
         let source = PlaylistItem::Url("https://cdn.example.test/tmp/movie.mkv".to_owned());
-        let mut history = seeded_store(root.path().join("history.json"), &source);
-        let calls = Cell::new(0);
-        let trash = FakeTrash {
-            calls: &calls,
-            result: Ok(()),
-        };
-
-        assert_eq!(
-            move_history_source_to_trash(&mut history, &source, Some(&source), true, &trash),
-            TrashHistoryResult::NotLocal
-        );
-        assert_eq!(calls.get(), 0);
-        assert_eq!(history.search("").len(), 1);
+        let state = player_with(root.path(), &source);
+        let context = glib::MainContext::new();
+        let (trash, _answer, asked) = slow_trash();
+        let result = begin(&context, &state, &source, trash);
+        until(&context, "the answer", || result.borrow().is_some());
+        assert_eq!(result.take(), Some(TrashHistoryResult::NotLocal));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(state.borrow().history.search("").len(), 1);
     }
 
     #[test]
     fn history_failure_after_trash_is_reported_as_partial_and_suppresses_active_source() {
         let source = PlaylistItem::Local(PathBuf::from("/media/movie.mkv"));
         let mut history = seeded_store(PathBuf::from("/dev/null/history.json"), &source);
-        let calls = Cell::new(0);
-        let trash = FakeTrash {
-            calls: &calls,
-            result: Ok(()),
-        };
-
-        let result =
-            move_history_source_to_trash(&mut history, &source, Some(&source), true, &trash);
+        let result = record_trash_answer(&mut history, &source, Some(&source), Ok(()));
         assert!(matches!(
             result,
             TrashHistoryResult::MovedButHistorySaveFailed {
@@ -475,7 +672,6 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(calls.get(), 1);
         assert_eq!(history.search("").len(), 1);
         assert!(history.is_source_suppressed(&source));
     }
@@ -586,12 +782,9 @@ mod tests {
         let context = glib::MainContext::new();
 
         // A file that stays keeps its poster.
-        let refuses = FakeTrash {
-            calls: &Cell::new(0),
-            result: Err("trash unavailable"),
-        };
+        let refuses = refusing_trash();
         let look = crate::thumbnails::local_poster_keys;
-        let kept = context.block_on(trash_history_source(&state, &local, look, &refuses));
+        let kept = context.block_on(trash_history_source(&state, &local, look, refuses, || {}));
         assert_eq!(
             kept,
             TrashHistoryResult::TrashFailed("trash unavailable".to_owned())
@@ -607,7 +800,8 @@ mod tests {
         {
             let (state, result) = (Rc::clone(&state), Rc::clone(&result));
             context.spawn_local(async move {
-                let moved = trash_history_source(&state, &local, look, &FolderTrash(trash)).await;
+                let trash = FolderTrash(trash);
+                let moved = trash_history_source(&state, &local, look, trash, || {}).await;
                 *result.borrow_mut() = Some(moved);
             });
         }
@@ -664,7 +858,7 @@ mod tests {
             let (state, results) = (Rc::clone(&state), Rc::clone(&results));
             let (local, trash) = (local.clone(), FolderTrash(trash.clone()));
             context.spawn_local(async move {
-                let result = trash_history_source(&state, &local, look, &trash).await;
+                let result = trash_history_source(&state, &local, look, trash, || {}).await;
                 results.borrow_mut().push(result);
             });
         }
@@ -804,6 +998,543 @@ mod tests {
             std::slice::from_ref(&retained)
         );
         assert_eq!(state.playlist.list().current_index(), None);
+    }
+
+    /// The row of a file on its way says so, and nothing asks for the file meanwhile.
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_row_says_that_its_file_moves_until_the_trash_has_answered() {
+        use crate::tests::{descendants_with_class, on_gtk_thread};
+        on_gtk_thread(|| {
+            for refused in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let path = root.path().join("film.mkv");
+                fs::write(&path, b"fixture").unwrap();
+                let film = PlaylistItem::Local(path.clone());
+                let state = player_with(root.path(), &film);
+                let toast = Rc::new(StatusToast::new());
+                let window = gtk::ApplicationWindow::builder().build();
+                let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+                window.set_child(Some(surface.widget()));
+                window.present();
+                surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast));
+                let shows = |text: &str| {
+                    let page = surface.widget();
+                    ["okp-history-barely-label", "okp-history-progress-label"]
+                        .into_iter()
+                        .flat_map(|class| descendants_with_class(page.upcast_ref(), class))
+                        .filter_map(|label| label.downcast::<gtk::Label>().ok())
+                        .any(|label| label.text() == text)
+                };
+                let rows =
+                    || descendants_with_class(surface.widget().upcast_ref(), "okp-history-row");
+                let refresh = || {
+                    surface.mark_stale();
+                    surface.refresh_when_stale(&window, &state, Rc::clone(&toast));
+                };
+                assert!(!rows().is_empty() && !shows(MOVING_TO_TRASH));
+
+                let context = glib::MainContext::default();
+                let (trash, answer, asked) = slow_trash();
+                glib::spawn_future_local(apply_confirmed_trash(
+                    surface.clone(),
+                    Rc::clone(&state),
+                    Rc::clone(&toast),
+                    film.clone(),
+                    trash,
+                ));
+                until(&context, "the trash is asked", || {
+                    asked.load(Ordering::SeqCst) == 1
+                });
+                assert_eq!(toast.label.text(), MOVING_TO_TRASH);
+                refresh();
+                assert!(shows(MOVING_TO_TRASH));
+
+                // The file may be gone from the disk before the system has answered.
+                let aside = root.path().join("aside");
+                fs::rename(&path, &aside).unwrap();
+                refresh();
+                assert!(shows(MOVING_TO_TRASH) && !shows("Missing"));
+                crate::tests::settle_main_loop(20);
+                assert!(shows(MOVING_TO_TRASH) && !shows("Missing"));
+                fs::rename(&aside, &path).unwrap();
+
+                // Its row opens nothing, and does not ask the disk whether it is there.
+                rows()[0]
+                    .downcast_ref::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
+                assert_eq!(toast.label.text(), ALREADY_MOVING_TO_TRASH);
+                assert!(state.borrow().current_file.is_none());
+                toast.show("");
+
+                // Asked for once more: there is no second question.
+                let question = || {
+                    gtk::Window::list_toplevels()
+                        .into_iter()
+                        .filter_map(|window| window.downcast::<gtk::Window>().ok())
+                        .any(|asks| asks.transient_for().as_ref() == Some(window.upcast_ref()))
+                };
+                open_move_to_trash_dialog(
+                    surface.clone(),
+                    &window,
+                    Rc::clone(&state),
+                    Rc::clone(&toast),
+                    film.clone(),
+                );
+                assert!(!question());
+                assert_eq!(toast.label.text(), ALREADY_MOVING_TO_TRASH);
+
+                if refused {
+                    drop(answer);
+                    until(&context, "the refusal", || {
+                        toast.label.text().starts_with("Could not move file")
+                    });
+                    refresh();
+                    crate::tests::settle_main_loop(20);
+                    assert!(!shows(MOVING_TO_TRASH) && !shows("Missing"));
+                    assert!(!rows().is_empty());
+                } else {
+                    answer.send(Ok(())).unwrap();
+                    until(&context, "the answer", || {
+                        toast.label.text() == moved_to_trash_notice(true)
+                    });
+                    refresh();
+                    assert!(rows().is_empty());
+                }
+                window.destroy();
+            }
+        });
+    }
+
+    #[test]
+    fn a_film_that_reaches_the_trash_as_the_player_closes_leaves_the_rest_for_the_next_start() {
+        for (moved, comes_back) in [(Ok(()), false), (Err("refused".to_owned()), true)] {
+            let root = tempfile::tempdir().unwrap();
+            let [path, plays] = ["film.mkv", "plays.mkv"].map(|name| root.path().join(name));
+            fs::write(&path, b"fixture").unwrap();
+            fs::write(&plays, b"fixture").unwrap();
+            let film = PlaylistItem::Local(path);
+            let state = player_with(root.path(), &film);
+            {
+                let mut state = state.borrow_mut();
+                state
+                    .queue_resume
+                    .launch(Some(root.path()), false, false, true);
+                state.queue_resume.player_ready();
+                let front = PlaylistItem::Local(plays.clone());
+                state.playlist =
+                    test_playlist(vec![front.clone(), film.clone()], Some(&front), false);
+                state.current_file = Some(plays);
+                state.media_load_state = network_media::MediaLoadState::Playing;
+                state.queue_resume.restoring(front, 30.0);
+            }
+            let context = glib::MainContext::new();
+            let (trash, answer, asked) = slow_trash();
+            let result = begin(&context, &state, &film, trash);
+            until(&context, "the trash is asked", || {
+                asked.load(Ordering::SeqCst) == 1
+            });
+            let grace = Duration::from_secs(20);
+            let writer = crate::queue_resume::save_queue_for_next_start(&state, grace);
+            writer.expect("the queue is saved").join().unwrap();
+            let finish_writes = finish_trash(&state).expect("a file is on its way");
+            answer.send(moved).unwrap();
+            until(&context, "the answer", || result.borrow().is_some());
+            // The rest comes back either way.
+            let rows = || {
+                let saved = okp_core::queue_resume::take(root.path()).unwrap();
+                saved.map(|queue| queue.entries.len())
+            };
+            let left = if comes_back { 2 } else { 1 };
+            finish_writes.join().unwrap();
+            assert_eq!(rows(), Some(left));
+        }
+    }
+
+    /// The folder may have been read before the film was gone from it.
+    #[test]
+    fn a_folder_that_was_read_before_the_film_left_opens_without_it() {
+        let root = tempfile::tempdir().unwrap();
+        let [path, next] = ["1.mkv", "2.mkv"].map(|name| root.path().join(name));
+        fs::write(&path, b"fixture").unwrap();
+        fs::write(&next, b"fixture").unwrap();
+        let film = PlaylistItem::Local(path.clone());
+        let state = player_with(root.path(), &film);
+        {
+            let mut state = state.borrow_mut();
+            state.current_file = Some(path);
+            state.playlist = test_playlist(vec![film.clone()], Some(&film), false);
+            let folder = PlaylistItem::Local(root.path().to_owned());
+            state.playlist.open(&[folder], Vec::new());
+            assert!(state.playlist.is_opening());
+        }
+        // The file is there for the whole test, so the read sees it whenever it looks.
+        reconcile_player_after_trash(&state, &film, true);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let opened = loop {
+            assert!(Instant::now() < deadline, "the folder never opened");
+            let steps = state.borrow_mut().playlist.poll(None);
+            if let Some(okp_session::playlist::Background::Open(open)) = steps.into_iter().next() {
+                break open;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(opened.item(), &PlaylistItem::Local(next));
+        let mut state = state.borrow_mut();
+        state
+            .playlist
+            .opened(opened, okp_session::playlist::OpenOutcome::Opened);
+        assert!(!state.playlist.list().items().contains(&film));
+    }
+
+    /// The page of the last start waits while a folder is read over it, and the player closes.
+    #[test]
+    fn a_waiting_queue_under_a_folder_that_is_read_goes_only_with_its_own_file() {
+        use okp_core::{media_lanes::MediaLane, playlist::Playlist};
+        for own in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let film = root.path().join("film.mkv");
+            fs::write(&film, b"fixture").unwrap();
+            let page = PlaylistItem::Url("https://www.youtube.com/watch?v=SameVideo01".to_owned());
+            let film = PlaylistItem::Local(film);
+            let list = Playlist::from_items(vec![page.clone(), film.clone()], Some(&page), false);
+            let start = |side: &mut okp_core::queue_handoff::ShellQueueResume| {
+                side.launch(Some(root.path()), false, false, true);
+                side.player_ready();
+            };
+            let mut last = okp_core::queue_handoff::ShellQueueResume::default();
+            start(&mut last);
+            last.wait(page.clone(), 30.0);
+            let front = okp_core::queue_handoff::FrontQueue {
+                playlist: Some(&list),
+                lane: MediaLane::Video,
+                source: None,
+                position: None,
+                private_session: false,
+                resume_enabled: true,
+            };
+            let grace = Duration::from_secs(20);
+            let writer = last.quit(&front, grace).expect("the page is saved");
+            writer.join().unwrap();
+
+            let state = player_with(root.path(), &film);
+            let mut player = state.borrow_mut();
+            start(&mut player.queue_resume);
+            while player.queue_resume.take().is_none() {
+                assert!(player.queue_resume.is_reading(), "it did not come back");
+                thread::sleep(Duration::from_millis(2));
+            }
+            player.queue_resume.wait(page.clone(), 30.0);
+            player.playlist = list.into();
+            let folder = PlaylistItem::Local(root.path().to_owned());
+            player.playlist.open(&[folder], Vec::new());
+            assert!(player.playlist.is_opening());
+            drop(player);
+            assert!(crate::queue_resume::save_queue_for_next_start(&state, grace).is_none());
+
+            let gone = if own {
+                film
+            } else {
+                PlaylistItem::Local(root.path().join("other.mkv"))
+            };
+            crate::queue_resume::forget_source(&mut state.borrow_mut(), &gone);
+            let left = okp_core::queue_resume::latest(root.path()).is_some();
+            assert_eq!(left, !own);
+        }
+    }
+
+    /// #1652: the folder of a film was still being read when a song parked it.
+    #[test]
+    fn a_folder_read_under_a_song_does_not_bring_a_file_back() {
+        let root = tempfile::tempdir().unwrap();
+        let [plays, gone, other] = ["1.mkv", "2.mkv", "3.mkv"].map(|name| {
+            let path = root.path().join(name);
+            fs::write(&path, b"fixture").unwrap();
+            path
+        });
+        let film = PlaylistItem::Local(plays.clone());
+        let state = player_with(root.path(), &film);
+        let opened = state
+            .borrow_mut()
+            .playlist
+            .open(std::slice::from_ref(&film), Vec::new());
+        let okp_session::playlist::Opening::Play(open) = opened else {
+            panic!("one film plays at once");
+        };
+        let mut player = state.borrow_mut();
+        let outcome = okp_session::playlist::OpenOutcome::Opened;
+        player.playlist.opened(open, outcome);
+        assert!(player.playlist.is_reading());
+        player.current_file = Some(plays);
+        player.lanes.set_loaded(true);
+        let song = PlaylistItem::Local(root.path().join("song.flac"));
+        crate::music_lane::park_for(&mut player, &song);
+        let gone = PlaylistItem::Local(gone);
+        crate::queue_resume::drop_file(&mut player, &gone);
+
+        let parked = player.lanes.parked_mut().expect("the film is parked");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while parked.queue.is_reading() {
+            assert!(Instant::now() < deadline, "the folder was never read");
+            parked.queue.poll(None);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let left = [film, PlaylistItem::Local(other)];
+        assert_eq!(parked.queue.list().items(), left);
+    }
+
+    /// #1652: a folder nobody waits for any more cost the title that waited under the song.
+    #[test]
+    fn a_waiting_queue_parked_while_a_folder_is_read_comes_back() {
+        let root = tempfile::tempdir().unwrap();
+        let page = PlaylistItem::Url("https://www.youtube.com/watch?v=SameVideo01".to_owned());
+        let state = player_with(root.path(), &page);
+        {
+            let mut player = state.borrow_mut();
+            let side = &mut player.queue_resume;
+            side.launch(Some(root.path()), false, false, true);
+            side.player_ready();
+            side.wait(page.clone(), 30.0);
+            player.current_url = Some("https://www.youtube.com/watch?v=SameVideo01".to_owned());
+            player.playlist = test_playlist(vec![page.clone()], Some(&page), false);
+            let folder = PlaylistItem::Local(root.path().to_owned());
+            player.playlist.open(&[folder], Vec::new());
+            assert!(player.playlist.is_opening());
+            player.lanes.set_loaded(true);
+            let song = PlaylistItem::Local(root.path().join("song.flac"));
+            crate::music_lane::park_for(&mut player, &song);
+            player.playlist = test_playlist(vec![song.clone()], Some(&song), false);
+        }
+        let grace = Duration::from_secs(20);
+        let writer = crate::queue_resume::save_queue_for_next_start(&state, grace);
+        writer.expect("a queue is saved").join().unwrap();
+        let slot = okp_core::queue_resume::latest(root.path());
+        assert_eq!(slot, Some(okp_core::queue_resume::Slot::YouTube));
+    }
+
+    /// The song that goes was never in the queue that waits under it.
+    #[test]
+    fn a_song_that_reaches_the_trash_as_the_player_closes_leaves_the_waiting_queue() {
+        use okp_core::media_lanes::{MediaLane, ParkedLane};
+        let root = tempfile::tempdir().unwrap();
+        let song = PlaylistItem::Local(root.path().join("song.flac"));
+        let page = PlaylistItem::Url("https://www.youtube.com/watch?v=SameVideo01".to_owned());
+        let list = okp_core::playlist::Playlist::from_items(vec![page.clone()], Some(&page), false);
+        let start = |side: &mut okp_core::queue_handoff::ShellQueueResume| {
+            side.launch(Some(root.path()), false, false, true);
+            side.player_ready();
+        };
+        // The last start was closed in the page.
+        let mut last = okp_core::queue_handoff::ShellQueueResume::default();
+        start(&mut last);
+        last.wait(page.clone(), 30.0);
+        let front = okp_core::queue_handoff::FrontQueue {
+            playlist: Some(&list),
+            lane: MediaLane::Video,
+            source: None,
+            position: None,
+            private_session: false,
+            resume_enabled: true,
+        };
+        let writer = last.quit(&front, Duration::from_secs(20));
+        writer.expect("the page is saved").join().unwrap();
+
+        let state = player_with(root.path(), &song);
+        {
+            let mut state = state.borrow_mut();
+            let side = &mut state.queue_resume;
+            start(side);
+            while side.take().is_none() {
+                assert!(side.is_reading(), "the page did not come back");
+                thread::sleep(Duration::from_millis(2));
+            }
+            // It waits for Play, and the song was played over it.
+            side.wait(page.clone(), 30.0);
+            side.set_aside();
+            state.lanes.started(
+                MediaLane::Music,
+                Some(ParkedLane {
+                    lane: MediaLane::Video,
+                    queue: test_playlist(vec![page.clone()], Some(&page), false),
+                    position: 30.0,
+                    arrived: false,
+                    private: false,
+                    paused: true,
+                    title: "page".to_owned(),
+                }),
+            );
+            state.playlist = test_playlist(vec![song.clone()], Some(&song), false);
+        }
+        let context = glib::MainContext::new();
+        let (trash, answer, asked) = slow_trash();
+        let result = begin(&context, &state, &song, trash);
+        until(&context, "the trash is asked", || {
+            asked.load(Ordering::SeqCst) == 1
+        });
+        let grace = Duration::from_secs(20);
+        let writer = crate::queue_resume::save_queue_for_next_start(&state, grace);
+        writer.expect("the queue is saved").join().unwrap();
+        let saved = || okp_core::queue_resume::latest(root.path());
+        let written = saved();
+        assert!(written.is_some());
+        answer.send(Ok(())).unwrap();
+        until(&context, "the answer", || result.borrow().is_some());
+        assert_eq!(saved(), written, "the queue that waits is gone");
+    }
+
+    /// #1652: one file in the Trash cost the whole of Up Next at the next start.
+    #[test]
+    fn a_queue_that_lost_a_file_to_the_trash_comes_back_with_the_others() {
+        let film = |name: &str| PlaylistItem::Local(PathBuf::from("/media").join(name));
+        let (plays, gone, other) = (film("plays.mkv"), film("gone.mkv"), film("other.mkv"));
+        let root = tempfile::tempdir().unwrap();
+        let state = player_with(root.path(), &gone);
+        let rows = vec![plays.clone(), gone.clone(), other.clone()];
+        state.borrow_mut().playlist = test_playlist(rows, Some(&plays), false);
+        let context = glib::MainContext::new();
+        let (trash, answer, _) = slow_trash();
+        let result = begin(&context, &state, &gone, trash);
+        answer.send(Ok(())).unwrap();
+        until(&context, "the answer", || result.borrow().is_some());
+        let mut state = state.borrow_mut();
+        let list = state.playlist.for_next_start().expect("it comes back");
+        assert_eq!(list.items(), [plays, other.clone()]);
+        // What the viewer removes from History still takes its queue along.
+        crate::queue_resume::forget_source(&mut state, &other);
+        assert!(state.playlist.for_next_start().is_none());
+    }
+
+    /// The saved queue of the last start was not shown yet, or the folder of the open film is being
+    /// read. Neither says that it holds the file.
+    #[test]
+    fn a_file_in_the_trash_costs_no_queue_that_is_still_being_read() {
+        let root = tempfile::tempdir().unwrap();
+        let [gone, plays, next] = ["1.mkv", "2.mkv", "3.mkv"].map(|name| {
+            let path = root.path().join(name);
+            fs::write(&path, b"fixture").unwrap();
+            PlaylistItem::Local(path)
+        });
+        let profile = root.path().join("profile");
+        let rows = vec![gone.clone(), plays.clone(), next.clone()];
+        let list = okp_core::playlist::Playlist::from_items(rows, Some(&plays), false);
+        let saved = okp_core::queue_resume::ResumeQueue::capture(&list, 30.0).unwrap();
+        let context = glib::MainContext::new();
+        let trashed = |state: &Rc<RefCell<PlayerState>>| {
+            let (trash, answer, _) = slow_trash();
+            let result = begin(&context, state, &gone, trash);
+            answer.send(Ok(())).unwrap();
+            until(&context, "the answer", || result.borrow().is_some());
+        };
+
+        okp_core::queue_resume::save(&profile, &saved).unwrap();
+        let state = player_with(root.path(), &gone);
+        let launch = |player: &mut PlayerState| {
+            let queue = &mut player.queue_resume;
+            queue.launch(Some(&profile), false, false, true);
+        };
+        launch(&mut state.borrow_mut());
+        trashed(&state);
+        let left = okp_core::queue_resume::take(&profile).unwrap();
+        assert_eq!(left.expect("the others").entries, saved.entries[1..]);
+
+        let state = player_with(root.path(), &gone);
+        {
+            let mut state = state.borrow_mut();
+            let PlaylistItem::Local(file) = &plays else {
+                unreachable!()
+            };
+            state.current_file = Some(file.clone());
+            let opened = okp_session::playlist::OpenOutcome::Opened;
+            state.playlist.followed_open(plays.clone(), opened);
+            assert!(state.playlist.is_reading());
+        }
+        trashed(&state);
+        crate::playlist_ops::settle_playlist(&state);
+        let state = state.borrow();
+        let list = state.playlist.for_next_start().expect("it comes back");
+        assert_eq!(list.items(), [plays.clone(), next]);
+    }
+
+    #[test]
+    fn a_folder_opened_while_the_film_moves_plays_after_it() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let first = folder.join("a.mkv");
+        fs::write(&first, b"fixture").unwrap();
+        fs::write(folder.join("b.mkv"), b"fixture").unwrap();
+        let path = root.path().join("film.mkv");
+        let film = PlaylistItem::Local(path.clone());
+        let state = player_with(root.path(), &film);
+        {
+            let mut state = state.borrow_mut();
+            state.current_file = Some(path);
+            state.playlist = test_playlist(vec![film.clone()], Some(&film), false);
+            let opening = state
+                .playlist
+                .open(&[PlaylistItem::Local(folder)], Vec::new());
+            assert!(matches!(opening, okp_session::playlist::Opening::Reading));
+        }
+        reconcile_player_after_trash(&state, &film, true);
+        assert!(current_history_source(&state.borrow()).is_none());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let plays = loop {
+            assert!(Instant::now() < deadline, "the folder never opened");
+            let mut steps = state.borrow_mut().playlist.poll(None).into_iter();
+            if let Some(step) = steps.next() {
+                break step;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        let okp_session::playlist::Background::Open(open) = plays else {
+            panic!("the folder was not opened");
+        };
+        assert_eq!(open.item(), &PlaylistItem::Local(first));
+    }
+
+    #[test]
+    fn a_film_set_aside_behind_a_song_leaves_with_its_file() {
+        let film = PlaylistItem::Local(PathBuf::from("/media/film.mkv"));
+        let next = PlaylistItem::Local(PathBuf::from("/media/next.mkv"));
+        use okp_core::media_lanes::{MediaLane, ParkedLane};
+        for (private, place) in [(false, 2700.0), (true, 0.0)] {
+            let player = Rc::new(RefCell::new(PlayerState::default()));
+            player.borrow_mut().history.record_source_with_title(
+                &next,
+                2700.0,
+                5400.0,
+                false,
+                false,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+            );
+            player.borrow_mut().private_session = private;
+            let queue = test_playlist(vec![film.clone(), next.clone()], Some(&film), false);
+            player.borrow_mut().lanes.started(
+                MediaLane::Music,
+                Some(ParkedLane {
+                    lane: MediaLane::Video,
+                    queue,
+                    position: 30.0,
+                    arrived: true,
+                    private: false,
+                    paused: false,
+                    title: "film".to_owned(),
+                }),
+            );
+            reconcile_player_after_trash(&player, &film, false);
+            let state = player.borrow();
+            let parked = state.lanes.parked().expect("the rest of the queue stays");
+            assert_eq!(parked.queue.list().items(), std::slice::from_ref(&next));
+            assert_eq!(parked.queue.list().current(), Some(&next));
+            // Its own place, and not the one of the film that left.
+            assert_eq!(parked.position, place);
+            // It never was there, so the place goes with the history it came from.
+            drop(state);
+            crate::queue_resume::forget_places(&mut player.borrow_mut());
+            let state = player.borrow();
+            assert_eq!(state.lanes.parked().unwrap().position, 0.0);
+        }
     }
 
     /// The task bar and the window list show the title, also after a private session.

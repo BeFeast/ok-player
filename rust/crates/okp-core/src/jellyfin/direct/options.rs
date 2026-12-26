@@ -144,7 +144,7 @@ pub(in crate::jellyfin) fn only_edition(server: &Server, item: Uuid) -> Result<V
 }
 
 fn media_sources(server: &Server, item: Uuid) -> Result<Vec<Value>, Failure> {
-    let mut reply = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+    let mut reply = server.playback_info(item)?;
     match reply.get_mut("MediaSources").map(Value::take) {
         Some(Value::Array(sources)) => Ok(sources),
         _ => Err(Failure::InvalidReply),

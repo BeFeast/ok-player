@@ -52,7 +52,8 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
 }
 
 /// Take the rows that `gone` names out of the parked queue, and the queue with its last one.
-fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> bool) {
+pub(crate) fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> bool) {
+    let resumes = state.settings.resume_enabled() && !state.private_session;
     if let Some(parked) = state.lanes.parked_mut() {
         let before = parked.queue.list().current().cloned();
         let rows = parked.queue.list().items().len();
@@ -70,16 +71,28 @@ fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> boo
             };
             let title = title.or_else(|| parked.queue.entry_title(row));
             parked.title = display_title(&title.unwrap_or_else(|| row.display_name()));
-            parked.position = 0.0;
+            // It opens where History has it, as from Up Next. A song has no place there.
+            let place = state.history.resume_position_for_source(row);
+            parked.position = place.filter(|_| resumes).unwrap_or(0.0);
+            // It was never there: History can still take this place back.
+            parked.arrived = false;
+            parked.private = false;
             // Another row than the one that was set aside. In a private queue it has not been
             // open in public.
             if parked.queue.is_private() {
                 state.remote.parked_again(true);
             }
+            state.parked_row_is_new = true;
         } else {
             state.lanes.drop_parked();
         }
     }
+}
+
+/// The file `gone` leaves the parked queue, as when it goes to the Trash.
+#[cfg(test)]
+pub(crate) fn drop_parked_file(state: &mut PlayerState, gone: &PlaylistItem) {
+    drop_parked_rows(state, |row| row == gone);
 }
 
 /// A content policy has withdrawn the songs of a library album. The return pill does not offer
@@ -158,6 +171,7 @@ pub(crate) fn append_album(
     items: Vec<PlaylistItem>,
 ) -> QueueOutcome {
     let mut state = state.borrow_mut();
+    let private = state.private_session;
     let queue = if state.lanes.is_loaded() && state.lanes.active() == MediaLane::Music {
         &mut state.playlist
     } else if let Some(parked) = state
@@ -170,11 +184,15 @@ pub(crate) fn append_album(
         return QueueOutcome::NothingLoaded;
     };
     let current = queue.list().current().cloned();
-    if matches!(items.first(), Some(PlaylistItem::Local(_))) {
+    let outcome = if matches!(items.first(), Some(PlaylistItem::Local(_))) {
         queue.queue(items, QueueInsertMode::Append, current.as_ref())
     } else {
         queue.queue_direct_play_items(items, current.as_ref())
+    };
+    if private && matches!(outcome, QueueOutcome::Queued(_)) {
+        queue.keep_private(); // also when it is set aside: it holds songs of the session now
     }
+    outcome
 }
 
 pub(crate) fn shuffle_album<T>(items: &mut [T]) {
@@ -212,9 +230,12 @@ pub(crate) fn start_lane(
     let Some(current) = items.get(index).cloned() else {
         return false;
     };
+    crate::playlist_ops::drop_earlier_open(state); // it would land in what is set aside
     let change = state.borrow().lanes.plan_start(lane);
     let parks_unnamed = state.borrow().remote.parks_unnamed();
-    let page_intent = state.borrow().parked_page_intent;
+    let parked_opened_as = state.borrow().parked_opened_as.clone();
+    let parked_row_is_new = state.borrow().parked_row_is_new;
+    let parked_choices = std::mem::take(&mut state.borrow_mut().parked_choices);
     let outgoing = match change {
         LaneChange::ParkAndStart => park_loaded(state),
         _ => None,
@@ -227,9 +248,14 @@ pub(crate) fn start_lane(
         std::mem::replace(&mut state.playlist, queue)
     };
     let private = state.borrow().private_session;
+    // Those of the queue it takes the place of: the engine may refuse it.
+    let before = std::mem::take(&mut state.borrow_mut().choices);
     let loaded = open_current(state, start, private);
     let mut state_mut = state.borrow_mut();
     if loaded {
+        if outgoing.is_none() {
+            state_mut.parked_choices = parked_choices; // still the same one
+        }
         video_or_album_starts(&mut state_mut, lane, outgoing);
         drop(state_mut);
         set_paused(state, false);
@@ -237,7 +263,14 @@ pub(crate) fn start_lane(
     } else {
         // Nothing changed hands: put the queue that was loaded back.
         state_mut.remote.parked_again(parks_unnamed);
-        state_mut.parked_page_intent = page_intent;
+        state_mut.parked_opened_as = parked_opened_as;
+        state_mut.parked_row_is_new = parked_row_is_new;
+        let set_aside = std::mem::replace(&mut state_mut.parked_choices, parked_choices);
+        state_mut.choices = if outgoing.is_some() {
+            set_aside
+        } else {
+            before
+        };
         state_mut.playlist = previous;
         if let Some(outgoing) = outgoing {
             state_mut.playlist = outgoing.queue;
@@ -264,6 +297,7 @@ pub(crate) enum LaneReturn {
 
 /// Bring the parked lane back where it stopped and park the loaded one.
 pub(crate) fn swap_lanes(state: &Rc<RefCell<PlayerState>>) -> LaneReturn {
+    crate::playlist_ops::drop_earlier_open(state);
     let film = parked_library_film(&state.borrow());
     let library = state.borrow().library.upgrade();
     // A film of a restored queue opens again under its own address, or waits as it did.
@@ -271,11 +305,14 @@ pub(crate) fn swap_lanes(state: &Rc<RefCell<PlayerState>>) -> LaneReturn {
         !okp_core::jellyfin::is_saved_playlist_stream(stream)
             && !okp_core::jellyfin::is_resume_placeholder(stream)
     };
-    if let (Some(stream), Some(library)) = (film.filter(asks), library) {
+    if let (Some(stream), Some(library)) = (film.filter(asks), &library) {
         library.return_film(&stream);
         return LaneReturn::Opening;
     }
     if swap_loaded(state) {
+        if let Some(library) = library {
+            library.went_back();
+        }
         LaneReturn::Swapped
     } else {
         LaneReturn::Nothing
@@ -357,8 +394,13 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if state.borrow().lanes.parked().is_none() {
         return false;
     }
-    let unnamed = state.borrow().remote.parks_unnamed();
-    let page_intent = state.borrow_mut().parked_page_intent.take();
+    // What a private session is the first to bring in front is of that session, also after it. The
+    // rest of a queue that it has only passed is not.
+    let row_is_new = std::mem::take(&mut state.borrow_mut().parked_row_is_new);
+    let first_shown = row_is_new && state.borrow().private_session;
+    let unnamed = first_shown || state.borrow().remote.parks_unnamed();
+    let opened_as = state.borrow_mut().parked_opened_as.take();
+    let choices = std::mem::take(&mut state.borrow_mut().parked_choices);
     let outgoing = park_loaded(state);
     let Some(incoming) = state.borrow_mut().lanes.swap(outgoing) else {
         return false;
@@ -372,11 +414,14 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         let mut state = state.borrow_mut();
         let asked = state.opening_from_private;
         // The film itself, and not what follows in its queue.
-        state.opening_from_private |= unnamed || kept_out.is_some() && incoming.queue.is_private();
+        let private_queue = incoming.queue.is_private() || state.private_session;
+        state.opening_from_private |= unnamed || kept_out.is_some() && private_queue;
         state.playlist = incoming.queue;
         asked
     };
     let before = state.borrow().source_generation;
+    let (of_queue, give_back) = choices.split(!row_is_new);
+    state.borrow_mut().choices = of_queue;
     let opened = open_current(state, position, private);
     state.borrow_mut().opening_from_private = asked;
     if let Some((row, marks)) = kept_out {
@@ -385,8 +430,17 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if opened {
         {
             let mut state = state.borrow_mut();
-            if let Some(intent) = page_intent {
-                state.history.returned_as(intent);
+            if !row_is_new {
+                give_back(&mut state);
+            }
+            if state.private_session {
+                state.playlist.keep_private(); // the session shows it from now on
+            }
+            if let Some(mut opened) = opened_as {
+                if state.playlist.is_private() {
+                    opened.in_private_queue();
+                }
+                state.history.returned_as(&opened);
             }
             // The film is unnamed, but the viewer's own queue stays theirs.
             if unnamed && state.playlist.is_private() {
@@ -403,7 +457,11 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     }
     // Nothing changed hands: what was loaded is loaded, and the other lane is parked again.
     let mut state = state.borrow_mut();
-    state.parked_page_intent = page_intent;
+    state.parked_opened_as = opened_as;
+    state.parked_row_is_new = row_is_new;
+    give_back(&mut state);
+    let state = &mut *state;
+    std::mem::swap(&mut state.choices, &mut state.parked_choices);
     state.remote.parked_again(unnamed);
     if state.source_generation != before {
         // Its failure card is in front, and names it.
@@ -485,6 +543,18 @@ pub(crate) fn note_external_open(state: &mut PlayerState, source: &PlaylistItem)
     }
     let outgoing = if loaded { snapshot_loaded(state) } else { None };
     video_or_album_starts(state, MediaLane::Video, outgoing);
+}
+
+/// `song` starts from Music, over the film in front.
+#[cfg(test)]
+pub(crate) fn park_for(state: &mut PlayerState, song: &PlaylistItem) {
+    let outgoing = snapshot_loaded(state);
+    state.playlist = SessionPlaylist::from(okp_core::playlist::Playlist::from_items(
+        vec![song.clone()],
+        Some(song),
+        false,
+    ));
+    video_or_album_starts(state, MediaLane::Music, outgoing);
 }
 
 /// A fresh queue of `lane` is in front. What was parked may go for it.
@@ -617,11 +687,6 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64, private: bool) -> 
     loaded
 }
 
-/// The page itself, which nobody has read yet: its videos take its place then.
-fn is_playlist_page(row: &PlaylistItem) -> bool {
-    matches!(row, PlaylistItem::Url(url) if okp_core::url_resolver::youtube_playlist::PlaylistPage::parse(url).is_some())
-}
-
 fn park_loaded(state: &Rc<RefCell<PlayerState>>) -> Option<ParkedLane<SessionPlaylist>> {
     snapshot_loaded(&mut state.borrow_mut())
 }
@@ -656,9 +721,15 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     let title = display_title(&crate::nfo_title::current_media_title(state));
     let lane = state.lanes.active();
     state.remote.source_parked(state.source_generation);
-    state.parked_page_intent = current_history_source(state)
-        .filter(is_playlist_page)
-        .map(|_| state.history.current_intent());
+    crate::playlist_ops::look_at_waiting_choices(state);
+    state.parked_opened_as = state.history.opened_as();
+    state.parked_row_is_new = false;
+    state.parked_choices = std::mem::take(&mut state.choices);
+    // An open that was still being read gives way to what is chosen now. A queue that waits for it
+    // would not come back at the next start. The folder of the film itself is read to its end.
+    if state.playlist.is_opening() {
+        state.playlist.stop_reading();
+    }
     let queue = std::mem::take(&mut state.playlist);
     Some(ParkedLane {
         lane,

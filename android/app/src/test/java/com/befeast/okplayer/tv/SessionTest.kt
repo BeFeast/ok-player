@@ -1,5 +1,6 @@
 package com.befeast.okplayer.tv
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -70,14 +71,150 @@ class SessionTest {
         assertFalse(core.session.saved)
     }
 
+    private val shows = Item("shows", "Shows", "CollectionFolder", true, "tvshows")
+    private val series = Item("series", "Space", "Series", true)
+    private val denied = Reply(error = "Access denied", accessDenied = true)
+
+    /** Two libraries. `children` answers for what the first one does not. */
+    private fun twoLibraries(scope: CoroutineScope, children: (parent: String, offset: Int) -> Reply) =
+        FakeCore(scope).apply {
+            replies["visibility"] = { Reply(libraries = listOf(FakeCore.MOVIES, shows)) }
+            replies["children"] = { request ->
+                val parent = request.getString("parent")
+                if (parent == "movies") Reply(entries = listOf(FakeCore.FILM), nextOffset = 36)
+                else children(parent, request.getInt("offset"))
+            }
+        }
+
+    private fun FakeCore.asked() = requests.filter { it.getString("action") == "children" }
+        .map { "${it.getString("parent")} ${it.getInt("offset")}" }
+
     @Test
-    fun aDeniedFolderClearsWhatWasShown() = runTest {
+    fun aRefusedLibraryLeavesTheOtherOneOnScreenAndIsAskedForAgain() = runTest {
+        var answer = denied
+        val core = twoLibraries(this) { _, _ -> answer }
+        core.session.pair()
+        core.session.open(listOf(shows))
+        assertEquals("Access denied", core.session.error)
+        assertNull(core.session.status)
+        assertEquals(listOf(FakeCore.MOVIES, shows), core.session.libraries)
+        assertEquals(listOf(FakeCore.MOVIES), core.session.path)
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+        assertEquals(36, core.session.nextOffset)
+        assertEquals(listOf("movies 0", "shows 0"), core.asked())
+        answer = Reply(entries = listOf(series))
+        core.session.open(listOf(shows))
+        assertNull(core.session.error)
+        assertEquals(listOf(shows), core.session.path)
+        assertEquals(listOf(series), core.session.entries)
+    }
+
+    @Test
+    fun aRefusedFolderReturnsToTheOneAboveItWithoutIt() = runTest {
+        val core = twoLibraries(this) { parent, _ ->
+            if (parent == "shows") Reply(entries = listOf(series, FakeCore.EPISODE)) else denied
+        }
+        core.session.pair()
+        core.session.open(listOf(shows))
+        core.session.open(listOf(shows, series))
+        assertEquals("Access denied", core.session.error)
+        assertEquals(listOf(shows), core.session.path)
+        assertEquals(listOf(FakeCore.EPISODE), core.session.entries)
+    }
+
+    @Test
+    fun aRefusalFurtherDownALibraryClosesItsPage() = runTest {
+        val core = twoLibraries(this) { _, offset ->
+            if (offset == 0) Reply(entries = listOf(series), nextOffset = 36) else denied
+        }
+        core.session.pair()
+        core.session.open(listOf(shows))
+        core.session.open(listOf(shows), 36)
+        assertEquals("Access denied", core.session.error)
+        assertTrue(core.session.path.isEmpty() && core.session.entries.isEmpty())
+        assertNull(core.session.nextOffset)
+        assertEquals(2, core.session.libraries.size)
+    }
+
+    @Test
+    fun aRefusedFolderThatWasOpenReadsTheOneAboveItAgain() = runTest {
+        val core = twoLibraries(this) { parent, offset ->
+            when {
+                parent == "shows" -> Reply(entries = listOf(series))
+                offset == 0 -> Reply(entries = listOf(FakeCore.EPISODE), nextOffset = 36)
+                else -> denied
+            }
+        }
+        core.session.pair()
+        core.session.open(listOf(shows))
+        core.session.open(listOf(shows, series))
+        core.session.open(listOf(shows, series), 36)
+        assertEquals(listOf("movies 0", "shows 0", "series 0", "series 36", "shows 0"), core.asked())
+        assertEquals(listOf(shows), core.session.path)
+        assertEquals(listOf(series), core.session.entries)
+        assertEquals("Access denied", core.session.error)
+    }
+
+    @Test
+    fun aPageThatWasNotReadIsReadAgainAfterARefusal() = runTest {
+        var offline = true
+        val core = twoLibraries(this) { parent, _ -> if (parent == "shows") denied else Reply() }
+        val children = core.replies.getValue("children")
+        core.replies["children"] = { request ->
+            if (offline && request.getString("parent") == "movies") Reply(error = "Offline") else children(request)
+        }
+        core.session.pair()
+        assertEquals("Offline", core.session.error)
+        offline = false
+        core.session.open(listOf(shows))
+        assertEquals(listOf("movies 0", "shows 0", "movies 0"), core.asked())
+        assertEquals(listOf(FakeCore.MOVIES), core.session.path)
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+        assertEquals("Access denied", core.session.error)
+    }
+
+    @Test
+    fun whatTheCoreClosedWithAFolderGoesToo() = runTest {
+        val core = twoLibraries(this) { parent, _ ->
+            if (parent == "shows") Reply(entries = listOf(series))
+            else denied.copy(closed = listOf(ClosedFolder("shows", "shows"), ClosedFolder("shows", "series")))
+        }
+        core.session.pair()
+        core.session.open(listOf(shows))
+        core.session.open(listOf(shows, series))
+        assertTrue(core.session.path.isEmpty() && core.session.entries.isEmpty())
+        assertEquals(2, core.session.libraries.size)
+        assertEquals(
+            listOf(ClosedFolder("a", "b")),
+            Reply.parse("""{"error":"x","accessDenied":true,"closed":[{"root":"a","id":"b"}]}""").closed,
+        )
+    }
+
+    /** Outside the hours of the account nothing is refused, and nobody is signed out. */
+    @Test
+    fun anAccountThatIsNotLetInNowClosesNothing() = runTest {
+        val core = twoLibraries(this) { _, _ -> Reply(error = "Try again later") }
+        core.session.pair()
+        core.session.open(listOf(shows))
+        assertEquals("Try again later", core.session.error)
+        assertEquals(listOf(shows), core.session.path)
+        assertEquals(2, core.session.libraries.size)
+        assertNotNull(core.session.user)
+        assertNotNull(core.store.grant)
+    }
+
+    @Test
+    fun aDeniedVideoClosesAloneAndTheListStays() = runTest {
         val core = FakeCore(this)
         core.session.pair()
-        assertEquals(1, core.session.entries.size)
-        core.replies["children"] = { Reply(error = "Access denied", accessDenied = true) }
-        core.session.open(listOf(FakeCore.MOVIES))
-        assertTrue(core.session.libraries.isEmpty() && core.session.entries.isEmpty())
+        core.session.play(FakeCore.FILM)
+        core.replies["tvplay"] = { Reply(error = "Access denied", accessDenied = true) }
+        assertNull(core.session.stream(core.session.presentation!!))
+        assertNull(core.session.presentation)
+        assertEquals("Access denied", core.session.error)
+        assertEquals(listOf(FakeCore.MOVIES), core.session.libraries)
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+        assertNotNull(core.session.user)
     }
 
     @Test

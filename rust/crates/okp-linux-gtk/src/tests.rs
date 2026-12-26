@@ -4,6 +4,7 @@ use okp_core::recents_shelf::HistoryItem;
 use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
+mod file_choices;
 mod first_minutes;
 mod history_in_place;
 mod home_scroll;
@@ -3087,8 +3088,8 @@ fn recorded_make_default(
     settings: &mut settings::SettingsStore,
 ) -> (MakeDefaultOutcome, Vec<String>) {
     let mut claimed = Vec::new();
-    let outcome = apply_make_default(config, settings, |mime| {
-        claimed.push(mime.to_owned());
+    let outcome = apply_make_default(config, settings, |mimes| {
+        claimed.extend(mimes.iter().map(|mime| (*mime).to_owned()));
         Ok(())
     })
     .expect("Make Default should succeed");
@@ -3142,8 +3143,8 @@ fn portable_make_default_registers_and_launches_the_appimage() {
     let config = desktop.config();
     let mut settings = desktop.settings();
     apply_link_toggle(&config, &mut settings, false).unwrap();
-    let outcome = apply_make_default(Some(&config), &mut settings, |mime| {
-        xdg.claim_for_ok_player(mime)
+    let outcome = apply_make_default(Some(&config), &mut settings, |mimes| {
+        xdg.claim_for_ok_player(mimes)
     })
     .expect("claim media defaults");
     assert_eq!(outcome.uri_scheme, UriSchemeClaim::Deferred);
@@ -3173,7 +3174,7 @@ fn portable_make_default_registers_and_launches_the_appimage() {
         format!("1\n{}", media.display())
     );
 
-    xdg.set_default(OTHER_LINK_HANDLER, "video/mp4").unwrap();
+    xdg.set_default(OTHER_LINK_HANDLER, &["video/mp4"]).unwrap();
     assert_eq!(
         xdg.query_default("video/mp4").as_deref(),
         Some(OTHER_LINK_HANDLER)
@@ -3206,12 +3207,12 @@ fn portable_default_survives_xdg_mime_executable_lookup_without_extract_mode() {
             media_desktop_launcher(Some(launcher), false, || panic!("use the AppImage"))
         })
         .unwrap();
-        xdg.set_default(OTHER_LINK_HANDLER, "video/mp4").unwrap();
+        xdg.set_default(OTHER_LINK_HANDLER, &["video/mp4"]).unwrap();
         assert_eq!(
             xdg.query_default("video/mp4").as_deref(),
             Some(OTHER_LINK_HANDLER)
         );
-        xdg.claim_for_ok_player("video/mp4")
+        xdg.claim_for_ok_player(&["video/mp4"])
             .expect("xdg-mime must recognise the portable launcher's executable");
     }
 }
@@ -3317,12 +3318,8 @@ fn make_default_reports_failed_types_and_keeps_no_pending_claim() {
     let mut settings = desktop.settings();
     apply_link_toggle(&config, &mut settings, false).expect("turn links off");
 
-    let error = apply_make_default(Some(&config), &mut settings, |mime| {
-        if mime == "video/mp4" {
-            Err(format!("{mime} (exit status: 4)"))
-        } else {
-            Ok(())
-        }
+    let error = apply_make_default(Some(&config), &mut settings, |_| {
+        Err("video/mp4 (exit status: 4)".to_owned())
     })
     .expect_err("a failed type fails Make Default");
     assert_eq!(error, "video/mp4 (exit status: 4)");
@@ -3405,8 +3402,8 @@ fn make_default_makes_xdg_mime_name_ok_player_for_links() {
         "the fixture starts with another application as the default"
     );
 
-    let outcome = apply_make_default(Some(&desktop.config()), &mut desktop.settings(), |mime| {
-        xdg.set_default(LINUX_DESKTOP_ID, mime)
+    let outcome = apply_make_default(Some(&desktop.config()), &mut desktop.settings(), |mimes| {
+        xdg.set_default(LINUX_DESKTOP_ID, mimes)
     })
     .expect("Make Default with the real xdg-mime");
     assert_eq!(outcome.uri_scheme, UriSchemeClaim::Claimed);
@@ -3452,8 +3449,8 @@ fn make_default_while_links_are_off_leaves_them_off_until_they_are_turned_on() {
     let mut settings = desktop.settings();
     apply_link_toggle(&config, &mut settings, false).expect("turn links off");
 
-    let outcome = apply_make_default(Some(&config), &mut settings, |mime| {
-        xdg.set_default(LINUX_DESKTOP_ID, mime)
+    let outcome = apply_make_default(Some(&config), &mut settings, |mimes| {
+        xdg.set_default(LINUX_DESKTOP_ID, mimes)
     })
     .expect("Make Default with the real xdg-mime");
     assert_eq!(outcome.uri_scheme, UriSchemeClaim::Deferred);

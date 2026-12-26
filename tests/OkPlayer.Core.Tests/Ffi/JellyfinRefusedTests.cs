@@ -32,7 +32,7 @@ public sealed class JellyfinRefusedTests : IDisposable
     {
         _player.Shutdown(TimeSpan.FromSeconds(20));
         _server.Dispose();
-        Directory.Delete(_directory, recursive: true);
+        TestFolder.Delete(_directory);
     }
 
     private static string Item(int number) => number.ToString("x32");
@@ -41,7 +41,7 @@ public sealed class JellyfinRefusedTests : IDisposable
     {
         string target = call.Target;
         if (_refused.Any(id => target.Contains("parentId=" + id, StringComparison.Ordinal)))
-            return HttpAnswer.Json("{}", 403);
+            return HttpAnswer.Json("\"Ada is not permitted to access Library Attic.\"", 401); // as a real server says it
         string Row(string id, string name, string type, string more = "") =>
             $$"""{"Id":"{{id}}","Name":"{{name}}","Type":"{{type}}"{{more}}}""";
         HttpAnswer Page(params string[] rows) =>
@@ -62,6 +62,7 @@ public sealed class JellyfinRefusedTests : IDisposable
         {
             "/Users/AuthenticateByName" => HttpAnswer.Json(
                 $$"""{"User":{"Name":"Ada","Id":"{{User}}"},"AccessToken":"private-token","ServerId":"{{User}}"}"""),
+            "/Users/Me" => HttpAnswer.Json($$"""{"Id":"{{User}}","Name":"Ada"}"""), // the account itself is let in
             "/Sessions/Logout" => HttpAnswer.Json("", 204),
             _ when target.Contains("Views") => Page(
                 Row(Records, "Records", "CollectionFolder", ",\"CollectionType\":\"music\""),

@@ -20,7 +20,9 @@ use std::path::PathBuf;
 
 use okp_core::history::{HistoryOpenIntent, HistoryWriteResult};
 use okp_core::playlist::PlaylistItem;
-use okp_session::history::{EngineReport, Followed, HistoryEvent, HistoryRetention, ShellHistory};
+use okp_session::history::{
+    EngineReport, Followed, HistoryEvent, HistoryRetention, OpenedAs, ShellHistory,
+};
 
 pub use okp_core::history::Preferences as PlaybackPreferences;
 
@@ -92,9 +94,14 @@ impl HistoryStore {
         self.0.dispatched(source, loaded, intent);
     }
 
-    /// A parked page is back; see [`ShellHistory::returned_as`].
-    pub fn returned_as(&mut self, intent: HistoryOpenIntent) {
-        self.0.returned_as(intent);
+    /// How the open media came to be open; see [`ShellHistory::opened_as`].
+    pub fn opened_as(&self) -> Option<OpenedAs> {
+        self.0.opened_as()
+    }
+
+    /// What was parked is back; see [`ShellHistory::returned_as`].
+    pub fn returned_as(&mut self, opened: &OpenedAs) {
+        self.0.returned_as(opened);
     }
 
     /// How the open media was opened; see [`ShellHistory::current_intent`].
@@ -129,6 +136,11 @@ impl HistoryStore {
         self.0.awaiting_play()
     }
 
+    /// Whether a picture of `source` may be stored; see [`ShellHistory::keeps_pictures_of`].
+    pub fn keeps_pictures_of(&self, source: &PlaylistItem) -> bool {
+        self.0.keeps_pictures_of(source)
+    }
+
     /// Get the remembered choices for a repeat from the start.
     pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<PlaybackPreferences> {
         self.0.repeat_choices(source)
@@ -139,6 +151,14 @@ impl HistoryStore {
         self.0.refresh(report)
     }
 
+    /// The tracks History has for the open media; see [`ShellHistory::own_tracks`].
+    pub fn own_tracks(
+        &self,
+        tracks: &[okp_core::player::TrackInfo],
+    ) -> Option<okp_core::hand_picked_tracks::PickedTracks> {
+        self.0.own_tracks(tracks)
+    }
+
     /// Record a choice the user made; see [`ShellHistory::choose`].
     pub fn choose(&mut self, choice: PlaybackPreferences) {
         self.0.choose(choice);
@@ -147,6 +167,11 @@ impl HistoryStore {
     /// Record the choices the engine shows; see [`ShellHistory::observe_choices`].
     pub fn observe_choices(&mut self, choices: PlaybackPreferences) {
         self.0.observe_choices(choices);
+    }
+
+    /// See [`ShellHistory::waits_with_choices`].
+    pub fn waits_with_choices(&self) -> bool {
+        self.0.waits_with_choices()
     }
 
     /// Save the progress of the open media now; see [`ShellHistory::save_progress`].

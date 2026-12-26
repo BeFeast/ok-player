@@ -21,7 +21,7 @@ public sealed class FeedbackOutboxTests : IDisposable
     public void Dispose()
     {
         _server.Dispose();
-        Directory.Delete(_profile, recursive: true);
+        TestFolder.Delete(_profile);
     }
 
     private FeedbackOutbox Outbox => new(_profile, _server.Port);

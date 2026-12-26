@@ -166,8 +166,9 @@ pub(crate) fn save_settings_now(state: &mut PlayerState) -> bool {
 }
 
 pub(crate) fn adjust_subtitle_delay(state: &Rc<RefCell<PlayerState>>, delta_seconds: f64) {
-    if with_mpv(state, |mpv| mpv.adjust_subtitle_delay(delta_seconds)) {
-        save_current_preferences(state);
+    let target = crate::file_choices::subtitle_delay(&state.borrow()) + delta_seconds;
+    if with_mpv(state, |mpv| mpv.set_subtitle_delay(target)) {
+        save_current_preferences_with_subtitle_delay(state, target);
     }
 }
 
@@ -791,7 +792,7 @@ pub(crate) fn toggle_ab_loop(state: &Rc<RefCell<PlayerState>>, status_toast: &St
     let was_active = state.ab_loop.is_active();
     match okp_session::seek_details::toggle_mpv_ab_loop(mpv) {
         Ok(points) => {
-            state.ab_loop = points;
+            crate::file_choices::looped(&mut state, points);
             if let Some(message) = okp_core::ab_loop::format_notice(
                 okp_core::ab_loop::AbLoopPoints::new(points.a, points.b),
                 was_active,
@@ -1015,6 +1016,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     state.private_session = enabled;
     state.remote.set_private(enabled);
     if enabled {
+        crate::thumbnails::suspend_poster_generation();
         state.scribe_send.stop();
         if let Some(cancel) = state.storyboard_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -1032,7 +1034,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     }
     state.playlist.private_session_changed(enabled);
     if let Some(parked) = state.lanes.parked_mut() {
-        parked.queue.private_session_changed(enabled);
+        parked.queue.private_session_changed_aside(enabled);
     }
     state.queue_resume.set_private(enabled);
     if !enabled {

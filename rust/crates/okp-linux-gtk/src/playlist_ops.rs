@@ -263,7 +263,7 @@ pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
     state.lanes.set_loaded(false);
 }
 
-/// Retire the open source but keep Up Next as it is (the file went to Trash). No folder
+/// Retire the open source but keep Up Next as it is. No folder
 /// listing is wanted any more, nor a chooser or drop open still being read.
 pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.borrow_mut().playlist.stop_reading();
@@ -293,7 +293,9 @@ pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     state.pending_subtitles.clear();
     state.pending_resume = None;
     state.pending_launch_tracks = None;
-    state.next_launch_directives = None;
+    if !state.playlist.is_opening() {
+        state.next_launch_directives = None;
+    }
     state.pending_preferences = None;
     state.pending_speed = None;
     state.video_transform.reset();
@@ -367,9 +369,10 @@ fn load_media_url_with_intent(
 /// Pictures of the chapters and of the timeline are kept on the disk only for a file that History
 /// may name. Those of the saved copy of a page are not: nothing would delete them with its entry.
 pub(crate) fn keep_pictures_with_history(state: &mut PlayerState) {
-    // What was open in a private session carries its mark, so History would not record it.
-    let ordinary =
-        current_history_source(state).is_some_and(|source| state.history.records(&source));
+    // What was open in a private session carries its mark, so History would not record it. What
+    // waits for Play may never be recorded.
+    let ordinary = current_history_source(state)
+        .is_some_and(|source| state.history.keeps_pictures_of(&source));
     let next = state.current_file.as_ref().filter(|_| ordinary);
     if state.kept_pictures.as_ref() != next {
         let next = next.cloned();
@@ -665,7 +668,9 @@ pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
     let mut outcome = PlaylistPoll::default();
     for step in steps {
         match step {
-            Background::Open(open) => outcome.played |= play_planned(state, open),
+            Background::Open(open) => {
+                outcome.played |= opens_late(state, || play_planned(state, open));
+            }
             Background::NothingPlayable { subtitles } => {
                 if !load_selected_subtitles(state, subtitles) {
                     outcome.toast = Some(state.borrow().open_nothing_message);
@@ -742,6 +747,14 @@ pub(crate) fn settle_playlist(state: &Rc<RefCell<PlayerState>>) -> Option<&'stat
     poll_playlist(state).toast.or(toast)
 }
 
+/// Run `open` for an entry of the queue in front: what the viewer picked in it goes on.
+pub(crate) fn in_queue<T>(state: &Rc<RefCell<PlayerState>>, open: impl FnOnce() -> T) -> T {
+    let before = std::mem::replace(&mut state.borrow_mut().queue_step, true);
+    let result = open();
+    state.borrow_mut().queue_step = before;
+    result
+}
+
 /// Carry out an open the session playlist planned: load its item the way the shell loads any
 /// source, then tell the playlist how it went so that the cursor moves only when it loaded.
 pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) -> bool {
@@ -774,10 +787,12 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
             okp_core::history::HistoryOpenIntent::QueueAdvance
         };
         // A row can name the time it starts at, and its open does not: the list does not tell.
-        state.borrow_mut().queue_step = !new_media;
-        let loaded = load_chosen_item(state, open.item().clone(), intent, private);
-        state.borrow_mut().queue_step = false;
-        loaded
+        let load = || load_chosen_item(state, open.item().clone(), intent, private);
+        if new_media {
+            load()
+        } else {
+            in_queue(state, load)
+        }
     };
     let subtitles = open.subtitles().to_vec();
     {
@@ -1028,6 +1043,8 @@ fn remember_opened_media_source(
     let retry_source = network_media::LoadFailureSource::local(path.clone());
     let nfo_path = path.clone();
     let mut state = state.borrow_mut();
+    let source = PlaylistItem::Local(path.clone());
+    crate::file_choices::opens(&mut state, &source, intent, private);
     advance_source_generation(&mut state, None);
     count_chosen_open(&mut state, intent);
     let told = history_intent(&state, intent, private);
@@ -1208,14 +1225,20 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
     let split = UrlStart { url, start };
     let private = queue_is_private(&state.borrow());
     let intent = state.borrow().history.current_intent();
+    let waits = state.borrow().history.awaiting_play();
     let chosen = state.borrow().chosen_open_serial;
-    let loaded = load_media_url_source(state, &split, intent, Some(request_id), private);
+    let loaded = in_queue(state, || {
+        load_media_url_source(state, &split, intent, Some(request_id), private)
+    });
     let mut player = state.borrow_mut();
     player.chosen_open_serial = chosen; // the page was chosen, maybe before something else
     if player.playlist.is_private() {
         chosen_in_private(&mut player); // only the page was, so far
     }
     if loaded {
+        if waits {
+            player.history.restored_item_loads(); // as the page did
+        }
         player.pending_subtitles = subtitles;
         player.pending_launch_tracks = tracks.map(|tracks| PendingLaunchTracks {
             source_generation: player.source_generation,
@@ -1374,11 +1397,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                     state.storyboard_timeline = resolved.storyboard_timeline;
                 }
                 let private = state.private_session;
-                if history_records(&state, &url) {
-                    let posters = url_posters(&mut state);
-                    posters.set_private(private);
-                    posters.fetch(&url, resolved.thumbnail_url.as_deref());
-                }
+                store_thumbnail(&mut state, &url, resolved.thumbnail_url.as_deref(), private);
             }
             result
         }
@@ -1484,11 +1503,8 @@ fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
                 player.storyboard_timeline = metadata.storyboard_timeline;
             }
             let private = player.private_session;
-            if history_records(&player, &metadata.original_url) {
-                let posters = url_posters(&mut player);
-                posters.set_private(private);
-                posters.fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
-            }
+            let (url, thumbnail) = (&metadata.original_url, metadata.thumbnail_url.as_deref());
+            store_thumbnail(&mut player, url, thumbnail, private);
         }
     }
 }
@@ -1646,6 +1662,8 @@ fn remember_url_source(
     resolves: bool,
 ) {
     let mut state = state.borrow_mut();
+    let source = PlaylistItem::Url(url.clone());
+    crate::file_choices::opens(&mut state, &source, intent, private);
     advance_source_generation(&mut state, resolves.then_some(url.as_str()));
     count_chosen_open(&mut state, intent);
     let told = history_intent(&state, intent, private);
@@ -1702,6 +1720,30 @@ pub(crate) fn note_window_open(state: &Rc<RefCell<PlayerState>>) {
     if !state.applying_launch {
         state.window_open_serial = state.window_open_serial.wrapping_add(1);
     }
+}
+
+/// The viewer has chosen something that opens only later. The choice counts from now on.
+pub(crate) fn note_choice(state: &Rc<RefCell<PlayerState>>) {
+    note_window_open(state);
+    count_chosen_open(
+        &mut state.borrow_mut(),
+        okp_core::history::HistoryOpenIntent::Explicit,
+    );
+}
+
+/// A file or a folder that is still being read was chosen before what the viewer chooses now, so
+/// it does not open any more. The files beside the one that plays are still listed.
+pub(crate) fn drop_earlier_open(state: &Rc<RefCell<PlayerState>>) {
+    state.borrow_mut().playlist.stop_opening();
+}
+
+/// Run `open` for what was chosen earlier and is there only now. It is no choice of this moment,
+/// so a link that was followed meanwhile is still the later one.
+pub(crate) fn opens_late<T>(state: &Rc<RefCell<PlayerState>>, open: impl FnOnce() -> T) -> T {
+    let before = state.borrow().window_open_serial;
+    let result = open();
+    state.borrow_mut().window_open_serial = before;
+    result
 }
 
 /// Run `apply` as the launch queue applying a request: the opens it makes are not the user's
@@ -2111,20 +2153,20 @@ pub(crate) fn try_pending_launch_tracks(state: &Rc<RefCell<PlayerState>>) {
         return;
     }
 
-    let state = state.borrow();
-    let Some(mpv) = state.mpv.as_ref() else {
-        return;
-    };
+    use okp_core::hand_picked_tracks::TrackSlot;
+    let state = &mut *state.borrow_mut();
     if let Some(selection) = pending.audio {
         let id = track_selection_id(selection);
-        if let Err(error) = mpv.select_audio(id) {
-            eprintln!("Failed to apply launch audio track hint: {error}");
+        match state.mpv.as_ref().map(|mpv| mpv.select_audio(id)) {
+            Some(Err(error)) => eprintln!("Failed to apply launch audio track hint: {error}"),
+            _ => crate::file_choices::named_by_link(state, TrackSlot::Audio, id),
         }
     }
     if let Some(selection) = pending.subtitle {
         let id = track_selection_id(selection);
-        if let Err(error) = mpv.select_subtitle(id) {
-            eprintln!("Failed to apply launch subtitle track hint: {error}");
+        match state.mpv.as_ref().map(|mpv| mpv.select_subtitle(id)) {
+            Some(Err(error)) => eprintln!("Failed to apply launch subtitle track hint: {error}"),
+            _ => crate::file_choices::named_by_link(state, TrackSlot::Subtitle, id),
         }
     }
 }
@@ -2271,24 +2313,18 @@ fn save_current_preferences_impl(
     subtitle_scale_override: Option<f64>,
     audio_delay_override: Option<f64>,
 ) {
-    let snapshot = {
-        let state = state.borrow();
-        if current_history_source(&state).is_none() {
-            return;
-        }
-        let Some(preferences) = state.mpv.as_ref().map(read_current_playback_preferences) else {
-            return;
-        };
-        playback_preferences_with_overrides(
-            preferences,
-            subtitle_delay_override,
-            subtitle_scale_override,
-            audio_delay_override,
-        )
+    let mut state = state.borrow_mut();
+    let Some(preferences) = state.mpv.as_ref().map(read_current_playback_preferences) else {
+        return;
     };
-
+    let choice = playback_preferences_with_overrides(
+        preferences,
+        subtitle_delay_override,
+        subtitle_scale_override,
+        audio_delay_override,
+    );
     // Written with the history's next save, as on macOS: a slider or a held key sends many.
-    state.borrow_mut().history.choose(snapshot);
+    crate::file_choices::chose(&mut state, choice);
 }
 
 pub(crate) fn save_current_video_geometry(
@@ -2325,37 +2361,15 @@ pub(crate) fn playback_preferences_with_overrides(
     preferences
 }
 
+/// What the engine shows of the choices that hold for every file. Tracks and delays are not among
+/// them: they belong to one file, and History hears of them when the viewer chooses them.
 pub(crate) fn read_current_playback_preferences(mpv: &Mpv) -> history::PlaybackPreferences {
-    let tracks = mpv.observed_tracks();
-    let selected_audio = tracks
-        .iter()
-        .find(|track| track.kind == TrackKind::Audio && track.selected);
-    let selected_subtitle = tracks
-        .iter()
-        .find(|track| track.kind == TrackKind::Subtitle && track.selected);
-    let secondary_subtitle_id = mpv.observed_secondary_subtitle_id().filter(|id| {
-        tracks
-            .iter()
-            .any(|track| track.kind == TrackKind::Subtitle && track.id == *id)
-    });
-    let has_audio_tracks = tracks.iter().any(|track| track.kind == TrackKind::Audio);
-    let has_subtitle_tracks = tracks.iter().any(|track| track.kind == TrackKind::Subtitle);
-
     history::PlaybackPreferences {
-        audio_enabled: has_audio_tracks.then_some(selected_audio.is_some()),
-        audio_track_id: selected_audio.map(|track| track.id),
-        subtitle_enabled: has_subtitle_tracks.then_some(selected_subtitle.is_some()),
-        subtitle_track_id: selected_subtitle.map(|track| track.id),
-        secondary_subtitle_enabled: has_subtitle_tracks.then_some(secondary_subtitle_id.is_some()),
-        secondary_subtitle_track_id: secondary_subtitle_id,
-        subtitle_delay: finite_option(mpv.observed_subtitle_delay()),
         subtitle_scale: finite_option(mpv.observed_subtitle_scale()),
-        audio_delay: finite_option(mpv.observed_audio_delay()),
         speed: finite_option(mpv.observed_speed()),
         // Volume stays global on Linux; a per-file volume another shell recorded is
         // left as it is by the merge.
-        volume: None,
-        video_geometry: None,
+        ..history::PlaybackPreferences::default()
     }
 }
 
@@ -2391,10 +2405,23 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
     state.borrow_mut().history.save_progress();
 }
 
+/// The engine shows what the viewer chose a moment later, and what waits for Play is not looked at
+/// as what plays is. The choices of the file itself come first, once they are applied.
+pub(crate) fn look_at_waiting_choices(state: &mut PlayerState) {
+    if state.history.waits_with_choices()
+        && state.pending_preferences.is_none()
+        && let Some(mpv) = state.mpv.as_ref()
+    {
+        let choices = read_current_playback_preferences(mpv);
+        state.history.observe_choices(choices);
+    }
+}
+
 /// What the engine shows of the open media, for the session history: its status, position
 /// and title. Runs on every engine poll; the history decides when to save.
 pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     keep_pictures_with_history(&mut state.borrow_mut());
+    look_at_waiting_choices(&mut state.borrow_mut());
     let (report, jellyfin) = {
         let state = state.borrow();
         let source = current_history_source(&state);
@@ -2489,7 +2516,7 @@ fn history_title_update(
     }
 }
 
-/// Every 10 s: the tracks, delays and speed the engine shows for the loaded media go to the
+/// Every 10 s: the speed and the subtitle size the engine shows go to the
 /// history, which remembers them for its next open (a change only, written with its next
 /// save), and its progress goes to the companion reporter.
 pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
@@ -2610,9 +2637,8 @@ pub(crate) fn history_media_loaded(state: &Rc<RefCell<PlayerState>>) {
     if matches!(source, PlaylistItem::Url(_)) {
         state.url_history_load_confirmed = true;
     }
-    if let Some(choices) = state.history.refresh(report).apply {
-        state.pending_preferences = Some((source, choices));
-    }
+    let remembered = state.history.refresh(report).apply;
+    crate::file_choices::loaded(&mut state, source, remembered);
 }
 
 /// Capture only after the engine has presented the loaded source. FileLoaded can
@@ -2651,6 +2677,23 @@ fn history_records(state: &PlayerState, url: &str) -> bool {
     state.history.records(&PlaylistItem::Url(url.to_owned()))
 }
 
+/// Keep the picture of a page for History, at once or when it plays.
+fn store_thumbnail(state: &mut PlayerState, url: &str, thumbnail: Option<&str>, private: bool) {
+    if !history_records(state, url) {
+        return;
+    }
+    let now = state
+        .history
+        .keeps_pictures_of(&PlaylistItem::Url(url.to_owned()));
+    let posters = url_posters(state);
+    posters.set_private(private);
+    if now {
+        posters.fetch(url, thumbnail);
+    } else {
+        posters.hold(url, thumbnail);
+    }
+}
+
 /// Pass on what plays and send the capture the session asks for. True when a poster changed.
 pub(crate) fn poll_url_posters(state: &Rc<RefCell<PlayerState>>) -> bool {
     if may_capture_url_poster(&state.borrow()) {
@@ -2672,6 +2715,9 @@ pub(crate) fn poll_url_posters(state: &Rc<RefCell<PlayerState>>) -> bool {
             position: playback.as_ref().and_then(|playback| playback.time_pos),
             duration: playback.as_ref().and_then(|playback| playback.duration),
         });
+    if let Some(playing) = &playing {
+        posters.fetch_held(playing.url);
+    }
     let sent = posters.poll_frame(playing, |request_id| {
         mpv.ok_or_else(|| "media closed".to_owned())?
             .screenshot_raw_async_with_userdata(false, request_id)
@@ -2690,6 +2736,7 @@ pub(crate) fn poll_url_posters(state: &Rc<RefCell<PlayerState>>) -> bool {
 /// Whether the engine shows an online source that History lists.
 pub(crate) fn may_capture_url_poster(state: &PlayerState) -> bool {
     !state.private_session
+        && !state.history.awaiting_play()
         && state.url_history_load_confirmed
         && state.media_load_state == network_media::MediaLoadState::Playing
         && state.presented_generation == Some(state.source_generation)
@@ -3072,7 +3119,10 @@ pub(crate) fn load_subtitle_import(
     };
 
     match result {
-        Some(Ok(())) => true,
+        Some(Ok(())) => {
+            crate::file_choices::subtitle_added(&mut state.borrow_mut());
+            true
+        }
         Some(Err(error)) => {
             eprintln!(
                 "Subtitle queued until media is ready '{}': {error}",
@@ -3110,7 +3160,9 @@ pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
             state.mpv.as_ref().map(|mpv| mpv.add_subtitle_file(&path))
         };
 
-        if !matches!(result, Some(Ok(()))) {
+        if matches!(result, Some(Ok(()))) {
+            crate::file_choices::subtitle_added(&mut state.borrow_mut());
+        } else {
             retry.push(path);
         }
     }
@@ -3816,6 +3868,29 @@ mod folder_up_next_tests {
             expected,
             "ordering and content match the old open"
         );
+    }
+
+    /// The folder gives way to an album, and the album is refused.
+    #[test]
+    fn a_file_that_ended_while_a_dropped_folder_was_read_leads_to_the_next_one() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&["E1.mkv"]);
+        let playing = folder_with(&["first.mkv", "second.mkv"]);
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+        let files = ["first.mkv", "second.mkv"].map(|name| playing.path().join(name));
+        let rows = files.iter().cloned().map(PlaylistItem::Local).collect();
+        assert!(play_list(&state, rows));
+        open_selection_while_held(&state, &reader, vec![folder.path().to_path_buf()]);
+        wait_until_entered(&reader, 1);
+        assert!(!advance_playlist_on_eof(&state), "the folder may follow");
+
+        drop_earlier_open(&state);
+        assert!(poll_playlist(&state).played);
+        assert_eq!(state.borrow().current_file, Some(files[1].clone()));
+        reader.release();
+        settle_playlist(&state);
+        assert_eq!(state.borrow().current_file, Some(files[1].clone()));
     }
 
     #[test]

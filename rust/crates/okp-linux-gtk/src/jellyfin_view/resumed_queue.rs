@@ -139,6 +139,8 @@ impl LibrarySurface {
                     me.say_why(&refused(&reply), chosen.is_some());
                     return;
                 }
+                // A film, an album or the way back that was chosen since is the later choice.
+                let chosen = chosen.filter(|_| me.title_asked.get() == me.film_asked());
                 let asked_for = chosen.is_some();
                 let Some(stream) = queue_resume::answered(&me.state, &asked, streams, chosen)
                 else {
@@ -156,6 +158,7 @@ impl LibrarySurface {
 
     /// The viewer chose a title that waits, or pressed Retry.
     pub(crate) fn retry_queue(&self, chosen: Chosen) {
+        self.title_asked.set(self.film_asked());
         if self.state.borrow().private_session {
             self.show_toast("End the private session to open this Jellyfin title.");
         } else if self.is_signed_in() {
@@ -182,9 +185,43 @@ impl LibrarySurface {
 
     /// The private session is over, and so is what the policy asked for in it would end.
     pub(super) fn leave_private_policy(&self) {
-        if self.private_policy.get() && self.is_signed_in() && self.takes_a_policy() {
-            self.resume_queue(None);
+        if !self.private_policy.get() || !self.is_signed_in() {
+            return;
         }
+        if self.takes_a_policy() {
+            self.resume_queue(None);
+        } else {
+            self.keep_places_again();
+        }
+    }
+
+    /// The policy waits, maybe for as long as an album is set aside. What can be continued does
+    /// not: the core keeps the places again under the policy that it has, and ends nothing.
+    fn keep_places_again(&self) {
+        let turn = self.policy_turn.get();
+        if self.viewing_writable.get()
+            || self.policy_owed.get()
+            || self.places_asked.get() == Some(turn)
+        {
+            return;
+        }
+        let Some(place) = self.viewing_place() else {
+            return;
+        };
+        self.places_asked.set(Some(turn));
+        let request = json!({"action":"keepviewing","viewing":place.config()});
+        self.send(request, move |me, reply| {
+            if me.policy_turn.get() != turn {
+                return; // the policy went out meanwhile, and brings them
+            }
+            if me.state.borrow().private_session {
+                me.places_asked.set(None); // another session: asked again after it
+                return;
+            }
+            let keeps = crate::jellyfin_viewing::keeps_places(&reply, false);
+            me.viewing_writable.set(keeps);
+            me.load_shelves();
+        });
     }
 
     /// A film plays, and the core keeps no place of it until a policy gets through.

@@ -10,7 +10,7 @@ public sealed class YouTubePageTests : IDisposable
     private const string Channel = "UC_x5XG1OV2P6uZZ5FSM9Ttw";
     private readonly string _profile = Directory.CreateTempSubdirectory("okp-youtube-").FullName;
 
-    public void Dispose() => Directory.Delete(_profile, recursive: true);
+    public void Dispose() => TestFolder.Delete(_profile);
 
     private YouTubePage Open(bool isPrivate = false) => new(_profile, isPrivate);
 

@@ -10,10 +10,13 @@
 //!   off. That counts in a private session as well.
 //!
 //! A private session, a link, a folder being read, a cancelled lookup and a quit never delete it.
+//!
+//! The shared document of a queue that this launch has not shown follows the rule of
+//! [`Unshown`], as in every shell.
 use super::*;
 use crate::playlist::KeptQueue;
 use crate::protocol::PlaylistState;
-use okp_core::queue_resume::{self, ResumeQueue, Slot};
+use okp_core::queue_resume::{self, ResumeQueue, Slot, Unshown};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -40,8 +43,10 @@ pub type JellyfinAuthorizer =
     Arc<dyn Fn(&[queue_resume::JellyfinRef]) -> Option<Vec<String>> + Send + Sync>;
 
 pub(super) enum Read {
-    /// A claimed, validated queue. Jellyfin rows still need a decision.
+    /// A validated queue. Jellyfin rows still need a decision.
     Queue(ResumeQueue),
+    /// Nobody can use the document. When its disk has failed, the worker says nothing.
+    Stale,
     /// The answer for the waiting queue, or `None` when the active client
     /// refused its rows.
     Authorized(Option<Vec<String>>),
@@ -67,6 +72,10 @@ pub(super) struct Relaunch {
     profile: Option<PathBuf>,
     attempted: bool,
     pending: Option<Receiver<Read>>,
+    // The shared document, which this launch has not shown.
+    unshown: Option<Unshown>,
+    // It holds the queue that waited for its account, and that this launch gave up.
+    waited: bool,
     authorizer: Option<JellyfinAuthorizer>,
     signal: Option<Arc<Signal>>,
     // A queue whose current Jellyfin row is not authorized yet. Its document
@@ -79,6 +88,8 @@ pub(super) struct Relaunch {
     // The YouTube page of the last launch, current in Up Next, and where it starts. It opens
     // when the viewer presses Play or picks it, and its document stays until it plays.
     page: Option<(PlaylistItem, f64)>,
+    // Files that have left while the saved queue is read, which may hold them.
+    left_unread: Vec<PathBuf>,
     // The saved queue being read is one around such a page.
     reads_page: bool,
     // Up Next around the page as a private session found it. It comes back, and the page waits
@@ -131,16 +142,24 @@ impl Relaunch {
         self.start_read()
     }
 
+    /// The disk of the saved queue does not answer.
+    #[cfg(test)]
+    pub(super) fn start_silent_read(&mut self, document: Unshown) -> mpsc::Sender<Read> {
+        self.unshown = Some(document);
+        self.start_read()
+    }
+
     pub(super) fn start_read(&mut self) -> mpsc::Sender<Read> {
         let (send, receive) = mpsc::channel();
         self.pending = Some(receive);
+        self.left_unread.clear();
         send
     }
 
     pub(super) fn cancel(&mut self) {
         self.attempted = true;
         self.pending = None;
-        self.waiting = None;
+        self.waited |= self.waiting.take().is_some();
         self.shown = false;
         self.page = None;
         self.reads_page = false;
@@ -169,10 +188,13 @@ impl Relaunch {
     pub(super) fn replaced(&mut self, public: bool) {
         if !public {
             self.cancel_but_page();
-        } else if self.waiting.is_some() {
+        } else if self.waiting.is_some() || self.waited {
             self.discard();
         } else {
             self.cancel();
+            if let Some(document) = self.unshown.take() {
+                let _ = document.take_away();
+            }
             self.clear(&[Slot::YouTube]);
         }
     }
@@ -190,11 +212,8 @@ impl Relaunch {
 
     /// Something may open, but nothing does yet: a link may be refused or only add to Up Next,
     /// and a folder may hold nothing that plays. A queue that would start by itself gives way
-    /// at once. The page goes on waiting.
+    /// at once, and stays on disk until something opens. The page goes on waiting.
     pub(super) fn gives_way(&mut self) {
-        if self.waiting.is_some() {
-            self.clear(&[Slot::Shared]);
-        }
         self.cancel_but_page();
     }
 
@@ -202,8 +221,29 @@ impl Relaunch {
         self.reads_page && self.pending.is_some()
     }
 
+    /// The file `gone` went to the Trash. Unlike what the viewer takes out of History it costs a
+    /// queue that waits, or is put away, only its own rows.
+    fn file_left(&mut self, gone: &Path) {
+        if self.pending.is_some() {
+            self.left_unread.push(gone.to_owned());
+        }
+        if let Some(document) = self.unshown.take() {
+            // Kept as it is when it cannot be written: rather that than no queue.
+            self.unshown = document.without_file(gone).unwrap_or(Some(document));
+        } else if let Some(profile) = self.profile.as_ref().filter(|_| self.waited) {
+            let _ = queue_resume::leave_out(profile, Slot::Shared, gone);
+        }
+        let waiting = self.waiting.take();
+        self.waiting = waiting.and_then(|queue| queue.without_file(gone));
+        if let Some(queue) = &mut self.public_queue {
+            queue.file_left(&PlaylistItem::Local(gone.to_owned()));
+        }
+    }
+
     pub(super) fn discard(&mut self) {
         self.cancel();
+        self.unshown = None;
+        self.waited = false;
         self.clear(&SLOTS);
     }
 }
@@ -274,7 +314,13 @@ impl State {
                     }
                 }
             }
-            HistoryAction::Remove { source } | HistoryAction::CommitTrashed { source } => {
+            HistoryAction::CommitTrashed { source } => {
+                if let PlaylistItem::Local(gone) = source.to_item() {
+                    self.relaunch.file_left(&gone);
+                }
+                return;
+            }
+            HistoryAction::Remove { source } => {
                 let item = source.to_item();
                 let open = queue_resume::contains_source(self.playlist.list(), &item);
                 if self.relaunch.public_queue.is_none() && (self.playlist.is_reading() || open) {
@@ -336,6 +382,7 @@ impl State {
             return DispatchResult::NoOp {};
         };
         type Reading = Box<dyn FnOnce() -> std::io::Result<Option<ResumeQueue>> + Send>;
+        let mut unshown = None;
         let read: Reading = if queue_resume::latest(profile) == Some(Slot::YouTube) {
             let _ = queue_resume::clear(profile);
             let Ok(Some(stored)) = queue_resume::waiting(profile, Slot::YouTube) else {
@@ -344,19 +391,26 @@ impl State {
             self.relaunch.reads_page = true;
             Box::new(move || stored.read())
         } else {
-            let Ok(Some(claim)) = queue_resume::claim(profile) else {
-                return DispatchResult::NoOp {};
+            let (document, stored) = match queue_resume::claim(profile) {
+                Ok(Some(found)) => found,
+                Ok(None) => return DispatchResult::NoOp {},
+                Err(_) => {
+                    self.relaunch.unshown = queue_resume::at_its_place(profile, Slot::Shared);
+                    return DispatchResult::NoOp {};
+                }
             };
             let _ = queue_resume::clear_in(profile, Slot::YouTube);
-            Box::new(move || claim.read())
+            unshown = Some(document);
+            Box::new(move || stored.read())
         };
         let send = self.relaunch.start_read();
+        self.relaunch.unshown = unshown;
         self.relaunch.signal = Some(Arc::clone(&signal));
         let result = thread::Builder::new()
             .name("queue-resume".into())
             .spawn(move || {
-                if let Ok(Some(queue)) = read() {
-                    let _ = send.send(Read::Queue(queue));
+                if let Ok(answer) = read() {
+                    let _ = send.send(answer.map_or(Read::Stale, Read::Queue));
                 }
                 drop(send);
                 signal.notify();
@@ -389,11 +443,32 @@ impl State {
             return;
         }
         self.relaunch.pending = None;
+        let mut left = std::mem::take(&mut self.relaunch.left_unread).into_iter();
         match result {
+            Ok(Read::Stale) => {
+                if let Some(document) = self.relaunch.unshown.take() {
+                    let _ = document.take_away();
+                }
+            }
             Ok(Read::Queue(queue)) => {
                 if !self.can_restore() {
-                    return;
+                    return; // it stays on disk until something opens
                 }
+                // Before anything of it opens.
+                if let Some(document) = self.relaunch.unshown.take() {
+                    match document.take_away() {
+                        Ok(true) => {}
+                        Ok(false) => return, // another launch has it
+                        Err(_) => {
+                            self.relaunch.unshown = Some(document);
+                            return;
+                        }
+                    }
+                }
+                let Some(queue) = left.try_fold(queue, |queue, gone| queue.without_file(&gone))
+                else {
+                    return; // it stopped in a file that is gone
+                };
                 if queue.current_is_youtube() {
                     self.show_page(queue);
                 } else if !queue.has_jellyfin() {
@@ -910,6 +985,7 @@ impl Session {
             let forgotten = state.relaunch.forgotten;
             let waiting = state.relaunch.waiting.clone().filter(|_| !forgotten);
             let page = state.capture_page();
+            let unshown = state.relaunch.unshown.is_some() || state.relaunch.waited;
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
             // A queue that still waits for Jellyfin authorization is saved
@@ -927,8 +1003,8 @@ impl Session {
             // A replacement owns the final rename. Leave any pending document
             // in place until commit, even if the worker fails or times out.
             let result = state.dispatch_player_with_resume(engine, &Command::Close {}, true);
-            if capture.is_none() && !state.history.is_private() {
-                let resumes = state.history.can_resume();
+            let resumes = state.history.can_resume();
+            if capture.is_none() && !(unshown && resumes) && !state.history.is_private() {
                 let slots: &[Slot] = if resumes { &[Slot::Shared] } else { &SLOTS };
                 state.relaunch.clear(slots);
             }

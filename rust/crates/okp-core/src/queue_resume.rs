@@ -52,7 +52,7 @@ pub enum Slot {
 
 impl Slot {
     /// In the order that wins when two documents have the same time.
-    const ALL: [Self; 3] = [Self::Shared, Self::Jellyfin, Self::YouTube];
+    pub(crate) const ALL: [Self; 3] = [Self::Shared, Self::Jellyfin, Self::YouTube];
 }
 
 /// The working order, including duplicates and Play Next insertions.
@@ -853,6 +853,31 @@ impl ResumeQueue {
         })
     }
 
+    /// The queue without the rows of the local file `gone`, or none when it stops in that file.
+    #[must_use]
+    pub fn without_file(mut self, gone: &Path) -> Option<Self> {
+        let stays: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| !entry.local_path().is_some_and(|path| same_name(path, gone)))
+            .collect();
+        if !*stays.get(self.index)? {
+            return None;
+        }
+        // Where a row that stays is afterwards.
+        let after = |index: usize| stays[..index].iter().filter(|stays| **stays).count();
+        self.index = after(self.index);
+        if let Some(playback) = &mut self.playback {
+            playback.order.retain(|index| stays[*index]);
+            for index in &mut playback.order {
+                *index = after(*index);
+            }
+        }
+        let mut stays = stays.iter();
+        self.entries.retain(|_| stays.next() == Some(&true));
+        Some(self)
+    }
+
     /// Remember that the captured queue played in `lane`.
     #[must_use]
     pub fn in_lane(mut self, lane: MediaLane) -> Self {
@@ -984,10 +1009,19 @@ impl ResumeQueue {
     // Check the entire list before probing just the current occurrence (when
     // local). Earlier and future entries may live on disconnected volumes.
     fn fingerprint(&self, slot: Slot) -> io::Result<Option<Fingerprint>> {
-        let current = self
-            .entries
-            .get(self.index)
-            .ok_or(ErrorKind::InvalidInput)?;
+        self.check(slot)?;
+        let Some(file) = self.current_path() else {
+            return Ok(None);
+        };
+        let found = Fingerprint::of(file)?.ok_or(ErrorKind::InvalidInput)?;
+        Ok(Some(found))
+    }
+
+    /// Whether the queue may be written down and read again. Asks no disk.
+    fn check(&self, slot: Slot) -> io::Result<()> {
+        if self.index >= self.entries.len() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         // Whoever reads another document would open the page, or drop it with the queue.
         if (slot == Slot::YouTube) != self.current_is_youtube()
             || self.entries.len() > MAX_ENTRIES
@@ -1039,13 +1073,19 @@ impl ResumeQueue {
             }
             remaining -= len;
         }
-        let Entry::Local(current_path) = current else {
-            return Ok(None);
-        };
+        Ok(())
+    }
+}
+
+impl Fingerprint {
+    /// `None` when there is something else than a regular file.
+    fn of(path: &Path) -> io::Result<Option<Self>> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let (_, meta) = open_regular(current_path)?.ok_or(ErrorKind::InvalidInput)?;
-        Ok(Some(Fingerprint {
+        let Some((_, meta)) = open_regular(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             size: meta.len(),
             modified: meta.modified()?,
             #[cfg(unix)]
@@ -1054,6 +1094,13 @@ impl ResumeQueue {
             created: meta.created()?,
         }))
     }
+}
+
+/// Whether both name one file, as the system reads names.
+fn same_name(one: &Path, other: &Path) -> bool {
+    one == other
+        || cfg!(windows)
+            && one.to_string_lossy().to_lowercase() == other.to_string_lossy().to_lowercase()
 }
 
 fn state_path(config_dir: &Path, slot: Slot) -> io::Result<PathBuf> {
@@ -1141,19 +1188,30 @@ pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSav
 
 /// [`prepare`] for one of the documents.
 pub fn prepare_in(config_dir: &Path, slot: Slot, queue: &ResumeQueue) -> io::Result<PreparedSave> {
-    let path = state_path(config_dir, slot)?;
     // Windows paths lose `..` before they reach a queue.
     let queue = if cfg!(windows) {
         Cow::Borrowed(queue)
     } else {
         queue.without_parent_steps(parent_steps::WAIT, parent_steps::folder)
     };
+    let current = queue.fingerprint(slot)?;
+    stage(config_dir, slot, &queue, current)
+}
+
+/// Write the document of `queue` beside its place. `current` is what is known of its current file.
+fn stage(
+    config_dir: &Path,
+    slot: Slot,
+    queue: &ResumeQueue,
+    current: Option<Fingerprint>,
+) -> io::Result<PreparedSave> {
+    let path = state_path(config_dir, slot)?;
     let bytes = serde_json::to_vec(&Document {
         version: queue.version(),
         paths: Cow::Borrowed(&queue.entries),
         index: queue.index,
         position: queue.position,
-        current: queue.fingerprint(slot)?,
+        current,
         playback: queue.playback.clone(),
     })?;
     if bytes.len() > MAX_BYTES {
@@ -1174,54 +1232,225 @@ pub fn prepare_in(config_dir: &Path, slot: Slot, queue: &ResumeQueue) -> io::Res
     Ok(PreparedSave { staged, path })
 }
 
-/// Consume even a malformed or stale document. Missing, invalid and
-/// unavailable queues all yield `Ok(None)`, without selecting a fallback.
+/// Take the queue and its document, also a malformed or stale one, which yields `None`. An error of
+/// the disk leaves the document.
 pub fn take(config_dir: &Path) -> io::Result<Option<ResumeQueue>> {
-    match claim(config_dir)? {
-        Some(pending) => pending.read(),
-        None => Ok(None),
-    }
+    let Some((document, stored)) = claim(config_dir)? else {
+        return Ok(None);
+    };
+    let queue = stored.read()?;
+    Ok(document.take_away()?.then_some(queue).flatten())
 }
 
-/// Claim a generation in the profile before handing any media I/O to a
-/// worker. A late worker must never consume a subsequent quit's document.
-pub struct PendingQueue(tempfile::TempPath, Slot);
-
-pub fn claim(config_dir: &Path) -> io::Result<Option<PendingQueue>> {
-    claim_in(config_dir, Slot::Shared)
+/// A document on disk whose queue this launch has not shown. **One rule for every shell:**
+/// - it stays through a quit, a private session, a choice that opened nothing and a disk that is
+///   silent or fails, and when the player ends in any other way;
+/// - it is taken away when its queue is shown, before anything of it opens: a file that ends the
+///   player is not opened again by the next launch;
+/// - it goes when something else really opens outside of a private session, when History is cleared
+///   or loses a row of it, and when resuming is switched off;
+/// - a file that went to the Trash is taken out of it, and the rest stays.
+///
+/// Whoever takes it first has the queue, and nobody takes a document that was saved since.
+#[derive(Debug)]
+pub struct Unshown {
+    path: PathBuf,
+    slot: Slot,
+    generation: Generation,
 }
 
-/// [`claim`] for one of the documents.
-pub fn claim_in(config_dir: &Path, slot: Slot) -> io::Result<Option<PendingQueue>> {
-    let path = state_path(config_dir, slot)?;
-    let mut tries = 0;
-    loop {
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) if refused_for_now(&e, &mut tries) => {}
-            Err(e) => return Err(e),
-            Ok(meta) if !meta.is_file() && !meta.is_symlink() => return Ok(None),
-            Ok(_) => break,
+#[derive(Debug, PartialEq)]
+struct Generation {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+
+impl Generation {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            file: (meta.dev(), meta.ino()),
         }
     }
+}
 
-    // Claim one generation before reading. Concurrent launches cannot both
-    // return it, and dropping the claim cannot unlink a newer save.
-    let claim = tempfile::NamedTempFile::new_in(config_dir)?.into_temp_path();
-    loop {
-        match fs::rename(&path, &claim) {
-            Ok(()) => return Ok(Some(PendingQueue(claim, slot))),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            // On Windows also while another launch takes it: then it is gone the next time.
-            Err(e) if refused_for_now(&e, &mut tries) => {}
-            Err(e) => return Err(e),
+/// How a document is named while it is removed.
+const TAKEN: &str = ".queue-resume-taken-";
+const SWEEP_EVERY: Duration = Duration::from_millis(500);
+const SWEEP_TRIES: u32 = 120;
+
+/// Remove what could not be removed when its queue was shown. One that was saved just now may be
+/// on its way through another launch.
+fn sweep_taken(config_dir: &Path) {
+    let old = |path: &Path| {
+        let saved = path.symlink_metadata().and_then(|meta| meta.modified());
+        saved.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > SWEEP_AGE))
+    };
+    for entry in fs::read_dir(config_dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(TAKEN) && old(&entry.path()) {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-impl PendingQueue {
-    pub fn read(self) -> io::Result<Option<ResumeQueue>> {
-        read_claim(self.0, self.1)
+const SWEEP_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// The shared document, and what reads it: the media may be on a disk that does not answer, so a
+/// worker does that.
+pub fn claim(config_dir: &Path) -> io::Result<Option<(Unshown, WaitingQueue)>> {
+    sweep_taken(config_dir);
+    let found = unshown(config_dir, Slot::Shared)?;
+    if found.is_none() {
+        let path = state_path(config_dir, Slot::Shared)?;
+        if path.is_symlink() {
+            fs::remove_file(path)?; // nobody follows it
+        }
+    }
+    Ok(found)
+}
+
+fn unshown(config_dir: &Path, slot: Slot) -> io::Result<Option<(Unshown, WaitingQueue)>> {
+    let Some(stored) = waiting(config_dir, slot)? else {
+        return Ok(None);
+    };
+    let document = Unshown {
+        path: state_path(config_dir, slot)?,
+        slot,
+        generation: Generation::of(&stored.1),
+    };
+    Ok(Some((document, stored)))
+}
+
+/// The document at its place, for a launch that does not show it: another program may not even let it
+/// be opened now.
+#[must_use]
+pub fn at_its_place(config_dir: &Path, slot: Slot) -> Option<Unshown> {
+    let path = state_path(config_dir, slot).ok()?;
+    let meta = path.symlink_metadata().ok().filter(fs::Metadata::is_file)?;
+    Some(Unshown {
+        path,
+        slot,
+        generation: Generation::of(&meta),
+    })
+}
+
+/// Every document, for a launch that shows none of them.
+#[must_use]
+pub fn all_unshown(config_dir: &Path) -> Vec<Unshown> {
+    let found = |slot| at_its_place(config_dir, slot);
+    Slot::ALL.into_iter().filter_map(found).collect()
+}
+
+/// Take the rows of the local file `gone` out of one of the documents.
+pub fn leave_out(config_dir: &Path, slot: Slot, gone: &Path) -> io::Result<()> {
+    if let Some((document, _)) = unshown(config_dir, slot)? {
+        document.without_file(gone)?;
+    }
+    Ok(())
+}
+
+impl Unshown {
+    /// Remove this document. False when another launch has it, or a newer one is at its place.
+    pub fn take_away(&self) -> io::Result<bool> {
+        self.take_away_by(
+            |from, to| fs::rename(from, to),
+            |path| fs::remove_file(path),
+        )
+    }
+
+    /// An error leaves the document at its place, for the next launch or another try.
+    fn take_away_by(
+        &self,
+        mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+        mut remove: impl FnMut(&Path) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<bool> {
+        #[cfg(test)]
+        if tests::HELD.get() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let folder = self.path.parent().ok_or(ErrorKind::InvalidInput)?;
+        // Two launches cannot both rename it.
+        let taken = tempfile::Builder::new().prefix(TAKEN).tempfile_in(folder)?;
+        let taken = taken.into_temp_path();
+        let mut tries = 0;
+        loop {
+            match rename(&self.path, &taken) {
+                Ok(()) => break,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+                // On Windows also while another launch takes it: then it is gone the next time.
+                Err(e) if refused_for_now(&e, &mut tries) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if Generation::of(&taken.symlink_metadata()?) != self.generation {
+            // Saved since, and only a still newer one goes before it.
+            let _ = taken.persist_noclobber(&self.path);
+            return Ok(false);
+        }
+        let taken = taken.keep().map_err(|e| e.error)?;
+        let mut tries = 0;
+        loop {
+            match remove(&taken) {
+                Ok(()) => return Ok(true),
+                // On Windows a rename that is under way follows the file to its new name: another
+                // launch has taken it from this one.
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(e) if refused_for_now(&e, &mut tries) => {}
+                Err(_) => break,
+            }
+        }
+        // It is off its place, so this launch has the queue. Another program has the file open.
+        // Whatever is left of it is swept by a later launch.
+        let _ = std::thread::Builder::new()
+            .name("queue-taken".into())
+            .spawn(move || {
+                for _ in 0..SWEEP_TRIES {
+                    std::thread::sleep(SWEEP_EVERY);
+                    match remove(&taken) {
+                        Err(e) if e.kind() != ErrorKind::NotFound => {}
+                        _ => return,
+                    }
+                }
+            });
+        Ok(true)
+    }
+
+    /// The local file `gone` is in the Trash: take its rows out, without asking the disk of the
+    /// other files. `None` when the document went with it, as the queue stopped in that file.
+    pub fn without_file(&self, gone: &Path) -> io::Result<Option<Self>> {
+        let folder = self.path.parent().ok_or(ErrorKind::InvalidInput)?;
+        let same = |generation| Self {
+            path: self.path.clone(),
+            slot: self.slot,
+            generation,
+        };
+        let now = |stored: &WaitingQueue| Generation::of(&stored.1);
+        let Some(stored) = waiting(folder, self.slot)?.filter(|it| now(it) == self.generation)
+        else {
+            return Ok(None); // it is not this one any more
+        };
+        let generation = now(&stored);
+        let Some((queue, current)) = read_bytes(stored.0, &stored.1)?.and_then(|b| decode(&b))
+        else {
+            return Ok(Some(same(generation)));
+        };
+        let rows = queue.entries.len();
+        let Some(queue) = queue.without_file(gone) else {
+            self.take_away()?;
+            return Ok(None);
+        };
+        if queue.entries.len() == rows {
+            return Ok(Some(same(generation)));
+        }
+        stage(folder, self.slot, &queue, current)?.commit()?;
+        let written = waiting(folder, self.slot)?;
+        Ok(written.map(|stored| same(now(&stored))))
     }
 }
 
@@ -1230,6 +1459,10 @@ impl PendingQueue {
 pub struct WaitingQueue(File, fs::Metadata, Slot);
 
 pub fn waiting(config_dir: &Path, slot: Slot) -> io::Result<Option<WaitingQueue>> {
+    #[cfg(test)]
+    if tests::HELD.get() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     let (path, mut tries) = (state_path(config_dir, slot)?, 0);
     loop {
         match open_regular(&path) {
@@ -1242,29 +1475,41 @@ pub fn waiting(config_dir: &Path, slot: Slot) -> io::Result<Option<WaitingQueue>
 }
 
 impl WaitingQueue {
+    /// `None` for a document that nobody can use: it is damaged, or its current file is gone or
+    /// another one. An error when the disk of that file cannot say so.
     pub fn read(self) -> io::Result<Option<ResumeQueue>> {
-        Ok(read_bytes(self.0, &self.1)?.and_then(|bytes| parse(&bytes, self.2)))
+        match read_bytes(self.0, &self.1)? {
+            Some(bytes) => parse(&bytes, self.2),
+            None => Ok(None),
+        }
     }
 }
 
-fn read_claim(claim: tempfile::TempPath, slot: Slot) -> io::Result<Option<ResumeQueue>> {
-    let (file, meta) = match open_regular(&claim) {
-        Ok(Some(opened)) => opened,
-        Ok(None) => return Ok(None),
-        // On Windows a rename that is under way follows the file to its new name: another launch has
-        // taken the claim from this one.
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let Some(bytes) = read_bytes(file, &meta)? else {
-        return Ok(None);
-    };
-    // Only one launch can remove the document, and the queue is that one's.
-    match claim.close() {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        removed => removed?,
+/// Whether this error of the current file says that it is not there. Any other one says only that
+/// its disk cannot be asked now, and the document stays for the next launch.
+fn says_gone(error: &io::Error, path: &Path) -> bool {
+    if cfg!(windows) {
+        let root = || {
+            path.ancestors()
+                .last()
+                .is_some_and(|root| root.metadata().is_ok())
+        };
+        windows_says_gone(error.raw_os_error(), root)
+    } else {
+        error.kind() == ErrorKind::NotFound
     }
-    Ok(parse(&bytes, slot))
+}
+
+/// By the number: the standard library calls a server that does not answer, a share that is not
+/// there and a drive that is not connected "not found" as well.
+fn windows_says_gone(code: Option<i32>, root_is_there: impl FnOnce() -> bool) -> bool {
+    const FILE_NOT_FOUND: i32 = 2;
+    const PATH_NOT_FOUND: i32 = 3;
+    match code {
+        Some(FILE_NOT_FOUND) => true,
+        Some(PATH_NOT_FOUND) => root_is_there(), // or the whole drive is away
+        _ => false,
+    }
 }
 
 fn read_bytes(file: File, meta: &fs::Metadata) -> io::Result<Option<Vec<u8>>> {
@@ -1276,7 +1521,34 @@ fn read_bytes(file: File, meta: &fs::Metadata) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn parse(bytes: &[u8], slot: Slot) -> Option<ResumeQueue> {
+fn parse(bytes: &[u8], slot: Slot) -> io::Result<Option<ResumeQueue>> {
+    parse_with(bytes, slot, Fingerprint::of)
+}
+
+/// `ask` asks for the current file, and may take as long as its disk does.
+fn parse_with(
+    bytes: &[u8],
+    slot: Slot,
+    ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>>,
+) -> io::Result<Option<ResumeQueue>> {
+    let Some((queue, current)) = decode(bytes) else {
+        return Ok(None);
+    };
+    if queue.check(slot).is_err() {
+        return Ok(None);
+    }
+    let Some(file) = queue.current_path() else {
+        return Ok(current.is_none().then_some(queue));
+    };
+    match ask(file) {
+        Ok(found) => Ok((found.is_some() && found == current).then_some(queue)),
+        Err(error) if says_gone(&error, file) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The queue of a document, and what was known of its current file. Asks no disk.
+fn decode(bytes: &[u8]) -> Option<(ResumeQueue, Option<Fingerprint>)> {
     if bytes.len() > MAX_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
         return None;
     }
@@ -1287,9 +1559,7 @@ fn parse(bytes: &[u8], slot: Slot) -> Option<ResumeQueue> {
         position: doc.position,
         playback: doc.playback,
     };
-    let current =
-        doc.version == queue.version() && queue.fingerprint(slot).is_ok_and(|fp| fp == doc.current);
-    current.then_some(queue)
+    (doc.version == queue.version()).then_some((queue, doc.current))
 }
 
 /// Which document was written last. What cannot be looked at is not there.
@@ -1332,9 +1602,14 @@ pub fn clear_in(config_dir: &Path, slot: Slot) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    thread_local! {
+        /// Another program has the document open, and Windows lets nobody remove it.
+        pub(crate) static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     fn fixture(root: &Path) -> ResumeQueue {
         let current = root.join("track.flac");
@@ -2282,6 +2557,170 @@ mod tests {
         assert_eq!(current.current_source(&rows), None);
         list.set_current_index(1);
         assert_eq!(ResumeQueue::capture(&list, 9.0), None);
+    }
+
+    #[test]
+    fn a_document_stays_until_its_queue_is_taken_and_only_that_one_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let queue = fixture(config);
+        let document = config.join(STATE);
+        save(config, &queue).unwrap();
+
+        // Read, and not shown: a player that ends now, in whatever way, costs nothing.
+        let (_, stored) = claim(config).unwrap().unwrap();
+        assert_eq!(stored.read().unwrap(), Some(queue.clone()));
+        assert!(document.exists());
+
+        // It goes to one launch.
+        let (mine, _) = claim(config).unwrap().unwrap();
+        let (other, _) = claim(config).unwrap().unwrap();
+        assert!(mine.take_away().unwrap());
+        assert!(!document.exists());
+        assert!(!other.take_away().unwrap(), "two launches have it");
+
+        // What was saved since, even the same queue, is not this one.
+        save(config, &queue).unwrap();
+        let (old, _) = claim(config).unwrap().unwrap();
+        save(config, &queue).unwrap();
+        assert!(!old.take_away().unwrap());
+        assert!(old.without_file(Path::new("/x")).unwrap().is_none());
+        assert_eq!(take(config).unwrap(), Some(queue));
+    }
+
+    #[test]
+    fn a_document_that_cannot_be_removed_is_kept_or_shown_but_never_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let queue = fixture(config);
+        save(config, &queue).unwrap();
+        let refused = || Err(ErrorKind::PermissionDenied.into());
+        let taken = || -> Vec<PathBuf> {
+            let entries = fs::read_dir(config).unwrap().flatten();
+            let name = |path: &PathBuf| path.to_string_lossy().contains(TAKEN);
+            entries.map(|entry| entry.path()).filter(name).collect()
+        };
+
+        // It stays at its place, and nothing beside it.
+        let (document, _) = claim(config).unwrap().unwrap();
+        assert!(document.take_away_by(|_, _| refused(), |_| Ok(())).is_err());
+        assert!(config.join(STATE).exists() && taken().is_empty());
+
+        // It is off its place, and only cannot be deleted yet: its queue is shown once.
+        let (send, tries) = std::sync::mpsc::channel();
+        let mut left = 3;
+        let taken_away = document.take_away_by(
+            |from, to| fs::rename(from, to),
+            move |path| {
+                left -= 1;
+                let _ = send.send(left);
+                if left > 0 {
+                    return refused();
+                }
+                fs::remove_file(path)
+            },
+        );
+        assert!(taken_away.unwrap() && !config.join(STATE).exists());
+        while tries.recv_timeout(Duration::from_secs(20)).unwrap() > 0 {}
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !taken().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "it was left behind");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Or the player had ended before that. A later launch sweeps it.
+        let [old, new] = ["old", "new"].map(|name| config.join(format!("{TAKEN}{name}")));
+        for path in [&old, &new] {
+            fs::write(path, b"{}").unwrap();
+        }
+        let before = SystemTime::now() - 2 * SWEEP_AGE;
+        let file = File::options().write(true).open(&old).unwrap();
+        file.set_modified(before).unwrap();
+        assert!(claim(config).unwrap().is_none());
+        assert_eq!(taken(), [new]);
+    }
+
+    #[test]
+    fn a_disk_that_fails_says_nothing_about_the_file_and_costs_no_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = fixture(dir.path());
+        save(dir.path(), &queue).unwrap();
+        let bytes = fs::read(dir.path().join(STATE)).unwrap();
+        let answer = |error: io::Error| parse_with(&bytes, Slot::Shared, |_| Err(error));
+        #[cfg(unix)]
+        for code in [
+            libc::EHOSTDOWN,
+            libc::EIO,
+            libc::ESTALE,
+            libc::ETIMEDOUT,
+            libc::EACCES,
+        ] {
+            assert!(
+                answer(io::Error::from_raw_os_error(code)).is_err(),
+                "{code}"
+            );
+        }
+        #[cfg(windows)]
+        for code in [5, 15, 21, 53, 64, 67, 121, 1231, 1232] {
+            assert!(
+                answer(io::Error::from_raw_os_error(code)).is_err(),
+                "{code}"
+            );
+        }
+        assert_eq!(answer(io::Error::from_raw_os_error(2)).unwrap(), None);
+        assert_eq!(
+            parse_with(&bytes, Slot::Shared, |_| Ok(None)).unwrap(),
+            None
+        );
+
+        // The document is bad, whatever the disk says: nobody asks it.
+        let mut bad: Value = serde_json::from_slice(&bytes).unwrap();
+        bad["position"] = json!(-1.0);
+        let bad = bad.to_string();
+        let read = parse_with(bad.as_bytes(), Slot::Shared, |_| panic!("asked"));
+        assert_eq!(read.unwrap(), None);
+    }
+
+    #[test]
+    fn windows_says_that_a_file_is_gone_with_two_numbers_only() {
+        for root in [true, false] {
+            assert!(windows_says_gone(Some(2), || root));
+            assert_eq!(windows_says_gone(Some(3), || root), root);
+            for code in [5, 15, 21, 53, 64, 67, 121, 1231, 1232] {
+                assert!(!windows_says_gone(Some(code), || root), "{code}");
+            }
+            assert!(!windows_says_gone(None, || root));
+        }
+    }
+
+    #[test]
+    fn a_file_in_the_trash_leaves_a_document_that_nobody_has_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile");
+        let mut queue = fixture(dir.path());
+        let gone = dir.path().join("gone.flac");
+        queue.entries.insert(0, Entry::Local(gone.clone()));
+        queue.entries.push(Entry::Local("/other.flac".into()));
+        queue.index = 1;
+        save(&config, &queue).unwrap();
+        let (document, _) = claim(&config).unwrap().unwrap();
+        // The disk of the current file is not asked: here it is not even there.
+        let current = queue.entries[1].clone();
+        let film = current.local_path().unwrap();
+        let away = dir.path().join("away");
+        fs::rename(film, &away).unwrap();
+        let document = document.without_file(Path::new("/none")).unwrap().unwrap();
+        let document = document.without_file(&gone).unwrap().unwrap();
+        fs::rename(&away, film).unwrap();
+        // The rename changed the time of its entry, so what is known of it is compared here.
+        let bytes = fs::read(config.join(STATE)).unwrap();
+        let (left, _) = decode(&bytes).unwrap();
+        assert_eq!(left.entries, queue.entries[1..]);
+        assert_eq!((left.index, left.position), (0, queue.position));
+
+        // The file it stops in takes it along.
+        assert!(document.without_file(film).unwrap().is_none());
+        assert!(!config.join(STATE).exists());
     }
 
     #[test]

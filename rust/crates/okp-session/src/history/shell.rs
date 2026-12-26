@@ -25,15 +25,16 @@ use std::path::PathBuf;
 
 use std::time::Instant;
 
+use okp_core::hand_picked_tracks::PickedTracks;
 use okp_core::history::{HistoryOpenIntent, HistoryWriteResult, Preferences};
-use okp_core::player::PlaybackStatus;
+use okp_core::player::{PlaybackStatus, TrackInfo};
 use okp_core::playlist::PlaylistItem;
 use okp_core::queue_resume::ResumeQueue;
 use okp_mpv::Mpv;
 
 use super::{
     EngineReport, FileChoices, Followed, HistoryAction, HistoryEvent, HistoryRetention,
-    HistoryStore, SessionHistory, Writer,
+    HistoryStore, OpenedAs, SessionHistory, Writer,
 };
 use crate::coalesce::Coalescer;
 use crate::playlist::SessionPlaylist;
@@ -156,9 +157,17 @@ impl ShellHistory {
         let _ = self.history.open_dispatched(source, loaded, intent);
     }
 
-    /// A page that was parked before it was read is back, opened with `intent` at first.
-    pub fn returned_as(&mut self, intent: HistoryOpenIntent) {
-        self.history.returned_as(intent);
+    /// How the open media came to be open, for a shell that sets it aside; see
+    /// [`ShellHistory::returned_as`].
+    #[must_use]
+    pub fn opened_as(&self) -> Option<OpenedAs> {
+        self.history.opened_as()
+    }
+
+    /// What was set aside is open again, and goes on as it was `opened` at first. Nothing
+    /// changes when another source is open.
+    pub fn returned_as(&mut self, opened: &OpenedAs) {
+        self.history.returned_as(opened);
     }
 
     /// How the open media was opened, for the first video of a playlist page that opens in its
@@ -201,6 +210,13 @@ impl ShellHistory {
         self.history.awaiting_play()
     }
 
+    /// Whether a picture of `source` may be stored on the disk. One that waits for Play leaves
+    /// none unless History has it already.
+    #[must_use]
+    pub fn keeps_pictures_of(&self, source: &PlaylistItem) -> bool {
+        self.history.keeps_pictures_of(source)
+    }
+
     /// The choices to reapply for Repeat One. The shell replays from the start.
     pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<Preferences> {
         self.history
@@ -223,13 +239,20 @@ impl ShellHistory {
             self.status == PlaybackStatus::Playing && report.status == PlaybackStatus::Paused;
         self.status = report.status;
         if report.status == PlaybackStatus::Playing {
-            self.history.play_restored(now);
+            self.history.play_restored(&mut self.queue, now);
         }
         let followed = self.history.observe(report, &mut self.queue, now);
         if paused {
             self.history.save_progress(&mut self.queue, now);
         }
         followed
+    }
+
+    /// The tracks that History has for the open media, which has loaded with `tracks`. None when it
+    /// did not know it.
+    #[must_use]
+    pub fn own_tracks(&self, tracks: &[TrackInfo]) -> Option<PickedTracks> {
+        self.history.own_tracks(tracks)
     }
 
     /// Record choices the user made for the media the history follows; they are
@@ -243,6 +266,10 @@ impl ShellHistory {
     /// that looks every few seconds remembers them without a write each time.
     /// They are written with the next save.
     pub fn observe_choices(&mut self, choices: Preferences) {
+        if self.waits_with_choices() {
+            self.choose(choices);
+            return;
+        }
         if !self.follows_loaded() || self.observed_choices.as_ref() == Some(&choices) {
             return;
         }
@@ -260,6 +287,7 @@ impl ShellHistory {
     pub fn close(&mut self) {
         self.history.save_progress(&mut self.queue, Instant::now());
         self.history.current = None;
+        self.history.behind_refusal = None;
         self.status = PlaybackStatus::Idle;
         self.observed_choices = None;
     }
@@ -273,6 +301,14 @@ impl ShellHistory {
             .current
             .as_ref()
             .is_some_and(|current| current.loaded && !current.ended && !current.awaiting_play)
+    }
+
+    /// Whether the viewer has chosen something for a loaded item that waits for Play. An engine can
+    /// tell the choice later than it was made, so the shell then reports
+    /// [`ShellHistory::observe_choices`] on every look, and before it sets the item aside.
+    #[must_use]
+    pub fn waits_with_choices(&self) -> bool {
+        self.history.waits_with_choices()
     }
 
     /// The store, for reads.
@@ -927,6 +963,36 @@ mod tests {
             !history.poll().contains(&HistoryEvent::Changed {}),
             "unchanged choices are not written again"
         );
+    }
+
+    /// #1655: the engine shows the choice a moment after the viewer made it.
+    #[test]
+    fn the_last_look_at_what_waits_for_play_tells_what_was_chosen() {
+        let speed = |speed: f64| Preferences {
+            speed: Some(speed),
+            ..Preferences::default()
+        };
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        history.prepare(&movie, None);
+        history.dispatched(movie.clone(), true, HistoryOpenIntent::QueueAdvance);
+        history.restored_item_loads();
+        let _ = history.refresh(EngineReport {
+            status: PlaybackStatus::Paused,
+            ..loaded()
+        });
+        history.observe_choices(speed(1.25));
+        assert!(!history.waits_with_choices(), "the viewer chose nothing");
+        history.choose(speed(1.0));
+        assert!(history.waits_with_choices());
+        history.observe_choices(speed(1.5));
+        assert_eq!(history.store().entry_count(), 0, "nobody has played it");
+        let _ = history.refresh(EngineReport {
+            status: PlaybackStatus::Playing,
+            ..loaded()
+        });
+        let stored = history.store().playback_preferences_for_source(&movie);
+        assert_eq!(stored, Some(speed(1.5)));
     }
 
     /// #1059: a path that is not UTF-8 keeps its exact bytes through the writer thread.

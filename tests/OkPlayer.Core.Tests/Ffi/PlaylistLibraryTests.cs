@@ -9,7 +9,7 @@ public sealed class PlaylistLibraryTests : IDisposable
 
     private readonly string _profile = Directory.CreateTempSubdirectory("okp-playlists-").FullName;
 
-    public void Dispose() => Directory.Delete(_profile, recursive: true);
+    public void Dispose() => TestFolder.Delete(_profile);
 
     private PlaylistLibrary Library => new(_profile);
 

@@ -16,21 +16,25 @@ struct Folder {
     /// Seasons, series, playlists and albums have an intrinsic item order.
     ordered: bool,
     /// Where each reader goes on.
-    next: [Option<Cursor>; 2],
+    next: [Option<Cursor>; READERS],
     /// How far the songs of an album were read without a gap. They are one list for both readers.
     songs: u32,
 }
 
+const READERS: usize = 3;
 type Cursor = (u32, bool, Option<Sort>);
 
-/// Who reads a folder. Each keeps a place of its own, so a page that lists all albums and a viewer
-/// who opens the same library do not stop each other.
+/// Who reads a folder. Each keeps a place of its own, so a page that lists all albums, a phone and a
+/// viewer who opens the same library do not stop each other.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Reader {
     #[default]
     Viewer,
     Albums,
+    /// A paired phone. The window cannot ask in its name.
+    #[serde(skip)]
+    Phone,
 }
 
 /// A library order is applied by the server before pagination, so every
@@ -122,7 +126,9 @@ pub(super) struct Libraries {
     folders: HashMap<(Uuid, Uuid), Folder>,
     /// The folders that each folder lists, all under the library that comes first.
     inside: HashMap<(Uuid, Uuid), HashMap<Listing, Listed>>,
-    /// What refusals have closed since [`Libraries::take_refused`].
+    /// The libraries that the server has refused, and not opened again since.
+    shut: HashSet<Uuid>,
+    /// What refusals have closed for the window and for phones since [`Libraries::take_refused`].
     refused: HashSet<(Uuid, Uuid)>,
 }
 
@@ -140,6 +146,20 @@ pub(super) struct Page {
     /// `albums` only with `music`.
     #[serde(default)]
     reader: Reader,
+}
+
+impl Page {
+    pub(super) fn key(&self) -> (Uuid, Uuid) {
+        (self.root, self.parent)
+    }
+
+    pub(super) fn begins(&self) -> bool {
+        self.offset == 0
+    }
+}
+
+pub(super) fn refusal() -> Value {
+    json!({"accessDenied":true,"error":Failure::Denied.message()})
 }
 
 /// The visible roots as entries, in server order.
@@ -300,7 +320,7 @@ impl Libraries {
                         .as_str()
                         .is_some_and(|s| s.eq_ignore_ascii_case("music")),
                     ordered: false,
-                    next: [None; 2],
+                    next: [None; READERS],
                     songs: 0,
                 },
             );
@@ -315,12 +335,48 @@ impl Libraries {
 
     /// The server refuses this folder. It is closed in every library that lists it, and so is what
     /// can be reached only through it. A library stays on the list: the content policy issued it,
-    /// and the server is asked again when it is opened. Returns what was closed.
-    fn refuse(&mut self, parent: Uuid) -> HashSet<(Uuid, Uuid)> {
+    /// and the server is asked again when it is opened. The caller closes the rest: see
+    /// [`super::Jellyfin::close_refused`].
+    pub(super) fn refuse(&mut self, parent: Uuid) {
+        if self.folders.contains_key(&(parent, parent)) {
+            self.shut.insert(parent);
+        }
         let keys = self.folders.keys().filter(|(_, folder)| *folder == parent);
         let roots: Vec<_> = keys.map(|(root, _)| *root).collect();
-        let closed = roots.into_iter().flat_map(|root| self.close(root, parent));
-        closed.collect()
+        for root in roots {
+            let closed = self.close(root, parent);
+            self.refused.extend(closed);
+        }
+    }
+
+    /// Whether `folder` lists the folder `child`, both under their library.
+    pub(super) fn lists(&self, folder: (Uuid, Uuid), child: (Uuid, Uuid)) -> bool {
+        let listings = self.inside.get(&folder).into_iter().flatten();
+        child.0 == folder.0
+            && listings
+                .flat_map(|(_, listed)| listed.folders())
+                .any(|listed| listed == child.1)
+    }
+
+    /// Ask for a library that was refused before. What is to be continued in it the server tells
+    /// also when it is closed.
+    pub(super) fn try_shut(&mut self, server: &Server, root: Uuid) -> Result<(), Failure> {
+        if self.shut.contains(&root) {
+            let parent = root.simple().to_string();
+            let one = [("parentId", parent.as_str()), ("limit", "1")];
+            server.get("/Items", &one)?;
+            self.shut.remove(&root);
+        }
+        Ok(())
+    }
+
+    /// Whether some library lists `folder` and the server has not refused it.
+    pub(super) fn is_open_somewhere(&self, folder: Uuid) -> bool {
+        self.folders.keys().any(|(_, open)| *open == folder)
+    }
+
+    pub(super) fn is_open(&self, folder: &(Uuid, Uuid)) -> bool {
+        self.folders.contains_key(folder)
     }
 
     fn close(&mut self, root: Uuid, parent: Uuid) -> HashSet<(Uuid, Uuid)> {
@@ -351,7 +407,7 @@ impl Libraries {
         });
         self.inside.retain(|key, _| !closed.contains(key));
         if let Some(library) = self.folders.get_mut(&(root, parent)) {
-            library.next = [None; 2];
+            library.next = [None; READERS];
         }
         closed
     }
@@ -377,14 +433,14 @@ impl Libraries {
     pub(super) fn continue_at(&mut self, root: Uuid, parent: Uuid, offset: u32) -> Option<Page> {
         let folder = self.folders.get_mut(&(root, parent))?;
         let sort = (!folder.ordered).then_some(Sort::Title);
-        folder.next[Reader::Viewer as usize] = Some((offset, false, sort));
+        folder.next[Reader::Phone as usize] = Some((offset, false, sort));
         Some(Page {
             root,
             parent,
             offset,
             music: false,
             sort,
-            reader: Reader::Viewer,
+            reader: Reader::Phone,
         })
     }
 
@@ -415,6 +471,7 @@ impl Libraries {
                 ("fields", "Tags,CustomRating,ParentId"),
             ],
         )?;
+        self.shut.remove(&root);
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let rows = &rows[..rows.len().min(MAX_SERIES)];
         visibility.prepare(server, rows)?;
@@ -438,7 +495,7 @@ impl Libraries {
                 virtual_parent: scope.virtual_parent || virtual_folder(row),
                 music: false,
                 ordered: true,
-                next: [None; 2],
+                next: [None; READERS],
                 songs: 0,
             });
             let listings = self.inside.entry((root, root)).or_default();
@@ -534,13 +591,14 @@ impl Libraries {
             Err(Failure::Denied) => {
                 // Retire the grants even if a later request reaches the core before the shell has
                 // removed the now-inaccessible rows. The other folders were not refused.
-                let closed = self.refuse(parent);
-                catalogue.forget_folders(&closed);
-                self.refused.extend(closed);
-                return Ok(json!({"accessDenied":true,"error":Failure::Denied.message()}));
+                self.refuse(parent);
+                return Ok(refusal());
             }
             other => other?,
         };
+        if root == parent {
+            self.shut.remove(&root);
+        }
         let rows = page["Items"]
             .as_array()
             .filter(|rows| rows.len() <= PAGE_SIZE)
@@ -659,7 +717,7 @@ impl Libraries {
                         virtual_parent: scope.virtual_parent || virtual_folder(row),
                         music: albums,
                         ordered: scope.ordered || ordered_folder(row),
-                        next: [None; 2],
+                        next: [None; READERS],
                         songs: 0,
                     },
                 ));
@@ -744,7 +802,9 @@ impl Libraries {
         }
         let mut places = scope.next;
         places[reader as usize] = next.map(|n| (n, music, sort));
-        let read = if offset == 0 {
+        let read = if !songs {
+            scope.songs
+        } else if offset == 0 {
             end
         } else {
             end.max(scope.songs)

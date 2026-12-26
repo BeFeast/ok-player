@@ -99,7 +99,9 @@ mod controls;
 mod css;
 mod desktop_theme;
 mod dialogs;
+mod disk_facts;
 mod feedback;
+mod file_choices;
 mod file_reveal;
 mod geometry_diagnostics;
 mod held_buttons;
@@ -435,8 +437,15 @@ struct PlayerState {
     /// Set while something is loaded that a private session chose before it ended: see
     /// `open_from_private`.
     opening_from_private: bool,
-    /// How the page of a playlist was opened that is parked and was not read yet.
-    parked_page_intent: Option<okp_core::history::HistoryOpenIntent>,
+    /// How the media that is parked came to be open: its return is no open of its own.
+    parked_opened_as: Option<okp_session::history::OpenedAs>,
+    /// The row that was open in the parked queue is gone from it. The one in its place has not
+    /// been in front yet.
+    parked_row_is_new: bool,
+    /// What the viewer chose for the open file, and what of it goes on along the queue.
+    choices: file_choices::ViewerChoices,
+    /// The same for the queue that is parked.
+    parked_choices: file_choices::ViewerChoices,
     /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
     kept_pictures: Option<PathBuf>,
     pending_subtitles: Vec<PathBuf>,
@@ -460,8 +469,10 @@ struct PlayerState {
     progress_reporter: progress_report::ProgressReporter,
     scribe_subtitles: scribe_subtitles::ScribeSubtitleState,
     history: history::HistoryStore,
-    /// Files on their way to the Trash whose volume has not answered yet.
-    trashing: HashSet<PathBuf>,
+    /// Files on their way to the Trash whose volume has not answered yet. Each receiver is
+    /// disconnected once History has the answer.
+    /// The player that closes takes the receivers and leaves the files.
+    trashing: HashMap<PathBuf, Option<mpsc::Receiver<()>>>,
     karaoke: karaoke::ShellKaraoke,
     save_video: SaveVideoSession,
     settings: settings::SettingsStore,
@@ -1403,6 +1414,8 @@ struct EmptySurface {
     history_scrolled: Rc<Cell<bool>>,
     model: Rc<RefCell<Option<okp_core::recents_shelf::WelcomeShelf>>>,
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
+    /// What the disk told of the media in Home, History and the search.
+    facts: Rc<disk_facts::DiskFacts>,
     /// Shows a newer list on the History page as it is, with its filter, search and scroll.
     history_update: Rc<RefCell<Option<HistoryUpdate>>>,
     /// Builds the next rows of a page that is prepared ahead; true once it has them all.
@@ -1487,6 +1500,12 @@ impl EmptySurface {
 
     fn is_browsing_overlay(&self) -> bool {
         self.has_active_media.get() && self.browsing_overlay.get()
+    }
+
+    /// The viewer left Home or is typing in the search: a film that nobody asked for just now does
+    /// not cover that.
+    fn is_in_use(&self) -> bool {
+        self.page.get() != IdlePage::Welcome || self.top_bar.command.is_active()
     }
 
     /// Which surface owns the window, for the layers drawn over the canvas. An album's own
@@ -3092,6 +3111,7 @@ struct LinuxIntegrationSnapshot {
 }
 
 impl LinuxIntegrationSnapshot {
+    /// Asks other programs, one after another: never on the window's thread.
     fn capture() -> Self {
         let desktop_entry_path = linux_desktop_entry_path();
         let desktop_entry = desktop_entry_path
@@ -3102,7 +3122,10 @@ impl LinuxIntegrationSnapshot {
             .map(count_registered_key_media_mimes)
             .unwrap_or_default();
         let xdg_mime = XdgMime::find();
-        let default_key_mimes = xdg_mime.as_ref().map(count_default_key_media_mimes);
+        let default_key_mimes = xdg_mime.as_ref().and_then(|xdg_mime| {
+            let count = count_default_key_media_mimes(xdg_mime);
+            xdg_mime.unless_silent(count)
+        });
         let uri_scheme = UriSchemeState::read(
             desktop_entry.as_deref(),
             mimeapps::user_config_home().as_deref(),
@@ -3117,6 +3140,12 @@ impl LinuxIntegrationSnapshot {
             xdg_mime_available: xdg_mime.is_some(),
             update_desktop_database_available: find_executable("update-desktop-database").is_some(),
         }
+    }
+
+    /// `xdg-mime` is installed, and did not answer in time.
+    fn xdg_mime_is_silent(&self) -> bool {
+        self.xdg_mime_available
+            && (self.default_key_mimes.is_none() || self.uri_scheme.default.is_none())
     }
 }
 

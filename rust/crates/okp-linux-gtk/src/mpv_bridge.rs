@@ -1895,7 +1895,7 @@ fn create_regular_mpv_with<T, E: std::fmt::Display>(
     attempt(hwdec_policy::HWDEC_OFF, &[]).map(|mpv| (mpv, source))
 }
 
-fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
+pub(crate) fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
     let (subtitle_scale, subtitle_position, subtitle_style) = {
         let state = state.borrow();
         (
@@ -1909,6 +1909,10 @@ fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
         .resolved_playback
         .configure(&mpv, &thumbnails::cache_base());
     mpv.mark_ui_thread();
+    let per_file = okp_core::hand_picked_tracks::PER_FILE_OPTIONS;
+    if let Err(error) = mpv.reset_with_each_file(per_file) {
+        eprintln!("Tracks and delays will carry into the next file: {error}");
+    }
     let saved_volume = state.borrow().settings.volume();
     if let Err(error) = mpv.set_volume(saved_volume) {
         eprintln!("Failed to restore saved volume: {error}");
@@ -2069,7 +2073,7 @@ pub(crate) fn connect_state_poll(
         }
         drain_wayland_presentation_feedback(&state);
         apply_pending_nfo_titles(&state);
-        crate::queue_resume::poll_queue_resume(&state);
+        crate::queue_resume::poll_queue_resume_beside(&state, &empty_surface);
         if let Some(message) = poll_playlist(&state).toast {
             status_toast.show(message);
         }
@@ -2086,10 +2090,16 @@ pub(crate) fn connect_state_poll(
         // already-visible toplevel with compositor context. Wayland may publish desktop-wide
         // configure bounds before its output-enter event; retain the one-shot request until the
         // bounds can be tied to one monitor instead of consuming a spanning fit. Fullscreen and
-        // maximized loads still consume their deliberate no-resize skip immediately.
+        // maximized loads still consume their deliberate no-resize skip immediately. A page in front
+        // of the media keeps its size: the fit comes with the media.
         if source_loaded
             && env::var_os("OKP_WINDOW_SIZE").is_none()
-            && let Some(request) = take_window_fit_when_placed(&window, &window_bounds, &state)
+            && let Some(request) = take_window_fit_when_placed(
+                &window,
+                &window_bounds,
+                &state,
+                empty_surface.is_browsing_overlay(),
+            )
         {
             fit_player_window_to_video(
                 &window,
@@ -2664,17 +2674,18 @@ pub(crate) fn take_initial_window_fit(
     state.initial_window_fit.take(source_generation)
 }
 
-/// The first fit of the source that is open, once the window is on a monitor. Until then it
-/// stays pending; a fullscreen or maximized window uses it up without a resize.
+/// The first fit of the source that is open, once the window is on a monitor and no browse page
+/// covers the source. Until then it stays pending; a fullscreen or maximized window uses it up without a resize.
 pub(crate) fn take_window_fit_when_placed(
     window: &gtk::ApplicationWindow,
     window_bounds: &RefCell<Option<PlayerWindowBounds>>,
     state: &Rc<RefCell<PlayerState>>,
+    covered: bool,
 ) -> Option<window_fit::InitialFitRequest> {
     let placed = window.is_fullscreen()
         || window.is_maximized()
         || player_window_fit_area_available(window, window_bounds);
-    (window.is_mapped() && placed)
+    (window.is_mapped() && placed && !covered)
         .then(|| take_initial_window_fit(state))
         .flatten()
 }

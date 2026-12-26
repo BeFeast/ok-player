@@ -2399,6 +2399,30 @@ impl Mpv {
         Ok(())
     }
 
+    /// Put back the points that a file had before it was loaded once more.
+    pub fn restore_ab_loop(&self, points: AbLoopState) -> Result<(), MpvError> {
+        for (name, point) in [("ab-loop-a", points.a), ("ab-loop-b", points.b)] {
+            let point = point.map_or_else(|| "no".to_owned(), |at| format!("{at:.6}"));
+            self.set_string_property(name, &point)?;
+        }
+        self.note_ab_loop_write();
+        Ok(())
+    }
+
+    /// From the next file on, `options` start anew with each file. Those that the viewer's
+    /// mpv.conf names stay.
+    pub fn reset_with_each_file(&self, options: &str) -> Result<(), MpvError> {
+        let named = RawReader::new(self.handle)
+            .get_string("reset-on-next-file")?
+            .unwrap_or_default();
+        let all: Vec<_> = named
+            .split(',')
+            .chain(options.split(','))
+            .filter(|name| !name.is_empty())
+            .collect();
+        self.command(&["set", "reset-on-next-file", &all.join(",")])
+    }
+
     pub fn clear_ab_loop(&self) -> Result<(), MpvError> {
         self.set_string_property("ab-loop-a", "no")?;
         self.set_string_property("ab-loop-b", "no")?;

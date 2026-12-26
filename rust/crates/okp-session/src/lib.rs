@@ -129,4 +129,4 @@ pub use protocol::SCHEMA_VERSION;
 #[cfg(feature = "engine")]
 pub use session::{JellyfinAuthorizer, RenderUpdate, Session, Wakeup};
 #[cfg(feature = "engine")]
-pub use tracks::SUBTITLE_SCALE_STEP;
+pub use tracks::{SUBTITLE_SCALE_STEP, core_track};

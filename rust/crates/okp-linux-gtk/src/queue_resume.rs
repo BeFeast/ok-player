@@ -114,7 +114,25 @@ fn note_public_place(state: &mut PlayerState, row: &PlaylistItem, position: f64)
     if let Some(away) = &mut state.put_away
         && away.row().is_some_and(|away| same_row(away, row))
     {
-        away.0.position = if ended { 0.0 } else { position };
+        away.aside.position = if ended { 0.0 } else { position };
+    }
+}
+
+/// [`poll_queue_resume`] in the window. A disk that wakes up slowly answers late: the page that
+/// the viewer has gone to stays, and the bar shows what waits behind it.
+pub(crate) fn poll_queue_resume_beside(state: &Rc<RefCell<PlayerState>>, surface: &EmptySurface) {
+    let reading = state.borrow().queue_resume.is_reading();
+    poll_queue_resume(state);
+    let shown = reading && !state.borrow().queue_resume.is_reading();
+    let state = state.borrow();
+    if shown && crate::playback::has_loaded_media_state(&state) && surface.is_in_use() {
+        surface.browsing_overlay.set(true);
+        // Now, and not with the end of this poll: the controls of the player would be over the page
+        // until the next one.
+        surface.set_has_media(true);
+        if state.lanes.active() == okp_core::media_lanes::MediaLane::Music {
+            surface.music_owns.set(true); // an album goes to its page only when it is chosen
+        }
     }
 }
 
@@ -316,7 +334,10 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
             || state.remote.is_unnamed(state.source_generation)
             || !chosen && names_nothing(&state)
     };
-    let loads = copy || load_chosen_item(state, row.clone(), open_intent(chosen), private);
+    let loads = copy
+        || crate::playlist_ops::in_queue(state, || {
+            load_chosen_item(state, row.clone(), open_intent(chosen), private)
+        });
     // It is saved while it plays, as any page the viewer opens.
     if loads
         && !copy
@@ -525,7 +546,8 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
         let state = state.borrow();
         state.remote.is_unnamed(state.source_generation)
     };
-    let loaded = load_playlist_item(state, current.clone(), false);
+    let loaded =
+        crate::playlist_ops::in_queue(state, || load_playlist_item(state, current.clone(), false));
     let shared = state;
     let mut state = state.borrow_mut();
     state.next_launch_directives = None;
@@ -721,12 +743,18 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     {
         // A song replaces no film: it plays over the queue, as it would without the session.
         let active = state.lanes.active();
-        if let Some(PutAway(away)) = state.put_away.take_if(|away| away.lane != active)
+        if let Some(PutAway {
+            aside: away,
+            unnamed,
+        }) = state.put_away.take_if(|away| away.lane != active)
             && let Some(row) = away.queue.list().current().cloned()
         {
             state.queue_resume.give_back(row, away.position, true);
             state.lanes.park(away);
-            state.remote.parked_again(false);
+            state.parked_opened_as = None; // it was that of what is replaced
+            state.parked_row_is_new = false;
+            state.parked_choices = Default::default();
+            state.remote.parked_again(unnamed);
             return true;
         }
         state.put_away = None;
@@ -754,13 +782,17 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
         let away = state.put_away.take();
         return away.is_some_and(|away| show_in_front(state, away));
     }
-    let before = state.put_away.take().expect("a queue that is put away").0;
+    let PutAway {
+        aside: before,
+        unnamed,
+    } = state.put_away.take().expect("a queue that is put away");
     let position = before.position;
     let Some(row) = before.queue.list().current().cloned() else {
         return false;
     };
     if same {
-        // Nothing of it was played or changed. It may be on its way to the engine.
+        // Nothing of it was played or changed. It may be on its way to the engine. It is as private
+        // as it was: an earlier session may have marked it.
         let forgotten = before.queue.is_kept_from_next_start();
         if let Some(queue) = waiting_playlist(state) {
             // An open that was read in the session and came to nothing has left its mark.
@@ -769,25 +801,40 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
             if forgotten {
                 queue.keep_from_next_start();
             }
+            if before.queue.is_private() {
+                queue.keep_private();
+            }
         }
         if front {
-            state.remote.nothing_private_is_open(); // a Play in the session came to nothing
+            title_is_unnamed(state, unnamed); // a Play in the session came to nothing
         } else {
-            state.remote.parked_again(false); // and the song was played over it
+            state.remote.parked_again(unnamed); // and the song was played over it
         }
         // The row as it is on screen: a Jellyfin title has another address in the copy.
         let shown = waiting_playlist(state).and_then(|queue| queue.list().current().cloned());
+        let shown = shown.unwrap_or(row);
         state
             .queue_resume
-            .give_back(shown.unwrap_or(row), position, !front);
+            .give_back(shown.clone(), position, !front);
+        state.queue_resume.keep_mark(&shown, before.private);
         return false;
     }
     state.queue_resume.give_back(row, position, true);
     if let Some(parked) = state.lanes.parked_mut() {
         *parked = before;
-        state.remote.parked_again(false);
+        state.parked_row_is_new = false;
+        state.remote.parked_again(unnamed);
     }
     true
+}
+
+/// The title that waits in front is named to nobody when it was not before.
+fn title_is_unnamed(state: &mut PlayerState, unnamed: bool) {
+    if unnamed {
+        state.remote.keep_unnamed(state.source_generation);
+    } else {
+        state.remote.nothing_private_is_open();
+    }
 }
 
 /// The queue that was put away waits in front again, where nothing is open.
@@ -795,13 +842,17 @@ fn show_in_front(state: &mut PlayerState, away: PutAway) -> bool {
     let Some(row) = away.row().cloned() else {
         return false;
     };
-    let PutAway(before) = away;
+    let PutAway {
+        aside: before,
+        unnamed,
+    } = away;
     let position = before.position;
     state.playlist.stop_reading();
     state.playlist = before.queue;
     state.lanes.started(before.lane, None);
-    state.remote.nothing_private_is_open();
+    title_is_unnamed(state, unnamed);
     state.queue_resume.give_back(row.clone(), position, false);
+    state.queue_resume.keep_mark(&row, before.private);
     if is_video(&row) {
         show_waiting_page(state, row, position);
     } else {
@@ -813,55 +864,67 @@ fn show_in_front(state: &mut PlayerState, away: PutAway) -> bool {
 
 /// A queue as it waited, in front or under a song.
 #[derive(Debug)]
-pub(crate) struct PutAway(okp_core::media_lanes::ParkedLane<SessionPlaylist>);
+pub(crate) struct PutAway {
+    aside: okp_core::media_lanes::ParkedLane<SessionPlaylist>,
+    /// Its title is of an earlier private session: a paired phone and the desktop do not hear of it.
+    unnamed: bool,
+}
 
 impl std::ops::Deref for PutAway {
     type Target = okp_core::media_lanes::ParkedLane<SessionPlaylist>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.aside
     }
 }
 
 impl PutAway {
     fn row(&self) -> Option<&PlaylistItem> {
-        self.0.queue.list().current()
+        self.aside.queue.list().current()
     }
 
     fn begins_at_its_start(&mut self) {
-        self.0.position = 0.0;
+        self.aside.position = 0.0;
     }
 }
 
 /// A copy of the queue whose title has not opened: the one in front, or the one under a song.
 fn waiting_lane(state: &PlayerState) -> Option<PutAway> {
-    let lane = |queue: &SessionPlaylist, position: f64, lane, paused, title| {
-        PutAway(okp_core::media_lanes::ParkedLane {
+    let copy = |queue: &SessionPlaylist, position: f64, private, lane, paused, title| {
+        okp_core::media_lanes::ParkedLane {
             lane,
             queue: copy_of(queue, &state.queue_resume),
             position,
             arrived: false,
-            private: false,
+            private,
             paused,
             title,
-        })
+        }
     };
     if title_waits(state) {
         let row = current_history_source(state)?;
         let position = state.queue_resume.place_of(&row).unwrap_or(0.0);
         let title = crate::music_lane::display_title(&crate::nfo_title::current_media_title(state));
         let active = state.lanes.active();
-        return Some(lane(&state.playlist, position, active, true, title));
+        let private = state.queue_resume.is_private_place(&row);
+        return Some(PutAway {
+            aside: copy(&state.playlist, position, private, active, true, title),
+            unnamed: state.remote.is_unnamed(state.source_generation),
+        });
     }
     let parked = state.lanes.parked().filter(|_| parked_title_waits(state))?;
     let (position, title) = (parked.position, parked.title.clone());
-    Some(lane(
-        &parked.queue,
-        position,
-        parked.lane,
-        parked.paused,
-        title,
-    ))
+    Some(PutAway {
+        aside: copy(
+            &parked.queue,
+            position,
+            parked.private,
+            parked.lane,
+            parked.paused,
+            title,
+        ),
+        unnamed: state.remote.parks_unnamed(),
+    })
 }
 
 /// `queue` with the rows of an account as they wait for it: their addresses die in between.
@@ -905,7 +968,7 @@ fn is_as_it_was(now: &PutAway, before: &PutAway) -> bool {
 }
 
 /// One row, also when it is a Jellyfin title that got another address in between.
-fn same_title(one: &PlaylistItem, other: &PlaylistItem) -> bool {
+pub(crate) fn same_title(one: &PlaylistItem, other: &PlaylistItem) -> bool {
     let title = |row: &PlaylistItem| match row {
         PlaylistItem::Url(url) => okp_core::jellyfin::resume_pin(url),
         PlaylistItem::Local(_) => None,
@@ -1215,11 +1278,16 @@ pub(crate) fn save_queue_for_next_start(
         private_session: state.private_session,
         resume_enabled: state.settings.resume_enabled(),
     };
-    state.queue_resume.quit(&front, grace)
+    let writer = state.queue_resume.quit(&front, grace);
+    if state.playlist.is_opening() {
+        state.queue_resume.kept_rows(state.playlist.list());
+    }
+    writer
 }
 
 /// The viewer removed `source` from History: a queue that holds it is not kept.
 pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
+    state.queue_resume.forget_saved(source); // the player may be closing
     forget_queues(state, |queue| {
         queue.is_reading() || okp_core::queue_resume::contains_source(queue.list(), source)
     });
@@ -1245,17 +1313,33 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
 pub(crate) fn change_play_mode(state: &mut PlayerState, change: impl Fn(&mut SessionPlaylist)) {
     change(&mut state.playlist);
     let active = state.lanes.active();
-    if let Some(PutAway(away)) = &mut state.put_away
+    if let Some(PutAway { aside: away, .. }) = &mut state.put_away
         && away.lane == active
     {
         change(&mut away.queue);
     }
 }
 
+/// The file `source` is gone: its rows leave every queue, and the others stay.
+pub(crate) fn drop_file(state: &mut PlayerState, source: &PlaylistItem) {
+    state.playlist.file_left(source);
+    drop_from_put_away(state, source);
+    if let Some(parked) = state.lanes.parked_mut() {
+        parked.queue.read_without(source);
+    }
+    crate::music_lane::drop_parked_rows(state, |row| row == source);
+}
+
+/// The local file `gone` went to the Trash. It costs a queue that nobody has seen, or that waits on
+/// disk, only its own rows. The queues that are shown have lost them in [`drop_file`].
+pub(crate) fn file_left(state: &mut PlayerState, gone: &Path) {
+    state.queue_resume.file_left(gone);
+}
+
 /// The file `source` is gone, also from the queue that is put away.
-pub(crate) fn drop_from_put_away(state: &mut PlayerState, source: &PlaylistItem) {
+fn drop_from_put_away(state: &mut PlayerState, source: &PlaylistItem) {
     if let Some(away) = &mut state.put_away {
-        away.0.queue.remove_unavailable_source(source);
+        away.aside.queue.file_left(source);
     }
 }
 
@@ -1326,7 +1410,7 @@ pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPl
     {
         state.queue_resume.discard_held();
         if let Some(away) = &mut state.put_away {
-            away.0.queue.keep_from_next_start();
+            away.aside.queue.keep_from_next_start();
         }
     }
     let waits = parked_title_waits(state);

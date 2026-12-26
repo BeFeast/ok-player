@@ -91,6 +91,9 @@ pub(crate) fn history_state_note(item: &HistoryItem) -> Option<String> {
 }
 
 fn clean_state_label(item: &HistoryItem) -> String {
+    if item.state_label == MOVING_TO_TRASH {
+        return MOVING_TO_TRASH.to_owned();
+    }
     match item.state_kind {
         HistoryStateKind::Finished => "✓ Finished".to_owned(),
         HistoryStateKind::Barely => String::new(),
@@ -240,6 +243,49 @@ impl EmptySurface {
         status_toast: Rc<StatusToast>,
         hold_home: bool,
     ) {
+        self.ask_disk(state);
+        self.show_what_is_known(parent, state, &status_toast, hold_home);
+    }
+
+    /// Ask the disk for what Home, and History when it is shown, list now.
+    fn ask_disk(&self, state: &Rc<RefCell<PlayerState>>) {
+        let state = state.borrow();
+        let private_session = state.private_session;
+        let listed = state.history.search_including_missing("");
+        self.facts.keep_only(&listed);
+        crate::thumbnails::resume_poster_generation(private_session);
+        let permit = crate::thumbnails::PosterPermit::now(private_session);
+        let page = listed
+            .into_iter()
+            .filter(|_| self.page.get() == IdlePage::History);
+        let items = home_items(&state).into_iter().chain(page);
+        self.facts.ask(items.map(|item| (item, permit)));
+    }
+
+    /// The disk told something that was not known.
+    pub(crate) fn disk_answered(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: &Rc<StatusToast>,
+    ) {
+        self.top_bar.command.refresh_in_place();
+        if self.stack.is_mapped() {
+            let on_screen = self.page.get() == IdlePage::Welcome && self.welcome_host.is_mapped();
+            self.show_what_is_known(parent, state, status_toast, on_screen);
+        } else {
+            self.mark_stale(); // shown when it owns the window again
+        }
+    }
+
+    fn show_what_is_known(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: &Rc<StatusToast>,
+        hold_home: bool,
+    ) {
+        self.facts.take_in();
         let mut welcome_model = {
             let state = state.borrow();
             state.history.welcome_shelf(WELCOME_ITEM_LIMIT)
@@ -250,14 +296,16 @@ impl EmptySurface {
         // Existing recents remain fully readable in a private session. Cached posters stay
         // visible, while missing poster generation is paused so the session creates no trace.
         if let WelcomeShelf::Items(items) = &mut welcome_model {
-            crate::thumbnails::project_posters(items, state.borrow().private_session);
+            for item in items {
+                self.facts.apply(item);
+            }
         }
         let lead_active = crate::home_view::loaded_lead_key(self, &state.borrow());
         let lead_changed = *self.lead_active.borrow() != lead_active;
         if lead_changed || self.model.borrow().as_ref() != Some(&welcome_model) {
             *self.lead_active.borrow_mut() = lead_active;
             *self.model.borrow_mut() = Some(welcome_model.clone());
-            self.show_home_content(parent, state, &status_toast, &welcome_model, hold_home);
+            self.show_home_content(parent, state, status_toast, &welcome_model, hold_home);
         }
         self.private_session.set(state.borrow().private_session);
         self.sync_shell_chrome();
@@ -265,15 +313,16 @@ impl EmptySurface {
         if self.page.get() == IdlePage::History
             && env::var("OKP_HISTORY_STATE").ok().as_deref() != Some("loading")
         {
-            let history_model = history_surface_model(state);
-            let same_visible = self.history_model.borrow().as_ref().is_some_and(|prev| {
-                history_models_match_visible(prev, &history_model, HISTORY_PAGE_SIZE)
-            });
+            let history_model = self.history_model_now(&state.borrow());
+            let same_visible =
+                self.history_model.borrow().as_ref().is_some_and(|prev| {
+                    history_models_match_visible(prev, &history_model, usize::MAX)
+                });
             if !same_visible || self.history_host.first_child().is_none() {
                 self.set_history(
                     parent,
                     Rc::clone(state),
-                    Rc::clone(&status_toast),
+                    Rc::clone(status_toast),
                     history_model,
                 );
             }
@@ -346,16 +395,28 @@ impl EmptySurface {
         }
 
         self.fill_history(usize::MAX);
-        let model = history_surface_model(&state);
+        self.ask_disk(&state);
+        self.facts.take_in();
+        let model = self.history_model_now(&state.borrow());
         let unchanged = self
             .history_model
             .borrow()
             .as_ref()
-            .is_some_and(|prev| history_models_match_visible(prev, &model, HISTORY_PAGE_SIZE));
+            .is_some_and(|prev| history_models_match_visible(prev, &model, usize::MAX));
         if unchanged && self.history_host.first_child().is_some() {
             return;
         }
         self.set_history(parent, state, status_toast, model);
+    }
+
+    /// The History page as it is now, with what the disk told so far.
+    fn history_model_now(&self, state: &PlayerState) -> HistorySurfaceModel {
+        let mut items = state.history.search_including_missing("");
+        let rows = items.drain(..).map(|mut item| HistoryPageRow {
+            available: self.facts.apply(&mut item),
+            item,
+        });
+        history_model_of(state, rows.collect())
     }
 
     /// Show `model` on the History page. A page that differs only in its rows takes them; a
@@ -404,37 +465,33 @@ impl EmptySurface {
         status_toast: Rc<StatusToast>,
     ) {
         self.youtube.prepare(self.window_width());
-        self.prepare_history(parent, state, status_toast, |items| {
-            let mut rows: Vec<_> = items.into_iter().map(HistoryPageRow::check).collect();
-            project_available_posters(&mut rows, true);
-            rows
-        });
+        self.prepare_history(parent, state, status_toast);
     }
 
-    /// `check` looks for the media, posters and title tags of the whole history. Those can be
-    /// on a sleeping or unreachable network disk, so it never runs on the window's thread.
+    /// Build History once the disk has told of its media: on a network disk that sleeps it is
+    /// built when it is visited, or when the disk is awake.
     pub(crate) fn prepare_history(
         &self,
         parent: &gtk::ApplicationWindow,
         state: &Rc<RefCell<PlayerState>>,
         status_toast: Rc<StatusToast>,
-        check: impl FnOnce(Vec<HistoryItem>) -> Vec<HistoryPageRow> + Send + 'static,
     ) {
         if self.history_host.first_child().is_some() || env::var_os("OKP_HISTORY_STATE").is_some() {
             return;
         }
+        // Posters are not made for a page that nobody has opened.
         let items = state.borrow().history.search_including_missing("");
+        let never = crate::thumbnails::PosterPermit::Never;
+        self.facts
+            .ask_unknown(items.iter().map(|item| (item.clone(), never)));
         let surface = self.clone();
         let parent = parent.clone();
         let state = Rc::clone(state);
-        glib::spawn_future_local(async move {
-            let Ok(rows) = gtk::gio::spawn_blocking(move || check(items)).await else {
-                return;
-            };
+        self.facts.when_told(&items, move || {
             if surface.history_host.first_child().is_some() {
-                return; // opened meanwhile, with a newer list
+                return; // opened meanwhile
             }
-            let model = history_model_of(&state.borrow(), rows);
+            let model = surface.history_model_now(&state.borrow());
             surface.preparing.set(true);
             surface.set_history(&parent, state, status_toast, model);
             surface.preparing.set(false);
@@ -909,10 +966,8 @@ fn home_continuation_card(
         let open_toast = Rc::clone(&status_toast);
         let open_source = source.clone();
         button.connect_clicked(move |_| {
-            if load_history_source(&open_state, open_source.clone()) {
+            if open_listed(&open_state, &open_toast, &open_source) {
                 open_surface.close_browse();
-            } else {
-                open_toast.show(MISSING_HISTORY_FILE_NOTICE);
             }
         });
     }
@@ -1111,9 +1166,7 @@ pub(crate) fn recent_card(
 
     let source = item.source();
     button.connect_clicked(move |_| {
-        if !load_history_source(&state, source.clone()) {
-            status_toast.show(MISSING_HISTORY_FILE_NOTICE);
-        }
+        open_listed(&state, &status_toast, &source);
     });
     button
 }
@@ -1195,18 +1248,26 @@ fn history_page_shape(
     )
 }
 
-fn history_surface_model(state: &Rc<RefCell<PlayerState>>) -> HistorySurfaceModel {
-    let state = state.borrow();
-    // The session store lists the page, media that is gone included (shown as Missing).
-    let (mut items, _) = state.history.page_rows("", None);
-    // Share the same cached posters and generation queue as the welcome shelf. Private
-    // sessions expose cached posters but enqueue no new generation work. Missing media has
-    // no frame to show or generate.
-    project_available_posters(&mut items, state.private_session);
-    history_model_of(&state, items)
+fn home_items(state: &PlayerState) -> Vec<HistoryItem> {
+    match state.history.welcome_shelf(WELCOME_ITEM_LIMIT) {
+        WelcomeShelf::Items(items) => items,
+        _ => Vec::new(),
+    }
 }
 
-/// The History page over `items`, which are checked and have their posters.
+/// Ask the disk for everything Home and History list, before their pages exist: the first frame
+/// has the answers of a disk that is awake. Posters are made for Home only, as nobody has opened
+/// History.
+pub(crate) fn ask_disk_ahead(facts: &crate::disk_facts::DiskFacts, state: &PlayerState) {
+    use crate::thumbnails::PosterPermit;
+
+    let permit = PosterPermit::now(state.private_session);
+    let home = home_items(state).into_iter().map(|item| (item, permit));
+    let page = state.history.search_including_missing("").into_iter();
+    facts.ask(home.chain(page.map(|item| (item, PosterPermit::Never))));
+}
+
+/// The History page over `items`.
 fn history_model_of(state: &PlayerState, mut items: Vec<HistoryPageRow>) -> HistorySurfaceModel {
     let preview = env::var("OKP_HISTORY_STATE").ok();
     let read_failed = preview.as_deref() == Some("error") || state.history.read_failed();
@@ -1218,6 +1279,14 @@ fn history_model_of(state: &PlayerState, mut items: Vec<HistoryPageRow>) -> Hist
     ) {
         items.clear();
     }
+    for path in state.trashing.keys() {
+        let path = PlaylistItem::Local(path.clone()).history_key();
+        if let Some(row) = items.iter_mut().find(|row| row.item.path == path) {
+            row.item.state_label = MOVING_TO_TRASH.to_owned();
+            // It may be gone already. The system's answer says so, and then the row leaves.
+            row.available = true;
+        }
+    }
     HistorySurfaceModel {
         items,
         private_session: state.private_session,
@@ -1225,26 +1294,6 @@ fn history_model_of(state: &PlayerState, mut items: Vec<HistoryPageRow>) -> Hist
         read_failed,
         cleared,
         no_match,
-    }
-}
-
-pub(crate) fn project_available_posters(rows: &mut [HistoryPageRow], private_session: bool) {
-    let mut available: Vec<HistoryItem> = rows
-        .iter()
-        .filter(|row| row.available)
-        .map(|row| row.item.clone())
-        .collect();
-    crate::thumbnails::project_posters(&mut available, private_session);
-    let mut projected = available.into_iter();
-    for row in rows.iter_mut() {
-        if row.available {
-            if let Some(item) = projected.next() {
-                row.item = item;
-            }
-        } else {
-            row.item.poster_path = None;
-            row.item.poster_modified = None;
-        }
     }
 }
 
@@ -2232,8 +2281,7 @@ fn history_row(
     let play_toast = Rc::clone(&status_toast);
     let play_surface = surface.clone();
     button.connect_clicked(move |_| {
-        if !load_history_source(&play_state, source.clone()) {
-            play_toast.show(MISSING_HISTORY_FILE_NOTICE);
+        if !open_listed(&play_state, &play_toast, &source) {
             return;
         }
         play_surface.close_browse();
@@ -2363,6 +2411,10 @@ fn history_row_thumbnail(row: &HistoryPageRow) -> gtk::Overlay {
 /// How far along the item of a row is, or that its media is gone.
 fn show_history_row_state(label: &gtk::Label, row: &HistoryPageRow) {
     let (text, classes): (_, &[&str]) = match row.item.state_kind {
+        _ if row.item.state_label == MOVING_TO_TRASH => (
+            Some(MOVING_TO_TRASH.to_owned()),
+            &["okp-history-barely-label"],
+        ),
         // The media is gone: it cannot be resumed, only removed from History.
         _ if !row.available => (
             Some("Missing".to_owned()),
@@ -2384,7 +2436,9 @@ fn show_history_row_state(label: &gtk::Label, row: &HistoryPageRow) {
     label.set_text(text.as_deref().unwrap_or_default());
     label.set_css_classes(classes);
     // The chip is as wide as its text.
-    let chip = row.available && row.item.state_kind == HistoryStateKind::Finished;
+    let chip = row.available
+        && row.item.state_kind == HistoryStateKind::Finished
+        && row.item.state_label != MOVING_TO_TRASH;
     label.set_hexpand(!chip);
     label.set_halign(if chip {
         gtk::Align::End

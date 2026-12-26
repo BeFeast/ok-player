@@ -36,7 +36,7 @@ public sealed class JellyfinViewingTests : IDisposable
         foreach (var player in _players)
             player.Shutdown(Limit);
         _server.Dispose();
-        Directory.Delete(_directory, recursive: true);
+        TestFolder.Delete(_directory);
     }
 
     private static HttpAnswer Answer(HttpCall call) => call.Target switch
