@@ -358,7 +358,8 @@ then
   exit 1
 fi
 
-python3 - "$OUT_DIR" <<'PY'
+failed=0
+python3 - "$OUT_DIR" <<'PY' || failed=1
 import json
 import sys
 from pathlib import Path
@@ -393,3 +394,8 @@ if failures:
     raise SystemExit(1)
 print("lyrics lookup smoke: pass")
 PY
+if ((failed)); then
+  # What the waits of the session said, so that the reason is here and not only in its log.
+  grep -E 'never came|ended before|never pressed' "$OUT_DIR/session.log" >&2 || true
+  exit 1
+fi

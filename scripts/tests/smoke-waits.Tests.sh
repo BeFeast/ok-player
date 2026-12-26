@@ -35,14 +35,18 @@ grep -q 'the process ended before this came: a word of it' "$TEST_ROOT/said" || 
 silent="$TEST_ROOT/player"
 printf '#!/bin/sh\nexec sleep 600\n' >"$silent"
 chmod +x "$silent"
+wrong=0
 while IFS='|' read -r check reason; do
   if OKP_SMOKE_LIMIT=2 "$ROOT/scripts/$check" "$silent" "$TEST_ROOT/$check" \
     >"$TEST_ROOT/$check.out" 2>&1; then
-    fail "$check passes with a player that does nothing"
+    echo "$check passes with a player that does nothing" >&2
+    wrong=1
+    continue
   fi
   grep -qF "$reason" "$TEST_ROOT/$check.out" || {
     tail -20 "$TEST_ROOT/$check.out" >&2
-    fail "$check does not say: $reason"
+    echo "$check does not say: $reason" >&2
+    wrong=1
   }
 done <<'CHECKS'
 smoke-linux-lyrics-session.sh|this never came: Synced: interaction: lyrics-active=2
@@ -55,5 +59,6 @@ smoke-linux-save-m3u-session.sh|this never came: playlist-smoke: file-loaded Cli
 smoke-linux-clip-export-session.sh|this never came: interaction: clip-export-dialog=open
 smoke-linux-save-video-session.sh|this never came: interaction: save-video-stage=Downloading video
 CHECKS
+((wrong == 0)) || fail "a check above does not fail as it has to"
 
 echo "The smoke checks wait for what they need, and an event that never comes fails them."
