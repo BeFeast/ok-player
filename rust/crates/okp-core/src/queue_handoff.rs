@@ -139,8 +139,12 @@ pub struct ShellQueueResume {
     /// The documents that this launch has not shown. Those of a title that waits are counted by
     /// `kept`, `aside` and `held`.
     unshown: Vec<Unshown>,
-    /// Those of them that must not come back and that could not be removed yet.
+    /// Documents that must not come back and that could not be removed yet, as another program had
+    /// them open. Tried again when something else opens or is forgotten, and at the quit.
     doomed: Vec<Unshown>,
+    /// Files in the Trash whose rows could not be taken out of a document yet, for the same reason.
+    /// Tried again with the next one, and at the quit.
+    rows_left: Vec<PathBuf>,
     /// Files that went to the Trash since the queue is read, which may hold them.
     gone: Vec<PathBuf>,
     ready: bool,
@@ -223,7 +227,7 @@ impl ShellQueueResume {
         let Some(slot) = queue_resume::latest(&profile) else {
             return;
         };
-        drop_all(queue_resume::clear_others(&profile, slot));
+        self.remove(Slot::ALL.into_iter().filter(|other| *other != slot));
         let read: Read = if slot == Slot::Shared {
             match queue_resume::claim(&profile) {
                 Ok(Some((document, stored))) => {
@@ -308,11 +312,8 @@ impl ShellQueueResume {
 
     /// History forgot the queue that was put away.
     pub fn discard_held(&mut self) {
-        if std::mem::take(&mut self.held)
-            && !self.has_quit
-            && let Some(profile) = &self.profile
-        {
-            drop_waiting(profile);
+        if std::mem::take(&mut self.held) && !self.has_quit {
+            self.remove(WAITING);
         }
     }
 
@@ -370,25 +371,47 @@ impl ShellQueueResume {
         if self.has_quit {
             return; // `saved_without` does it
         }
+        if self.pending.is_some() {
+            self.gone.push(gone.to_owned());
+        }
+        self.rows_left.push(gone.to_owned());
+        self.take_rows_out();
+    }
+
+    fn take_rows_out(&mut self) {
+        for gone in std::mem::take(&mut self.rows_left) {
+            if !self.take_out(&gone) {
+                self.rows_left.push(gone);
+            }
+        }
+    }
+
+    /// Whether no document has rows of `gone` any more.
+    fn take_out(&mut self, gone: &Path) -> bool {
+        let mut done = true;
+        let mut refused = |error: std::io::Error| {
+            eprintln!("Could not change the saved queue: {}", error.kind());
+            done = false;
+        };
         for document in std::mem::take(&mut self.unshown) {
             match document.without_file(gone) {
                 Ok(left) => self.unshown.extend(left),
                 Err(error) => {
-                    eprintln!("Could not change the saved queue: {}", error.kind());
+                    refused(error);
                     self.unshown.push(document);
                 }
             }
         }
-        if self.pending.is_some() {
-            self.gone.push(gone.to_owned());
-        }
         if (self.kept || self.aside || self.held)
             && let Some(profile) = &self.profile
         {
-            for slot in [Slot::Jellyfin, Slot::YouTube] {
-                drop_all(queue_resume::leave_out(profile, slot, gone));
+            for slot in WAITING {
+                if let Err(error) = queue_resume::leave_out(profile, slot, gone) {
+                    refused(error);
+                }
             }
         }
+        done
     }
 
     /// History was cleared or something was removed from it. A queue that is
@@ -648,11 +671,8 @@ impl ShellQueueResume {
     }
 
     fn drop_kept(&mut self) {
-        if std::mem::take(&mut self.kept)
-            && !self.has_quit
-            && let Some(profile) = &self.profile
-        {
-            drop_waiting(profile);
+        if std::mem::take(&mut self.kept) && !self.has_quit {
+            self.remove(WAITING);
         }
     }
 
@@ -661,11 +681,22 @@ impl ShellQueueResume {
         self.aside = false;
         self.held = false;
         self.unshown.clear();
+        self.remove(Slot::ALL);
+    }
+
+    /// Remove these documents, now or as soon as that is possible.
+    fn remove(&mut self, slots: impl IntoIterator<Item = Slot>) {
         let Some(profile) = &self.profile else {
             return;
         };
-        drop_all(queue_resume::clear(profile));
-        drop_waiting(profile);
+        for slot in slots {
+            let removed = queue_resume::clear_in(profile, slot);
+            if removed.is_err() {
+                self.doomed
+                    .extend(queue_resume::at_its_place(profile, slot));
+            }
+            drop_all(removed);
+        }
     }
 
     /// The shell closes: keep `front` for the next start, or make sure nothing
@@ -679,6 +710,7 @@ impl ShellQueueResume {
 
     fn keep(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
         self.remove_doomed();
+        self.take_rows_out();
         let unread = self.pending.take().is_some() || !self.unshown.is_empty();
         let profile = self.profile.clone()?;
         let deadline = Instant::now() + grace;
@@ -888,8 +920,10 @@ fn drop_all(result: std::io::Result<()>) {
 }
 
 /// The documents that stay on disk while their title waits.
+const WAITING: [Slot; 2] = [Slot::Jellyfin, Slot::YouTube];
+
 fn drop_waiting(profile: &Path) {
-    for slot in [Slot::Jellyfin, Slot::YouTube] {
+    for slot in WAITING {
         drop_all(queue_resume::clear_in(profile, slot));
     }
 }
@@ -946,6 +980,13 @@ mod tests {
             position: None,
             private_session: false,
             resume_enabled: true,
+        }
+    }
+
+    fn front_at(list: &Playlist, position: f64) -> FrontQueue<'_> {
+        FrontQueue {
+            position: Some(position),
+            ..front(list, list.current())
         }
     }
 
@@ -1379,6 +1420,142 @@ mod tests {
                 assert_eq!(shelf.next(), expected, "{what}, {released_late}");
             }
         }
+    }
+
+    /// Windows, while a virus scanner has the document open that was just written.
+    #[test]
+    fn a_document_that_is_held_once_a_file_has_left_it_is_still_known_as_this_one() {
+        use crate::queue_resume::tests::{HELD, HELD_ONCE_WRITTEN};
+
+        for what in ["shown", "cleared", "closed"] {
+            let shelf = shelf();
+            let (mut side, answer) = shelf.silent();
+            HELD_ONCE_WRITTEN.set(true);
+            side.file_left(&shelf.films[0]);
+            assert!(HELD.replace(false), "it was not written");
+            HELD_ONCE_WRITTEN.set(false);
+            match what {
+                "shown" => {
+                    answer.send(Some(shelf.queue.clone())).unwrap();
+                    let queue = side.take().expect("the other film");
+                    assert_eq!(queue.entries, shelf.queue.entries[1..]);
+                    assert!(!shelf.on_disk());
+                }
+                "cleared" => {
+                    side.discard_kept();
+                    assert!(!shelf.on_disk(), "it would come back once");
+                }
+                _ => {
+                    side.quit(&idle(&Playlist::default()), WAIT);
+                    assert_eq!(shelf.next(), ["two.mkv"]);
+                }
+            }
+        }
+    }
+
+    /// Windows, while a virus scanner has the document open.
+    #[test]
+    fn the_rows_of_a_file_in_the_trash_leave_a_held_document_later() {
+        use crate::queue_resume::tests::HELD;
+
+        for private_session in [false, true] {
+            let shelf = shelf();
+            let (mut side, _answer) = shelf.silent();
+            HELD.set(true);
+            side.file_left(&shelf.films[0]);
+            HELD.set(false);
+            let empty = Playlist::default();
+            let front = FrontQueue {
+                private_session,
+                ..idle(&empty)
+            };
+            side.quit(&front, WAIT);
+            assert_eq!(shelf.next(), ["two.mkv"]);
+
+            // The queue waits for Play. The next file that goes to the Trash tries again too.
+            for quits in [false, true] {
+                let film = PlaylistItem::Local(shelf.films[0].clone());
+                let list = Playlist::from_items(vec![url(PAGE), film], Some(&url(PAGE)), false);
+                let profile = tempfile::tempdir().unwrap();
+                let (mut side, _) = start(profile.path());
+                quit(&mut side, &front_at(&list, 77.5));
+                let (mut side, shown) = start(profile.path());
+                assert_eq!(shown.unwrap().0.items().len(), 2);
+                HELD.set(true);
+                side.file_left(&shelf.films[0]);
+                HELD.set(false);
+                if quits {
+                    side.quit(&front, WAIT);
+                } else {
+                    side.file_left(Path::new("/media/other.mkv"));
+                }
+                let (_, shown) = start(profile.path());
+                assert_eq!(shown.unwrap().0.items(), [url(PAGE)], "{quits}");
+            }
+        }
+    }
+
+    /// Windows, while a virus scanner has the document open.
+    #[test]
+    fn a_held_document_that_must_not_come_back_is_removed_later() {
+        use crate::queue_resume::tests::HELD;
+
+        let explicit: Act = |side| {
+            let profile = side.profile.clone();
+            side.launch(profile.as_deref(), true, false, true);
+        };
+        let ways: [(&str, &[Act]); 6] = [
+            ("a start with a file", &[explicit]),
+            ("something opens", &[|side| side.cancel()]),
+            ("the page plays", &[|side| side.page_plays()]),
+            ("History is cleared", &[|side| side.discard_kept()]),
+            (
+                "something opens after a private session",
+                &[PRIVATE, PUBLIC, |side| side.let_go()],
+            ),
+            (
+                "History is cleared in a private session",
+                &[PRIVATE, |side| side.discard_held()],
+            ),
+        ];
+        for (what, acts) in ways {
+            for quits in [false, true] {
+                let dir = closed_in_a_page();
+                let (mut side, _) = start(dir.path());
+                HELD.set(true);
+                for act in acts {
+                    act(&mut side);
+                }
+                HELD.set(false);
+                assert!(queue_resume::latest(dir.path()).is_some(), "{what}");
+                if quits {
+                    // It writes nothing, and nothing takes the place of the document.
+                    side.set_private(true);
+                    let empty = Playlist::default();
+                    let front = FrontQueue {
+                        private_session: true,
+                        ..idle(&empty)
+                    };
+                    side.quit(&front, WAIT);
+                } else {
+                    side.set_private(false);
+                    side.cancel(); // the next thing opens, and then the player crashes
+                }
+                assert_eq!(queue_resume::latest(dir.path()), None, "{what}, {quits}");
+            }
+        }
+
+        // One that was saved since is another one.
+        let dir = closed_in_a_page();
+        let (mut side, _) = start(dir.path());
+        HELD.set(true);
+        side.cancel();
+        HELD.set(false);
+        let list = pages();
+        let (mut other, _) = start(dir.path());
+        quit(&mut other, &front_at(&list, 5.0));
+        side.cancel();
+        assert_eq!(start(dir.path()).1.map(|(_, position)| position), Some(5.0));
     }
 
     #[test]

@@ -1273,7 +1273,11 @@ impl PreparedSave {
         let (mut staged, mut tries) = (self.staged, 0);
         loop {
             match staged.persist(&self.path) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    #[cfg(test)]
+                    tests::HELD.set(tests::HELD.get() || tests::HELD_ONCE_WRITTEN.get());
+                    return Ok(());
+                }
                 Err(refusal) if refused_for_now(&refusal.error, &mut tries) => {
                     staged = refusal.file;
                 }
@@ -1592,8 +1596,9 @@ impl Unshown {
             return Ok(Some(same(generation)));
         }
         stage(folder, self.slot, &queue, current)?.commit()?;
-        let written = waiting(folder, self.slot)?;
-        Ok(written.map(|stored| same(now(&stored))))
+        // Not opened: another program may have it open by now, and this launch has to know its own
+        // document again.
+        Ok(at_its_place(folder, self.slot))
     }
 }
 
@@ -1744,6 +1749,10 @@ pub fn clear(config_dir: &Path) -> io::Result<()> {
 /// [`clear`] for one of the documents.
 pub fn clear_in(config_dir: &Path, slot: Slot) -> io::Result<()> {
     let (path, mut tries) = (state_path(config_dir, slot)?, 0);
+    #[cfg(test)]
+    if tests::HELD.get() && path.exists() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     loop {
         match fs::remove_file(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1761,6 +1770,9 @@ pub(crate) mod tests {
     thread_local! {
         /// Another program has the document open, and Windows lets nobody remove it.
         pub(crate) static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// It opens the next one as soon as that is written.
+        pub(crate) static HELD_ONCE_WRITTEN: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
     }
 
     fn fixture(root: &Path) -> ResumeQueue {

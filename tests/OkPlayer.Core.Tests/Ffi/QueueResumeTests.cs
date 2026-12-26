@@ -363,6 +363,53 @@ public sealed class QueueResumeTests : IDisposable
         Assert.False(File.Exists(Waiting));
     }
 
+    /// <summary>A virus scanner or a backup: on Windows nobody can remove or replace what it reads.</summary>
+    private static FileStream Hold(string path) => new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+    [Theory]
+    [InlineData("a start with a file")]
+    [InlineData("something opens")]
+    [InlineData("History is cleared")]
+    [InlineData("a newer queue")]
+    public void A_document_that_another_program_holds_is_removed_later(string way)
+    {
+        string page = "https://www.youtube.com/watch?v=SameVideo01";
+        string shared = Path.Combine(_profile, "queue-resume.json");
+        string waiting = Path.Combine(_profile, "queue-resume-youtube.json");
+        Leave();
+        byte[] old = File.ReadAllBytes(shared);
+        Quit(Start(named: true), Playing(new Playlist([page], page, sort: false)));
+        Assert.True(File.Exists(waiting));
+        bool newer = way == "a newer queue";
+        if (newer)
+        {
+            File.WriteAllBytes(shared, old);
+            File.SetLastWriteTimeUtc(shared, DateTime.UtcNow.AddHours(-1));
+        }
+
+        string held = newer ? shared : waiting;
+        bool atStart = newer || way == "a start with a file";
+        QueueResume? player = null;
+        if (!atStart)
+        {
+            player = Start();
+            Assert.True(Taken(player)!.WaitsForPlay);
+        }
+        using (Hold(held))
+        {
+            if (player is null)
+                player = Start(named: !newer);
+            else if (way == "something opens")
+                player.Cancel();
+            else
+                player.HistoryCleared();
+            Assert.True(!OperatingSystem.IsWindows() || File.Exists(held)); // it was refused
+        }
+        player.PrivateChanged(true); // its quit writes nothing in place of the document
+        Quit(player, new FrontQueue(null, null, null, AutoAdvance: true), privateSession: true);
+        Assert.False(File.Exists(held));
+    }
+
     [Fact]
     public void A_write_that_takes_longer_than_the_limit_leaves_nothing()
     {
