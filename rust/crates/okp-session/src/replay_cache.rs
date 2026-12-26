@@ -2607,6 +2607,45 @@ mod tests {
     }
 
     #[test]
+    fn previous_replay_download_can_outlast_the_next_clips_playback() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = cache_with(root.path(), Some("/bin/false"));
+        let clip_a = "https://example.com/clip-a.mp4";
+        let clip_b = "https://example.com/clip-b.mp4";
+        cache.set_capacity(6).unwrap();
+
+        // The intentional cache miss is still saving A when playback moves to B.
+        cache.offer_stream(clip_a.into(), 1, None);
+        let path = cache
+            .begin_test_download(clip_a, None, Some(6.0))
+            .join("media.mp4");
+        std::fs::write(&path, b"clip").unwrap();
+        cache.source_changed();
+        cache.offer_stream(clip_b.into(), 2, None);
+        cache.poll(2, Some(clip_b), Some(6.0), true, false);
+        assert_eq!(cache.active.as_ref().unwrap().url, clip_a);
+        assert!(!cache.has_cached_entry(clip_b, None));
+
+        // A finishes only after B stops playing. B never starts its own save.
+        cache
+            .events
+            .lock()
+            .unwrap()
+            .push_back(MediaDownloadEvent::Terminal {
+                job_id: DownloadJobId(9),
+                outcome: MediaDownloadOutcome::Completed(
+                    okp_core::media_download::DownloadedMedia::new(path, 4).unwrap(),
+                ),
+            });
+        cache.poll(2, Some(clip_b), Some(6.0), false, false);
+        assert!(cache.active.is_none());
+        assert!(cache.has_cached_entry(clip_a, None));
+        cache.poll(2, Some(clip_b), Some(6.0), false, false);
+        assert!(cache.active.is_none());
+        assert!(!cache.has_cached_entry(clip_b, None));
+    }
+
+    #[test]
     fn disabled_and_private_policy_survive_queued_download_terminal() {
         for private in [false, true] {
             let root = tempfile::tempdir().expect("cache dir");
