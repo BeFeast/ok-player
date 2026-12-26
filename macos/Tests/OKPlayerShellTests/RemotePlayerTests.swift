@@ -316,6 +316,32 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         XCTAssertNotNil(app.navigation.section, "back in the library")
     }
 
+    func testAPhoneFindsAShowAndItsEpisodePlaysWhereItStopped() async throws {
+        try await signIn(try makeMedia(seconds: 120), seconds: 120)
+        let phone = try await pair()
+        func first(_ path: String) async throws -> [String: Any] {
+            let reply = await phone.get(path)
+            return try XCTUnwrap((reply?.json["items"] as? [[String: Any]])?.first, path)
+        }
+        let show = try await first("/v1/search?source=jellyfin&q=midnight")
+        let season = try await first("/v1/browse?node=\(try XCTUnwrap(show["id"] as? String))")
+        let episode = try await first("/v1/browse?node=\(try XCTUnwrap(season["id"] as? String))")
+        XCTAssertEqual(episode["title"] as? String, "The Signal")
+        XCTAssertEqual(episode["subtitle"] as? String, "S1 E2")
+
+        let answer = await phone.post("/v1/play", ["id": "a", "item": try XCTUnwrap(episode["id"]), "start": "resume"])
+        XCTAssertEqual(answer?["status"], "opening")
+        try await wait("the episode plays") {
+            client.store.snapshot.status == .playing && (client.store.snapshot.timePos ?? 0) >= 29
+        }
+        let title = app.jellyfinLibrary.playbackTitle(for: client.store.snapshot.source)
+        XCTAssertEqual(title?.title, "The Signal")
+        XCTAssertEqual(title?.series, "Midnight Line")
+        let state = await phone.get("/v1/state")
+        XCTAssertEqual(state?["status"], "playing")
+        XCTAssertEqual((state?.json["item"] as? [String: Any])?["title"] as? String, "The Signal")
+    }
+
     func testAPhonesFilmStopsWithTheAdultSettingThoughLibraryWasNeverOpen() async throws {
         app.configureJellyfinSignIn(directory: root.appendingPathComponent("config"))
         app.jellyfinLibrary.hintCache = { nil } // The launch names the cache of the installed app.
