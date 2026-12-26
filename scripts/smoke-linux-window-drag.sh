@@ -305,15 +305,26 @@ if [[ "${1:-}" == "--inner" ]]; then
     exit 1
   }
 
-  # A fresh drag must still work after cancellation. Escape reaches the player as well, which
-  # goes from the video to Home; "Return to video" is the first button of its lead. The page
+  # What Escape did, 1 or 0: whether the window is back where the drag began, and whether the
+  # player went to Home. Measured only: neither fails the check.
+  if moved_from "$window_id" "$from_x" "$from_y"; then
+    measured escape_returned_window 0
+  else
+    measured escape_returned_window 1
+  fi
+
+  # A fresh drag must still work after cancellation. Escape can reach the player as well, which
+  # then goes from the video to Home; "Return to video" is the first button of its lead. The page
   # may still settle, so its place is read again for each click.
   for _ in $(seq 1 20); do
     home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" && break
     sleep 0.25
   done
   returns=0
-  if home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from"; then
+  if ! home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from"; then
+    measured escape_opened_home 0
+  else
+    measured escape_opened_home 1
     wait_until "Home shows its buttons" "$OUT_DIR/playback-app.log" \
       home_buttons_are_published "$OUT_DIR/playback-app.log"
   fi
