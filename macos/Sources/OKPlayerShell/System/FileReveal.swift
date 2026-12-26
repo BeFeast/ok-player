@@ -24,8 +24,8 @@ enum FileRevealError: Error, Equatable {
 final class FileReveal {
     private let fileExists: @Sendable (String) -> Bool
     private let patience: TimeInterval
-    /// Whether a look at the disk is still out.
-    private let looking = OSAllocatedUnfairLock(initialState: false)
+    /// The volumes that a look is still out at.
+    private let looking = OSAllocatedUnfairLock(initialState: Set<String>())
     private let revealURLs: ([URL]) -> Void
     private(set) var revealedURLs: [URL] = []
 
@@ -64,16 +64,16 @@ final class FileReveal {
     }
 
     /// The window waits for this, so a disk that does not answer gets only a moment. While it
-    /// is still silent, nothing more is asked.
+    /// is still silent, nothing more is asked of it.
     private func askDisk(_ path: String) -> Bool? {
-        let busy = looking.withLock { looking in defer { looking = true }; return looking }
-        guard !busy else { return nil }
+        let volume = PosterDecodes.volume(of: path)
+        guard looking.withLock({ $0.insert(volume).inserted }) else { return nil }
         let done = DispatchSemaphore(value: 0)
         let answer = OSAllocatedUnfairLock(initialState: false)
         DispatchQueue.global(qos: .userInitiated).async { [fileExists, looking] in
             let exists = fileExists(path)
             answer.withLock { $0 = exists }
-            looking.withLock { $0 = false }
+            looking.withLock { _ = $0.remove(volume) }
             done.signal()
         }
         return done.wait(timeout: .now() + patience) == .success ? answer.withLock { $0 } : nil

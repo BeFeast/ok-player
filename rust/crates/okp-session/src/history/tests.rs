@@ -2439,7 +2439,7 @@ fn a_late_answer_from_the_disk_removes_nothing() {
 #[test]
 fn history_does_not_wait_for_a_silent_drive() {
     static RELEASED: AtomicBool = AtomicBool::new(false);
-    const SILENT: &str = "/Volumes/okp-silent/evening.mkv";
+    const SILENT: &str = "/okp-silent/evening.mkv";
     fn disk(key: &str) -> Option<missing::Verdict> {
         let deadline = Instant::now() + Duration::from_secs(20);
         while key == SILENT && !RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -2453,7 +2453,7 @@ fn history_does_not_wait_for_a_silent_drive() {
     let near = "/private/okp-nobody/morning.mkv";
     seed(root.path(), &[(SILENT, 30.0, 100.0), (near, 40.0, 100.0)]);
     let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
-    history.missing = MissingFiles::with_check(disk);
+    history.missing = MissingFiles::with_places(disk, &["/", "/okp-silent"]);
     let harness = Harness::with_history(history, root.path());
     let timeline = |search: &str| HistoryQuery::Timeline {
         search: search.to_owned(),
