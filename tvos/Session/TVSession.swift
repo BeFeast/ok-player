@@ -220,6 +220,10 @@ final class TVSession {
         choices = [:]
         returnFocusID = nil
         pages = 0
+        forgetRefusals()
+    }
+
+    private func forgetRefusals() {
         refused = []
         policy &+= 1
     }

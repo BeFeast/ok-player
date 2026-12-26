@@ -122,6 +122,8 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(session.returnFocusID, "89")
         XCTAssertEqual(session.entries.count, 108)
         XCTAssertEqual(session.nextOffset, 108)
+        session.didFocusEntry("89")
+        XCTAssertNil(session.returnFocusID, "scrolling later must not reclaim focus")
     }
 
     @MainActor func testRefusalRestoresFocusBesideClosedFolder() async throws {
@@ -132,6 +134,16 @@ final class SessionTests: XCTestCase {
         await session.open([root, album])
         XCTAssertEqual(session.entries, [folder(1), folder(2)])
         XCTAssertEqual(session.returnFocusID, "2")
+    }
+
+    @MainActor func testRefusalSkipsDisabledRows() async throws {
+        let unavailable = TVItem(id: "track", title: "Song", kind: "Audio", folder: false, collection: nil)
+        let session = try await browsing { [self] parent, _ in
+            parent == root.id ? TVReply(entries: [folder(1), album, unavailable])
+                : TVReply(error: "Access denied", accessDenied: true)
+        }
+        await session.open([root, album])
+        XCTAssertEqual(session.returnFocusID, "1")
     }
 
     @MainActor func testBackWhenLastFolderDisappearsUsesPreviousRow() async throws {
