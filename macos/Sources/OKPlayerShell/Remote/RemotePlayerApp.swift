@@ -172,7 +172,6 @@ extension PlayerApp: RemotePlayer {
     }
 
     func play(_ request: PhonePlay, wanted: @escaping () -> Bool, failed: @escaping (String) -> Void) {
-        cancelPendingQueueRestore()
         switch request.media.source {
         case .jellyfin:
             guard let item = request.media.item else { failed(RemoteControl.openFailure); return }

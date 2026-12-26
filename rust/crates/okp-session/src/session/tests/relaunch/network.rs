@@ -1454,6 +1454,65 @@ fn a_quit_saves_the_waiting_queue_even_if_its_document_never_got_back_on_disk() 
     assert_eq!(saved_jellyfin_items(saved.root()), vec![ITEM_A.to_owned()]);
 }
 
+/// #1678: the queue waits for Jellyfin, and one of its files goes to the Trash. The document of
+/// a queue that this launch then gives up is the only thing the next one has.
+#[test]
+fn a_file_in_the_trash_does_not_come_back_with_a_queue_that_was_given_up() {
+    let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());
+    server.join().unwrap();
+    let root = saved.root().to_owned();
+    let [gone, stays] = ["gone.flac", "stays.flac"].map(|name| {
+        let path = root.join(name);
+        fs::write(&path, b"local").unwrap();
+        path
+    });
+    // The rows around the Jellyfin one, as a quit would have written them.
+    let mut queue = queue_resume::claim(&root)
+        .unwrap()
+        .unwrap()
+        .1
+        .read()
+        .unwrap()
+        .unwrap();
+    queue
+        .entries
+        .extend([&gone, &stays].map(|path| queue_resume::Entry::Local(path.clone())));
+    let _ = queue_resume::clear(&root);
+    queue_resume::save(&root, &queue).unwrap();
+    let document = fs::read(pending(&root)).unwrap();
+    for written in [true, false] {
+        for private_first in [false, true] {
+            fs::write(pending(&root), &document).unwrap();
+            let (session, _) = session_at(&root);
+            session.dispatch(&Command::RestoreQueue {});
+            assert!(wait_for(|| {
+                let state = lock(&session.shared.state);
+                !state.relaunch.reading() && state.relaunch.holding()
+            }));
+            assert!(wait_for(|| pending(&root).exists()));
+            if !written {
+                // As when the worker has not come to it yet.
+                fs::remove_file(pending(&root)).unwrap();
+            }
+            if private_first {
+                session.dispatch(&private(true));
+            }
+            trash(&session, MediaSource::local(&gone));
+            session.dispatch(&private(true));
+            assert!(wait_for(|| pending(&root).exists()));
+            session.dispatch(&Command::CloseForQuit {
+                queue_incomplete: false,
+            });
+            drop(session);
+            let kept = fs::read_to_string(pending(&root)).unwrap();
+            assert!(
+                kept.contains("stays.flac") && !kept.contains("gone.flac"),
+                "written: {written}, private first: {private_first}: {kept}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_discarded_queue_does_not_come_back_from_a_write_that_was_still_running() {
     let (saved, _, server) = SavedJellyfinQueue::new(Vec::new());

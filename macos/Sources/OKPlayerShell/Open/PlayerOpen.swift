@@ -40,14 +40,6 @@ extension PlayerApp {
         showOpenOutcome(openRouter.open(urls))
     }
 
-    /// For a play that is still being prepared, as one from a phone: the queue must not start
-    /// over it meanwhile.
-    func cancelPendingQueueRestore() {
-        guard queueRestorePending else { return }
-        queueRestorePending = false
-        _ = openRouter.session?.dispatch(.discardQueueResume)
-    }
-
     /// File > Open: several media, subtitle or playlist files.
     @objc func openFile() {
         var formats: OpenFormats?
@@ -193,8 +185,8 @@ extension PlayerApp {
             } else {
                 open([URL(fileURLWithPath: path)])
             }
-        } else if normalProfile, case .applied = lifecycle.dispatch(.restoreQueue) {
-            queueRestorePending = true
+        } else if normalProfile {
+            _ = lifecycle.dispatch(.restoreQueue)
         }
     }
 
