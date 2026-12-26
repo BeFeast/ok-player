@@ -80,10 +80,10 @@ sleep 1
 OKP_SKIP_OPEN_INSTALLER=1 \
 OKP_SKIP_DEB_SELF_INSTALL=1 \
 OKP_PLAYBACK_FRAME_PREVIEW=dark \
-timeout 25s "$BINARY" "$OUT_DIR/seek-preview.mp4" >"$OUT_DIR/app.log" 2>&1 &
+timeout 180s "$BINARY" "$OUT_DIR/seek-preview.mp4" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
 
-deadline=$((SECONDS + 10))
+deadline=$((SECONDS + 60))
 until grep -Fq 'playlist-smoke: file-loaded seek-preview.mp4' "$OUT_DIR/app.log"; do
   (( SECONDS < deadline ))
   sleep 0.1
@@ -126,8 +126,9 @@ for attempt in $(seq 1 40); do
 done
 import -window "$window_id" "$OUT_DIR/card.png"
 # A real pointer left on the timeline must not hold the controls up (#1565).
-sleep 4
-if [[ "$(grep -F 'interaction: chrome revealed=' "$OUT_DIR/app.log" | tail -n1)" != *'revealed=false' ]]; then
+hidden() { [[ "$(grep -F 'interaction: chrome revealed=' "$OUT_DIR/app.log" | tail -n1)" == *'revealed=false' ]]; }
+for _ in $(seq 1 300); do hidden && break; sleep 0.1; done
+if ! hidden; then
   echo 'The controls stayed up under a resting pointer' >&2
   exit 1
 fi

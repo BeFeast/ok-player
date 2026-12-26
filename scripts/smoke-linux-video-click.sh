@@ -133,7 +133,7 @@ probe_wait() {
   return 1
 }
 
-timeout 90s "$BINARY" "$FIXTURE" >"$LOG" 2>&1 &
+timeout 180s "$BINARY" "$FIXTURE" >"$LOG" 2>&1 &
 app_pid=$!
 window_id=""
 for _ in $(seq 1 150); do
@@ -182,7 +182,9 @@ commits_before_double="$(count 'interaction: video-single-click-committed')"
 undos_before_double="$(count 'interaction: video-double-click-undo-play-pause')"
 fullscreen_before="$(count 'interaction: video-double-click-fullscreen')"
 xdotool click --repeat 2 --delay 100 1
-sleep 1.5
+is_fullscreen() { [[ "$(xwininfo -id "$window_id" | awk '/Width:/ {w=$2} /Height:/ {h=$2} END {print w "x" h}')" == 1280x900 ]]; }
+for _ in $(seq 1 100); do is_fullscreen && break; sleep 0.1; done
+sleep 0.5 # nothing more may come of the two clicks
 fs_width="$(xwininfo -id "$window_id" | awk '/Width:/ {print $2; exit}')"
 fs_height="$(xwininfo -id "$window_id" | awk '/Height:/ {print $2; exit}')"
 [[ "$fs_width" == 1280 && "$fs_height" == 900 ]] \

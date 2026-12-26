@@ -48,6 +48,8 @@ done <<'CHECKS'
 smoke-linux-lyrics-session.sh|this never came: Synced: interaction: lyrics-active=2
 smoke-linux-lyrics-lookup.sh|this never came: echo-lookup.log: interaction: lyrics-view=
 smoke-linux-open-url-session.sh|this never came: missing: the player's window
+smoke-linux-media-info-session.sh|this never came: the film is loaded
+smoke-linux-screenshots-session.sh|this never came: the film is loaded
 CHECKS
 
 echo "The smoke checks wait for what they need, and an event that never comes fails them."
