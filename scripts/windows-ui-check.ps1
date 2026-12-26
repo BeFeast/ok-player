@@ -6341,7 +6341,11 @@ function Connect-SilentDrive {
   Assert (-not [Environment]::GetLogicalDrives().Contains('Q:\')) 'This machine has a drive Q.'
   Assert ([Drives]::Point('Q:', '\Device\Mup\10.255.255.1\films')) 'The drive cannot be made.'
 }
-function Start-OnSilentDisk([string]$Film = 'Q:\films\film.mkv') {
+function Get-SilentAnswer { # how many seconds Windows needs to say that the film is not there
+  $watch = [Diagnostics.Stopwatch]::StartNew(); [IO.File]::Exists('Q:\films\film.mkv') | Out-Null
+  $watch.Elapsed.TotalSeconds
+}
+function Start-OnSilentDisk([string]$Film = 'Q:\films\film.mkv', [switch]$Refuses) { # with Refuses the disk says no at once
   & $leave
   $script:Document = (Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1).FullName
   $script:Kept = Get-Content $Document -Raw
@@ -6349,6 +6353,7 @@ function Start-OnSilentDisk([string]$Film = 'Q:\films\film.mkv') {
   if ($Film) { $content.paths[$content.index] = $Film }
   $content | ConvertTo-Json -Depth 8 -Compress | Set-Content $Document -NoNewline
   if ($Film) { Assert ((Get-Content $Document -Raw).Contains(($Film | ConvertTo-Json))) 'The document has another film.' }
+  if ($Refuses) { foreach ($turn in 1..4) { if ((Get-SilentAnswer) -lt 1) { break } } }
   $script:Asked = [Diagnostics.Stopwatch]::StartNew()
   Start-Player
 }
@@ -6483,14 +6488,20 @@ Scenario 'silent-disk' {
     & $assertBack 'the start with the disk'
     Stop-Player
   }
-  # By now Windows knows that this network is away, and says so at once.
+  # Once Windows knows that this network is away, it says so at once, but only for some seconds. When it still does after the
+  # player has gone, it did so all the while. Otherwise the player may have waited, as in the step before: that says nothing.
   Step 'a queue whose disk is away is there again once the disk is back' {
-    Start-OnSilentDisk
-    Start-Sleep -Seconds 2
-    Stop-Player
-    $there = & $documents
-    $watch = [Diagnostics.Stopwatch]::StartNew(); [IO.File]::Exists('Q:\films\film.mkv') | Out-Null
-    Write-Line "  the answer takes $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) s; on disk: '$there'"
+    foreach ($turn in 1..3) {
+      Start-OnSilentDisk -Refuses
+      Start-Sleep -Seconds 2
+      Stop-Player
+      $there = & $documents
+      $answer = Get-SilentAnswer
+      Write-Line "  the answer takes $([Math]::Round($answer, 1)) s; on disk: '$there'"
+      if ($answer -lt 1) { break }
+      $Kept | Set-Content $Document -NoNewline
+    }
+    Assert ($answer -lt 1) 'The disk was silent, it did not say no.'
     Assert $there 'The document is gone.'
     $Kept | Set-Content $Document -NoNewline
     Start-Player
