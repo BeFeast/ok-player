@@ -913,12 +913,12 @@ pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
                 load_media_url(state, url);
             }
         }
-        Some(network_media::LoadFailureSource::Local(path)) => {
-            if !retry_row(state, &PlaylistItem::Local(path.clone())) {
-                load_media_path(state, path);
-            }
+        Some(network_media::LoadFailureSource::Local(path))
+            if !retry_row(state, &PlaylistItem::Local(path.clone())) =>
+        {
+            load_media_path(state, path);
         }
-        None => {}
+        _ => {}
     };
     if private {
         open_from_private(state, open);
