@@ -70,6 +70,11 @@ class Session(
     var path by mutableStateOf(emptyList<Item>()); private set
     var entries by mutableStateOf(emptyList<Item>()); private set
     var nextOffset by mutableStateOf<Int?>(null); private set
+    /** Whether the page on screen is what the server listed. */
+    private var loaded = false
+    /** Folders that the server refused under this policy. */
+    private var refused = emptySet<ClosedFolder>()
+    private var policy = 0
     var address by mutableStateOf("")
     var allowHttp by mutableStateOf(false)
 
@@ -177,6 +182,9 @@ class Session(
         path = emptyList()
         entries = emptyList()
         nextOffset = null
+        loaded = false
+        refused = emptySet()
+        policy += 1
     }
 
     private suspend fun signedIn(reply: Reply, remember: Boolean) {
@@ -219,27 +227,69 @@ class Session(
     }
 
     suspend fun open(destination: List<Item>, offset: Int = 0) {
-        val root = destination.firstOrNull() ?: return
+        load(destination, offset)
+    }
+
+    private class Page(val path: List<Item>, val entries: List<Item>, val next: Int?, val loaded: Boolean)
+
+    /** Returns whether nothing else was asked for in the meantime. */
+    private suspend fun load(destination: List<Item>, offset: Int): Boolean {
+        val root = destination.firstOrNull() ?: return false
         val parent = destination.last()
-        if (root !in libraries || !parent.folder) return
+        if (root !in libraries || !parent.folder) return false
+        val asked = policy
+        val previous = Page(path, entries, nextOffset, loaded)
         val current = begin("Loading ${parent.title}…")
         path = destination
         if (offset == 0) entries = emptyList()
         nextOffset = null
+        loaded = false
         val reply = send(
             action(
                 "children", "root" to root.id, "parent" to parent.id, "offset" to offset,
                 "music" to (root.collection?.lowercase() == "music"),
             ),
         )
-        if (!accept(reply, current)) return
+        val denied = reply.accessDenied && !reply.expired
+        if (denied && asked == policy) refused = refused + reply.closed + ClosedFolder(root.id, parent.id)
+        if (!accept(reply, current)) {
+            if (current != epoch) return false
+            return !denied || goBack(previous, reply.error)
+        }
         val page = reply.entries
         if (page == null) {
             error = "Jellyfin did not return the folder contents."
-            return
+            return true
         }
+        refused = refused - (page + parent).map { ClosedFolder(root.id, it.id) }.toSet()
         entries = (entries + page).distinctBy(Item::id)
         nextOffset = reply.nextOffset
+        loaded = true
+        return true
+    }
+
+    /**
+     * The server refused a folder. Only what the core has closed with it goes. The viewer is again
+     * where they chose it, and the library is asked for again when it is opened.
+     */
+    private suspend fun goBack(page: Page, message: String?): Boolean {
+        val root = page.path.firstOrNull()?.id
+        fun gone(item: Item) = root != null && ClosedFolder(root, item.id) in refused
+        val open = page.path.takeWhile { !gone(it) }
+        path = open
+        if (open.size == page.path.size && (page.loaded || open.isEmpty())) {
+            entries = page.entries.filter { !it.folder || !gone(it) }
+            nextOffset = page.next
+            loaded = page.loaded
+            return true
+        }
+        entries = emptyList()
+        nextOffset = null
+        if (open.isEmpty()) return true
+        if (!load(open, 0)) return false
+        // The page above can have an error of its own.
+        if (user != null && error == null) error = message
+        return true
     }
 
     private fun begin(message: String): Int {
@@ -258,8 +308,6 @@ class Session(
         if (reply.expired) {
             clearAccount()
             forget("Could not remove the expired connection.")
-        } else if (reply.accessDenied) {
-            clearLibrary()
         }
         error = message
         return false
@@ -304,7 +352,8 @@ class Session(
         request.copied = reply.copied
         if (reply.expired || reply.accessDenied) {
             closeVideo(request)
-            accept(reply, epoch)
+            // Only this video is closed to the account, not the list that it is in.
+            if (reply.expired) accept(reply, epoch) else error = reply.error
             return null
         }
         val url = if (reply.error == null) loopbackManifest(reply.stream) else null
