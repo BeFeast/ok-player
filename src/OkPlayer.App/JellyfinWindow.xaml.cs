@@ -213,7 +213,7 @@ public sealed partial class JellyfinWindow : Window
         }
         catch (JellyfinException e)
         {
-            _error = e.Message;
+            _error = _service.AwaitsServer ? null : e.Message; // the account says it itself, until the server answers
         }
         catch (Exception e)
         {

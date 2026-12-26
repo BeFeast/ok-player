@@ -10,7 +10,7 @@ public sealed partial class JellyfinService
     /// server does not describe the film.</returns>
     public async Task<FilmPage?> FilmPageAsync(JellyfinPlayback playback, CancellationToken cancel)
     {
-        if (!_ready || _session is not { } session || !session.Streams.Contains(playback.Stream)
+        if (!_ready || AwaitsServer || _session is not { } session || !session.Streams.Contains(playback.Stream)
             || playback.Video is not { Kind: "Movie" } film || isPrivate())
             return null;
 

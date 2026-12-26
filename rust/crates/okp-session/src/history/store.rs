@@ -1179,7 +1179,8 @@ fn write_atomically(
     result
 }
 
-pub(super) fn is_history_path_listable(path: &str) -> bool {
+#[cfg(test)]
+fn is_history_path_listable(path: &str) -> bool {
     media_is_there(path) == Some(true)
 }
 

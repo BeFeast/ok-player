@@ -105,6 +105,9 @@ is doing the merging.
 - **An operator acceptance block is honoured by the operator, not by a worker.**
   If an issue or a pull request says a packaged build must be verified by hand
   before merge, that verification happens before merge.
+- **A merge closes no issue.** Write `Refs #N` in the pull request and in commit messages, never
+  `Closes`, `Fixes` or `Resolves #N`: CI refuses them. An issue stays open until the one who needs
+  the fix has tried it in a build, and is closed by hand then.
 - **No unfinished-code markers reach `main`.** `todo!()`, `unimplemented!()`,
   and bare `TODO` / `FIXME` comments fail CI, in shipped source and in shipped
   configuration (workflows, manifests). A marker that names a tracking issue -

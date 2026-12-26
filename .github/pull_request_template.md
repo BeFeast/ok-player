@@ -1,6 +1,10 @@
 ## What this changes
 
-<!-- One paragraph, in terms of user-visible or operator-visible behaviour. -->
+<!--
+One paragraph, in terms of user-visible or operator-visible behaviour. Name the issue as
+"Refs #N". CI refuses the words that would close it: it stays open until the fix was tried
+in a build.
+-->
 
 ## How it was verified
 
