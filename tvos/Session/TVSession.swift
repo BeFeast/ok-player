@@ -59,6 +59,7 @@ final class TVSession {
     private(set) var path: [TVItem] = []
     private(set) var entries: [TVItem] = []
     private(set) var nextOffset: Int?
+    private(set) var returnFocusID: String?
     /// Whether `entries` are what the server listed for `path`.
     private var loaded = false
     /// What refusals have closed since the libraries were loaded, until it is listed again. The core

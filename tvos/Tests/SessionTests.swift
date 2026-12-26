@@ -93,6 +93,72 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(session.entries.isEmpty)
     }
 
+    private func folder(_ id: Int) -> TVItem {
+        TVItem(id: String(id), title: String(id), kind: "Folder", folder: true, collection: nil)
+    }
+
+    @MainActor private func browsing(_ children: @escaping (String, Int) -> TVReply) async throws -> TVSession {
+        let session = TVSession(store: MemoryStore(try TVGrant.enroll(fields))) { [self] request in
+            switch request["action"] as? String {
+            case "restore": return TVReply(user: "Ada")
+            case "visibility": return TVReply(libraries: [root])
+            default: return children(request["parent"] as? String ?? "", request["offset"] as? Int ?? 0)
+            }
+        }
+        await session.start()
+        return session
+    }
+
+    @MainActor func testBackRestoresFolderOnThirdPage() async throws {
+        let session = try await browsing { [self] parent, offset in
+            guard parent == root.id else { return TVReply(entries: []) }
+            return TVReply(entries: (offset..<(offset + 36)).map(folder), nextOffset: offset + 36)
+        }
+        await session.open([root], offset: 36)
+        await session.open([root], offset: 72)
+        await session.open([root, folder(89)])
+        XCTAssertNil(session.returnFocusID)
+        await session.open([root])
+        XCTAssertEqual(session.returnFocusID, "89")
+        XCTAssertEqual(session.entries.count, 108)
+        XCTAssertEqual(session.nextOffset, 108)
+    }
+
+    @MainActor func testRefusalRestoresFocusBesideClosedFolder() async throws {
+        let session = try await browsing { [self] parent, _ in
+            parent == root.id ? TVReply(entries: [folder(1), album, folder(2)])
+                : TVReply(error: "Access denied", accessDenied: true)
+        }
+        await session.open([root, album])
+        XCTAssertEqual(session.entries, [folder(1), folder(2)])
+        XCTAssertEqual(session.returnFocusID, "2")
+    }
+
+    @MainActor func testBackWhenLastFolderDisappearsUsesPreviousRow() async throws {
+        var rows = [folder(1), folder(2), album]
+        let session = try await browsing { [self] parent, _ in
+            TVReply(entries: parent == root.id ? rows : [])
+        }
+        await session.open([root, album])
+        rows.removeLast()
+        await session.open([root])
+        XCTAssertEqual(session.returnFocusID, "2")
+    }
+
+    @MainActor func testNestedFoldersRestoreTheirOwnRowsByID() async throws {
+        var rows = [folder(1), album]
+        let session = try await browsing { [self] parent, _ in
+            TVReply(entries: parent == root.id ? rows : [folder(2), folder(3)])
+        }
+        await session.open([root, album])
+        await session.open([root, album, folder(3)])
+        await session.open([root, album])
+        XCTAssertEqual(session.returnFocusID, "3")
+        rows.reverse()
+        await session.open([root])
+        XCTAssertEqual(session.returnFocusID, album.id)
+    }
+
     @MainActor func testARefusedFolderReturnsToTheOneAboveIt() async throws {
         let session = TVSession(store: MemoryStore(try TVGrant.enroll(fields))) { [self] request in
             switch request["action"] as? String {
