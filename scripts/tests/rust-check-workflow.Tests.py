@@ -114,7 +114,8 @@ class Steps(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts").mkdir()
-            shutil.copy(ROOT / "scripts/check-unfinished-work.py", root / "scripts")
+            for name in ("check-unfinished-work.py", "closing_words.py"):
+                shutil.copy(ROOT / "scripts" / name, root / "scripts")
             for name, body in stubs.items():
                 (root / "scripts" / name).write_text(body)
                 (root / "scripts" / name).chmod(0o755)
@@ -195,7 +196,8 @@ class Steps(unittest.TestCase):
                            ("Co-authored-by: Ada Lovelace <ada@example.org>", 0)):
             with tempfile.TemporaryDirectory() as directory:
                 (Path(directory) / "scripts").mkdir()
-                shutil.copy(ROOT / "scripts/check-commit-attribution.py", f"{directory}/scripts")
+                for name in ("check-commit-attribution.py", "closing_words.py"):
+                    shutil.copy(ROOT / "scripts" / name, f"{directory}/scripts")
                 commit = ("git -c user.name=T -c user.email=t@example.org -c commit.gpgsign=false"
                           " commit -q --allow-empty -m")
                 subprocess.run(["bash", "-e", "-c", f"git init -q; {commit} Start;"
