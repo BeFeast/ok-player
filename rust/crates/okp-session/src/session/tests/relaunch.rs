@@ -976,6 +976,53 @@ fn fail(session: &Session, engine: &FakeState) {
     assert!(wait_for(|| session.snapshot().status == Status::Ended));
 }
 
+/// How the queue before it was opened does not count, nor does an address or one row of several.
+#[test]
+fn retry_leaves_only_a_file_alone_that_was_opened_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let [film, other] =
+        [2, 3].map(|row| MediaSource::local(queue.entries[row].local_path().unwrap()));
+    let rows = |session: &Session| playlist(session).items.len();
+    let settled = |session: &Session| {
+        assert!(wait_for(|| !lock(&session.shared.state)
+            .playlist
+            .is_reading()));
+    };
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&open_one(&other));
+    assert!(wait_for(|| rows(&session) == 6));
+    session.dispatch(&open_title(&film));
+    fail(&session, &engine);
+    session.dispatch(&open_one(&film));
+    settled(&session);
+    assert_eq!(rows(&session), 1);
+
+    // Two rows were chosen. An open of one of them is another choice.
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::OpenSaved {
+            sources: vec![film.clone(), other],
+            index: 0,
+            youtube_titles: Vec::new(),
+        },
+    });
+    fail(&session, &engine);
+    session.dispatch(&open_one(&film));
+    assert!(wait_for(|| rows(&session) == 6));
+
+    // An address has no folder, and its open does more than play a row.
+    let clip = MediaSource {
+        kind: SourceKind::Url,
+        location: "https://example.org/clip.mp4".into(),
+        path_bytes: None,
+    };
+    let mut state = lock(&session.shared.state);
+    state.dispatch_player_with_resume(&*session.shared.engine, &open_one(&clip), false);
+    state.end_failed = true;
+    assert_eq!(state.playlist.list().len(), 1);
+    assert_eq!(state.retry_alone(&open_one(&clip)), None);
+}
+
 /// An episode was opened with its folder while the drive was away for a moment: neither could be
 /// read. Once the drive is back, Retry brings the folder too.
 #[test]
