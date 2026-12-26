@@ -364,7 +364,10 @@ fn a_restored_item_that_ends_at_once_leads_to_the_next_one() {
             Some(folder.files[2].as_path())
         );
         assert_eq!(run.playback().paused, !played);
-        assert!(!run.state.borrow().history.awaiting_play());
+        // Nobody has pressed Play, so what follows by itself waits for that too (#1660).
+        let state = run.state.borrow();
+        assert_eq!(state.history.awaiting_play(), !played);
+        assert_eq!(state.history.is_held(), !played);
     }
 }
 
@@ -3775,5 +3778,116 @@ fn only_play_that_starts_something_gives_up_a_film_whose_disk_is_silent() {
         press(&run.state);
         let looks = run.state.borrow().playlist.looks_for().is_some();
         assert_eq!(looks, !given_up, "{what}");
+    }
+}
+
+impl Run {
+    /// The engine plays on, or is paused where it is.
+    fn plays_on(&self, plays: bool) {
+        self.until("the engine says so", |run| run.playback().paused != plays);
+        let from = self.position();
+        if plays {
+            self.until("it moves", |run| run.position() > from + 0.1);
+        }
+    }
+}
+
+/// #1660: the queue of the last start comes back paused, and the viewer has paused nothing.
+#[test]
+fn next_from_a_restored_queue_plays_unless_the_viewer_has_paused() {
+    for viewer_pauses in [false, true] {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        run.until_loaded();
+        run.plays_on(false);
+        if viewer_pauses {
+            for plays in [true, false] {
+                toggle_play_pause(&run.state);
+                run.plays_on(plays);
+            }
+        }
+        assert!(navigate_playlist(&run.state, 1));
+        run.until_loaded();
+        assert_eq!(run.index(), Some(2));
+        run.plays_on(!viewer_pauses);
+        run.stop();
+    }
+}
+
+/// #1660: the song that waited in the player's own pause goes with the account.
+#[test]
+fn a_sign_out_ends_the_pause_of_the_player_and_not_that_of_the_viewer() {
+    for of_the_viewer in [false, true] {
+        let folder = Folder::new();
+        let run = folder.playing();
+        toggle_play_pause(&run.state);
+        run.plays_on(false);
+        {
+            let mut state = run.state.borrow_mut();
+            if of_the_viewer {
+                state.history.restored_item_loads();
+            } else {
+                state.history.holds_for_play();
+            }
+            // As far as the player knows, it is of the library.
+            state.current_file = None;
+            state.current_url = Some("okpjellyfin://fixture/Song.audio".to_owned());
+        }
+        crate::music_lane::retire_jellyfin(&run.state);
+        assert!(!has_loaded_media(&run.state));
+        assert!(navigate_playlist(&run.state, 1)); // the key asks for nothing but a queue
+        run.until_loaded();
+        run.plays_on(!of_the_viewer);
+        run.stop();
+    }
+}
+
+/// #1655: the song that took the place of a removed one has never played when History is cleared.
+#[test]
+fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
+    use crate::music_lane::{LaneReturn, drop_parked_file, start_lane, swap_lanes};
+
+    // Taken out of History by the viewer before that, it stays out, as ever.
+    for removed_before in [false, true] {
+        let folder = Folder::new();
+        let run = folder.start();
+        let songs = vec![folder.item(0), folder.item(1)];
+        let next = folder.item(1);
+        if removed_before {
+            run.state.borrow_mut().history.suppress_source(&next);
+        }
+        assert!(start_lane(&run.state, MediaLane::Music, songs, 0, 0.0));
+        run.until_loaded();
+        toggle_play_pause(&run.state);
+        run.plays_on(false);
+        let film = vec![folder.item(3)];
+        assert!(start_lane(&run.state, MediaLane::Video, film, 0, 0.0));
+        run.until_loaded();
+        drop_parked_file(&mut run.state.borrow_mut(), &folder.item(0));
+        clear_history_state(&mut run.state.borrow_mut()).unwrap();
+        assert_eq!(swap_lanes(&run.state), LaneReturn::Swapped);
+        // Until the engine has the pause, it still tells of the film, which plays.
+        let deadline = Instant::now() + LIMIT;
+        while !run.playback().paused {
+            assert!(
+                Instant::now() < deadline,
+                "the pause never reached the engine"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        run.until_loaded();
+        assert_eq!(
+            run.state.borrow().current_file,
+            Some(folder.files[1].clone())
+        );
+        run.plays_on(false);
+        assert!(run.state.borrow().history.is_source_suppressed(&next));
+        toggle_play_pause(&run.state);
+        run.plays_on(true);
+        run.poll();
+        let out = run.state.borrow().history.is_source_suppressed(&next);
+        assert_eq!(out, removed_before);
+        run.stop();
     }
 }

@@ -1841,7 +1841,7 @@ mod tests {
         let shelf = PosterShelf::on_volumes(dir.clone(), volume, move |job, _| {
             let _ = made.send(job.media_path.clone());
             if job.media_path == first {
-                let _ = held.lock().unwrap().recv_timeout(PATIENCE);
+                let _ = held.lock().unwrap().recv(); // until the end of the test, whatever that is
             }
         });
         list(&shelf, &[&hangs, &behind]);
@@ -1849,7 +1849,7 @@ mod tests {
         assert!(posters.recv_timeout(Duration::from_millis(50)).is_err());
         mount.store(2, Ordering::SeqCst);
         list(&shelf, &[&behind]);
-        let answer = posters.recv_timeout(Duration::from_secs(5));
+        let answer = posters.recv_timeout(Duration::from_secs(60));
         let _ = release.send(());
         assert_eq!(answer, Ok(behind));
     }

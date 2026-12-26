@@ -543,6 +543,12 @@ fn show_queue(
 
 /// Load `current` paused at `position`.
 fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, position: f64) -> bool {
+    // The viewer may have paused what was there before, or have every file open paused.
+    let viewer_paused = {
+        let state = state.borrow();
+        let mpv = state.mpv.as_ref();
+        mpv.is_some_and(|mpv| mpv.observed_playback_state().paused) && !state.history.is_held()
+    };
     // libmpv takes commands in order: the pause is in place before the file is.
     let paused = state
         .borrow()
@@ -574,8 +580,10 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
     state.lane_opening = false;
     // The load itself starts at the position.
     state.pending_resume = None;
-    if loaded {
+    if loaded && viewer_paused {
         state.history.restored_item_loads();
+    } else if loaded {
+        state.history.holds_for_play();
     }
     // Also after a refusal: its place is not lost, and Retry opens it there.
     state.queue_resume.restoring(current.clone(), position);
@@ -1064,6 +1072,11 @@ pub(crate) fn goes_on_without_copy(state: &Rc<RefCell<PlayerState>>, url: &str) 
 }
 
 fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool {
+    // It played before it broke off, and the viewer asks for it again.
+    let plays = chosen && {
+        let state = state.borrow();
+        !state.history.awaiting_play() && !state.history.is_held()
+    };
     if open_page_in_front(state, None, chosen) {
         return true;
     }
@@ -1096,7 +1109,9 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
         state.borrow_mut().queue_resume.keep_mark(&row, private);
         return true;
     }
-    load_restored(state, &row, place);
+    if load_restored(state, &row, place) && plays {
+        play_chosen_media(state);
+    }
     true
 }
 

@@ -590,7 +590,7 @@ impl SessionHistory {
             }
             return None;
         }
-        self.behind_refusal = None;
+        let behind = self.behind_refusal.take();
         if self.private_session {
             // It says nothing about what the viewer removed: that stays out after the session.
             self.store.suppress_private(&source);
@@ -599,11 +599,14 @@ impl SessionHistory {
         }
         let replaced = replaced.filter(|replaced| replaced.source == source);
         // The viewer clicked the row that waited. What they had chosen for it goes with it, until it
-        // has loaded and that is written down.
+        // has loaded and that is written down. So it does when an open of it was refused in between.
+        let behind = behind.filter(|behind| behind.source == source && !behind.passed_private);
         let choices = replaced
             .as_ref()
+            .map(|waited| waited.choices.clone())
+            .or_else(|| behind.map(|behind| behind.choices))
             .filter(|_| !self.private_session)
-            .map_or_else(Preferences::default, |waited| waited.choices.clone());
+            .unwrap_or_default();
         let reached = !self.private_session
             && match replaced {
                 // Not another entry: only one that is still on its way goes on being reached.
