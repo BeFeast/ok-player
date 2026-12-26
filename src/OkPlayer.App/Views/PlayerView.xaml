@@ -601,7 +601,8 @@
                                                             <Border HorizontalAlignment="Left" Background="{ThemeResource OkSeekFillBrush}" Width="{x:Bind ProgressFillWidth}" />
                                                         </Grid>
                                                         <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,7,9"
-                                                                CornerRadius="5" Padding="6,2" Background="#80000000">
+                                                                CornerRadius="5" Padding="6,2" Background="#80000000"
+                                                                Visibility="{x:Bind BadgeVisibility}">
                                                             <TextBlock Text="{x:Bind TimeLeft}" FontSize="10" FontWeight="SemiBold" Foreground="White" />
                                                         </Border>
                                                     </Grid>

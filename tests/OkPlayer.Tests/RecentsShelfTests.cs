@@ -59,4 +59,25 @@ public class RecentsShelfTests
     public void CardState_WithoutMeasuredDurationShowsNeitherChipNorProgress()
         => Assert.Equal((string.Empty, 0d), RecentsShelf.CardState(position: 12, duration: 0,
                                                                    finished: false, timeLeft: "1m left"));
+
+    // An empty chip is what takes the dark badge off the card.
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    public void CardState_WithALengthThatIsNoLengthShowsNeitherChipNorProgress(double duration)
+        => Assert.Equal((string.Empty, 0d), RecentsShelf.CardState(position: 12, duration, finished: false, timeLeft: "1m left"));
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(0d, false)]
+    [InlineData(-1d, false)]
+    [InlineData(double.NaN, false)]
+    [InlineData(double.PositiveInfinity, false)]
+    [InlineData(double.NegativeInfinity, false)]
+    [InlineData(0.04, true)]
+    [InlineData(600d, true)]
+    public void A_length_is_known_when_it_is_a_number_above_zero(double? duration, bool known)
+        => Assert.Equal(known, RecentsShelf.IsDurationKnown(duration));
 }

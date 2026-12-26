@@ -8,6 +8,10 @@ namespace OkPlayer.Core;
 /// Kept here, engine- and UI-agnostic, so the rules are unit-tested rather than buried in the view.</summary>
 public static class RecentsShelf
 {
+    /// <summary>Whether a length says something. A live stream has none, and a file that never got as far as playing has 0
+    /// in History. A card then shows no badge for its time.</summary>
+    public static bool IsDurationKnown(double? duration) => duration is { } seconds && double.IsFinite(seconds) && seconds > 0;
+
     /// <summary>End of the opening part that does not count as started: the first 5%, but at most a minute of
     /// sound and six minutes of anything else, so a long recording keeps its place (#1591). The same rule as
     /// <c>okp_core::recents_shelf::opening_end</c>. This shell also runs without the shared library, so it has
@@ -44,6 +48,6 @@ public static class RecentsShelf
     public static (string Chip, double Progress) CardState(double position, double duration, bool finished,
                                                            string timeLeft)
         => finished ? ("Finished", 0)
-         : duration <= 0 ? (string.Empty, 0)
+         : !IsDurationKnown(duration) ? (string.Empty, 0)
          : (timeLeft, Math.Clamp(position / duration, 0, 1));
 }
