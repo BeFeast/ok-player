@@ -3299,8 +3299,13 @@ fn what_was_chosen_for_a_waiting_page_outlives_an_open_that_was_refused() {
         speed: Some(1.25),
         ..Preferences::default()
     };
-    // Whether a private session was on when it was chosen, or is on at Retry.
-    for (chosen_in_private, retry_in_private) in [(false, false), (true, false), (false, true)] {
+    // Whether a private session was on when it was chosen, is on at Retry, or comes and goes between.
+    for (chosen_in_private, retry_in_private, passes) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let mut history = SessionHistory::with_store(HistoryStore::in_memory());
         let mut queue = Coalescer::new();
         let now = Instant::now();
@@ -3317,6 +3322,11 @@ fn what_was_chosen_for_a_waiting_page_outlives_an_open_that_was_refused() {
             private(&mut history, false);
         }
         history.open_dispatched(page.clone(), true, Explicit);
+        if passes {
+            // It chooses nothing, so what was chosen before it stays.
+            private(&mut history, true);
+            private(&mut history, false);
+        }
         history.open_dispatched(page.clone(), false, Explicit);
         if retry_in_private {
             private(&mut history, true);
