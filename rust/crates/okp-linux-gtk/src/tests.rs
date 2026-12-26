@@ -10163,6 +10163,7 @@ fn url_poster_waits_for_the_current_sources_first_presentable_frame() {
 /// #1655: a picture is a trace as well.
 #[test]
 fn a_page_that_waits_for_play_leaves_no_picture_before_it_plays() {
+    use okp_session::history::EngineReport;
     let root = tempfile::tempdir().unwrap();
     let posters = okp_session::url_poster::SessionUrlPosters::new(Some(root.path().join("p")));
     let state = Rc::new(RefCell::new(PlayerState {
