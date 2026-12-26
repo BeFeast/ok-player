@@ -1,4 +1,5 @@
 import AppKit
+import os
 import XCTest
 @testable import OKPlayerShell
 
@@ -48,8 +49,8 @@ final class SilentVolumePosterTests: XCTestCase {
         }, fingerprint: { path in
             if silentFile { wait(path) }
             return HistoryPosters.fingerprint(path)
-        }, volume: { path in
-            [usb, disk].first { path.hasPrefix($0 + "/") } ?? "/"
+        }, volumes: {
+            { path in [usb, disk].first { path.hasPrefix($0 + "/") } ?? "/" }
         }, patience: patience)
     }
 
@@ -99,7 +100,7 @@ final class SilentVolumePosterTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.05)
             lock.withLock { now -= 1 }
             return Self.picture()
-        }, volume: { $0.hasPrefix(disk) ? disk : "/" })
+        }, volumes: { { $0.hasPrefix(disk) ? disk : "/" } })
         let films = try (0..<4).flatMap { [try film("disk/\($0).mkv"), try film("home/\($0).mkv")] }
         await withTaskGroup(of: Int?.self) { group in
             for film in films {
@@ -124,7 +125,7 @@ final class SilentVolumePosterTests: XCTestCase {
             busy.fulfill()
             _ = release.wait(timeout: .now() + 20)
             return Self.picture()
-        }, volume: { $0.hasPrefix(disk) ? disk : "/" })
+        }, volumes: { { $0.hasPrefix(disk) ? disk : "/" } })
         func ask(_ films: [String]) -> [Task<Int?, Never>] {
             films.map { film in Task { await posters.image(path: film, duration: 0, privateSession: false)?.width } }
         }
@@ -191,13 +192,63 @@ final class SilentVolumePosterTests: XCTestCase {
         }
     }
 
+    /// A folder with thousands of videos leaves the library: what is mounted is read once.
+    func testManyPicturesAreForgottenWithOneLookAtWhatIsMounted() {
+        let looks = OSAllocatedUnfairLock(initialState: 0), forgotten = OSAllocatedUnfairLock(initialState: Set<String>())
+        let done = expectation(description: "each of them")
+        done.expectedFulfillmentCount = 500
+        let posters = HistoryPosters(fingerprint: { path in
+            forgotten.withLock { _ = $0.insert(path) }
+            done.fulfill()
+            return nil
+        }, volumes: {
+            looks.withLock { $0 += 1 }
+            return { $0.hasPrefix("/Volumes/A/") ? "/Volumes/A" : "/" }
+        })
+        let paths = (0..<500).map { "/\($0 % 2 == 0 ? "Volumes/A" : "Users/me")/\($0).mkv" }
+        posters.evict(paths: paths)
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(looks.withLock { $0 }, 1)
+        XCTAssertEqual(forgotten.withLock { $0 }, Set(paths))
+    }
+
+    /// Find File: the old disk says nothing, and the new place may be on another one (#1674).
+    func testThePanelOfFindFileDoesNotWaitForASilentDisk() {
+        let old = URL(fileURLWithPath: "/Volumes/Old/Shows/Season/a.mkv"), silent = DispatchSemaphore(value: 0)
+        var answers: [URL?] = []
+        let opened = expectation(description: "the panel opens")
+        ClosestFolder.find(for: old, patience: 0.2, exists: { _ in silent.wait(); return true }) {
+            XCTAssertTrue(Thread.isMainThread)
+            answers.append($0)
+            opened.fulfill()
+        }
+        wait(for: [opened], timeout: 10)
+        XCTAssertEqual(answers, [nil])
+        // It answers after all: the panel is open already.
+        silent.signal()
+        let late = expectation(description: "nothing more")
+        late.isInverted = true
+        wait(for: [late], timeout: 0.3)
+        XCTAssertEqual(answers, [nil])
+
+        let found = expectation(description: "the closest folder")
+        ClosestFolder.find(for: old, patience: 10, exists: { $0 == "/Volumes/Old" }) {
+            XCTAssertEqual($0?.path, "/Volumes/Old")
+            found.fulfill()
+        }
+        wait(for: [found], timeout: 5)
+    }
+
     /// A share in the viewer's own folder is no part of the internal disk (#1674).
     func testAVolumeIsOneOfItsOwnWhereverItIsMounted() {
         XCTAssertEqual(PosterDecodes.volume(of: "/dev/null"), "/dev", "mounted on every Mac")
         let mounts = ["/", "/System/Volumes/Data", "/Users/me/Films", "/System/Volumes/Data/Users/me/Shows", "/Volumes/USB"]
         for (path, root) in [("/Users/me/Movies/a.mkv", "/"), ("/Users/me/Films/a.mkv", "/Users/me/Films"),
                              ("/Users/me/Films and more/a.mkv", "/"), ("/Users/me/Shows/a.mkv", "/Users/me/Shows"),
-                             ("/Volumes/USB/a.mkv", "/Volumes/USB"), ("/Volumes/Away/a.mkv", "/Volumes/Away")] {
+                             ("/System/Volumes/Data/Users/me/Shows/a.mkv", "/System/Volumes/Data/Users/me/Shows"),
+                             ("/System/Volumes/Data/Users/me/b.mkv", "/"),
+                             ("/Volumes/USB/a.mkv", "/Volumes/USB"), ("/Volumes/usb/a.mkv", "/Volumes/usb"),
+                             ("/Volumes/Away/a.mkv", "/Volumes/Away")] {
             XCTAssertEqual(PosterDecodes.volume(of: path, mounts: mounts), root, path)
         }
     }

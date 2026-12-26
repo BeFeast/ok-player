@@ -2515,7 +2515,7 @@ fn a_clean_up_says_that_the_files_are_back_only_when_they_are() {
         })
     };
     let kept = HistoryActionResult::Failed {
-        message: "their disk is not connected or cannot be read; nothing was removed".to_owned(),
+        message: "it is not certain that these files are gone; nothing was removed".to_owned(),
     };
     assert_eq!(remove(&[&back]), HistoryActionResult::Unchanged {});
     for films in [&[&away][..], &[&failing], &[&back, &away]] {

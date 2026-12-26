@@ -463,7 +463,14 @@ impl Volumes {
 
     /// The place of the volume of `path`, by its names alone.
     fn of(&self, path: &Path) -> PathBuf {
-        if let Some(place) = self.mounted(path) {
+        // macOS finds a volume by its name in any spelling, and the table has one of them. What is
+        // not found there under `/Volumes` is a volume of its own all the same, mounted or not.
+        let unknown = |place: &Place| {
+            cfg!(target_os = "macos")
+                && place.path == Path::new("/")
+                && path.starts_with("/Volumes")
+        };
+        if let Some(place) = self.mounted(path).filter(|place| !unknown(place)) {
             let below = path.strip_prefix(&place.path).unwrap_or(Path::new(""));
             let share: PathBuf = below.components().take(place.names).collect();
             return if place.names == 0 {
@@ -751,6 +758,9 @@ mod tests {
             ),
             ("/home/nas/a.mkv", "/home/nas", 3),
             ("/Volumes/USB/a.mkv", "/Volumes/USB", 6),
+            // The same drive as History has it, and one that is not there.
+            ("/Volumes/usb/a.mkv", "/Volumes/usb", 1),
+            ("/Volumes/Away/a.mkv", "/Volumes/Away", 1),
         ] {
             let volume = volumes.volume(Path::new(path));
             assert_eq!(volume, (PathBuf::from(place), number), "{path}");
@@ -760,7 +770,7 @@ mod tests {
         let (hang, wait) = mpsc::channel::<()>();
         let wait = Mutex::new(wait);
         let look = move |path: &PathBuf| {
-            if path.starts_with("/Users/me/Films") {
+            if path.starts_with("/Users/me/Films") || path.starts_with("/Volumes/usb") {
                 let _ = lock(&wait).recv();
             }
         };
@@ -769,8 +779,12 @@ mod tests {
         questions.set_waker(Arc::new(move || {
             let _ = wake.send(());
         }));
-        let ask = ["/Users/me/Films/a.mkv", "/Users/me/Movies/b.mkv"]
-            .map(|path| (path.to_owned(), Some(PathBuf::from(path)), path.into()));
+        let ask = [
+            "/Users/me/Films/a.mkv",
+            "/Volumes/usb/a.mkv",
+            "/Users/me/Movies/b.mkv",
+        ]
+        .map(|path| (path.to_owned(), Some(PathBuf::from(path)), path.into()));
         questions.ask(ask);
         woken.recv_timeout(PATIENCE).expect("the internal disk");
         assert_eq!(

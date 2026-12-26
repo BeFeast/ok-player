@@ -1597,9 +1597,8 @@ impl SessionHistory {
                 };
                 if gone.is_empty() && in_doubt {
                     return HistoryActionResult::Failed {
-                        message:
-                            "their disk is not connected or cannot be read; nothing was removed"
-                                .to_owned(),
+                        message: "it is not certain that these files are gone; nothing was removed"
+                            .to_owned(),
                     };
                 }
                 self.collect(queue);
