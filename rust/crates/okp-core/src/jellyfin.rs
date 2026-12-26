@@ -63,9 +63,9 @@ pub use films::{
     film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
 };
 pub use focus::{focus, focus_portrait};
+use server::end_turn;
 use server::{Failure, Server};
-use server::{end_turn, turn_is_over};
-pub(crate) use server::{in_turn, turn_left};
+pub(crate) use server::{in_turn, turn_is_over, turn_left};
 pub use viewing::Places;
 
 /// What the viewer reads when the place in the open film is not kept any more.
@@ -407,8 +407,9 @@ pub struct Jellyfin {
 }
 
 /// A film goes on playing outside the hours of the account, and its place is reported every second.
-/// The server is asked as seldom as this whether the account is let in again.
-const ASK_FOR_HOURS: Duration = Duration::from_secs(30);
+/// The server is asked as seldom as this whether the account is let in again. A film whose server was
+/// away for less than a minute is still reported to it, so there are two questions in that time.
+const ASK_FOR_HOURS: Duration = Duration::from_secs(20);
 
 impl Jellyfin {
     /// The handle remains valid across logins for the lifetime of this client.

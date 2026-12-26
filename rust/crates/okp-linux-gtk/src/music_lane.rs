@@ -139,7 +139,7 @@ pub(crate) fn withdraw_songs(state: &Rc<RefCell<PlayerState>>) {
                 }
             }
         } else {
-            if row.is_none_or(|row| !crate::queue_resume::video_failed(&state.borrow(), &row)) {
+            if row.is_none_or(|row| !crate::queue_resume::failed_in_front(&state.borrow(), &row)) {
                 if let Some(mpv) = state.borrow().mpv.as_ref() {
                     let _ = mpv.stop();
                 }

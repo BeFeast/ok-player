@@ -3,6 +3,7 @@
 
 use super::super::album_places::RECORDS;
 use super::*;
+use okp_session::history::EngineReport;
 
 /// Another length than that of the songs: the engine tells a pause before it, so what it says once it
 /// has this file is no longer about the row before.
@@ -157,6 +158,62 @@ fn retry_goes_on_where_the_row_broke_off_and_as_public_as_it_was() {
             assert!(!crate::playlist_ops::names_nothing(&state.borrow()));
             assert!(!state.borrow().history.is_source_suppressed(&clip));
             assert_eq!(queue.rows().len(), 4);
+        }
+    });
+}
+
+/// The viewer moved in it a moment before that, and History has saved only an earlier place.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_knows_a_move_that_history_has_not_saved_yet() {
+    on_gtk_thread(|| {
+        let queue = Queue::of([REFUSED, SECOND, THIRD]);
+        let state = &queue.player.state;
+        queue.add_next(PlaylistItem::Url(queue.clip()));
+        assert!(crate::playlist_ops::navigate_playlist(state, 1));
+        queue.is_loaded(false);
+        for at in [30.0, 80.0] {
+            let report = EngineReport {
+                status: okp_core::player::PlaybackStatus::Playing,
+                time_pos: Some(at),
+                duration: Some(LENGTH),
+                ..EngineReport::default()
+            };
+            let mut state = state.borrow_mut();
+            let _ = state.history.refresh(report);
+            if at < 50.0 {
+                state.history.save_progress();
+            }
+        }
+        queue.breaks_off();
+        crate::playlist_ops::retry_failed_media(state);
+        let start = state.borrow().pending_resume;
+        assert_eq!(start.map(|start| start.target.seconds), Some(80.0));
+    });
+}
+
+/// A page that is no YouTube video, and yt-dlp is missing: the step to it fails at once.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_of_a_page_that_failed_at_once_keeps_up_next() {
+    on_gtk_thread(|| {
+        let page = "https://x.com/someone/status/1234567890";
+        for by in ["next", "a refusal"] {
+            let queue = Queue::of([REFUSED, SECOND, THIRD]);
+            let state = &queue.player.state;
+            queue.add_next(PlaylistItem::Url(page.to_owned()));
+            queue.without_yt_dlp();
+            if by == "next" {
+                assert!(!crate::playlist_ops::navigate_playlist(state, 1));
+            } else {
+                queue.refuse();
+            }
+            assert_eq!(queue.current().as_deref(), Some(page), "{by}");
+            let rows = queue.rows();
+            crate::playlist_ops::retry_failed_media(state);
+            assert_eq!(queue.player.lanes(), (MediaLane::Music, None), "{by}");
+            assert_eq!(queue.rows(), rows, "{by}");
+            assert_eq!(state.borrow().current_url.as_deref(), Some(page), "{by}");
         }
     });
 }

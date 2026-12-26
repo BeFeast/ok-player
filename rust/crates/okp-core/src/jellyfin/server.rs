@@ -32,7 +32,9 @@ pub(crate) fn in_turn<T>(limit: Duration, work: impl FnOnce() -> T) -> T {
     struct Restore(Option<Instant>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            TURN.set(self.0);
+            // What used up its time in a part of the turn would do it in the next part too.
+            let over = self.0.is_some() && turn_is_over();
+            TURN.set(if over { Some(Instant::now()) } else { self.0 });
         }
     }
     let outer = Restore(TURN.get());
@@ -48,7 +50,7 @@ pub(crate) fn turn_left() -> Option<Duration> {
 }
 
 /// Whether a turn has used up its time, or something in it has.
-pub(super) fn turn_is_over() -> bool {
+pub(crate) fn turn_is_over() -> bool {
     turn_left().is_some_and(|left| left.is_zero())
 }
 
@@ -165,7 +167,7 @@ pub(super) struct Server {
     /// Who signed in, when the server said it.
     pub(super) user: Option<Uuid>,
     /// How long a request for a list may take.
-    patience: Duration,
+    pub(super) patience: Duration,
     stopped: AtomicBool,
     visibility: RwLock<Arc<Visibility>>,
 }
@@ -898,13 +900,13 @@ mod tests {
         let silent = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", silent.local_addr().unwrap());
         let mut server = Server::new(&address).unwrap();
-        server.patience = Duration::from_millis(100);
+        server.patience = Duration::from_secs(1);
         let asked = || {
             silent.set_nonblocking(true).unwrap();
             std::iter::from_fn(|| silent.accept().ok()).count()
         };
         in_turn(Duration::from_secs(3600), || {
-            let list = server.get("/Items", &[]);
+            let list = in_turn(Duration::from_secs(3600), || server.get("/Items", &[]));
             assert!(matches!(list, Err(Failure::Unavailable)));
             assert_eq!(asked(), 1);
             assert!(matches!(server.account(), Err(Failure::Unavailable)));
@@ -922,7 +924,7 @@ mod tests {
         assert!(server.account().is_err());
         assert_eq!(asked(), 1);
         server.patience = Duration::from_secs(3600);
-        in_turn(Duration::from_millis(100), || {
+        in_turn(Duration::from_secs(1), || {
             assert!(server.get("/Items", &[]).is_err(), "the turn is short");
         });
         assert_eq!(asked(), 1);

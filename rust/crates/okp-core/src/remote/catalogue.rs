@@ -3,7 +3,7 @@
 use super::http::ApiError;
 use super::{PlayMedia, RemoteHost, YoutubeAccount};
 use crate::jellyfin::remote::{RemoteFailure, RemotePage};
-use crate::jellyfin::{Jellyfin, in_turn};
+use crate::jellyfin::{Jellyfin, in_turn, turn_is_over};
 use crate::youtube_access::WebCookie;
 use crate::youtube_browse::{
     BrowseError, BrowseIdentity, BrowsePage, FeedVideo, YoutubeBrowseClient, is_video_id,
@@ -218,6 +218,9 @@ impl RemoteCatalogue {
             "jellyfin" => {
                 let (shows, films) = in_turn(TURN, || {
                     let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
+                    if turn_is_over() {
+                        return Ok((shows, Ok(Vec::new()))); // and it says what is missing
+                    }
                     let films =
                         self.jellyfin(host, |client| match client.remote_search(query) {
                             Err(RemoteFailure::Refused(why) | RemoteFailure::Unavailable(why)) => {
@@ -344,14 +347,18 @@ impl RemoteCatalogue {
         work: impl FnOnce(&mut Jellyfin) -> Result<T, RemoteFailure>,
     ) -> Result<T, ApiError> {
         let client = host.jellyfin().ok_or_else(signed_out)?;
-        let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let result = match client.lock() {
-            Ok(mut client) => in_turn(TURN, || work(&mut client)),
-            Err(_) => return Err(unavailable("Jellyfin is unavailable.")),
-        };
-        // The lock is not fair. Give a waiting window the time to take it.
-        std::thread::sleep(Duration::from_millis(1));
-        drop(turn);
+        // The phone waits for the others too.
+        let result = in_turn(TURN, || {
+            let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = match client.lock() {
+                Ok(mut client) => work(&mut client),
+                Err(_) => return Err(unavailable("Jellyfin is unavailable.")),
+            };
+            // The lock is not fair. Give a waiting window the time to take it.
+            std::thread::sleep(Duration::from_millis(1));
+            drop(turn);
+            Ok(result)
+        })?;
         result.map_err(|failure| match failure {
             RemoteFailure::SignedOut => signed_out(),
             RemoteFailure::Unknown => stale(),

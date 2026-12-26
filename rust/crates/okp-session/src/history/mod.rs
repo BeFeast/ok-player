@@ -668,6 +668,11 @@ impl SessionHistory {
             current.held = opened.held;
             current.was_removed = opened.was_removed;
             current.passed_private |= opened.passed_private;
+            // The viewer can have opened the same file in public meanwhile, which took its mark away.
+            // The place it comes back to is still that of the session.
+            if opened.passed_private {
+                self.store.suppress_private(&current.source);
+            }
             if !self.private_session && !opened.choices.is_empty() {
                 current.choices = opened.choices.clone();
                 let applied = current.file_choices.get_or_insert_default();
@@ -732,8 +737,10 @@ impl SessionHistory {
                 }
                 return;
             }
-            // It is newer than what is carried to the load.
-            if !current.loaded && !current.choices.is_empty() {
+            // It is newer than what is carried to the load. What a private session chooses is not
+            // carried: `choices` has only what is the viewer's own in public.
+            let public = !current.passed_private && !self.private_session;
+            if public && !current.loaded && !current.choices.is_empty() {
                 current.choices.merge(choice.clone());
                 let applied = current.file_choices.get_or_insert_default();
                 applied.merge(choice.clone());

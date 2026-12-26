@@ -1665,6 +1665,31 @@ fn what_a_phone_asks_of_the_library_has_one_time_limit() {
     calls.join().unwrap();
 }
 
+/// Another request of the phone holds the client. The time of this one runs meanwhile.
+#[test]
+fn a_phone_waits_for_the_client_within_the_same_limit() {
+    let (client, calls) = library(&[], vec![root(1, "Films", "movies")], vec![]);
+    let (player, _) = Player::with_library(&client);
+    let shell = Arc::clone(&player.shell);
+    let (begins, begun) = std::sync::mpsc::channel();
+    let held = client.lock().unwrap();
+    let waits = std::thread::spawn(move || {
+        let catalogue = super::catalogue::RemoteCatalogue::new(YoutubeBrowseClient::default());
+        let since = std::time::Instant::now();
+        begins.send(()).unwrap();
+        let left = catalogue.jellyfin(&*shell, |_| Ok(crate::jellyfin::turn_left()));
+        left.ok().flatten().unwrap() + since.elapsed()
+    });
+    begun.recv().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    drop(held);
+    // What is left and what has passed are together the limit, wherever the time went.
+    let whole = waits.join().unwrap();
+    let limit = Duration::from_secs(16);
+    assert!(whole < limit + Duration::from_millis(500), "{whole:?}");
+    calls.join().unwrap();
+}
+
 /// Outside its hours the account gets the same answer for everything. That closes nothing.
 #[test]
 fn an_account_outside_its_hours_loses_nothing_by_a_search_of_the_phone() {

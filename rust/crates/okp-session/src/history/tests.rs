@@ -3110,6 +3110,65 @@ fn what_a_private_session_chose_for_a_waiting_row_is_told_to_nobody() {
     }
 }
 
+/// The row was clicked, and a private session comes and goes before it has loaded.
+#[test]
+fn what_a_private_session_chose_for_a_clicked_row_is_not_carried_to_the_next_open() {
+    use okp_core::history::HistoryOpenIntent::{Explicit, QueueAdvance};
+    let clip = PlaylistItem::Url("https://media.example/clip.mp4".to_owned());
+    let speed = |speed: f64| Preferences {
+        speed: Some(speed),
+        ..Preferences::default()
+    };
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    let mut queue = Coalescer::new();
+    let now = Instant::now();
+    history.open_dispatched(clip.clone(), true, QueueAdvance);
+    history.defer_restored_open();
+    history.record_choice(speed(1.25), now);
+    history.open_dispatched(clip.clone(), true, Explicit);
+    for enabled in [true, false] {
+        history.act(&HistoryAction::SetPrivate { enabled }, &mut queue);
+        history.record_choice(speed(1.75), now);
+    }
+    let applied = history.open_dispatched(clip.clone(), true, Explicit);
+    assert_eq!(applied, Some(speed(1.25)));
+    let loaded = waiting_report(true, PlaybackStatus::Playing);
+    history.observe(loaded, &mut queue, now);
+    let stored = history.store().playback_preferences_for_source(&clip);
+    assert_eq!(stored, Some(speed(1.25)));
+}
+
+/// A song of an album went on in a private session. After it the viewer opens the same file from
+/// History, and goes back to the album, where it is at the place of the session.
+#[test]
+fn a_place_reached_in_private_stays_private_when_the_same_file_was_open_in_public_meanwhile() {
+    use okp_core::history::HistoryOpenIntent::Explicit;
+    let book = PlaylistItem::Local("/media/book.flac".into());
+    for private in [false, true] {
+        let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+        let mut queue = Coalescer::new();
+        let now = Instant::now();
+        let loaded = || waiting_report(true, PlaybackStatus::Playing);
+        history.open_dispatched(book.clone(), true, Explicit);
+        history.observe(loaded(), &mut queue, now);
+        if private {
+            for enabled in [true, false] {
+                history.act(&HistoryAction::SetPrivate { enabled }, &mut queue);
+            }
+        }
+        let opened = history.opened_as().unwrap();
+        history.open_dispatched(book.clone(), true, Explicit);
+        history.observe(loaded(), &mut queue, now);
+        assert!(
+            !history.store().marks(&book).private,
+            "it is open in public"
+        );
+        history.open_dispatched(book.clone(), true, Explicit);
+        history.returned_as(&opened);
+        assert_eq!(history.store().marks(&book).private, private);
+    }
+}
+
 /// Something else is refused at once, so the engine still has what waits, in the player's own pause.
 #[test]
 fn what_waits_is_held_also_behind_a_refusal() {

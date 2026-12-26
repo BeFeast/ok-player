@@ -805,9 +805,14 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     let subtitles = open.subtitles().to_vec();
     {
         let mut state = state.borrow_mut();
+        // Of a page elsewhere only a step tells: a queue that did not open leaves the one before it.
+        let step_failed = !new_media
+            && !state.lane_opening
+            && state.source_generation != source_before
+            && crate::queue_resume::failed_in_front(&state, open.item());
         let outcome = if loaded {
             OpenOutcome::Opened
-        } else if crate::queue_resume::video_failed(&state, open.item()) {
+        } else if step_failed || crate::queue_resume::video_failed(&state, open.item()) {
             // Its card is in front, so it is the current row for Retry and the next start.
             OpenOutcome::Failed
         } else {
@@ -931,16 +936,18 @@ pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
 /// not that row, or is there alone: then it opens as anew, but a song of an album stays music.
 fn retry_row(state: &Rc<RefCell<PlayerState>>, failed: &PlaylistItem) -> bool {
     let (open, place) = {
-        let state = state.borrow();
+        let mut state = state.borrow_mut();
+        state.history.save_progress(); // the viewer can have moved since the last one
+        let state = &*state;
         let list = state.playlist.list();
         let music = state.lanes.active() == okp_core::media_lanes::MediaLane::Music;
         let keeps = list.len() > 1 || music && state.lanes.is_loaded();
-        let row = crate::queue_resume::current_row(&state, failed).filter(|_| keeps);
+        let row = crate::queue_resume::current_row(state, failed).filter(|_| keeps);
         let index = row.as_ref().and_then(|_| list.current_index());
         let place = row
             .filter(|_| !state.private_session && !state.opening_from_private)
             .map_or(0.0, |row| {
-                crate::queue_resume::place_in_history(&state, &row)
+                crate::queue_resume::place_in_history(state, &row)
             });
         (index.and_then(|index| state.playlist.jump(index)), place)
     };

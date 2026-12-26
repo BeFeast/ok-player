@@ -468,8 +468,12 @@ fn note_page_plays(state: &mut PlayerState) {
 
 /// Whether the card in front tells that the video `row` did not open.
 pub(crate) fn video_failed(state: &PlayerState, row: &PlaylistItem) -> bool {
+    is_video(row) && failed_in_front(state, row)
+}
+
+/// Whether the card in front tells that `row` did not open.
+pub(crate) fn failed_in_front(state: &PlayerState, row: &PlaylistItem) -> bool {
     state.media_load_state == network_media::MediaLoadState::Failed
-        && is_video(row)
         && current_history_source(state).is_some_and(|front| same_row(&front, row))
 }
 
