@@ -180,6 +180,31 @@ final class IntegrationProtocolTests: XCTestCase {
         XCTAssertFalse(FileRevealError.missingOnDisk.userMessage.contains("/Users/"))
     }
 
+    /// The window waits for the answer (#1668).
+    func testRevealInFinderDoesNotWaitForASilentDisk() async throws {
+        let answers = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var revealed = 0
+        let reveal = FileReveal(patience: 0.4, fileExists: { path in
+            if path.hasPrefix("/Volumes/silent/") { _ = answers.wait(timeout: .now() + 20) }
+            return true
+        }, revealURLs: { _ in revealed += 1 })
+        let begun = Date()
+        for _ in 0..<20 { XCTAssertEqual(reveal.reveal(path: "/Volumes/silent/film.mkv"), .failure(.silentDisk)) }
+        XCTAssertLessThan(Date().timeIntervalSince(begun), 5)
+        XCTAssertEqual(revealed, 0)
+        for path in ["/Volumes/other/film.mkv", "/Users/example/film.mkv"] {
+            XCTAssertEqual(reveal.reveal(path: path), .success(URL(fileURLWithPath: path)), "another disk answers")
+        }
+        XCTAssertEqual(revealed, 2)
+        revealed = 0
+        for _ in 0..<40 { answers.signal() }
+        for _ in 0..<200 where revealed == 0 {
+            _ = reveal.reveal(path: "/Volumes/silent/film.mkv")
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(revealed, 1, "it can be asked again once the disk has answered")
+    }
+
     func testMacIntegrationProbeInspectsUrlSchemesAndBrowserNativeHost() throws {
         let infoWithScheme: [String: Any] = [
             "CFBundleURLTypes": [

@@ -1,4 +1,5 @@
 import AppKit
+import os
 
 /// Fixed, path-free rejection reasons for revealing a media file in Finder.
 enum FileRevealError: Error, Equatable {
@@ -6,6 +7,7 @@ enum FileRevealError: Error, Equatable {
     case notLocalFile
     case invalidPath
     case missingOnDisk
+    case silentDisk
 
     var userMessage: String {
         switch self {
@@ -13,18 +15,24 @@ enum FileRevealError: Error, Equatable {
         case .notLocalFile: return "Only local files can be revealed in Finder"
         case .invalidPath: return "The current media path cannot be revealed"
         case .missingOnDisk: return "File no longer exists on disk"
+        case .silentDisk: return "The disk of this file does not answer"
         }
     }
 }
 
 /// Validates a local media path and reveals it in Finder via `NSWorkspace`.
 final class FileReveal {
-    private let fileExists: (String) -> Bool
+    private let fileExists: @Sendable (String) -> Bool
+    private let patience: TimeInterval
+    /// The volumes that a look is still out at.
+    private let looking = OSAllocatedUnfairLock(initialState: Set<String>())
     private let revealURLs: ([URL]) -> Void
     private(set) var revealedURLs: [URL] = []
 
-    init(fileExists: @escaping (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+    init(patience: TimeInterval = 0.5,
+         fileExists: @escaping @Sendable (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
          revealURLs: @escaping ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }) {
+        self.patience = patience
         self.fileExists = fileExists
         self.revealURLs = revealURLs
     }
@@ -47,12 +55,27 @@ final class FileReveal {
         guard !path.isEmpty, !path.contains("\0"), path.hasPrefix("/") else {
             return .failure(.invalidPath)
         }
-        guard fileExists(path) else {
-            return .failure(.missingOnDisk)
-        }
+        guard let exists = askDisk(path) else { return .failure(.silentDisk) }
+        guard exists else { return .failure(.missingOnDisk) }
         let url = URL(fileURLWithPath: path)
         revealedURLs.append(url)
         revealURLs([url])
         return .success(url)
+    }
+
+    /// The window waits for this, so a disk that does not answer gets only a moment. While it
+    /// is still silent, nothing more is asked of it.
+    private func askDisk(_ path: String) -> Bool? {
+        let volume = PosterDecodes.volume(of: path)
+        guard looking.withLock({ $0.insert(volume).inserted }) else { return nil }
+        let done = DispatchSemaphore(value: 0)
+        let answer = OSAllocatedUnfairLock(initialState: false)
+        DispatchQueue.global(qos: .userInitiated).async { [fileExists, looking] in
+            let exists = fileExists(path)
+            answer.withLock { $0 = exists }
+            looking.withLock { _ = $0.remove(volume) }
+            done.signal()
+        }
+        return done.wait(timeout: .now() + patience) == .success ? answer.withLock { $0 } : nil
     }
 }

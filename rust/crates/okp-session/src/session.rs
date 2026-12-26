@@ -3437,8 +3437,8 @@ impl State {
         if lyrics_polled || lyrics_observed {
             self.queue.push_once(Event::LyricsChanged {});
         }
-        let missing_changed = self.history.take_missing_changed();
-        if self.karaoke_badges.take_changed() || missing_changed {
+        let missing_changed = self.history.take_missing_changed(now);
+        if self.karaoke_badges.take_changed(now) || missing_changed {
             self.queue.push_once(Event::History {
                 event: crate::protocol::HistoryEvent::Changed {},
             });
@@ -3603,6 +3603,8 @@ impl State {
             held,
             wait,
             self.history.next_save(),
+            self.history.next_missing_report(),
+            self.karaoke_badges.next_report(),
             self.dialogue.deadline(),
             match self.guest_start {
                 Some(GuestStart::Checking(at) | GuestStart::Releasing(at)) => Some(at),

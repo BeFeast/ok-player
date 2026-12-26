@@ -95,9 +95,17 @@ public sealed class JellyfinQueueTests : IDisposable
     {
         string film = await PlayedAsync();
         _titles.ChooseOpening(); // nothing opens yet
+        var play = _app.Core["play"];
+        using var clicked = new ManualResetEventSlim(); // else the server can have answered before the click
+        _app.Core["play"] = request =>
+        {
+            clicked.Wait(TimeSpan.FromSeconds(30));
+            return play(request);
+        };
         var opening = ReopenAsync(film);
         if (chosen)
             _titles.ChooseOpening();
+        clicked.Set();
         var answer = await opening;
         Assert.NotNull(answer.Playback);
         Assert.Equal(chosen, answer.Chosen);

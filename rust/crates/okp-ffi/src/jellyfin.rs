@@ -1,6 +1,6 @@
 //! The shell serializes requests for each client on a background queue.
 
-use okp_core::jellyfin::{Jellyfin, ReportCancellation, mpv_stream};
+use okp_core::jellyfin::{Jellyfin, Places, ReportCancellation, mpv_stream};
 use okp_core::seek_preview::{PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
@@ -12,6 +12,7 @@ const FRAME_BYTES: usize = PREVIEW_THUMB_WIDTH * PREVIEW_THUMB_HEIGHT * 4;
 pub struct OkpJellyfin {
     pub(crate) client: Arc<Mutex<Jellyfin>>,
     reports: ReportCancellation,
+    places: Places,
 }
 
 /// Create an independent, in-memory Jellyfin catalogue session.
@@ -20,6 +21,7 @@ pub extern "C" fn okp_jellyfin_new() -> *mut OkpJellyfin {
     let client = Jellyfin::default();
     Box::into_raw(Box::new(OkpJellyfin {
         reports: client.report_cancellation(),
+        places: client.places(),
         client: Arc::new(Mutex::new(client)),
     }))
 }
@@ -69,7 +71,7 @@ pub unsafe extern "C" fn okp_jellyfin_song_withdrawn(location: *const c_char) ->
 ///
 /// # Safety
 /// `client` must be null or a live handle. Serialize requests for each client.
-/// Only `okp_jellyfin_cancel_reports` may overlap this call.
+/// Only `okp_jellyfin_cancel_reports` and `okp_jellyfin_ahead` may overlap this call.
 /// `request_json` must be null or a valid nul-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn okp_jellyfin_request(
@@ -88,6 +90,38 @@ pub unsafe extern "C" fn okp_jellyfin_request(
     };
     let response = session.request(request);
     CString::new(response.to_string()).map_or(ptr::null_mut(), CString::into_raw)
+}
+
+/// Pass every request here first, one after another in the order they are made, then send it to
+/// `okp_jellyfin_request` in the same order. The place in a film is written here, so that it does
+/// not wait for a server that another request asks. This waits for the disk: call it on a worker.
+///
+/// Null: send the request unchanged. A reply without `ask` is the final one, and the request is
+/// not sent. With `ask`, add that number to the request as `ask` and send it: the reply to that
+/// one counts. A shell that never calls this keeps sending every request as it is.
+/// Release a non-null JSON reply with `okp_string_free`. Never log the request or the reply.
+///
+/// # Safety
+/// `client` must be null or a live handle. Serialize these calls for each client. They may
+/// overlap `okp_jellyfin_request`. `request_json` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_ahead(
+    client: *const OkpJellyfin,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    if request_json.is_null() {
+        return ptr::null_mut();
+    }
+    let request = unsafe { CStr::from_ptr(request_json) }.to_bytes();
+    client
+        .places
+        .ahead(request)
+        .map_or(ptr::null_mut(), |reply| {
+            CString::new(reply.to_string()).map_or(ptr::null_mut(), CString::into_raw)
+        })
 }
 
 /// Pass -1 to list external SRT tracks for an open Direct Play location.
@@ -359,6 +393,34 @@ mod tests {
                 let cancelled = rx.recv_timeout(std::time::Duration::from_secs(3));
                 drop(worker);
                 cancelled.unwrap();
+            });
+            okp_jellyfin_free(handle);
+        }
+    }
+
+    #[test]
+    fn a_place_does_not_need_the_worker_lock() {
+        let handle = okp_jellyfin_new();
+        unsafe {
+            assert!(okp_jellyfin_ahead(ptr::null(), c"{}".as_ptr()).is_null());
+            assert!(okp_jellyfin_ahead(handle, ptr::null()).is_null());
+            assert!(okp_jellyfin_ahead(handle, cr#"{"action":"recent"}"#.as_ptr()).is_null());
+            let client = &*handle;
+            std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let worker = client.client.lock().unwrap();
+                scope.spawn(move || {
+                    let sample = cr#"{"action":"observe","stream":"okpjellyfin://film",
+                        "position":4.0,"duration":7200.0,"playing":true,"stopped":false,
+                        "finished":false}"#;
+                    let reply = okp_jellyfin_ahead(client, sample.as_ptr());
+                    let text = CStr::from_ptr(reply).to_str().unwrap().to_owned();
+                    crate::okp_string_free(reply);
+                    tx.send(text).unwrap();
+                });
+                let reply = rx.recv_timeout(std::time::Duration::from_secs(3));
+                drop(worker);
+                assert_eq!(reply.unwrap(), r#"{"ask":1}"#);
             });
             okp_jellyfin_free(handle);
         }

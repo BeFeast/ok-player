@@ -54,6 +54,14 @@ internal static class JellyfinRequests
             ["playing"] = playing, ["stopped"] = stopped, ["finished"] = finished,
         }.ToJsonString();
 
+    /// <summary>The same request with the number the core gave it.</summary>
+    public static string Numbered(string request, ulong ask)
+    {
+        JsonObject numbered = JsonNode.Parse(request)!.AsObject();
+        numbered["ask"] = ask;
+        return numbered.ToJsonString();
+    }
+
     // ---- events of a film, for JellyfinClient.FilmEvent ----
 
     /// <summary>The film begins anew: the viewer opened it, or its turn in the queue came.</summary>

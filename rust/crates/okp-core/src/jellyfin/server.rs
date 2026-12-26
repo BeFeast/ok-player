@@ -249,7 +249,7 @@ impl Server {
         local.lan.prefer(route.ip);
         const PATH: &str = "/System/Info/Public";
         let response = local
-            .agent
+            .agent()
             .get(format!("{}{PATH}", local.base))
             .config()
             .timeout_global(Some(Duration::from_millis(1500)))
@@ -261,6 +261,12 @@ impl Server {
             .and_then(|body| serde_json::from_slice(&body).ok())
             .is_some_and(|public| route.accepts(&public));
         if verified { local } else { self }
+    }
+
+    /// Every question to a server goes through here.
+    fn agent(&self) -> &ureq::Agent {
+        super::viewing::assert_free();
+        &self.agent
     }
 
     pub(super) fn origin(&self) -> &str {
@@ -298,7 +304,7 @@ impl Server {
 
     pub(super) fn public_info(&self) -> Result<Value, Failure> {
         const PATH: &str = "/System/Info/Public";
-        let response = self.agent.get(format!("{}{PATH}", self.base)).call();
+        let response = self.agent().get(format!("{}{PATH}", self.base)).call();
         let bytes = Self::read_bounded(PATH, response, 64 * 1024).map_err(|error| match error {
             // This probe sent no credential. A gateway's 401 cannot
             // establish revocation of the stored session.
@@ -389,7 +395,7 @@ impl Server {
         params: &[(&str, &str)],
     ) -> Result<Vec<u8>, Failure> {
         let reply = self
-            .agent
+            .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone())
             .query_pairs(params.iter().copied());
@@ -402,7 +408,7 @@ impl Server {
 
     pub(super) fn post(&self, path: &str, payload: Option<Value>) -> Result<Value, Failure> {
         let request = self
-            .agent
+            .agent()
             .post(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone());
         let response = if let Some(payload) = payload {
@@ -433,7 +439,7 @@ impl Server {
             ("380", "570")
         };
         let response = self
-            .agent
+            .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone())
             .query("format", "Jpg")
@@ -476,7 +482,7 @@ impl Server {
             return Err(Failure::Expired);
         }
         let response = self
-            .agent
+            .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone())
             .query_pairs(params.iter().copied())
@@ -499,7 +505,7 @@ impl Server {
         }
         let path = format!("/Items/{}/Download", item.simple());
         let request = self
-            .agent
+            .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone())
             .header("Accept-Encoding", "identity")
@@ -530,7 +536,7 @@ impl Server {
         }
         let path = format!("/Audio/{}/stream.aac", item.simple());
         let response = self
-            .agent
+            .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone())
             .header("Accept-Encoding", "identity")
@@ -609,7 +615,7 @@ impl Server {
                 // Scope cancellation to this player even when a new session
                 // on the same device has already started.
                 let _ = owner
-                    .agent
+                    .agent()
                     .delete(format!("{}/Videos/ActiveEncodings", owner.base))
                     .header("Authorization", owner.auth.clone())
                     .query("deviceId", device.to_string())
@@ -629,7 +635,7 @@ impl Server {
             return Err(Failure::Expired);
         }
         let mut get = self
-            .agent
+            .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone())
             .header("Accept-Encoding", "identity");
@@ -697,7 +703,7 @@ impl Server {
             MediaRoute::Music => format!("/Audio/{}/stream", item.simple()),
         };
         let mut request = self
-            .agent
+            .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone())
             .header("Accept-Encoding", "identity")

@@ -49,6 +49,85 @@ def alive(pid):
         return False
 
 
+TESTS = """import XCTest
+
+private final class Stub: NSWindow {
+    override func makeKeyAndOrderFront(_ sender: Any?) {}
+}
+
+final class PlainTests: XCTestCase {
+    func testNothing() {}
+}
+
+final class WindowTests: XCTestCase {
+    private func show() { window.orderFront(nil) }
+    private func open() { show() }
+    func testItself() { window.makeKeyAndOrderFront(nil) }
+    func testThroughOthers() throws { open() }
+    func testNoWindow() { shown() }
+}
+
+extension PlainTests {
+    func testInAnExtension() { controller.showWindow(nil) }
+}
+"""
+BEFORE_EACH = """final class EachTests: XCTestCase {
+    override func setUpWithError() throws { window.orderFront(nil) }
+    func testAnything() {}
+}
+"""
+
+
+class WindowsTest(unittest.TestCase):
+    """What `swift test` would show is told before it starts. Nothing here starts a test."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix='okp-guarded-windows-')
+        self.addCleanup(folder.cleanup)
+        self.package = Path(folder.name)
+        tests = self.package / 'Tests' / 'ShellTests'
+        tests.mkdir(parents=True)
+        (tests / 'A.swift').write_text(TESTS)
+        (tests / 'B.swift').write_text(BEFORE_EACH)
+        # A `swift` that only says that it was started.
+        self.swift = self.package / 'swift'
+        self.swift.write_text('#!/bin/sh\necho started\n')
+        self.swift.chmod(0o755)
+
+    def guard(self, *arguments, options=()):
+        run = subprocess.run([sys.executable, '-I', str(GUARD), '--start-free', '0', '--stop-free', '0', *options, '--',
+                              str(self.swift), 'test', '--package-path', str(self.package), *arguments],
+                             capture_output=True, text=True, timeout=30)
+        return run.returncode, 'started' in run.stdout, run.stderr
+
+    def test_every_test_that_shows_a_window_is_named(self):
+        code, started, message = self.guard()
+        self.assertEqual((code, started), (96, False))
+        for test in ('WindowTests/testItself', 'WindowTests/testThroughOthers', 'PlainTests/testInAnExtension',
+                     'EachTests/testAnything'):
+            self.assertIn('ShellTests.' + test, message)
+        self.assertIn(' 4 of the tests', message)
+
+    def test_a_filter_that_takes_one_of_them_is_refused(self):
+        for chosen in (['--filter', 'WindowTests'], ['--filter=PlainTests/testIn'], ['--skip', 'WindowTests'],
+                       ['--filter', 'testNothing', '--filter', 'EachTests']):
+            with self.subTest(chosen):
+                self.assertEqual(self.guard(*chosen)[:2], (96, False))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'the guard is for macOS')
+    def test_the_others_run(self):
+        for chosen in (['--filter', 'testNoWindow'], ['--filter', r'ShellTests\.PlainTests/testNothing'],
+                       ['--filter', 'PlainTests', '--skip', 'testInAnExtension'],
+                       ['--skip', 'WindowTests/test(Itself|Through)', '--skip=EachTests', '--skip', 'Extension']):
+            with self.subTest(chosen):
+                code, started, message = self.guard(*chosen)
+                self.assertEqual((code, started), (0, True), message)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'the guard is for macOS')
+    def test_windows_can_be_allowed(self):
+        self.assertEqual(self.guard(options=['--windows'])[:2], (0, True))
+
+
 @unittest.skipUnless(sys.platform == 'darwin', 'the guard is for macOS')
 class GuardedTest(unittest.TestCase):
     @classmethod

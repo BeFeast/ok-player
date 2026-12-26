@@ -123,13 +123,16 @@ tests as stages of `scripts/macos-unit-tests.sh`.
 On a Mac that somebody works on, run tests only through `scripts/guarded-test.py`:
 
 ```sh
-scripts/guarded-test.py --seconds 300 -- swift test --package-path macos
+scripts/guarded-test.py --seconds 300 -- swift test --package-path macos --filter SessionProtocolTests
 scripts/guarded-test.py --seconds 900 -- scripts/macos-unit-tests.sh session
 ```
 
 It ends a test with every program that came from it when the test takes too long, uses more than
 2 GB of memory (`--memory-mb`; compilers do not count) or leaves less than 12 GiB on the disk, and
-does not start below 20 GiB. The hosted workflow does not use it.
+does not start below 20 GiB. It also refuses a `swift test` whose tests show a window, a transparent
+one included: it names them, to leave out with `--skip` or to allow with `--windows`. It reads that
+from `macos/Tests` and does not look into a script that starts tests. The hosted workflow does not
+use it.
 
 The Swift package (`Package.swift`, no Xcode project) has three targets:
 
