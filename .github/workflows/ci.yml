@@ -96,6 +96,23 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --keep-going --manifest-path rust/Cargo.toml -p okp-core -p okp-ffi --all-targets -- -D warnings
 
+  rust-tests-windows:
+    name: Tests of the Rust core on Windows (${{ matrix.package }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [okp-core, okp-ffi]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+
+      # The Windows player ships this core, and the required check runs its tests on Linux alone.
+      - name: Test
+        run: cargo test --locked --no-fail-fast --manifest-path rust/Cargo.toml -p ${{ matrix.package }}
+
   powershell-lint:
     name: PowerShell lint (bootstrap + repo scripts)
     runs-on: ubuntu-latest # pwsh is preinstalled; the scripts are parsed/analyzed, not executed
