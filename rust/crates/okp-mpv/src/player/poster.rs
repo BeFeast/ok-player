@@ -113,7 +113,13 @@ pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
 /// could not be read now. A file on a network volume is read sparingly.
 pub fn sample_history_poster(path: &str, duration: f64) -> PosterSample {
     match LocalPoster::discover(path) {
-        Some(source) => sample(&source, path, duration, NETWORK_BYTES, PATIENCE),
+        Some(source) => sample(
+            &source,
+            path,
+            duration,
+            (NETWORK_BYTES, PATIENCE),
+            create_headless_decoder,
+        ),
         None => PosterSample::Unanswered,
     }
 }
@@ -122,8 +128,8 @@ fn sample(
     source: &LocalPoster,
     path: &str,
     duration: f64,
-    most: u64,
-    patience: Duration,
+    (most, patience): (u64, Duration),
+    decoder: fn(bool) -> Option<Mpv>,
 ) -> PosterSample {
     if let Some(cover) = source.artwork() {
         return PosterSample::Picture(cover);
@@ -141,17 +147,21 @@ fn sample(
         let Some(frugal) = Frugal::new(file, most, deadline) else {
             return PosterSample::Unanswered;
         };
-        let frame = create_headless_decoder(true).and_then(|mut decoder| {
-            frugal.serve(&decoder)?;
-            sample_frame(&mut decoder, frugal::LOCATION, duration, deadline)
-        });
+        // Without a decoder nothing is known of the film.
+        let Some(mut decoder) = decoder(true).filter(|it| frugal.serve(it).is_some()) else {
+            return PosterSample::Unanswered;
+        };
+        let frame = sample_frame(&mut decoder, frugal::LOCATION, duration, deadline);
+        drop(decoder);
         (frame, frugal.has_refused())
     } else {
         // fd:// borrows the verified file. Keep it open until the decoder is
         // destroyed so a replacement at the original path cannot redirect mpv.
         let location = decoder_source(&file, path);
-        let frame = create_headless_decoder(false)
-            .and_then(|mut decoder| sample_frame(&mut decoder, &location, duration, deadline));
+        let Some(mut decoder) = decoder(false) else {
+            return PosterSample::Unanswered;
+        };
+        let frame = sample_frame(&mut decoder, &location, duration, deadline);
         (frame, false)
     };
     match frame {
@@ -469,6 +479,35 @@ mod tests {
         assert!(read > 0 && read < size / 8, "{read} of {size} bytes");
     }
 
+    fn attempt(
+        source: &LocalPoster,
+        path: &str,
+        duration: f64,
+        most: u64,
+        patience: Duration,
+    ) -> PosterSample {
+        sample(
+            source,
+            path,
+            duration,
+            (most, patience),
+            create_headless_decoder,
+        )
+    }
+
+    #[test]
+    fn a_decoder_that_did_not_start_says_nothing_about_the_film() {
+        let root = unique_temp_dir("okp-network-no-decoder");
+        let clip = long_clip(root.path());
+        for network in [true, false] {
+            let source = LocalPoster::discover_on(&clip, |_| network).unwrap();
+            assert_eq!(
+                sample(&source, &clip, 40.0, (NETWORK_BYTES, PATIENCE), |_| None),
+                PosterSample::Unanswered
+            );
+        }
+    }
+
     fn soon() -> Instant {
         Instant::now() + PATIENCE
     }
@@ -480,16 +519,16 @@ mod tests {
         let local = LocalPoster::discover(&clip).unwrap();
         // Nothing may be read, which only a file on a network volume notices.
         assert!(matches!(
-            sample(&local, &clip, 40.0, 0, PATIENCE),
+            attempt(&local, &clip, 40.0, 0, PATIENCE),
             PosterSample::Picture(_)
         ));
         let network = on_network(&clip);
         assert_eq!(
-            sample(&network, &clip, 40.0, 0, PATIENCE),
+            attempt(&network, &clip, 40.0, 0, PATIENCE),
             PosterSample::Unanswered
         );
         assert!(matches!(
-            sample(&network, &clip, 40.0, NETWORK_BYTES, PATIENCE),
+            attempt(&network, &clip, 40.0, NETWORK_BYTES, PATIENCE),
             PosterSample::Picture(_)
         ));
     }
@@ -507,7 +546,7 @@ mod tests {
         assert!(limited.has_refused());
         assert_eq!(limited.bytes(), 100_000);
         assert_eq!(
-            sample(&source, &clip, 40.0, NETWORK_BYTES, Duration::ZERO),
+            attempt(&source, &clip, 40.0, NETWORK_BYTES, Duration::ZERO),
             PosterSample::Unanswered
         );
         let late = Frugal::new(source.open_video().unwrap(), NETWORK_BYTES, Instant::now());
@@ -531,7 +570,7 @@ mod tests {
         for network in [true, false] {
             let source = LocalPoster::discover_on(broken, |_| network).unwrap();
             assert_eq!(
-                sample(&source, broken, 0.0, NETWORK_BYTES, PATIENCE),
+                attempt(&source, broken, 0.0, NETWORK_BYTES, PATIENCE),
                 PosterSample::Nothing,
                 "on a network volume: {network}"
             );
@@ -539,7 +578,7 @@ mod tests {
         let gone = on_network(broken);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(
-            sample(&gone, broken, 0.0, NETWORK_BYTES, PATIENCE),
+            attempt(&gone, broken, 0.0, NETWORK_BYTES, PATIENCE),
             PosterSample::Unanswered
         );
         assert_eq!(sample_history_poster(broken, 0.0), PosterSample::Unanswered);
