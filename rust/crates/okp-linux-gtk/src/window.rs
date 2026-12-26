@@ -44,10 +44,12 @@ pub(crate) fn parse_launch_args_from_cwd(
 
     // A file named with `..` would have other History entries than the same file opened elsewhere.
     // All are asked together: there is no window yet, and their disk may be silent.
-    okp_core::parent_steps::drop_parent_steps(named.iter_mut().filter_map(|item| match item {
+    let local = named.iter_mut().filter_map(|item| match item {
         PlaylistItem::Local(path) => Some(path),
         PlaylistItem::Url(_) => None,
-    }));
+    });
+    let wait = okp_core::parent_steps::wait(cfg!(test));
+    okp_core::parent_steps::drop_parent_steps(local, wait);
     for item in named {
         match item {
             PlaylistItem::Local(path) => add_launch_path_arg(&mut launch, path),

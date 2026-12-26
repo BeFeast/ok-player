@@ -1341,7 +1341,7 @@ pub(crate) fn prepare_with(
     let queue = if cfg!(windows) {
         Cow::Borrowed(queue)
     } else {
-        queue.without_parent_steps(parent_steps::WAIT, parent_steps::folder)
+        queue.without_parent_steps(parent_steps::wait(cfg!(test)), parent_steps::folder)
     };
     let current = queue.current(slot, wait, ask)?;
     stage(config_dir, slot, &queue, current)

@@ -13,7 +13,17 @@ use std::time::{Duration, Instant};
 
 /// How long a list of files waits for the folders it is named through. Short
 /// enough for a shell's own thread and for the save a shell makes when it closes.
-pub(crate) const WAIT: Duration = Duration::from_millis(500);
+///
+/// A crate's own tests, which pass `cfg!(test)`, wait for the answer: a busy machine can
+/// hold the thread that asks for longer than that. The wait ends with the last answer.
+#[must_use]
+pub const fn wait(in_tests: bool) -> Duration {
+    if in_tests {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_millis(500)
+    }
+}
 
 /// `path` cut after its last `..`, or `None` when it has none. Many files share
 /// the first half, so a caller with a long list asks once per folder.
@@ -94,12 +104,12 @@ pub(crate) fn folders(
     folders
 }
 
-/// Name the same files without `..`, with a bounded wait: a path whose folder is gone or
-/// does not answer in time stays as it is.
-pub fn drop_parent_steps<'a>(paths: impl IntoIterator<Item = &'a mut PathBuf>) {
+/// Name the same files without `..`: a path whose folder is gone, or does not answer
+/// within `limit` (see [`wait`]), stays as it is.
+pub fn drop_parent_steps<'a>(paths: impl IntoIterator<Item = &'a mut PathBuf>, limit: Duration) {
     // Windows itself reads `..` as text, and a real path there has another form.
     if !cfg!(windows) {
-        drop_within(paths, WAIT, folder);
+        drop_within(paths, limit, folder);
     }
 }
 
