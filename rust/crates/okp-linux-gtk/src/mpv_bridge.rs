@@ -2992,13 +2992,12 @@ pub(crate) fn connect_video_clicks(
                 if action == video_click::ClickAction::UndoPlayPauseAndToggleFullscreen {
                     // The arbiter already consumed the first click. Never retry a
                     // toggle or block fullscreen if the undo cannot be submitted.
-                    let sent = crate::playback::switch_pause(&click_state);
-                    if sent && was_held.get() {
-                        // The viewer wanted the full screen, and has paused nothing.
-                        click_state.borrow_mut().history.holds_for_play();
-                    } else if sent && had_waited.get() {
-                        click_state.borrow_mut().history.restored_item_loads();
-                    }
+                    // The viewer wanted the full screen, and has paused nothing.
+                    let sent = crate::playback::take_play_back(
+                        &click_state,
+                        had_waited.get(),
+                        was_held.get(),
+                    );
                     if debug {
                         if sent {
                             eprintln!("interaction: video-double-click-undo-play-pause");

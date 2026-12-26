@@ -389,6 +389,8 @@ struct PlayerState {
     open_nothing_message: &'static str,
     /// What a read said at the end of a film: the next [`playlist_ops::poll_playlist`] shows it.
     kept_notice: Option<&'static str>,
+    /// A double click took its Play back: see [`playback::take_play_back`].
+    play_taken_back: Option<playback::PlayTakenBack>,
     source_generation: u64,
     /// libmpv `playlist_entry_id` of the current open source, used to reject
     /// stale asynchronous lifecycle events (`EndFile`, `DecoderWarning`, ...)
