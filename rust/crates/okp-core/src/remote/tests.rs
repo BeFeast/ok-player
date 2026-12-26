@@ -22,7 +22,7 @@ pub(super) struct Shell {
     plays: Mutex<Vec<PlayRequest>>,
     prompts: Mutex<Vec<PairingPrompt>>,
     hidden: Mutex<Vec<String>>,
-    private: AtomicBool,
+    pub(super) private: AtomicBool,
     /// Showing a code panics.
     broken: AtomicBool,
     /// Offered to phones besides the usual ones.
@@ -548,9 +548,17 @@ fn a_private_session_answers_nobody_and_closing_cuts_everyone() {
     player.server.close();
     assert_eq!(player.shell.hidden.lock().unwrap().len(), 1);
     assert_eq!(silent.read(&mut [0; 8]).unwrap_or(0), 0);
+    // Dropping the player waits for whoever is still being served.
+    let closed = started.elapsed();
     okp_test_fixtures::assert_port_closes((Ipv4Addr::LOCALHOST, port));
+    // Windows alone takes two seconds to say that nobody listens, so that does not count.
+    let started = Instant::now();
     drop(player);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let dropped = started.elapsed();
+    assert!(
+        closed + dropped < Duration::from_secs(5),
+        "{closed:?} and {dropped:?}"
+    );
 }
 
 #[test]
@@ -564,7 +572,7 @@ fn silent_connections_cannot_take_unlimited_places() {
             stream
         })
         .collect();
-    std::thread::sleep(Duration::from_millis(200));
+    // Connections are let in one by one, so the four have their places by now.
     let info = b"GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n";
     assert_eq!(exchange(port, info).unwrap().code(), "busy");
     for stream in held {
