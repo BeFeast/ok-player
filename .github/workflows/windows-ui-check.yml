@@ -120,6 +120,7 @@ jobs:
           - { name: library-remove-all, scenarios: "'library-remove-all'" }
           - { name: large-headers, scenarios: "'large-headers'" }
           - { name: music-header, scenarios: "'music-header'" }
+          - { name: first-cover, scenarios: "'first-cover'" }
           - { name: waiting-title, scenarios: "'waiting-title'" }
           - { name: jellyfin-shelf, scenarios: "'jellyfin-shelf'" }
           - { name: jellyfin-server, scenarios: "'jellyfin-server'" }
