@@ -79,20 +79,32 @@ public sealed class KaraokeBusyCloseTests : IDisposable
     }
 
     /// <summary>It waits 5 s in the core and 6 s in all. The rest is for a slow machine.</summary>
-    [Theory]
-    [InlineData("/jobs/7/cancel")]
-    [InlineData("/jobs/7/status")]
-    public async Task A_service_that_is_silent_does_not_hold_up_closing(string about)
+    [Fact]
+    public async Task A_service_that_does_not_answer_the_cancel_holds_up_closing_only_for_so_long()
     {
-        _silentAbout = about;
+        _silentAbout = "/jobs/7/cancel";
         using var karaoke = await InWorkAsync();
-        if (about == "/jobs/7/status") // the question that is on its way when the player closes
-            for (var start = DateTime.UtcNow; !Saw(about); await Task.Delay(10))
-                Assert.True(DateTime.UtcNow - start < TimeSpan.FromSeconds(40), "No question.");
 
+        Assert.InRange(Closing(karaoke), 4, 9);
+    }
+
+    /// <summary>The question that is on its way when the player closes is given up, not waited for (#1685).</summary>
+    [Fact]
+    public async Task A_service_that_is_silent_about_the_song_is_told_at_once()
+    {
+        _silentAbout = "/jobs/7/status";
+        using var karaoke = await InWorkAsync();
+        for (var start = DateTime.UtcNow; !Saw("/jobs/7/status"); await Task.Delay(10))
+            Assert.True(DateTime.UtcNow - start < TimeSpan.FromSeconds(40), "No question.");
+
+        Assert.InRange(Closing(karaoke), 0, 4);
+        Assert.True(Saw("/jobs/7/cancel"));
+    }
+
+    private static double Closing(KaraokeSession karaoke)
+    {
         var watch = System.Diagnostics.Stopwatch.StartNew();
         karaoke.Dispose();
-
-        Assert.InRange(watch.Elapsed.TotalSeconds, 4, 9);
+        return watch.Elapsed.TotalSeconds;
     }
 }
