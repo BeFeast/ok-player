@@ -2228,6 +2228,93 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal(1, _history.Get(File)!.SubtitleId);
     });
 
+    /// <summary>The same with a YouTube video that waited. It opens as a step of the queue that plays on, and then the viewer
+    /// chooses it on Home, so that its queue is one like any other.</summary>
+    [Fact]
+    public void Tracks_chosen_in_the_session_do_not_go_on_after_the_video_that_waited()
+    {
+        var tracks = _player.Tracks = new FilmTracks();
+        StartInAVideo();
+        Playlist queue = _player.Queue!;
+        Private(true);
+        _player.Opens(File, queue);
+        Assert.Equal(1, _player.LoadTracks(null));
+        tracks.ChoseSubtitle(-1, [new(1), new(2)]);
+        Private(false);
+
+        Assert.False(_return.PlaysPage(Page, inQueue: true));
+        _player.Opens(Page, queue);
+        Assert.Equal(1, _player.LoadTracks(null));
+        Assert.True(_return.ChosenAnew(MediaLane.Video));
+        _player.Opens(File, queue);
+        _history.Opened(File, byViewer: false);
+        _history.Record(File, 100, 600, subtitleId: _player.LoadTracks(null));
+        Assert.Equal(1, _history.Get(File)!.SubtitleId);
+    }
+
+    /// <summary>Another title of the queue plays between two sessions, with what was chosen in the first one.</summary>
+    [Fact]
+    public Task Tracks_chosen_in_the_session_do_not_come_back_with_another_title() => Ui.RunAsync(async () =>
+    {
+        _player.Tracks = new FilmTracks();
+        SaveSignIn();
+        var waiting = _core.Take([Page, File, _later], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, Page, false);
+        _return.CameBack(waiting);
+        await SettledAsync();
+        async Task Switch(bool on)
+        {
+            SetPrivate(on);
+            await _app.Service.PrivateChangedAsync();
+            await SettledAsync();
+        }
+        async Task OpenTheOther()
+        {
+            _player.Choice++;
+            _return.Open(_player.Queue!.Items[2]);
+            await SettledAsync();
+            Assert.Equal((_player.Queue.Items[2], true), (_player.Shown, _player.Active));
+        }
+        await Switch(true);
+        _player.Opens(File, _player.Queue!);
+        _player.LoadTracks(null);
+        _player.Tracks.ChoseSubtitle(-1, [new(1), new(2)]);
+        await Switch(false);
+        await OpenTheOther();
+        Assert.Equal(-1, _player.Left!.Look!.Subtitle); // it is of the queue of the session
+        await Switch(true);
+        await Switch(false);
+        Assert.Equal((Page, false), (_player.Shown, _player.Active)); // the queue from before is back
+        await OpenTheOther();
+        Assert.Null(_player.LoadedWith);
+    });
+
+    /// <summary>What was chosen in the session is an entry of the queue that waits, and opens in it only after the session.
+    /// The viewer goes on with that queue.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // they take out what waits
+    public void What_the_viewer_changes_after_a_late_open_of_the_session_stays_with_the_queue(bool takesOut)
+    {
+        StartInAVideo();
+        Playlist queue = _player.Queue!;
+        Private(true);
+        int switches = Resume.PrivateSwitches;
+        Private(false);
+        Assert.Null(Resume.PutAway);
+        _return.OpensAcross(switches);
+        _player.Opens(File, queue);
+        Resume.OpenedSince(switches);
+        queue.QueueInsert(File, ["/films/after.mkv"], QueueInsertMode.Append);
+        if (takesOut)
+            Assert.True(queue.RemoveMedia(Page));
+        _player.Closes();
+        if (takesOut)
+            Assert.Null(_return.Front);
+        else
+            Assert.Equal([Page, File, "/films/after.mkv"], _player.Queue!.Items);
+    }
+
     /// <summary>What was chosen in the session opens after it, over the queue that plays on, and then the account goes with the
     /// locations of its titles.</summary>
     [Fact]
@@ -2701,6 +2788,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             Loads.Add((playback.Stream, playback.Start, paused));
             return true;
         }
+
+        public void Resumes(FilmLeft left) => Tracks?.Resumes(left);
 
         public void PlayPage(string page, double position)
         {

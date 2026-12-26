@@ -41,6 +41,9 @@ public interface IQueueReturnPlayer
     /// <summary>Open the YouTube video in front, which came back, with its queue.</summary>
     void PlayPage(string page, double position);
 
+    /// <summary>What opens next goes on as it was left, not with what was chosen by hand in the queue so far.</summary>
+    void Resumes(FilmLeft left);
+
     /// <summary>The queue in front, whose title waits, as it would be parked.</summary>
     ParkedLane Waiting(WaitingTitle title);
 
@@ -169,7 +172,12 @@ public sealed class JellyfinQueueReturn(
         if (!(inQueue && resume.Guest) && !resume.InPrivate && resume.PutAway is { } away && away.Source == address && Front is null && !LooksUpPage)
             PutInFront(away);
         if (Front is not { IsPage: true } page || page.Row != address)
+        {
+            // An entry of the queue that plays on after a private session, as in Load.
+            if (!resume.InPrivate && resume.PutAway is { } put && put.Source == address)
+                player.Resumes(new(put.Look, put.ByHand));
             return false;
+        }
         PlayPage(page.Row, fromStart ? 0 : page.Position);
         return true;
     }
@@ -554,7 +562,11 @@ public sealed class JellyfinQueueReturn(
     public void OpensAcross(int switches)
     {
         if (resume.OpensAcross(switches) && !resume.InPrivate && resume.PutAway is null)
+        {
             resume.Hold(WhatWaits());
+            if (resume.PutAway is not null) // the queue may go on with what was chosen, and the viewer with the queue
+                Follow(_waited);
+        }
     }
 
     /// <summary>What the viewer has done to the queue since the private session holds for the one from before it too, of which
@@ -563,13 +575,13 @@ public sealed class JellyfinQueueReturn(
     {
         if (_since is not { } since || _waited is not { } waited || resume.PutAway is not { Queue: { } kept } away)
             return;
-        if (since.TookOut(kept))
+        Playlist? changed = since.Onto(kept, out bool tookOut);
+        if (tookOut)
         {
             Follow(null);
             resume.LetPutAwayGo();
-            return;
         }
-        if (since.Onto(kept) is not { } changed)
+        if (changed is null)
             return;
         resume.Changed(away.With(changed));
         Follow(waited);
@@ -633,6 +645,7 @@ public sealed class JellyfinQueueReturn(
     private void PutUnderASong(ParkedLane away)
     {
         WaitsAgain(away);
+        _left.Clear(); // of the queue that is replaced
         GiveBack(away, parked: true);
         player.PutBack(away, parked: true);
         player.Refresh();
@@ -642,6 +655,7 @@ public sealed class JellyfinQueueReturn(
     {
         WaitsAgain(away);
         _places[away.Source] = away.Position ?? 0;
+        _left.Clear(); // of the queue that is replaced
         if (away.Look is not null || away.ByHand is not null)
             _left[away.Source] = new(away.Look, away.ByHand);
         (_choice, _wish) = (player.Choice, null);

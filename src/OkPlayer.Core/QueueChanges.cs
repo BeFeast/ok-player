@@ -15,12 +15,16 @@ internal sealed class QueueChanges
     private readonly Func<string, string> _rowOf;
     private readonly List<Action<Copy>> _steps = [];
     private readonly List<PutIn> _putIn = [];
+    private readonly IEqualityComparer<string> _paths;
+    private readonly Random _random;
 
     /// <param name="live">The queue that plays on. It tells only the last one that follows it.</param>
     /// <param name="rowOf">What an entry is called in both. A title of a Jellyfin account changes its location.</param>
-    public QueueChanges(Playlist live, Func<string, string> rowOf)
+    /// <param name="paths">For tests, which count how often names are compared.</param>
+    /// <param name="random">For tests, which want the same shuffle again.</param>
+    public QueueChanges(Playlist live, Func<string, string> rowOf, IEqualityComparer<string>? paths = null, Random? random = null)
     {
-        (_live, _rowOf) = (live, rowOf);
+        (_live, _rowOf, _paths, _random) = (live, rowOf, paths ?? MediaPathComparer.Instance, random ?? Random.Shared);
         live.Follower = this;
     }
 
@@ -46,20 +50,20 @@ internal sealed class QueueChanges
     /// <summary>An entry, and how many of the same name stand before it.</summary>
     private readonly record struct Place(string Row, int Nth);
 
-    /// <summary>Whether the viewer has taken out what the queue from before the session waits at. When it stood there more
-    /// than once, all of them.</summary>
-    public bool TookOut(Playlist kept) => Replay(kept).Gone;
-
-    /// <summary>The queue from before the session with these changes. Not after <see cref="TookOut"/>.</summary>
-    /// <returns>Null when nothing was changed.</returns>
-    public Playlist? Onto(Playlist kept) => _steps.Count == 0 ? null : Replay(kept).Result(kept);
-
-    private Copy Replay(Playlist kept)
+    /// <summary>The queue from before the session with these changes.</summary>
+    /// <param name="tookOut">The viewer has taken out what it waits at. When that stood there more than once, all of
+    /// them.</param>
+    /// <returns>Null when nothing was changed, or with <paramref name="tookOut"/>.</returns>
+    public Playlist? Onto(Playlist kept, out bool tookOut)
     {
-        var copy = new Copy(kept, _rowOf);
+        tookOut = false;
+        if (_steps.Count == 0)
+            return null;
+        var copy = new Copy(kept, _rowOf, _paths, _random);
         foreach (var step in _steps)
             step(copy);
-        return copy;
+        tookOut = copy.Gone;
+        return tookOut ? null : copy.Result(kept);
     }
 
     // ---- told by the queue, before it changes ----
@@ -69,17 +73,17 @@ internal sealed class QueueChanges
     {
         List<Place> places = Places(_live.Items);
         var at = paths.Select(path => new List<int>()).ToArray();
-        var number = new Dictionary<string, int>(MediaPathComparer.Instance);
+        var number = new Dictionary<string, int>(_paths);
         for (int i = 0; i < paths.Count; i++)
             number[paths[i]] = i;
         for (int index = 0; index < places.Count; index++)
             if (number.TryGetValue(_live.Items[index], out int i))
                 at[i].Add(index);
+        Dictionary<string, int> many = Many(places);
         PutIn[] put = [.. paths.Select((path, i) =>
         {
             string row = _rowOf(path);
-            return new PutIn(path, row, [.. at[i].Select(index => places[index])],
-                places.Count(place => Same(place.Row, row)) - at[i].Count);
+            return new PutIn(path, row, [.. at[i].Select(index => places[index])], many.GetValueOrDefault(row) - at[i].Count);
         })];
         _putIn.AddRange(put);
         if (!next)
@@ -117,7 +121,7 @@ internal sealed class QueueChanges
     {
         List<Place> places = Places(_live.Items);
         Place gone = places[index];
-        int left = places.Count(place => Same(place.Row, gone.Row)) - 1;
+        int left = Many(places)[gone.Row] - 1;
         _steps.Add(copy => copy.TakeOut(gone, left));
     }
 
@@ -125,16 +129,9 @@ internal sealed class QueueChanges
     internal void Clears()
     {
         List<Place> places = Places(_live.Items);
-        int current = _live.CurrentIndex;
-        for (int index = places.Count - 1; index >= 0; index--)
-        {
-            Place gone = places[index];
-            if (index == current)
-                continue;
-            int left = places.Take(index).Count(place => Same(place.Row, gone.Row))
-                + (current > index && Same(places[current].Row, gone.Row) ? 1 : 0);
-            _steps.Add(copy => copy.TakeOut(gone, left));
-        }
+        Place plays = places[_live.CurrentIndex];
+        Dictionary<string, int> many = Many(places);
+        _steps.Add(copy => copy.Clear(many, plays));
     }
 
     /// <param name="to">Where it is once it was taken from its place.</param>
@@ -159,11 +156,20 @@ internal sealed class QueueChanges
             put.Path = to;
     }
 
-    private static bool Same(string one, string other) => MediaPathComparer.Instance.Equals(one, other);
+    private bool Same(string one, string other) => _paths.Equals(one, other);
+
+    /// <summary>How many entries have each name.</summary>
+    private Dictionary<string, int> Many(List<Place> places)
+    {
+        var many = new Dictionary<string, int>(_paths);
+        foreach (Place place in places)
+            many[place.Row] = place.Nth + 1; // they are counted from the first
+        return many;
+    }
 
     private List<Place> Places(IEnumerable<string> items)
     {
-        var seen = new Dictionary<string, int>(MediaPathComparer.Instance);
+        var seen = new Dictionary<string, int>(_paths);
         return [.. items.Select(item =>
         {
             string row = _rowOf(item);
@@ -185,11 +191,14 @@ internal sealed class QueueChanges
         }
 
         private readonly List<Entry> _items, _played; // the second in the order they play in when shuffled
+        private readonly IEqualityComparer<string> _paths;
+        private readonly Random _random;
         private Entry? _waits;
         private bool _shuffle;
 
-        public Copy(Playlist kept, Func<string, string> rowOf)
+        public Copy(Playlist kept, Func<string, string> rowOf, IEqualityComparer<string> paths, Random random)
         {
+            (_paths, _random) = (paths, random);
             _items = [.. kept.Items.Select(item => new Entry(rowOf(item), item))];
             _shuffle = kept.Shuffle;
             _played = _shuffle ? [.. kept.ShuffledOrder.Select(index => _items[index])] : [.. _items];
@@ -216,50 +225,58 @@ internal sealed class QueueChanges
             return changed;
         }
 
-        private List<Entry> Named(string row) => _items.FindAll(entry => Same(entry.Row, row));
-
-        private Entry? Find(Place place) =>
-            Named(place.Row) is { Count: > 0 } named ? named[Math.Min(place.Nth, named.Count - 1)] : null;
-
-        private Entry? FirstOf(List<Place> places) => places.Select(Find).FirstOrDefault(entry => entry is not null);
-
-        private void Remove(Entry entry)
+        /// <summary>The entries by their names, as they are now. Once for a step: a queue can have thousands.</summary>
+        private Dictionary<string, List<Entry>> ByRow()
         {
-            _items.Remove(entry);
-            _played.Remove(entry);
+            var rows = new Dictionary<string, List<Entry>>(_paths);
+            foreach (Entry entry in _items)
+            {
+                if (!rows.TryGetValue(entry.Row, out var named))
+                    rows[entry.Row] = named = [];
+                named.Add(entry);
+            }
+            return rows;
         }
 
-        private bool Waits(string row) => _waits is not null && Same(_waits.Row, row);
+        private static Entry? Find(Dictionary<string, List<Entry>> rows, Place place) =>
+            rows.TryGetValue(place.Row, out var named) ? named[Math.Min(place.Nth, named.Count - 1)] : null;
+
+        private static Entry? FirstOf(Dictionary<string, List<Entry>> rows, List<Place> places, Func<Entry, bool> but) =>
+            places.Select(place => Find(rows, place)).FirstOrDefault(entry => entry is not null && !but(entry));
+
+        private void Remove(IReadOnlySet<Entry> entries)
+        {
+            _items.RemoveAll(entries.Contains);
+            _played.RemoveAll(entries.Contains);
+        }
 
         /// <summary>The entries that are put in. The session may have taken one out that is still here.</summary>
-        private List<Entry> Of(PutIn put)
+        private static List<Entry> Of(Dictionary<string, List<Entry>> rows, PutIn put)
         {
-            if (put.Places.Select(Find).OfType<Entry>().Distinct().ToList() is { Count: > 0 } there)
+            if (put.Places.Select(place => Find(rows, place)).OfType<Entry>().Distinct().ToList() is { Count: > 0 } there)
                 return there;
-            return [Named(put.Row) is { } named && put.Places.Count == 0 && named.Count > put.Others
+            return [put.Places.Count == 0 && rows.TryGetValue(put.Row, out var named) && named.Count > put.Others
                 ? named[put.Others] : new Entry(put.Row, put.Path, put)];
         }
 
         public void Append(PutIn[] files)
         {
-            foreach (Entry entry in files.Select(put => Of(put)[^1]).ToList())
-            {
-                if (entry == _waits)
-                    continue; // it stays where it is: the rest is still to come after it
-                Remove(entry);
-                _items.Add(entry);
-                _played.Add(entry);
-            }
+            var rows = ByRow();
+            // What waits stays where it is: the rest is still to come after it.
+            List<Entry> put = [.. files.Select(file => Of(rows, file)[^1]).Where(entry => entry != _waits).Distinct()];
+            Remove(put.ToHashSet());
+            _items.AddRange(put);
+            _played.AddRange(put);
         }
 
         /// <param name="before">What they stand behind, the nearest first. The session may have put it there.</param>
         public void PutNext(PutIn[] files, List<Place> before)
         {
-            List<List<Entry>> found = [.. files.Select(Of).Where(entries => _waits is null || !entries.Contains(_waits))];
+            var rows = ByRow();
+            List<List<Entry>> found = [.. files.Select(file => Of(rows, file)).Where(entries => _waits is null || !entries.Contains(_waits))];
             HashSet<Entry> all = [.. found.SelectMany(entries => entries)];
-            Entry? behind = before.Select(Find).FirstOrDefault(entry => entry is not null && !all.Contains(entry));
-            foreach (Entry entry in all)
-                Remove(entry);
+            Entry? behind = FirstOf(rows, before, all.Contains);
+            Remove(all);
             foreach (List<Entry> list in new[] { _items, _played })
                 list.InsertRange(Behind(list, behind) + 1, found.Select(entries => entries[0]).Distinct());
         }
@@ -270,29 +287,36 @@ internal sealed class QueueChanges
 
         public void Withdraw(List<Place> places)
         {
-            HashSet<Entry> gone = [.. places.Select(Find).OfType<Entry>()];
+            var rows = ByRow();
+            HashSet<Entry> gone = [.. places.Select(place => Find(rows, place)).OfType<Entry>()];
             if (_waits is not null && gone.Contains(_waits)) // as in the queue itself
                 _waits = _played.Skip(_played.IndexOf(_waits)).FirstOrDefault(entry => !gone.Contains(entry))
                     ?? _played.LastOrDefault(entry => !gone.Contains(entry));
-            foreach (Entry entry in gone)
-                Remove(entry);
+            Remove(gone);
         }
 
+        /// <param name="left">How many of its name the other queue still has.</param>
         public void TakeOut(Place gone, int left)
         {
-            List<Entry> named = Named(gone.Row);
+            if (!ByRow().TryGetValue(gone.Row, out var named))
+                return;
             if (left == 0)
             {
-                Gone |= Waits(gone.Row);
-                named.ForEach(Remove);
-                return;
+                Gone |= _waits is not null && named.Contains(_waits);
+                Remove(named.ToHashSet());
             }
-            if (named.Count <= left || Find(gone) is not { } entry)
-                return; // the session has put it there once more
+            else if (named.Count > left) // else the session has put it there once more
+            {
+                TakeOut(named, Math.Min(gone.Nth, named.Count - 1));
+            }
+        }
+
+        private void TakeOut(List<Entry> named, int nth)
+        {
+            Entry entry = named[nth];
             if (entry == _waits)
             {
-                int at = named.IndexOf(entry);
-                Entry other = at > 0 ? named[at - 1] : named[1];
+                Entry other = nth > 0 ? named[nth - 1] : named[1];
                 foreach (List<Entry> list in new[] { _items, _played })
                     if (list.IndexOf(other) > list.IndexOf(entry))
                     {
@@ -301,18 +325,42 @@ internal sealed class QueueChanges
                     }
                 _waits = other;
             }
-            Remove(entry);
+            named.RemoveAt(nth);
+            Remove(new HashSet<Entry> { entry });
+        }
+
+        /// <param name="many">What the other queue had, and how many of each.</param>
+        /// <param name="plays">The one that is left there.</param>
+        public void Clear(Dictionary<string, int> many, Place plays)
+        {
+            var rows = ByRow();
+            HashSet<Entry> gone = [];
+            foreach (string row in many.Keys)
+                if (rows.TryGetValue(row, out var named) && !_paths.Equals(row, plays.Row))
+                    gone.UnionWith(named);
+            Gone |= _waits is not null && gone.Contains(_waits);
+            Remove(gone);
+            if (!rows.TryGetValue(plays.Row, out var same))
+                return;
+            for (int nth = many[plays.Row] - 1; nth >= 0; nth--)
+                if (nth != plays.Nth && nth < same.Count && same.Count > 1)
+                    TakeOut(same, nth);
         }
 
         public void Move(Place moved, List<Place> before, List<Place> after, bool next)
         {
-            if (Find(moved) is not { } entry)
+            var rows = ByRow();
+            if (Find(rows, moved) is not { } entry)
                 return; // of the session
+            rows[moved.Row].Remove(entry);
+            if (rows[moved.Row].Count == 0)
+                rows.Remove(moved.Row);
             int from = _items.IndexOf(entry), to = from;
             _items.RemoveAt(from);
-            if (FirstOf(before) is { } behind)
+            Entry? behind = FirstOf(rows, before, _ => false);
+            if (behind is not null)
                 to = _items.IndexOf(behind) + 1;
-            else if (FirstOf(after) is { } follows)
+            else if (FirstOf(rows, after, _ => false) is { } follows)
                 to = _items.IndexOf(follows);
             if (next && entry != _waits)
                 to = Math.Max(to, _waits is null ? 0 : _items.IndexOf(_waits) + 1);
@@ -320,7 +368,7 @@ internal sealed class QueueChanges
             if (!next || entry == _waits)
                 return;
             _played.Remove(entry);
-            _played.Insert(Behind(_played, FirstOf(before)) + 1, entry);
+            _played.Insert(Behind(_played, behind) + 1, entry);
         }
 
         public void SetShuffle(bool on)
@@ -329,7 +377,7 @@ internal sealed class QueueChanges
             if (!on)
                 return;
             Entry[] order = [.. _items.Where(entry => entry != _waits)];
-            Random.Shared.Shuffle(order);
+            _random.Shuffle(order);
             _played.Clear();
             if (_waits is not null)
                 _played.Add(_waits);

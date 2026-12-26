@@ -130,6 +130,8 @@ public sealed class QueueChangesRandomTests
         Playlist Queue() => Playlist.Restore(test.Rows, test.Waits, test.Shuffle ? order : [], RepeatMode.Off);
         Playlist live = Queue(), kept = Queue();
         Chance.SetValue(live, new Random(test.Seed));
+        var chance = new Random(test.Seed + 1);
+        QueueChanges Since() => new(live, row => row, random: chance);
         var expected = new Expected(test.Rows, test.Rows[test.Waits]);
         QueueChanges? since = null;
         bool session = false, gone = false;
@@ -142,7 +144,7 @@ public sealed class QueueChangesRandomTests
             if (since.TookOut(kept))
                 gone = true;
             else if (since.Onto(kept) is { } changed)
-                (kept, since) = (changed, new QueueChanges(live, row => row));
+                (kept, since) = (changed, Since());
         }
 
         foreach (Step step in test.Steps)
@@ -155,7 +157,7 @@ public sealed class QueueChangesRandomTests
             }
             else if (step.Act == Act.End && session)
             {
-                (session, since) = (false, new QueueChanges(live, row => row));
+                (session, since) = (false, Since());
             }
             else if (step.Act is Act.PlayNext or Act.Append)
             {
@@ -242,20 +244,20 @@ public sealed class QueueChangesRandomTests
     }
 
     /// <summary>The shortest sequence that still shows it.</summary>
-    private static Case Shrink(Case test, string what)
+    private static (Case Test, string How) Shrink(Case test, string what, string how)
     {
         for (bool shorter = true; shorter;)
         {
             shorter = false;
             foreach (Case next in Shorter(test))
             {
-                if (next.Size >= test.Size || !Check(next).ContainsKey(what))
+                if (next.Size >= test.Size || !Check(next).TryGetValue(what, out string? shown))
                     continue;
-                (test, shorter) = (next, true);
+                (test, how, shorter) = (next, shown, true);
                 break;
             }
         }
-        return test;
+        return (test, how);
     }
 
     private static IEnumerable<Case> Shorter(Case test)
@@ -279,26 +281,27 @@ public sealed class QueueChangesRandomTests
     private static string Report(int seed, int count, out bool failed)
     {
         var random = new Random(seed);
-        var seen = new SortedDictionary<string, (int Times, Case Shortest)>(StringComparer.Ordinal);
+        var seen = new SortedDictionary<string, (int Times, Case Shortest, string How)>(StringComparer.Ordinal);
         for (int i = 0; i < count; i++)
         {
             Case test = Make(random);
-            foreach (string what in Check(test).Keys)
+            foreach (var (what, how) in Check(test))
             {
-                (int times, Case? shortest) = seen.TryGetValue(what, out var known) ? known : (0, null);
+                bool first = !seen.TryGetValue(what, out var known);
                 // The first ones are enough to come to a short one.
-                if (shortest is null || times < 40)
+                if (first || known.Times < 40)
                 {
-                    Case small = Shrink(test, what);
-                    shortest = shortest is null || small.Size < shortest.Size ? small : shortest;
+                    var small = Shrink(test, what, how);
+                    if (first || small.Test.Size < known.Shortest.Size)
+                        known = (known.Times, small.Test, small.How);
                 }
-                seen[what] = (times + 1, shortest);
+                seen[what] = known with { Times = known.Times + 1 };
             }
         }
         var text = new StringBuilder().Append(CultureInfo.InvariantCulture, $"seed {seed}, {count} sequences\n");
-        foreach (var (what, (times, test)) in seen)
+        foreach (var (what, (times, test, how)) in seen)
             text.Append(CultureInfo.InvariantCulture, $"{what}: {times}\n   [{Show(test.Rows)}] waits at {test.Waits}{(test.Shuffle ? ", shuffled" : "")}: "
-                + $"{string.Join(' ', test.Steps.Select(step => step.ToString()))}\n   {Check(test)[what]}\n");
+                + $"{string.Join(' ', test.Steps.Select(step => step.ToString()))}\n   {how}\n");
         failed = seen.Count > 0;
         return text.ToString();
     }
@@ -313,36 +316,36 @@ public sealed class QueueChangesRandomTests
     /// <summary>What changes a queue, and how a random step does it. Names are of the list by then.</summary>
     private static readonly Dictionary<string, Action<Playlist, Random, Dictionary<string, string>>> Changes = new()
     {
-        ["set_Shuffle"] = (queue, random, _) => queue.Shuffle = random.Next(2) == 0,
-        ["set_Repeat"] = (queue, random, _) => queue.Repeat = (RepeatMode)random.Next(3),
-        ["QueueInsert"] = (queue, random, _) => queue.QueueInsert(
+        ["set_Shuffle(Boolean)"] = (queue, random, _) => queue.Shuffle = random.Next(2) == 0,
+        ["set_Repeat(RepeatMode)"] = (queue, random, _) => queue.Repeat = (RepeatMode)random.Next(3),
+        ["QueueInsert(String, IEnumerable`1, QueueInsertMode)"] = (queue, random, _) => queue.QueueInsert(
             queue.Current!, [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => random.Next(3) == 0 ? One(queue, random) : Pool[random.Next(Pool.Length)])],
             (QueueInsertMode)random.Next(2)),
-        ["PlayAgainAtEnd"] = (queue, random, _) => queue.PlayAgainAtEnd(One(queue, random)),
-        ["Reorder"] = (queue, random, _) => queue.Reorder(random.Next(queue.Count), random.Next(queue.Count + 2)),
-        ["PlayNext"] = (queue, random, _) => queue.PlayNext(random.Next(queue.Count)),
-        ["Remove"] = (queue, random, _) => queue.Remove(random.Next(queue.Count)),
-        ["RemoveMedia"] = (queue, random, _) => queue.RemoveMedia(One(queue, random)),
-        ["ClearQueue"] = (queue, random, _) =>
+        ["PlayAgainAtEnd(String)"] = (queue, random, _) => queue.PlayAgainAtEnd(One(queue, random)),
+        ["Reorder(Int32, Int32)"] = (queue, random, _) => queue.Reorder(random.Next(queue.Count), random.Next(queue.Count + 2)),
+        ["PlayNext(Int32)"] = (queue, random, _) => queue.PlayNext(random.Next(queue.Count)),
+        ["Remove(Int32)"] = (queue, random, _) => queue.Remove(random.Next(queue.Count)),
+        ["RemoveMedia(String)"] = (queue, random, _) => queue.RemoveMedia(One(queue, random)),
+        ["ClearQueue()"] = (queue, random, _) =>
         {
             if (random.Next(4) == 0) // else the other steps have little to do
                 queue.ClearQueue();
         },
-        ["Withdraw"] = (queue, random, _) =>
+        ["Withdraw(IReadOnlySet`1)"] = (queue, random, _) =>
         {
             string gone = One(queue, random);
             if (queue.Items.Any(item => item != gone)) // the player closes one that is empty
                 queue.Withdraw(new HashSet<string> { gone });
         },
-        ["Rename"] = (queue, random, rows) =>
+        ["Rename(String, String)"] = (queue, random, rows) =>
         {
             string from = One(queue, random), to = $"location-{rows.Count}";
             rows[to] = rows.GetValueOrDefault(from, from);
             queue.Rename(from, to);
         },
-        ["SetCurrent"] = (queue, random, _) => queue.SetCurrent(One(queue, random)), // only what plays
-        ["Next"] = (queue, _, _) => queue.Next(),
-        ["Prev"] = (queue, _, _) => queue.Prev(),
+        ["SetCurrent(String)"] = (queue, random, _) => queue.SetCurrent(One(queue, random)), // only what plays
+        ["Next()"] = (queue, _, _) => queue.Next(),
+        ["Prev()"] = (queue, _, _) => queue.Prev(),
     };
 
     private static string One(Playlist queue, Random random) => queue.Items[random.Next(queue.Count)];
@@ -350,18 +353,21 @@ public sealed class QueueChangesRandomTests
     /// <summary>These change nothing that comes back with the queue: they ask, or say what it was made of.</summary>
     private static readonly HashSet<string> Others =
     [
-        "get_ShuffledOrder", "get_Items", "get_Count", "get_CurrentIndex", "get_Repeat", "get_Follower", "set_Follower", "get_Origin",
-        "set_Origin", "get_Shuffle", "get_Current", "get_PeekNext", "get_PeekPrev", "get_HasNext", "get_HasPrev",
-        "get_AutoAdvanceTarget", "AutoAdvanceOver", "Contains", "NextWithout", "get_OfFolder", "set_OfFolder",
+        "get_ShuffledOrder()", "get_Items()", "get_Count()", "get_CurrentIndex()", "get_Repeat()", "get_Follower()",
+        "set_Follower(QueueChanges)", "get_Origin()", "set_Origin(QueueOrigin)", "get_Shuffle()", "get_Current()",
+        "get_PeekNext()", "get_PeekPrev()", "get_HasNext()", "get_HasPrev()", "get_AutoAdvanceTarget()",
+        "AutoAdvanceOver(Func`2)", "Contains(String)", "NextWithout(IReadOnlySet`1)", "get_OfFolder()",
+        "set_OfFolder(Boolean)",
     ];
 
-    /// <summary>A new way to change a queue has to tell <see cref="QueueChanges"/>, and to be in the test below.</summary>
+    /// <summary>A new way to change a queue, also one of a name that is there, has to tell <see cref="QueueChanges"/>, and to be in the test below.</summary>
     [Fact]
     public void Every_member_of_a_queue_is_known_to_change_it_or_not()
     {
         var members = typeof(Playlist)
             .GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
-            .Where(method => !method.IsPrivate).Select(method => method.Name).Distinct();
+            .Where(method => !method.IsPrivate)
+            .Select(method => $"{method.Name}({string.Join(", ", method.GetParameters().Select(one => one.ParameterType.Name))})");
         Assert.Equal(Changes.Keys.Concat(Others).Order(StringComparer.Ordinal), members.Order(StringComparer.Ordinal));
     }
 
@@ -376,16 +382,17 @@ public sealed class QueueChangesRandomTests
             var rows = new Dictionary<string, string>();
             string RowOf(string item) => rows.GetValueOrDefault(item, item);
             Playlist queue = Playlist.Restore(items, random.Next(items.Length), [], RepeatMode.Off);
+            Chance.SetValue(queue, new Random(turn)); // a red run has to be red again
             Playlist copy = Playlist.Restore(items, -1, [], RepeatMode.Off);
-            var changes = new QueueChanges(queue, RowOf);
+            var changes = new QueueChanges(queue, RowOf, random: new Random(turn));
             var taken = new List<string>();
             for (int step = 0; step < 8; step++)
             {
                 var (name, change) = Changes.ElementAt(random.Next(Changes.Count));
-                taken.Add(name);
                 change(queue, random, rows);
+                taken.Add($"{name} -> {Show(queue.Items)}");
                 Playlist again = changes.Onto(copy) ?? copy;
-                string what = $"[{Show(items)}] {string.Join(' ', taken)}: [{Show(queue.Items)}], again [{Show(again.Items)}]";
+                string what = $"turn {turn}, [{Show(items)}] {string.Join("; ", taken)}: [{Show(queue.Items)}], again [{Show(again.Items)}]";
                 Assert.True(queue.Items.Select(RowOf).SequenceEqual(again.Items.Select(RowOf)), what);
                 // One that was put in has its name of now. The others are renamed in the copy by the player.
                 Assert.True(again.Items.All(item => items.Contains(item) || queue.Items.Contains(item)), what);

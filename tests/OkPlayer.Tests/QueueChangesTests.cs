@@ -2,6 +2,17 @@ using OkPlayer.Core;
 
 namespace OkPlayer.Tests;
 
+internal static class QueueChangesForTests
+{
+    public static bool TookOut(this QueueChanges since, Playlist kept)
+    {
+        since.Onto(kept, out bool tookOut);
+        return tookOut;
+    }
+
+    public static Playlist? Onto(this QueueChanges since, Playlist kept) => since.Onto(kept, out _);
+}
+
 /// <summary>A queue as it was before a private session, and what the viewer does to the one that plays on.</summary>
 public sealed class QueueChangesTests
 {
@@ -350,6 +361,41 @@ public sealed class QueueChangesTests
             Assert.True(_live.RemoveMedia(file));
         }
         Assert.Equal("v a b", Show(since.Onto(_kept)));
+    }
+
+    private sealed class Counted : IEqualityComparer<string>
+    {
+        public int Looks { get; private set; }
+
+        public bool Equals(string? one, string? other)
+        {
+            Looks++;
+            return MediaPathComparer.Instance.Equals(one, other);
+        }
+
+        public int GetHashCode(string path)
+        {
+            Looks++;
+            return MediaPathComparer.Instance.GetHashCode(path);
+        }
+    }
+
+    /// <summary>The window stands still meanwhile, and a queue can have ten thousand entries.</summary>
+    [Fact]
+    public void Each_name_is_looked_at_a_few_times_however_long_the_queue_is()
+    {
+        const int Count = 10_000, Added = 2_000;
+        string[] items = [.. Enumerable.Range(0, Count).Select(i => $"/films/{i}.mkv")];
+        string[] added = [.. Enumerable.Range(0, Added).Select(i => $"/other/{i}.mkv")];
+        var (kept, live, looks) = (new Playlist(items, items[0], sort: false), new Playlist(items, items[0], sort: false), new Counted());
+        var since = new QueueChanges(live, row => row, looks);
+        live.QueueInsert(items[0], added, QueueInsertMode.Append);
+        live.QueueInsert(items[0], added[..100], QueueInsertMode.PlayNext);
+        live.QueueInsert(items[0], added[100..200], QueueInsertMode.PlayNext);
+        Assert.Equal(live.Items, since.Onto(kept)!.Items);
+        live.ClearQueue();
+        Assert.Equal([items[0]], since.Onto(kept)!.Items);
+        Assert.InRange(looks.Looks, Count, 100 * (Count + Added));
     }
 
     /// <summary>The viewer has let that queue go.</summary>

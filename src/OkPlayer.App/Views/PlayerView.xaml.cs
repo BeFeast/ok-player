@@ -2801,6 +2801,7 @@ public sealed partial class PlayerView : UserControl
                 new OkPlayer.Core.TrackChoice(tracks.Audio, tracks.Subtitle).Or(new(before?.AudioId, before?.SubtitleId)),
                 recorded: before is { AudioId: not null } or { SubtitleId: not null }, inQueue, _lookAgain ?? _returning?.Look, _returning,
                 same: OkPlayer.Core.HomeLead.IsSameMedia(pathOrUrl, _currentPath));
+            _lookAgain = null;
             OkPlayer.Core.FilmLook? look = film.Look;
             App.Karaoke.Leave();   // before the engine is told
             _opens.Begin();        // from here on, events of the outgoing file that still wait are stale
