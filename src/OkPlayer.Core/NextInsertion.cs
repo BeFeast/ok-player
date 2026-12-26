@@ -12,6 +12,8 @@ public enum NextInsertionOutcome
     Listed,
     /// <summary>There is no queue of its kind.</summary>
     NoQueue,
+    /// <summary>A private session began or ended before it was known whether the file is there.</summary>
+    Switched,
 }
 
 /// <summary>"Play Next" on Home and in History, and "Add to Up Next" in the YouTube window. As for songs in the music library
@@ -26,9 +28,14 @@ public sealed record NextInsertion(NextInsertionOutcome Outcome, bool Waits, str
     /// <param name="playing">What is open. The list of its folder lacks it when its extension is not a known one; it is
     /// put there with the insertion.</param>
     /// <param name="mode">Right after what plays, or at the end.</param>
+    /// <param name="switched">The private session was switched since the viewer chose it. What was chosen in one stays out of a
+    /// queue that is kept, and nobody has asked for the other way round.</param>
     public static NextInsertion Insert(MediaLanes lanes, Playlist? front, string? playing, string path, string title,
-        QueueInsertMode mode = QueueInsertMode.PlayNext)
+        QueueInsertMode mode = QueueInsertMode.PlayNext, bool switched = false)
     {
+        if (switched)
+            return new(NextInsertionOutcome.Switched, false,
+                $"\u201C{title}\u201D was not added, because the private session was switched meanwhile. Choose it once more.");
         string? inFront = front is null ? null : front.Current ?? playing;
         bool song = MediaFormats.IsAudio(path);
         bool waits = !Takes(lanes.Active, inFront);
