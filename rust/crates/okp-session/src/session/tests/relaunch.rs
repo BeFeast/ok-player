@@ -1102,6 +1102,18 @@ fn retry_brings_nothing_back_that_was_taken_out_of_up_next() {
             "{moves_on}"
         );
     }
+
+    // Nor is it owed any more once the viewer has opened that file alone.
+    fs::rename(&shows, &away).unwrap();
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&open_one(&episode));
+    settled(&session);
+    session.dispatch(&open_title(&episode));
+    fail(&session, &engine);
+    fs::rename(&away, &shows).unwrap();
+    session.dispatch(&open_one(&episode));
+    settled(&session);
+    assert_eq!(playlist(&session).items.len(), 1);
 }
 
 /// An episode was opened with its folder while the drive was away for a moment: neither could be
