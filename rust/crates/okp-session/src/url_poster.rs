@@ -741,6 +741,7 @@ mod tests {
         posters.hold(SHARED, None);
         finish(&posters);
         assert!(!stored(), "it waits");
+        posters.hold(SHARED, Some("https://127.0.0.1:9/picture.jpg")); // nobody is there
         assert!(!posters.fetch_held(CLIP), "another page plays instead");
         posters.fetch_held(SHARED);
         finish(&posters);
