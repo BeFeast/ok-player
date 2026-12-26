@@ -3786,7 +3786,7 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
     use crate::music_lane::{LaneReturn, drop_parked_file, start_lane, swap_lanes};
 
     // Taken out of History by the viewer before that, it stays out, as ever.
-    for removed_before in [false, true] {
+    for (removed_before, paused) in [(false, true), (true, true), (false, false), (true, false)] {
         let folder = Folder::new();
         let run = folder.start();
         let songs = vec![folder.item(0), folder.item(1)];
@@ -3796,8 +3796,10 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
         }
         assert!(start_lane(&run.state, MediaLane::Music, songs, 0, 0.0));
         run.until_loaded();
-        toggle_play_pause(&run.state);
-        run.plays_on(false);
+        if paused {
+            toggle_play_pause(&run.state);
+            run.plays_on(false);
+        }
         let film = vec![folder.item(3)];
         assert!(start_lane(&run.state, MediaLane::Video, film, 0, 0.0));
         run.until_loaded();
@@ -3806,7 +3808,7 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
         assert_eq!(swap_lanes(&run.state), LaneReturn::Swapped);
         // Until the engine has the pause, it still tells of the film, which plays.
         let deadline = Instant::now() + LIMIT;
-        while !run.playback().paused {
+        while paused && !run.playback().paused {
             assert!(
                 Instant::now() < deadline,
                 "the pause never reached the engine"
@@ -3818,13 +3820,15 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
             run.state.borrow().current_file,
             Some(folder.files[1].clone())
         );
-        run.plays_on(false);
-        assert!(run.state.borrow().history.is_source_suppressed(&next));
-        toggle_play_pause(&run.state);
+        if paused {
+            run.plays_on(false);
+            assert!(run.state.borrow().history.is_source_suppressed(&next));
+            toggle_play_pause(&run.state);
+        }
         run.plays_on(true);
         run.poll();
         let out = run.state.borrow().history.is_source_suppressed(&next);
-        assert_eq!(out, removed_before);
+        assert_eq!(out, removed_before, "{paused}");
         run.stop();
     }
 }
@@ -3944,4 +3948,23 @@ fn a_folder_that_holds_nothing_to_play_does_not_cost_the_saved_queue() {
         assert!(!folder.document().exists());
         drop(disk);
     }
+}
+
+/// #1660: a song plays over the card of the video that waits, and the viewer goes back to it.
+#[test]
+fn next_from_a_card_that_was_under_a_song_plays() {
+    use crate::music_lane::{LaneReturn, swap_lanes};
+
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    run.play_a_song(&folder);
+    run.until_loaded();
+    assert_eq!(swap_lanes(&run.state), LaneReturn::Swapped);
+    run.until_the_video_waits();
+    assert!(navigate_playlist(&run.state, 1));
+    run.until_loaded();
+    run.plays_on(true);
+    run.stop();
 }

@@ -186,7 +186,7 @@ pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
     let Some(current) = queue.current_source(&jellyfin_rows) else {
         return false;
     };
-    if !load_restored(state, &current, position) {
+    if !load_restored(state, &current, position, false) {
         return false;
     }
     show_queue(state, queue, jellyfin_rows);
@@ -542,8 +542,13 @@ fn show_queue(
     state.playlist.list().current().cloned()
 }
 
-/// Load `current` paused at `position`.
-fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, position: f64) -> bool {
+/// Load `current` paused at `position`, to wait for Play. It waits for nothing when it has `played`.
+fn load_restored(
+    state: &Rc<RefCell<PlayerState>>,
+    current: &PlaylistItem,
+    position: f64,
+    played: bool,
+) -> bool {
     // The viewer may have paused what was there before, or have every file open paused.
     let viewer_paused = {
         let state = state.borrow();
@@ -581,7 +586,9 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
     state.lane_opening = false;
     // The load itself starts at the position.
     state.pending_resume = None;
-    if loaded && viewer_paused {
+    if played {
+        // Tried again as often as it takes, it goes on from there.
+    } else if loaded && viewer_paused {
         state.history.restored_item_loads();
     } else if loaded {
         state.history.holds_for_play();
@@ -1110,7 +1117,7 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
         state.borrow_mut().queue_resume.keep_mark(&row, private);
         return true;
     }
-    if load_restored(state, &row, place) && plays {
+    if load_restored(state, &row, place, plays) && plays {
         play_chosen_media(state);
     }
     true
@@ -1221,7 +1228,7 @@ pub(crate) fn answered(
     }
     if let Some(position) = start {
         let current = state.borrow().playlist.list().current().cloned()?;
-        let loaded = load_restored(state, &current, position);
+        let loaded = load_restored(state, &current, position, false);
         return loaded.then(|| address(current)).flatten();
     }
     let chosen = chosen?;

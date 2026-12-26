@@ -449,7 +449,10 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if !state.borrow().parked_row_was_out {
         new_row_waits(&mut state.borrow_mut());
     }
-    if let Some((row, marks)) = kept_out {
+    if let Some((row, mut marks)) = kept_out {
+        if row_is_new && !was_held && !paused && !state.borrow().parked_row_was_out {
+            marks.removed = false; // the album goes on at once, and this is its first time
+        }
         state.borrow_mut().history.restore_marks(&row, marks);
     }
     if opened {
@@ -479,7 +482,9 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         drop_withdrawn_album(&mut state.borrow_mut());
         // The row did not open, and the pause that the player had set for it ends with it.
         let failed = was_held && !state.borrow().history.is_held();
-        set_paused(state, paused && !failed);
+        // Only its card is back, and the engine has nothing. A pause would be nobody's.
+        let card = crate::queue_resume::title_waits(&state.borrow());
+        set_paused(state, paused && !failed && !card);
         log_lane(state, "swap");
         return true;
     }
