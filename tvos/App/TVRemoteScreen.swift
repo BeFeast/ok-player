@@ -116,6 +116,7 @@ struct TVRemoteScreen: View {
         VStack(alignment: .leading, spacing: 34) {
             Text("Phone Remote").font(.title2)
             Toggle("Phone remote", isOn: Binding(get: { model.enabled }, set: { model.setEnabled($0) }))
+                .systemLabel()
             Text(verbatim: model.status).foregroundStyle(.secondary)
             if let problem = model.problem { Text(verbatim: problem).foregroundStyle(.orange) }
             if !model.phones.isEmpty {
@@ -133,7 +134,7 @@ struct TVRemoteScreen: View {
                     .padding(18)
                 }
             }
-            Button("Done", action: close)
+            Button("Done", action: close).systemLabel()
         }
         .frame(maxWidth: 1160, maxHeight: .infinity, alignment: .topLeading)
         .onExitCommand(perform: close)
@@ -162,7 +163,7 @@ private struct TVPairingCode: ViewModifier {
                 .font(.system(size: 230, weight: .bold, design: .rounded)).monospacedDigit()
                 .accessibilityLabel(digits.map(String.init).joined(separator: " "))
             Text("Enter this code on the phone.").font(.title3)
-            Button("Cancel") { model.cancelPairing() }
+            Button("Cancel") { model.cancelPairing() }.systemLabel()
         }
         .padding(80)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

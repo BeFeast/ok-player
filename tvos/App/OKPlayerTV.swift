@@ -102,16 +102,23 @@ struct OKPlayerTV: App {
             Text("Jellyfin").foregroundStyle(Color(.textMuted))
             Spacer()
             // The page has its own way out, and its switch must get the focus.
-            if !showingRemote { Button("Phone Remote") { showingRemote = true } }
+            if !showingRemote { Button("Phone Remote") { showingRemote = true }.systemLabel() }
             if !showingRemote, let user = session.user {
                 Label(user, systemImage: "person.crop.circle")
                     .lineLimit(1).font(.callout)
                 Button("Refresh") { Task { await session.refresh() } }
+                    .systemLabel()
                     .disabled(session.status != nil)
-                Button("Sign Out") { confirmingSignOut = true }
+                Button("Sign Out") { confirmingSignOut = true }.systemLabel()
             }
         }
     }
+}
+
+extension View {
+    /// A plain control turns light in focus and its label dark, but not a label that has the
+    /// colour of the page. The rows and libraries keep that one.
+    func systemLabel() -> some View { foregroundStyle(Color.primary) }
 }
 
 private struct SignInScreen: View {
@@ -124,7 +131,7 @@ private struct SignInScreen: View {
                 Text(code).font(.system(size: 110, weight: .semibold, design: .monospaced))
                     .tracking(16).foregroundStyle(Color(.focus))
                 Text("In Jellyfin, open your profile and enter this code under Quick Connect.")
-                Button("Cancel") { Task { await session.signOut() } }
+                Button("Cancel") { Task { await session.signOut() } }.systemLabel()
             } else if let status = session.status {
                 ProgressView()
                 Text(status).font(.title3)
@@ -135,20 +142,23 @@ private struct SignInScreen: View {
                         .multilineTextAlignment(.center)
                 }
                 if session.saved || session.error != nil {
-                    Button("Try Again") { Task { await session.retry() } }
+                    Button("Try Again") { Task { await session.retry() } }.systemLabel()
                 }
                 if session.saved {
-                    Button("Forget This Account") { Task { await session.signOut() } }
+                    Button("Forget This Account") { Task { await session.signOut() } }.systemLabel()
                 } else {
                     TextField("Server address", text: $session.address)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .systemLabel()
                     if session.address.lowercased().hasPrefix("http://") {
                         Toggle("Allow unencrypted Quick Connect on this LAN for this session",
                                isOn: $session.allowHTTP)
+                            .systemLabel()
                     }
                     Button("Quick Connect") { Task { await session.pair() } }
                         .disabled(session.address.isEmpty)
+                        .systemLabel()
                 }
             }
         }
@@ -210,6 +220,7 @@ private struct LibraryScreen: View {
                 HStack {
                     if session.path.count > 1 {
                         Button("Back") { back() }
+                            .systemLabel()
                             .focused($focus, equals: .back)
                     }
                     Text(session.path.last?.title ?? "Jellyfin").font(.title2).lineLimit(1)
@@ -222,7 +233,7 @@ private struct LibraryScreen: View {
                     // Told beside the button.
                 } else if let error = session.error {
                     Text(error).foregroundStyle(Color(.warning))
-                    Button("Try Again") { Task { await session.refresh() } }
+                    Button("Try Again") { Task { await session.refresh() } }.systemLabel()
                 } else if let status = session.status {
                     HStack { ProgressView(); Text(status) }
                         // The rows are gone, and the focus would jump to the libraries.
@@ -322,6 +333,7 @@ private struct LibraryScreen: View {
                     // Above the list this would push the button off the screen, and the focus with it.
                     HStack(spacing: 28) {
                         Button("Load More") { open(session.path, offset: offset, from: .more) }
+                            .systemLabel()
                             .focused($focus, equals: .more)
                         if loadsMore {
                             if let error = session.error {
