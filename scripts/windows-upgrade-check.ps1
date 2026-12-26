@@ -494,7 +494,8 @@ Scenario '6-queue' {
     Assert ((Get-Difference $off $before.Repeat) -gt 0) 'Repeat is not on.'
     Get-PlayingTime | Out-Null
     Press (Find 'Home' 'Button' $MainWindow)
-    $button = Find 'Restart now' 'Button' $MainWindow -Seconds 240
+    $button = Wait-For 'the button of the update' { Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'UpdateRestartButton' } | Select-Object -First 1 } 240
+    Write-Line "  the button says '$($button.Current.Name)'"
     $watch = [Diagnostics.Stopwatch]::StartNew()
     try { Press $button } catch { Write-Line "  the answer to the press did not come: $($_.Exception.InnerException.Message)" }
     Wait-For 'the end of the old version' { -not (Get-Process -Id $was -ErrorAction Ignore) } 60 | Out-Null
