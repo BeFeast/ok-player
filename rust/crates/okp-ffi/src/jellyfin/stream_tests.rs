@@ -401,6 +401,19 @@ fn a_film_whose_address_was_withdrawn_while_it_played_is_kept_for_the_next_start
 }
 
 #[test]
+fn a_film_goes_on_under_a_new_policy_and_a_song_does_not() {
+    assert!(!unsafe { okp_jellyfin_outlives_policy(ptr::null()) });
+    for (location, goes_on) in [
+        (c"okpjellyfin://open/Jellyfin.mkv", true),
+        (c"okpjellyfin://open/Music.audio", false),
+        (c"/films/film.mkv", false),
+    ] {
+        let said = unsafe { okp_jellyfin_outlives_policy(location.as_ptr()) };
+        assert_eq!(said, goes_on, "{location:?}");
+    }
+}
+
+#[test]
 fn only_a_song_that_was_given_out_can_be_withdrawn() {
     assert!(!unsafe { okp_jellyfin_song_withdrawn(ptr::null()) });
     for (location, withdrawn) in [

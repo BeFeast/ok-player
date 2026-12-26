@@ -17,6 +17,7 @@ use super::*;
 use crate::playlist::KeptQueue;
 use crate::protocol::PlaylistState;
 use okp_core::queue_resume::{self, ResumeQueue, Slot, Unshown};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -98,6 +99,9 @@ pub(super) struct Relaunch {
     // The film that came back and the place it was loaded at, until the engine says where it is.
     // Its document is gone already, so a quit meanwhile writes the queue from here.
     restoring: Option<(PlaylistItem, f64)>,
+    // The films of the library in Up Next, by address. A content policy takes the reference of an
+    // address away while its film plays on.
+    films: HashMap<String, queue_resume::JellyfinRef>,
     // The place of the page in the last playlist the shell was sent.
     announced: Option<u64>,
     rows: Option<Receiver<AuthorizedRows>>,
@@ -134,6 +138,11 @@ impl Relaunch {
     #[cfg(test)]
     pub(super) fn holding(&self) -> bool {
         self.waiting.is_some() && self.pending.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn films_known(&self) -> usize {
+        self.films.len()
     }
 
     #[cfg(test)]
@@ -684,6 +693,15 @@ impl State {
     pub(super) fn changed_playlist(&mut self) -> Option<PlaylistState> {
         let waiting_at = self.waiting_at();
         let changed = self.playlist.take_changed();
+        if changed.is_some() && self.relaunch.public_queue.is_none() {
+            // Closed, replaced or taken out by the shell, as at a sign-out.
+            let rows = self.playlist.list().items();
+            let films = &mut self.relaunch.films;
+            films.retain(|url, _| {
+                rows.iter()
+                    .any(|row| matches!(row, PlaylistItem::Url(it) if it == url))
+            });
+        }
         if changed.is_none() && waiting_at == self.relaunch.announced {
             return None;
         }
@@ -789,7 +807,7 @@ impl State {
         }
         Some((
             self.relaunch.profile.clone()?,
-            ResumeQueue::capture_waiting(list, *position)?,
+            ResumeQueue::capture_waiting(&self.named(list), *position)?,
         ))
     }
 
@@ -910,6 +928,48 @@ impl State {
         }
     }
 
+    /// A film of the library was opened, and its address still says which one it is.
+    pub(super) fn opened_film(&mut self, source: &MediaSource) {
+        if let PlaylistItem::Url(url) = source.to_item()
+            && !self.history.is_private()
+            && let Some((profile, item, edition)) = okp_core::jellyfin::resume_pin(&url)
+        {
+            let film = queue_resume::JellyfinRef {
+                profile,
+                item,
+                edition,
+            };
+            self.relaunch.films.insert(url, film);
+        }
+    }
+
+    /// `list` for the next launch: a film whose address says nothing any more waits for its account
+    /// there, as every title of the library does.
+    fn named(&self, list: &okp_core::playlist::Playlist) -> okp_core::playlist::Playlist {
+        let mut list = list.clone();
+        for (url, film) in &self.relaunch.films {
+            if okp_core::jellyfin::resume_pin(url).is_none() {
+                let row = PlaylistItem::Url(url.clone());
+                while list.replace_item(&row, PlaylistItem::Url(film.unavailable_row())) {}
+            }
+        }
+        list
+    }
+
+    fn capture_named(
+        &self,
+        list: &okp_core::playlist::Playlist,
+        position: f64,
+    ) -> Option<ResumeQueue> {
+        let named = self.named(list);
+        if named.current() == list.current() {
+            ResumeQueue::capture(&named, position)
+        } else {
+            // What plays is a film that now waits like a title that did not open.
+            ResumeQueue::capture_waiting(&named, position)
+        }
+    }
+
     fn capture_queue(&self) -> Option<(PathBuf, ResumeQueue)> {
         let player = self.machine.machine();
         let current = player.snapshot();
@@ -942,7 +1002,7 @@ impl State {
             || self.pending_guest_resume.is_some();
         let live = self.resolved_is_live
             || (!from_copy && current.duration.is_none_or(|length| length <= 0.0));
-        let queue = ResumeQueue::capture(list, position?)?;
+        let queue = self.capture_named(list, position?)?;
         let position = if live && queue.current_is_youtube() {
             0.0
         } else {
@@ -969,7 +1029,7 @@ impl State {
         }
         Some((
             self.relaunch.profile.clone()?,
-            ResumeQueue::capture(list, *position)?,
+            self.capture_named(list, *position)?,
         ))
     }
 
@@ -1005,7 +1065,7 @@ impl State {
         };
         // Not a guess of 0: Play would write that over the place in History.
         let place = place.or_else(|| self.history.saved_position(list.current()?));
-        let queue = ResumeQueue::capture_waiting(list, place.unwrap_or(0.0))
+        let queue = ResumeQueue::capture_waiting(&self.named(list), place.unwrap_or(0.0))
             .filter(ResumeQueue::current_is_youtube)?;
         Some((self.relaunch.profile.clone()?, queue))
     }

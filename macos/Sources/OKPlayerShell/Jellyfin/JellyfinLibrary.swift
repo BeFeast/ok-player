@@ -4,6 +4,8 @@ import Observation
 
 extension MediaSource {
     var isJellyfinStream: Bool { kind == .url && location.hasPrefix("okpjellyfin://") }
+    /// The core lets it play on under a new content policy, as a film of the library.
+    var outlivesPolicy: Bool { isJellyfinStream && location.withCString { okp_jellyfin_outlives_policy($0) } }
 }
 
 struct JellyfinTitle: Decodable, Identifiable, Equatable {
@@ -338,7 +340,7 @@ final class JellyfinLibrary {
     /// Let the core work out who is on screen in an open film and, while power
     /// is plentiful, in the rest of the library ahead of time.
     func prepareScenes(ahead: Bool) {
-        guard user != nil, !applyingVisibility, !privateSession, !previewing,
+        guard user != nil, !applyingVisibility, !policyOwed, !privateSession, !previewing,
               scouted?.account != account || scouted?.ahead != ahead else { return }
         scouted = (account, ahead)
         send(["action": "scout", "library": ahead]) { _ in }
@@ -384,6 +386,24 @@ final class JellyfinLibrary {
     private(set) var showAdult = false
     private(set) var applyingVisibility = false
     var canChangeVisibility: Bool { user != nil && !applyingVisibility }
+    /// The server has not answered the content policy, so nothing is listed. The account stays and what plays
+    /// goes on. The next request sends the policy again, ahead of itself.
+    private(set) var policyOwed = false
+    /// Why, while it is owed.
+    private(set) var policyProblem: String?
+    /// The owed policy is on its way again. What is asked for meanwhile waits for its answer.
+    private(set) var payingPolicy = false
+    /// The viewer asked for a refresh while it was on its way, perhaps after a library was hidden.
+    @ObservationIgnored private var refreshesAgain = false
+    @ObservationIgnored private var afterPolicy: [(request: [String: Any], reply: (JellyfinReply) -> Void)] = []
+    /// The last policy that got through showed adult content: what plays may be of it.
+    @ObservationIgnored private var adultApplied = false
+    /// A policy that is owed is sent again after this time by itself: a phone and a film that plays wait for it too.
+    static let policyRetry: TimeInterval = 30
+    @ObservationIgnored var later: (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+    @ObservationIgnored private var policyTries = 0
     let quickConnectCopy = QuickConnectCopy()
     @ObservationIgnored var quickConnectPollInterval: TimeInterval = 5
     @ObservationIgnored var openQuickConnectURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
@@ -486,7 +506,7 @@ final class JellyfinLibrary {
     @ObservationIgnored private var requested: Set<String> = []
     @ObservationIgnored private var wideRequests: Set<String> = []
     @ObservationIgnored private var previewing = false
-    @ObservationIgnored private let send: Send
+    @ObservationIgnored private let transport: Send
     @ObservationIgnored var lanRoute: () -> [String: String]? = { nil }
     @ObservationIgnored var hintCache: () -> JellyfinHintCache? = { nil }
     @ObservationIgnored var privateLibraries: () throws -> [String] = { [] }
@@ -609,6 +629,9 @@ final class JellyfinLibrary {
     }
 
     @ObservationIgnored private var armed: String?
+    /// What was followed when a new content policy was sent, and where it is since. It is followed again once the
+    /// policy got through, also when it is paused by then.
+    @ObservationIgnored private var followed: (sample: ViewingSample, moved: Bool)?
     /// What was open when the viewer cleared the places or switched the private session, or what the
     /// core refused: it is not followed again until it is opened anew.
     @ObservationIgnored private var clearedStream: String?
@@ -679,7 +702,21 @@ final class JellyfinLibrary {
         shareClient = connection.share
         sortStore = JellyfinSortStore(defaults: .standard)
     }
-    init(send: @escaping Send) { self.send = send }
+    init(send: @escaping Send) { transport = send }
+
+    /// What the core answers without a policy: the sign-in itself, and the place of a film that plays.
+    private static let needsNoPolicy: Set<String> = ["connect", "login", "poll", "restore", "disconnect", "logout",
+                                                     "visibility", "observe", "cancelcompare"]
+
+    private func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void) {
+        guard policyOwed, !Self.needsNoPolicy.contains(request["action"] as? String ?? "") else {
+            transport(request, reply)
+            return
+        }
+        guard !privateSession else { reply(JellyfinReply(error: policyProblem)); return }
+        afterPolicy.append((request, reply))
+        payPolicy()
+    }
 
     /// Prefill an explicitly configured server without initiating a connection.
     func useConfiguredServerIfEmpty() {
@@ -871,9 +908,122 @@ final class JellyfinLibrary {
         applyVisibility(enabled, user: user)
     }
 
+    private func policyRequest(_ enabled: Bool, libraries: [String]) -> [String: Any] {
+        var request: [String: Any] = ["action": "visibility", "show_adult": enabled, "private_libraries": libraries, "libraries": true]
+        if privateSession {
+            request["private_session"] = true
+        } else if let directory = viewingDirectory {
+            var config: [String: Any] = ["directory": directory.path, "retention_days": retentionDays]
+            if let viewingDataDirectory { config["data_directory"] = viewingDataDirectory.path }
+            if let posterCacheDirectory { config["cache_directory"] = posterCacheDirectory.path }
+            request["viewing"] = config
+        }
+        return request
+    }
+
+    private func policyApplied(_ reply: JellyfinReply, showsAdult: Bool, roots: Set<String>) {
+        preferenceProfile = privateSession ? nil : reply.preferenceProfile
+        viewingAvailable = !privateSession && reply.viewing == true
+        playlistProfile = viewingAvailable ? reply.playlistProfile : nil
+        viewingWritable = viewingAvailable && reply.writable == true
+        revokePending = viewingAvailable && reply.revokePending == true
+        syncEnabled = viewingWritable && !revokePending && reply.sync == true
+        libraries = reply.libraries ?? []
+        navigator.setLibraries(libraries)
+        appliedPrivateLibraries = roots
+        showAdult = showsAdult
+        adultApplied = showsAdult
+        policyOwed = false
+        policyProblem = nil
+        applyingVisibility = false
+        busy = false
+        guard let film = followed, !privateSession, viewingWritable else { return }
+        followed = nil
+        guard armed == nil, film.sample.stream != clearedStream else { return }
+        armed = film.sample.stream
+        guard film.moved else { return }
+        lastSample = film.sample
+        lastSent = ProcessInfo.processInfo.systemUptime
+        sendSample(film.sample, stopped: false, finished: false)
+    }
+
+    /// A library that was hidden since may hold what plays. Its rows go with it.
+    private func endHidden(_ roots: Set<String>) {
+        guard !showAdult, !roots.isSubset(of: appliedPrivateLibraries) else { return }
+        followed = nil
+        stopDirectPlay()
+        viewingChanged?()
+    }
+
+    /// The account stays signed in. The old lists may hold what the new policy hides, so they are gone already.
+    private func policyIsOwed(_ error: String?) {
+        policyOwed = true
+        policyProblem = (error ?? "Couldn’t verify access to your library.") + " You are still signed in to Jellyfin."
+        applyingVisibility = false
+        busy = false
+        policyTries += 1
+        later(Self.policyRetry) { [weak self, epoch = account, tries = policyTries] in
+            guard let self, epoch == account, tries == policyTries else { return }
+            payPolicy()
+        }
+        visibilityChanged?()
+    }
+
+    private func policyExpired(_ reply: JellyfinReply) {
+        if restoring || usingSavedLogin { expireSignIn(); return }
+        signOut()
+        problem = reply.error ?? "Could not apply the Jellyfin content filter. Sign in again."
+    }
+
+    /// Send the owed policy, once for everything that waits for it.
+    private func payPolicy() {
+        guard policyOwed, !payingPolicy, !privateSession, user != nil else { return }
+        refreshesAgain = false
+        let roots: Set<String>
+        do {
+            roots = Set(try privateLibraries())
+        } catch {
+            policyIsOwed("Couldn’t read the Jellyfin private library list.")
+            answerWaiting(JellyfinReply(error: policyProblem))
+            return
+        }
+        payingPolicy = true
+        endHidden(roots)
+        transport(policyRequest(showAdult, libraries: Array(roots))) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            payingPolicy = false
+            if reply.expired == true { policyExpired(reply); return }
+            // Whatever this answer is, it is about the list from before.
+            if refreshesAgain { payPolicy(); return }
+            if let error = reply.error {
+                policyIsOwed(error)
+                answerWaiting(JellyfinReply(error: policyProblem))
+                return
+            }
+            policyApplied(reply, showsAdult: showAdult, roots: roots)
+            visibilityChanged?()
+            if playlistProfile != nil {
+                viewingChanged?()
+                signInSettled?()
+            }
+            let waiting = afterPolicy
+            afterPolicy = []
+            for (request, reply) in waiting { send(request, reply: reply) }
+            // The page asks for itself, or shows what it did before.
+            if !waiting.contains(where: { $0.request["browse"] as? Bool == true }) { search() }
+            refreshViewingHistory()
+        }
+    }
+
+    private func answerWaiting(_ answer: JellyfinReply) {
+        let waiting = afterPolicy
+        afterPolicy = []
+        for (_, reply) in waiting { reply(answer) }
+    }
+
     private func applyVisibility(_ enabled: Bool, user name: String, hint: String? = nil, refreshing: Bool = false,
                                  remember: Bool? = nil) {
-        let stop = showAdult && !enabled
+        let stop = adultApplied && !enabled
         let savedQuery = refreshing ? query : ""
         let savedGenre = refreshing ? genre : ""
         let savedYear = refreshing ? year : nil
@@ -897,7 +1047,7 @@ final class JellyfinLibrary {
         // Reapplying visibility revokes the entire client, including the
         // queue and all active readers. Never do that for a routine refresh
         // during playback. A newly hidden root must still take effect now.
-        if refreshing, enabled || roots.isSubset(of: appliedPrivateLibraries),
+        if refreshing, !policyOwed, enabled || roots.isSubset(of: appliedPrivateLibraries),
            armed != nil || lastSample != nil || pendingStops > 0 || !queued.isEmpty || hasPlaylistStreams() ||
            musicTrack != nil || parkedMusicTrack != nil || musicLoading || pendingQueueChanges > 0 || playingQueued || busy || changingConsent || comparisonProgress != nil {
             refreshViewingHistory()
@@ -905,11 +1055,17 @@ final class JellyfinLibrary {
             return
         }
         // An existing stream might belong to a newly hidden folder.
-        let hides = refreshing && !enabled && !roots.isSubset(of: appliedPrivateLibraries)
+        let hides = (refreshing || policyOwed) && !enabled && !roots.isSubset(of: appliedPrivateLibraries)
         // A film that plays from its verified copy goes on. The core asks the new policy about it.
         let copy = privateSession ? nil : verifiedFile
         let closed = stop || hides ? lastPlace(besides: copy?.token) : nil
+        var goesOn = followed
+        if goesOn == nil, let stream = lastSample?.stream ?? armed {
+            goesOn = (lastSample ?? ViewingSample(stream: stream, position: 0, duration: 0, playing: false), false)
+        }
         clearCatalogue()
+        let ends = privateSession || ((stop || hides) && goesOn?.sample.stream != copy?.token)
+        followed = ends ? nil : goesOn
         verifiedFile = copy
         // Ahead of the policy, so the one the film was watched under still keeps its place.
         if let closed { sendSample(closed, stopped: true, finished: false) }
@@ -918,29 +1074,29 @@ final class JellyfinLibrary {
         viewingChanged?()
         if stop {
             showAdult = false
+            adultApplied = false
             stopDirectPlay()
         }
         visibilityChanged?()
         if hides { stopDirectPlay() }
         let guest = privateSession
-        var request: [String: Any] = ["action": "visibility", "show_adult": enabled, "private_libraries": libraries, "libraries": true]
-        if guest {
-            request["private_session"] = true
-        } else if let directory = viewingDirectory {
-            var config: [String: Any] = ["directory": directory.path, "retention_days": retentionDays]
-            if let viewingDataDirectory { config["data_directory"] = viewingDataDirectory.path }
-            if let posterCacheDirectory { config["cache_directory"] = posterCacheDirectory.path }
-            request["viewing"] = config
-        }
-        send(request) { [weak self, epoch = account] reply in
+        send(policyRequest(enabled, libraries: libraries)) { [weak self, epoch = account] reply in
             guard let self, epoch == account else { return }
-            guard reply.error == nil, reply.expired != true else {
-                if restoring || usingSavedLogin {
-                    if reply.expired == true { expireSignIn() }
-                    else {
-                        let reason = reply.error ?? "Couldn’t verify access to your library."
-                        restoreFailed(reason + " Your sign-in is still saved.")
-                    }
+            if reply.expired == true { policyExpired(reply); return }
+            guard reply.error == nil else {
+                if user != nil {
+                    showAdult = enabled
+                    query = savedQuery
+                    genre = savedGenre
+                    year = savedYear
+                    keep = savedPin
+                    policyIsOwed(reply.error)
+                    return
+                }
+                // The first policy of a sign-in: there is nowhere to go but back.
+                if restoring {
+                    let reason = reply.error ?? "Couldn’t verify access to your library."
+                    restoreFailed(reason + " Your sign-in is still saved.")
                     return
                 }
                 signOut()
@@ -955,18 +1111,7 @@ final class JellyfinLibrary {
             }
             if let hint, !guest { hintCache()?.save(hint) }
             user = name
-            preferenceProfile = guest ? nil : reply.preferenceProfile
-            viewingAvailable = !guest && reply.viewing == true
-            playlistProfile = viewingAvailable ? reply.playlistProfile : nil
-            viewingWritable = viewingAvailable && reply.writable == true
-            revokePending = viewingAvailable && reply.revokePending == true
-            syncEnabled = viewingWritable && !revokePending && reply.sync == true
-            self.libraries = reply.libraries ?? []
-            navigator.setLibraries(self.libraries)
-            appliedPrivateLibraries = roots
-            showAdult = enabled
-            applyingVisibility = false
-            busy = false
+            policyApplied(reply, showsAdult: enabled, roots: roots)
             query = savedQuery
             genre = savedGenre
             year = savedYear
@@ -1515,6 +1660,12 @@ final class JellyfinLibrary {
 
     func refresh() {
         guard let user, !applyingVisibility, !previewing else { return }
+        if policyOwed, !privateSession {
+            guard payingPolicy else { payPolicy(); return }
+            refreshesAgain = true
+            if let roots = try? privateLibraries() { endHidden(Set(roots)) }
+            return
+        }
         // Refresh the core's root membership snapshot before asking for rows.
         applyVisibility(showAdult, user: user, refreshing: true)
     }
@@ -1570,6 +1721,7 @@ final class JellyfinLibrary {
     // Refresh progress without reconfiguring the account, closing a live
     // reader, or replacing the current selection or movie filters.
     func revisitHome() {
+        payPolicy()
         guard homeReady, shelf == .home, searchTerm.isEmpty, directory == nil, user != nil,
               !applyingVisibility, !previewing, !privateSession else { return }
         if viewingAvailable {
@@ -1972,10 +2124,12 @@ final class JellyfinLibrary {
         sessionNotice = nil
         let stop = user != nil
         let closed = lastPlace()
+        followed = nil
         clearCatalogue()
         // Still ahead of the end of the login, so its place is kept.
         if let closed { sendSample(closed, stopped: true, finished: false) }
         user = nil
+        adultApplied = false
         verifiedLAN = false
         appliedPrivateLibraries.removeAll()
         pairing = nil
@@ -2015,6 +2169,10 @@ final class JellyfinLibrary {
         sessionSorts = [:]
         revision += 1
         account += 1
+        policyOwed = false
+        policyProblem = nil
+        payingPolicy = false
+        answerWaiting(JellyfinReply(error: "Open the library again."))
         invalidateViewing()
         browsing += 1
         projection += 1
@@ -2221,6 +2379,7 @@ extension JellyfinLibrary {
     }
 
     func clearViewingHistory() {
+        followed = nil
         musicSession.clearRecentAlbums()
         seenPhotos = []
         // The places of every account go at once, before anything a server is still asked for. What is open
@@ -2262,6 +2421,7 @@ extension JellyfinLibrary {
 
     var reportingSummary: String {
         if privateSession { return "Private Session · No history or progress is saved." }
+        if policyOwed { return "Progress sharing waits for your Jellyfin server." }
         if !viewingAvailable { return "Direct Play · Progress sharing unavailable for this profile." }
         if revokePending { return "Sharing is paused. Retry saving before quitting or sharing may resume on your next launch." }
         if !viewingWritable { return "Could not save viewing history for this profile." }
@@ -2316,16 +2476,14 @@ extension JellyfinLibrary {
                 reset()
             }
         }
+        if let film = followed { followed = guest ? nil : moved(film, to: snapshot) }
         guard !guest, viewingWritable, user != nil, !applyingVisibility else { return }
         if let source = snapshot.source, let episodeSource, episodeSource.stream != source.location,
            snapshot.status == .opening || snapshot.status == .playing {
             skipNextEpisode()
             self.episodeSource = nil
         }
-        var stream = snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
-        if let verifiedFile, snapshot.source?.kind == .local, snapshot.source?.location == verifiedFile.path {
-            stream = verifiedFile.token
-        }
+        let stream = followedStream(of: snapshot)
         // A decoder error can arrive with mpv's EOF. Preserve the last
         // measured time instead of reporting the duration as watched.
         let failedEnd = batch?.events.contains {
@@ -2376,6 +2534,24 @@ extension JellyfinLibrary {
             lastSent = now
             sendSample(sample, stopped: ended, finished: ended && finished)
         }
+    }
+
+    private func followedStream(of snapshot: SessionSnapshot) -> String? {
+        if let verifiedFile, snapshot.source?.kind == .local, snapshot.source?.location == verifiedFile.path {
+            return verifiedFile.token
+        }
+        return snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
+    }
+
+    /// Where a film is that goes on while its policy is on its way or owed. `nil` once it is over.
+    private func moved(_ film: (sample: ViewingSample, moved: Bool),
+                       to snapshot: SessionSnapshot) -> (sample: ViewingSample, moved: Bool)? {
+        guard followedStream(of: snapshot) == film.sample.stream,
+              snapshot.status == .playing || snapshot.status == .paused else { return nil }
+        guard let position = snapshot.timePos, let duration = snapshot.duration, duration > 0,
+              position.isFinite, duration.isFinite, position >= 0 else { return film }
+        let playing = snapshot.status == .playing && !snapshot.buffering
+        return (ViewingSample(stream: film.sample.stream, position: position, duration: duration, playing: playing), true)
     }
 
     /// A new source was opened by the viewer or came up in the queue, also when the player stays paused over it.
@@ -2520,7 +2696,7 @@ extension JellyfinLibrary {
     /// on the library worker, serialized with sign-in and visibility changes.
     @MainActor
     func playlistRequest(_ request: [String: Any]) async throws -> JellyfinReply {
-        guard !privateSession, !applyingVisibility, user != nil, playlistProfile != nil,
+        guard !privateSession, !applyingVisibility, user != nil, playlistProfile != nil || policyOwed,
               pendingQueueChanges == 0, !playingQueued else { throw SavedPlaylistQueue.Failure.jellyfin }
         let epoch = account
         let reply: JellyfinReply = await withCheckedContinuation { continuation in

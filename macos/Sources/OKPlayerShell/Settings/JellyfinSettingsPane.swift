@@ -76,6 +76,8 @@ final class JellyfinSettingsPane: NSView {
             note.stringValue = "Applying content filter…"
         } else if library.user == nil {
             note.stringValue = "Sign in to Jellyfin Library (⌘J) to enable this for one session."
+        } else if let problem = library.policyProblem {
+            note.stringValue = problem
         } else {
             note.stringValue = "Resets when you sign out or quit. Turning this off stops Jellyfin playback."
         }
