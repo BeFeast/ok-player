@@ -104,6 +104,10 @@ if [[ "${1:-}" == "--inner" ]]; then
     part idle-footer-0 "$1" >/dev/null 2>&1 && part idle-footer-button-0 "$1" >/dev/null 2>&1
   }
 
+  home_buttons_are_published() {
+    part idle-actions-0 "$1" >/dev/null 2>&1
+  }
+
   # The window takes the shape of the film once it knows it. Whether that is over: the size is the
   # same for a second.
   size_has_settled() {
@@ -270,6 +274,8 @@ if [[ "${1:-}" == "--inner" ]]; then
   }
   pull_until_moved "$window_id" "$from_x" "$from_y" || {
     xdotool mouseup 1
+    wait_for_drag_sequence_handoff "$OUT_DIR/playback-app.log" "$cancel_sequence" ||
+      echo "Escape-cancelled drag sequence $cancel_sequence did not produce a native handoff" >&2
     echo "the drag to be cancelled did not move the window" >&2
     tell_drag "$window_id" "$from_x" "$from_y" "$OUT_DIR/playback-app.log"
     exit 1
@@ -291,18 +297,17 @@ if [[ "${1:-}" == "--inner" ]]; then
     sleep 0.25
   done
   returns=0
-  for _ in $(seq 1 40); do
+  if home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from"; then
+    wait_until "Home shows its buttons" "$OUT_DIR/playback-app.log" \
+      home_buttons_are_published "$OUT_DIR/playback-app.log"
+  fi
+  for _ in 1 2 3; do
     home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" || break
-    # Home is there before its buttons are.
-    if ! part idle-actions-0 "$OUT_DIR/playback-app.log" >"$OUT_DIR/actions.txt" 2>/dev/null; then
-      sleep 0.25
-      continue
-    fi
-    read -r actions_x actions_y _ actions_h <"$OUT_DIR/actions.txt"
+    read -r actions_x actions_y _ actions_h < <(part idle-actions-0 "$OUT_DIR/playback-app.log")
     returns=$((returns + 1))
     xdotool mousemove --window "$window_id" "$((actions_x + 30))" "$((actions_y + actions_h / 2))" click 1
     # A second click that comes while the first is still on its way would hit the film.
-    for _ in $(seq 1 50); do
+    for _ in $(seq 1 100); do
       home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" || break
       sleep 0.1
     done
