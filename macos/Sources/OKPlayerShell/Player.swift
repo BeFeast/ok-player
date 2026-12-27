@@ -1293,6 +1293,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             waitingForViewing = false
             sender?.reply(toApplicationShouldTerminate: true)
         }
+        settings.updates.quitIsAccepted()
         guard jellyfinLibrary.flushViewingBeforeQuit(complete) else { return .terminateNow }
         waitingForViewing = true
         _ = client?.dispatch(.setPaused(paused: true))
@@ -1754,6 +1755,7 @@ public enum PlayerLauncher {
     public static func run() {
         if let status = UpdateStartProof.runIfRequested(CommandLine.arguments) { exit(status) }
         if let status = DocumentTypeCheck.runIfRequested(CommandLine.arguments) { exit(status) }
+        UpdateFirstStart().begin()
         // A malformed verification invocation must never start an ordinary session.
         if CommandLine.arguments.contains(where: { $0.hasPrefix("--verify-") }),
            VerificationOptions.launch == nil {

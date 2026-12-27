@@ -66,6 +66,14 @@ int main(int argc, char **argv) {
     }
     note("opened");
     const char *restarted = getenv("OKP_UPDATE_RESTART_RECEIPT");
+    if (restarted && PROOF == 5) {
+        // Takes the installed bundle away, so that the updater cannot put the old one back there.
+        char here[2048], gone[2100];
+        snprintf(here, sizeof here, "%s", argv[0]);
+        *strstr(here, "/Contents/") = 0;
+        snprintf(gone, sizeof gone, "%s.gone", here);
+        return rename(here, gone) ? 4 : 1;
+    }
     if (restarted) return receipt(restarted);
     for (;;) pause();
 }
@@ -114,6 +122,7 @@ class UpdateAtQuit(unittest.TestCase):
         (cls.root / "player.c").write_text(PLAYER_C)
         cls.old = cls.bundle(OLD)
         cls.new = {name: cls.release_of(NEW, proof) for proof, name in enumerate(["good", "fails", "hangs", "silent"])}
+        cls.new["vanishes"] = cls.release_of(NEW, 5)
         cls.newer = cls.release_of(NEWER, 0)
 
     @classmethod
@@ -186,10 +195,18 @@ class UpdateAtQuit(unittest.TestCase):
 
     def end_players(self):
         for line in self.record.read_text().splitlines() if self.record.exists() else []:
-            try:
-                os.kill(int(line.split()[2]), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            pid = line.split()[2]
+            # Someone uses this Mac, and the number may belong to another program by now.
+            if self.program(pid).startswith(f"{self.root}/"):
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    @staticmethod
+    def program(pid):
+        shown = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True, check=False)
+        return shown.stdout.strip()
 
     # the pieces ---------------------------------------------------------------
     def publish(self, release):
@@ -261,12 +278,32 @@ class UpdateAtQuit(unittest.TestCase):
         return sorted(self.work.glob(".okp-update-*"))
 
     def installed(self):
-        command("codesign", "--verify", "--deep", "--strict", self.target)
-        return plistlib.loads((self.target / "Contents/Info.plist").read_bytes())["CFBundleVersion"]
+        return self.build_of(self.target)
 
     def assert_refused(self, updater, reason):
         self.assertEqual(self.end(updater), 1)
         self.assertEqual(updater.stderr.read(), reason + "\n")
+
+    def assert_installed(self, previous=OLD):
+        """The new build is in place, and the previous one waits until that has started once."""
+        self.assertEqual(self.installed(), NEW)
+        stage, = self.stages()
+        self.assertEqual(self.build_of(stage / APP), previous)
+        self.assertEqual(sorted(path.name for path in stage.iterdir()), [".claim", ".previous", APP])
+        # No clean-up takes it before, also when an earlier player asks for one.
+        self.clean()
+        self.assertEqual(self.stages(), [stage])
+        return stage
+
+    def start_is_through(self, stage):
+        """What the app does when its first start got to the end."""
+        (stage / ".previous").unlink()
+        self.clean()
+
+    @staticmethod
+    def build_of(app):
+        command("codesign", "--verify", "--deep", "--strict", app)
+        return plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleVersion"]
 
     def assert_untouched(self, inode, opened=1):
         self.assertEqual((self.installed(), self.target.stat().st_ino), (OLD, inode))
@@ -279,10 +316,11 @@ class UpdateAtQuit(unittest.TestCase):
         self.assertEqual(self.notes("proof"), [])
         self.quit(player, updater)
         self.assertEqual(self.end(updater), 0, updater.stderr.read())
-        self.assertEqual(self.installed(), NEW)
-        self.assertEqual(self.stages(), [])
+        stage = self.assert_installed()
         self.assertEqual(len(self.notes("proof")), 1)
         self.assertEqual([build for build, _ in self.notes("opened")], [OLD])
+        self.start_is_through(stage)
+        self.assertEqual((self.installed(), self.stages()), (NEW, []))
 
     def test_a_quit_while_restart_now_asks_the_channel_installs_and_opens_nothing(self):
         player, updater = self.staged()
@@ -293,9 +331,19 @@ class UpdateAtQuit(unittest.TestCase):
         self.quit(player, updater)
         self.server.answer.set()
         self.assertEqual(self.end(updater), 0, updater.stderr.read())
-        self.assertEqual(self.installed(), NEW)
-        self.assertEqual(self.stages(), [])
+        self.assert_installed()
         self.assertEqual([build for build, _ in self.notes("opened")], [OLD])
+
+    def test_the_limit_counts_from_the_word_also_while_restart_now_asks_the_channel(self):
+        player, updater = self.staged(OKP_TEST_QUIT_LIMIT_MS=1500)
+        inode = self.target.stat().st_ino
+        self.server.slow = "/latest.json"
+        updater.stdin.write("confirm\n")
+        updater.stdin.flush()
+        self.assertTrue(self.server.asked.wait(WAIT))
+        self.quit(player, updater)
+        self.assert_refused(updater, "it took too long")
+        self.assert_untouched(inode)
 
     def test_restart_now_opens_the_new_build_as_before(self):
         player, updater = self.staged()
@@ -311,6 +359,22 @@ class UpdateAtQuit(unittest.TestCase):
         self.assertEqual(self.installed(), NEW)
         self.assertEqual([build for build, _ in self.notes("opened")], [OLD, NEW])
         self.assertEqual(self.notes("proof"), [])
+        self.assertEqual(self.stages(), [], "Restart Now has seen the new build start")
+
+    def test_the_backup_that_restart_now_could_not_put_back_stays(self):
+        player, updater = self.staged("vanishes")
+        for word in ("confirm", "commit"):
+            updater.stdin.write(word + "\n")
+            updater.stdin.flush()
+            if word == "confirm":
+                self.assertEqual(updater.stdout.readline(), "confirmed\n")
+        updater.stdin.close()
+        player.kill()
+        player.wait()
+        self.assertEqual(self.end(updater), 1)
+        stage, = self.stages()
+        self.clean()
+        self.assertEqual(self.build_of(stage / APP), OLD)
 
     def test_the_updater_waits_for_the_end_of_the_player(self):
         player, updater = self.staged()
@@ -391,10 +455,12 @@ class UpdateAtQuit(unittest.TestCase):
         for how in ("fails", "hangs", "silent"):
             with self.subTest(how=how):
                 self.setUp()
-                player, updater = self.staged(how, OKP_TEST_QUIT_LIMIT_MS=4000)
+                # Only the one that hangs may run into a limit.
+                limits = {"OKP_TEST_PROOF_LIMIT_S": 1} if how == "hangs" else {}
+                player, updater = self.staged(how, **limits)
                 inode = self.target.stat().st_ino
                 self.quit(player, updater)
-                self.assert_refused(updater, {"fails": "it did not start (exit status: 3)", "hangs": "it took too long",
+                self.assert_refused(updater, {"fails": "it did not start (exit status: 3)", "hangs": "it did not start (signal: 14 (SIGALRM))",
                                               "silent": "it started without saying which build it is"}[how])
                 self.assert_untouched(inode)
                 (_, proof), = self.notes("proof")
@@ -489,6 +555,16 @@ while [ "$(grep -c ^opened "$OKP_TEST_RECORD")" -eq "$n" ]; do sleep 0.01; done
         self.assertEqual(len(self.notes("proof")), 1)
         self.assert_untouched(inode)
 
+    def test_a_build_that_changed_after_its_proof_does_not_get_the_place(self):
+        script = self.work / "hook"
+        script.write_text(f"#!/bin/bash\n[ $1 = before ] && echo x >> '{self.work}'/.okp-update-*/'{APP}/{PLAYER}'\n")
+        script.chmod(0o700)
+        player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=script)
+        inode = self.target.stat().st_ino
+        self.quit(player, updater)
+        self.assert_refused(updater, "the signature of the update is not valid")
+        self.assert_untouched(inode)
+
     def test_a_player_opened_just_before_the_exchange_gets_its_build_back(self):
         player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=self.hook("before"))
         inode = self.target.stat().st_ino
@@ -504,8 +580,7 @@ while [ "$(grep -c ^opened "$OKP_TEST_RECORD")" -eq "$n" ]; do sleep 0.01; done
         player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=self.hook("after"))
         self.quit(player, updater)
         self.assertEqual(self.end(updater), 0, updater.stderr.read())
-        self.assertEqual(self.installed(), NEW)
-        self.assertEqual(self.stages(), [])
+        self.assert_installed()
         _, again = self.notes("opened")
         self.assertEqual(again[0], NEW)
         self.assertTrue(self.runs(int(again[1])))
@@ -514,19 +589,108 @@ while [ "$(grep -c ^opened "$OKP_TEST_RECORD")" -eq "$n" ]; do sleep 0.01; done
         player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=self.hook("before", "after"))
         self.quit(player, updater)
         self.assertEqual(self.end(updater), 0, updater.stderr.read())
+        stage = self.assert_installed()
+        _, previous, new = self.notes("opened")
+        self.assertEqual((previous[0], new[0]), (OLD, NEW))
+        self.assertEqual(self.executes(previous[1]), stage / APP / PLAYER)
+        self.start_is_through(stage)
+        self.assert_removed_only_when_free(stage, previous[1])
         self.assertEqual(self.installed(), NEW)
+
+    def assert_removed_only_when_free(self, stage, pid):
+        """Nothing is removed under a player that still runs from there."""
+        self.assertEqual(self.stages(), [stage])
+        self.assertTrue((stage / APP / PLAYER).exists())
+        os.kill(int(pid), signal.SIGKILL)
+        self.until("that player has ended", lambda: not self.runs(int(pid)))
+        self.clean()
+        self.assertEqual(self.stages(), [])
+
+    def test_a_player_opened_during_the_way_back_of_an_exchange_keeps_its_files(self):
+        # One before the exchange, so the previous build gets its place back; and one on the new
+        # build just before that, which goes into the folder with it.
+        player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=self.hook("before", "back"))
+        self.quit(player, updater)
+        self.assert_refused(updater, "the player was opened again")
+        self.assertEqual(self.installed(), OLD)
         _, previous, new = self.notes("opened")
         self.assertEqual((previous[0], new[0]), (OLD, NEW))
         stage, = self.stages()
-        self.assertEqual(self.executes(previous[1]), stage / APP / PLAYER)
-        # The next start cleans up, but not under the player that still runs from there.
+        self.assertEqual(self.executes(new[1]), stage / APP / PLAYER)
+        self.clean()
+        self.assert_removed_only_when_free(stage, new[1])
+
+    # the first start ----------------------------------------------------------
+    def installed_at_quit(self):
+        player, updater = self.staged()
+        self.quit(player, updater)
+        self.assertEqual(self.end(updater), 0, updater.stderr.read())
+        return self.assert_installed()
+
+    def go_back(self, pid):
+        """What the new build asks for at its second start, before it is an app."""
+        updater = subprocess.run([UPDATER, "fixture-back", "beta", NEW, SOURCE, self.target, str(self.server.server_port),
+                                  self.key_file, str(pid)], env=self.environment(), capture_output=True, text=True,
+                                 check=False, timeout=WAIT)
+        return updater.returncode, updater.stdout, updater.stderr
+
+    def test_a_build_that_did_not_get_through_its_first_start_gives_the_place_back(self):
+        stage = self.installed_at_quit()
+        failed = self.open_player()
+        (stage / ".tried").touch()
+        self.assertEqual(self.go_back(failed.pid), (0, "back\n", ""))
+        self.assertEqual(self.installed(), OLD)
+        self.assertEqual(self.build_of(stage / APP), NEW)
+        self.assertEqual(self.notes("opened")[-1][0], NEW, "who asked opens the previous build itself")
+        # It still runs from the folder, until it becomes the previous build.
         self.clean()
         self.assertEqual(self.stages(), [stage])
-        os.kill(int(previous[1]), signal.SIGKILL)
-        self.until("the previous player has ended", lambda: not self.runs(int(previous[1])))
+        failed.kill()
+        failed.wait()
         self.clean()
-        self.assertEqual(self.stages(), [])
+        self.assertEqual((self.installed(), self.stages()), (OLD, []))
+
+    def test_there_is_no_way_back_before_an_attempt_or_after_a_good_start(self):
+        stage = self.installed_at_quit()
+        inode = self.target.stat().st_ino
+        failed = self.open_player()
+        nothing = (1, "", "There is no previous build to go back to.\n")
+        self.assertEqual(self.go_back(failed.pid), nothing)
+        (stage / ".tried").touch()
+        (stage / ".previous").rename(self.work / "note")
+        self.assertEqual(self.go_back(failed.pid), nothing)
+        self.assertEqual((self.installed(), self.target.stat().st_ino), (NEW, inode))
+
+    def test_another_player_on_the_failed_build_keeps_it_in_place(self):
+        stage = self.installed_at_quit()
+        failed, other = self.open_player(), self.open_player()
+        (stage / ".tried").touch()
+        self.assertEqual(self.go_back(failed.pid), (1, "", "Another player runs from this build.\n"))
         self.assertEqual(self.installed(), NEW)
+        self.assertIsNone(other.poll())
+        other.kill()
+        other.wait()
+        self.assertEqual(self.go_back(failed.pid)[0], 0)
+        self.assertEqual(self.installed(), OLD)
+
+    def test_a_damaged_previous_build_does_not_get_the_place(self):
+        stage = self.installed_at_quit()
+        failed = self.open_player()
+        (stage / ".tried").touch()
+        with (stage / APP / PLAYER).open("ab") as program:
+            program.write(b"x")
+        status, said, error = self.go_back(failed.pid)
+        self.assertEqual((status, said), (1, ""))
+        self.assertIn("codesign failed", error)
+        self.assertEqual(self.installed(), NEW)
+
+    def test_the_way_back_of_another_build_is_no_way_back(self):
+        # The viewer has put a copy of his own there since.
+        stage = self.installed_at_quit()
+        shutil.rmtree(self.target)
+        command("ditto", self.old, self.target)
+        self.clean()
+        self.assertEqual((self.installed(), self.stages()), (OLD, []), stage)
 
     # cleaning up --------------------------------------------------------------
     def clean(self):
@@ -535,7 +699,7 @@ while [ "$(grep -c ^opened "$OKP_TEST_RECORD")" -eq "$n" ]; do sleep 0.01; done
         self.assertEqual((updater.returncode, out), (0, ""), error)
 
     def test_an_updater_that_is_ended_in_the_middle_leaves_nothing_half_done(self):
-        player, updater = self.staged("hangs")
+        player, updater = self.staged("hangs", OKP_TEST_PROOF_LIMIT_S=3)
         inode = self.target.stat().st_ino
         self.clean()
         self.assertEqual(len(self.stages()), 1, "an updater that waits keeps its folder")
@@ -547,7 +711,9 @@ while [ "$(grep -c ^opened "$OKP_TEST_RECORD")" -eq "$n" ]; do sleep 0.01; done
         self.end(updater)
         self.assertEqual((self.installed(), self.target.stat().st_ino), (OLD, inode))
         self.assertEqual(len(self.stages()), 1)
-        os.kill(int(self.notes("proof")[0][1]), signal.SIGKILL)
+        # Nobody ends it: it has a time of its own.
+        (_, proof), = self.notes("proof")
+        self.until("the proof has ended by itself", lambda: not self.runs(int(proof)))
         self.clean()
         self.assert_untouched(inode)
 

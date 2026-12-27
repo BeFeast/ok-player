@@ -2093,6 +2093,14 @@ esac
             shutil.copy(ROOT / name, self.repo / name)
         (self.repo / "macos/Sources/COKPCore").mkdir(parents=True)
         (self.repo / "scripts/generate-macos-palette.py").write_text("")
+        # In place of the updater tests: which program they were given, and how they end.
+        (self.repo / "scripts/tests").mkdir()
+        (self.repo / "scripts/tests/signed-updater-macos.Tests.py").write_text(
+            "import os, sys\n"
+            "program, = sys.argv[1:]\n"
+            "with open(os.environ['CALLS'], 'a') as calls:\n"
+            "    print('updater test', os.path.relpath(program, os.environ['CARGO_TARGET_DIR']), file=calls)\n"
+            "sys.exit(int(os.environ.get('UPDATER_TESTS', 0)))\n")
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
                         "--allow-empty", "-m", "x"], check=True)
@@ -2101,6 +2109,9 @@ esac
         for name in ("cargo", "swift", "xcrun", "nm", "otool", "install_name_tool", "plutil", "ditto", "shasum"):
             (self.bin / name).write_text(self.TOOL)
             (self.bin / name).chmod(0o755)
+        # Hosted, the script would install a gpg that is missing.
+        (self.bin / "gpg").write_text("#!/bin/sh\n")
+        (self.bin / "gpg").chmod(0o755)
         (self.bin / "sleep").write_text("#!/bin/sh\nexec /bin/sleep 0.05\n")
         (self.bin / "sleep").chmod(0o755)
         for folder in ("prefix/lib", "swift-out", "receipt"):
@@ -2110,7 +2121,7 @@ esac
         (self.root / "receipt/okp_core.h").touch()
 
     def calls(self, script, *arguments, stages=(), **environment):
-        """(result, what Cargo and Swift were asked for) of the script, or of one process per stage."""
+        """(result, what Cargo, Swift and the updater tests were asked for), of one process or one per stage."""
         calls = self.root / "calls"
         calls.write_text("")
         work = Path(tempfile.mkdtemp(dir=self.root))
@@ -2126,15 +2137,22 @@ esac
             if result.returncode:
                 break
         lines = [line.replace(str(work), "WORK").strip() for line in calls.read_text().splitlines()]
-        return result, [line for line in lines if line.startswith(("cargo", "swift"))]
+        return result, [line for line in lines if line.startswith(("cargo", "swift", "updater"))]
 
     @staticmethod
-    def of_tests(calls):
-        return sorted(call for call in calls if call.split()[1] == "test" and "--no-run" not in call)
+    def builds_tested_updater(call):
+        """The debug updater, which only its tests need. The app has the one of `--release`."""
+        return call.startswith("cargo build") and "--bin okp-updater" in call and "--release" not in call
+
+    @classmethod
+    def of_tests(cls, calls):
+        return sorted(call for call in calls if cls.builds_tested_updater(call)
+                      or call.split()[1] == "test" and "--no-run" not in call)
 
     def test_the_stages_of_the_workflow_are_every_test_of_a_whole_build(self):
         _, whole = self.calls("build-macos-preview.sh")
-        self.assertEqual(len(self.of_tests(whole)), 4, whole)
+        # Three of Cargo, the updater's with the program they need, and Swift's.
+        self.assertEqual(len(self.of_tests(whole)), 6, whole)
         shared = []
         for stages in UNIT_STAGES.values():
             for stage in stages:
@@ -2176,7 +2194,7 @@ esac
             with self.subTest(stage=stage, **environment):
                 result, calls = self.calls("macos-unit-tests.sh", stage, **environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(calls[1:], [f"cargo used {used}"])
+                self.assertEqual({call for call in calls if call.startswith("cargo used")}, {f"cargo used {used}"})
 
     def test_the_session_stage_runs_what_the_stage_before_it_compiled(self):
         # A crate that only one of them names would be compiled in the minutes of the tests.
@@ -2184,6 +2202,24 @@ esac
         self.assertEqual(compiled, f"{ran} --no-run")
         for crate in ("okp-session", "okp-mpv"):
             self.assertIn(f"-p {crate}", ran)
+
+    def test_the_core_stage_runs_the_updater_tests_with_the_updater_it_has_built(self):
+        result, calls = self.calls("macos-unit-tests.sh", "core")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        core, build, tests = calls
+        self.assertIn("--lib -p okp-core", core)
+        self.assertTrue(self.builds_tested_updater(build), build)
+        self.assertIn("--target aarch64-apple-darwin", build)
+        self.assertEqual(tests, "updater test aarch64-apple-darwin/debug/okp-updater")
+
+    def test_the_updater_tests_decide_how_the_core_stage_ends(self):
+        # 75: there is no gpg, and nothing was tested. A Mac of a developer builds on, the hosted check does not.
+        for status, hosted, ends in ((1, "", 1), (1, "true", 1), (75, "", 0), (75, "true", 75)):
+            with self.subTest(status=status, hosted=hosted):
+                result, calls = self.calls("macos-unit-tests.sh", "core", UPDATER_TESTS=str(status), GITHUB_ACTIONS=hosted)
+                self.assertEqual(result.returncode, ends, result.stderr)
+                self.assertEqual(len(calls), 3, calls)
+                self.assertEqual("NOT RUN" in result.stderr, (status, hosted) == (75, ""), result.stderr)
 
     def test_the_app_alone_runs_no_test_and_builds_the_same(self):
         _, whole = self.calls("build-macos-preview.sh")

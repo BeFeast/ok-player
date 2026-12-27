@@ -2727,9 +2727,23 @@ def profile_digest(profile):
 
 def running_from(app):
     """Whether any process executes a file of this bundle."""
-    listing = subprocess.run(["/usr/sbin/lsof", "-t", "--", str(app / "Contents/MacOS/ok-player")],
+    listing = subprocess.run(["/usr/sbin/lsof", "-w", "-t", "--", str(app / "Contents/MacOS/ok-player")],
                              capture_output=True, text=True, check=False)
+    # Nobody has it open: status 1 and not a word. Anything else without a PID is no answer.
+    if not listing.stdout.split() and (listing.returncode != 1 or listing.stderr.strip()):
+        raise ValueError(f"lsof could not tell who runs the app: {listing.stderr.strip() or listing.returncode}")
     return bool(listing.stdout.split())
+
+
+def start_until_it_ends(app, environment, seconds=60):
+    """Open the app as Launch Services would, without a scenario. Returns its PID and exit status."""
+    with subprocess.Popen([str(app / "Contents/MacOS/ok-player")], env={**os.environ, **environment},
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+        try:
+            return process.pid, process.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise ValueError("The app did not end by itself after an update at a quit") from None
 
 
 @contextmanager
@@ -2956,21 +2970,41 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                 result["refused_before_download"] = True
             elif control == UPDATE_AT_QUIT:
                 # The app has gone. The updater proves the new build and puts it in place, all by
-                # itself; the folder of the stage is the last thing to go.
+                # itself. The previous one stays beside it until the new one has started once.
                 left = profile_digest(profile)
                 deadline = time.monotonic() + 80
-                while time.monotonic() < deadline and list(work.glob(".okp-update-*")):
+                while True:
+                    observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+                    if observed["CFBundleVersion"] == build or time.monotonic() > deadline:
+                        break
                     time.sleep(0.1)
-                observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+                kept = list(work.glob(".okp-update-*"))
                 command("codesign", "--verify", "--deep", "--strict", app)
                 if (observed["CFBundleVersion"] != build or observed["OKPSourceSHA"] != source
-                        or list(work.glob(".okp-update-*")) or restarted.exists()
+                        or len(kept) != 1 or not (kept[0] / ".previous").is_file() or restarted.exists()
                         or (profile / "rollback.json").exists() or running_from(app)
                         or profile_digest(profile) != left
                         or requests.count("/ok-player/macos/beta/latest.json") < 3
                         or result.get("left_before_restart") != control):
                     raise ValueError("An ordinary quit did not install the staged build, or opened something")
                 result["installed_at_quit"] = True
+                # Its first start fails after the window, the video layer and the profile. The
+                # second one becomes the previous build, in the same process.
+                environment = {"OKP_VERIFY_UPDATE_PORT": str(server.server_port), "OKP_VERIFY_UPDATE_KEY": str(pubkey),
+                               "OKP_VERIFY_UPDATE_RESTART_PROFILE": str(profile), "OKP_VERIFY_UPDATE_FAIL_STARTUP": "1",
+                               "OKP_UPDATE_RESTART_RECEIPT": str(work / "first-start")}
+                _, status = start_until_it_ends(app, environment)
+                refusal = json.loads((profile / "startup-refusal.json").read_text())
+                if status != 42 or refusal["build"] != build or not (kept[0] / ".tried").is_file():
+                    raise ValueError("The first start of the installed build did not fail as it was told")
+                pid, status = start_until_it_ends(app, environment)
+                back = json.loads((profile / "rollback.json").read_text())
+                observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+                command("codesign", "--verify", "--deep", "--strict", app)
+                if (status != 0 or back["build"] != prior or back["pid"] != pid or observed["CFBundleVersion"] != prior
+                        or f"Build {build} did not start" not in back["error"] or (kept[0] / ".previous").exists()):
+                    raise ValueError("The second start did not go back to the previous build")
+                result["went_back"] = back
             elif control in UPDATE_KEEPS_INSTALLED:
                 # The updater exits on its own once the app has gone or refused;
                 # give it time, then require that nothing was installed or relaunched.
