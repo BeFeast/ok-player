@@ -16,7 +16,9 @@
 #   4. launch: scripts/smoke-linux-appimage.sh runs the AppImage file itself (runtime, AppRun,
 #      headless sway, own D-Bus) OKP_GATE_LAUNCH_RUNS times (default 10). One isolated failed
 #      run is retried once with its first-attempt reason and logs preserved; a failed retry or
-#      a second distinct failed run fails the gate immediately.
+#      a second distinct failed run fails the gate immediately;
+#   5. playback quality: scripts/smoke-linux-playback-quality.sh measures the frame rate and the
+#      sound of the AppImage, and its muted and stalled controls have to fail.
 #
 # Exit status: 0 only when every line in summary.txt passed. The container image is pinned by
 # digest (OKP_GATE_DEBIAN_IMAGE overrides it); this checkout's scripts/ run against the
@@ -335,7 +337,8 @@ if [[ "${1:-}" == --inner ]]; then
   # Test tools only: no mpv or libmpv from Debian, the bundled engine has to be the one used.
   apt-get install -y -qq --no-install-recommends libadwaita-1-0 libgl1-mesa-dri libegl-mesa0 \
     libglx-mesa0 python3 gcc libc6-dev ffmpeg imagemagick procps dbus dbus-x11 xvfb xauth xfwm4 \
-    xdotool x11-utils x11-xserver-utils libglib2.0-bin jq sway grim fonts-dejavu-core >/dev/null
+    xdotool x11-utils x11-xserver-utils libglib2.0-bin jq sway grim fonts-dejavu-core \
+    pulseaudio pulseaudio-utils >/dev/null
   ldd_check with-test-tools
   if dpkg -l | grep -E '^ii +(libmpv[0-9]*|mpv) ' >"$out/distro-mpv.txt"; then
     verdict "no-distro-libmpv FAIL: $(awk '{print $2}' "$out/distro-mpv.txt" | tr '\n' ' ')"
@@ -373,6 +376,17 @@ if [[ "${1:-}" == --inner ]]; then
       result="FAIL: the paused control failed before its frame check"
     fi
     verdict "launch-negative-control $result $(( $(date +%s) - started ))s | $(tail -1 "$out/launch-control-paused.log")"
+  fi
+
+  # 5. Frame rate and sound. The container has no GPU; the hardware part runs outside it.
+  quality_rc=0
+  as_okp OKP_QUALITY_GPU=off /src/scripts/smoke-linux-playback-quality.sh \
+    "$work/ok-player.AppImage" "$out/quality" >"$out/quality.log" 2>&1 || quality_rc=$?
+  cat "$out/quality/quality-summary.txt" 2>/dev/null | tee -a "$summary" || true
+  if (( quality_rc == 0 )); then
+    verdict "playback-quality PASS"
+  else
+    verdict "playback-quality FAIL rc=$quality_rc | $(tail -1 "$out/quality.log")"
   fi
 
   chown -R "$HOST_UID:$HOST_GID" "$out"

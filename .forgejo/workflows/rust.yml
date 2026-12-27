@@ -555,6 +555,10 @@ jobs:
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/presentation-playback-probe.Tests.py
 
+      - name: Playback quality gate verdicts
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/playback-quality.Tests.py
+
       - name: Click timing probe verdicts
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/measure-linux-video-click.Tests.py
