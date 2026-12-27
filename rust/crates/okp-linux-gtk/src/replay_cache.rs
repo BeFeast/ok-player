@@ -24,7 +24,7 @@ impl Default for ReplayCacheRuntime {
 
 impl ReplayCacheRuntime {
     /// A cache under `<cache_dir>/replay-cache` that saves through `yt_dlp`.
-    fn new(cache_dir: PathBuf, yt_dlp: Option<PathBuf>) -> Self {
+    pub(crate) fn new(cache_dir: PathBuf, yt_dlp: Option<PathBuf>) -> Self {
         Self {
             cache: SessionReplayCache::new(
                 Some(cache_dir),

@@ -21,8 +21,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use okp_core::media_download::{
-    DownloadContainer, DownloadJobId, DownloadPurpose, MediaDownloadEvent, MediaDownloadOutcome,
-    MediaDownloadRequest, is_public_http_url,
+    DownloadContainer, DownloadJobId, DownloadPurpose, DownloadedMedia, MediaDownloadEvent,
+    MediaDownloadOutcome, MediaDownloadRequest, is_public_http_url,
 };
 use okp_core::playlist::PlaylistItem;
 use okp_core::replay_cache::{
@@ -41,6 +41,9 @@ use crate::media_download::{
     CachedReplayProbe, CompletedReplayDownload, DownloadControl, INCOMPLETE_MEDIA_MESSAGE, Notify,
     PROBE_FAILED_PREFIX, REPLAY_LIMIT_MESSAGE, TOOL_UNAVAILABLE, is_non_transient_failure,
     push_event, run_yt_dlp_replay_download_with_cookies,
+};
+use crate::replay_share::{
+    CacheSeat, HandedDownload, SharedOutcome, SharedReplayDownload, SharedSource,
 };
 
 /// Commands a shell sends to control replay caching.
@@ -209,6 +212,20 @@ struct ActiveReplayDownload {
     yielded: bool,
     disarmed: bool,
     cancelled_by_user: bool,
+    /// The worker was given the viewer's own cookies.
+    with_cookies: bool,
+    /// The explicit Save that waits for this download too.
+    share: Option<CacheSeat>,
+}
+
+impl ActiveReplayDownload {
+    fn is_shared(&self) -> bool {
+        self.share.as_ref().is_some_and(CacheSeat::is_wanted)
+    }
+
+    fn is_shared_for_good(&self) -> bool {
+        self.share.as_ref().is_some_and(CacheSeat::is_confirmed)
+    }
 }
 
 /// Replay cache runtime: policy, lazy storage, background `yt-dlp` downloads,
@@ -259,6 +276,9 @@ pub struct SessionReplayCache {
     /// The page and selection whose download the viewer cancelled. It is not started
     /// again until the viewer opens a page.
     cancelled_by_viewer: Option<(String, Option<String>)>,
+    /// A cancelled download went over to a Save, so no worker will report the cancel here.
+    /// The next poll does.
+    cancel_to_report: bool,
 }
 
 enum PinLookup {
@@ -322,6 +342,7 @@ impl SessionReplayCache {
             rejected: HashSet::new(),
             temporarily_rejected_versions: Vec::new(),
             cancelled_by_viewer: None,
+            cancel_to_report: false,
         };
         cache.status = cache.resting_status();
         cache
@@ -510,12 +531,78 @@ impl SessionReplayCache {
         let generation = self.current_generation;
         self.disarmed_generation = Some(generation);
         self.ineligible_generation = Some(generation);
-        if let Some(active) = self.active.as_mut()
-            && active.source_generation == generation
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.source_generation == generation)
         {
+            self.disarm_active();
+        }
+    }
+
+    /// Stop the running download without a word to the viewer. A Save that waits for it
+    /// keeps it.
+    fn disarm_active(&mut self) {
+        if self.hand_over_active() {
+            return;
+        }
+        if let Some(active) = self.active.as_mut() {
             active.disarmed = true;
             active.control.cancel();
         }
+    }
+
+    /// Join the running download of this page and selection from an explicit Save, instead
+    /// of a second download of the same video. `None` when there is nothing to join: no
+    /// download, one of another address or selection, one that is being stopped, one that
+    /// was given the viewer's cookies, which a Save never uses, or a private session.
+    pub fn share_download(
+        &mut self,
+        source_url: &str,
+        format_selector: Option<&str>,
+    ) -> Option<SharedReplayDownload> {
+        if self.private_session || !self.enabled {
+            return None;
+        }
+        let active = self.active.as_mut().filter(|active| {
+            active.url == source_url
+                && active.format_selector.as_deref() == format_selector
+                && !active.disarmed
+                && !active.yielded
+                && !active.with_cookies
+                && !active.cancelled_by_user
+                && !active.control.is_cancelled()
+                && !active.is_shared()
+        })?;
+        let (shared, seat) = SharedReplayDownload::join();
+        active.share = Some(seat);
+        Some(shared)
+    }
+
+    /// Leave the running download to the Save that waits for it. False when none does, or
+    /// when its destination is still open: that one downloads by itself later.
+    fn hand_over_active(&mut self) -> bool {
+        let Some(mut active) = self.active.take_if(|active| active.is_shared_for_good()) else {
+            if let Some(active) = self.active.as_mut() {
+                active.share = None;
+            }
+            return false;
+        };
+        // The worker goes on writing to the queues it was started with. They go along, so
+        // that neither side drains what is meant for the other.
+        let events = std::mem::take(&mut self.events);
+        self.completed_meta = Arc::default();
+        if let Some(seat) = active.share.take() {
+            seat.hand_over(HandedDownload {
+                job_id: active.job_id,
+                control: active.control,
+                events,
+                worker: active.worker,
+                staging: Some(active.staging),
+            });
+        }
+        self.status = self.resting_status();
+        true
     }
 
     fn reset_scheduler(&mut self) {
@@ -863,13 +950,12 @@ impl SessionReplayCache {
         }) {
             self.candidate = None;
         }
-        if let Some(active) = self.active.as_mut()
+        if let Some(active) = self.active.as_ref()
             && !active.disarmed
             && active.source_key == canonical_key
             && active.format_selector.as_deref() == format_selector
         {
-            active.disarmed = true;
-            active.control.cancel();
+            self.disarm_active();
         }
         self.temporarily_rejected_versions
             .retain(|(rej_key, rej_fmt, _)| {
@@ -1030,11 +1116,14 @@ impl SessionReplayCache {
     }
 
     /// Relinquish bandwidth without waiting for the worker on the session
-    /// thread. A user's explicit cancel retains its normal notification.
+    /// thread. A user's explicit cancel retains its normal notification. A download that
+    /// an explicit Save with a destination waits for goes on, as one of its own would.
     pub(crate) fn yield_to_playback(&mut self) -> bool {
         if let Some(active) = self.active.as_mut()
+            && !active.is_shared_for_good()
             && active.control.yield_network()
         {
+            active.share = None;
             active.yielded = true;
             return true;
         }
@@ -1150,11 +1239,17 @@ impl SessionReplayCache {
         self.cancel_active()
     }
 
-    /// Cancel an active background download, returning true if one was running.
+    /// Cancel an active background download, returning true if one was running. For a Save
+    /// that waits for it the download goes on; the cache is done with it either way.
     pub fn cancel_active(&mut self) -> bool {
         self.resumable = None;
         self.ready_for_handoff = None;
         self.reset_scheduler();
+        if self.hand_over_active() {
+            self.last_notice = Some("Canceling replay download…".to_owned());
+            self.cancel_to_report = true;
+            return true;
+        }
         let Some(active) = self.active.as_mut() else {
             return false;
         };
@@ -1270,11 +1365,12 @@ impl SessionReplayCache {
             self.candidate = None;
             self.resumable = None;
             self.ready_for_handoff = None;
-            if let Some(active) = self.active.as_mut()
-                && active.source_generation == source_generation
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.source_generation == source_generation)
             {
-                active.disarmed = true;
-                active.control.cancel();
+                self.disarm_active();
             }
         } else if is_live {
             if self.candidate.is_some()
@@ -1436,12 +1532,14 @@ impl SessionReplayCache {
         }
     }
 
-    /// Cancel any active download, wait for the worker thread, and clean up staging.
+    /// Cancel any active download, wait for the worker thread, and clean up staging. One
+    /// that a Save waits for ends with that Save.
     pub fn shutdown(&mut self) {
         self.candidate = None;
         self.resumable = None;
         self.ready_for_handoff = None;
         self.reset_scheduler();
+        self.hand_over_active();
         if let Some(mut active) = self.active.take() {
             active.control.cancel();
             if let Some(worker) = active.worker.take()
@@ -1766,17 +1864,21 @@ impl SessionReplayCache {
         self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
         let control = Arc::new(DownloadControl::default());
         let worker_control = Arc::clone(&control);
+        let cookie_args = if self.private_session {
+            Vec::new()
+        } else {
+            self.youtube_cookie_args.clone()
+        };
+        let with_cookies = !cookie_args.is_empty();
+        // A resumed download does not go on with cookies the viewer has changed or taken away
+        // since: the page is asked again.
+        let cached_probe = cached_probe.filter(|probe| !probe.needs_other_cookies(&cookie_args));
         let probe_slot = Arc::new(Mutex::new(cached_probe.clone()));
         let worker_probe_slot = Arc::clone(&probe_slot);
         let events = Arc::clone(&self.events);
         let completed_meta = Arc::clone(&self.completed_meta);
         let notify = Arc::clone(&self.notify);
         let js_runtime = self.js_runtime.clone();
-        let cookie_args = if self.private_session {
-            Vec::new()
-        } else {
-            self.youtube_cookie_args.clone()
-        };
 
         push_event(&events, &notify, MediaDownloadEvent::Started { job_id });
 
@@ -1827,6 +1929,8 @@ impl SessionReplayCache {
                     yielded: false,
                     disarmed: false,
                     cancelled_by_user: false,
+                    with_cookies,
+                    share: None,
                 });
                 self.status = InternalStatus::Downloading { percent: None };
                 true
@@ -1851,12 +1955,20 @@ impl SessionReplayCache {
         };
         let mut changed = false;
         let mut notices = Vec::new();
+        if std::mem::take(&mut self.cancel_to_report) && allow_promotion {
+            self.last_notice = Some("Replay download canceled".to_owned());
+            notices.push("Replay download canceled".to_owned());
+            changed = true;
+        }
         for event in drained {
             match event {
                 MediaDownloadEvent::Started { .. } => {}
                 MediaDownloadEvent::Progress(progress)
                     if self.active.as_ref().map(|a| a.job_id) == Some(progress.job_id) =>
                 {
+                    if let Some(share) = self.active.as_ref().and_then(|a| a.share.as_ref()) {
+                        share.progress(&progress);
+                    }
                     let next = InternalStatus::Downloading {
                         percent: progress.percent(),
                     };
@@ -1882,6 +1994,9 @@ impl SessionReplayCache {
                     {
                         let _ = worker.join();
                     }
+                    // Every way below either settles this or drops it, which sends the
+                    // Save to a download of its own.
+                    let share = active.share.take();
                     let disarmed = active.disarmed
                         || self.disarmed_generation == Some(active.source_generation);
                     match outcome {
@@ -1923,6 +2038,13 @@ impl SessionReplayCache {
                             });
                             match completed {
                                 Some(Ok(_)) => {
+                                    if let Some(share) = share.filter(CacheSeat::is_wanted) {
+                                        self.settle_promoted(
+                                            &share,
+                                            &active.source_key,
+                                            active.format_selector.as_deref(),
+                                        );
+                                    }
                                     self.status = InternalStatus::Ready;
                                     self.last_notice = Some("Replay ready for History".to_owned());
                                     notices.push("Replay ready for History".to_owned());
@@ -1999,12 +2121,20 @@ impl SessionReplayCache {
                             }
                         }
                         MediaDownloadOutcome::Rejected(reason) => {
+                            if let Some(share) = share {
+                                share.settle(SharedOutcome::Rejected(reason));
+                            }
                             self.abandon(active.staging);
                             self.status = InternalStatus::Idle;
                             self.ineligible_generation = Some(active.source_generation);
                             eprintln!("Replay download excluded: {reason}");
                         }
                         MediaDownloadOutcome::Failed { message } => {
+                            // The cache may try again later. The Save does not wait for it:
+                            // it downloads by itself, or fails now if that is certain to fail.
+                            if let Some(share) = share {
+                                share.settle(SharedOutcome::failed(message.clone()));
+                            }
                             let now = Instant::now();
                             if !disarmed
                                 && allow_promotion
@@ -2053,6 +2183,27 @@ impl SessionReplayCache {
             }
         }
         (changed, notices)
+    }
+
+    /// Give the Save the entry the finished download became, pinned so that neither
+    /// eviction nor Clear takes it before it is exported.
+    fn settle_promoted(&self, share: &CacheSeat, source_key: &str, format_selector: Option<&str>) {
+        let pinned = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.pin_for_verification(source_key, format_selector).ok())
+            .flatten();
+        let media = pinned.as_ref().map(|pinned| DownloadedMedia {
+            path: pinned.path.clone(),
+            extension: pinned.extension.clone(),
+            byte_len: pinned.bytes,
+        });
+        if let (Some(pinned), Some(media)) = (pinned, media) {
+            share.settle(SharedOutcome::Completed {
+                media,
+                source: SharedSource::Pinned(Box::new(pinned)),
+            });
+        }
     }
 
     fn abandon(&mut self, staging: ReplayCacheStaging) {
@@ -2281,6 +2432,12 @@ impl SessionReplayCache {
             .path
     }
 
+    /// Whether a Save has a place in the test download.
+    #[cfg(test)]
+    pub(crate) fn test_download_shared(&self) -> Option<bool> {
+        self.active.as_ref().map(ActiveReplayDownload::is_shared)
+    }
+
     /// Whether the running download was told to make way for playback.
     #[cfg(test)]
     pub(crate) fn test_download_yielded(&self) -> Option<bool> {
@@ -2455,6 +2612,8 @@ impl SessionReplayCache {
             yielded: false,
             disarmed: false,
             cancelled_by_user: false,
+            with_cookies: false,
+            share: None,
         });
         directory
     }
@@ -2594,6 +2753,8 @@ mod tests {
             yielded: false,
             disarmed: false,
             cancelled_by_user: false,
+            with_cookies: false,
+            share: None,
         });
         cache.source_changed();
         cache.offer_stream(url.into(), 7, None);
@@ -3448,6 +3609,87 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
             staging: active.staging,
             cached_probe: Some(CachedReplayProbe::of_duration(Some(20.0))),
         });
+    }
+
+    /// A private session has to end every download with the viewer's cookies, so none may run
+    /// that the cache takes for one without them.
+    #[cfg(unix)]
+    #[test]
+    fn a_resumed_download_leaves_out_cookies_that_were_taken_away() {
+        use okp_core::replay_handoff::SchedulerConfig;
+        use okp_core::youtube_access::ExternalCookies;
+
+        let url = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+        let steady = PlaybackDemand {
+            playing: true,
+            cache_duration: Some(12.0),
+            time_pos: Some(2.0),
+            duration: Some(20.0),
+            since_last_seek: Some(Duration::from_secs(5)),
+            ..PlaybackDemand::default()
+        };
+        for kept in [true, false] {
+            let root = tempfile::tempdir().expect("cache dir");
+            let tool = root.path().join("yt-dlp");
+            // The page answers only to the cookies until it is open to everyone. The first
+            // download fails and the next one stays.
+            okp_test_fixtures::write_executable(
+                &tool,
+                format!(
+                    r#"#!/usr/bin/env bash
+root='{root}'
+case " $* " in
+  *" --dump-single-json "*)
+    [[ " $* " == *" --cookies "* || -e "$root/open" ]] || exit 1
+    echo '{{"_type":"video","id":"Tai4Dh1suDY","duration":20.0,"availability":"public","is_live":false}}'
+    exit 0 ;;
+esac
+echo " $* " >> "$root/downloads"
+[[ $(wc -l < "$root/downloads") -gt 1 ]] || exit 1
+exec sleep 600
+"#,
+                    root = root.path().display()
+                ),
+            );
+            let file = root.path().join("cookies.txt");
+            std::fs::write(&file, "# Netscape HTTP Cookie File\n").unwrap();
+            let cookies = ExternalCookies::File(file);
+            let mut cache = cache_with(root.path(), tool.to_str());
+            cache.scheduler = ReplayDownloadScheduler::with_config(SchedulerConfig {
+                transient_retry_backoff: Duration::from_millis(15),
+                ..SchedulerConfig::default()
+            });
+            let with_cookies_until =
+                |cache: &mut SessionReplayCache, downloads: usize| -> Vec<bool> {
+                    let deadline = Instant::now() + crate::WAIT_LIMIT;
+                    loop {
+                        cache.poll_with_demand(1, Some(url), &steady, false);
+                        let log = std::fs::read_to_string(root.path().join("downloads"))
+                            .unwrap_or_default();
+                        if log.lines().count() == downloads {
+                            break log
+                                .lines()
+                                .map(|call| call.contains(" --cookies "))
+                                .collect();
+                        }
+                        assert!(Instant::now() < deadline, "{downloads}: {log}");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                };
+
+            cache.set_youtube_cookies(Some(&cookies));
+            cache.offer_stream(url.to_owned(), 1, Some("best".to_owned()));
+            let used = with_cookies_until(&mut cache, 1);
+            assert_eq!(used, [true]);
+            if !kept {
+                std::fs::write(root.path().join("open"), b"").unwrap();
+                cache.set_youtube_cookies(None);
+            }
+            let used = with_cookies_until(&mut cache, 2);
+            assert_eq!(used, [true, kept]);
+            assert_eq!(cache.share_download(url, Some("best")).is_none(), kept);
+            cache.shutdown();
+        }
     }
 
     fn unix_rules() -> PartialCopyRules {

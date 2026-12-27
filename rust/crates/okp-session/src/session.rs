@@ -5438,10 +5438,16 @@ impl State {
                     self.replay_cache
                         .pin_replay_for_open(&original_url, format_selector.as_deref())
                 };
+                let share = if replay_cache_blocked || pinned_replay.is_some() {
+                    None
+                } else {
+                    self.replay_cache
+                        .share_download(&original_url, format_selector.as_deref())
+                };
                 let yt_dlp_available = self.url_resolver.discover().is_some();
                 self.save_video
                     .set_replay_cache(self.replay_cache.opened().cloned());
-                let result = self.save_video.prepare_with_pinned(
+                let result = self.save_video.prepare_from(
                     PrepareInput {
                         original_url,
                         requested_title: title.clone(),
@@ -5454,6 +5460,7 @@ impl State {
                         acquired_replay: None,
                     },
                     pinned_replay,
+                    share,
                 );
                 DispatchResult::SaveVideo { result }
             }

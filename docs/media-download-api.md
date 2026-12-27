@@ -111,6 +111,38 @@ must not commit it to the `ReplayCache`, so the result is never
 evictable. An existing cached MP4 retains `.mp4`; changing only its filename to
 `.mkv` is not a valid save.
 
+## A Save during the cache's own download
+
+A Save of the video the replay cache is downloading joins that download (#812).
+`SessionReplayCache::share_download(original_url, format_selector)` gives a
+`SharedReplayDownload` when both the address and the selector are the same, and
+`SessionSaveVideo::prepare_sharing` takes it. The native chooser opens at once and
+suggests `.mkv`, as for every video that is not cached yet.
+
+- The cache owns the download and drains its events. It passes progress and the
+  outcome on, a finished file as a pinned entry.
+- A Save that is cancelled or dismissed gives up its place; the cache goes on.
+- Until the viewer has confirmed a destination the download is the cache's alone: it
+  makes way for playback and stops with the cache, and the Save then downloads by
+  itself. From the confirmation on it goes on for the Save and does not make way.
+- A cache that is then turned off, cancelled or made private hands the download over
+  with its staging directory. The Save alone ends it, and the file never enters the
+  cache.
+- A failure of the shared download, and a shared copy that is refused by playback or
+  damaged, make the Save start one download of its own to the same destination. A
+  missing tool, DRM, a live stream and a playlist fail at once: they would again.
+- The cache keeps the container of the page. The Save makes the `.mkv` of it with
+  ffmpeg, without encoding, in its own folder beside the destination. If ffmpeg cannot,
+  the chooser opens again with the real suffix. If the disk is full or gone, it asks
+  for another place and keeps `.mkv`.
+
+A download that was started with the viewer's cookies is never shared: Save does not
+use them, and a private session has to end it.
+
+A Save that begins in a private session never joins. A download the cache has set
+aside for playback is not running and is not joined either, and the cache does not
+join a download a Save started.
+
 ## GTK caller integration
 
 `PlayerState.replay_cache` is the shared `ReplayCacheRuntime`. Call
