@@ -404,6 +404,7 @@ impl Job {
 
     /// Prepare one page of films, the recently watched first.
     fn sweep(&mut self, server: &Server, offset: usize) -> Result<Option<usize>, Unready> {
+        let switches = self.permission.switches();
         self.proceed()?;
         let reply = server.get(
             "/Items",
@@ -424,7 +425,13 @@ impl Job {
         // The next step may ask the server about every title of the page.
         self.proceed()?;
         let visibility = server.visibility()?;
-        visibility.prepare(server, &rows[..rows.len().min(PAGE)])?;
+        let permission = &self.permission;
+        let wanted = || switches.is_multiple_of(2) && permission.switches() == switches;
+        let prepared = visibility.prepare_while(server, rows.iter().take(PAGE), wanted);
+        if !wanted() {
+            return Err(Unready::Off);
+        }
+        prepared?;
         for row in rows.iter().take(PAGE).filter(|row| visibility.permits(row)) {
             let Some(item) = focus::id(row) else { continue };
             for version in Grid::versions(row) {
@@ -557,13 +564,7 @@ impl Job {
         let mut frames = Vec::new();
         if cast.iter().any(Option::is_some) {
             for index in 0..grid.sheets() {
-                self.proceed()?;
-                // One slow reply must not cost the whole film.
-                let sheet = match grid.sheet(server, item, version, index) {
-                    Err(Failure::Expired) => return Err(Unready::Closed),
-                    Err(_) => grid.sheet(server, item, version, index)?,
-                    Ok(sheet) => sheet,
-                };
+                let sheet = self.preview(server, item, version, grid, index)?;
                 for (frame, image) in grid.cells(&sheet, index) {
                     self.proceed()?;
                     let mut seen = recognize(engine, &image, &cast).map_err(broken)?;
@@ -581,6 +582,30 @@ impl Job {
             people,
             frames,
         })
+    }
+
+    fn preview(
+        &self,
+        server: &Server,
+        item: Uuid,
+        version: Uuid,
+        grid: &Grid,
+        index: u32,
+    ) -> Result<image::DynamicImage, Unready> {
+        // One slow reply must not cost the whole film.
+        let switches = self.permission.switches();
+        self.proceed()?;
+        match grid.sheet(server, item, version, index) {
+            Err(Failure::Expired) => Err(Unready::Closed),
+            Err(_) => {
+                if switches != self.permission.switches() {
+                    return Err(Unready::Off);
+                }
+                self.proceed()?;
+                Ok(grid.sheet(server, item, version, index)?)
+            }
+            Ok(sheet) => Ok(sheet),
+        }
     }
 
     fn path(&self, item: Uuid, version: Uuid) -> PathBuf {
@@ -724,6 +749,7 @@ pub fn people_on_screen(location: &str, seconds: f64) -> Option<Value> {
 mod tests {
     use super::super::tests::serve_with_hook;
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     type Reply = (u16, Vec<u8>, &'static str);
 
@@ -869,6 +895,70 @@ mod tests {
         assert!(job.film(&server, id, id).unwrap().is_some());
         assert!(job.saved(id, id).is_some());
         calls.join().unwrap();
+    }
+
+    #[test]
+    fn switching_off_stops_the_ancestry_checks_for_the_rest_of_the_page() {
+        use super::super::visibility::Visibility;
+
+        let folder = tempfile::tempdir().unwrap();
+        let public = Uuid::from_u128(101);
+        let private = Uuid::from_u128(102);
+        let body = |value: Value| (200, value.to_string().into_bytes(), "");
+        let views = body(json!({"Items":[
+            {"Id":public,"Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"}
+        ]}));
+        let rows = (1..=PAGE)
+            .map(|id| film(id as u128, &[]))
+            .collect::<Vec<_>>();
+        let list = body(json!({"Items":rows}));
+        let ancestor = body(json!([{"Id":public,"Type":"CollectionFolder"}]));
+        let replies = [views, list]
+            .into_iter()
+            .chain(std::iter::repeat_n(ancestor, PAGE))
+            .collect();
+        let permission = ScenePermission::default();
+        let switch = permission.clone();
+        let checked = Arc::new(AtomicUsize::new(0));
+        let count = checked.clone();
+        let (address, _calls) = serve_with_hook(replies, move |request| {
+            if request.line.contains("/Ancestors") {
+                count.fetch_add(1, Ordering::AcqRel);
+                switch.allow(false);
+            }
+        });
+        let server = Arc::new(Server::new(&address).unwrap());
+        let policy = Visibility::load(&server, false, vec![private.to_string()], true).unwrap();
+        assert!(server.set_visibility(policy).is_ok());
+        let mut job = job(&server, folder.path());
+        job.permission = permission;
+        let result = job.sweep(&server, 0);
+        let checked = checked.load(Ordering::Acquire);
+        assert!((1..=4).contains(&checked), "{checked} ancestry requests");
+        assert!(matches!(result, Err(Unready::Off)), "{result:?}");
+    }
+
+    #[test]
+    fn switching_off_during_a_failed_preview_prevents_its_retry() {
+        let folder = tempfile::tempdir().unwrap();
+        let item = Uuid::from_u128(1);
+        let grid = Grid::of(&film(1, &[]), item).unwrap();
+        let permission = ScenePermission::default();
+        let switch = permission.clone();
+        let previews = Arc::new(AtomicUsize::new(0));
+        let count = previews.clone();
+        let (address, _calls) =
+            serve_with_hook(vec![(503, vec![], ""), picture(128, 64)], move |request| {
+                assert!(request.line.contains("/Trickplay/"));
+                count.fetch_add(1, Ordering::AcqRel);
+                switch.allow(false);
+            });
+        let server = Arc::new(Server::new(&address).unwrap());
+        let mut job = job(&server, folder.path());
+        job.permission = permission;
+        let result = job.preview(&server, item, item, &grid, 0);
+        assert_eq!(previews.load(Ordering::Acquire), 1);
+        assert!(matches!(result, Err(Unready::Off)));
     }
 
     #[test]

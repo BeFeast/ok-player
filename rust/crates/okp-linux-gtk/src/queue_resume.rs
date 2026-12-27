@@ -63,6 +63,10 @@ pub(crate) struct Chosen {
 }
 
 impl Chosen {
+    pub(crate) fn row(&self) -> &PlaylistItem {
+        &self.row
+    }
+
     pub(crate) fn is_last(&self, state: &PlayerState) -> bool {
         state.last_choice.is_last(self.choice)
     }
@@ -1078,11 +1082,12 @@ pub(crate) fn refused_at_once(state: &PlayerState, url: &str) -> bool {
 /// Nobody is asked for the title `chosen` any more, or for any when it is `None`. When nothing
 /// plays, the queue had stayed only for it.
 pub(crate) fn title_given_up(state: &mut PlayerState, chosen: Option<&Chosen>) {
-    if chosen.is_some_and(|chosen| !chosen.is_last(state)) || !title_on_its_way(state) {
+    if chosen.is_some_and(|chosen| !chosen.is_last(state)) {
         return;
     }
+    let waiting = title_on_its_way(state);
     state.title_asked = None;
-    if !crate::playback::has_loaded_media_state(state) {
+    if waiting && !crate::playback::has_loaded_media_state(state) {
         state.playlist.closed();
     }
 }
@@ -1242,10 +1247,16 @@ pub(crate) fn answered(
     let (mut start, chosen) = {
         let mut state = state.borrow_mut();
         let state = &mut *state;
-        let answered = state
-            .queue_resume
-            .answered(asked, streams, state.playlist.list())?;
         let chosen = chosen.filter(|chosen| chosen.is_last(state));
+        let Some(answered) = state
+            .queue_resume
+            .answered(asked, streams, state.playlist.list())
+        else {
+            if let Some(chosen) = &chosen {
+                title_given_up(state, Some(chosen));
+            }
+            return None;
+        };
         let mut plays = None;
         for (row, stream) in answered.rows {
             let (PlaylistItem::Url(old), PlaylistItem::Url(new)) = (&row, &stream) else {
@@ -1264,6 +1275,9 @@ pub(crate) fn answered(
                 plays = Some(stream.clone());
             }
             state.playlist.authorized_row(&row, stream);
+        }
+        if let Some(chosen) = &chosen {
+            title_given_up(state, Some(chosen));
         }
         (answered.start, plays)
     };

@@ -284,6 +284,16 @@ impl Visibility {
         server: &Server,
         rows: impl IntoIterator<Item = &'a Value>,
     ) -> Result<(), Failure> {
+        self.prepare_while(server, rows, || true)
+    }
+
+    /// Stop scheduling ancestry requests when the caller no longer needs the page.
+    pub(super) fn prepare_while<'a>(
+        &self,
+        server: &Server,
+        rows: impl IntoIterator<Item = &'a Value>,
+        wanted: impl Fn() -> bool + Sync,
+    ) -> Result<(), Failure> {
         if !self.restricted() || self.physical.is_empty() {
             return Ok(());
         }
@@ -297,7 +307,7 @@ impl Visibility {
                 .take(MAX_PROBES.min(MAX_ENTRIES.saturating_sub(known.len())))
                 .collect::<Vec<_>>()
         };
-        Self::probe(&pending, |item| self.check(server, item))
+        Self::probe(&pending, wanted, |item| self.check(server, item))
     }
 
     /// An ids query may include closed titles. Return only definite withdrawals.
@@ -368,9 +378,10 @@ impl Visibility {
             }
             Ok(())
         };
+        let probe = || Self::probe(&pending, || true, check);
         let outcome = match turn_left() {
-            Some(_) => Self::probe(&pending, check),
-            None => in_turn(limit, || Self::probe(&pending, check)),
+            Some(_) => probe(),
+            None => in_turn(limit, probe),
         };
         match outcome {
             Err(error @ (Failure::AccountClosed | Failure::Expired)) => Err(error),
@@ -380,11 +391,16 @@ impl Visibility {
 
     fn probe(
         pending: &[Uuid],
+        wanted: impl Fn() -> bool + Sync,
         check: impl Fn(Uuid) -> Result<(), Failure> + Sync,
     ) -> Result<(), Failure> {
+        let wanted = &wanted;
         let check = &check;
         if pending.len() <= WORKERS {
             for &item in pending {
+                if !wanted() {
+                    break;
+                }
                 check(item)?;
             }
             return Ok(());
@@ -401,7 +417,7 @@ impl Visibility {
                         .spawn_scoped(scope, move || -> Result<(), Failure> {
                             let work = || {
                                 for &item in chunk {
-                                    if failed.load(Ordering::Acquire) {
+                                    if failed.load(Ordering::Acquire) || !wanted() {
                                         break;
                                     }
                                     if let Err(error) = check(item) {
