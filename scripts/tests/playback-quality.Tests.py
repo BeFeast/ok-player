@@ -317,6 +317,37 @@ class SmokeStartTests(unittest.TestCase):
             self.assertEqual(done.returncode, 2, done.stderr)
             self.assertEqual(os.listdir(directory), [])
 
+    def test_temporary_folder_with_a_space(self):
+        """PulseAudio splits module arguments and PULSE_SERVER at spaces."""
+        with tempfile.TemporaryDirectory(prefix="okp quality ") as directory:
+            work = Path(directory)
+            tools, scratch = work / "tools", work / "scratch"
+            tools.mkdir()
+            scratch.mkdir()
+            script(tools / "sway", f"""exec {sys.executable} -c '
+import os, socket, time
+for name in ("wayland-1", "sway-ipc.1.sock"):
+    os.chdir(os.environ["XDG_RUNTIME_DIR"])
+    socket.socket(socket.AF_UNIX).bind(name)
+time.sleep(30)'
+""")
+            script(tools / "pulseaudio", 'printf "%s\\n" "$@" >"$SEEN/arguments"\n')
+            script(tools / "pactl", '[[ -s "$SEEN/arguments" ]] && echo okp_smoke\n')
+            script(tools / "dbus-run-session",
+                   'echo "${PULSE_SERVER-unset}|$PULSE_RUNTIME_PATH" >"$SEEN/client"\n')
+            done = subprocess.run(
+                [SCRIPTS / "smoke-linux-appimage.sh", __file__, __file__, work / "evidence"],
+                env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "SEEN": str(work),
+                     "TMPDIR": str(scratch), "PULSE_SERVER": "elsewhere",
+                     "OKP_SMOKE_QUALITY": "software"},
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertNotIn(str(scratch), (work / "arguments").read_text())
+            server, folder = (work / "client").read_text().strip().split("|")
+            self.assertEqual(server, "unset")
+            self.assertTrue(folder.startswith(str(scratch)), folder)
+            self.assertEqual(os.listdir(scratch), [])
+
 
 # Plays the part of smoke-linux-appimage.sh: OUTCOME_<part> says how it ends.
 SMOKE = r"""#!/usr/bin/env bash
