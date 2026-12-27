@@ -8,7 +8,9 @@
 #     session-build  compile the tests of okp-session and okp-mpv
 #     session        run them: they drive the pinned libmpv through the session and its C ABI,
 #                    and directly
-#     core           okp-core's macOS-only tests and the document-type generator's
+#     core           okp-core's macOS-only tests, the document-type generator's, and the updater's:
+#                    an update that is installed when the player quits. Without gpg these are
+#                    not run, which only the hosted check takes for a failure
 #     swift-inputs   take what the Swift package needs from OKP_MACOS_RECEIPT, the folder with
 #                    the packaged app, instead of from a build on this Mac
 #     swift-build    compile the Swift package and its tests
@@ -42,6 +44,21 @@ with_ffmpeg() {
   PATH="$tools:$PATH" "$@"
 }
 
+updater_tests() {
+  cargo build --manifest-path "$root/rust/Cargo.toml" --locked --target aarch64-apple-darwin \
+    -p okp-core --features signed-updates --bin okp-updater
+  if test "${GITHUB_ACTIONS:-}" = true; then command -v gpg >/dev/null || brew install gnupg; fi
+  local status=0
+  python3 -B "$root/scripts/tests/signed-updater-macos.Tests.py" \
+    "${CARGO_TARGET_DIR:?Set the target folder}/aarch64-apple-darwin/debug/okp-updater" || status=$?
+  # Without gpg they test nothing and end with 75. Only the hosted check insists on them.
+  if test "$status" = 75 && test "${GITHUB_ACTIONS:-}" != true; then
+    echo "macos-unit-tests: NOT RUN: the updater tests need gpg. The build goes on without them." >&2
+    return 0
+  fi
+  return "$status"
+}
+
 swift_package() {
   local action="$1" work="${OKP_MACOS_WORK:?Set the work folder of the build}"
   shift
@@ -73,7 +90,7 @@ for stage in "$@"; do
     ffi) with_engine --lib -p okp-ffi --features live-mpv ;;
     session-build) with_engine -p okp-session -p okp-mpv --no-run ;;
     session) with_ffmpeg with_engine -p okp-session -p okp-mpv ;;
-    core) cargo_test --features signed-updates --lib -p okp-core ;;
+    core) cargo_test --features signed-updates --lib -p okp-core --bin okp-updater; updater_tests ;;
     swift-inputs) swift_inputs ;;
     swift-build) swift_package build --build-tests ;;
     swift) swift_package test ;;

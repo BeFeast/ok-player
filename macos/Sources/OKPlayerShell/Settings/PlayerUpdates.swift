@@ -6,10 +6,12 @@ import AppKit
 /// verified bundle is staged next to the app and the updater waits on stdin.
 /// Restart Now sends `confirm`: the updater re-checks the signed channel and
 /// answers `confirmed` (the app sends `commit` and quits; the updater installs
-/// only after that `commit`, so a quit during the re-check installs nothing), `superseded` or
+/// only after that `commit`, or after `quit`), `superseded` or
 /// `withdrawn` (it drops the stage), or `retry <reason>` (it keeps the stage).
-/// Anything else (quitting, a crash, a superseded offer) closes stdin, and the
-/// updater exits without touching the app.
+/// An ordinary quit sends `quit`: the updater waits for the end of the app, makes
+/// the same check, has the new build prove that it starts, and installs it without
+/// opening anything, unless the installed app is in quarantine. Anything else (a crash, a log out, a superseded offer) closes
+/// stdin, and the updater exits without touching the app.
 final class PlayerUpdates {
     struct Fixture {
         let port: UInt16
@@ -46,6 +48,8 @@ final class PlayerUpdates {
     private var downloading: Helper?
     private var staged: Helper?
     private var confirming: Helper?
+    /// The app is on its way out. What becomes of the update is said by `appEnds` alone.
+    private var quits = false
     private(set) var view: ZipUpdateView
     var changed: (() -> Void)?
     /// A one-shot message from okp-core for outside Settings, e.g. an update is ready.
@@ -84,7 +88,11 @@ final class PlayerUpdates {
                            packaged: info["OKPPackageKind"] as? String == "ZIP preview",
                            persistentIdentity: info["OKPUpdateSigningMode"] as? String == "self-signed",
                            readOnly: readOnly,
-                           updaterPresent: FileManager.default.isExecutableFile(atPath: helperURL.path)),
+                           updaterPresent: FileManager.default.isExecutableFile(atPath: helperURL.path),
+                           quarantined: getxattr(bundleURL.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) >= 0
+                               // What cannot be read counts as yes, as the updater has it.
+                               || errno != ENOATTR,
+                           takenBack: defaults?.string(forKey: UpdateFirstStart.takenBackKey)),
             preferences: .init(
                 channel: defaults?.string(forKey: "signedUpdateChannel")
                     .flatMap(ZipUpdateChannel.init(rawValue:)) ?? .beta,
@@ -127,6 +135,8 @@ final class PlayerUpdates {
     func start() {
         guard view.canConfigure, !started else { return }
         started = true
+        // An updater that was ended in the middle may have left its folder next to the app.
+        run("clean") { _ in }
         automaticallyCheck()
         schedule()
     }
@@ -262,7 +272,21 @@ final class PlayerUpdates {
         dispatch("stage_lost", ["detail": "The updater stopped before the restart."])
     }
 
-    /// Restart Now: the only path that replaces the installed app, and only
+    /// Nothing stops the quit any more, but the last seconds of a film may still be reported.
+    func quitIsAccepted() { quits = true }
+
+    /// The app ends now, for certain. An ordinary quit installs what is staged, also
+    /// while Restart Now waits for its verdict. Nobody waits here: the updater does its
+    /// work after the end of the app. When the Mac ends the app, nothing is installed.
+    func appEnds(ordinary: Bool) {
+        guard let helper = staged else { return }
+        staged = nil
+        confirming = nil
+        if ordinary, view.installsAtQuit { try? helper.input.write(contentsOf: Data("quit\n".utf8)) }
+        helper.discard()
+    }
+
+    /// Restart Now: replaces the installed app at once and opens the new one, but only
     /// after the updater confirms the channel still offers the staged build.
     func restart() {
         guard view.canRestart, let helper = staged, dispatch("restart") else { return }
@@ -303,6 +327,8 @@ final class PlayerUpdates {
 
     private func finishConfirmation(_ reply: String?, _ helper: Helper) {
         guard confirming === helper else { return }
+        // With `commit` the closed player would open again.
+        if quits, reply == "confirmed" { return }
         confirming = nil
         switch reply {
         case "confirmed"?:
@@ -415,14 +441,23 @@ final class PlayerUpdates {
         return URL(fileURLWithPath: profile, isDirectory: true)
     }
 
-    static func confirmStartup() {
+    /// Whether this is the disposable app of a check, in a temporary folder.
+    static var isTemporaryFixture: Bool {
+        guard ProcessInfo.processInfo.environment["OKP_VERIFY_UPDATE_RESTART_PROFILE"] != nil else { return false }
+        let temporary = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().path
+        return Bundle.main.bundleURL.resolvingSymlinksInPath().path.hasPrefix(temporary + "/")
+    }
+
+    static func confirmStartup(of firstStart: UpdateFirstStart = UpdateFirstStart()) {
         let environment = ProcessInfo.processInfo.environment
-        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-              let source = Bundle.main.object(forInfoDictionaryKey: "OKPSourceSHA") as? String else { return }
         let fixture = restartedFixture
         let path = environment["OKP_UPDATE_RESTART_RECEIPT"]
         let rollback = environment["OKP_UPDATE_RESTART_ERROR"]
         let crash = fixture != nil && path != nil && environment["OKP_VERIFY_UPDATE_FAIL_STARTUP"] == "1"
+        // Without this every healthy build would be taken back at its second start.
+        if !crash { firstStart.succeeded() }
+        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              let source = Bundle.main.object(forInfoDictionaryKey: "OKPSourceSHA") as? String else { return }
         if let path, !crash {
             try? Data("\(build)\n\(source)\n".utf8).write(
                 to: URL(fileURLWithPath: path), options: [.withoutOverwriting]

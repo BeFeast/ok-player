@@ -58,6 +58,7 @@ MACOS_PATHS = (
     "THIRD-PARTY-NOTICES.md",
     "scripts/build-macos-*.sh",
     "scripts/tests/macos-beta-publisher.Tests.py",
+    "scripts/tests/signed-updater-macos.Tests.py",
     "scripts/publish-macos-beta.py",
     "scripts/linux-appimage.py",
     "scripts/generate-macos-*.py",

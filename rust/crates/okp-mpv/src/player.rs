@@ -5221,9 +5221,19 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         };
-        let mpv = Mpv::new_headless_with_options(&[]).unwrap();
-        let usual = read(&mpv, "options/scale").expect("a default scaler");
-        assert_ne!(usual, "bilinear");
+        let mut mpv = Mpv::new_headless_with_options(&[]).unwrap();
+        let default = read(&mpv, "options/scale").expect("a default scaler");
+        assert!(mpv.usual_scaling.contains(&("scale", default)));
+        // The default may be bilinear itself, as in the libmpv of the Mac app. Start from
+        // another scaler, so that both changes can be seen everywhere.
+        let usual = "spline36";
+        mpv.command_async(&["set", "scale", usual]).unwrap();
+        becomes(&mpv, "options/scale", usual);
+        for (name, value) in &mut mpv.usual_scaling {
+            if *name == "scale" {
+                *value = usual.to_owned();
+            }
+        }
         assert!(mpv.set_light_scaling(true));
         assert!(!mpv.set_light_scaling(true), "already light");
         for (name, value) in okp_core::render_load::LIGHT_SCALING {
@@ -5233,7 +5243,7 @@ mod tests {
             }
         }
         assert!(mpv.set_light_scaling(false));
-        becomes(&mpv, "options/scale", &usual);
+        becomes(&mpv, "options/scale", usual);
 
         let own = [("scale".to_owned(), "spline36".to_owned())];
         let mpv = Mpv::new_headless_with_options(&own).unwrap();
