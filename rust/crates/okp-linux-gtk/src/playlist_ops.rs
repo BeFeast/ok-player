@@ -2113,7 +2113,14 @@ pub(crate) fn queue_playlist_items(
 ) -> QueueOutcome {
     let mut state = state.borrow_mut();
     let current = current_history_source(&state);
-    let asked = items.clone();
+    // The queue keeps the page of a playlist under one address, however it was written.
+    let as_kept = |item: &PlaylistItem| match item {
+        PlaylistItem::Url(url) => PlaylistItem::Url(
+            PlaylistPage::parse(url).map_or_else(|| url.clone(), PlaylistPage::into_url),
+        ),
+        PlaylistItem::Local(_) => item.clone(),
+    };
+    let asked: Vec<_> = items.iter().map(as_kept).collect();
     let outcome = state.playlist.queue(items, mode, current.as_ref());
     let added = match outcome {
         QueueOutcome::Queued(count) => Some(count),
@@ -2246,7 +2253,9 @@ pub(crate) fn remove_playlist_item(state: &Rc<RefCell<PlayerState>>, index: usiz
     let row = state.playlist.list().get(index).cloned();
     let removed = state.playlist.remove(index);
     if removed && let (Some(row), Some(library)) = (row, state.library.upgrade()) {
-        library.forget_rows(|gone| *gone == row);
+        // The same file can stand in the queue once more.
+        let left = state.playlist.list().items();
+        library.forget_rows(|gone| *gone == row && !left.contains(gone));
     }
     removed
 }

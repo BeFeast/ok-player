@@ -255,8 +255,16 @@ fn retry_of_a_film_that_is_gone_stays_with_it() {
         let films = SavedFilms::back();
         films.goes_on_to(1);
         let (player, state) = (&films.player, &films.player.state);
-        player.poll();
-        poll_queue_resume(state);
+        if player.playback().paused {
+            crate::playback::toggle_play_pause(state);
+        }
+        // Its place is known once it plays, and Retry opens it there.
+        player.until("the place of the film is followed", || {
+            films.drain();
+            poll_queue_resume(state);
+            let state = state.borrow();
+            state.queue_resume.place_of(&films.rows[1]).is_some()
+        });
         // It breaks off, and the server does not have it any more when the viewer is back.
         let (path, entry) = (player.stream(), state.borrow().current_engine_entry);
         crate::playlist_ops::apply_endfile_error(state, -14, entry, Some(&path), &[]);
@@ -338,6 +346,42 @@ fn a_file_that_is_in_the_queue_already_follows_the_film_too() {
             assert_ne!(player.up_next()[0], film);
             assert_eq!(player.up_next()[1..], *asked);
         }
+
+        // A playlist page is the same one, however its address was written.
+        let page = |url: &str| [PlaylistItem::Url(url.to_owned())];
+        let kept = page("https://www.youtube.com/playlist?list=PLokplayer0123456789");
+        let written = page("https://m.youtube.com/playlist?list=PLokplayer0123456789&si=share");
+        assert_eq!(add(&kept), QueueOutcome::Queued(1));
+        let row = player.up_next()[3].clone();
+        player.library.play_home_movie(OTHER.to_owned(), 0.0);
+        assert_eq!(add(&written), QueueOutcome::AlreadyQueued);
+        player.settle();
+        assert_eq!(player.up_next()[1..], [row]);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn one_of_two_equal_rows_can_go() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.open(FILM);
+        let state = &player.state;
+        let path = folder.path().join("twice.wav");
+        fs::write(&path, wav(5)).unwrap();
+        let (film, file) = (player.up_next()[0].clone(), PlaylistItem::Local(path));
+        let rows = vec![film.clone(), file.clone(), file.clone()];
+        let list = Playlist::from_items(rows, Some(&film), false);
+        state.borrow_mut().playlist = SessionPlaylist::from(list);
+        player.library.play_home_movie(OTHER.to_owned(), 0.0);
+        queue_playlist_items(state, vec![file.clone()], QueueInsertMode::Append);
+        assert!(crate::playlist_ops::remove_playlist_item(state, 1));
+        assert_eq!(player.up_next(), [film, file.clone()]);
+        player.settle();
+        assert_eq!(player.up_next()[1..], [file]);
     });
 }
 
