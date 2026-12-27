@@ -154,6 +154,15 @@ pub fn run() -> Result<()> {
             Ok(fresh) => {
                 let outcome = Revalidation::of(fresh.as_ref(), &release);
                 say(outcome.line());
+                // The player quit meanwhile, so the refusal is for the log and not for it.
+                let quits = matches!(
+                    *staging_guard.lock().unwrap_or_else(PoisonError::into_inner),
+                    Stage::Leaving(..)
+                );
+                if let Some(reason) = why_not(outcome).filter(|_| quits) {
+                    adapter::log_not_installed(&release.build.to_string(), reason);
+                    return Err(reason.into());
+                }
                 match outcome {
                     Revalidation::Current if legacy => break,
                     // The new protocol commits only on the player's `commit`, sent
@@ -206,6 +215,15 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+/// The words of the system log for a check after which nothing is installed.
+fn why_not(outcome: Revalidation) -> Option<&'static str> {
+    match outcome {
+        Revalidation::Current => None,
+        Revalidation::Superseded => Some("a newer build replaced it"),
+        Revalidation::Withdrawn => Some("it was withdrawn"),
+    }
+}
+
 /// The player was closed in the ordinary way. Wait for its end, ask the channel once
 /// more, and install without opening anything. Whatever is not certain leaves the
 /// installed app as it is, and the reason in the system log: nobody listens any more.
@@ -224,10 +242,8 @@ fn install_after_quit(
             return Err("the player did not end".to_owned());
         }
         let fresh = check().map_err(|_| "the channel could not be checked".to_owned())?;
-        match Revalidation::of(fresh.as_ref(), release) {
-            Revalidation::Current => {}
-            Revalidation::Superseded => return Err("a newer build replaced it".to_owned()),
-            Revalidation::Withdrawn => return Err("it was withdrawn".to_owned()),
+        if let Some(reason) = why_not(Revalidation::of(fresh.as_ref(), release)) {
+            return Err(reason.to_owned());
         }
         old.install_unopened(prepared, release, stage)
     })();

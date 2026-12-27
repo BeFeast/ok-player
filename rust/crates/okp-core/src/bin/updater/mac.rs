@@ -516,6 +516,7 @@ impl Installation {
     pub fn reopen_after_failure(&self, error: &str) -> Result<()> {
         if identity(&self.target)? == self.inode {
             Command::new(self.target.join(EXECUTABLE))
+                .env_remove("OKP_UPDATE_RESTART_RECEIPT")
                 .env("OKP_UPDATE_RESTART_ERROR", error)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -667,6 +668,9 @@ fn launch(app: &Path, receipt: Option<&Path>) -> Result<Child> {
     let mut command = Command::new(app.join(EXECUTABLE));
     command
         .process_group(0)
+        // A player that took over after a build that failed still has its words.
+        .env_remove("OKP_UPDATE_RESTART_RECEIPT")
+        .env_remove("OKP_UPDATE_RESTART_ERROR")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -700,11 +704,26 @@ mod tests {
     fn a_removal_that_is_cut_off_leaves_the_claim_for_the_next_one() {
         let home = tempfile::tempdir().unwrap();
         let stage = home.path().join(".okp-update-x");
-        let locked = stage.join("OK Player.app");
-        fs::create_dir_all(locked.join("Contents")).unwrap();
+        for number in 0..40 {
+            fs::create_dir_all(stage.join(format!("folder {number}/Contents"))).unwrap();
+        }
         for name in [CLAIM, PREVIOUS, TRIED] {
             fs::write(stage.join(name), "").unwrap();
         }
+        // One that a removal in the order of the disk reaches only after the claim.
+        let listed: Vec<_> = fs::read_dir(&stage)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let claim = listed
+            .iter()
+            .position(|path| path.ends_with(CLAIM))
+            .unwrap();
+        let locked = listed[claim..]
+            .iter()
+            .rfind(|path| path.is_dir())
+            .expect("a folder that is listed after the claim")
+            .clone();
         let allow = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
         allow(0o500);
         assert!(remove_claim_last(&stage).is_err());

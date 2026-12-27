@@ -90,7 +90,7 @@ for stage in "$@"; do
     ffi) with_engine --lib -p okp-ffi --features live-mpv ;;
     session-build) with_engine -p okp-session -p okp-mpv --no-run ;;
     session) with_ffmpeg with_engine -p okp-session -p okp-mpv ;;
-    core) cargo_test --features signed-updates --lib -p okp-core; updater_tests ;;
+    core) cargo_test --features signed-updates --lib -p okp-core --bin okp-updater; updater_tests ;;
     swift-inputs) swift_inputs ;;
     swift-build) swift_package build --build-tests ;;
     swift) swift_package test ;;

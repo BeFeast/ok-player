@@ -65,6 +65,7 @@ int main(int argc, char **argv) {
         return receipt(path);
     }
     note("opened");
+    if (getenv("OKP_UPDATE_RESTART_ERROR")) note("told of a failure");
     const char *restarted = getenv("OKP_UPDATE_RESTART_RECEIPT");
     if (restarted && PROOF == 5) {
         // Takes the installed bundle away, so that the updater cannot put the old one back there.
@@ -341,12 +342,32 @@ class UpdateAtQuit(unittest.TestCase):
         updater.stdin.write("confirm\n")
         updater.stdin.flush()
         self.assertTrue(self.server.asked.wait(WAIT))
+        word = time.monotonic()
         self.quit(player, updater)
         self.assert_refused(updater, "it took too long")
+        # The check itself gives up after half a minute. The limit must not begin only then.
+        self.assertLess(time.monotonic() - word, 15)
+        self.assert_untouched(inode)
+
+    def test_a_quit_while_restart_now_asks_a_channel_that_has_changed_leaves_the_reason(self):
+        player, updater = self.staged()
+        inode = self.target.stat().st_ino
+        self.publish(self.newer)
+        self.server.slow = "/latest.json"
+        updater.stdin.write("confirm\n")
+        updater.stdin.flush()
+        self.assertTrue(self.server.asked.wait(WAIT))
+        updater.stdin.write("quit\n")
+        updater.stdin.close()
+        player.kill()
+        player.wait()
+        self.server.answer.set()
+        self.assert_refused(updater, "a newer build replaced it")
         self.assert_untouched(inode)
 
     def test_restart_now_opens_the_new_build_as_before(self):
-        player, updater = self.staged()
+        # The player may be one that took over after a build that did not start.
+        player, updater = self.staged(OKP_UPDATE_RESTART_ERROR="Build 100.9 did not start.")
         for word, reply in (("confirm", "confirmed\n"), ("commit", None)):
             updater.stdin.write(word + "\n")
             updater.stdin.flush()
@@ -358,6 +379,7 @@ class UpdateAtQuit(unittest.TestCase):
         self.assertEqual(self.end(updater), 0, updater.stderr.read())
         self.assertEqual(self.installed(), NEW)
         self.assertEqual([build for build, _ in self.notes("opened")], [OLD, NEW])
+        self.assertEqual(self.notes("told of a failure"), [], "that was about another build")
         self.assertEqual(self.notes("proof"), [])
         self.assertEqual(self.stages(), [], "Restart Now has seen the new build start")
 
@@ -456,7 +478,7 @@ class UpdateAtQuit(unittest.TestCase):
             with self.subTest(how=how):
                 self.setUp()
                 # Only the one that hangs may run into a limit.
-                limits = {"OKP_TEST_PROOF_LIMIT_S": 1} if how == "hangs" else {}
+                limits = {"OKP_TEST_PROOF_LIMIT_S": 10} if how == "hangs" else {}
                 player, updater = self.staged(how, **limits)
                 inode = self.target.stat().st_ino
                 self.quit(player, updater)
@@ -567,12 +589,14 @@ while [ "$(grep -c ^opened "$OKP_TEST_RECORD")" -eq "$n" ]; do sleep 0.01; done
 
     def test_the_limit_also_ends_a_last_look_that_hangs(self):
         script = self.work / "hook"
-        script.write_text("#!/bin/bash\n[ $1 != proved ] || exec sleep 20\n")
+        script.write_text("#!/bin/bash\n[ $1 != proved ] || exec sleep 30 >/dev/null 2>&1\n")
         script.chmod(0o700)
         player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=script, OKP_TEST_QUIT_LIMIT_MS=5000)
         inode = self.target.stat().st_ino
+        word = time.monotonic()
         self.quit(player, updater)
         self.assert_refused(updater, "it took too long")
+        self.assertLess(time.monotonic() - word, 20, "it waited for the tool")
         self.assertEqual(len(self.notes("proof")), 1)
         self.assert_untouched(inode)
 
@@ -724,7 +748,7 @@ while [ "$(grep -c ^opened "$OKP_TEST_RECORD")" -eq "$n" ]; do sleep 0.01; done
         self.assertEqual((updater.returncode, out), (0, ""), error)
 
     def test_an_updater_that_is_ended_in_the_middle_leaves_nothing_half_done(self):
-        player, updater = self.staged("hangs", OKP_TEST_PROOF_LIMIT_S=3)
+        player, updater = self.staged("hangs", OKP_TEST_PROOF_LIMIT_S=15)
         inode = self.target.stat().st_ino
         self.clean()
         self.assertEqual(len(self.stages()), 1, "an updater that waits keeps its folder")
