@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Display-backed checks for the chrome icon inventory (#733).
 #
-# `smoke-linux-chrome-icons.sh` proves the settings surface draws shipped icons under a
+# The scene `icons-hostile-theme` (scripts/scenes/linux.toml) proves the settings surface draws shipped icons under a
 # hostile theme. Two things it cannot show are pinned here by running them, not by
 # reading source text:
 #

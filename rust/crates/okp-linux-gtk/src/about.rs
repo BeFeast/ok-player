@@ -19,8 +19,23 @@ pub(crate) struct AboutDeferredFields {
     pub install: InstallKind,
 }
 
+/// Visual smoke hook: About names this build and this machine, and the length of those names
+/// decides where its rows wrap and how tall the window opens. With the hook they are the
+/// same everywhere, so a screenshot can be compared with one taken on another machine.
+pub(crate) fn about_preview() -> bool {
+    env::var_os("OKP_ABOUT_PREVIEW").is_some()
+}
+
 impl AboutDeferredFields {
     pub fn capture() -> Self {
+        if about_preview() {
+            return Self {
+                libmpv: "2.0.0".to_owned(),
+                ffmpeg: "7.0".to_owned(),
+                os: "Linux Preview".to_owned(),
+                install: InstallKind::DevBuild,
+            };
+        }
         Self {
             libmpv: pkg_config_version("mpv").unwrap_or_else(|| "system".to_owned()),
             ffmpeg: ffmpeg_version().unwrap_or_else(|| "system".to_owned()),
@@ -299,7 +314,9 @@ pub(crate) fn about_app_card(
     let (update_row, update_label) =
         about_spec_row_with_label("Updates", &snapshot.update_status, false);
     let mut player = state.borrow_mut();
-    if let Some(updates) = &player.signed_appimage {
+    if about_preview() {
+        // A status that arrives later would replace the fixed one.
+    } else if let Some(updates) = &player.signed_appimage {
         updates.register_about(&update_label);
     } else {
         player.about_update_labels.push(update_label.downgrade());

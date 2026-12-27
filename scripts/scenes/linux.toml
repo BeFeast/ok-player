@@ -1,0 +1,475 @@
+# The Linux scenes (#739). Adding a scene is adding a [[scene]] row; README.md explains the
+# keys. Everything exact is stated over the rectangles the player publishes under
+# OKP_DEBUG_INTERACTIONS; everything drawn is compared with baselines/linux/<name>.png.
+
+[app]
+binary = "rust/target/debug/okp-linux-gtk"
+out = "artifacts/manual-ui/linux-scenes"
+tools = ["Xvfb", "xauth", "xfwm4", "xdotool", "xprop", "xwininfo", "import", "ffmpeg", "gdbus",
+         "dbus-run-session"]
+window_manager = ["xfwm4", "--sm-client-disable"]
+# A record that has not changed for this long is a layout that has settled.
+settle_seconds = 2.0
+# The stylesheet asks for Noto Sans and falls back; one family everywhere keeps text the same.
+fonts = ["/usr/share/fonts/truetype/dejavu"]
+log_absent = ['panicked at', 'fatal runtime error', 'Aborted', 'core dumped']
+
+[app.session_env]
+__EGL_VENDOR_LIBRARY_FILENAMES = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+LIBGL_ALWAYS_SOFTWARE = "1"
+
+[app.env]
+OKP_DEBUG_INTERACTIONS = "1"
+OKP_DEBUG_WINDOW_FIT = "1"
+OKP_DEBUG_IDLE_RETURN_SMOKE = "1"
+OKP_SKIP_UPDATE_CHECK = "1"
+OKP_SKIP_OPEN_INSTALLER = "1"
+OKP_SKIP_DEB_SELF_INSTALL = "1"
+OKP_MANAGED_TOOLS = "off"
+OKP_ABOUT_PREVIEW = "1"
+OKP_REDUCED_MOTION = "1"
+OKP_IDLE_THEME = "dark"
+GDK_BACKEND = "x11"
+GSK_RENDERER = "cairo"
+GTK_USE_PORTAL = "0"
+NO_AT_BRIDGE = "1"
+XDG_SESSION_TYPE = "x11"
+XDG_CURRENT_DESKTOP = "XFCE"
+LANG = "C.UTF-8"
+LC_ALL = "C.UTF-8"
+TZ = "UTC"
+
+# How a step hands a file to the running player and knows that it plays.
+[app.open]
+object = ["--dest", "org.mpris.MediaPlayer2.okplayer", "--object-path", "/org/mpris/MediaPlayer2"]
+method = "org.mpris.MediaPlayer2.Player.OpenUri"
+loaded = 'idle-return-smoke: file-loaded'
+fitted = 'window fit configure: .*?target=(\d+)x(\d+)'
+
+# The toolkit that drew the baselines. Another one draws text and shadows differently, so the
+# harness refuses to compare there instead of passing or blaming the scene.
+[reference]
+baselines = "scripts/scenes/baselines/linux"
+loaded = '/(libgtk-4\.so\.1\.\d+\.\d+)'
+version = "libgtk-4.so.1.1400."
+where = "Ubuntu 24.04 with scripts/ci-linux-deps.sh, as CI does"
+
+[compare]
+# A pixel counts as changed when it differs by more than this, a scene when more pixels than
+# this did. A row may set its own allowed_pixels.
+fuzz = "3%"
+allowed_pixels = 12
+
+[surface.player]
+title = "OK Player"
+record = "interaction: geometry"
+
+[surface.settings]
+title = "^Settings$"
+record = "interaction: settings-geometry"
+env = { OKP_OPEN_SETTINGS_ON_STARTUP = "1", OKP_SETTINGS_COLOR_SCHEME = "light", OKP_DISABLE_MPRIS = "1" }
+
+# Six unfinished and two finished rows of history with hostile titles, and their posters.
+[fixture.recents]
+run = [["python3", "scripts/make-linux-recents-fixture.py", "{scene}"]]
+
+# One still colour: whatever moment is on screen, it is the same picture.
+[fixture.clips]
+run = [
+  ["mkdir", "-p", "{scene}/media"],
+  ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x101010:s=1080x1920:r=2:d=600", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p", "-g", "4", "-an", "{scene}/media/portrait.mkv"],
+  ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x101010:s=1920x1080:r=2:d=600", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p", "-g", "4", "-an", "{scene}/media/landscape.mkv"],
+]
+
+[fixture.hostile-icons]
+run = [["python3", "scripts/scenes/make-icon-theme.py", "hostile", "{scene}"]]
+
+[fixture.no-icons]
+run = [["python3", "scripts/scenes/make-icon-theme.py", "stripped", "{scene}"]]
+
+# --- Settings, About page (#711, #751, #753) ------------------------------------------------
+
+[[scene]]
+name = "settings-about-1080p"
+about = "About opens whole and on one grid on a 1080p screen"
+surface = "settings"
+screen = "1920x1080"
+env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "about" }
+expect = [
+  'window["page"] == "about"',
+  # The page opens whole, inside the room it was given.
+  'window["overflow"] < 0.5',
+  'window.h <= window["work-area-h"]',
+  # The two rules share a baseline and stay insets of different columns.
+  'abs(plane("rail-rule").y - plane("content-rule").y) <= 1',
+  'abs(plane("rail-rule").x - plane("content-rule").x) > 1',
+  # The footer shares a centre line, starts at the content column and ends in the window.
+  'abs(plane("footer-action").center_y - plane("footer-links").center_y) <= 1',
+  'abs(plane("footer-action").x - plane("content-column").x) <= 1',
+  'plane("footer-links").bottom <= window.h',
+  # The rail's search entry: 8px after the magnifier, and still 32px tall.
+  '7.5 <= plane("rail-search-query").x - plane("rail-search-icon").right <= 8.5',
+  '31.5 <= plane("rail-search").h <= 32.5',
+]
+
+[[scene]]
+name = "settings-about-4k"
+about = "About opens whole and on one grid on a 4K screen"
+surface = "settings"
+screen = "3840x2160"
+env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "about" }
+expect = [
+  'window["page"] == "about"',
+  'window["overflow"] < 0.5',
+  'window.h <= window["work-area-h"]',
+  'abs(plane("rail-rule").y - plane("content-rule").y) <= 1',
+  'abs(plane("rail-rule").x - plane("content-rule").x) > 1',
+  'abs(plane("footer-action").center_y - plane("footer-links").center_y) <= 1',
+  'abs(plane("footer-action").x - plane("content-column").x) <= 1',
+  'plane("footer-links").bottom <= window.h',
+  '7.5 <= plane("rail-search-query").x - plane("rail-search-icon").right <= 8.5',
+  '31.5 <= plane("rail-search").h <= 32.5',
+]
+
+[[scene]]
+name = "settings-about-scale-2"
+about = "The same page at twice the scale"
+surface = "settings"
+screen = "3840x2160"
+scale = 2
+env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "about" }
+expect = [
+  'window["page"] == "about"',
+  'window["overflow"] < 0.5',
+  'abs(plane("rail-rule").y - plane("content-rule").y) <= 1',
+  'abs(plane("footer-action").center_y - plane("footer-links").center_y) <= 1',
+]
+
+# A size the reader chose outranks the size a page wants, whichever edge was dragged. The
+# click is on Shortcuts, the sixth rail row, which wants more height than any screen has.
+[[scene]]
+name = "settings-keeps-dragged-height"
+about = "A page change leaves a window alone whose height was dragged"
+surface = "settings"
+screen = "1920x1080"
+size = [760, 620]
+env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "about" }
+steps = [{ click = [90, 302] }, { until = 'window["page"] != "about"' }]
+expect = ['abs(window.h - 620) < 1']
+
+[[scene]]
+name = "settings-keeps-dragged-width"
+about = "A page change leaves the height alone of a window whose width was dragged"
+surface = "settings"
+screen = "3840x2160"
+env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "about" }
+steps = [
+  { remember = "opened" },
+  { resize = [900, 0] },
+  { click = [90, 302] },
+  { until = 'window["page"] != "about"' },
+]
+expect = ['abs(window.h - before("opened").window.h) < 1', 'abs(window.w - 900) < 1']
+
+# --- Chrome icons come out of the binary, not the desktop's icon theme (#731) ----------------
+#
+# Integration has all three ways an icon is asked for: images, the search field GTK builds and
+# a drop-down whose arrow comes from CSS. The window ends above the player's name on the
+# network, which is the name of the machine.
+
+[[scene]]
+name = "icons-hostile-theme"
+about = "A theme with its own standard icons changes nothing in the Settings window"
+surface = "settings"
+screen = "1920x1080"
+size = [870, 600]
+fixtures = ["hostile-icons"]
+env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "integration", XDG_CURRENT_DESKTOP = "KDE", GTK_DEBUG = "icontheme" }
+expect = ['window["page"] == "integration"']
+log_every = [
+  { line = '^interaction: chrome-icon-theme name=', match = 'name=OkpHostileTheme ', at_least = 1 },
+  { line = '^interaction: chrome-icon name=', match = ' source=resource:///com/befeast/okplayer/icons/', at_least = 44, count = 'interaction: chrome-icon-theme name=.*count=(\d+)' },
+]
+log_absent = ['No icon found in .* for: okp-', 'looking up icon image-missing', 'Failed to load icon']
+log_words_absent = [{ word = 'looking up icon ([\w.+-]+)', file = "standard-icon-names.txt" }]
+
+[[scene]]
+name = "icons-no-theme"
+about = "The same window on a machine with no icon theme at all"
+surface = "settings"
+screen = "1920x1080"
+size = [870, 600]
+fixtures = ["no-icons"]
+env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "integration", XDG_CURRENT_DESKTOP = "KDE", GTK_DEBUG = "icontheme", XDG_DATA_DIRS = "{scene}/no-icons" }
+expect = ['window["page"] == "integration"']
+log_every = [
+  { line = '^interaction: chrome-icon-theme name=', match = 'name=OkpStrippedTheme ', at_least = 1 },
+  { line = '^interaction: chrome-icon name=', match = ' source=resource:///com/befeast/okplayer/icons/', at_least = 44, count = 'interaction: chrome-icon-theme name=.*count=(\d+)' },
+]
+log_absent = ['No icon found in .* for: okp-', 'looking up icon image-missing', 'Failed to load icon']
+log_words_absent = [{ word = 'looking up icon ([\w.+-]+)', file = "standard-icon-names.txt" }]
+
+# --- Home's card grid (#702, #1329, #1624) ---------------------------------------------------
+#
+# Cards are 236px: a 224px picture and 6px of padding on each side. Below 640px the page has
+# one column whose cards fill it.
+
+[[scene]]
+name = "home-shelf-default"
+about = "The card grid at the size the window opens with"
+surface = "player"
+screen = "1920x1000"
+fixtures = ["recents"]
+env = { OKP_FIXED_VIEWPORT_SMOKE = "1", OKP_DISABLE_MPRIS = "1", OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
+steps = [{ plane = "recent-card-3" }]
+absent = ["recent-card-4"]
+inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
+expect = ['plane("recents-more-0").w <= 236', 'plane("recents-more-0").h <= 236']
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+
+[[scene]]
+name = "home-shelf-1900"
+about = "The card grid with more room than the cards need"
+surface = "player"
+screen = "1920x1000"
+size = [1900, 800]
+fixtures = ["recents"]
+env = { OKP_FIXED_VIEWPORT_SMOKE = "1", OKP_DISABLE_MPRIS = "1", OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
+steps = [{ plane = "recent-card-3" }]
+absent = ["recent-card-4"]
+inside = ["welcome", "recent-card-*", "recents-more-0"]
+expect = ['plane("recents-more-0").w <= 236', 'plane("recents-more-0").h <= 236']
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+
+[[scene]]
+name = "home-shelf-600"
+about = "The one-column page"
+surface = "player"
+screen = "1920x1000"
+size = [600, 800]
+fixtures = ["recents"]
+env = { OKP_FIXED_VIEWPORT_SMOKE = "1", OKP_DISABLE_MPRIS = "1", OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
+steps = [{ plane = "recent-card-3" }]
+absent = ["recent-card-4"]
+inside = ["welcome", "recent-card-*", "recents-more-0"]
+expect = ['plane("recents-more-0").w <= 236', 'plane("recents-more-0").h <= 236']
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+
+[[scene]]
+name = "home-shelf-resized"
+about = "The card grid stays one while the window is resized back and forth"
+surface = "player"
+screen = "1920x1000"
+fixtures = ["recents"]
+env = { OKP_FIXED_VIEWPORT_SMOKE = "1", OKP_DISABLE_MPRIS = "1", OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
+steps = [
+  { plane = "recent-card-3" },
+  { resize = [700, 800] }, { check = "" },
+  { resize = [1280, 800] }, { check = "" },
+  { resize = [1900, 800] }, { check = "" },
+  { resize = [600, 800] }, { check = "" },
+  { resize = [1280, 800] }, { check = "" },
+  { resize = [700, 800] },
+]
+absent = ["recent-card-4"]
+inside = ["welcome", "recent-card-*", "recents-more-0"]
+expect = ['plane("recents-more-0").w <= 236', 'plane("recents-more-0").h <= 236']
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+
+# --- The idle canvas in the shape a portrait clip leaves (#716) ------------------------------
+#
+# 547px is what a 9:16 clip gets on a 1080p screen, 381px what it gets on 1366x768, the
+# smallest desktop of the tester base: floor(floor(768 * 0.94) - 42) * 9 / 16.
+
+[[scene]]
+name = "idle-portrait-width"
+about = "Home as wide as a portrait clip makes the window on a 1080p screen"
+surface = "player"
+screen = "1920x1080"
+size = [547, 700]
+fixtures = ["recents"]
+env = { OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
+steps = [{ plane = "recent-card-3" }]
+inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
+required = ["idle-footer-button-0", "idle-footer-button-1"]
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+
+[[scene]]
+name = "idle-below-portrait-width"
+about = "Home narrower than that"
+surface = "player"
+screen = "1920x1080"
+size = [467, 700]
+fixtures = ["recents"]
+env = { OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
+steps = [{ plane = "recent-card-3" }]
+inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
+required = ["idle-footer-button-0", "idle-footer-button-1"]
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+
+[[scene]]
+name = "idle-smallest-desktop"
+about = "Home as wide as a portrait clip makes the window on the smallest desktop"
+surface = "player"
+screen = "1920x1080"
+size = [381, 700]
+fixtures = ["recents"]
+env = { OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
+steps = [{ plane = "recent-card-3" }]
+inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
+required = ["idle-footer-button-0", "idle-footer-button-1"]
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+
+[[scene]]
+name = "idle-floor"
+about = "Home at the narrowest it can be, which must fit the smallest desktop"
+surface = "player"
+screen = "1920x1080"
+fixtures = ["recents"]
+env = { OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
+steps = [
+  { plane = "recent-card-3" },
+  { resize = [381, 700] },
+  { resize_to_floor = { plane = "welcome", margin = 0, height = 700, at_most = 381 } },
+]
+inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
+required = ["idle-footer-button-0", "idle-footer-button-1"]
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+
+[[scene]]
+name = "idle-after-playback"
+about = "A portrait clip and then a landscape one give the window's size back"
+surface = "player"
+screen = "1920x1080"
+fixtures = ["recents", "clips"]
+env = { OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
+steps = [
+  { plane = "recent-card-3" },
+  { remember = "idle" },
+  { open = "media/portrait.mkv" },
+  { remember = "portrait" },
+  { key = "x" }, { until = 'plane("welcome")["interactive"] == 1' },
+  { remember = "after-portrait" },
+  { open = "media/landscape.mkv" },
+  { key = "x" }, { until = 'plane("welcome")["interactive"] == 1' },
+  # The toast about the closed file leaves by itself, which no record says.
+  { sleep = 6 },
+]
+inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
+expect = [
+  'before("portrait").window.h > before("portrait").window.w',
+  'before("after-portrait").window.w == before("idle").window.w and before("after-portrait").window.h == before("idle").window.h',
+  'window.w == before("idle").window.w and window.h == before("idle").window.h',
+]
+
+# --- The control bar in a narrow window (#235, #328, #729, #730) -----------------------------
+#
+# Paused, because the bar hides itself while a clip plays, and at the start, because the bar
+# shows the time. The required planes are what must never fold away.
+#
+# The pointer rests on bare video: on a control its hover would depend on whether the bar was
+# up when the pointer arrived.
+
+[[scene]]
+name = "osc-portrait-fit"
+about = "The control bar in the window a portrait clip makes on a 1080p screen"
+surface = "player"
+screen = "1920x1080"
+fixtures = ["clips"]
+steps = [
+  { log = 'startup launch lifecycle: player ready' },
+  { open = "media/portrait.mkv" },
+  { call = ["org.mpris.MediaPlayer2.Player.Pause"] },
+  { call = ["org.mpris.MediaPlayer2.Player.Seek", "--", "-600000000"] },
+]
+pointer = [30, 200]
+inside = ["osc-*"]
+apart = ["osc-slot-*"]
+required = ["osc-pill-0", "osc-play-0", "osc-timeline-0", "osc-volume-0", "osc-overflow-0"]
+expect = ['abs(window.w - 547) <= 2', 'window.h > window.w']
+
+[[scene]]
+name = "osc-below-portrait-width"
+about = "The control bar narrower than that"
+surface = "player"
+screen = "1920x1080"
+fixtures = ["clips"]
+steps = [
+  { log = 'startup launch lifecycle: player ready' },
+  { open = "media/portrait.mkv" },
+  { call = ["org.mpris.MediaPlayer2.Player.Pause"] },
+  { call = ["org.mpris.MediaPlayer2.Player.Seek", "--", "-600000000"] },
+  { pointer = [30, 200] },
+  { resize = [487, 700] },
+]
+pointer = [30, 200]
+inside = ["osc-*"]
+apart = ["osc-slot-*"]
+required = ["osc-pill-0", "osc-play-0", "osc-timeline-0", "osc-volume-0", "osc-overflow-0"]
+
+[[scene]]
+name = "osc-smallest-desktop"
+about = "The control bar in the window a portrait clip makes on the smallest desktop"
+surface = "player"
+screen = "1920x1080"
+fixtures = ["clips"]
+steps = [
+  { log = 'startup launch lifecycle: player ready' },
+  { open = "media/portrait.mkv" },
+  { call = ["org.mpris.MediaPlayer2.Player.Pause"] },
+  { call = ["org.mpris.MediaPlayer2.Player.Seek", "--", "-600000000"] },
+  { pointer = [30, 200] },
+  { resize = [381, 700] },
+]
+pointer = [30, 200]
+inside = ["osc-*"]
+apart = ["osc-slot-*"]
+required = ["osc-pill-0", "osc-play-0", "osc-timeline-0", "osc-volume-0", "osc-overflow-0"]
+
+[[scene]]
+name = "osc-floor"
+about = "The control bar at the narrowest it can be, which must fit the smallest desktop"
+surface = "player"
+screen = "1920x1080"
+fixtures = ["clips"]
+steps = [
+  { log = 'startup launch lifecycle: player ready' },
+  { open = "media/portrait.mkv" },
+  { call = ["org.mpris.MediaPlayer2.Player.Pause"] },
+  { call = ["org.mpris.MediaPlayer2.Player.Seek", "--", "-600000000"] },
+  { pointer = [30, 200] },
+  { resize = [381, 700] },
+  # The bar is inset 16px from the window on each side.
+  { resize_to_floor = { plane = "osc-pill-0", margin = 16, height = 700, at_most = 381 } },
+]
+pointer = [30, 200]
+inside = ["osc-*"]
+apart = ["osc-slot-*"]
+required = ["osc-pill-0", "osc-play-0", "osc-timeline-0", "osc-volume-0", "osc-overflow-0"]
+
+[[scene]]
+name = "osc-beside-side-panel"
+about = "The control bar and the Up Next panel together in a narrow window"
+surface = "player"
+screen = "1280x900"
+fixtures = ["clips"]
+args = ["{scene}/media/landscape.mkv"]
+env = { OKP_FIXED_VIEWPORT_SMOKE = "1", OKP_OPEN_SIDE_PANEL_ON_STARTUP = "up-next" }
+steps = [
+  { log = 'idle-return-smoke: file-loaded' },
+  { remember = "opened" },
+  { call = ["org.mpris.MediaPlayer2.Player.Pause"] },
+  { call = ["org.mpris.MediaPlayer2.Player.Seek", "--", "-600000000"] },
+  { resize = [480, 540] },
+]
+inside = ["osc-*", "side-panel"]
+apart = ["osc-slot-*"]
+required = ["osc-play-0", "osc-timeline-0", "osc-overflow-0"]
+expect = [
+  'before("opened").window.w == 1280 and before("opened").window.h == 800',
+  # The clip is on screen, not the idle canvas.
+  'plane("welcome")["interactive"] == 0',
+  'plane("side-panel").w >= 316',
+  'plane("side-panel").bottom <= plane("osc-pill-0").y',
+  'plane("osc-overflow-0").x - plane("osc-volume-0").right >= 4',
+]

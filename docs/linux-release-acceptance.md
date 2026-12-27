@@ -189,7 +189,7 @@ one bottom inset - so the rule over the rail's About entry and the rule over a p
 share a baseline, and a page added later inherits the grid. The band is bottom-anchored, so
 the baseline also holds when a page overflows and is scrolled to its end. The policy is
 unit-tested in `okp_core::companion_window`; the rendered geometry is checked by
-`scripts/smoke-linux-settings-about.sh`, which reads the `interaction: settings-geometry`
+the `settings-*` scenes of `scripts/smoke-linux-scenes.sh`, which read the `interaction: settings-geometry`
 record the window publishes under `OKP_DEBUG_INTERACTIONS` on a 1080p and on a 4K display.
 
 ## Shift-locked interactive resize

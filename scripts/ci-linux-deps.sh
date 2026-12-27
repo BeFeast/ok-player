@@ -17,11 +17,12 @@ fi
 
 # One list for both jobs: several Rust tests pass without checking anything when a desktop
 # tool is absent, so a shorter list for the gate could quietly weaken it. dbus backs the
-# mock-portal file-reveal tests; xvfb, xfwm4 and xdotool back the display-backed smokes.
+# mock-portal file-reveal tests; xvfb, xfwm4 and xdotool back the display-backed smokes,
+# and the scene baselines are drawn with DejaVu.
 # Permanent build queue machines install nothing: give a new package a line in
 # ci-rust-requirements.sh too.
 sudo "${apt_prefix[@]}" apt-get install -y \
   build-essential pkg-config libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev \
   libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose \
   squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick \
-  gnupg python3-yaml
+  fonts-dejavu-core gnupg python3-yaml

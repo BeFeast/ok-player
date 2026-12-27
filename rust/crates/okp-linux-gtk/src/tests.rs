@@ -766,7 +766,7 @@ fn linux_packages_pin_and_bundle_the_embedded_wayland_mpv() {
     assert!(portability.contains("ubuntu:26.04"));
     assert!(portability.contains("no-bundled-glibc-runtime"));
     assert!(portability.contains("portability ldd:"));
-    assert!(portability.contains("smoke-linux-narrow-width.sh"));
+    assert!(portability.contains("smoke-linux-scenes.sh"));
     assert!(portability.contains("smoke-linux-fullscreen-chrome.sh"));
     assert!(portability.contains("portability media render:"));
     assert!(portability.contains("appimage-media-fullscreen"));

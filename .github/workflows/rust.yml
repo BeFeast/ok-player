@@ -95,10 +95,6 @@ jobs:
 
       - name: Candidate gate split tests
         run: ./scripts/tests/candidate-gate-split.Tests.sh
-      - name: Narrow-width seam aiming tests
-        run: ./scripts/tests/narrow-width-seam.Tests.sh
-      - name: OSC contrast guard tests
-        run: ./scripts/tests/osc-contrast-guard.Tests.sh
       - name: Lane split policy tests
         run: ./scripts/tests/lane-split.Tests.sh
       - name: Night GUI QA driver policy tests
@@ -162,11 +158,15 @@ jobs:
           sudo apt-get update
           # dbus backs the mock-portal file-reveal tests; xvfb, xfwm4 and xdotool back the
           # display-backed toast and window-geometry smokes.
-          sudo apt-get install -y build-essential pkg-config libwayland-dev wayland-protocols libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick rpm zstd
+          sudo apt-get install -y build-essential pkg-config libwayland-dev wayland-protocols libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick fonts-dejavu-core rpm zstd
 
       # After the dependency step: the rpm half needs rpmbuild.
       - name: The packed AppImage and rpm carry the licence documents
         run: ./scripts/tests/packaging-license-artifacts.Tests.sh appimage rpm
+
+      # After the dependency step too: it compares real images.
+      - name: Scene harness tests
+        run: python3 -B scripts/tests/linux-scenes.Tests.py
 
       - name: Linux window regression smoke runner policy tests
         run: ./scripts/tests/linux-window-regression-smokes.Tests.sh
@@ -221,21 +221,12 @@ jobs:
           cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk
           ./scripts/smoke-linux-window-geometry.sh
 
-      - name: Continue-watching shelf stays a grid under a virtual display
-        run: ./scripts/smoke-linux-recents-shelf.sh
-
-      - name: Settings opens About whole and on one grid under a virtual display
-        run: ./scripts/smoke-linux-settings-about.sh
-      - name: Idle canvas survives a narrow window and gives its geometry back
-        run: ./scripts/smoke-linux-idle-narrow-canvas.sh
+      - name: Scenes look like their baselines
+        run: ./scripts/smoke-linux-scenes.sh
       - name: Closing media from compact mode still gives the idle geometry back
         run: |
           cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk
           ./scripts/smoke-linux-compact-close-geometry.sh
-      - name: Playback OSC reflows instead of clipping at a narrow window
-        run: ./scripts/smoke-linux-osc-narrow-bar.sh
-      - name: Chrome icons come out of the binary, not the host icon theme
-        run: ./scripts/smoke-linux-chrome-icons.sh
       - name: Chrome icon inventory and loading spinner resolve from the binary
         run: ./scripts/smoke-linux-chrome-icon-resolution.sh
       # Named on its own rather than folded into another playback smoke: a file watched

@@ -58,6 +58,7 @@ cmd xprop x11-utils
 cmd xwininfo x11-utils
 cmd xrandr x11-xserver-utils
 cmd magick|convert imagemagick
+run python3,-c,open("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") fonts-dejavu-core
 cmd gpg gnupg
 run python3,-c,import~yaml python3-yaml
 cmd git git

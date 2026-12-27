@@ -265,7 +265,7 @@ apt-get install -y --no-install-recommends \
   binutils ca-certificates dbus-x11 file libegl1 libgbm1 libgl1 libglx0 \
   libdecor-0-0 libglib2.0-bin libgtk-4-1 libva2 libvulkan1 libwayland-client0 \
   libwayland-egl1 libxss1 python3 \
-  ffmpeg imagemagick procps ripgrep squashfs-tools x11-utils xauth xdotool xfwm4 xvfb >/dev/null
+  ffmpeg fonts-dejavu-core imagemagick procps ripgrep squashfs-tools x11-utils xauth xdotool xfwm4 xvfb >/dev/null
 depends="$(dpkg-deb -f "/artifacts/deb/$DEB_NAME" Depends)"
 apt-get satisfy -y --no-install-recommends "$depends" >/dev/null
 
@@ -319,8 +319,9 @@ check_no_bundled_glibc() {
 
 run_narrow_width_smoke() {
   local binary="$1"
-  "/workspace/scripts/smoke-linux-narrow-width.sh" \
-    "$binary" "$OKP_SMOKE_OUTPUT_DIR" "$scratch/dark.mkv"
+  # The target draws text its own way, so only the published geometry is judged here.
+  "/workspace/scripts/smoke-linux-scenes.sh" --geometry-only \
+    "$binary" "$OKP_SMOKE_OUTPUT_DIR" osc-beside-side-panel
 }
 
 run_fullscreen_smoke() {
@@ -340,13 +341,6 @@ run_portability_smoke() {
     "$label" "$scratch/$label" "$PORTABILITY_EVIDENCE_DIR" "$smoke" "$binary"
 }
 
-# The narrow-width smoke waits for a published layout and may re-capture, so its
-# fixture has to outlast that budget - a clip that runs out mid-smoke would put the
-# idle canvas under the assertions. Keep this in step with the smoke's own default.
-ffmpeg -hide_banner -loglevel error -y \
-  -f lavfi -i 'color=c=0x101010:s=640x360:r=2:d=120' \
-  -c:v libx264 -preset ultrafast -tune stillimage -pix_fmt yuv420p -g 4 -an \
-  "$scratch/dark.mkv"
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i 'color=c=white:s=640x360:r=2:d=30' \
   -c:v libx264 -preset ultrafast -tune stillimage -pix_fmt yuv420p -g 4 -an \
