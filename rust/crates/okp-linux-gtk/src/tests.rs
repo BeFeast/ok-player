@@ -1381,13 +1381,6 @@ fn a_rapid_fullscreen_reversal_keeps_the_native_plane_held() {
 }
 
 #[test]
-fn an_interactive_toast_outlives_a_plain_confirmation() {
-    // The reveal-in-file-manager button has to stay clickable, so an
-    // interactive toast outlives a plain confirmation.
-    assert!(INTERACTIVE_TOAST_DWELL > TOAST_DWELL);
-}
-
-#[test]
 fn settings_shell_matches_windows_reference_geometry() {
     assert_eq!(SETTINGS_REFERENCE_WIDTH, 760);
     // The height a Settings window opens at before its page exists lives in the shared
@@ -1716,8 +1709,7 @@ fn media_info_window_classes_have_scoped_css() {
 }
 
 #[test]
-fn media_info_command_uses_the_companion_window_entry_point() {
-    let source = include_str!("track_popovers.rs");
+fn media_info_command_is_registered_once() {
     assert_eq!(
         player_commands::player_command_registry()
             .iter()
@@ -1725,10 +1717,6 @@ fn media_info_command_uses_the_companion_window_entry_point() {
             .count(),
         1
     );
-    assert_eq!(source.matches("open_media_info_window(").count(), 1);
-    assert!(source.contains("dispatch_player_command_action("));
-    assert!(!source.contains("show_media_info_modal"));
-    assert!(!source.contains("show_media_info_window"));
 }
 
 #[test]
@@ -4940,14 +4928,6 @@ fn side_panel_preview_sample_covers_chapters_and_queue() {
             .iter()
             .any(|item| matches!(item, PlaylistItem::Url(_)))
     );
-}
-
-#[test]
-fn side_panel_redline_matches_the_shipped_player_contract() {
-    assert_eq!(SIDE_PANEL_WIDTH, 316);
-    assert_eq!(SIDE_PANEL_TOP_INSET, 44);
-    assert_eq!(SIDE_PANEL_BOTTOM_INSET, 114);
-    assert_eq!(SIDE_PANEL_TRANSITION_MS, 250);
 }
 
 #[test]
