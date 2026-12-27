@@ -1432,6 +1432,11 @@ pub struct Mpv {
     next_request_id: AtomicU64,
     loadfile_has_index: bool,
     default_video_aspect: String,
+    /// The scaling options this engine started with, to go back to after a heavy
+    /// video. Empty when the viewer's mpv.conf decides about scaling.
+    usual_scaling: Vec<(&'static str, String)>,
+    viewer_chose_scaling: bool,
+    light_scaling: AtomicBool,
     discover_subtitles: bool,
     discover_audio: bool,
     native_subtitle_autoload: String,
@@ -1606,6 +1611,9 @@ impl Mpv {
             next_request_id: AtomicU64::new(1),
             loadfile_has_index: true,
             default_video_aspect: "no".to_owned(),
+            usual_scaling: Vec::new(),
+            viewer_chose_scaling: false,
+            light_scaling: AtomicBool::new(false),
             discover_subtitles: true,
             discover_audio: true,
             native_subtitle_autoload: "exact".to_owned(),
@@ -1658,6 +1666,7 @@ impl Mpv {
         self.set_option("sub-ass-override", "scale")?;
         self.set_option_if_supported("secondary-sub-ass-override", "scale")?;
         self.apply_options(options)?;
+        self.viewer_chose_scaling = okp_core::render_load::viewer_chose_scaling(options);
         // The sound server shows this beside the stream, in every volume mixer. The default is the
         // title of the media, which a private session must not tell, so no preset brings it back.
         self.set_option("title", "OK Player")?;
@@ -1676,6 +1685,13 @@ impl Mpv {
         // runtime's default value when the app selects Auto.
         if let Some(value) = reader.get_string("option-info/video-aspect-override/default-value")? {
             self.default_video_aspect = value;
+        }
+        if !self.viewer_chose_scaling {
+            for (name, _) in okp_core::render_load::LIGHT_SCALING {
+                if let Some(value) = reader.get_string(&format!("options/{name}"))? {
+                    self.usual_scaling.push((name, value));
+                }
+            }
         }
         // The open trace also wants libmpv's verbose stream and network lines.
         let level = if okp_core::open_trace::enabled() {
@@ -1894,6 +1910,40 @@ impl Mpv {
         self.pump
             .as_ref()
             .and_then(EventPump::secondary_subtitle_id)
+    }
+
+    /// Scale the picture the cheap way while a heavy video such as 4K60 is open,
+    /// and as usual again for the next one (#1706). Reads only what the event pump
+    /// has observed, so it may run on every poll of the UI thread. Returns the new
+    /// state when it changed.
+    pub fn follow_video_load(&self) -> Option<bool> {
+        let dimensions = self.observed_video_dimensions()?;
+        let frames = self.observed_playback_state().container_fps?;
+        let light = okp_core::render_load::needs_light_scaling(
+            dimensions.width.into(),
+            dimensions.height.into(),
+            frames,
+        );
+        self.set_light_scaling(light).then_some(light)
+    }
+
+    fn set_light_scaling(&self, light: bool) -> bool {
+        if self.usual_scaling.is_empty()
+            || self.light_scaling.swap(light, Ordering::AcqRel) == light
+        {
+            return false;
+        }
+        for (name, usual) in &self.usual_scaling {
+            let cheap = okp_core::render_load::LIGHT_SCALING
+                .iter()
+                .find(|(option, _)| option == name)
+                .map(|(_, value)| *value);
+            let value = if light { cheap.unwrap_or(usual) } else { usual };
+            if let Err(error) = self.command_async(&["set", name, value]) {
+                eprintln!("Could not set {name}={value}: {error}");
+            }
+        }
+        true
     }
 
     pub fn observed_video_dimensions(&self) -> Option<VideoDimensions> {
@@ -5154,6 +5204,41 @@ mod tests {
             wav.extend_from_slice(bytes);
         }
         fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn light_scaling_is_taken_back_and_leaves_the_viewers_choice_alone() {
+        let read = |mpv: &Mpv, name: &str| mpv.reader().get_string(name).unwrap();
+        // The writes are queued, so the engine takes them a moment later.
+        let becomes = |mpv: &Mpv, name: &str, wanted: &str| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while read(mpv, name).as_deref() != Some(wanted) {
+                assert!(
+                    std::time::Instant::now() < end,
+                    "{name} stayed {:?}",
+                    read(mpv, name)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mpv = Mpv::new_headless_with_options(&[]).unwrap();
+        let usual = read(&mpv, "options/scale").expect("a default scaler");
+        assert_ne!(usual, "bilinear");
+        assert!(mpv.set_light_scaling(true));
+        assert!(!mpv.set_light_scaling(true), "already light");
+        for (name, value) in okp_core::render_load::LIGHT_SCALING {
+            // Chroma has no scaler of its own by default and takes that of `scale`.
+            if mpv.usual_scaling.iter().any(|(usual, _)| usual == name) {
+                becomes(&mpv, &format!("options/{name}"), value);
+            }
+        }
+        assert!(mpv.set_light_scaling(false));
+        becomes(&mpv, "options/scale", &usual);
+
+        let own = [("scale".to_owned(), "spline36".to_owned())];
+        let mpv = Mpv::new_headless_with_options(&own).unwrap();
+        assert!(!mpv.set_light_scaling(true));
+        assert_eq!(read(&mpv, "options/scale").as_deref(), Some("spline36"));
     }
 
     #[test]

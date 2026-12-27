@@ -1831,6 +1831,7 @@ pub(crate) fn enforce_hwdec_policy(
     state: &Rc<RefCell<PlayerState>>,
     playback: Option<PlaybackState>,
 ) {
+    restore_hwdec_for_new_source(state);
     let Some((playback, media_time)) =
         playback.and_then(|playback| playback.time_pos.map(|time_pos| (playback, time_pos)))
     else {
@@ -1889,6 +1890,32 @@ pub(crate) fn enforce_hwdec_policy(
             if let Some(guard) = state.borrow_mut().hwdec_guard.as_mut() {
                 guard.demotion_failed();
             }
+        }
+    }
+}
+
+/// Give a newly opened source the hardware decoder that a stall in an earlier
+/// one took away (#1706).
+fn restore_hwdec_for_new_source(state: &Rc<RefCell<PlayerState>>) {
+    let mut state = state.borrow_mut();
+    let PlayerState {
+        hwdec_guard: Some(guard),
+        mpv: Some(mpv),
+        source_generation,
+        ..
+    } = &mut *state
+    else {
+        return;
+    };
+    if !guard.begin_source(*source_generation) {
+        return;
+    }
+    let hwdec = hwdec_policy::zero_copy_hwdec(okp_core::app::Platform::Linux);
+    match mpv.set_hwdec(hwdec) {
+        Ok(()) => eprintln!("Hardware decoding restored for the next source: hwdec={hwdec}"),
+        Err(error) => {
+            eprintln!("Failed to restore hardware decoding: {error}");
+            guard.restore_failed();
         }
     }
 }
@@ -2176,6 +2203,9 @@ pub(crate) fn connect_state_poll(
             }
         }
         enforce_hwdec_policy(&state, playback);
+        if let Some(light) = state.borrow().mpv.as_ref().and_then(Mpv::follow_video_load) {
+            eprintln!("Heavy video, light scaling: {light}");
+        }
         run_presentation_exercise(&state, playback);
         let playback = poll_presented_playback(&state, playback);
         let has_media = has_loaded_media(&state);
