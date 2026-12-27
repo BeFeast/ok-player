@@ -122,15 +122,22 @@ suggests `.mkv`, as for every video that is not cached yet.
 - The cache owns the download and drains its events. It passes progress and the
   outcome on, a finished file as a pinned entry.
 - A Save that is cancelled or dismissed gives up its place; the cache goes on.
-- A cache that is turned off, cancelled or made private hands the download over with
-  its staging directory. The Save alone ends it then, and the file never enters the
+- Until the viewer has confirmed a destination the download is the cache's alone: it
+  makes way for playback and stops with the cache, and the Save then downloads by
+  itself. From the confirmation on it goes on for the Save and does not make way.
+- A cache that is then turned off, cancelled or made private hands the download over
+  with its staging directory. The Save alone ends it, and the file never enters the
   cache.
-- While a Save waits, the download does not make way for playback.
-- A failure of a rule that binds only the cache, such as its size limit, makes the
-  Save start a download of its own.
+- A failure of the shared download, and a shared copy that is refused by playback or
+  damaged, make the Save start one download of its own to the same destination. A
+  missing tool, DRM, a live stream and a playlist fail at once: they would again.
 - The cache keeps the container of the page. The Save makes the `.mkv` of it with
-  ffmpeg, without encoding, in its own folder beside the destination. If that fails,
-  the chooser opens again with the real suffix.
+  ffmpeg, without encoding, in its own folder beside the destination. If ffmpeg cannot,
+  the chooser opens again with the real suffix. If the disk is full or gone, it asks
+  for another place and keeps `.mkv`.
+
+A download that was started with the viewer's cookies is never shared: Save does not
+use them, and a private session has to end it.
 
 A Save that begins in a private session never joins. A download the cache has set
 aside for playback is not running and is not joined either, and the cache does not

@@ -212,6 +212,8 @@ struct ActiveReplayDownload {
     yielded: bool,
     disarmed: bool,
     cancelled_by_user: bool,
+    /// The worker was given the viewer's own cookies.
+    with_cookies: bool,
     /// The explicit Save that waits for this download too.
     share: Option<CacheSeat>,
 }
@@ -219,6 +221,10 @@ struct ActiveReplayDownload {
 impl ActiveReplayDownload {
     fn is_shared(&self) -> bool {
         self.share.as_ref().is_some_and(CacheSeat::is_wanted)
+    }
+
+    fn is_shared_for_good(&self) -> bool {
+        self.share.as_ref().is_some_and(CacheSeat::is_confirmed)
     }
 }
 
@@ -548,8 +554,8 @@ impl SessionReplayCache {
 
     /// Join the running download of this page and selection from an explicit Save, instead
     /// of a second download of the same video. `None` when there is nothing to join: no
-    /// download, one of another address or selection, one that is being stopped, or a
-    /// private session.
+    /// download, one of another address or selection, one that is being stopped, one that
+    /// was given the viewer's cookies, which a Save never uses, or a private session.
     pub fn share_download(
         &mut self,
         source_url: &str,
@@ -563,6 +569,7 @@ impl SessionReplayCache {
                 && active.format_selector.as_deref() == format_selector
                 && !active.disarmed
                 && !active.yielded
+                && !active.with_cookies
                 && !active.cancelled_by_user
                 && !active.control.is_cancelled()
                 && !active.is_shared()
@@ -572,9 +579,13 @@ impl SessionReplayCache {
         Some(shared)
     }
 
-    /// Leave the running download to the Save that waits for it. False when none does.
+    /// Leave the running download to the Save that waits for it. False when none does, or
+    /// when its destination is still open: that one downloads by itself later.
     fn hand_over_active(&mut self) -> bool {
-        let Some(mut active) = self.active.take_if(|active| active.is_shared()) else {
+        let Some(mut active) = self.active.take_if(|active| active.is_shared_for_good()) else {
+            if let Some(active) = self.active.as_mut() {
+                active.share = None;
+            }
             return false;
         };
         // The worker goes on writing to the queues it was started with. They go along, so
@@ -1106,12 +1117,13 @@ impl SessionReplayCache {
 
     /// Relinquish bandwidth without waiting for the worker on the session
     /// thread. A user's explicit cancel retains its normal notification. A download that
-    /// an explicit Save waits for goes on, as one of the Save's own would.
+    /// an explicit Save with a destination waits for goes on, as one of its own would.
     pub(crate) fn yield_to_playback(&mut self) -> bool {
         if let Some(active) = self.active.as_mut()
-            && !active.is_shared()
+            && !active.is_shared_for_good()
             && active.control.yield_network()
         {
+            active.share = None;
             active.yielded = true;
             return true;
         }
@@ -1864,6 +1876,8 @@ impl SessionReplayCache {
             self.youtube_cookie_args.clone()
         };
 
+        let with_cookies = !cookie_args.is_empty();
+
         push_event(&events, &notify, MediaDownloadEvent::Started { job_id });
 
         let spawned = thread::Builder::new()
@@ -1913,6 +1927,7 @@ impl SessionReplayCache {
                     yielded: false,
                     disarmed: false,
                     cancelled_by_user: false,
+                    with_cookies,
                     share: None,
                 });
                 self.status = InternalStatus::Downloading { percent: None };
@@ -2415,6 +2430,12 @@ impl SessionReplayCache {
             .path
     }
 
+    /// Whether a Save has a place in the test download.
+    #[cfg(test)]
+    pub(crate) fn test_download_shared(&self) -> Option<bool> {
+        self.active.as_ref().map(ActiveReplayDownload::is_shared)
+    }
+
     /// Whether the running download was told to make way for playback.
     #[cfg(test)]
     pub(crate) fn test_download_yielded(&self) -> Option<bool> {
@@ -2589,6 +2610,7 @@ impl SessionReplayCache {
             yielded: false,
             disarmed: false,
             cancelled_by_user: false,
+            with_cookies: false,
             share: None,
         });
         directory
@@ -2729,6 +2751,7 @@ mod tests {
             yielded: false,
             disarmed: false,
             cancelled_by_user: false,
+            with_cookies: false,
             share: None,
         });
         cache.source_changed();

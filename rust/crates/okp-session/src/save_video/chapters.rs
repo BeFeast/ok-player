@@ -32,6 +32,8 @@ const OUTLINE_LIMIT: Duration = Duration::from_secs(60);
 pub(super) const SILENCE_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// Room for the description and the chapters of a page, which ffmpeg prints before the streams.
 const MAX_TOOL_TEXT: usize = 1024 * 1024;
+/// More than the rest of a disk that is full.
+const ROOM_ASKED_FOR: usize = 1024 * 1024;
 const PAGE_LIMIT: Duration = Duration::from_secs(12);
 const COVER_LIMIT: Duration = Duration::from_secs(15);
 
@@ -70,6 +72,16 @@ enum CopyEnd {
     /// It refused before it copied anything: the picture may be to blame.
     NotBegun,
     Broken,
+}
+
+/// Why there is no Matroska file.
+#[derive(Debug)]
+pub(super) enum Unmade {
+    Cancelled,
+    /// The disk of the destination is full, gone or does not let us write.
+    Destination(io::Error),
+    /// ffmpeg is missing or cannot put these streams into one.
+    Container,
 }
 
 /// Why the video was not saved with its chapters.
@@ -181,30 +193,48 @@ impl ChapterSave<'_> {
         Ok(staged.publish(self.cancellation)?)
     }
 
-    /// Put the streams of the source into the Matroska file `output`, as `yt-dlp` does for a
-    /// save that downloads by itself.
-    pub(super) fn make_matroska(&self, output: &Path) -> Result<(), Unsaved> {
+    /// Put the streams of the source into a Matroska file, as `yt-dlp` does for a save that
+    /// downloads by itself. The file is in a folder of its own beside the destination and
+    /// goes with it, also when it stays unfinished.
+    pub(super) fn make_matroska(&self) -> Result<(PathBuf, RegisteredDownloadStaging), Unmade> {
         let ffmpeg = self
             .ffmpeg
             .clone()
             .or_else(|| clip_export::discover_ffmpeg(&ClipExporterConfig::default()))
-            .ok_or(Unsaved::CopyInstead)?;
-        let args = matroska_args(&self.request.source, output);
+            .ok_or(Unmade::Container)?;
+        let folder = self
+            .work_folder()
+            .ok_or_else(|| Unmade::Destination(io::ErrorKind::NotFound.into()))?;
+        let output = folder.staging_path.join("media.mkv");
+        let args = matroska_args(&self.request.source, &output);
         let mut heard = String::new();
-        let (status, _) = self.run_tool(&ffmpeg, &args, self.silence_limit, |line| {
+        let run = self.run_tool(&ffmpeg, &args, self.silence_limit, |line| {
             // A hanging ffmpeg repeats the same time.
             let further = line.starts_with("out_time=") && line != heard;
             if further {
                 heard = line.to_owned();
             }
             further
-        })?;
-        let written = fs::metadata(output).is_ok_and(|file| file.len() > 0);
-        if status.success() && written {
-            return Ok(());
+        });
+        let (status, text) = match run {
+            Ok(ended) => ended,
+            Err(Unsaved::Cancelled) => return Err(Unmade::Cancelled),
+            Err(_) => return Err(Unmade::Container),
+        };
+        let full = text.contains("No space left") || text.contains("quota exceeded");
+        let written = fs::metadata(&output).is_ok_and(|file| file.len() > 0);
+        if status.success() && written && !full {
+            return Ok((output, folder));
         }
         eprintln!("Save video: ffmpeg could not make a Matroska file ({status})");
-        Err(Unsaved::CopyInstead)
+        if full {
+            return Err(Unmade::Destination(io::ErrorKind::StorageFull.into()));
+        }
+        // ffmpeg does not say which of its files failed, so ask the folder itself.
+        match fs::write(folder.staging_path.join("room"), vec![0; ROOM_ASKED_FOR]) {
+            Ok(()) => Err(Unmade::Container),
+            Err(error) => Err(Unmade::Destination(error)),
+        }
     }
 
     /// What ffmpeg says about `file`, which it knows by its content and not only by its name.

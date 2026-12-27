@@ -6,6 +6,10 @@
 //! notice; a cache that stops wanting the download hands it over, with its worker, its
 //! events and its files, and the Save alone decides then when it ends.
 //!
+//! Until the viewer has confirmed a destination the download is the cache's alone: it makes
+//! way for playback and stops with the cache, and the Save downloads by itself later. It
+//! also does so after any failure that may be the shared download's own.
+//!
 //! While the cache owns the download only the cache drains its events, and it passes the
 //! outcome on once the file has its final place: the Save gets a pinned cache entry, never
 //! a path the cache is about to move.
@@ -20,7 +24,7 @@ use okp_core::media_download::{
 };
 use okp_core::replay_cache::{PinnedReplayCandidate, ReplayCacheStaging};
 
-use crate::media_download::{DownloadControl, is_replay_only_failure};
+use crate::media_download::{DownloadControl, is_certain_to_fail_again};
 
 /// What keeps the bytes of a finished shared download in place while they are exported.
 pub(crate) enum SharedSource {
@@ -41,17 +45,17 @@ pub(crate) enum SharedOutcome {
     Failed {
         message: String,
     },
-    /// Only the cache's own rules (its size limit, what it may keep) ended the download.
-    /// They do not bind a Save, which downloads by itself now.
-    CacheOnly,
+    /// There is no file, but the Save may get one by itself: the cache has rules, a disk
+    /// and pauses of its own.
+    DownloadAlone,
 }
 
 impl SharedOutcome {
     pub(crate) fn failed(message: String) -> Self {
-        if is_replay_only_failure(&message) {
-            Self::CacheOnly
-        } else {
+        if is_certain_to_fail_again(&message) {
             Self::Failed { message }
+        } else {
+            Self::DownloadAlone
         }
     }
 }
@@ -108,7 +112,7 @@ impl HandedDownload {
                     media,
                     source: SharedSource::Staged { _staging: staging },
                 },
-                None => SharedOutcome::CacheOnly,
+                None => SharedOutcome::DownloadAlone,
             },
             MediaDownloadOutcome::Cancelled => SharedOutcome::Cancelled,
             MediaDownloadOutcome::Rejected(reason) => SharedOutcome::Rejected(reason),
@@ -128,6 +132,8 @@ enum Share {
     /// The cache owns the download and drains its events.
     WithCache {
         progress: Option<MediaDownloadProgress>,
+        /// The viewer has chosen where to save.
+        confirmed: bool,
     },
     /// The cache gave the download up; the Save drives it.
     Handed(HandedDownload),
@@ -149,15 +155,25 @@ pub struct SharedReplayDownload(Arc<Mutex<Share>>);
 impl SharedReplayDownload {
     /// A place in a download, and the cache's end of it.
     pub(crate) fn join() -> (Self, CacheSeat) {
-        let share = Arc::new(Mutex::new(Share::WithCache { progress: None }));
+        let share = Arc::new(Mutex::new(Share::WithCache {
+            progress: None,
+            confirmed: false,
+        }));
         (Self(Arc::clone(&share)), CacheSeat(share))
+    }
+
+    /// The viewer has chosen where to save: from now on the download goes on for the Save.
+    pub(crate) fn confirm(&self) {
+        if let Share::WithCache { confirmed, .. } = &mut *lock(&self.0) {
+            *confirmed = true;
+        }
     }
 
     /// The latest progress since the last call, and the outcome, given once.
     pub(crate) fn poll(&self) -> (Option<MediaDownloadProgress>, Option<SharedOutcome>) {
         let mut share = lock(&self.0);
         match &mut *share {
-            Share::WithCache { progress } => (progress.take(), None),
+            Share::WithCache { progress, .. } => (progress.take(), None),
             Share::Handed(download) => {
                 let (progress, outcome) = download.poll();
                 if outcome.is_some() {
@@ -209,8 +225,19 @@ impl CacheSeat {
         matches!(&*lock(&self.0), Share::WithCache { .. })
     }
 
+    /// Whether the Save waits for this download and has its destination.
+    pub(crate) fn is_confirmed(&self) -> bool {
+        matches!(
+            &*lock(&self.0),
+            Share::WithCache {
+                confirmed: true,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn progress(&self, latest: &MediaDownloadProgress) {
-        if let Share::WithCache { progress } = &mut *lock(&self.0) {
+        if let Share::WithCache { progress, .. } = &mut *lock(&self.0) {
             *progress = Some(latest.clone());
         }
     }
@@ -233,7 +260,7 @@ impl CacheSeat {
 
 impl Drop for CacheSeat {
     fn drop(&mut self) {
-        self.settle(SharedOutcome::CacheOnly);
+        self.settle(SharedOutcome::DownloadAlone);
     }
 }
 
