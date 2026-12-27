@@ -162,6 +162,10 @@ jobs:
         shell: pwsh
         run: ./scripts/tests/windows-installed-tree.Tests.ps1
 
+      - name: The packed Windows release carries the licence documents
+        shell: pwsh
+        run: ./scripts/tests/windows-package-licenses.Tests.ps1
+
       - name: Test the pinned libmpv fetch
         shell: pwsh
         run: ./scripts/tests/fetch-libmpv.Tests.ps1

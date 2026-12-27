@@ -523,7 +523,7 @@ jobs:
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/wayland-aim-harness.Tests.sh
 
       # The packaging recipes are the only place the licence obligation is
-      # discharged, and none of them is built by a pull request. This pair is
+      # discharged, and a pull request builds no real package. This pair is
       # cheap and static: the checker reads every lane, and the policy tests
       # take one document away from one lane at a time and require the checker
       # to go red for it.
@@ -534,6 +534,11 @@ jobs:
       - name: The licence-document gate goes red when a lane drops one
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/packaging-licenses.Tests.sh
+
+      # The rpm half needs rpmbuild, which these machines do not have; it runs on GitHub.
+      - name: The packed AppImage carries the licence documents
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/packaging-license-artifacts.Tests.sh appimage
 
       # Named one by one rather than globbed: a suite CI never reaches looks exactly like
       # a suite with nothing to say (#720). It runs after the dependency step because it

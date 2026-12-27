@@ -6,6 +6,7 @@ use okp_test_fixtures::unique_temp_dir;
 
 mod file_choices;
 mod first_minutes;
+mod fullscreen_ack;
 mod history_in_place;
 mod home_scroll;
 mod karaoke;

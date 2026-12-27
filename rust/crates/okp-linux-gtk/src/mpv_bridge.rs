@@ -880,9 +880,65 @@ fn start_native_mpv(
 /// lifetime of the window.
 pub(crate) const FULLSCREEN_ACK_TIMEOUT: Duration = Duration::from_millis(350);
 
+/// What the acknowledgement timeout needs from the toplevel and its main loop.
+///
+/// The player window is the only production implementation. Tests drive the same
+/// request and timeout code with a manual clock and no display server.
+pub(crate) trait FullscreenAckWindow: Clone + 'static {
+    /// Run `expired` once on the main loop after `delay`.
+    fn schedule_ack_timeout(&self, delay: Duration, expired: Box<dyn FnOnce()>);
+    /// The fullscreen state the platform reports, whatever was asked for.
+    fn reports_fullscreen(&self) -> bool;
+    /// Ask the platform once more for a state it never confirmed.
+    fn reissue_fullscreen_request(&self, is_fullscreen: bool);
+    /// Give the native video plane the allocation the hold deferred.
+    fn apply_released_geometry(
+        &self,
+        state: &Rc<RefCell<PlayerState>>,
+        geometry: fullscreen_toggle::VideoPlaneGeometry,
+    );
+    fn log_ack_boundary(&self, state: &Rc<RefCell<PlayerState>>, boundary: &str);
+}
+
+impl FullscreenAckWindow for gtk::ApplicationWindow {
+    fn schedule_ack_timeout(&self, delay: Duration, expired: Box<dyn FnOnce()>) {
+        glib::timeout_add_local_once(delay, expired);
+    }
+
+    fn reports_fullscreen(&self) -> bool {
+        self.is_fullscreen()
+    }
+
+    fn reissue_fullscreen_request(&self, is_fullscreen: bool) {
+        // A window manager can lose a state change issued while it is still
+        // reconfiguring the same toplevel (the compact-restore resize races
+        // the fullscreen request), and GTK never re-sends a request it
+        // believes is already recorded. Re-drive the GTK state and, on X11,
+        // re-send the EWMH state message itself.
+        if is_fullscreen {
+            self.fullscreen();
+        } else {
+            self.unfullscreen();
+        }
+        let _ = reassert_window_fullscreen_on_x11(self, is_fullscreen);
+    }
+
+    fn apply_released_geometry(
+        &self,
+        state: &Rc<RefCell<PlayerState>>,
+        geometry: fullscreen_toggle::VideoPlaneGeometry,
+    ) {
+        apply_native_video_geometry(state, geometry, true);
+    }
+
+    fn log_ack_boundary(&self, state: &Rc<RefCell<PlayerState>>, boundary: &str) {
+        log_fullscreen_video_geometry(self, state, boundary);
+    }
+}
+
 /// Record an explicit fullscreen request and arm its acknowledgement timeout.
 pub(crate) fn request_fullscreen(
-    window: &gtk::ApplicationWindow,
+    window: &impl FullscreenAckWindow,
     state: &Rc<RefCell<PlayerState>>,
     is_fullscreen: bool,
 ) {
@@ -893,7 +949,7 @@ pub(crate) fn request_fullscreen(
 /// Flip the fullscreen intent, arm the acknowledgement timeout, and report the
 /// window operation the caller must perform.
 pub(crate) fn toggle_fullscreen_intent(
-    window: &gtk::ApplicationWindow,
+    window: &impl FullscreenAckWindow,
     state: &Rc<RefCell<PlayerState>>,
 ) -> fullscreen_toggle::FullscreenAction {
     let (action, generation) = {
@@ -905,46 +961,38 @@ pub(crate) fn toggle_fullscreen_intent(
     action
 }
 
-fn arm_fullscreen_ack_timeout(
-    window: &gtk::ApplicationWindow,
+fn arm_fullscreen_ack_timeout<W: FullscreenAckWindow>(
+    window: &W,
     state: &Rc<RefCell<PlayerState>>,
     generation: u64,
 ) {
-    let window = window.clone();
+    let expired_window = window.clone();
     let state = Rc::clone(state);
-    glib::timeout_add_local_once(FULLSCREEN_ACK_TIMEOUT, move || {
-        let is_fullscreen = window.is_fullscreen();
+    let expired = move || {
+        let window = expired_window;
+        let is_fullscreen = window.reports_fullscreen();
         let outcome = state
             .borrow_mut()
             .fullscreen_toggle
             .settle_timed_out_request(generation, is_fullscreen);
         match outcome {
             fullscreen_toggle::AckTimeout::RetryRequest { is_fullscreen } => {
-                log_fullscreen_video_geometry(&window, &state, "fullscreen-ack-retry");
-                // A window manager can lose a state change issued while it is
-                // still reconfiguring the same toplevel (the compact-restore
-                // resize races the fullscreen request), and GTK never re-sends
-                // a request it believes is already recorded. Re-drive the GTK
-                // state and, on X11, re-send the EWMH state message itself,
-                // then re-arm the same bounded deadline for this request.
-                if is_fullscreen {
-                    window.fullscreen();
-                } else {
-                    window.unfullscreen();
-                }
-                let _ = reassert_window_fullscreen_on_x11(&window, is_fullscreen);
+                window.log_ack_boundary(&state, "fullscreen-ack-retry");
+                window.reissue_fullscreen_request(is_fullscreen);
+                // The re-issued request gets the same bounded deadline.
                 arm_fullscreen_ack_timeout(&window, &state, generation);
             }
             fullscreen_toggle::AckTimeout::ForceReleased { geometry } => {
-                log_fullscreen_video_geometry(&window, &state, "fullscreen-ack-timeout");
+                window.log_ack_boundary(&state, "fullscreen-ack-timeout");
                 if let Some(geometry) = geometry {
-                    apply_native_video_geometry(&state, geometry, true);
+                    window.apply_released_geometry(&state, geometry);
                 }
             }
             fullscreen_toggle::AckTimeout::AlreadySettled
             | fullscreen_toggle::AckTimeout::Superseded => {}
         }
-    });
+    };
+    window.schedule_ack_timeout(FULLSCREEN_ACK_TIMEOUT, Box::new(expired));
 }
 
 fn area_video_plane_geometry(area: &gtk::DrawingArea) -> fullscreen_toggle::VideoPlaneGeometry {

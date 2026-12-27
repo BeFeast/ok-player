@@ -21,6 +21,26 @@ for those the check *runs* the staging code into a scratch directory and looks
 at what actually landed, rather than trusting the script's text. The Windows
 check reads the PowerShell staging declaration.
 
+Reading a recipe does not prove the package. These tests run the real packaging
+script over stubbed binaries and look inside the file it writes (issue #757):
+
+  deb       scripts/tests/linux-package-version.Tests.sh, with the real dpkg-deb
+  appimage  scripts/tests/packaging-license-artifacts.Tests.sh appimage; vpk is a
+            stub, so the real Velopack image is only checked by the lane itself,
+            which extracts it before release
+  windows   scripts/tests/windows-package-licenses.Tests.ps1; vpk is a stub here
+            too, and the installed tree is checked by the Windows package lane on
+            main. It needs pwsh, so it runs in the workflow CI on GitHub and not
+            in the Linux job
+  rpm       scripts/tests/packaging-license-artifacts.Tests.sh rpm, with the real
+            rpmbuild; only in the Rust workflow on GitHub, because the machines
+            of the Forgejo job have no rpmbuild
+
+The rpm and Flatpak lanes are retired and this check does not read their recipes.
+Nothing checks a Flatpak: flatpak-builder needs the GNOME SDK, a download of
+gigabytes, so the package cannot be made in a pull request. Whoever brings that
+lane back has to bring back its licence check as well.
+
 The runtime smokes that assert the installed paths are checked too: a lane can
 also fall out of compliance by keeping the install and gutting the gate.
 
