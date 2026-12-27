@@ -1928,7 +1928,8 @@ impl Mpv {
     }
 
     fn set_light_scaling(&self, light: bool) -> bool {
-        if self.usual_scaling.is_empty() || self.light_scaling.swap(light, Ordering::AcqRel) == light
+        if self.usual_scaling.is_empty()
+            || self.light_scaling.swap(light, Ordering::AcqRel) == light
         {
             return false;
         }
@@ -5208,18 +5209,31 @@ mod tests {
     #[test]
     fn light_scaling_is_taken_back_and_leaves_the_viewers_choice_alone() {
         let read = |mpv: &Mpv, name: &str| mpv.reader().get_string(name).unwrap();
+        // The writes are queued, so the engine takes them a moment later.
+        let becomes = |mpv: &Mpv, name: &str, wanted: &str| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while read(mpv, name).as_deref() != Some(wanted) {
+                assert!(
+                    std::time::Instant::now() < end,
+                    "{name} stayed {:?}",
+                    read(mpv, name)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
         let mpv = Mpv::new_headless_with_options(&[]).unwrap();
-        let usual = read(&mpv, "options/scale");
+        let usual = read(&mpv, "options/scale").expect("a default scaler");
+        assert_ne!(usual, "bilinear");
         assert!(mpv.set_light_scaling(true));
         assert!(!mpv.set_light_scaling(true), "already light");
-        // A read is answered after the writes that were queued before it.
-        assert_eq!(read(&mpv, "options/scale").as_deref(), Some("bilinear"));
-        assert_eq!(
-            read(&mpv, "options/correct-downscaling").as_deref(),
-            Some("no")
-        );
+        for (name, value) in okp_core::render_load::LIGHT_SCALING {
+            // Chroma has no scaler of its own by default and takes that of `scale`.
+            if mpv.usual_scaling.iter().any(|(usual, _)| usual == name) {
+                becomes(&mpv, &format!("options/{name}"), value);
+            }
+        }
         assert!(mpv.set_light_scaling(false));
-        assert_eq!(read(&mpv, "options/scale"), usual);
+        becomes(&mpv, "options/scale", &usual);
 
         let own = [("scale".to_owned(), "spline36".to_owned())];
         let mpv = Mpv::new_headless_with_options(&own).unwrap();
