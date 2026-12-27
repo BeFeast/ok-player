@@ -16,6 +16,17 @@ pub fn watch_process(pid: libc::pid_t) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Linux knows no install at an ordinary quit.
+pub fn quit_limit(_fixture: bool) -> Duration {
+    Duration::MAX
+}
+
+pub fn log_not_installed(_build: &str, _reason: &str) {}
+
+pub fn remove_stage(path: &Path) {
+    let _ = fs::remove_dir_all(path);
+}
+
 pub fn wait_for_exit(player: &OwnedFd) -> io::Result<bool> {
     let mut event = libc::pollfd {
         fd: player.as_raw_fd(),

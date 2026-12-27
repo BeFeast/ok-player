@@ -12,6 +12,10 @@ const BUNDLE_ID: &str = "uk.oklabs.ok-player";
 const EXECUTABLE: &str = "Contents/MacOS/ok-player";
 const STAGE_PREFIX: &str = ".okp-update-";
 const CLAIM: &str = ".claim";
+/// Lies beside a previous bundle that is kept until the new one has started once. The
+/// app takes it away then, and writes `TRIED` beside it at the beginning of every start.
+const PREVIOUS: &str = ".previous";
+const TRIED: &str = ".tried";
 /// Has a build prove itself without its app. Builds that do not know the argument
 /// refuse everything that begins with `--verify-` before they become an app.
 const PROOF_ARGUMENT: &str = "--verify-update-starts=";
@@ -73,16 +77,28 @@ pub struct Installation {
     target: PathBuf,
     directory: PathBuf,
     inode: (u64, u64),
+    build: String,
+    source: String,
     requirement: String,
     fixture: bool,
 }
 
-/// What became of the exchange after a quit.
-pub enum Exchange {
-    Done,
-    /// The update is in place, but a player was opened just before it and runs from the
-    /// previous bundle, and another from the new one. Neither may be moved or removed.
-    PreviousRuns,
+/// What the updater leaves beside the previous bundle.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Previous {
+    /// The build that was put in its place and has to start once.
+    build: String,
+    source: String,
+    previous_build: String,
+    previous_source: String,
+    /// The signature both have. The bundle that failed is not asked about anything.
+    requirement: String,
+}
+
+impl Previous {
+    fn read(stage: &Path) -> Option<Self> {
+        serde_json::from_slice(&fs::read(stage.join(PREVIOUS)).ok()?).ok()
+    }
 }
 
 pub fn validate_fixture(target: &Path, key: &Path) -> Result<()> {
@@ -114,11 +130,10 @@ pub fn claim(stage: &Path) -> Result<File> {
     install_lock(&stage.join(CLAIM))
 }
 
-/// Remove what an updater that was ended in the middle has left next to the app. Only
-/// folders with a claim that nobody holds, and nothing that runs.
-pub fn remove_abandoned_stages(target: &Path, fixture: bool) -> Result<()> {
-    let directory = installation_directory(target, fixture)?;
-    for entry in fs::read_dir(&directory)? {
+/// The staging folders next to the app that nobody holds, with their locks.
+fn free_stages(directory: &Path) -> Result<Vec<(PathBuf, File)>> {
+    let mut free = Vec::new();
+    for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
         if !entry
@@ -136,14 +151,98 @@ pub fn remove_abandoned_stages(target: &Path, fixture: bool) -> Result<()> {
         else {
             continue;
         };
-        if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
-            || runs_from(&path.join(APP_NAME))?
+        if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            free.push((path, claim));
+        }
+    }
+    Ok(free)
+}
+
+/// Remove what nobody needs any more next to the app: the folder of an updater that was
+/// ended in the middle, and a previous bundle once the new one has started.
+pub fn remove_abandoned_stages(target: &Path, fixture: bool) -> Result<()> {
+    let directory = installation_directory(target, fixture)?;
+    for (stage, _claim) in free_stages(&directory)? {
+        let waits = Previous::read(&stage).is_some_and(|previous| {
+            validate_bundle(&directory.join(APP_NAME), &previous.build, &previous.source).is_ok()
+        });
+        if !waits {
+            remove_stage(&stage);
+        }
+    }
+    Ok(())
+}
+
+/// Remove a staging folder, but never from under a program that runs from it, nor when
+/// that cannot be found out. The next start of the app tries again.
+pub fn remove_stage(stage: &Path) {
+    let app = stage.join(APP_NAME);
+    // A program that was just ended is listed for a moment longer.
+    for _ in 0..20 {
+        if matches!(runs_from(&app, None), Ok(false)) {
+            let _ = remove_claim_last(stage);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A folder without its claim is nobody's, so the claim goes when all else is gone. If
+/// this is cut off, the next start finds the rest.
+fn remove_claim_last(stage: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(stage)? {
+        let entry = entry?;
+        if entry.file_name() == CLAIM {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    let claim = stage.join(CLAIM);
+    if claim.exists() {
+        fs::remove_file(claim)?;
+    }
+    fs::remove_dir(stage)
+}
+
+/// The installed build was tried once and did not get through its start. Give the place
+/// back to the previous one. PLAYER is the failed build at its second start: it becomes
+/// the previous one right after this.
+pub fn go_back(
+    target: &Path,
+    build: &str,
+    source: &str,
+    player: libc::pid_t,
+    fixture: bool,
+) -> Result<()> {
+    let directory = installation_directory(target, fixture)?;
+    let target = directory.join(APP_NAME);
+    validate_bundle(&target, build, source)?;
+    for (stage, _claim) in free_stages(&directory)? {
+        let Some(previous) = Previous::read(&stage) else {
+            continue;
+        };
+        if (previous.build.as_str(), previous.source.as_str()) != (build, source)
+            || !stage.join(TRIED).exists()
         {
             continue;
         }
-        fs::remove_dir_all(&path)?;
+        let app = stage.join(APP_NAME);
+        validate_bundle(&app, &previous.previous_build, &previous.previous_source)?;
+        validate_signature(&app, &previous.requirement)?;
+        let _lock = install_lock(&directory.join(".ok-player-update.lock"))?;
+        if runs_from(&target, Some(player))? {
+            return Err("Another player runs from this build.".into());
+        }
+        swap(&app, &target)?;
+        // What failed is in the folder now. The next start of the app removes it.
+        fs::remove_file(stage.join(PREVIOUS))?;
+        return Ok(());
     }
-    Ok(())
+    Err("There is no previous build to go back to.".into())
 }
 
 pub fn installation(
@@ -174,6 +273,8 @@ pub fn installation(
         inode: identity(&target)?,
         target,
         directory,
+        build: build.to_owned(),
+        source: source.to_owned(),
         requirement,
         fixture,
     })
@@ -240,15 +341,20 @@ impl Installation {
             if let Err(rollback) = swap(&candidate, &self.target) {
                 // Skip automatic staging cleanup so it cannot delete the
                 // previous bundle if the system refused the reverse exchange.
-                let backup = staging.keep().join(APP_NAME);
+                let stage = staging.keep();
+                // Without a claim no clean-up takes this only copy for an abandoned one.
+                let _ = fs::remove_file(stage.join(CLAIM));
+                let backup = stage.join(APP_NAME);
                 return Err(format!(
                     "{error} Rollback failed: {rollback}. Previous bundle is at {}.",
                     backup.display(),
                 )
                 .into());
             }
+            remove_stage(&staging.keep());
             return Err(error);
         }
+        remove_stage(&staging.keep());
         Ok(())
     }
 
@@ -261,38 +367,69 @@ impl Installation {
         candidate: &Path,
         release: &Release,
         stage: &Mutex<Stage>,
-    ) -> std::result::Result<Exchange, String> {
+    ) -> std::result::Result<(), String> {
         let _lock = install_lock(&self.directory.join(".ok-player-update.lock"))
             .map_err(|_| "another updater is at work")?;
         self.require_unchanged()?;
         self.require_no_quarantine(candidate)?;
+        let bad_update = "the signature of the update is not valid";
         validate_signature(&self.target, &self.requirement)
             .map_err(|_| "the signature of the installed app is not valid")?;
-        validate_signature(candidate, &self.requirement)
-            .map_err(|_| "the signature of the update is not valid")?;
-        prove(candidate, release)?;
+        validate_signature(candidate, &self.requirement).map_err(|_| bad_update)?;
+        self.prove(candidate, release)?;
+        // Before the exchange, so there is no moment without a way back.
+        self.keep_way_back(candidate, release)
+            .map_err(|_| "the way back could not be prepared")?;
+        // After a power loss right after the exchange the new build has to be whole: a cut
+        // one could not even note that it was tried. SAFETY: takes nothing, returns nothing.
+        unsafe { libc::sync() };
         let mut stage: MutexGuard<Stage> = stage.lock().unwrap_or_else(PoisonError::into_inner);
         self.require_unchanged()?;
         let unknown = "the running programs could not be listed";
-        if runs_from(&self.target).map_err(|_| unknown)? {
+        if runs_from(&self.target, None).map_err(|_| unknown)? {
             return Err("the player was opened again".into());
         }
         self.pause("before");
         self.require_no_quarantine(candidate)?;
+        validate_signature(candidate, &self.requirement).map_err(|_| bad_update)?;
         swap(candidate, &self.target).map_err(|_| "the bundles could not be exchanged")?;
         self.pause("after");
         *stage = Stage::Committed;
         // Someone may have opened the player between the look and the exchange. That one
         // runs from the previous bundle, which is in the stage now: give it its place back.
         // One that was opened after the exchange is the new build, proved and in its place.
-        match (runs_from(candidate), runs_from(&self.target)) {
-            (Ok(false), _) => Ok(Exchange::Done),
-            (Ok(true), Ok(false)) if swap(candidate, &self.target).is_ok() => {
-                Err("the player was opened again".into())
+        if matches!(runs_from(candidate, None), Ok(true))
+            && matches!(runs_from(&self.target, None), Ok(false))
+        {
+            self.pause("back");
+            if swap(candidate, &self.target).is_ok() {
+                return Err("the player was opened again".into());
             }
-            // Also when it cannot go back: the folder must not go from under that player.
-            _ => Ok(Exchange::PreviousRuns),
         }
+        Ok(())
+    }
+
+    /// What the new build needs to go back when it does not get through its first start.
+    fn keep_way_back(&self, candidate: &Path, release: &Release) -> Result<()> {
+        let stage = candidate
+            .parent()
+            .ok_or("The update has no staging directory.")?;
+        let mut file = File::create_new(stage.join(PREVIOUS))?;
+        file.write_all(&serde_json::to_vec(&Previous {
+            build: release.build.to_string(),
+            source: release.source.clone(),
+            previous_build: self.build.clone(),
+            previous_source: self.source.clone(),
+            requirement: self.requirement.clone(),
+        })?)?;
+        file.sync_all()?;
+        // Only the bundle is kept, not the archive it came from.
+        for entry in fs::read_dir(stage)?.flatten() {
+            if entry.path().extension().is_some_and(|kind| kind == "zip") {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     /// The new build takes over the quarantine attribute of the installed app. macOS may
@@ -306,20 +443,52 @@ impl Installation {
         Ok(())
     }
 
-    /// A test opens a player at the two moments that decide who runs from which bundle.
+    /// Have APP start its engine with an empty profile, write the receipt and end, all
+    /// before it becomes an app: no window, no Dock icon and no sound. Its home is a
+    /// folder in the stage, so nothing of the viewer is in reach. It has a time of its
+    /// own, from before its first line, so it also ends when this updater was killed.
+    fn prove(&self, app: &Path, release: &Release) -> std::result::Result<(), String> {
+        let failed = |_| "its start could not be tried".to_owned();
+        let folder = tempfile::Builder::new()
+            .prefix("proof-")
+            .tempdir_in(app.parent().unwrap_or(app))
+            .map_err(failed)?;
+        let mut argument = std::ffi::OsString::from(PROOF_ARGUMENT);
+        argument.push(folder.path());
+        let seconds = test_value("OKP_TEST_PROOF_LIMIT_S", self.fixture).unwrap_or(30);
+        let mut command = Command::new(app.join(EXECUTABLE));
+        command
+            .arg(argument)
+            .current_dir(folder.path())
+            .env("HOME", folder.path())
+            .env("CFFIXED_USER_HOME", folder.path())
+            .env_remove("OKP_UPDATE_RESTART_RECEIPT")
+            .env_remove("OKP_UPDATE_RESTART_ERROR");
+        // SAFETY: alarm(2) may be called between fork and exec, and exec keeps the alarm.
+        unsafe {
+            command.pre_exec(move || {
+                libc::alarm(seconds);
+                Ok(())
+            });
+        }
+        let output = run_child(&mut command).map_err(failed)?;
+        if !output.status.success() {
+            // The words of the build may name paths. The status is enough to look further.
+            return Err(format!("it did not start ({})", output.status));
+        }
+        let expected = format!("{}\n{}\n", release.build, release.source);
+        if fs::read_to_string(folder.path().join("started")).is_ok_and(|value| value == expected) {
+            Ok(())
+        } else {
+            Err("it started without saying which build it is".into())
+        }
+    }
+
+    /// A test opens a player at the moments that decide who runs from which bundle.
     fn pause(&self, moment: &str) {
         if let Some(hook) = env::var_os("OKP_TEST_EXCHANGE_HOOK").filter(|_| self.fixture) {
             let _ = Command::new(hook).arg(moment).status();
         }
-    }
-
-    /// A test may ask for less than a minute.
-    pub fn quit_limit(&self) -> Duration {
-        env::var("OKP_TEST_QUIT_LIMIT_MS")
-            .ok()
-            .filter(|_| self.fixture)
-            .and_then(|limit| limit.parse().ok())
-            .map_or(Duration::from_secs(60), Duration::from_millis)
     }
 
     fn require_unchanged(&self) -> std::result::Result<(), String> {
@@ -426,38 +595,15 @@ fn is_quarantined(app: &Path) -> bool {
     size >= 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ENOATTR)
 }
 
-/// Have APP start its engine with an empty profile, write the receipt and end, all
-/// before it becomes an app: no window, no Dock icon and no sound. Its home is a folder
-/// in the stage, so nothing of the viewer is in reach. The limit after a quit also ends
-/// a build that hangs here.
-fn prove(app: &Path, release: &Release) -> std::result::Result<(), String> {
-    let failed = |_| "its start could not be tried".to_owned();
-    let folder = tempfile::Builder::new()
-        .prefix("proof-")
-        .tempdir_in(app.parent().unwrap_or(app))
-        .map_err(failed)?;
-    let mut argument = std::ffi::OsString::from(PROOF_ARGUMENT);
-    argument.push(folder.path());
-    let output = run_child(
-        Command::new(app.join(EXECUTABLE))
-            .arg(argument)
-            .current_dir(folder.path())
-            .env("HOME", folder.path())
-            .env("CFFIXED_USER_HOME", folder.path())
-            .env_remove("OKP_UPDATE_RESTART_RECEIPT")
-            .env_remove("OKP_UPDATE_RESTART_ERROR"),
-    )
-    .map_err(failed)?;
-    let expected = format!("{}\n{}\n", release.build, release.source);
-    if !output.status.success() {
-        // The words of the build may name paths. The status is enough to look further.
-        return Err(format!("it did not start ({})", output.status));
-    }
-    if fs::read_to_string(folder.path().join("started")).is_ok_and(|value| value == expected) {
-        Ok(())
-    } else {
-        Err("it started without saying which build it is".into())
-    }
+/// A number that a test sets in the environment. Never outside a fixture.
+fn test_value<T: std::str::FromStr>(name: &str, fixture: bool) -> Option<T> {
+    env::var(name).ok().filter(|_| fixture)?.parse().ok()
+}
+
+/// How long the updater may live after the word `quit`.
+pub fn quit_limit(fixture: bool) -> Duration {
+    test_value("OKP_TEST_QUIT_LIMIT_MS", fixture)
+        .map_or(Duration::from_secs(60), Duration::from_millis)
 }
 
 /// One line in the system log. The player is gone, and Settings of the next one knows
@@ -469,9 +615,9 @@ pub fn log_not_installed(build: &str, reason: &str) {
     }
 }
 
-/// Whether a player runs from the bundle at APP. A process is found by the file it
+/// Whether a player other than EXCEPT runs from the bundle at APP. A process is found by the file it
 /// executes, where that is now, also after its bundle was moved.
-fn runs_from(app: &Path) -> Result<bool> {
+fn runs_from(app: &Path, except: Option<libc::pid_t>) -> Result<bool> {
     let executable = app.join(EXECUTABLE);
     let mut pids = vec![0 as libc::pid_t; 4096];
     loop {
@@ -488,11 +634,14 @@ fn runs_from(app: &Path) -> Result<bool> {
         pids.resize(pids.len() * 2, 0);
     }
     let mut path = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    Ok(pids.into_iter().any(|pid| {
-        let length =
-            unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-        length > 0 && path[..length as usize] == *executable.as_os_str().as_bytes()
-    }))
+    Ok(pids
+        .into_iter()
+        .filter(|&pid| Some(pid) != except)
+        .any(|pid| {
+            let length =
+                unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+            length > 0 && path[..length as usize] == *executable.as_os_str().as_bytes()
+        }))
 }
 
 fn launch(app: &Path, receipt: Option<&Path>) -> Result<Child> {
@@ -522,4 +671,27 @@ fn run(command: &mut Command) -> Result<String> {
         "{}{stderr}",
         String::from_utf8_lossy(&output.stdout)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removal_that_is_cut_off_leaves_the_claim_for_the_next_one() {
+        let home = tempfile::tempdir().unwrap();
+        let stage = home.path().join(".okp-update-x");
+        let locked = stage.join("OK Player.app");
+        fs::create_dir_all(locked.join("Contents")).unwrap();
+        for name in [CLAIM, PREVIOUS, TRIED] {
+            fs::write(stage.join(name), "").unwrap();
+        }
+        let allow = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o500);
+        assert!(remove_claim_last(&stage).is_err());
+        assert!(stage.join(CLAIM).exists());
+        allow(0o700);
+        remove_claim_last(&stage).unwrap();
+        assert!(!stage.exists());
+    }
 }

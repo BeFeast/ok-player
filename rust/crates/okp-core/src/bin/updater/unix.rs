@@ -42,6 +42,10 @@ pub fn run() -> Result<()> {
         "clean" => ("clean", false),
         #[cfg(target_os = "macos")]
         "fixture-clean" => ("clean", true),
+        #[cfg(target_os = "macos")]
+        "back" => ("back", false),
+        #[cfg(target_os = "macos")]
+        "fixture-back" => ("back", true),
         _ => return Err("Unknown updater operation.".into()),
     };
     let channel: Channel = args.next().ok_or("Missing release channel.")?.parse()?;
@@ -59,6 +63,16 @@ pub fn run() -> Result<()> {
     #[cfg(target_os = "macos")]
     if operation == "clean" {
         return adapter::remove_abandoned_stages(&target, fixture);
+    }
+    #[cfg(target_os = "macos")]
+    if operation == "back" {
+        let player = args.next().ok_or("Missing player process ID.")?.parse()?;
+        if args.next().is_some() || (!fixture && player != unsafe { libc::getppid() }) {
+            return Err("Invalid request to go back.".into());
+        }
+        adapter::go_back(&target, &build, &source, player, fixture)?;
+        println!("back");
+        return Ok(());
     }
     if operation == "check" {
         if args.next().is_some() {
@@ -81,7 +95,7 @@ pub fn run() -> Result<()> {
         return Err("Invalid restart request.".into());
     }
     let player = adapter::watch_process(parent)?;
-    let (commands, staging_guard) = watch_input();
+    let (commands, staging_guard) = watch_input(adapter::quit_limit(fixture));
     let release = feed
         .check(adapter::PLATFORM, channel, &build, &source)?
         .ok_or("This build is already current.")?;
@@ -107,7 +121,7 @@ pub fn run() -> Result<()> {
     let prepared = old.prepare(&payload, &release)?;
     // From here the player's commands decide; closing stdin no longer aborts at once.
     *staging_guard.lock().unwrap_or_else(PoisonError::into_inner) =
-        Stage::Staged(staging.path().to_owned());
+        Stage::Staged(staging.path().to_owned(), release.build.to_string());
     println!("ready");
     io::stdout().flush()?;
     loop {
@@ -209,7 +223,6 @@ fn install_after_quit(
         if !matches!(adapter::wait_for_exit(player), Ok(true)) {
             return Err("the player did not end".to_owned());
         }
-        limit(stage, old.quit_limit(), &release.build.to_string());
         let fresh = check().map_err(|_| "the channel could not be checked".to_owned())?;
         match Revalidation::of(fresh.as_ref(), release) {
             Revalidation::Current => {}
@@ -218,31 +231,25 @@ fn install_after_quit(
         }
         old.install_unopened(prepared, release, stage)
     })();
-    match installed {
-        Ok(adapter::Exchange::Done) => Ok(()),
-        // A player runs from the previous bundle. The next start removes it.
-        Ok(adapter::Exchange::PreviousRuns) => {
-            let _ = staging.keep();
-            Ok(())
-        }
-        Err(reason) => {
-            adapter::log_not_installed(&release.build.to_string(), &reason);
-            Err(reason.into())
-        }
-    }
+    // The previous bundle stays in the stage until the new one has started once.
+    let stage = staging.keep();
+    installed.map_err(|reason| {
+        adapter::remove_stage(&stage);
+        adapter::log_not_installed(&release.build.to_string(), &reason);
+        reason.into()
+    })
 }
 
-/// How long the updater goes on after the player has ended, whatever the network, the
-/// tools or the new build do.
-#[cfg(target_os = "macos")]
-fn limit(stage: &Arc<Mutex<Stage>>, limit: Duration, build: &str) {
-    let (stage, build) = (Arc::clone(stage), build.to_owned());
+/// End this process when the time after `quit` is over, whatever the player, the
+/// network, the tools or the new build do.
+fn limit(stage: &Arc<Mutex<Stage>>, limit: Duration) {
+    let stage = Arc::clone(stage);
     std::thread::spawn(move || {
         std::thread::sleep(limit);
         let stage = stage.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Stage::Leaving(path) = &*stage {
+        if let Stage::Leaving(path, build) = &*stage {
             let reason = "it took too long";
-            adapter::log_not_installed(&build, reason);
+            adapter::log_not_installed(build, reason);
             let _ = writeln!(io::stderr(), "{reason}");
             abandon(Some(path), 1);
         }
@@ -256,12 +263,12 @@ fn limit(stage: &Arc<Mutex<Stage>>, limit: Duration, build: &str) {
 /// thread owns the install.
 enum Stage {
     Preparing(Option<PathBuf>),
-    Staged(PathBuf),
+    /// The folder, and the build that waits in it.
+    Staged(PathBuf, String),
     /// The player quits and has authorized the install with `quit`. The main thread
     /// goes on, but not for longer than `limit` allows. The exchange of the two bundles
     /// happens under the lock of this value, so the limit cannot fall into it.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Leaving(PathBuf),
+    Leaving(PathBuf, String),
     Committed,
 }
 
@@ -272,10 +279,10 @@ fn abandon(path: Option<&Path>, status: i32) -> ! {
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
     }
     if let Some(path) = path {
-        let _ = fs::remove_dir_all(path);
+        adapter::remove_stage(path);
         if !children.is_empty() {
             std::thread::sleep(Duration::from_millis(200));
-            let _ = fs::remove_dir_all(path);
+            adapter::remove_stage(path);
         }
     }
     process::exit(status)
@@ -283,7 +290,7 @@ fn abandon(path: Option<&Path>, status: i32) -> ! {
 
 /// Read the player's commands on a separate thread, so that its exit (stdin
 /// closes) cancels a download in progress instead of after the whole transfer.
-fn watch_input() -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
+fn watch_input(quit_limit: Duration) -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
     let stage = Arc::new(Mutex::new(Stage::Preparing(None)));
     let (sender, receiver) = mpsc::channel();
     let watched = Arc::clone(&stage);
@@ -297,14 +304,16 @@ fn watch_input() -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
                     // Mark the authorization before the main thread can see it,
                     // so a close right after it cannot discard the stage.
                     let mut stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
-                    if matches!(*stage, Stage::Staged(_)) {
+                    if matches!(*stage, Stage::Staged(..)) {
                         *stage = Stage::Committed;
                     }
                 }
                 if command == "quit" && cfg!(target_os = "macos") {
                     let mut stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Stage::Staged(path) = &*stage {
-                        *stage = Stage::Leaving(path.clone());
+                    if let Stage::Staged(path, build) = &*stage {
+                        *stage = Stage::Leaving(path.clone(), build.clone());
+                        // From here, also while a check for Restart Now is still running.
+                        limit(&watched, quit_limit);
                     }
                 }
                 if sender.send(command.to_owned()).is_err() {
@@ -315,8 +324,8 @@ fn watch_input() -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
             let stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
             match &*stage {
                 Stage::Preparing(path) => abandon(path.as_deref(), 0),
-                Stage::Staged(path) => abandon(Some(path), 0),
-                Stage::Leaving(_) | Stage::Committed => {}
+                Stage::Staged(path, _) => abandon(Some(path), 0),
+                Stage::Leaving(..) | Stage::Committed => {}
             }
             return;
         }
