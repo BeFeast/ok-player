@@ -370,7 +370,8 @@ class GateTests(unittest.TestCase):
     refused = {"OUTCOME_control_muted": silent,
                "OUTCOME_control_stalled": "video: no new frame for 1010 ms, limit 300 ms"}
 
-    def gate(self, gpu="off", **outcomes):
+    def gate(self, gpu="off", release=False, **outcomes):
+        """Exit status, quality-summary.txt and the calls; summary.txt too as the release gate."""
         with tempfile.TemporaryDirectory(prefix="okp-quality-") as directory:
             work = Path(directory)
             shutil.copy(SCRIPTS / "smoke-linux-playback-quality.sh", work)
@@ -384,9 +385,16 @@ class GateTests(unittest.TestCase):
             environment = {**os.environ, "PATH": f"{work}:{os.environ['PATH']}",
                            "CALLS": str(calls), "OKP_QUALITY_GPU": gpu,
                            **self.refused, **outcomes}
-            done = subprocess.run([work / "smoke-linux-playback-quality.sh",
-                                   work / "test.AppImage", work / "out"],
-                                  env=environment, capture_output=True, text=True)
+            command = [work / "smoke-linux-playback-quality.sh", work / "test.AppImage",
+                       work / "out"]
+            if release:
+                done = subprocess.run([SCRIPTS / "linux-appimage-release-gate.sh",
+                                       "--playback-quality-only", *command],
+                                      env=environment, capture_output=True, text=True)
+                self.assertTrue((work / "out/summary.txt").exists(), done.stderr)
+                return (done.returncode, (work / "out/quality/quality-summary.txt").read_text(),
+                        (work / "out/summary.txt").read_text())
+            done = subprocess.run(command, env=environment, capture_output=True, text=True)
             summary = work / "out/quality-summary.txt"
             return (done.returncode, summary.read_text() if summary.exists() else done.stderr,
                     calls.read_text().splitlines())
@@ -440,6 +448,23 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("control-muted FAIL | not measured", summary)
                 self.assertIn("control-stalled FAIL | not measured", summary)
+
+    def test_release_summary_has_only_passes_when_the_gpu_part_is_skipped(self):
+        # "required" outside must not reach the smoke: the release container has no GPU.
+        code, quality, summary = self.gate(gpu="required", release=True)
+        self.assertEqual(code, 0, summary)
+        self.assertIn("playback-quality hardware SKIP | OKP_QUALITY_GPU=off", quality)
+        self.assertEqual([line.split(" | ")[0] for line in summary.splitlines()],
+                         ["playback-quality software PASS", "playback-quality control-muted PASS",
+                          "playback-quality control-stalled PASS", "playback-quality PASS"])
+        for line in summary.splitlines():
+            self.assertRegex(line, r"^.+ PASS(?: |$)")  # what the publisher asks of every line
+
+    def test_release_summary_keeps_a_failure(self):
+        code, _, summary = self.gate(release=True, OUTCOME_software="video: slow")
+        self.assertEqual(code, 1)
+        self.assertIn("playback-quality software FAIL", summary)
+        self.assertIn("playback-quality FAIL rc=1", summary)
 
     def test_unknown_gpu_choice_is_refused(self):
         self.assertEqual(self.gate(gpu="maybe")[0], 2)
