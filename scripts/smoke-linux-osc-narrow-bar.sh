@@ -363,6 +363,13 @@ if [[ "${1:-}" == "--inner" ]]; then
   # nothing could honour and read back how wide the pill insisted on being: that is the floor,
   # whatever the layout currently makes it.
   xdotool windowsize "$window_id" 120 700
+  # The window keeps its last width until the window manager has taken the request, and that
+  # looks settled too. A window that never leaves it has its floor there.
+  for _ in $(seq 1 80); do
+    [[ "$(field window w "$(newest_seq)")" != "$PORTRAIT_FIT_FLOOR" ]] && break
+    nudge
+    sleep 0.25
+  done
   nudge
   wait_for_settled || { echo "the layout never settled below the bar's floor" >&2; exit 1; }
   pill_floor="$(field osc-pill-0 w "$(newest_seq)")"

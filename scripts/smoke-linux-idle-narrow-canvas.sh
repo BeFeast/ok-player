@@ -455,6 +455,12 @@ if [[ "${1:-}" == "--inner" ]]; then
   # floor, whatever the layout currently makes it. Then measure at exactly that width, so
   # the floor case cannot quietly stop being the floor when the layout changes.
   xdotool windowsize "$window_id" 120 700
+  # The window keeps its last width until the window manager has taken the request, and that
+  # looks settled too. A window that never leaves it has its floor there.
+  for _ in $(seq 1 80); do
+    [[ "$(field window w)" != "$PORTRAIT_FIT_FLOOR" ]] && break
+    sleep 0.25
+  done
   wait_for_settled || { echo "the layout never settled below the canvas floor" >&2; exit 1; }
   canvas_floor="$(field welcome w)"
   [[ -n "$canvas_floor" ]] || { echo "the idle canvas published no rectangle" >&2; exit 1; }
