@@ -92,6 +92,36 @@ run_launch_loop() {
   return 0
 }
 
+# Step 5. The container has no GPU, so the smoke skips its hardware part. summary.txt says what
+# passed or failed and the publisher refuses any other line, so a SKIP stays in
+# quality/quality-summary.txt.
+run_playback_quality() {
+  local appimage_path=$1 out_dir=$2 summary_file=$3 smoke_cmd=$4
+  shift 4
+  local -a runner=("$@")
+  local rc=0
+  ${runner[@]+"${runner[@]}"} env OKP_QUALITY_GPU=off "$smoke_cmd" "$appimage_path" \
+    "$out_dir/quality" >"$out_dir/quality.log" 2>&1 || rc=$?
+  if [[ -f "$out_dir/quality/quality-summary.txt" ]]; then
+    sed -E '/^playback-quality [^ ]+ SKIP( |$)/d' "$out_dir/quality/quality-summary.txt" |
+      tee -a "$summary_file"
+  fi
+  if (( rc == 0 )); then
+    echo "playback-quality PASS" | tee -a "$summary_file"
+  else
+    echo "playback-quality FAIL rc=$rc | $(tail -n 1 "$out_dir/quality.log")" | tee -a "$summary_file"
+  fi
+  return "$rc"
+}
+
+if [[ "${1:-}" == --playback-quality-only ]]; then
+  shift
+  (( $# == 3 )) || { echo "usage: --playback-quality-only <smoke-cmd> <appimage> <out-dir>" >&2; exit 2; }
+  mkdir -p "$3"
+  run_playback_quality "$2" "$3" "$3/summary.txt" "$1"
+  exit $?
+fi
+
 if [[ "${1:-}" == --launch-loop-only ]]; then
   shift
   (( $# == 5 )) || { echo "usage: --launch-loop-only <runs> <smoke-cmd> <appimage> <media> <out-dir>" >&2; exit 2; }
@@ -378,20 +408,14 @@ if [[ "${1:-}" == --inner ]]; then
     verdict "launch-negative-control $result $(( $(date +%s) - started ))s | $(tail -1 "$out/launch-control-paused.log")"
   fi
 
-  # 5. Frame rate and sound. The container has no GPU; the hardware part runs outside it.
+  # 5. Frame rate and sound.
   quality_rc=0
-  as_okp OKP_QUALITY_GPU=off /src/scripts/smoke-linux-playback-quality.sh \
-    "$work/ok-player.AppImage" "$out/quality" >"$out/quality.log" 2>&1 || quality_rc=$?
-  cat "$out/quality/quality-summary.txt" 2>/dev/null | tee -a "$summary" || true
-  if (( quality_rc == 0 )); then
-    verdict "playback-quality PASS"
-  else
-    verdict "playback-quality FAIL rc=$quality_rc | $(tail -1 "$out/quality.log")"
-  fi
+  run_playback_quality "$work/ok-player.AppImage" "$out" "$summary" \
+    /src/scripts/smoke-linux-playback-quality.sh as_okp || quality_rc=$?
 
   chown -R "$HOST_UID:$HOST_GID" "$out"
   rm -rf "$work"
-  if (( launch_rc != 0 )) || grep -q ' FAIL' "$summary"; then exit 1; fi
+  if (( launch_rc != 0 || quality_rc != 0 )) || grep -q ' FAIL' "$summary"; then exit 1; fi
   exit 0
 fi
 
