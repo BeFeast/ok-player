@@ -715,6 +715,7 @@ final class HistoryModelTests: XCTestCase {
         session.answer = { query in
             switch query {
             case .missing: return .history(result: .missing(count: UInt64(remembered.count)))
+            case .libraryMarks(let paths): return Self.marks(paths.filter(remembered.contains))
             case .timeline:
                 let rows = remembered.map { path in
                     var row = entry
@@ -736,6 +737,53 @@ final class HistoryModelTests: XCTestCase {
         }
         entry.source.location = remembered[0]
         return (entry, { remembered }, { remembered.append($0) })
+    }
+
+    private static func marks(_ paths: [String], isPrivate: Bool = false) -> QueryResult {
+        .history(result: .libraryMarks(privateSession: isPrivate, marks: paths.map {
+            LibraryMark(path: $0, duration: 60, progress: 0.5, state: .progress, stateLabel: "50%")
+        }))
+    }
+
+    /// #1674: the reply is «done» as soon as one file went, whatever became of the others.
+    func testTheRemovalSaysWhatStayed() throws {
+        let files = ["one.mkv", "two.mkv", "three.mkv"].map { "/Users/example/Downloads/\($0)" }
+        let asked = files.map { MediaSource(kind: .local, location: $0) }
+        let cases: [(reply: HistoryActionResult, stay: [String]?, text: String, gone: [String]?)] = [
+            (.done, [], "Missing files removed from history", files),
+            // Its drive went away, or it is back.
+            (.done, [files[2]], "Removed 2 files from history. 1 stayed: it may not be gone", [files[0], files[1]]),
+            (.done, [files[0], files[1]], "Removed 1 file from history. 2 stayed: they may not be gone", [files[2]]),
+            (.done, nil, "Files that are gone were removed from history", files),
+            (.unchanged, files, "Nothing removed: the files are back", nil),
+            // Another window was faster.
+            (.unchanged, [], "Nothing to remove: the files are no longer in history", nil),
+            (.unchanged, [files[1]], "Nothing removed from history", nil),
+            (.unchanged, nil, "Nothing removed from history", nil),
+        ]
+        for (reply, stay, text, gone) in cases {
+            _ = try rememberMissing(["one.mkv", "two.mkv", "three.mkv"])
+            let rows = session.answer
+            session.answer = { query in
+                guard case .libraryMarks(let paths) = query else { return rows(query) }
+                XCTAssertEqual(paths, files)
+                return Self.marks(stay ?? [], isPrivate: stay == nil)
+            }
+            session.reply = { action in
+                XCTAssertEqual(action, .removeMissing(sources: asked))
+                return .history(result: reply)
+            }
+            let model = pageModel()
+            var toasts: [String] = []
+            var evicted: [[String]] = []
+            model.onToast = { toasts.append($0) }
+            model.onPosterEvict = { evicted.append($0) }
+            model.showMissing()
+            model.requestRemoveMissing()
+            XCTAssertEqual(toasts, [text])
+            XCTAssertEqual(evicted, gone.map { [$0] } ?? [], text)
+            XCTAssertNil(model.notice)
+        }
     }
 
     private var lastTimelineIsMissing: Bool? {

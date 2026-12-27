@@ -538,15 +538,37 @@ final class HistoryPageModel {
             notice = "Missing files were not removed: \(failure)"
         } else {
             notice = nil
-            if case .history(.unchanged) = reply {
-                onToast("Nothing removed: the files are back")
-            } else {
-                onPosterEvict(sources.filter { $0.kind == .local }.map(\.location))
-                onToast("Missing files removed from history")
-            }
+            let changed = if case .history(.unchanged) = reply { false } else { true }
+            let files = sources.filter { $0.kind == .local }.map(\.location)
+            // The reply says only whether anything went. The history knows what is left of it.
+            let stayed = remembered(files)
+            if changed { onPosterEvict(files.filter { stayed?.contains($0) != true }) }
+            onToast(Self.removalText(of: files.count, stayed: stayed?.count, changed: changed))
         }
         refresh()
         refreshMissing()
+    }
+
+    /// Those of `files` that are still in the history. Nil when the session does not say.
+    private func remembered(_ files: [String]) -> Set<String>? {
+        guard case .success(.libraryMarks(false, let marks)) = session.history(.libraryMarks(paths: files)) else { return nil }
+        return Set(marks.map(\.path))
+    }
+
+    /// A file stays when the last look has found it, and also when its drive has gone away
+    /// meanwhile. The reply does not tell the two apart, so the text does not either.
+    static func removalText(of count: Int, stayed: Int?, changed: Bool) -> String {
+        switch (changed, stayed) {
+        case (true, 0): return "Missing files removed from history"
+        case (true, let stayed?):
+            let removed = max(count - stayed, 1)
+            return "Removed \(removed) \(removed == 1 ? "file" : "files") from history. "
+                + (stayed == 1 ? "1 stayed: it may not be gone" : "\(stayed) stayed: they may not be gone")
+        case (true, nil): return "Files that are gone were removed from history"
+        case (false, 0): return "Nothing to remove: the files are no longer in history"
+        case (false, count): return "Nothing removed: the files are back"
+        case (false, _): return "Nothing removed from history"
+        }
     }
 
     /// Only local files can be moved to macOS Trash; URLs never offer Trash.
