@@ -10,10 +10,11 @@ use super::server::{Failure, Server};
 use super::trickplay::Grid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tract_onnx::prelude::TractResult;
@@ -115,9 +116,44 @@ impl From<Failure> for Unready {
 /// Wait before asking a server that just failed again.
 const RETRY: Duration = Duration::from_secs(30);
 
+/// Whether the shell lets the library be walked now. It holds until the viewer
+/// switches the whole thing off. Meanwhile the shell says nothing, so after «on»
+/// only its next word counts: something may play by then, or the power is out.
+#[derive(Clone)]
+struct Turn(Arc<AtomicU64>);
+
+impl Turn {
+    const NONE: u64 = u64::MAX;
+
+    fn none() -> Self {
+        Self(Arc::new(AtomicU64::new(Self::NONE)))
+    }
+
+    /// Returns whether this changes anything.
+    fn give(&self, permission: &ScenePermission, allowed: bool) -> bool {
+        let turn = if allowed {
+            permission.switches()
+        } else {
+            Self::NONE
+        };
+        self.0.swap(turn, Ordering::AcqRel) != turn
+    }
+
+    fn holds(&self, permission: &ScenePermission) -> bool {
+        permission.is_given() && self.0.load(Ordering::Acquire) == permission.switches()
+    }
+
+    /// It was given, and the viewer has switched since.
+    fn is_over(&self, permission: &ScenePermission) -> bool {
+        let turn = self.0.load(Ordering::Acquire);
+        turn != Self::NONE && turn != permission.switches()
+    }
+}
+
 pub(super) struct Scout {
     stop: Arc<AtomicBool>,
-    library: Arc<AtomicBool>,
+    permission: ScenePermission,
+    library: Turn,
 }
 
 impl Drop for Scout {
@@ -137,7 +173,8 @@ impl Scout {
         // Owns the flag first: a failed second start then stops the first.
         let scout = Self {
             stop: Arc::new(AtomicBool::new(false)),
-            library: Arc::new(AtomicBool::new(false)),
+            permission: permission.clone(),
+            library: Turn::none(),
         };
         // A film on screen must never wait for its turn behind the library.
         for (name, library) in [("open-film", false), ("film-scenes", true)] {
@@ -167,7 +204,7 @@ impl Scout {
     /// Off by default and on battery power. An open film is answered all the
     /// same, unless the viewer has switched the whole thing off.
     pub(super) fn prepare_library(&self, allowed: bool) {
-        if self.library.swap(allowed, Ordering::AcqRel) != allowed {
+        if self.library.give(&self.permission, allowed) {
             wake();
         }
     }
@@ -206,7 +243,7 @@ struct Job {
     /// Looked at in this session, including films without previews.
     done: HashSet<(Uuid, Uuid)>,
     /// Set for the library walk: whether it may work now.
-    library: Option<Arc<AtomicBool>>,
+    library: Option<Turn>,
     /// The open film this work is for. Without it the library is walked.
     film: Option<focus::Wanted>,
 }
@@ -216,6 +253,7 @@ impl Job {
     fn follow(&mut self) {
         loop {
             let seen = wakes();
+            let switches = self.permission.switches();
             let Some(server) = self.server() else { return };
             let wanted = self
                 .permission
@@ -224,6 +262,7 @@ impl Job {
                 .flatten();
             if let Some(wanted) = wanted {
                 let (item, version) = (wanted.item, wanted.version);
+                focus::trying(&wanted);
                 self.film = Some(wanted);
                 let started = Instant::now();
                 let answer = self.film(&server, item, version);
@@ -238,13 +277,14 @@ impl Job {
                     Ok(scenes) => focus::prepared(&wanted, scenes.map(Arc::new)),
                     // No word about the film. It is asked about again when the
                     // viewer switches this on while it is still open.
-                    Err(Unready::Off) => {}
+                    // The models do not stay in memory for that.
+                    Err(Unready::Off) => self.engine = None,
                     // Try again while the film is open: the network may return.
                     Err(Unready::Model) => {
                         focus::offline(&wanted);
-                        self.retry(&wanted, rest);
+                        self.retry(&wanted, rest, switches);
                     }
-                    Err(Unready::Later) => self.retry(&wanted, rest),
+                    Err(Unready::Later) => self.retry(&wanted, rest, switches),
                     Err(Unready::Closed | Unready::Never) => focus::prepared(&wanted, None),
                 }
                 continue;
@@ -260,8 +300,6 @@ impl Job {
         let mut next = 0;
         loop {
             if !self.permission.is_given() {
-                // Do not keep the models in memory either.
-                self.engine = None;
                 self.pause_while(Duration::from_secs(3600), || !self.permission.is_given());
             }
             self.make_way();
@@ -276,7 +314,10 @@ impl Job {
                     Duration::from_secs(3600)
                 }
                 Err(Unready::Closed) => return,
-                Err(Unready::Off) => continue,
+                Err(Unready::Off) => {
+                    self.engine = None;
+                    continue;
+                }
                 Err(_) => Duration::from_secs(300),
             };
             self.engine = None;
@@ -285,13 +326,17 @@ impl Job {
         }
     }
 
-    /// Wait the full time, unless the session ends or this is switched off.
+    /// Wait the full time, unless the session ends or the viewer switches.
     fn pause(&self, time: Duration) {
-        self.pause_while(time, || self.permission.is_given());
+        let switches = self.permission.switches();
+        self.pause_while(time, || self.permission.switches() == switches);
     }
 
-    fn retry(&self, wanted: &focus::Wanted, rest: Duration) {
-        self.pause_while(rest, || wanted.open() && self.permission.is_given());
+    /// Someone who switches off and on again wants another try now.
+    fn retry(&self, wanted: &focus::Wanted, rest: Duration, switches: u64) {
+        self.pause_while(rest, || {
+            wanted.open() && self.permission.switches() == switches
+        });
     }
 
     fn pause_while(&self, time: Duration, needed: impl Fn() -> bool) {
@@ -321,7 +366,15 @@ impl Job {
     fn free(&self) -> bool {
         self.library
             .as_ref()
-            .is_none_or(|allowed| allowed.load(Ordering::Acquire) && !focus::watching())
+            .is_none_or(|turn| turn.holds(&self.permission) && !focus::watching())
+    }
+
+    fn switched_off(&self) -> bool {
+        !self.permission.is_given()
+            || self
+                .library
+                .as_ref()
+                .is_some_and(|turn| turn.is_over(&self.permission))
     }
 
     /// Called before every request and every frame: wait for playback to end,
@@ -363,6 +416,8 @@ impl Job {
             ],
         )?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+        // The next step may ask the server about every title of the page.
+        self.proceed()?;
         let visibility = server.visibility()?;
         visibility.prepare(server, &rows[..rows.len().min(PAGE)])?;
         for row in rows.iter().take(PAGE).filter(|row| visibility.permits(row)) {
@@ -444,12 +499,7 @@ impl Job {
             return Ok(None);
         }
         if self.engine.is_none() {
-            let wanted = || self.free() && self.server().is_some() && self.permission.is_given();
-            let bytes = match model(&self.directory, &self.model_url, wanted) {
-                Some(bytes) => bytes,
-                None if !self.permission.is_given() => return Err(Unready::Off),
-                None => return Err(Unready::Model),
-            };
+            let bytes = self.fetch(|wanted| model(&self.directory, &self.model_url, wanted))?;
             self.engine = Some(Engine::new(&bytes).map_err(broken)?);
         }
         let mut engine = self.engine.take().ok_or(Unready::Never)?;
@@ -459,6 +509,24 @@ impl Job {
         // A full disk only means the same film is prepared again later.
         let _ = serde_json::to_vec(&scenes).map(|bytes| save(&self.path(item, version), &bytes));
         Ok(Some(scenes))
+    }
+
+    /// Get the model with `load`, which asks now and then whether it is still wanted.
+    fn fetch(
+        &self,
+        load: impl FnOnce(&dyn Fn() -> bool) -> Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Unready> {
+        // Kept from the moment that ended it: by now it may be on again.
+        let off = Cell::new(false);
+        let wanted = || {
+            off.set(off.get() || self.switched_off());
+            !off.get() && self.free() && self.server().is_some()
+        };
+        load(&wanted).ok_or(if off.get() {
+            Unready::Off
+        } else {
+            Unready::Model
+        })
     }
 
     fn compare(
@@ -830,21 +898,24 @@ mod tests {
     fn the_library_asks_for_nothing_while_something_plays() {
         let folder = tempfile::tempdir().unwrap();
         let id = Uuid::from_u128(1);
-        let allowed = Arc::new(AtomicBool::new(true));
+        let permission = ScenePermission::default();
+        let allowed = Turn::none();
+        allowed.give(&permission, true);
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (playing, count) = (allowed.clone(), asked.clone());
+        let (playing, given, count) = (allowed.clone(), permission.clone(), asked.clone());
         let (address, calls) = serve_with_hook(
             // Without a portrait the next request follows within milliseconds.
             vec![(404, vec![], ""), (404, vec![], "")],
             move |_| {
                 // Playback starts while the first portrait is on its way.
                 if count.fetch_add(1, Ordering::AcqRel) == 0 {
-                    playing.store(false, Ordering::Release);
+                    playing.give(&given, false);
                 }
             },
         );
         let server = Arc::new(Server::new(&address).unwrap());
         let mut job = job(&server, folder.path());
+        job.permission = permission.clone();
         job.library = Some(allowed.clone());
         let row = film(1, &[8, 9]);
         let host = server.clone();
@@ -852,7 +923,7 @@ mod tests {
         wait("first portrait", || asked.load(Ordering::Acquire) > 0);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(asked.load(Ordering::Acquire), 1);
-        allowed.store(true, Ordering::Release);
+        allowed.give(&permission, true);
         wake();
         assert!(worker.join().unwrap());
         assert_eq!(calls.join().unwrap().len(), 2);
@@ -861,6 +932,126 @@ mod tests {
     /// The worker holds the server only while it works on something.
     fn wait_until_it_rests(server: &Arc<Server>) {
         wait("the worker rests", || Arc::strong_count(server) == 1);
+    }
+
+    fn turn(permission: &ScenePermission) -> Turn {
+        let turn = Turn::none();
+        turn.give(permission, true);
+        turn
+    }
+
+    #[test]
+    fn switched_off_and_on_the_library_waits_for_the_next_word_of_the_shell() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new("http://127.0.0.1:9/").unwrap());
+        let mut job = job(&server, folder.path());
+        let turn = turn(&job.permission);
+        job.library = Some(turn.clone());
+        assert!(turn.holds(&job.permission) && !job.switched_off());
+        job.permission.allow(false);
+        job.permission.allow(true);
+        // Something may play by now, which the shell had no reason to say.
+        assert!(!turn.holds(&job.permission) && !job.free());
+        assert!(job.switched_off());
+        turn.give(&job.permission, false);
+        assert!(!job.free() && !job.switched_off());
+        turn.give(&job.permission, true);
+        assert!(turn.holds(&job.permission));
+    }
+
+    #[test]
+    fn switched_off_and_on_as_the_download_stops_is_not_an_outage() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new("http://127.0.0.1:9/").unwrap());
+        let mut job = job(&server, folder.path());
+        for library in [false, true] {
+            job.library = library.then(|| turn(&job.permission));
+            let answer = job.fetch(|wanted| {
+                job.permission.allow(false);
+                assert!(!wanted());
+                job.permission.allow(true);
+                None
+            });
+            assert!(matches!(answer, Err(Unready::Off)), "library: {library}");
+        }
+        job.library = None;
+        // An outage is still one, also after an earlier off and on.
+        assert!(matches!(job.fetch(|_| None), Err(Unready::Model)));
+    }
+
+    #[test]
+    fn switched_off_the_models_leave_the_memory() {
+        for library in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let permission = ScenePermission::default();
+            let (switch, mut asked) = (permission.clone(), 0);
+            let (address, calls) =
+                serve_with_hook(vec![page(film(1, &[8, 9])), (404, vec![], "")], move |_| {
+                    asked += 1;
+                    if asked == 2 {
+                        switch.allow(false);
+                    }
+                });
+            let server = Arc::new(Server::new(&address).unwrap());
+            let _film = (!library).then(|| open(&server, "scout:memory", 1));
+            let mut job = job(&server, folder.path());
+            job.permission = permission.clone();
+            job.library = library.then(|| turn(&permission));
+            assert!(job.engine.is_some());
+            let stop = job.stop.clone();
+            let worker = std::thread::spawn(move || {
+                if library {
+                    job.walk()
+                } else {
+                    job.follow()
+                }
+                job
+            });
+            wait("switched off", || !permission.is_given());
+            wait_until_it_rests(&server);
+            stop.store(true, Ordering::Release);
+            wake();
+            assert!(
+                worker.join().unwrap().engine.is_none(),
+                "library: {library}"
+            );
+            assert_eq!(calls.join().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn switched_off_and_on_a_new_try_begins_at_once_and_is_no_longer_offline() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sent, states) = std::sync::mpsc::channel();
+        let (address, calls) =
+            serve_with_hook(vec![page(film(1, &[8])), page(film(1, &[]))], move |_| {
+                let state = focus::on_screen("scout:again", 0.);
+                sent.send(matches!(state, Some(OnScreen::Preparing)))
+                    .unwrap();
+            });
+        let server = Arc::new(Server::new(&address).unwrap());
+        let _film = open(&server, "scout:again", 1);
+        let mut job = job(&server, folder.path());
+        // Nobody has the model.
+        job.engine = None;
+        let (stop, permission) = (job.stop.clone(), job.permission.clone());
+        let worker = std::thread::spawn(move || job.follow());
+        assert!(states.recv_timeout(Duration::from_secs(30)).unwrap());
+        wait("offline", || {
+            matches!(focus::on_screen("scout:again", 0.), Some(OnScreen::Offline))
+        });
+        permission.allow(false);
+        permission.allow(true);
+        // Well before the rest after a failure is over.
+        assert!(
+            states.recv_timeout(RETRY / 3).expect("it goes on resting"),
+            "still said to be offline"
+        );
+        wait("answered", || focus::wanted(&server).is_none());
+        stop.store(true, Ordering::Release);
+        wake();
+        worker.join().unwrap();
+        assert_eq!(calls.join().unwrap().len(), 2);
     }
 
     #[test]
@@ -874,7 +1065,7 @@ mod tests {
         job.permission.allow(false);
         let id = Uuid::from_u128(1);
         assert!(matches!(job.film(&server, id, id), Err(Unready::Off)));
-        job.library = Some(Arc::new(AtomicBool::new(true)));
+        job.library = Some(turn(&job.permission));
         assert!(matches!(job.sweep(&server, 0), Err(Unready::Off)));
     }
 
@@ -939,7 +1130,8 @@ mod tests {
         );
         let server = Arc::new(Server::new(&address).unwrap());
         let mut job = job(&server, folder.path());
-        job.library = Some(Arc::new(AtomicBool::new(true)));
+        let turn = turn(&permission);
+        job.library = Some(turn.clone());
         job.permission = permission.clone();
         let stop = job.stop.clone();
         let worker = std::thread::spawn(move || job.walk());
@@ -947,6 +1139,9 @@ mod tests {
         wait_until_it_rests(&server);
         assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
         permission.allow(true);
+        // The shell lets it go on.
+        turn.give(&permission, true);
+        wake();
         assert_eq!(calls.join().unwrap().len(), 3);
         stop.store(true, Ordering::Release);
         wake();

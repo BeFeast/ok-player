@@ -66,6 +66,9 @@ final class FocusOverlay {
     }
 
     @ObservationIgnored private var people: People?
+    /// Between two questions while the core is still at work. A paused film sends no ticks.
+    @ObservationIgnored var rest: @MainActor () async -> Void = { try? await Task.sleep(for: .seconds(1)) }
+    @ObservationIgnored private(set) var peopleWork: Task<Void, Never>?
     private(set) var onScreen: OnScreen?
     @ObservationIgnored var originalAudio = false
     private(set) var scene: Scene?
@@ -132,6 +135,8 @@ final class FocusOverlay {
         clearRequest()
         portraitWork?.cancel()
         portraitWork = nil
+        peopleWork?.cancel()
+        peopleWork = nil
         portraits = [:]
         panel?.removeFromSuperview()
         panel = nil
@@ -149,11 +154,29 @@ final class FocusOverlay {
         self.positionSeconds = positionSeconds
         let next = movie?.verifiedScenes == true ? Scene.read(positionSeconds, originalAudio: originalAudio) : nil
         if scene != next { scene = next }
-        let seen = movie == nil ? nil : people?(positionSeconds)
-        if onScreen != seen { onScreen = seen }
+        updatePeople()
         let current = movie?.chapters.last { $0.startSeconds >= 0 && $0.startSeconds <= positionSeconds }
         // Playback ticks within a chapter should not invalidate the view.
         if current != chapter { chapter = current }
+    }
+
+    private func updatePeople() {
+        let seen = movie == nil ? nil : people?(positionSeconds)
+        if onScreen != seen { onScreen = seen }
+        guard isVisible, let seen, seen.state != .ready else {
+            peopleWork?.cancel()
+            peopleWork = nil
+            return
+        }
+        guard peopleWork == nil else { return }
+        // Reads memory only. It ends with the answer, with the switch and with the panel.
+        peopleWork = Task { [weak self, rest] in
+            while true {
+                await rest()
+                guard !Task.isCancelled, let self else { return }
+                updatePeople()
+            }
+        }
     }
 
     func restartChapter() {

@@ -370,4 +370,56 @@ extension FocusTests {
             .init(visible: [1], state: .ready)
         })
     }
+
+    /// Nobody looks in a private session, so nothing is being found either.
+    func testAPrivateSessionHasOnlyTheCast() {
+        let film = MediaSource(kind: .url, location: "okpjellyfin://film/Jellyfin.mkv")
+        let library = JellyfinLibrary { _, _ in }
+        let ask = { library.onScreen(film, at: 5) { _, _ in .init(visible: [], state: .preparing) } }
+        XCTAssertEqual(ask()?.state, .preparing)
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        XCTAssertNil(ask())
+        library.observePlayback(SessionSnapshot(), privateSession: false)
+        XCTAssertEqual(ask()?.state, .preparing)
+    }
+
+    /// A paused film sends no ticks. The panel asks by itself until there is an answer, and not after.
+    @MainActor
+    func testThePanelOfAPausedFilmAsksUntilThereIsAnAnswer() async throws {
+        let answers: [FocusOverlay.OnScreen?] = [.init(visible: [], state: .preparing), .init(visible: [], state: .offline),
+                                                 .init(visible: [1], state: .ready), nil]
+        // It ends with who is there, and also when nothing can be known.
+        for last in [2, 3] {
+            let overlay = FocusOverlay()
+            let root = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+            var asked = 0
+            var held = true
+            overlay.rest = { repeat { await Task.yield() } while held && !Task.isCancelled }
+            overlay.show(in: root, positionSeconds: 5, load: { _ in Self.credits }, people: { _ in
+                asked += 1
+                return asked < 3 ? answers[asked - 1] : answers[last]
+            }, seek: { _ in })
+            await overlay.work?.value
+            XCTAssertEqual(overlay.onScreen?.state, .preparing)
+            let work = try XCTUnwrap(overlay.peopleWork)
+            held = false
+            for _ in 0..<1000 where overlay.peopleWork != nil { await Task.yield() }
+            XCTAssertNil(overlay.peopleWork)
+            if overlay.peopleWork != nil { overlay.dismiss() }
+            await work.value
+            XCTAssertEqual(overlay.onScreen, answers[last])
+            XCTAssertEqual(asked, 3, "asked no more once it is known")
+            overlay.dismiss()
+        }
+        // It ends with the panel too.
+        let overlay = FocusOverlay()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        overlay.rest = { repeat { await Task.yield() } while !Task.isCancelled }
+        overlay.show(in: root, positionSeconds: 5, load: { _ in Self.credits }, people: { _ in answers[0] }, seek: { _ in })
+        await overlay.work?.value
+        let work = try XCTUnwrap(overlay.peopleWork)
+        overlay.dismiss()
+        XCTAssertTrue(work.isCancelled)
+        XCTAssertNil(overlay.peopleWork)
+    }
 }

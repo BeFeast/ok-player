@@ -956,6 +956,35 @@ extension JellyfinLibraryTests {
         XCTAssertEqual(asked, [true, true], "asked again although neither the account nor the power has changed")
     }
 
+    private final class Wire: JellyfinClient {
+        private(set) var log: [String] = []
+        func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void) {
+            log.append(request["action"] as? String ?? "?")
+        }
+        func cancelPendingObservations() {}
+        func allowScenes(_ allowed: Bool) { log.append(allowed ? "on" : "off") }
+        func authorizeQueue(of session: OpaquePointer) {}
+        func share(with server: OpaquePointer) {}
+    }
+
+    /// The very init of the player, with a stand-in for the core and for what this Mac remembers.
+    func testThePlayerTellsTheCoreWhatThisMacRemembersBeforeTheFirstRequest() throws {
+        let defaults = try sceneDefaults()
+        let first = Wire()
+        var library = JellyfinLibrary(connection: first, defaults: defaults)
+        XCTAssertEqual(first.log, ["on"])
+        library.setNamesScenes(false)
+        XCTAssertEqual(first.log, ["on", "off"])
+
+        let next = Wire()
+        library = JellyfinLibrary(connection: next, defaults: defaults)
+        XCTAssertFalse(library.namesScenes)
+        library.server = "https://media.example"
+        library.username = "Viewer"
+        library.connect(password: "fixture")
+        XCTAssertEqual(next.log, ["off", "login"])
+    }
+
     func testTheSceneSwitchBelongsToThisMacAndIsKept() throws {
         let store = JellyfinSceneStore(defaults: try sceneDefaults())
         let first = library([], similar: [:])

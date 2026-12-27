@@ -168,9 +168,18 @@ struct JellyfinHintCache {
     }
 }
 
+/// What the library needs of the core. The tests of the wiring put their own in its place.
+protocol JellyfinClient: AnyObject {
+    func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void)
+    func cancelPendingObservations()
+    func allowScenes(_ allowed: Bool)
+    func authorizeQueue(of session: OpaquePointer)
+    func share(with server: OpaquePointer)
+}
+
 /// One serial queue owns the opaque client. A stream is a single-use local
 /// reference. Neither the server's URL nor its token is passed to the decoder.
-private final class JellyfinConnection {
+private final class JellyfinConnection: JellyfinClient {
     private let queue = DispatchQueue(label: "OKPlayer.Jellyfin", qos: .userInitiated)
     private let handle = okp_jellyfin_new()
     private let lock = NSLock()
@@ -365,10 +374,11 @@ final class JellyfinLibrary {
         namesScenesChanged()
     }
 
-    /// Who is on screen in `source`. Nil while the switch is off: then In Focus has only the cast.
+    /// Who is on screen in `source`. Nil while the switch is off and in a private session, where
+    /// nobody looks: then In Focus has only the cast.
     func onScreen(_ source: MediaSource, at seconds: Double,
                   ask: (String, Double) -> FocusOverlay.OnScreen? = FocusRequest.onScreen) -> FocusOverlay.OnScreen? {
-        namesScenes && source.isJellyfinStream ? ask(source.location, seconds) : nil
+        namesScenes && !privateSession && source.isJellyfinStream ? ask(source.location, seconds) : nil
     }
 
     /// The rest of the library waits while the player or an album plays.
@@ -734,15 +744,17 @@ final class JellyfinLibrary {
         didSet { episodePromptChanged(nextEpisode != nil) }
     }
 
-    convenience init() {
-        let connection = JellyfinConnection()
+    convenience init() { self.init(connection: JellyfinConnection(), defaults: .standard) }
+
+    /// The whole wiring to the core and to what this Mac remembers.
+    convenience init(connection: some JellyfinClient, defaults: UserDefaults) {
         self.init(send: connection.send)
         cancelPendingObservations = connection.cancelPendingObservations
         authorizeQueue = connection.authorizeQueue
         shareClient = connection.share
-        sortStore = JellyfinSortStore(defaults: .standard)
+        sortStore = JellyfinSortStore(defaults: defaults)
         allowScenes = connection.allowScenes
-        useSceneStore(JellyfinSceneStore(defaults: .standard))
+        useSceneStore(JellyfinSceneStore(defaults: defaults))
     }
     init(send: @escaping Send) { transport = send }
 

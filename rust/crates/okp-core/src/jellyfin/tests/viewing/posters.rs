@@ -288,11 +288,25 @@ fn the_scene_switch_holds_for_the_workers_of_a_later_sign_in() {
             .collect();
         (200, json!({"Items":films}).to_string().into_bytes(), "")
     };
+    let library = |n: u128| {
+        json!({"Id":Uuid::from_u128(n),"Name":"Cinema","Type":"CollectionFolder",
+            "CollectionType":"movies"})
+    };
+    let views = json!({"Items":[library(801), library(802)]});
     let (switch, (asked, films)) = (permission.clone(), std::sync::mpsc::channel());
     let (url, calls) = serve_with_hook(
         // A full page, so that the walk goes on to the next one.
-        vec![(200, account(1), ""), page(36), page(0)],
+        vec![
+            (200, account(1), ""),
+            (200, views.to_string().into_bytes(), ""),
+            page(36),
+            page(0),
+        ],
         move |request| {
+            // Whether a title may be shown is not asked any more either.
+            if request.line.contains("/Ancestors") {
+                asked.send(false).unwrap();
+            }
             if request.line.contains("Trickplay") {
                 asked.send(switch.is_given()).unwrap();
                 switch.allow(false);
@@ -300,8 +314,13 @@ fn the_scene_switch_holds_for_the_workers_of_a_later_sign_in() {
         },
     );
     login(&mut client, &url);
-    request(&mut client, config(&dir, false));
-    request(&mut client, json!({"action":"scout","library":true}));
+    // With a private library each title of a page has to be checked.
+    let mut config = config(&dir, false);
+    config["show_adult"] = json!(false);
+    config["private_libraries"] = json!([Uuid::from_u128(802)]);
+    assert!(request(&mut client, config)["error"].is_null());
+    let scout = json!({"action":"scout","library":true});
+    request(&mut client, scout.clone());
     let wait = Duration::from_secs(30);
     assert!(films.recv_timeout(wait).unwrap());
     let Session::Ready(server) = &client.session else {
@@ -313,6 +332,7 @@ fn the_scene_switch_holds_for_the_workers_of_a_later_sign_in() {
         thread::sleep(Duration::from_millis(2));
     }
     permission.allow(true);
+    request(&mut client, scout);
     assert!(films.recv_timeout(wait).unwrap(), "asked while it was off");
     drop(client);
     calls.join().unwrap();

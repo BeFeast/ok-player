@@ -1809,6 +1809,12 @@ every sign-in of the client, does not wait for a request and may overlap one.
 A download stops, and neither the library nor the open film is worked on.
 Files that are there already stay. While it is off a shell does not show the
 reply of `okp_jellyfin_people`, which can still say `preparing` or `offline`.
-`true` lets the work go on, also for a film that is open. On macOS the switch
+`true` lets the work go on, also for a film that is open. The library waits for
+the next `scout` with `library` true, because the shell has not said meanwhile
+that something plays. On macOS the switch
 is «Show who is on screen» in Settings, Integration, Jellyfin. It is on unless
 the viewer turns it off, and is kept per computer, not per account.
+
+The switch does not cover the sheet of the reference film above. Its names are
+part of the app: nothing is downloaded or compared for them, and they are shown
+also while the switch is off.

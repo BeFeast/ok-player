@@ -309,7 +309,11 @@ final class HistoryPageModel {
     /// Set while the session could not read the history file it started with.
     private(set) var readFailure: String?
     /// What the last action could not do.
-    private(set) var notice: String?
+    private(set) var notice: String? {
+        didSet { kept = nil }
+    }
+    /// What Remove Missing has left in the history. No failure, so not a notice. It leaves with the next action.
+    private(set) var kept: String?
     var hasMore: Bool {
         if case .sections = content { return endCap.isEmpty }
         return false
@@ -542,7 +546,11 @@ final class HistoryPageModel {
             let files = sources.filter { $0.kind == .local }.map(\.location)
             // The reply says only whether anything went. The history knows what is left of it.
             let stayed = remembered(files)
-            if changed { onPosterEvict(files.filter { stayed?.contains($0) != true }) }
+            if changed {
+                let staying = Set((stayed ?? []).map { Array($0.utf8) })
+                onPosterEvict(files.filter { !staying.contains(Array($0.utf8)) })
+                kept = Self.keptText(stayed?.count ?? 0)
+            }
             onToast(Self.removalText(of: files.count, stayed: stayed?.count, changed: changed))
         }
         refresh()
@@ -550,24 +558,34 @@ final class HistoryPageModel {
     }
 
     /// Those of `files` that are still in the history. Nil when the session does not say.
-    private func remembered(_ files: [String]) -> Set<String>? {
+    /// Not a set: for Swift two spellings of one accented path are the same text.
+    private func remembered(_ files: [String]) -> [String]? {
         guard case .success(.libraryMarks(false, let marks)) = session.history(.libraryMarks(paths: files)) else { return nil }
-        return Set(marks.map(\.path))
+        return marks.map(\.path)
+    }
+
+    /// What went. It is on screen for a moment only, so what stayed is said on the page.
+    static func removalText(of count: Int, stayed: Int?, changed: Bool) -> String {
+        let one = count == 1
+        switch (changed, stayed) {
+        case (true, 0): return one ? "Missing file removed from history" : "Missing files removed from history"
+        case (true, let stayed?):
+            let removed = max(count - stayed, 1)
+            return removed == 1 ? "Removed 1 file from history" : "Removed \(removed) files from history"
+        case (true, nil): return "Files that are gone were removed from history"
+        case (false, 0): return "Nothing to remove: the \(one ? "file is" : "files are") no longer in history"
+        case (false, count): return "Nothing removed: the \(one ? "file is" : "files are") back"
+        case (false, _): return "Nothing removed from history"
+        }
     }
 
     /// A file stays when the last look has found it, and also when its drive has gone away
     /// meanwhile. The reply does not tell the two apart, so the text does not either.
-    static func removalText(of count: Int, stayed: Int?, changed: Bool) -> String {
-        switch (changed, stayed) {
-        case (true, 0): return "Missing files removed from history"
-        case (true, let stayed?):
-            let removed = max(count - stayed, 1)
-            return "Removed \(removed) \(removed == 1 ? "file" : "files") from history. "
-                + (stayed == 1 ? "1 stayed: it may not be gone" : "\(stayed) stayed: they may not be gone")
-        case (true, nil): return "Files that are gone were removed from history"
-        case (false, 0): return "Nothing to remove: the files are no longer in history"
-        case (false, count): return "Nothing removed: the files are back"
-        case (false, _): return "Nothing removed from history"
+    static func keptText(_ count: Int) -> String? {
+        switch count {
+        case 0: nil
+        case 1: "1 file was kept: it may still exist"
+        default: "\(count) files were kept: they may still exist"
         }
     }
 
