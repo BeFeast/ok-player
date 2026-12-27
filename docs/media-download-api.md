@@ -111,6 +111,31 @@ must not commit it to the `ReplayCache`, so the result is never
 evictable. An existing cached MP4 retains `.mp4`; changing only its filename to
 `.mkv` is not a valid save.
 
+## A Save during the cache's own download
+
+A Save of the video the replay cache is downloading joins that download (#812).
+`SessionReplayCache::share_download(original_url, format_selector)` gives a
+`SharedReplayDownload` when both the address and the selector are the same, and
+`SessionSaveVideo::prepare_sharing` takes it. The native chooser opens at once and
+suggests `.mkv`, as for every video that is not cached yet.
+
+- The cache owns the download and drains its events. It passes progress and the
+  outcome on, a finished file as a pinned entry.
+- A Save that is cancelled or dismissed gives up its place; the cache goes on.
+- A cache that is turned off, cancelled or made private hands the download over with
+  its staging directory. The Save alone ends it then, and the file never enters the
+  cache.
+- While a Save waits, the download does not make way for playback.
+- A failure of a rule that binds only the cache, such as its size limit, makes the
+  Save start a download of its own.
+- The cache keeps the container of the page. The Save makes the `.mkv` of it with
+  ffmpeg, without encoding, in its own folder beside the destination. If that fails,
+  the chooser opens again with the real suffix.
+
+A Save that begins in a private session never joins. A download the cache has set
+aside for playback is not running and is not joined either, and the cache does not
+join a download a Save started.
+
 ## GTK caller integration
 
 `PlayerState.replay_cache` is the shared `ReplayCacheRuntime`. Call

@@ -65,6 +65,8 @@ pub(crate) const VIDEO_ID_MISMATCH_MESSAGE: &str =
     "yt-dlp returned metadata for a different video.";
 pub(crate) const INCOMPLETE_MEDIA_MESSAGE: &str =
     "yt-dlp produced an incomplete or invalid media file.";
+/// The download ended well and left no file, as `yt-dlp` does with one over `--max-filesize`.
+const NO_MEDIA_MESSAGE: &str = "yt-dlp did not produce one safe completed media file.";
 /// The format a request without its own selector downloads, and probes.
 const DEFAULT_FORMAT: &str = "bestvideo+bestaudio/best";
 /// Same per-request network bound as the playback resolver.
@@ -78,6 +80,20 @@ pub(crate) fn is_non_transient_failure(message: &str) -> bool {
         || message == DRM_UNSUPPORTED_MESSAGE
         || message == VIDEO_ID_MISMATCH_MESSAGE
         || message == INCOMPLETE_MEDIA_MESSAGE
+}
+
+/// Whether a rule that binds only a replay-cache download may have caused this failure: its
+/// size limit, or its stricter checks of the page and of the file. A Save of the same video
+/// may still succeed.
+pub(crate) fn is_replay_only_failure(message: &str) -> bool {
+    matches!(
+        message,
+        REPLAY_LIMIT_MESSAGE
+            | NO_MEDIA_MESSAGE
+            | PRIVATE_UNAVAILABLE_MESSAGE
+            | VIDEO_ID_MISMATCH_MESSAGE
+            | INCOMPLETE_MEDIA_MESSAGE
+    )
 }
 
 #[derive(Default)]
@@ -951,7 +967,7 @@ fn run_yt_dlp_download_inner(
                 okp_core::open_trace::mark("replay download failed");
             }
             return Err(MediaDownloadOutcome::Failed {
-                message: "yt-dlp did not produce one safe completed media file.".to_owned(),
+                message: NO_MEDIA_MESSAGE.to_owned(),
             });
         }
     };

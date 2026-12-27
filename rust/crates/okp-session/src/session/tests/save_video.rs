@@ -1197,3 +1197,63 @@ fn replay_cache_disabled_skips_cache_export_but_still_records_saved_mapping() {
     let index = SavedVideoIndex::load(&index_raw).unwrap();
     assert_eq!(index.saved_path(url), Some(dest.as_path()));
 }
+
+/// #812: the session offers its own running cache download to a Save, but not to one that
+/// begins in a private session.
+#[cfg(unix)]
+#[test]
+fn a_save_joins_the_running_replay_download_of_its_video() {
+    let temp = unique_temp_dir("okp-save-video-share");
+    let root = temp.path();
+    let payload_path = root.join("source.mkv");
+    fs::write(&payload_path, b"payload").unwrap();
+    let fake_yt_dlp = write_fake_yt_dlp(root, &payload_path, &root.join("gate"));
+    let (session, _engine) = session_with_profile(root);
+    let _ = session.dispatch(&Command::ConfigureUrlResolver {
+        mode: UrlResolverMode::Executable,
+        executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
+        timeout_ms: Some(UNHURRIED_RESOLVE_MS),
+    });
+    let url = "https://www.youtube.com/watch?v=oksave1";
+    let selector = {
+        let mut state = lock(&session.shared.state);
+        let selector = state.url_resolver.select_format_for(url);
+        state
+            .replay_cache
+            .begin_test_download(url, Some(&selector), None);
+        selector
+    };
+    let joinable = || {
+        lock(&session.shared.state)
+            .replay_cache
+            .share_download(url, Some(&selector))
+            .is_some()
+    };
+    assert!(joinable());
+
+    let DispatchResult::SaveVideo {
+        result:
+            SaveVideoActionResult::Prepared {
+                job_id,
+                required_extension,
+                ..
+            },
+    } = session.dispatch(&Command::SaveVideo {
+        action: SaveVideoAction::Prepare {
+            source_url: Some(url.to_owned()),
+            title: None,
+        },
+    })
+    else {
+        panic!("the save was refused");
+    };
+    assert_eq!(required_extension, "mkv");
+    assert!(!joinable(), "the save has the place");
+    let _ = session.dispatch(&Command::SaveVideo {
+        action: SaveVideoAction::DismissPicker {
+            job_id,
+            error: None,
+        },
+    });
+    assert!(joinable(), "a dismissed chooser gives it up");
+}

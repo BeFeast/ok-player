@@ -245,6 +245,34 @@ pub fn remux_args(
     args
 }
 
+/// The arguments that put every stream of `source` a Matroska file can hold into `output`,
+/// the way `yt-dlp --remux-video mkv` does. The source is found by its content: a page can
+/// give any container.
+#[must_use]
+pub fn matroska_args(source: &Path, output: &Path) -> Vec<OsString> {
+    let mut args = common_args();
+    args.extend(words(&["-v", "error", "-xerror", "-y"]));
+    args.extend(words(&["-protocol_whitelist", "file", "-i"]));
+    args.push(file_url(source));
+    args.extend(words(&[
+        "-map",
+        "0",
+        "-dn",
+        "-ignore_unknown",
+        "-c",
+        "copy",
+        "-strict",
+        "experimental",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-f",
+        "matroska",
+    ]));
+    args.push(file_url(output));
+    args
+}
+
 fn common_args() -> Vec<OsString> {
     words(&["-nostdin", "-hide_banner"])
 }

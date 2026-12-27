@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use okp_core::media_download::{
     DownloadContainer, DownloadJobId, DownloadPurpose, DownloadTarget, MediaDownloadEvent,
-    MediaDownloadOutcome, MediaDownloadRequest,
+    MediaDownloadOutcome, MediaDownloadProgress, MediaDownloadRequest,
 };
 use okp_core::replay_cache::{
     AcquiredReplay, PinnedReplayCandidate, ReplayCache, ReplayCachePin, ReplayIntegrityVerdict,
@@ -38,6 +38,7 @@ use okp_core::screenshot::toast_display_path;
 use serde::{Deserialize, Serialize};
 
 use crate::media_download::{MediaDownloadJob, Notify};
+use crate::replay_share::{SharedOutcome, SharedReplayDownload, SharedSource};
 
 mod chapters;
 
@@ -201,9 +202,41 @@ impl Drop for RegisteredDownloadStaging {
 }
 
 enum SaveSourceGuard {
-    ReplayCache { _pin: ReplayCachePin },
+    ReplayCache {
+        _pin: ReplayCachePin,
+    },
     PinnedReplay(Box<PinnedReplayCandidate>),
-    DownloadStaging { _staging: RegisteredDownloadStaging },
+    DownloadStaging {
+        staging: RegisteredDownloadStaging,
+        /// Where the bytes are when the download was shared with the replay cache. The
+        /// staging folder then only takes the Matroska file made of them.
+        shared: Option<SharedSource>,
+    },
+}
+
+impl SaveSourceGuard {
+    /// The cache entry `source` belongs to, which is checked before it is exported.
+    fn pinned_source(&self, source: &Path) -> Option<&PinnedReplayCandidate> {
+        match self {
+            Self::PinnedReplay(candidate)
+            | Self::DownloadStaging {
+                shared: Some(SharedSource::Pinned(candidate)),
+                ..
+            } => Some(&**candidate).filter(|candidate| candidate.path == source),
+            _ => None,
+        }
+    }
+
+    /// Where the Matroska file goes that is made of a shared download.
+    fn matroska_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::DownloadStaging {
+                staging,
+                shared: Some(_),
+            } => Some(staging.staging_path.join("media.mkv")),
+            _ => None,
+        }
+    }
 }
 
 struct PreparedJob {
@@ -211,6 +244,36 @@ struct PreparedJob {
     snapshot: Box<SaveVideoSnapshot>,
     source_guard: Option<Arc<SaveSourceGuard>>,
     from_cache: bool,
+    /// The place in a running replay-cache download, held while the viewer chooses where
+    /// to save.
+    share: Option<SharedReplayDownload>,
+}
+
+/// Where the bytes of a save come from.
+enum SaveDownload {
+    Own(MediaDownloadJob),
+    /// The replay cache was downloading the same video already.
+    Shared(SharedReplayDownload),
+}
+
+impl SaveDownload {
+    fn cancel(&self) -> bool {
+        match self {
+            Self::Own(job) => job.cancel(),
+            Self::Shared(share) => {
+                share.cancel();
+                false
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::Own(job) => job.shutdown(),
+            // Dropping it leaves.
+            Self::Shared(_) => {}
+        }
+    }
 }
 
 struct ActiveDownloadJob {
@@ -218,7 +281,9 @@ struct ActiveDownloadJob {
     snapshot: Box<SaveVideoSnapshot>,
     source_guard: Option<Arc<SaveSourceGuard>>,
     target: PathBuf,
-    download: MediaDownloadJob,
+    download: SaveDownload,
+    /// For a download of its own, when the shared one turns out not to serve a save.
+    yt_dlp: PathBuf,
     phase: SaveVideoPhase,
     stage_label: String,
     progress_fraction: Option<f64>,
@@ -233,12 +298,16 @@ enum CopyOutcome {
     ExportError(SaveExportError),
     CorruptSource(String),
     TransientIo(String),
+    /// The shared download could not be turned into the promised Matroska file.
+    KeepsItsContainer,
 }
 
 enum CopyEvent {
     Progress(SaveExportProgress),
     /// Something else than the plain copy goes on, and so many bytes are written.
     Stage(SaveProgressStage, u64),
+    /// The shared download is a Matroska file here now.
+    Matroska(PathBuf),
     Terminal(CopyOutcome),
 }
 
@@ -358,10 +427,31 @@ impl SessionSaveVideo {
         self.prepare_with_pinned(input, None)
     }
 
+    /// [`Self::prepare`] with a place in the download the replay cache is running for the
+    /// same video, if it is
+    /// ([`crate::replay_cache::SessionReplayCache::share_download`]). The save waits for
+    /// that download instead of starting another. A save in a private session does not.
+    pub fn prepare_sharing(
+        &mut self,
+        input: PrepareInput,
+        share: Option<SharedReplayDownload>,
+    ) -> SaveVideoActionResult {
+        self.prepare_from(input, None, share)
+    }
+
     pub fn prepare_with_pinned(
         &mut self,
         input: PrepareInput,
         pinned_replay: Option<PinnedReplayCandidate>,
+    ) -> SaveVideoActionResult {
+        self.prepare_from(input, pinned_replay, None)
+    }
+
+    pub(crate) fn prepare_from(
+        &mut self,
+        input: PrepareInput,
+        pinned_replay: Option<PinnedReplayCandidate>,
+        share: Option<SharedReplayDownload>,
     ) -> SaveVideoActionResult {
         if self.closing || !matches!(self.state, SaveJobState::Idle) {
             return SaveVideoActionResult::Unavailable {
@@ -440,12 +530,14 @@ impl SessionSaveVideo {
         let suggested_filename = snapshot.suggested_filename();
         let required_extension = snapshot.media.required_extension().to_ascii_lowercase();
         let job_id = self.allocate_job_id();
+        let share = share.filter(|_| !from_cache && !input.private_at_start);
 
         self.state = SaveJobState::AwaitingDestination(PreparedJob {
             job_id,
             snapshot,
             source_guard,
             from_cache,
+            share,
         });
 
         SaveVideoActionResult::Prepared {
@@ -672,6 +764,10 @@ impl SessionSaveVideo {
             SaveJobState::Downloading(active) => {
                 active.cancel_requested = true;
                 let changed = active.download.cancel();
+                if matches!(active.download, SaveDownload::Shared(_)) {
+                    // No worker of this save reports the end; the next poll does.
+                    (self.notify)();
+                }
                 if changed || active.phase != SaveVideoPhase::Canceling {
                     active.phase = SaveVideoPhase::Canceling;
                     active.stage_label = SaveProgressStage::Canceling.label();
@@ -706,7 +802,9 @@ impl SessionSaveVideo {
                 Vec::new()
             }
             SaveJobState::Downloading(mut active) => {
-                let drained = active.download.drain_events();
+                let Some(drained) = active.drain_download() else {
+                    return vec![self.download_alone(active)];
+                };
                 let mut out = Vec::new();
                 let mut terminal = None;
                 let mut progress_dirty = false;
@@ -791,11 +889,16 @@ impl SessionSaveVideo {
                             snapshot,
                             source_guard: active.source_guard.take(),
                             from_cache: false,
+                            share: None,
                         };
                         let chosen_extension =
                             active.target.extension().and_then(|ext| ext.to_str());
-                        if !chosen_extension
-                            .is_some_and(|chosen| chosen.eq_ignore_ascii_case(&media.extension))
+                        // The cache keeps the container of the page. The copy worker makes
+                        // the Matroska file the viewer was promised.
+                        let shared = matches!(active.download, SaveDownload::Shared(_));
+                        if !shared
+                            && !chosen_extension
+                                .is_some_and(|chosen| chosen.eq_ignore_ascii_case(&media.extension))
                         {
                             let suggested_filename = prepared.snapshot.suggested_filename();
                             let required_extension = media.extension.to_ascii_lowercase();
@@ -892,6 +995,12 @@ impl SessionSaveVideo {
                                     progress_dirty = true;
                                 }
                             }
+                        }
+                        CopyEvent::Matroska(source) => {
+                            active.snapshot.media = SaveMediaPlan::ReadyCache {
+                                source,
+                                extension: "mkv".to_owned(),
+                            };
                         }
                         CopyEvent::Stage(stage, bytes) => {
                             active.copied_bytes = bytes;
@@ -991,6 +1100,7 @@ impl SessionSaveVideo {
                                 snapshot: active.snapshot,
                                 source_guard: active.source_guard.take(),
                                 from_cache: active.from_cache,
+                                share: None,
                             };
                             let suggested_filename = prepared.snapshot.suggested_filename();
                             let required_extension = prepared
@@ -1002,6 +1112,30 @@ impl SessionSaveVideo {
                             out.push(SaveVideoEvent::ChooseAgain {
                                 job_id,
                                 message: message.to_owned(),
+                                suggested_filename,
+                                required_extension,
+                            });
+                        }
+                        CopyOutcome::KeepsItsContainer => {
+                            let prepared = PreparedJob {
+                                job_id,
+                                snapshot: active.snapshot,
+                                source_guard: active.source_guard.take(),
+                                from_cache: active.from_cache,
+                                share: None,
+                            };
+                            let suggested_filename = prepared.snapshot.suggested_filename();
+                            let required_extension = prepared
+                                .snapshot
+                                .media
+                                .required_extension()
+                                .to_ascii_lowercase();
+                            self.state = SaveJobState::AwaitingDestination(prepared);
+                            out.push(SaveVideoEvent::ChooseAgain {
+                                job_id,
+                                message: format!(
+                                    "The completed video is .{required_extension}; choose a matching name"
+                                ),
                                 suggested_filename,
                                 required_extension,
                             });
@@ -1209,7 +1343,7 @@ impl SessionSaveVideo {
 
     fn start_download(
         &mut self,
-        prepared: PreparedJob,
+        mut prepared: PreparedJob,
         target: PathBuf,
         parent_directory: PathBuf,
         yt_dlp_executable: Option<PathBuf>,
@@ -1238,7 +1372,68 @@ impl SessionSaveVideo {
             staging_path,
             journal: download_journal,
         };
-        let download_target = DownloadTarget::new(&staging_guard.staging_path, "media")
+        let job_id = prepared.job_id;
+        let download = match prepared.share.take() {
+            Some(share) => SaveDownload::Shared(share),
+            None => SaveDownload::Own(self.own_download(
+                &prepared,
+                &staging_guard.staging_path,
+                executable.clone(),
+            )?),
+        };
+
+        let stage_label = SaveProgressStage::Downloading { percent: None }.label();
+        let active = ActiveDownloadJob {
+            job_id,
+            snapshot: prepared.snapshot,
+            source_guard: Some(Arc::new(SaveSourceGuard::DownloadStaging {
+                staging: staging_guard,
+                shared: None,
+            })),
+            target,
+            download,
+            yt_dlp: executable,
+            phase: SaveVideoPhase::Downloading,
+            stage_label,
+            progress_fraction: None,
+            percent: None,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            cancel_requested: false,
+        };
+        let initial = active.progress_event();
+        self.state = SaveJobState::Downloading(active);
+        Ok(initial)
+    }
+
+    /// The shared download ended by a rule of the cache that does not bind a save: start
+    /// one for this save alone, to the same destination.
+    fn download_alone(&mut self, active: ActiveDownloadJob) -> SaveVideoEvent {
+        let job_id = active.job_id;
+        let prepared = PreparedJob {
+            job_id,
+            snapshot: active.snapshot,
+            source_guard: None,
+            from_cache: false,
+            share: None,
+        };
+        drop(active.source_guard);
+        let parent = active
+            .target
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        self.start_download(prepared, active.target, parent, Some(active.yt_dlp))
+            .unwrap_or_else(|message| SaveVideoEvent::Failed { job_id, message })
+    }
+
+    fn own_download(
+        &self,
+        prepared: &PreparedJob,
+        staging: &Path,
+        executable: PathBuf,
+    ) -> Result<MediaDownloadJob, String> {
+        let download_target = DownloadTarget::new(staging, "media")
             .map_err(|error| format!("Could not prepare the video download: {error}"))?;
         let mut request = MediaDownloadRequest::public_vod(
             prepared.snapshot.original_url.clone(),
@@ -1251,36 +1446,14 @@ impl SessionSaveVideo {
         request.format_selector = prepared.snapshot.format_selector.clone();
         request.ffmpeg_location = self.ffmpeg.clone();
 
-        let job_id = prepared.job_id;
-        let download = MediaDownloadJob::start_with_js_runtime(
-            DownloadJobId(job_id),
+        MediaDownloadJob::start_with_js_runtime(
+            DownloadJobId(prepared.job_id),
             request,
             executable,
             self.js_runtime.clone(),
             Arc::clone(&self.notify),
         )
-        .map_err(|error| format!("Could not start the video download worker: {error}"))?;
-
-        let stage_label = SaveProgressStage::Downloading { percent: None }.label();
-        let active = ActiveDownloadJob {
-            job_id,
-            snapshot: prepared.snapshot,
-            source_guard: Some(Arc::new(SaveSourceGuard::DownloadStaging {
-                _staging: staging_guard,
-            })),
-            target,
-            download,
-            phase: SaveVideoPhase::Downloading,
-            stage_label,
-            progress_fraction: None,
-            percent: None,
-            downloaded_bytes: 0,
-            total_bytes: None,
-            cancel_requested: false,
-        };
-        let initial = active.progress_event();
-        self.state = SaveJobState::Downloading(active);
-        Ok(initial)
+        .map_err(|error| format!("Could not start the video download worker: {error}"))
     }
 
     fn start_copy(
@@ -1310,8 +1483,12 @@ impl SessionSaveVideo {
         let worker = match thread::Builder::new()
             .name(format!("okp-save-video-copy-{job_id}"))
             .spawn(move || {
-                let _source_guard = source_guard;
-                if let Some(SaveSourceGuard::PinnedReplay(candidate)) = _source_guard.as_deref() {
+                let mut request = request;
+                let source_guard = source_guard;
+                if let Some(candidate) = source_guard
+                    .as_deref()
+                    .and_then(|guard| guard.pinned_source(&request.source))
+                {
                     match verify_pinned_candidate(candidate, &worker_verify_cancel) {
                         ReplayIntegrityVerdict::Verified => {
                             if let Some(cache) = replay_cache.as_ref()
@@ -1364,6 +1541,42 @@ impl SessionSaveVideo {
                             return;
                         }
                     }
+                }
+                let has_extension = |path: &Path, wanted: &str| {
+                    path.extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case(wanted))
+                };
+                if has_extension(&request.target, "mkv")
+                    && !has_extension(&request.source, "mkv")
+                    && let Some(matroska) = source_guard
+                        .as_deref()
+                        .and_then(SaveSourceGuard::matroska_path)
+                {
+                    let _ = sender.send(CopyEvent::Stage(SaveProgressStage::Finalizing, 0));
+                    notify();
+                    let made = ChapterSave {
+                        request: &request,
+                        title: &title,
+                        ffmpeg: ffmpeg.clone(),
+                        pages,
+                        cancellation: &worker_cancellation,
+                        journal: copy_journal.as_ref(),
+                        silence_limit: SILENCE_LIMIT,
+                    }
+                    .make_matroska(&matroska);
+                    if let Err(unsaved) = made {
+                        let outcome = match unsaved {
+                            Unsaved::Cancelled => {
+                                CopyOutcome::ExportError(SaveExportError::Cancelled)
+                            }
+                            _ => CopyOutcome::KeepsItsContainer,
+                        };
+                        let _ = sender.send(CopyEvent::Terminal(outcome));
+                        notify();
+                        return;
+                    }
+                    let _ = sender.send(CopyEvent::Matroska(matroska.clone()));
+                    request.source = matroska;
                 }
                 let with_chapters = ChapterSave {
                     request: &request,
@@ -1457,6 +1670,44 @@ fn download_folder(destination: &Path, temporary: PathBuf) -> PathBuf {
 }
 
 impl ActiveDownloadJob {
+    /// What the download reported since the last call, under this job's own id. `None`
+    /// when the shared download does not serve a save and it needs one of its own.
+    fn drain_download(&mut self) -> Option<Vec<MediaDownloadEvent>> {
+        let share = match &self.download {
+            SaveDownload::Own(job) => return Some(job.drain_events()),
+            SaveDownload::Shared(share) => share,
+        };
+        let job_id = DownloadJobId(self.job_id);
+        let (progress, outcome) = share.poll();
+        let mut events = Vec::new();
+        if let Some(progress) = progress {
+            events.push(MediaDownloadEvent::Progress(MediaDownloadProgress {
+                job_id,
+                ..progress
+            }));
+        }
+        let outcome = match outcome {
+            None => return Some(events),
+            Some(SharedOutcome::Completed { media, source }) => {
+                if let Some(SaveSourceGuard::DownloadStaging { shared, .. }) =
+                    self.source_guard.as_mut().and_then(Arc::get_mut)
+                {
+                    *shared = Some(source);
+                }
+                MediaDownloadOutcome::Completed(media)
+            }
+            Some(SharedOutcome::Cancelled) => MediaDownloadOutcome::Cancelled,
+            Some(SharedOutcome::Rejected(reason)) => MediaDownloadOutcome::Rejected(reason),
+            Some(SharedOutcome::Failed { message }) => MediaDownloadOutcome::Failed { message },
+            Some(SharedOutcome::CacheOnly) if self.cancel_requested => {
+                MediaDownloadOutcome::Cancelled
+            }
+            Some(SharedOutcome::CacheOnly) => return None,
+        };
+        events.push(MediaDownloadEvent::Terminal { job_id, outcome });
+        Some(events)
+    }
+
     fn progress_event(&self) -> SaveVideoEvent {
         SaveVideoEvent::Progress {
             job_id: self.job_id,
@@ -1983,6 +2234,7 @@ mod tests {
             }),
             source_guard: Some(Arc::new(SaveSourceGuard::PinnedReplay(Box::new(pinned)))),
             from_cache: true,
+            share: None,
         };
         save.start_copy(prepared, request)
             .map_err(|(message, _)| message)

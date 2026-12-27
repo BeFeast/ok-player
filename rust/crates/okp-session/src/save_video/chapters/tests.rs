@@ -230,6 +230,7 @@ impl Bench {
             }),
             source_guard: None,
             from_cache: true,
+            share: None,
         };
         let request = SaveExportRequest::new(&self.url, &self.source, &self.target);
         let started = self.save.start_copy(prepared, request);

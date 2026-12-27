@@ -18,7 +18,8 @@ use okp_core::save_export::{
     SaveProgressStage, SaveStagingJournal, SavedVideo, StagedExport,
 };
 use okp_core::save_remux::{
-    MediaOutline, RemuxContainer, RemuxFiles, outline_args, page_ffmetadata, remux_args,
+    MediaOutline, RemuxContainer, RemuxFiles, matroska_args, outline_args, page_ffmetadata,
+    remux_args,
 };
 
 use super::{RegisteredDownloadStaging, download_folder};
@@ -178,6 +179,32 @@ impl ChapterSave<'_> {
         }
         drop(folder);
         Ok(staged.publish(self.cancellation)?)
+    }
+
+    /// Put the streams of the source into the Matroska file `output`, as `yt-dlp` does for a
+    /// save that downloads by itself.
+    pub(super) fn make_matroska(&self, output: &Path) -> Result<(), Unsaved> {
+        let ffmpeg = self
+            .ffmpeg
+            .clone()
+            .or_else(|| clip_export::discover_ffmpeg(&ClipExporterConfig::default()))
+            .ok_or(Unsaved::CopyInstead)?;
+        let args = matroska_args(&self.request.source, output);
+        let mut heard = String::new();
+        let (status, _) = self.run_tool(&ffmpeg, &args, self.silence_limit, |line| {
+            // A hanging ffmpeg repeats the same time.
+            let further = line.starts_with("out_time=") && line != heard;
+            if further {
+                heard = line.to_owned();
+            }
+            further
+        })?;
+        let written = fs::metadata(output).is_ok_and(|file| file.len() > 0);
+        if status.success() && written {
+            return Ok(());
+        }
+        eprintln!("Save video: ffmpeg could not make a Matroska file ({status})");
+        Err(Unsaved::CopyInstead)
     }
 
     /// What ffmpeg says about `file`, which it knows by its content and not only by its name.

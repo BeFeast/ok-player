@@ -125,6 +125,25 @@ fn prepare_input(
     }
 }
 
+/// Prepare saving `original_url`: from a finished cache copy, from the download the cache is
+/// running for the same video, or by a download of its own.
+fn prepare_save(
+    player: &mut PlayerState,
+    original_url: String,
+    requested_title: Option<String>,
+) -> SaveVideoActionResult {
+    let input = prepare_input(player, original_url, requested_title);
+    let share = if input.private_at_start || input.acquired_replay.is_some() {
+        None
+    } else {
+        player
+            .replay_cache
+            .session_cache()
+            .share_download(&input.original_url, input.format_selector.as_deref())
+    };
+    player.save_video.save.prepare_sharing(input, share)
+}
+
 /// Save video (the More menu row, or a History row with its title).
 pub(crate) fn start_save_video(
     parent: &gtk::ApplicationWindow,
@@ -135,8 +154,7 @@ pub(crate) fn start_save_video(
 ) {
     let result = {
         let mut player = state.borrow_mut();
-        let input = prepare_input(&mut player, original_url, requested_title);
-        player.save_video.save.prepare(input)
+        prepare_save(&mut player, original_url, requested_title)
     };
     log_save_timing("prepare");
     report_save_result("prepare", &result);
@@ -631,6 +649,51 @@ mod tests {
     use okp_core::save_export::{
         SaveExportCancellation, SaveExportError, SaveExportRequest, export_saved_video,
     };
+
+    /// #812: a save of the video the cache is downloading joins that download.
+    #[test]
+    fn a_save_joins_the_running_cache_download() {
+        let root = tempfile::tempdir().unwrap();
+        let tool = root.path().join("yt-dlp");
+        okp_test_fixtures::write_executable(&tool, "#!/bin/sh\nexec sleep 600\n");
+        let url = "https://example.com/shared-save";
+        let mut player = PlayerState {
+            replay_cache: ReplayCacheRuntime::new(root.path().join("cache"), Some(tool.clone())),
+            ..PlayerState::default()
+        };
+        player.save_video = SaveVideoSession::with_data_dir(None);
+        player
+            .url_resolver
+            .configure(
+                okp_core::url_resolver::UrlResolverMode::Executable,
+                Some(tool.to_string_lossy().into_owned()),
+                None,
+            )
+            .unwrap();
+        let selector = configured_url_load_options(&player.settings, url)
+            .ytdl_format()
+            .map(str::to_owned);
+        let cache = player.replay_cache.session_cache();
+        cache.offer_stream(url.to_owned(), 1, selector.clone());
+        cache.poll(1, Some(url), Some(30.0), true, false);
+        assert!(cache.is_downloading());
+
+        let SaveVideoActionResult::Prepared { job_id, .. } =
+            prepare_save(&mut player, url.to_owned(), None)
+        else {
+            panic!("the save was refused");
+        };
+        let joinable = |player: &mut PlayerState| {
+            player
+                .replay_cache
+                .session_cache()
+                .share_download(url, selector.as_deref())
+                .is_some()
+        };
+        assert!(!joinable(&mut player), "the save has the place");
+        player.save_video.save.dismiss_picker(job_id, None);
+        assert!(joinable(&mut player), "a dismissed chooser gives it up");
+    }
 
     #[test]
     fn native_picker_distinguishes_local_selection_cancel_and_failure() {
