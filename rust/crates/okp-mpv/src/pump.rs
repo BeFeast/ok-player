@@ -164,6 +164,53 @@ impl RecomputeFlags {
     }
 }
 
+// Nonzero userdata reserved for scaling property writes on this client.
+const SCALING_WRITE: u64 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScalingRequest {
+    load: u64,
+    light: bool,
+}
+
+struct ScalingBatch {
+    request: ScalingRequest,
+    waiting: usize,
+    failed: bool,
+}
+
+struct ScalingState {
+    load: u64,
+    // A partial write leaves neither preset confirmed.
+    applied: Option<bool>,
+    report_applied: bool,
+    pending: Option<ScalingBatch>,
+    failed: Option<ScalingRequest>,
+}
+
+impl ScalingState {
+    fn new() -> Self {
+        Self {
+            load: 0,
+            applied: Some(false),
+            report_applied: false,
+            pending: None,
+            failed: None,
+        }
+    }
+
+    fn finish_batch(&mut self, batch: ScalingBatch) {
+        if batch.failed {
+            self.applied = None;
+            self.failed = Some(batch.request);
+        } else {
+            self.applied = Some(batch.request.light);
+            self.report_applied = true;
+            self.failed = None;
+        }
+    }
+}
+
 /// State shared between the shell (main thread), the mpv wakeup callback (a
 /// foreign mpv thread), and the pump thread. `RawReader` is a bare handle
 /// pointer, so the whole struct is only `Send`/`Sync` by our own guarantee that
@@ -172,6 +219,7 @@ struct PumpShared {
     presentation_log: bool,
     reader: RawReader,
     snapshot: Mutex<Snapshot>,
+    scaling: Mutex<ScalingState>,
     events: Mutex<Vec<EntryEvent>>,
     wayland_presentation_feedback: Mutex<Vec<WaylandPresentationFeedback>>,
     diagnostic_messages: Mutex<VecDeque<String>>,
@@ -245,6 +293,7 @@ impl EventPump {
             presentation_log: std::env::var_os("OKP_PRESENT_LOG").is_some(),
             reader: RawReader::new(handle),
             snapshot: Mutex::new(Snapshot::default()),
+            scaling: Mutex::new(ScalingState::new()),
             events: Mutex::new(Vec::new()),
             wayland_presentation_feedback: Mutex::new(Vec::new()),
             diagnostic_messages: Mutex::new(VecDeque::new()),
@@ -373,6 +422,62 @@ impl EventPump {
 
     pub(crate) fn audio_metadata(&self) -> Option<AudioMetadata> {
         lock(&self.shared.snapshot).audio_metadata.clone()
+    }
+
+    pub(crate) fn video_load(&self) -> (Option<VideoDimensions>, Option<f64>) {
+        let snapshot = lock(&self.shared.snapshot);
+        (snapshot.video_dimensions, snapshot.playback.container_fps)
+    }
+
+    pub(crate) fn set_light_scaling(&self, light: bool, usual: &[(&str, String)]) -> bool {
+        let mut scaling = lock(&self.shared.scaling);
+        let report_applied = std::mem::take(&mut scaling.report_applied);
+        if scaling.applied == Some(light) {
+            return report_applied;
+        }
+
+        let request = ScalingRequest {
+            load: scaling.load,
+            light,
+        };
+        // Wait out the whole batch before replacing any of its writes. Retry a
+        // failed target on the next file without creating a wakeup/retry loop.
+        if scaling.pending.is_some() || scaling.failed == Some(request) {
+            return false;
+        }
+
+        let mut batch = ScalingBatch {
+            request,
+            waiting: 0,
+            failed: false,
+        };
+        for (name, usual) in usual {
+            let value = if light {
+                okp_core::render_load::LIGHT_SCALING
+                    .iter()
+                    .find(|(option, _)| option == name)
+                    .map_or(usual.as_str(), |(_, value)| *value)
+            } else {
+                usual
+            };
+            match self.shared.reader.set_string_property_async(
+                &format!("options/{name}"),
+                value,
+                SCALING_WRITE,
+            ) {
+                Ok(()) => batch.waiting += 1,
+                Err(error) => {
+                    batch.failed = true;
+                    eprintln!("[okp-mpv] could not submit {name}={value}: {error}");
+                }
+            }
+        }
+        if batch.waiting > 0 {
+            scaling.pending = Some(batch);
+        } else {
+            scaling.finish_batch(batch);
+        }
+        false
     }
 
     pub(crate) fn video_dimensions(&self) -> Option<VideoDimensions> {
@@ -701,6 +806,7 @@ fn drain_events(
                 }
             }
             ffi::MPV_EVENT_START_FILE => {
+                lock(&shared.scaling).load += 1;
                 lifecycle.loaded = None;
                 lifecycle.renderer.left_on_screen = lifecycle.renderer.now;
                 lock(&shared.snapshot).media_info_entry = None;
@@ -883,6 +989,23 @@ fn drain_events(
                             lock(&shared.snapshot).audio_output.channels = channels;
                         }
                         _ => {}
+                    }
+                }
+            }
+            ffi::MPV_EVENT_SET_PROPERTY_REPLY if event.reply_userdata == SCALING_WRITE => {
+                let mut scaling = lock(&shared.scaling);
+                if let Some(batch) = &mut scaling.pending {
+                    if event.error < 0 {
+                        batch.failed = true;
+                        eprintln!(
+                            "[okp-mpv] scaling property write failed with code {}",
+                            event.error
+                        );
+                    }
+                    batch.waiting -= 1;
+                    if batch.waiting == 0 {
+                        let batch = scaling.pending.take().unwrap();
+                        scaling.finish_batch(batch);
                     }
                 }
             }

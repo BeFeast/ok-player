@@ -473,6 +473,27 @@ impl RawReader {
         })
     }
 
+    pub(crate) fn set_string_property_async(
+        &self,
+        name: &str,
+        value: &str,
+        request_id: u64,
+    ) -> Result<(), MpvError> {
+        let name = CString::new(name)?;
+        let value = CString::new(value)?;
+        // MPV_FORMAT_STRING passes char**; libmpv copies the string on submission.
+        let mut value_ptr = value.as_ptr();
+        check(unsafe {
+            ffi::mpv_set_property_async(
+                self.handle.as_ptr(),
+                request_id,
+                name.as_ptr(),
+                ffi::MPV_FORMAT_STRING,
+                ptr::from_mut(&mut value_ptr).cast(),
+            )
+        })
+    }
+
     /// The path/URL mpv reports for the current entry — the file path for local media
     /// or the URL string for a stream. Read by the pump at `EndFile` time so the
     /// shell can match the ended source against the current one and drop a stale
@@ -1436,7 +1457,6 @@ pub struct Mpv {
     /// video. Empty when the viewer's mpv.conf decides about scaling.
     usual_scaling: Vec<(&'static str, String)>,
     viewer_chose_scaling: bool,
-    light_scaling: AtomicBool,
     discover_subtitles: bool,
     discover_audio: bool,
     native_subtitle_autoload: String,
@@ -1613,7 +1633,6 @@ impl Mpv {
             default_video_aspect: "no".to_owned(),
             usual_scaling: Vec::new(),
             viewer_chose_scaling: false,
-            light_scaling: AtomicBool::new(false),
             discover_subtitles: true,
             discover_audio: true,
             native_subtitle_autoload: "exact".to_owned(),
@@ -1913,37 +1932,22 @@ impl Mpv {
     }
 
     /// Scale the picture the cheap way while a heavy video such as 4K60 is open,
-    /// and as usual again for the next one (#1706). Reads only what the event pump
-    /// has observed, so it may run on every poll of the UI thread. Returns the new
-    /// state when it changed.
+    /// and as usual again for the next one. Reads only what the event pump has
+    /// observed, so it may run on every UI poll. Returns a confirmed change.
     pub fn follow_video_load(&self) -> Option<bool> {
-        let dimensions = self.observed_video_dimensions()?;
-        let frames = self.observed_playback_state().container_fps?;
-        let light = okp_core::render_load::needs_light_scaling(
-            dimensions.width.into(),
-            dimensions.height.into(),
-            frames,
-        );
+        let (dimensions, fps) = self.pump.as_ref()?.video_load();
+        let light = dimensions.zip(fps).is_some_and(|(size, fps)| {
+            okp_core::render_load::needs_light_scaling(size.width.into(), size.height.into(), fps)
+        });
         self.set_light_scaling(light).then_some(light)
     }
 
     fn set_light_scaling(&self, light: bool) -> bool {
-        if self.usual_scaling.is_empty()
-            || self.light_scaling.swap(light, Ordering::AcqRel) == light
-        {
-            return false;
-        }
-        for (name, usual) in &self.usual_scaling {
-            let cheap = okp_core::render_load::LIGHT_SCALING
-                .iter()
-                .find(|(option, _)| option == name)
-                .map(|(_, value)| *value);
-            let value = if light { cheap.unwrap_or(usual) } else { usual };
-            if let Err(error) = self.command_async(&["set", name, value]) {
-                eprintln!("Could not set {name}={value}: {error}");
-            }
-        }
-        true
+        !self.usual_scaling.is_empty()
+            && self
+                .pump
+                .as_ref()
+                .is_some_and(|pump| pump.set_light_scaling(light, &self.usual_scaling))
     }
 
     pub fn observed_video_dimensions(&self) -> Option<VideoDimensions> {
@@ -5206,49 +5210,143 @@ mod tests {
         fs::write(path, wav).unwrap();
     }
 
+    fn wait_for_scaling(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn scaler(mpv: &Mpv, name: &str) -> String {
+        mpv.reader()
+            .get_string(&format!("options/{name}"))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn scaling_player() -> Mpv {
+        let options = [
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+        ];
+        let mut mpv = Mpv::new_headless_with_options(&options).unwrap();
+        assert!(
+            mpv.usual_scaling
+                .contains(&("scale", scaler(&mpv, "scale")))
+        );
+        // The macOS bundle can default to bilinear. Use a different baseline
+        // so both switching to bilinear and restoring are observable.
+        let reader = mpv.reader();
+        for (name, value) in &mut mpv.usual_scaling {
+            if matches!(*name, "scale" | "dscale") {
+                *value = "spline36".to_owned();
+                reader.command(&["set", name, value]).unwrap();
+            }
+        }
+        mpv.start_event_pump_without_audio_devices();
+        mpv
+    }
+
+    fn load_for_scaling_test(mpv: &Mpv, path: &Path) {
+        let entry = mpv.load_file_entry(path).unwrap().unwrap();
+        wait_for_scaling("FileLoaded", || {
+            mpv.take_lifecycle_events_with_entries()
+                .iter()
+                .any(|event| {
+                    event.playlist_entry_id == Some(entry)
+                        && matches!(event.event, MpvEvent::FileLoaded { .. })
+                })
+        });
+    }
+
     #[test]
     fn light_scaling_is_taken_back_and_leaves_the_viewers_choice_alone() {
-        let read = |mpv: &Mpv, name: &str| mpv.reader().get_string(name).unwrap();
-        // The writes are queued, so the engine takes them a moment later.
-        let becomes = |mpv: &Mpv, name: &str, wanted: &str| {
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while read(mpv, name).as_deref() != Some(wanted) {
-                assert!(
-                    std::time::Instant::now() < end,
-                    "{name} stayed {:?}",
-                    read(mpv, name)
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        let mut mpv = Mpv::new_headless_with_options(&[]).unwrap();
-        let default = read(&mpv, "options/scale").expect("a default scaler");
-        assert!(mpv.usual_scaling.contains(&("scale", default)));
-        // The default may be bilinear itself, as in the libmpv of the Mac app. Start from
-        // another scaler, so that both changes can be seen everywhere.
-        let usual = "spline36";
-        mpv.command_async(&["set", "scale", usual]).unwrap();
-        becomes(&mpv, "options/scale", usual);
-        for (name, value) in &mut mpv.usual_scaling {
-            if *name == "scale" {
-                *value = usual.to_owned();
-            }
-        }
-        assert!(mpv.set_light_scaling(true));
+        let mpv = scaling_player();
+        wait_for_scaling("light scaling", || mpv.set_light_scaling(true));
         assert!(!mpv.set_light_scaling(true), "already light");
         for (name, value) in okp_core::render_load::LIGHT_SCALING {
-            // Chroma has no scaler of its own by default and takes that of `scale`.
             if mpv.usual_scaling.iter().any(|(usual, _)| usual == name) {
-                becomes(&mpv, &format!("options/{name}"), value);
+                wait_for_scaling(name, || scaler(&mpv, name) == *value);
             }
         }
-        assert!(mpv.set_light_scaling(false));
-        becomes(&mpv, "options/scale", usual);
+        wait_for_scaling("usual scaling", || mpv.set_light_scaling(false));
+        wait_for_scaling("usual scale", || scaler(&mpv, "scale") == "spline36");
 
-        let own = [("scale".to_owned(), "spline36".to_owned())];
-        let mpv = Mpv::new_headless_with_options(&own).unwrap();
-        assert!(!mpv.set_light_scaling(true));
-        assert_eq!(read(&mpv, "options/scale").as_deref(), Some("spline36"));
+        for (option, value) in [("scale", "spline36"), ("profile", "gpu-hq")] {
+            let own = [(option.to_owned(), value.to_owned())];
+            let mut mpv = Mpv::new_headless_with_options(&own).unwrap();
+            mpv.start_event_pump_without_audio_devices();
+            let before = scaler(&mpv, "scale");
+            assert!(!mpv.set_light_scaling(true));
+            assert_eq!(scaler(&mpv, "scale"), before);
+            assert!(mpv.usual_scaling.is_empty());
+        }
+    }
+
+    #[test]
+    fn light_scaling_restores_the_usual_scaler_after_loading_media_without_fps() {
+        if !enter_real_mpv_case(
+            "light-scaling-missing-fps",
+            "player::tests::light_scaling_restores_the_usual_scaler_after_loading_media_without_fps",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-light-scaling-missing-fps");
+        let video = root.path().join("heavy.mp4");
+        let song = root.path().join("song.wav");
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "color=s=3840x2160:r=60"])
+                .args(["-frames:v", "6", "-threads", "1", "-c:v", "mpeg4"])
+                .arg(&video)
+                .status()
+                .expect("ffmpeg is required for this test")
+                .success()
+        );
+        write_tagged_song(&song);
+
+        let mpv = scaling_player();
+        load_for_scaling_test(&mpv, &video);
+        wait_for_scaling("light scaling on 4K60", || {
+            mpv.follow_video_load() == Some(true)
+        });
+        wait_for_scaling("bilinear scale", || scaler(&mpv, "scale") == "bilinear");
+
+        load_for_scaling_test(&mpv, &song);
+        assert_eq!(mpv.observed_playback_state().container_fps, None);
+        wait_for_scaling("restored scaling without container-fps", || {
+            mpv.follow_video_load() == Some(false)
+        });
+        wait_for_scaling("usual scale", || scaler(&mpv, "scale") == "spline36");
+    }
+
+    #[test]
+    fn light_scaling_retries_a_partial_failure_on_the_next_load() {
+        let root = unique_temp_dir("okp-mpv-light-scaling-retry");
+        let song = root.path().join("song.wav");
+        write_tagged_song(&song);
+
+        let mut mpv = scaling_player();
+        wait_for_scaling("light scaling", || mpv.set_light_scaling(true));
+        wait_for_scaling("light dscale", || scaler(&mpv, "dscale") == "bilinear");
+
+        let dscale = mpv
+            .usual_scaling
+            .iter()
+            .position(|(name, _)| *name == "dscale")
+            .unwrap();
+        mpv.usual_scaling[dscale].1 = "invalid-scaling-algorithm".to_owned();
+        mpv.set_light_scaling(false);
+        wait_for_scaling("scale restored before dscale fails", || {
+            scaler(&mpv, "scale") == "spline36"
+        });
+        assert_eq!(scaler(&mpv, "dscale"), "bilinear");
+
+        mpv.usual_scaling[dscale].1 = "spline36".to_owned();
+        load_for_scaling_test(&mpv, &song);
+        wait_for_scaling("restore retry", || mpv.set_light_scaling(false));
+        assert_eq!(scaler(&mpv, "dscale"), "spline36");
     }
 
     #[test]
