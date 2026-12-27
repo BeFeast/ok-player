@@ -1,4 +1,5 @@
 //! A build without the `faces` feature names nobody.
+use super::focus::ScenePermission;
 use super::server::Server;
 use serde_json::Value;
 use std::path::Path;
@@ -16,7 +17,7 @@ impl Scenes {
 pub(super) struct Scout;
 
 impl Scout {
-    pub(super) fn start(_: &Arc<Server>, _: &Path, _: &str) -> Option<Self> {
+    pub(super) fn start(_: &Arc<Server>, _: &Path, _: &str, _: &ScenePermission) -> Option<Self> {
         None
     }
 

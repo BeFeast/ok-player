@@ -31,6 +31,9 @@ struct HistoryView: View {
                     if let notice = model.notice {
                         banner(notice, symbol: "exclamationmark.circle", role: .red)
                     }
+                    if let kept = model.kept {
+                        banner(kept, symbol: "info.circle", role: .secondary)
+                    }
                     content(columns: model.prefersCovers ? wide : 1)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }

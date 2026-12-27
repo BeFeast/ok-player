@@ -65,7 +65,7 @@ use discover::{Catalogue, Shelf};
 pub use films::{
     film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
 };
-pub use focus::{focus, focus_portrait};
+pub use focus::{ScenePermission, focus, focus_portrait};
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
@@ -246,7 +246,8 @@ enum Action {
         id: String,
     },
     /// Name the people in an open film. `library` also prepares the other
-    /// films ahead of time. A shell clears it on battery power.
+    /// films ahead of time. A shell clears it on battery power. Neither works
+    /// without `scene_permission`.
     Scout {
         #[serde(default)]
         library: bool,
@@ -414,6 +415,7 @@ pub struct Jellyfin {
     page_focus: Option<focus::FocusLease>,
     page_preview: Option<trickplay::PreviewLease>,
     scout: Option<scout::Scout>,
+    scenes: focus::ScenePermission,
     remote: remote::Remote,
     /// The stream for which the server said last that the account is outside its hours.
     out_of_hours: Option<(String, Instant)>,
@@ -433,6 +435,11 @@ impl Jellyfin {
     /// Stays valid across sign-ins too, and needs no turn among the requests.
     pub fn places(&self) -> Places {
         self.viewing.places.clone()
+    }
+
+    /// The viewer's switch for naming who is on screen. It needs no turn among the requests either.
+    pub fn scene_permission(&self) -> ScenePermission {
+        self.scenes.clone()
     }
 
     /// Re-authorize persisted Jellyfin queue references against the active
@@ -1146,7 +1153,7 @@ impl Jellyfin {
                             && let Some(cache) = &self.viewing.posters
                         {
                             let (root, account) = cache.location();
-                            self.scout = scout::Scout::start(server, root, account);
+                            self.scout = scout::Scout::start(server, root, account, &self.scenes);
                         }
                         if let Some(scout) = &self.scout {
                             scout.prepare_library(library);

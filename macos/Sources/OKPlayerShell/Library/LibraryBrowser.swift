@@ -67,6 +67,12 @@ extension PlayerApp {
             if history.showsHistory { history.page.refresh() }
             if jellyfinLibrary.user == nil || jellyfinLibrary.applyingVisibility { browser.chrome.dismissSearch() }
         }
+        jellyfinLibrary.namesScenesChanged = { [weak self] in
+            guard let self, !shuttingDown else { return }
+            prepareScenes()
+            // A paused film sends no ticks.
+            MainActor.assumeIsolated { self.updateFocus() }
+        }
         powerWatch = PowerWatch { [weak self] in self?.prepareScenes() }
         history.page.refreshPrivacy()
         configureJellyfinSignIn(directory: directory)

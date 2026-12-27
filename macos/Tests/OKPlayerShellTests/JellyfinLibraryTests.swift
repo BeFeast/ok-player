@@ -925,6 +925,84 @@ extension JellyfinLibraryTests {
         XCTAssertEqual(asked, [true, false, true, false, true, false])
     }
 
+    private func sceneDefaults() throws -> UserDefaults {
+        let name = "OKPlayerTests.Scenes.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
+        return try XCTUnwrap(UserDefaults(suiteName: name))
+    }
+
+    /// #1173: off is told to the core at once, and nothing asks for the work until it is on again.
+    func testTheSceneSwitchStopsTheWorkAndStartsItAgain() throws {
+        var asked: [Bool] = []
+        var allowed: [Bool] = []
+        let library = library([], similar: [:]) { request in
+            if request["action"] as? String == "scout" { asked.append(request["library"] as? Bool ?? false) }
+        }
+        library.allowScenes = { allowed.append($0) }
+        library.useSceneStore(JellyfinSceneStore(defaults: try sceneDefaults()))
+        // As the player does.
+        library.namesScenesChanged = { [unowned library] in library.prepareScenes(ahead: true) }
+        XCTAssertTrue(library.namesScenes, "nothing stored reads as on")
+        library.prepareScenes(ahead: true)
+        XCTAssertEqual(asked, [true])
+        library.setNamesScenes(false)
+        library.setNamesScenes(false)
+        library.prepareScenes(ahead: false)
+        library.prepareScenes(ahead: true)
+        XCTAssertEqual(asked, [true])
+        XCTAssertEqual(allowed, [true, false])
+        library.setNamesScenes(true)
+        XCTAssertEqual(allowed, [true, false, true])
+        XCTAssertEqual(asked, [true, true], "asked again although neither the account nor the power has changed")
+    }
+
+    private final class Wire: JellyfinClient {
+        private(set) var log: [String] = []
+        func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void) {
+            log.append(request["action"] as? String ?? "?")
+        }
+        func cancelPendingObservations() {}
+        func allowScenes(_ allowed: Bool) { log.append(allowed ? "on" : "off") }
+        func authorizeQueue(of session: OpaquePointer) {}
+        func share(with server: OpaquePointer) {}
+    }
+
+    /// The very init of the player, with a stand-in for the core and for what this Mac remembers.
+    func testThePlayerTellsTheCoreWhatThisMacRemembersBeforeTheFirstRequest() throws {
+        let defaults = try sceneDefaults()
+        let first = Wire()
+        var library = JellyfinLibrary(connection: first, defaults: defaults)
+        XCTAssertEqual(first.log, ["on"])
+        library.setNamesScenes(false)
+        XCTAssertEqual(first.log, ["on", "off"])
+
+        let next = Wire()
+        library = JellyfinLibrary(connection: next, defaults: defaults)
+        XCTAssertFalse(library.namesScenes)
+        library.server = "https://media.example"
+        library.username = "Viewer"
+        library.connect(password: "fixture")
+        XCTAssertEqual(next.log, ["off", "login"])
+    }
+
+    func testTheSceneSwitchBelongsToThisMacAndIsKept() throws {
+        let store = JellyfinSceneStore(defaults: try sceneDefaults())
+        let first = library([], similar: [:])
+        first.useSceneStore(store)
+        first.setNamesScenes(false)
+        first.signOut()
+        XCTAssertFalse(first.namesScenes)
+        // The next launch, before anyone has signed in.
+        var allowed: [Bool] = []
+        let next = JellyfinLibrary { _, _ in }
+        next.allowScenes = { allowed.append($0) }
+        next.useSceneStore(store)
+        XCTAssertFalse(next.namesScenes)
+        XCTAssertEqual(allowed, [false], "the core learns of it before any film is open")
+        next.setNamesScenes(true)
+        XCTAssertTrue(store.isOn)
+    }
+
     func testScenesFollowThePowerAndAreNotAskedTwice() {
         var asked: [Bool] = []
         let library = library([], similar: [:]) { request in

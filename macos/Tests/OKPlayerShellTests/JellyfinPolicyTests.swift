@@ -286,6 +286,56 @@ final class JellyfinPolicyTests: XCTestCase {
         XCTAssertEqual(library.items.map(\.title), ["sea"])
     }
 
+    /// #1667: the core gives Play Next back with one answer, and drops it when the policy is sent again.
+    func testTryAgainWhileThePolicyIsOnItsWayKeepsPlayNext() throws {
+        let title = JellyfinTitle(id: "next", title: "Next", kind: "Movie", series: nil, overview: nil, year: 2026,
+                                  season: nil, episode: nil, duration: 7200, position: 0, progress: 0, artwork: false)
+        for hides in [false, true] {
+            library = JellyfinLibrary(send: server)
+            policy = there
+            owe()
+            holds = true
+            library.query = "sea"
+            library.search()
+            library.refresh()
+            if hides { library.privateLibraries = { ["films"] } }
+            library.refresh()
+            policy = there
+            policy.queued = [title]
+            try answerHeld()
+            if hides {
+                // A title of the library that was hidden meanwhile may be among them.
+                XCTAssertEqual(library.queued, [])
+                XCTAssertTrue(library.policyOwed)
+                policy.queued = nil
+                try answerHeld()
+                XCTAssertEqual(library.queued, [])
+            } else {
+                XCTAssertEqual(library.queued, [title])
+            }
+            XCTAssertEqual(policies.count, hides ? 2 : 1)
+            XCTAssertTrue(held.isEmpty)
+            XCTAssertFalse(library.policyOwed || library.payingPolicy)
+            XCTAssertEqual(library.items.map(\.title), ["sea"], "Try Again lists what was asked for")
+            holds = false
+            library.refreshViewingHistory()
+            XCTAssertEqual(policies.count, hides ? 2 : 1)
+        }
+    }
+
+    func testTryAgainAfterAFailureOnItsWayAsksAtOnce() throws {
+        owe()
+        holds = true
+        library.refresh()
+        library.refresh()
+        try answerHeld() // the server is still away
+        XCTAssertEqual(policies.count, 2, "not in 30 s")
+        policy = there
+        try answerHeld()
+        XCTAssertFalse(library.policyOwed)
+        XCTAssertEqual(policies.count, 2)
+    }
+
     /// The film ends at once, whatever the answer on its way will be, and the new list goes out behind it.
     func testALibraryHiddenWhileThePolicyIsOnItsWayStopsTheFilmBeforeTheAnswer() throws {
         owe()

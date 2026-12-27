@@ -1,6 +1,6 @@
 //! The shell serializes requests for each client on a background queue.
 
-use okp_core::jellyfin::{Jellyfin, Places, ReportCancellation, mpv_stream};
+use okp_core::jellyfin::{Jellyfin, Places, ReportCancellation, ScenePermission, mpv_stream};
 use okp_core::seek_preview::{PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
@@ -13,6 +13,7 @@ pub struct OkpJellyfin {
     pub(crate) client: Arc<Mutex<Jellyfin>>,
     reports: ReportCancellation,
     places: Places,
+    scenes: ScenePermission,
 }
 
 /// Create an independent, in-memory Jellyfin catalogue session.
@@ -22,6 +23,7 @@ pub extern "C" fn okp_jellyfin_new() -> *mut OkpJellyfin {
     Box::into_raw(Box::new(OkpJellyfin {
         reports: client.report_cancellation(),
         places: client.places(),
+        scenes: client.scene_permission(),
         client: Arc::new(Mutex::new(client)),
     }))
 }
@@ -35,6 +37,20 @@ pub extern "C" fn okp_jellyfin_new() -> *mut OkpJellyfin {
 pub unsafe extern "C" fn okp_jellyfin_cancel_reports(client: *const OkpJellyfin) {
     if let Some(client) = unsafe { client.as_ref() } {
         client.reports.cancel();
+    }
+}
+
+/// Let this client work out who is on screen, or stop it at once: the download
+/// of the recognizer, the walk through the library and the work for an open
+/// film. Allowed until told otherwise, for every sign-in of the client. This
+/// does not wait for a request.
+///
+/// # Safety
+/// `client` must be null or a live handle. May overlap `okp_jellyfin_request`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_allow_scenes(client: *const OkpJellyfin, allowed: bool) {
+    if let Some(client) = unsafe { client.as_ref() } {
+        client.scenes.allow(allowed);
     }
 }
 
@@ -87,7 +103,8 @@ pub unsafe extern "C" fn okp_jellyfin_outlives_policy(location: *const c_char) -
 ///
 /// # Safety
 /// `client` must be null or a live handle. Serialize requests for each client.
-/// Only `okp_jellyfin_cancel_reports` and `okp_jellyfin_ahead` may overlap this call.
+/// Only `okp_jellyfin_cancel_reports`, `okp_jellyfin_allow_scenes` and `okp_jellyfin_ahead` may
+/// overlap this call.
 /// `request_json` must be null or a valid nul-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn okp_jellyfin_request(
@@ -394,21 +411,25 @@ mod tests {
     }
 
     #[test]
-    fn report_cancellation_does_not_need_the_worker_lock() {
+    fn cancellation_and_the_scene_switch_do_not_need_the_worker_lock() {
         let handle = okp_jellyfin_new();
         unsafe {
             okp_jellyfin_cancel_reports(ptr::null());
+            okp_jellyfin_allow_scenes(ptr::null(), false);
             let client = &*handle;
             std::thread::scope(|scope| {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let worker = client.client.lock().unwrap();
                 scope.spawn(move || {
                     okp_jellyfin_cancel_reports(client);
+                    okp_jellyfin_allow_scenes(client, false);
                     tx.send(()).unwrap();
                 });
                 let cancelled = rx.recv_timeout(std::time::Duration::from_secs(3));
                 drop(worker);
                 cancelled.unwrap();
+                let client = client.client.lock().unwrap();
+                assert!(!client.scene_permission().is_given());
             });
             okp_jellyfin_free(handle);
         }

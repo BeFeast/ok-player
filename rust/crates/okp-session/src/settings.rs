@@ -334,6 +334,10 @@ pub(crate) fn search(text: &str) -> Vec<SettingsSearchHit> {
             page: SettingsPage::Integration,
         },
         SettingsSearchResult {
+            label: "Jellyfin · Show who is on screen",
+            page: SettingsPage::Integration,
+        },
+        SettingsSearchResult {
             label: "Remote control · Control from a phone",
             page: SettingsPage::Integration,
         },
@@ -610,6 +614,15 @@ mod tests {
             SettingsStore::open_at(path).appearance_theme(),
             AppearanceTheme::Dark
         );
+    }
+
+    #[test]
+    fn the_search_finds_who_is_on_screen() {
+        for query in ["who is on screen", "Jellyfin screen"] {
+            let hit = &search(query)[0];
+            assert_eq!(hit.label, "Jellyfin · Show who is on screen", "{query}");
+            assert_eq!(hit.destination, SettingsPage::Integration.into());
+        }
     }
 
     #[test]

@@ -1785,4 +1785,36 @@ read `verifiedScenes` from the focus reply. Only when verified, call
 the original audio is selected. Both return owned JSON or null, released with
 `okp_string_free`. Null clears the scene. The identity check uses byte length
 and SHA-256 of three 64 KiB samples, not an integrity check of the entire file.
-There is no title fallback, recognition service or background library scan.
+There is no title fallback.
+
+#### Who is on screen
+
+`okp_jellyfin_people(location, seconds)` names the cast members on screen in
+an open Jellyfin film. A build with the `faces` feature, which is the macOS
+one, works this out itself. It compares the portraits of the cast with the
+seek previews that Jellyfin has already made. The film is not opened for this,
+no recognition service is asked and no picture leaves the computer. The answer
+is kept as a small file in the cache folder.
+
+The work begins with the first `{"action":"scout","library":…}` after a
+content policy. The film that is open is always answered. With `library` true
+the other films of the library are prepared ahead of time, one after another,
+while no Jellyfin film is open. The macOS shell sends true only with plentiful
+power and nothing playing. The recognizer is a 39 MB model. It is downloaded
+once from GitHub, when the first film needs it, and accepted only with its
+known SHA-256.
+
+`okp_jellyfin_allow_scenes(client, false)` turns all of this off. It holds for
+every sign-in of the client, does not wait for a request and may overlap one.
+A download stops, and neither the library nor the open film is worked on.
+Files that are there already stay. While it is off a shell does not show the
+reply of `okp_jellyfin_people`, which can still say `preparing` or `offline`.
+`true` lets the work go on, also for a film that is open. The library waits for
+the next `scout` with `library` true, because the shell has not said meanwhile
+that something plays. On macOS the switch
+is «Show who is on screen» in Settings, Integration, Jellyfin. It is on unless
+the viewer turns it off, and is kept per computer, not per account.
+
+The switch does not cover the sheet of the reference film above. Its names are
+part of the app: nothing is downloaded or compared for them, and they are shown
+also while the switch is off.

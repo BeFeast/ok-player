@@ -5,15 +5,16 @@
 //! the film itself is never opened.
 
 use super::faces::{Engine, Signature, closest};
-use super::focus::{self, OnScreen};
+use super::focus::{self, OnScreen, ScenePermission};
 use super::server::{Failure, Server};
 use super::trickplay::Grid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use tract_onnx::prelude::TractResult;
@@ -88,6 +89,8 @@ fn sleep(seen: u64, time: Duration) {
 enum Unready {
     /// The film was closed or the session ended.
     Closed,
+    /// The viewer has switched this off.
+    Off,
     /// The recognizer is not on this computer yet.
     Model,
     /// The server or the network failed. Another attempt can succeed.
@@ -113,9 +116,44 @@ impl From<Failure> for Unready {
 /// Wait before asking a server that just failed again.
 const RETRY: Duration = Duration::from_secs(30);
 
+/// Whether the shell lets the library be walked now. It holds until the viewer
+/// switches the whole thing off. Meanwhile the shell says nothing, so after «on»
+/// only its next word counts: something may play by then, or the power is out.
+#[derive(Clone)]
+struct Turn(Arc<AtomicU64>);
+
+impl Turn {
+    const NONE: u64 = u64::MAX;
+
+    fn none() -> Self {
+        Self(Arc::new(AtomicU64::new(Self::NONE)))
+    }
+
+    /// Returns whether this changes anything.
+    fn give(&self, permission: &ScenePermission, allowed: bool) -> bool {
+        let turn = if allowed {
+            permission.switches()
+        } else {
+            Self::NONE
+        };
+        self.0.swap(turn, Ordering::AcqRel) != turn
+    }
+
+    fn holds(&self, permission: &ScenePermission) -> bool {
+        permission.is_given() && self.0.load(Ordering::Acquire) == permission.switches()
+    }
+
+    /// It was given, and the viewer has switched since.
+    fn is_over(&self, permission: &ScenePermission) -> bool {
+        let turn = self.0.load(Ordering::Acquire);
+        turn != Self::NONE && turn != permission.switches()
+    }
+}
+
 pub(super) struct Scout {
     stop: Arc<AtomicBool>,
-    library: Arc<AtomicBool>,
+    permission: ScenePermission,
+    library: Turn,
 }
 
 impl Drop for Scout {
@@ -126,11 +164,17 @@ impl Drop for Scout {
 }
 
 impl Scout {
-    pub(super) fn start(server: &Arc<Server>, root: &Path, account: &str) -> Option<Self> {
+    pub(super) fn start(
+        server: &Arc<Server>,
+        root: &Path,
+        account: &str,
+        permission: &ScenePermission,
+    ) -> Option<Self> {
         // Owns the flag first: a failed second start then stops the first.
         let scout = Self {
             stop: Arc::new(AtomicBool::new(false)),
-            library: Arc::new(AtomicBool::new(false)),
+            permission: permission.clone(),
+            library: Turn::none(),
         };
         // A film on screen must never wait for its turn behind the library.
         for (name, library) in [("open-film", false), ("film-scenes", true)] {
@@ -139,6 +183,8 @@ impl Scout {
                 directory: root.join("jellyfin-scenes-v1"),
                 account: account.to_owned(),
                 stop: scout.stop.clone(),
+                permission: permission.clone(),
+                model_url: MODEL_URL.to_owned(),
                 engine: None,
                 done: HashSet::new(),
                 library: library.then(|| scout.library.clone()),
@@ -155,9 +201,10 @@ impl Scout {
         Some(scout)
     }
 
-    /// Off by default and on battery power. An open film is always answered.
+    /// Off by default and on battery power. An open film is answered all the
+    /// same, unless the viewer has switched the whole thing off.
     pub(super) fn prepare_library(&self, allowed: bool) {
-        if self.library.swap(allowed, Ordering::AcqRel) != allowed {
+        if self.library.give(&self.permission, allowed) {
             wake();
         }
     }
@@ -190,11 +237,13 @@ struct Job {
     directory: PathBuf,
     account: String,
     stop: Arc<AtomicBool>,
+    permission: ScenePermission,
+    model_url: String,
     engine: Option<Engine>,
     /// Looked at in this session, including films without previews.
     done: HashSet<(Uuid, Uuid)>,
     /// Set for the library walk: whether it may work now.
-    library: Option<Arc<AtomicBool>>,
+    library: Option<Turn>,
     /// The open film this work is for. Without it the library is walked.
     film: Option<focus::Wanted>,
 }
@@ -204,9 +253,16 @@ impl Job {
     fn follow(&mut self) {
         loop {
             let seen = wakes();
+            let switches = self.permission.switches();
             let Some(server) = self.server() else { return };
-            if let Some(wanted) = focus::wanted(&server) {
+            let wanted = self
+                .permission
+                .is_given()
+                .then(|| focus::wanted(&server))
+                .flatten();
+            if let Some(wanted) = wanted {
                 let (item, version) = (wanted.item, wanted.version);
+                focus::trying(&wanted);
                 self.film = Some(wanted);
                 let started = Instant::now();
                 let answer = self.film(&server, item, version);
@@ -219,12 +275,16 @@ impl Job {
                 match answer {
                     _ if !wanted.open() => {}
                     Ok(scenes) => focus::prepared(&wanted, scenes.map(Arc::new)),
+                    // No word about the film. It is asked about again when the
+                    // viewer switches this on while it is still open.
+                    // The models do not stay in memory for that.
+                    Err(Unready::Off) => self.engine = None,
                     // Try again while the film is open: the network may return.
                     Err(Unready::Model) => {
                         focus::offline(&wanted);
-                        self.retry(&wanted, rest);
+                        self.retry(&wanted, rest, switches);
                     }
-                    Err(Unready::Later) => self.retry(&wanted, rest),
+                    Err(Unready::Later) => self.retry(&wanted, rest, switches),
                     Err(Unready::Closed | Unready::Never) => focus::prepared(&wanted, None),
                 }
                 continue;
@@ -239,6 +299,11 @@ impl Job {
     fn walk(&mut self) {
         let mut next = 0;
         loop {
+            if !self.permission.is_given() {
+                // Off may have come after the last film of a page, with no word from `sweep`.
+                self.engine = None;
+                self.pause_while(Duration::from_secs(3600), || !self.permission.is_given());
+            }
             self.make_way();
             let Some(server) = self.server() else { return };
             let time = match self.sweep(&server, next) {
@@ -251,6 +316,10 @@ impl Job {
                     Duration::from_secs(3600)
                 }
                 Err(Unready::Closed) => return,
+                Err(Unready::Off) => {
+                    self.engine = None;
+                    continue;
+                }
                 Err(_) => Duration::from_secs(300),
             };
             self.engine = None;
@@ -259,13 +328,20 @@ impl Job {
         }
     }
 
-    /// Wait the full time, unless the session ends.
+    /// Wait the full time, unless the session ends or the viewer switches. That
+    /// may have happened before the wait, during a request or the last frame.
     fn pause(&self, time: Duration) {
-        self.pause_while(time, || true);
+        let switches = self.permission.switches();
+        self.pause_while(time, || {
+            !self.switched_off() && self.permission.switches() == switches
+        });
     }
 
-    fn retry(&self, wanted: &focus::Wanted, rest: Duration) {
-        self.pause_while(rest, || wanted.open());
+    /// Someone who switches off and on again wants another try now.
+    fn retry(&self, wanted: &focus::Wanted, rest: Duration, switches: u64) {
+        self.pause_while(rest, || {
+            wanted.open() && self.permission.switches() == switches
+        });
     }
 
     fn pause_while(&self, time: Duration, needed: impl Fn() -> bool) {
@@ -285,7 +361,7 @@ impl Job {
     fn make_way(&self) {
         loop {
             let seen = wakes();
-            if self.free() || self.server().is_none() {
+            if self.free() || self.server().is_none() || !self.permission.is_given() {
                 return;
             }
             sleep(seen, Duration::from_secs(600));
@@ -295,7 +371,15 @@ impl Job {
     fn free(&self) -> bool {
         self.library
             .as_ref()
-            .is_none_or(|allowed| allowed.load(Ordering::Acquire) && !focus::watching())
+            .is_none_or(|turn| turn.holds(&self.permission) && !focus::watching())
+    }
+
+    fn switched_off(&self) -> bool {
+        !self.permission.is_given()
+            || self
+                .library
+                .as_ref()
+                .is_some_and(|turn| turn.is_over(&self.permission))
     }
 
     /// Called before every request and every frame: wait for playback to end,
@@ -305,6 +389,9 @@ impl Job {
         let closed = self.film.as_ref().is_some_and(|film| !film.open());
         if closed || self.server().is_none() {
             return Err(Unready::Closed);
+        }
+        if !self.permission.is_given() {
+            return Err(Unready::Off);
         }
         Ok(())
     }
@@ -317,6 +404,7 @@ impl Job {
 
     /// Prepare one page of films, the recently watched first.
     fn sweep(&mut self, server: &Server, offset: usize) -> Result<Option<usize>, Unready> {
+        self.proceed()?;
         let reply = server.get(
             "/Items",
             &[
@@ -333,6 +421,8 @@ impl Job {
             ],
         )?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+        // The next step may ask the server about every title of the page.
+        self.proceed()?;
         let visibility = server.visibility()?;
         visibility.prepare(server, &rows[..rows.len().min(PAGE)])?;
         for row in rows.iter().take(PAGE).filter(|row| visibility.permits(row)) {
@@ -346,7 +436,9 @@ impl Job {
                     let started = Instant::now();
                     match self.scan(server, row, item, version) {
                         // Without the models no other film can succeed either.
-                        Err(error @ (Unready::Closed | Unready::Model)) => return Err(error),
+                        Err(error @ (Unready::Closed | Unready::Off | Unready::Model)) => {
+                            return Err(error);
+                        }
                         // Leave the server alone, then go on. The next walk
                         // comes back to this film.
                         Err(Unready::Later) => {
@@ -378,6 +470,7 @@ impl Job {
         if self.done.contains(&(item, version)) {
             return Ok(None);
         }
+        self.proceed()?;
         let reply = server.get(
             "/Items",
             &[
@@ -411,8 +504,7 @@ impl Job {
             return Ok(None);
         }
         if self.engine.is_none() {
-            let wanted = || self.free() && self.server().is_some();
-            let bytes = model(&self.directory, wanted).ok_or(Unready::Model)?;
+            let bytes = self.fetch(|wanted| model(&self.directory, &self.model_url, wanted))?;
             self.engine = Some(Engine::new(&bytes).map_err(broken)?);
         }
         let mut engine = self.engine.take().ok_or(Unready::Never)?;
@@ -422,6 +514,24 @@ impl Job {
         // A full disk only means the same film is prepared again later.
         let _ = serde_json::to_vec(&scenes).map(|bytes| save(&self.path(item, version), &bytes));
         Ok(Some(scenes))
+    }
+
+    /// Get the model with `load`, which asks now and then whether it is still wanted.
+    fn fetch(
+        &self,
+        load: impl FnOnce(&dyn Fn() -> bool) -> Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Unready> {
+        // Kept from the moment that ended it: by now it may be on again.
+        let off = Cell::new(false);
+        let wanted = || {
+            off.set(off.get() || self.switched_off());
+            !off.get() && self.free() && self.server().is_some()
+        };
+        load(&wanted).ok_or(if off.get() {
+            Unready::Off
+        } else {
+            Unready::Model
+        })
     }
 
     fn compare(
@@ -543,11 +653,14 @@ fn recognize(
 }
 
 /// Stops between two reads as soon as `wanted` says no.
-fn model(directory: &Path, wanted: impl Fn() -> bool) -> Option<Vec<u8>> {
+fn model(directory: &Path, address: &str, wanted: impl Fn() -> bool) -> Option<Vec<u8>> {
     let path = directory.join("sface_2021dec.onnx");
     let genuine = |bytes: &Vec<u8>| crate::sha256sums::sha256_hex(bytes) == MODEL_SHA256;
     if let Some(bytes) = read(&path, MODEL_SIZE).filter(genuine) {
         return Some(bytes);
+    }
+    if !wanted() {
+        return None;
     }
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -555,7 +668,7 @@ fn model(directory: &Path, wanted: impl Fn() -> bool) -> Option<Vec<u8>> {
             .timeout_global(Some(Duration::from_secs(600)))
             .build(),
     );
-    let body = agent.get(MODEL_URL).call().ok()?.into_body();
+    let body = agent.get(address).call().ok()?.into_body();
     let mut reader = body.into_reader().take(MODEL_SIZE + 1);
     let bytes = read_while(&mut reader, wanted)?;
     if !genuine(&bytes) {
@@ -671,6 +784,9 @@ mod tests {
             directory: directory.to_owned(),
             account: "reader".to_owned(),
             stop: Arc::default(),
+            permission: ScenePermission::default(),
+            // Nobody answers here. No test may fetch the real one.
+            model_url: "http://127.0.0.1:9/".to_owned(),
             engine: Some(Engine::detector_only()),
             done: HashSet::new(),
             library: None,
@@ -787,21 +903,24 @@ mod tests {
     fn the_library_asks_for_nothing_while_something_plays() {
         let folder = tempfile::tempdir().unwrap();
         let id = Uuid::from_u128(1);
-        let allowed = Arc::new(AtomicBool::new(true));
+        let permission = ScenePermission::default();
+        let allowed = Turn::none();
+        allowed.give(&permission, true);
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (playing, count) = (allowed.clone(), asked.clone());
+        let (playing, given, count) = (allowed.clone(), permission.clone(), asked.clone());
         let (address, calls) = serve_with_hook(
             // Without a portrait the next request follows within milliseconds.
             vec![(404, vec![], ""), (404, vec![], "")],
             move |_| {
                 // Playback starts while the first portrait is on its way.
                 if count.fetch_add(1, Ordering::AcqRel) == 0 {
-                    playing.store(false, Ordering::Release);
+                    playing.give(&given, false);
                 }
             },
         );
         let server = Arc::new(Server::new(&address).unwrap());
         let mut job = job(&server, folder.path());
+        job.permission = permission.clone();
         job.library = Some(allowed.clone());
         let row = film(1, &[8, 9]);
         let host = server.clone();
@@ -809,10 +928,337 @@ mod tests {
         wait("first portrait", || asked.load(Ordering::Acquire) > 0);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(asked.load(Ordering::Acquire), 1);
-        allowed.store(true, Ordering::Release);
+        allowed.give(&permission, true);
         wake();
         assert!(worker.join().unwrap());
         assert_eq!(calls.join().unwrap().len(), 2);
+    }
+
+    /// The worker holds the server only while it works on something.
+    fn wait_until_it_rests(server: &Arc<Server>) {
+        wait("the worker rests", || Arc::strong_count(server) == 1);
+    }
+
+    fn turn(permission: &ScenePermission) -> Turn {
+        let turn = Turn::none();
+        turn.give(permission, true);
+        turn
+    }
+
+    #[test]
+    fn switched_off_and_on_the_library_waits_for_the_next_word_of_the_shell() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new("http://127.0.0.1:9/").unwrap());
+        let mut job = job(&server, folder.path());
+        let turn = turn(&job.permission);
+        job.library = Some(turn.clone());
+        assert!(turn.holds(&job.permission) && !job.switched_off());
+        job.permission.allow(false);
+        job.permission.allow(true);
+        // Something may play by now, which the shell had no reason to say.
+        assert!(!turn.holds(&job.permission) && !job.free());
+        assert!(job.switched_off());
+        turn.give(&job.permission, false);
+        assert!(!job.free() && !job.switched_off());
+        turn.give(&job.permission, true);
+        assert!(turn.holds(&job.permission));
+    }
+
+    #[test]
+    fn switched_off_and_on_as_the_download_stops_is_not_an_outage() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new("http://127.0.0.1:9/").unwrap());
+        let mut job = job(&server, folder.path());
+        for library in [false, true] {
+            job.library = library.then(|| turn(&job.permission));
+            let answer = job.fetch(|wanted| {
+                job.permission.allow(false);
+                assert!(!wanted());
+                job.permission.allow(true);
+                None
+            });
+            assert!(matches!(answer, Err(Unready::Off)), "library: {library}");
+        }
+        job.library = None;
+        // An outage is still one, also after an earlier off and on.
+        assert!(matches!(job.fetch(|_| None), Err(Unready::Model)));
+    }
+
+    #[test]
+    fn switched_off_the_models_leave_the_memory() {
+        for library in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let permission = ScenePermission::default();
+            let (switch, mut asked) = (permission.clone(), 0);
+            let (address, calls) =
+                serve_with_hook(vec![page(film(1, &[8, 9])), (404, vec![], "")], move |_| {
+                    asked += 1;
+                    if asked == 2 {
+                        switch.allow(false);
+                    }
+                });
+            let server = Arc::new(Server::new(&address).unwrap());
+            let _film = (!library).then(|| open(&server, "scout:memory", 1));
+            let mut job = job(&server, folder.path());
+            job.permission = permission.clone();
+            job.library = library.then(|| turn(&permission));
+            assert!(job.engine.is_some());
+            let stop = job.stop.clone();
+            let worker = std::thread::spawn(move || {
+                if library {
+                    job.walk()
+                } else {
+                    job.follow()
+                }
+                job
+            });
+            wait("switched off", || !permission.is_given());
+            wait_until_it_rests(&server);
+            stop.store(true, Ordering::Release);
+            wake();
+            assert!(
+                worker.join().unwrap().engine.is_none(),
+                "library: {library}"
+            );
+            assert_eq!(calls.join().unwrap().len(), 2);
+        }
+    }
+
+    /// The walk is over the film when it notices, so no request and no frame tells it.
+    #[test]
+    fn switched_off_at_the_end_of_a_film_the_library_walk_rests_without_the_models() {
+        let mut full: Vec<_> = (2..=PAGE as u128)
+            .map(|id| json!({"Id":Uuid::from_u128(id), "Type":"Movie", "Name":"Sky"}))
+            .collect();
+        full.push(film(1, &[8]));
+        for (what, films, status) in [
+            ("the server fails", vec![film(1, &[8])], 503),
+            ("the last film of a full page", full, 404),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let permission = ScenePermission::default();
+            let (switch, mut asked) = (permission.clone(), 0);
+            let list = json!({"Items":films}).to_string().into_bytes();
+            let (address, calls) =
+                serve_with_hook(vec![(200, list, ""), (status, vec![], "")], move |_| {
+                    asked += 1;
+                    if asked == 2 {
+                        switch.allow(false);
+                    }
+                });
+            let server = Arc::new(Server::new(&address).unwrap());
+            let mut job = job(&server, folder.path());
+            job.permission = permission.clone();
+            job.library = Some(turn(&permission));
+            let stop = job.stop.clone();
+            let worker = std::thread::spawn(move || {
+                job.walk();
+                job
+            });
+            wait("switched off", || !permission.is_given());
+            wait_until_it_rests(&server);
+            stop.store(true, Ordering::Release);
+            wake();
+            assert!(worker.join().unwrap().engine.is_none(), "{what}");
+            assert_eq!(calls.join().unwrap().len(), 2, "{what}");
+        }
+    }
+
+    #[test]
+    fn switched_off_and_on_a_new_try_begins_at_once_and_is_no_longer_offline() {
+        let folder = tempfile::tempdir().unwrap();
+        let (sent, states) = std::sync::mpsc::channel();
+        let (address, calls) =
+            serve_with_hook(vec![page(film(1, &[8])), page(film(1, &[]))], move |_| {
+                let state = focus::on_screen("scout:again", 0.);
+                sent.send(matches!(state, Some(OnScreen::Preparing)))
+                    .unwrap();
+            });
+        let server = Arc::new(Server::new(&address).unwrap());
+        let _film = open(&server, "scout:again", 1);
+        let mut job = job(&server, folder.path());
+        // Nobody has the model.
+        job.engine = None;
+        let (stop, permission) = (job.stop.clone(), job.permission.clone());
+        let worker = std::thread::spawn(move || job.follow());
+        assert!(states.recv_timeout(Duration::from_secs(30)).unwrap());
+        wait("offline", || {
+            matches!(focus::on_screen("scout:again", 0.), Some(OnScreen::Offline))
+        });
+        permission.allow(false);
+        permission.allow(true);
+        // Well before the rest after a failure is over.
+        assert!(
+            states.recv_timeout(RETRY / 3).expect("it goes on resting"),
+            "still said to be offline"
+        );
+        wait("answered", || focus::wanted(&server).is_none());
+        stop.store(true, Ordering::Release);
+        wake();
+        worker.join().unwrap();
+        assert_eq!(calls.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn switched_off_nothing_is_asked_for() {
+        let folder = tempfile::tempdir().unwrap();
+        let (address, _calls) = serve_with_hook(vec![(503, vec![], "")], |request| {
+            panic!("asked for {}", request.line)
+        });
+        let server = Arc::new(Server::new(&address).unwrap());
+        let mut job = job(&server, folder.path());
+        job.permission.allow(false);
+        let id = Uuid::from_u128(1);
+        assert!(matches!(job.film(&server, id, id), Err(Unready::Off)));
+        job.library = Some(turn(&job.permission));
+        assert!(matches!(job.sweep(&server, 0), Err(Unready::Off)));
+    }
+
+    #[test]
+    fn switched_off_an_open_film_is_left_alone_and_goes_on_when_it_is_on_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let permission = ScenePermission::default();
+        let (switch, mut asked) = (permission.clone(), 0);
+        let (address, calls) = serve_with_hook(
+            vec![
+                page(film(1, &[8, 9])),
+                picture(16, 24),
+                // The models have left the memory. Without a cast none is needed.
+                page(film(1, &[])),
+            ],
+            move |_| {
+                asked += 1;
+                // The viewer switches it off while the first portrait is on its way.
+                if asked == 2 {
+                    switch.allow(false);
+                }
+            },
+        );
+        let server = Arc::new(Server::new(&address).unwrap());
+        let _film = open(&server, "scout:switch", 1);
+        let mut job = job(&server, folder.path());
+        job.permission = permission.clone();
+        let stop = job.stop.clone();
+        let worker = std::thread::spawn(move || job.follow());
+        wait("switched off", || !permission.is_given());
+        wait_until_it_rests(&server);
+        // Neither answered nor given up.
+        assert!(focus::wanted(&server).is_some());
+        permission.allow(true);
+        wait("the open film is answered", || {
+            focus::wanted(&server).is_none()
+        });
+        assert_eq!(calls.join().unwrap().len(), 3);
+        stop.store(true, Ordering::Release);
+        wake();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn switched_off_the_library_walk_rests_and_takes_up_the_same_film_later() {
+        let folder = tempfile::tempdir().unwrap();
+        let permission = ScenePermission::default();
+        let (switch, mut asked) = (permission.clone(), 0);
+        let (address, calls) = serve_with_hook(
+            vec![
+                page(film(1, &[8, 9])),
+                (404, vec![], ""),
+                // The models have left the memory. Without a cast none is needed.
+                page(film(1, &[])),
+            ],
+            move |_| {
+                asked += 1;
+                if asked == 2 {
+                    switch.allow(false);
+                }
+            },
+        );
+        let server = Arc::new(Server::new(&address).unwrap());
+        let mut job = job(&server, folder.path());
+        let turn = turn(&permission);
+        job.library = Some(turn.clone());
+        job.permission = permission.clone();
+        let stop = job.stop.clone();
+        let worker = std::thread::spawn(move || job.walk());
+        wait("switched off", || !permission.is_given());
+        wait_until_it_rests(&server);
+        assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
+        permission.allow(true);
+        // The shell lets it go on.
+        turn.give(&permission, true);
+        wake();
+        assert_eq!(calls.join().unwrap().len(), 3);
+        stop.store(true, Ordering::Release);
+        wake();
+        worker.join().unwrap();
+    }
+
+    /// Stands in for GitHub: as long as the real recognizer. The first part goes out at once,
+    /// the rest when `go` says so, until the reader leaves.
+    fn recognizer(
+        sent: std::sync::mpsc::Sender<bool>,
+        go: std::sync::mpsc::Receiver<()>,
+    ) -> String {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = format!("http://{}/model", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {MODEL_SIZE}\r\n\r\n");
+                let part = vec![7; 64 * 1024];
+                let mut ends = stream.write_all(head.as_bytes()).is_err();
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                let mut left = MODEL_SIZE as usize;
+                while !ends && left > 0 {
+                    let count = left.min(part.len());
+                    ends = stream.write_all(&part[..count]).is_err();
+                    if left == MODEL_SIZE as usize
+                        && (sent.send(false).is_err() || go.recv().is_err())
+                    {
+                        return;
+                    }
+                    left -= count;
+                }
+                // Whether the reader left before the end.
+                if sent.send(ends).is_err() {
+                    return;
+                }
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn switched_off_a_download_stops_and_starts_again_later() {
+        let folder = tempfile::tempdir().unwrap();
+        let row = page(film(1, &[8]));
+        let (address, calls) = serve_with_hook(vec![row.clone(), row], |_| {});
+        let server = Arc::new(Server::new(&address).unwrap());
+        let _film = open(&server, "scout:download", 1);
+        let (sent, news) = std::sync::mpsc::channel();
+        let (more, go) = std::sync::mpsc::channel();
+        let mut job = job(&server, folder.path());
+        job.engine = None;
+        job.model_url = recognizer(sent, go);
+        let (stop, permission) = (job.stop.clone(), job.permission.clone());
+        let worker = std::thread::spawn(move || job.follow());
+        let next = || news.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(!next(), "the download has begun");
+        permission.allow(false);
+        more.send(()).unwrap();
+        assert!(next(), "the download went on to its end");
+        wait_until_it_rests(&server);
+        // Not «offline»: the network is not what is missing.
+        assert!(matches!(
+            focus::on_screen("scout:download", 0.),
+            Some(OnScreen::Preparing)
+        ));
+        permission.allow(true);
+        assert!(!next(), "it begins again for the film that is still open");
+        stop.store(true, Ordering::Release);
+        wake();
+        drop(more);
+        worker.join().unwrap();
+        calls.join().unwrap();
     }
 
     #[test]
@@ -865,7 +1311,9 @@ mod tests {
                 });
                 let server = Arc::new(Server::new(&address).unwrap());
                 let lease = open(&server, "scout:leaving", 1);
-                let scout = Scout::start(&server, root.path(), "reader").unwrap();
+                let scout =
+                    Scout::start(&server, root.path(), "reader", &ScenePermission::default())
+                        .unwrap();
                 ready.recv_timeout(Duration::from_secs(60)).unwrap();
                 std::thread::sleep(Duration::from_millis(delay));
                 let stop = scout.stop.clone();

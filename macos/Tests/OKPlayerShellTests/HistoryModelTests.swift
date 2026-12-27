@@ -715,6 +715,7 @@ final class HistoryModelTests: XCTestCase {
         session.answer = { query in
             switch query {
             case .missing: return .history(result: .missing(count: UInt64(remembered.count)))
+            case .libraryMarks(let paths): return Self.marks(paths.filter(remembered.contains))
             case .timeline:
                 let rows = remembered.map { path in
                     var row = entry
@@ -736,6 +737,144 @@ final class HistoryModelTests: XCTestCase {
         }
         entry.source.location = remembered[0]
         return (entry, { remembered }, { remembered.append($0) })
+    }
+
+    private static func marks(_ paths: [String], isPrivate: Bool = false) -> QueryResult {
+        .history(result: .libraryMarks(privateSession: isPrivate, marks: paths.map {
+            LibraryMark(path: $0, duration: 60, progress: 0.5, state: .progress, stateLabel: "50%")
+        }))
+    }
+
+    /// #1674: the reply is «done» as soon as one file went, whatever became of the others.
+    func testTheRemovalSaysWhatStayed() throws {
+        let files = ["one.mkv", "two.mkv", "three.mkv"].map { "/Users/example/Downloads/\($0)" }
+        let asked = files.map { MediaSource(kind: .local, location: $0) }
+        let cases: [(reply: HistoryActionResult, stay: [String]?, text: String, kept: String?, gone: [String]?)] = [
+            (.done, [], "Missing files removed from history", nil, files),
+            // Its drive went away, or it is back.
+            (.done, [files[2]], "Removed 2 files from history", "1 file was kept: it may still exist", [files[0], files[1]]),
+            (.done, [files[0], files[1]], "Removed 1 file from history", "2 files were kept: they may still exist", [files[2]]),
+            (.done, nil, "Files that are gone were removed from history", nil, files),
+            (.unchanged, files, "Nothing removed: the files are back", nil, nil),
+            // Another window was faster.
+            (.unchanged, [], "Nothing to remove: the files are no longer in history", nil, nil),
+            (.unchanged, [files[1]], "Nothing removed from history", nil, nil),
+            (.unchanged, nil, "Nothing removed from history", nil, nil),
+        ]
+        for (reply, stay, text, kept, gone) in cases {
+            _ = try rememberMissing(["one.mkv", "two.mkv", "three.mkv"])
+            let rows = session.answer
+            session.answer = { query in
+                guard case .libraryMarks(let paths) = query else { return rows(query) }
+                XCTAssertEqual(paths, files)
+                return Self.marks(stay ?? [], isPrivate: stay == nil)
+            }
+            session.reply = { action in
+                XCTAssertEqual(action, .removeMissing(sources: asked))
+                return .history(result: reply)
+            }
+            let model = pageModel()
+            var toasts: [String] = []
+            var evicted: [[String]] = []
+            model.onToast = { toasts.append($0) }
+            model.onPosterEvict = { evicted.append($0) }
+            model.showMissing()
+            model.requestRemoveMissing()
+            XCTAssertEqual(toasts, [text])
+            XCTAssertEqual(evicted, gone.map { [$0] } ?? [], text)
+            XCTAssertNil(model.notice)
+            XCTAssertEqual(model.kept, kept, "on the page, not only for a moment")
+            // The next action has its own word.
+            session.reply = { _ in .history(result: .done) }
+            model.remove(try HistoryFixtures.localEntry())
+            XCTAssertNil(model.kept)
+        }
+    }
+
+    /// Removes two of three files. The third is no longer listed as missing, so the page turns to All by itself.
+    private func removeAllButOne(_ model: HistoryPageModel) {
+        let files = ["one.mkv", "two.mkv", "three.mkv"].map { "/Users/example/Downloads/\($0)" }
+        let rows = session.answer
+        var missing = files
+        session.answer = { query in
+            switch query {
+            case .missing: return .history(result: .missing(count: UInt64(missing.count)))
+            case .libraryMarks: return Self.marks([files[2]])
+            default: return rows(query)
+            }
+        }
+        session.reply = { _ in
+            missing = []
+            return .history(result: .done)
+        }
+        model.showMissing()
+        model.requestRemoveMissing()
+    }
+
+    func testWhatWasKeptStaysUntilTheViewerChoosesAnotherList() throws {
+        let choices: [(String, (HistoryPageModel) -> Void)] = [
+            ("a category", { $0.setCategory(.movie) }), ("Missing", { $0.showMissing() }),
+        ]
+        for (name, choose) in choices {
+            _ = try rememberMissing(["one.mkv", "two.mkv", "three.mkv"])
+            let model = pageModel()
+            removeAllButOne(model)
+            XCTAssertFalse(model.showsMissing, "an empty filter has given way to All")
+            XCTAssertEqual(model.kept, "1 file was kept: it may still exist")
+            model.refresh()
+            model.refreshMissing()
+            XCTAssertNotNil(model.kept, "nobody has chosen anything")
+            choose(model)
+            XCTAssertNil(model.kept, name)
+        }
+    }
+
+    func testWhatWasKeptIsNotSaidAgainWhenHistoryIsOpenedAgain() throws {
+        _ = try rememberMissing(["one.mkv", "two.mkv", "three.mkv"])
+        for elsewhere in [PlayerSection.home, .library] {
+            let history = HistoryIntegration(session: session.link, open: { _, _ in }, openFile: {}, reveal: { _ in })
+            history.page.confirmRemoveMissing = nil
+            history.present(.history)
+            removeAllButOne(history.page)
+            XCTAssertNotNil(history.page.kept)
+            history.present(.history)
+            XCTAssertNotNil(history.page.kept, "it was open all the time")
+            history.present(elsewhere)
+            history.present(.history)
+            XCTAssertNil(history.page.kept, "\(elsewhere)")
+        }
+    }
+
+    func testTheRemovalOfOneFileSpeaksOfOne() {
+        typealias Page = HistoryPageModel
+        XCTAssertEqual(Page.removalText(of: 1, stayed: 0, changed: true), "Missing file removed from history")
+        XCTAssertEqual(Page.removalText(of: 1, stayed: 1, changed: false), "Nothing removed: the file is back")
+        XCTAssertEqual(Page.removalText(of: 1, stayed: 0, changed: false), "Nothing to remove: the file is no longer in history")
+    }
+
+    /// «é» in one character and in two: two files for the history, one text for Swift.
+    func testTheRemovalCountsBothSpellingsOfAPath() throws {
+        let names = ["Am\u{e9}lie.mkv", "Ame\u{301}lie.mkv", "three.mkv"]
+        let files = names.map { "/Users/example/Downloads/\($0)" }
+        XCTAssertEqual(files[0], files[1])
+        for stay in [[files[0], files[1]], [files[0]]] {
+            _ = try rememberMissing(names)
+            let rows = session.answer
+            session.answer = { query in
+                guard case .libraryMarks = query else { return rows(query) }
+                return Self.marks(stay)
+            }
+            session.reply = { _ in .history(result: .done) }
+            let model = pageModel()
+            var toasts: [String] = []
+            var evicted: [String] = []
+            model.onToast = { toasts.append($0) }
+            model.onPosterEvict = { evicted = $0 }
+            model.showMissing()
+            model.requestRemoveMissing()
+            XCTAssertEqual(toasts, [stay.count == 2 ? "Removed 1 file from history" : "Removed 2 files from history"])
+            XCTAssertEqual(evicted.map { Array($0.utf8) }, files.dropFirst(stay.count).map { Array($0.utf8) })
+        }
     }
 
     private var lastTimelineIsMissing: Bool? {
@@ -783,7 +922,7 @@ final class HistoryModelTests: XCTestCase {
         XCTAssertEqual(counts, [2, 1])
         XCTAssertFalse(model.showsMissing, "an empty filter gives way to All")
         XCTAssertEqual(lastTimelineIsMissing, false)
-        XCTAssertEqual(toasts, Array(repeating: "Missing files removed from history", count: 2))
+        XCTAssertEqual(toasts, ["Missing files removed from history", "Missing file removed from history"])
     }
 
     func testFindPointsAMissingEntryAtTheChosenFileAndIsNotOfferedForAnOfflineOne() throws {

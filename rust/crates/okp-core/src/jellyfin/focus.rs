@@ -5,7 +5,7 @@ use super::{Failure, Server, Visibility, field};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use uuid::Uuid;
 
@@ -50,6 +50,40 @@ impl Drop for FocusLease {
     fn drop(&mut self) {
         sources().remove(&self.0);
         super::scout::wake();
+    }
+}
+
+/// Whether this computer may work out who is on screen. The viewer decides.
+/// Holds for every sign-in of one client and waits for none of its requests.
+/// Counts how often it was switched: given at first, so while the count is even.
+#[derive(Clone, Default)]
+pub struct ScenePermission(Arc<AtomicU64>);
+
+impl ScenePermission {
+    /// Taking it back stops a download, the library walk and the work for an
+    /// open film. Giving it lets them go on, also for the film that is open.
+    pub fn allow(&self, allowed: bool) {
+        let mut count = self.switches();
+        while count.is_multiple_of(2) != allowed {
+            match self.0.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return super::scout::wake(),
+                Err(now) => count = now,
+            }
+        }
+    }
+
+    pub fn is_given(&self) -> bool {
+        self.switches().is_multiple_of(2)
+    }
+
+    /// Tells «off and on again» from «never touched».
+    pub(super) fn switches(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
     }
 }
 
@@ -123,6 +157,12 @@ pub(super) fn wanted(server: &Arc<Server>) -> Option<Wanted> {
 #[cfg_attr(not(feature = "faces"), allow(dead_code))]
 pub(super) fn prepared(wanted: &Wanted, scenes: Option<Arc<super::scout::Scenes>>) {
     let _ = wanted.source.scenes.set(scenes);
+}
+
+/// A new attempt begins. What the one before has missed may be there again.
+#[cfg_attr(not(feature = "faces"), allow(dead_code))]
+pub(super) fn trying(wanted: &Wanted) {
+    wanted.source.offline.store(false, Ordering::Relaxed);
 }
 
 #[cfg_attr(not(feature = "faces"), allow(dead_code))]

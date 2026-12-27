@@ -168,9 +168,18 @@ struct JellyfinHintCache {
     }
 }
 
+/// What the library needs of the core. The tests of the wiring put their own in its place.
+protocol JellyfinClient: AnyObject {
+    func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void)
+    func cancelPendingObservations()
+    func allowScenes(_ allowed: Bool)
+    func authorizeQueue(of session: OpaquePointer)
+    func share(with server: OpaquePointer)
+}
+
 /// One serial queue owns the opaque client. A stream is a single-use local
 /// reference. Neither the server's URL nor its token is passed to the decoder.
-private final class JellyfinConnection {
+private final class JellyfinConnection: JellyfinClient {
     private let queue = DispatchQueue(label: "OKPlayer.Jellyfin", qos: .userInitiated)
     private let handle = okp_jellyfin_new()
     private let lock = NSLock()
@@ -185,6 +194,11 @@ private final class JellyfinConnection {
             // Revoke its grant now, without waiting for the serial queue.
             if let handle { okp_jellyfin_cancel_reports(handle) }
         }
+    }
+
+    /// At once, ahead of what waits in the queue: a download may be running.
+    func allowScenes(_ allowed: Bool) {
+        if let handle { okp_jellyfin_allow_scenes(handle, allowed) }
     }
 
     /// The session asks this client on its own worker, never on the caller.
@@ -337,6 +351,36 @@ final class JellyfinLibrary {
 
     @ObservationIgnored private var scouted: (account: Int, ahead: Bool)?
 
+    /// Whether the actors on screen are named. Of this Mac, not of the account.
+    private(set) var namesScenes = true
+    @ObservationIgnored private var sceneStore: JellyfinSceneStore?
+    @ObservationIgnored var allowScenes: (Bool) -> Void = { _ in }
+    /// The switch was used. The player asks again for what it needs, and In Focus follows.
+    @ObservationIgnored var namesScenesChanged: () -> Void = {}
+
+    func useSceneStore(_ store: JellyfinSceneStore) {
+        sceneStore = store
+        namesScenes = store.isOn
+        allowScenes(namesScenes)
+    }
+
+    func setNamesScenes(_ on: Bool) {
+        guard on != namesScenes else { return }
+        namesScenes = on
+        sceneStore?.save(on)
+        // The core stops here, also a download. Nothing waits for the server.
+        allowScenes(on)
+        scouted = nil
+        namesScenesChanged()
+    }
+
+    /// Who is on screen in `source`. Nil while the switch is off and in a private session, where
+    /// nobody looks: then In Focus has only the cast.
+    func onScreen(_ source: MediaSource, at seconds: Double,
+                  ask: (String, Double) -> FocusOverlay.OnScreen? = FocusRequest.onScreen) -> FocusOverlay.OnScreen? {
+        namesScenes && !privateSession && source.isJellyfinStream ? ask(source.location, seconds) : nil
+    }
+
     /// The rest of the library waits while the player or an album plays.
     func prepareScenes(during status: Status, plentiful: @autoclosure () -> Bool) {
         let resting = status != .opening && status != .playing && (musicTrack == nil || musicPaused)
@@ -346,7 +390,7 @@ final class JellyfinLibrary {
     /// Let the core work out who is on screen in an open film and, while power
     /// is plentiful, in the rest of the library ahead of time.
     func prepareScenes(ahead: Bool) {
-        guard user != nil, !applyingVisibility, !policyOwed, !privateSession, !previewing,
+        guard namesScenes, user != nil, !applyingVisibility, !policyOwed, !privateSession, !previewing,
               scouted?.account != account || scouted?.ahead != ahead else { return }
         scouted = (account, ahead)
         send(["action": "scout", "library": ahead]) { _ in }
@@ -700,13 +744,17 @@ final class JellyfinLibrary {
         didSet { episodePromptChanged(nextEpisode != nil) }
     }
 
-    convenience init() {
-        let connection = JellyfinConnection()
+    convenience init() { self.init(connection: JellyfinConnection(), defaults: .standard) }
+
+    /// The whole wiring to the core and to what this Mac remembers.
+    convenience init(connection: some JellyfinClient, defaults: UserDefaults) {
         self.init(send: connection.send)
         cancelPendingObservations = connection.cancelPendingObservations
         authorizeQueue = connection.authorizeQueue
         shareClient = connection.share
-        sortStore = JellyfinSortStore(defaults: .standard)
+        sortStore = JellyfinSortStore(defaults: defaults)
+        allowScenes = connection.allowScenes
+        useSceneStore(JellyfinSceneStore(defaults: defaults))
     }
     init(send: @escaping Send) { transport = send }
 
@@ -1000,8 +1048,12 @@ final class JellyfinLibrary {
             guard let self, epoch == account else { return }
             payingPolicy = false
             if reply.expired == true { policyExpired(reply); return }
-            // Whatever this answer is, it is about the list from before.
-            if refreshesAgain { payPolicy(); return }
+            // Try Again is answered by this one when it is good and about the same private libraries.
+            // Sent once more, the core would drop the Play Next that it has just given back.
+            if refreshesAgain, reply.error != nil || (try? privateLibraries()).map(Set.init) != roots {
+                payPolicy()
+                return
+            }
             if let error = reply.error {
                 policyIsOwed(error)
                 answerWaiting(JellyfinReply(error: policyProblem))

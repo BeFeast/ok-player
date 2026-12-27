@@ -274,3 +274,66 @@ fn video_thumbnail_reuses_the_only_image_and_never_probes_missing_art() {
     assert_eq!(request(&mut client, thumb)["images"][ID], Value::Null);
     assert_eq!(calls.join().unwrap().len(), 4);
 }
+
+/// The switch of the viewer reaches the workers of a client, whichever sign-in started them.
+#[cfg(feature = "faces")]
+#[test]
+fn the_scene_switch_holds_for_the_workers_of_a_later_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = Jellyfin::default();
+    let permission = client.scene_permission();
+    let page = |count: usize| {
+        let films: Vec<_> = (1..=count as u128)
+            .map(|n| json!({"Id":Uuid::from_u128(n),"Type":"Movie","Name":"Sky"}))
+            .collect();
+        (200, json!({"Items":films}).to_string().into_bytes(), "")
+    };
+    let library = |n: u128| {
+        json!({"Id":Uuid::from_u128(n),"Name":"Cinema","Type":"CollectionFolder",
+            "CollectionType":"movies"})
+    };
+    let views = json!({"Items":[library(801), library(802)]});
+    let (switch, (asked, films)) = (permission.clone(), std::sync::mpsc::channel());
+    let (url, calls) = serve_with_hook(
+        // A full page, so that the walk goes on to the next one.
+        vec![
+            (200, account(1), ""),
+            (200, views.to_string().into_bytes(), ""),
+            page(36),
+            page(0),
+        ],
+        move |request| {
+            // Whether a title may be shown is not asked any more either.
+            if request.line.contains("/Ancestors") {
+                asked.send(false).unwrap();
+            }
+            if request.line.contains("Trickplay") {
+                asked.send(switch.is_given()).unwrap();
+                switch.allow(false);
+            }
+        },
+    );
+    login(&mut client, &url);
+    // With a private library each title of a page has to be checked.
+    let mut config = config(&dir, false);
+    config["show_adult"] = json!(false);
+    config["private_libraries"] = json!([Uuid::from_u128(802)]);
+    assert!(request(&mut client, config)["error"].is_null());
+    let scout = json!({"action":"scout","library":true});
+    request(&mut client, scout.clone());
+    let wait = Duration::from_secs(30);
+    assert!(films.recv_timeout(wait).unwrap());
+    let Session::Ready(server) = &client.session else {
+        panic!("signed out");
+    };
+    let end = Instant::now() + wait;
+    while Arc::strong_count(server) > 1 {
+        assert!(Instant::now() < end, "the walk goes on");
+        thread::sleep(Duration::from_millis(2));
+    }
+    permission.allow(true);
+    request(&mut client, scout);
+    assert!(films.recv_timeout(wait).unwrap(), "asked while it was off");
+    drop(client);
+    calls.join().unwrap();
+}
