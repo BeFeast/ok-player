@@ -147,7 +147,7 @@ jobs:
         run: ./scripts/tests/wayland-aim-harness.Tests.sh
 
       # The packaging recipes are the only place the licence obligation is
-      # discharged, and none of them is built by a pull request. This pair is
+      # discharged, and a pull request builds no real package. This pair is
       # cheap and static: the checker reads every lane, and the policy tests
       # take one document away from one lane at a time and require the checker
       # to go red for it.
@@ -162,7 +162,11 @@ jobs:
           sudo apt-get update
           # dbus backs the mock-portal file-reveal tests; xvfb, xfwm4 and xdotool back the
           # display-backed toast and window-geometry smokes.
-          sudo apt-get install -y build-essential pkg-config libwayland-dev wayland-protocols libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick
+          sudo apt-get install -y build-essential pkg-config libwayland-dev wayland-protocols libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg cmake ninja-build appstream appstream-compose squashfs-tools unzip dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick rpm zstd
+
+      # After the dependency step: the rpm half needs rpmbuild.
+      - name: The packed AppImage and rpm carry the licence documents
+        run: ./scripts/tests/packaging-license-artifacts.Tests.sh appimage rpm
 
       - name: Linux window regression smoke runner policy tests
         run: ./scripts/tests/linux-window-regression-smokes.Tests.sh
