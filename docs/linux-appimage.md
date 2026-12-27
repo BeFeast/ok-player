@@ -94,7 +94,7 @@ scripts/linux-appimage-release-gate.sh path/to/OK-Player-<version>-x86_64.AppIma
 
 It needs Docker or Podman and takes about 10 minutes. Run it on a builder through the build
 queue rather than on a desktop that is in use. The gate starts a clean Debian 13 container,
-pinned by digest, and runs four steps:
+pinned by digest, and runs five steps:
 
 1. **Libraries.** `ldd` of the player and of the bundled libmpv finds every library. This is
    checked twice: first with only the `Depends` of `scripts/package-linux-deb.sh` installed and
@@ -110,6 +110,12 @@ pinned by digest, and runs four steps:
    retried once with its first-attempt reason and logs preserved in the evidence directory; a
    failed retry or a second distinct failed run fails the gate immediately. A paused run is
    the negative control and has to fail.
+5. **Playback quality.** `scripts/smoke-linux-playback-quality.sh` plays a 60 fps clip with a
+   1 kHz tone. Over 8 s the player must show at least 45 new frames a second with no gap over
+   300 ms, and the sound it sends to a PulseAudio null sink must be that tone, on both channels
+   and at its level all the time, without silence, clipping, or lost or repeated samples. A run with the
+   sound muted and a run with the player stopped for a second are the negative controls and
+   have to fail. The good run gets one second attempt, which the summary names.
 
 Every step writes one line to `summary.txt` in the evidence directory. Each smoke also leaves its
 log and artifacts there. The gate exits 0 only when every line passed. To change what it runs,
@@ -128,6 +134,18 @@ reduced desktop runtime (GTK4, libadwaita, Mesa, desktop audio and VA-API client
 exercising both all three absent and `libxpresent1` alone absent (#1163).
 
 A release verdict uses the defaults.
+
+The container draws and decodes on the CPU, so it bounds stalls and not what a GPU reaches. To
+check hardware decoding, run the quality smoke on a Linux machine with a VA-API GPU, sway and
+PulseAudio:
+
+```sh
+OKP_QUALITY_GPU=required scripts/smoke-linux-playback-quality.sh path/to/OK-Player.AppImage path/to/new-evidence-dir
+```
+
+It adds a 3840x2160 60 fps HEVC Main10 clip that must be decoded by VA-API without copy-back (`vaapi`, not `vaapi-copy`) at 57 fps or more, with
+no gap over 100 ms and at most 1.5 CPU cores. Without `required` this part says `SKIP` on a
+machine whose GPU cannot decode the clip.
 
 For #1090 investigation, run the launch smoke with
 `OKP_SMOKE_MAX_MAIN_LOOP_GAP_MS=1000` to measure GTK poll gaps after surface warm-up.
