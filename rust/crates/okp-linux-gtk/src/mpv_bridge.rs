@@ -2203,6 +2203,9 @@ pub(crate) fn connect_state_poll(
             }
         }
         enforce_hwdec_policy(&state, playback);
+        if let Some(light) = state.borrow().mpv.as_ref().and_then(Mpv::follow_video_load) {
+            eprintln!("Heavy video, light scaling: {light}");
+        }
         run_presentation_exercise(&state, playback);
         let playback = poll_presented_playback(&state, playback);
         let has_media = has_loaded_media(&state);
