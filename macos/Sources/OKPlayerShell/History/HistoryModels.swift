@@ -228,8 +228,14 @@ final class HistoryPageModel {
     /// How many files are gone; the Missing filter is offered while there are any.
     private(set) var missingCount: UInt64 = 0
 
+    /// The viewer chooses another list. What was kept was said about the one before.
     func setCategory(_ selected: HistoryCategory?) {
         guard category != selected || showsMissing else { return }
+        kept = nil
+        list(selected)
+    }
+
+    private func list(_ selected: HistoryCategory?) {
         category = selected
         showsMissing = false
         anchor = nil
@@ -239,6 +245,7 @@ final class HistoryPageModel {
 
     func showMissing() {
         guard !privateSession, !showsMissing else { return }
+        kept = nil
         category = nil
         filters.removeAll()
         showMoreFilters = false
@@ -257,7 +264,8 @@ final class HistoryPageModel {
     func refreshMissing() {
         guard case .success(.missing(let count)) = session.history(.missing) else { return }
         missingCount = count
-        if count == 0 && showsMissing { setCategory(nil) }
+        // Not the viewer's choice: right after Remove Missing its word about the rest has to stay.
+        if count == 0 && showsMissing { list(nil) }
     }
 
     func setFilter(_ facet: Facet, to value: String?) {
@@ -312,8 +320,12 @@ final class HistoryPageModel {
     private(set) var notice: String? {
         didSet { kept = nil }
     }
-    /// What Remove Missing has left in the history. No failure, so not a notice. It leaves with the next action.
+    /// What Remove Missing has left in the history. No failure, so not a notice. It leaves with the
+    /// next action, with another list and when History is opened again.
     private(set) var kept: String?
+
+    /// History is opened again.
+    func reopened() { kept = nil }
     var hasMore: Bool {
         if case .sections = content { return endCap.isEmpty }
         return false

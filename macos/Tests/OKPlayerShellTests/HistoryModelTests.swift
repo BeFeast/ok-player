@@ -791,6 +791,60 @@ final class HistoryModelTests: XCTestCase {
         }
     }
 
+    /// Removes two of three files. The third is no longer listed as missing, so the page turns to All by itself.
+    private func removeAllButOne(_ model: HistoryPageModel) {
+        let files = ["one.mkv", "two.mkv", "three.mkv"].map { "/Users/example/Downloads/\($0)" }
+        let rows = session.answer
+        var missing = files
+        session.answer = { query in
+            switch query {
+            case .missing: return .history(result: .missing(count: UInt64(missing.count)))
+            case .libraryMarks: return Self.marks([files[2]])
+            default: return rows(query)
+            }
+        }
+        session.reply = { _ in
+            missing = []
+            return .history(result: .done)
+        }
+        model.showMissing()
+        model.requestRemoveMissing()
+    }
+
+    func testWhatWasKeptStaysUntilTheViewerChoosesAnotherList() throws {
+        let choices: [(String, (HistoryPageModel) -> Void)] = [
+            ("a category", { $0.setCategory(.movie) }), ("Missing", { $0.showMissing() }),
+        ]
+        for (name, choose) in choices {
+            _ = try rememberMissing(["one.mkv", "two.mkv", "three.mkv"])
+            let model = pageModel()
+            removeAllButOne(model)
+            XCTAssertFalse(model.showsMissing, "an empty filter has given way to All")
+            XCTAssertEqual(model.kept, "1 file was kept: it may still exist")
+            model.refresh()
+            model.refreshMissing()
+            XCTAssertNotNil(model.kept, "nobody has chosen anything")
+            choose(model)
+            XCTAssertNil(model.kept, name)
+        }
+    }
+
+    func testWhatWasKeptIsNotSaidAgainWhenHistoryIsOpenedAgain() throws {
+        _ = try rememberMissing(["one.mkv", "two.mkv", "three.mkv"])
+        for elsewhere in [PlayerSection.home, .library] {
+            let history = HistoryIntegration(session: session.link, open: { _, _ in }, openFile: {}, reveal: { _ in })
+            history.page.confirmRemoveMissing = nil
+            history.present(.history)
+            removeAllButOne(history.page)
+            XCTAssertNotNil(history.page.kept)
+            history.present(.history)
+            XCTAssertNotNil(history.page.kept, "it was open all the time")
+            history.present(elsewhere)
+            history.present(.history)
+            XCTAssertNil(history.page.kept, "\(elsewhere)")
+        }
+    }
+
     func testTheRemovalOfOneFileSpeaksOfOne() {
         typealias Page = HistoryPageModel
         XCTAssertEqual(Page.removalText(of: 1, stayed: 0, changed: true), "Missing file removed from history")

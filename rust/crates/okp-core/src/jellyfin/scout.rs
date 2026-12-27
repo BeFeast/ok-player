@@ -300,6 +300,8 @@ impl Job {
         let mut next = 0;
         loop {
             if !self.permission.is_given() {
+                // Off may have come after the last film of a page, with no word from `sweep`.
+                self.engine = None;
                 self.pause_while(Duration::from_secs(3600), || !self.permission.is_given());
             }
             self.make_way();
@@ -326,10 +328,13 @@ impl Job {
         }
     }
 
-    /// Wait the full time, unless the session ends or the viewer switches.
+    /// Wait the full time, unless the session ends or the viewer switches. That
+    /// may have happened before the wait, during a request or the last frame.
     fn pause(&self, time: Duration) {
         let switches = self.permission.switches();
-        self.pause_while(time, || self.permission.switches() == switches);
+        self.pause_while(time, || {
+            !self.switched_off() && self.permission.switches() == switches
+        });
     }
 
     /// Someone who switches off and on again wants another try now.
@@ -1016,6 +1021,46 @@ mod tests {
                 "library: {library}"
             );
             assert_eq!(calls.join().unwrap().len(), 2);
+        }
+    }
+
+    /// The walk is over the film when it notices, so no request and no frame tells it.
+    #[test]
+    fn switched_off_at_the_end_of_a_film_the_library_walk_rests_without_the_models() {
+        let mut full: Vec<_> = (2..=PAGE as u128)
+            .map(|id| json!({"Id":Uuid::from_u128(id), "Type":"Movie", "Name":"Sky"}))
+            .collect();
+        full.push(film(1, &[8]));
+        for (what, films, status) in [
+            ("the server fails", vec![film(1, &[8])], 503),
+            ("the last film of a full page", full, 404),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let permission = ScenePermission::default();
+            let (switch, mut asked) = (permission.clone(), 0);
+            let list = json!({"Items":films}).to_string().into_bytes();
+            let (address, calls) =
+                serve_with_hook(vec![(200, list, ""), (status, vec![], "")], move |_| {
+                    asked += 1;
+                    if asked == 2 {
+                        switch.allow(false);
+                    }
+                });
+            let server = Arc::new(Server::new(&address).unwrap());
+            let mut job = job(&server, folder.path());
+            job.permission = permission.clone();
+            job.library = Some(turn(&permission));
+            let stop = job.stop.clone();
+            let worker = std::thread::spawn(move || {
+                job.walk();
+                job
+            });
+            wait("switched off", || !permission.is_given());
+            wait_until_it_rests(&server);
+            stop.store(true, Ordering::Release);
+            wake();
+            assert!(worker.join().unwrap().engine.is_none(), "{what}");
+            assert_eq!(calls.join().unwrap().len(), 2, "{what}");
         }
     }
 
