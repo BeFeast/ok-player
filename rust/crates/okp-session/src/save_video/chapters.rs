@@ -221,7 +221,10 @@ impl ChapterSave<'_> {
             Err(Unsaved::Cancelled) => return Err(Unmade::Cancelled),
             Err(_) => return Err(Unmade::Container),
         };
-        let full = text.contains("No space left") || text.contains("quota exceeded");
+        // The last one is a disk whose files end at 4 GB.
+        let full = ["No space left", "quota exceeded", "File too large"]
+            .iter()
+            .any(|reason| text.contains(reason));
         let written = fs::metadata(&output).is_ok_and(|file| file.len() > 0);
         if status.success() && written && !full {
             return Ok((output, folder));

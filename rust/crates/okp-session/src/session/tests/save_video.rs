@@ -1257,11 +1257,11 @@ fn a_save_joins_the_running_replay_download_of_its_video() {
     assert!(joinable(), "a dismissed chooser gives it up");
 }
 
-/// #812: a Save that begins in a private session has nothing to do with a download of the
-/// cache and tells nobody where the file went.
+/// #812: a Save that begins in a private session downloads by itself, also when the cache has
+/// a download of the same video, and tells nobody where the file went.
 #[cfg(unix)]
 #[test]
-fn a_private_save_leaves_the_running_replay_download_alone() {
+fn a_private_save_downloads_by_itself_and_leaves_no_record() {
     let temp = unique_temp_dir("okp-save-video-share-private");
     let root = temp.path();
     let payload_path = root.join("source.mkv");

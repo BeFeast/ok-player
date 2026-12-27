@@ -697,6 +697,10 @@ fn a_full_or_lost_disk_is_not_blamed_on_the_video() {
             "full",
             "echo part > \"$out\"; echo 'No space left on device' >&2; exit 1",
         ),
+        (
+            "too-large",
+            "echo part > \"$out\"; echo 'Error writing trailer: File too large' >&2; exit 1",
+        ),
         ("lost", "rm -rf \"$root/videos\"; exit 1"),
     ] {
         let mut bench = Bench::downloading(name);

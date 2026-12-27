@@ -215,6 +215,15 @@ impl CachedReplayProbe {
         self.probe.duration
     }
 
+    /// Whether the page answered only to cookies other than `cookie_args`, such as those the
+    /// viewer has taken away since.
+    pub(crate) fn needs_other_cookies(&self, cookie_args: &[String]) -> bool {
+        self.access
+            .iter()
+            .position(|arg| arg == "--cookies" || arg == "--cookies-from-browser")
+            .is_some_and(|cookies| self.access[cookies..] != *cookie_args)
+    }
+
     /// The probe of a page that says its video is this long.
     #[cfg(test)]
     pub(crate) fn of_duration(duration: Option<f64>) -> Self {

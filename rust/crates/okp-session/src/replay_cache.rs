@@ -1864,19 +1864,21 @@ impl SessionReplayCache {
         self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
         let control = Arc::new(DownloadControl::default());
         let worker_control = Arc::clone(&control);
+        let cookie_args = if self.private_session {
+            Vec::new()
+        } else {
+            self.youtube_cookie_args.clone()
+        };
+        let with_cookies = !cookie_args.is_empty();
+        // A resumed download does not go on with cookies the viewer has changed or taken away
+        // since: the page is asked again.
+        let cached_probe = cached_probe.filter(|probe| !probe.needs_other_cookies(&cookie_args));
         let probe_slot = Arc::new(Mutex::new(cached_probe.clone()));
         let worker_probe_slot = Arc::clone(&probe_slot);
         let events = Arc::clone(&self.events);
         let completed_meta = Arc::clone(&self.completed_meta);
         let notify = Arc::clone(&self.notify);
         let js_runtime = self.js_runtime.clone();
-        let cookie_args = if self.private_session {
-            Vec::new()
-        } else {
-            self.youtube_cookie_args.clone()
-        };
-
-        let with_cookies = !cookie_args.is_empty();
 
         push_event(&events, &notify, MediaDownloadEvent::Started { job_id });
 
@@ -2128,8 +2130,8 @@ impl SessionReplayCache {
                             eprintln!("Replay download excluded: {reason}");
                         }
                         MediaDownloadOutcome::Failed { message } => {
-                            // The cache may try again later; the Save says so now, as after
-                            // a failed download of its own.
+                            // The cache may try again later. The Save does not wait for it:
+                            // it downloads by itself, or fails now if that is certain to fail.
                             if let Some(share) = share {
                                 share.settle(SharedOutcome::failed(message.clone()));
                             }
@@ -3607,6 +3609,87 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
             staging: active.staging,
             cached_probe: Some(CachedReplayProbe::of_duration(Some(20.0))),
         });
+    }
+
+    /// A private session has to end every download with the viewer's cookies, so none may run
+    /// that the cache takes for one without them.
+    #[cfg(unix)]
+    #[test]
+    fn a_resumed_download_leaves_out_cookies_that_were_taken_away() {
+        use okp_core::replay_handoff::SchedulerConfig;
+        use okp_core::youtube_access::ExternalCookies;
+
+        let url = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+        let steady = PlaybackDemand {
+            playing: true,
+            cache_duration: Some(12.0),
+            time_pos: Some(2.0),
+            duration: Some(20.0),
+            since_last_seek: Some(Duration::from_secs(5)),
+            ..PlaybackDemand::default()
+        };
+        for kept in [true, false] {
+            let root = tempfile::tempdir().expect("cache dir");
+            let tool = root.path().join("yt-dlp");
+            // The page answers only to the cookies until it is open to everyone. The first
+            // download fails and the next one stays.
+            okp_test_fixtures::write_executable(
+                &tool,
+                format!(
+                    r#"#!/usr/bin/env bash
+root='{root}'
+case " $* " in
+  *" --dump-single-json "*)
+    [[ " $* " == *" --cookies "* || -e "$root/open" ]] || exit 1
+    echo '{{"_type":"video","id":"Tai4Dh1suDY","duration":20.0,"availability":"public","is_live":false}}'
+    exit 0 ;;
+esac
+echo " $* " >> "$root/downloads"
+[[ $(wc -l < "$root/downloads") -gt 1 ]] || exit 1
+exec sleep 600
+"#,
+                    root = root.path().display()
+                ),
+            );
+            let file = root.path().join("cookies.txt");
+            std::fs::write(&file, "# Netscape HTTP Cookie File\n").unwrap();
+            let cookies = ExternalCookies::File(file);
+            let mut cache = cache_with(root.path(), tool.to_str());
+            cache.scheduler = ReplayDownloadScheduler::with_config(SchedulerConfig {
+                transient_retry_backoff: Duration::from_millis(15),
+                ..SchedulerConfig::default()
+            });
+            let with_cookies_until =
+                |cache: &mut SessionReplayCache, downloads: usize| -> Vec<bool> {
+                    let deadline = Instant::now() + crate::WAIT_LIMIT;
+                    loop {
+                        cache.poll_with_demand(1, Some(url), &steady, false);
+                        let log = std::fs::read_to_string(root.path().join("downloads"))
+                            .unwrap_or_default();
+                        if log.lines().count() == downloads {
+                            break log
+                                .lines()
+                                .map(|call| call.contains(" --cookies "))
+                                .collect();
+                        }
+                        assert!(Instant::now() < deadline, "{downloads}: {log}");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                };
+
+            cache.set_youtube_cookies(Some(&cookies));
+            cache.offer_stream(url.to_owned(), 1, Some("best".to_owned()));
+            let used = with_cookies_until(&mut cache, 1);
+            assert_eq!(used, [true]);
+            if !kept {
+                std::fs::write(root.path().join("open"), b"").unwrap();
+                cache.set_youtube_cookies(None);
+            }
+            let used = with_cookies_until(&mut cache, 2);
+            assert_eq!(used, [true, kept]);
+            assert_eq!(cache.share_download(url, Some("best")).is_none(), kept);
+            cache.shutdown();
+        }
     }
 
     fn unix_rules() -> PartialCopyRules {
