@@ -256,6 +256,9 @@ pub(crate) fn start_lane(
         let list = okp_core::playlist::Playlist::from_items(items, Some(&current), false);
         let mut queue = SessionPlaylist::from(list);
         queue.new_queue_opened(state.private_session);
+        if let Some(library) = state.library.upgrade() {
+            library.fill_queue(&state, lane, &mut queue);
+        }
         std::mem::replace(&mut state.playlist, queue)
     };
     let private = state.borrow().private_session;

@@ -74,6 +74,19 @@ pub(crate) fn apply_endfile_error(
     }
 }
 
+/// Whether the queue goes on by itself to a row that can open. When none can, the player would
+/// close without a word: the card of the title that failed says why, and Up Next stays.
+fn another_row_follows(state: &PlayerState) -> bool {
+    use okp_core::jellyfin::{is_resume_placeholder, is_unavailable_playlist_stream};
+    let opens = |item: &PlaylistItem| match item {
+        PlaylistItem::Url(url) => {
+            !is_resume_placeholder(url) && !is_unavailable_playlist_stream(url)
+        }
+        PlaylistItem::Local(_) => true,
+    };
+    state.playlist.list().auto_advance_matching(opens).is_some()
+}
+
 pub(crate) fn apply_endfile_error_with_marker(
     state: &Rc<RefCell<PlayerState>>,
     error: std::ffi::c_int,
@@ -81,18 +94,32 @@ pub(crate) fn apply_endfile_error_with_marker(
     ended_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> Option<String> {
-    let diagnostic = state
+    let saved_failure = state
         .borrow()
         .current_url
         .as_deref()
-        .and_then(okp_core::jellyfin::saved_open_failure)
-        .unwrap_or_else(|| {
-            okp_core::playback_failure::diagnose_mpv_failure(
-                error,
-                diagnostic_messages,
-                configured_codec_environment(),
-            )
-        });
+        .and_then(okp_core::jellyfin::saved_open_failure);
+    // A network failure also withdraws the ticket. Only a confirmed refusal has a
+    // saved diagnostic, and the session excludes account hours and explicit opens.
+    if saved_failure.is_some() && !is_stale_source_event(state, ended_entry, ended_path) {
+        let skip = {
+            let state = state.borrow();
+            current_history_source(&state)
+                .is_some_and(|item| state.playlist.skips_failed_load(&item))
+                && another_row_follows(&state)
+        };
+        if skip {
+            advance_playlist_on_eof(state);
+            return None;
+        }
+    }
+    let diagnostic = saved_failure.unwrap_or_else(|| {
+        okp_core::playback_failure::diagnose_mpv_failure(
+            error,
+            diagnostic_messages,
+            configured_codec_environment(),
+        )
+    });
     let fatal_marker = (diagnostic.kind
         == okp_core::playback_failure::PlaybackFailureKind::MissingCodec)
         .then(|| {
@@ -2086,7 +2113,24 @@ pub(crate) fn queue_playlist_items(
 ) -> QueueOutcome {
     let mut state = state.borrow_mut();
     let current = current_history_source(&state);
-    state.playlist.queue(items, mode, current.as_ref())
+    // The queue keeps the page of a playlist under one address, however it was written.
+    let as_kept = |item: &PlaylistItem| match item {
+        PlaylistItem::Url(url) => PlaylistItem::Url(
+            PlaylistPage::parse(url).map_or_else(|| url.clone(), PlaylistPage::into_url),
+        ),
+        PlaylistItem::Local(_) => item.clone(),
+    };
+    let asked: Vec<_> = items.iter().map(as_kept).collect();
+    let outcome = state.playlist.queue(items, mode, current.as_ref());
+    let added = match outcome {
+        QueueOutcome::Queued(count) => Some(count),
+        QueueOutcome::AlreadyQueued => Some(0),
+        _ => None,
+    };
+    if let (Some(added), Some(library)) = (added, state.library.upgrade()) {
+        library.remember_queued(&state, &asked, added, mode);
+    }
+    outcome
 }
 
 pub(crate) fn queue_media_paths(
@@ -2205,11 +2249,25 @@ pub(crate) fn play_playlist_item_next(state: &Rc<RefCell<PlayerState>>, index: u
 }
 
 pub(crate) fn remove_playlist_item(state: &Rc<RefCell<PlayerState>>, index: usize) -> bool {
-    state.borrow_mut().playlist.remove(index)
+    let mut state = state.borrow_mut();
+    let row = state.playlist.list().get(index).cloned();
+    let removed = state.playlist.remove(index);
+    if removed && let (Some(row), Some(library)) = (row, state.library.upgrade()) {
+        // The same file can stand in the queue once more.
+        let left = state.playlist.list().items();
+        library.forget_rows(|gone| *gone == row && !left.contains(gone));
+    }
+    removed
 }
 
 pub(crate) fn clear_playlist_queue(state: &Rc<RefCell<PlayerState>>) -> bool {
-    state.borrow_mut().playlist.clear_queue()
+    let mut state = state.borrow_mut();
+    let rows = state.playlist.list().items().to_vec();
+    let cleared = state.playlist.clear_queue();
+    if cleared && let Some(library) = state.library.upgrade() {
+        library.forget_rows(|gone| rows.contains(gone));
+    }
+    cleared
 }
 
 pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {

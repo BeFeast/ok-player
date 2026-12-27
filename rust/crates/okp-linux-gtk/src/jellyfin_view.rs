@@ -6,6 +6,7 @@
 //! fits them: films and episodes in Video, songs in Music, so the two queues never mix.
 //! Where the viewer is in a film is kept by [`crate::jellyfin_viewing`].
 
+use self::up_next::IncomingQueue;
 use super::*;
 use crate::jellyfin_viewing::{Playhead, RequestQueue, Viewing, ViewingPlace};
 use okp_core::jellyfin::Jellyfin;
@@ -608,14 +609,6 @@ struct Returning {
     choice: Choice,
 }
 
-/// The album that was chosen last, until it opens or fails.
-struct AlbumOnItsWay {
-    choice: Choice,
-    /// What the viewer adds to Up Next meanwhile, and whether a private session was on then. It is
-    /// in the queue in front already. The album brings a queue of its own, so it goes behind it too.
-    added: Vec<(Vec<PlaylistItem>, bool)>,
-}
-
 /// Who a film or episode belongs to: "Series · S1 E3", or a film's year.
 fn video_credit(video: &Value) -> Option<String> {
     let Some(series) = video["series"].as_str().filter(|name| !name.is_empty()) else {
@@ -680,15 +673,11 @@ pub(crate) struct LibrarySurface {
     hidings: Cell<u64>,
     /// The libraries that the server lists without adult content.
     plain_roots: RefCell<HashSet<String>>,
-    /// The songs of an album are not told because adult content was turned off meanwhile.
-    songs_hidden: Cell<bool>,
     /// The photos that are open, each in a window of its own.
     photo_windows: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
     /// How many films and albums were asked for to play and not answered yet.
     plays_asked: Cell<u32>,
-    album_on_its_way: RefCell<Option<AlbumOnItsWay>>,
-    /// The number of the film that was asked for last, until the server has answered.
-    film_on_its_way: Cell<Option<Choice>>,
+    incoming: RefCell<Option<IncomingQueue>>,
     /// When the policy failed that brings the albums of the Music page. It is asked for again.
     albums_failed: Cell<Option<Instant>>,
     /// Libraries whose albums did not all come. They are read again when the viewer
@@ -956,11 +945,9 @@ impl LibrarySurface {
             policy_sent: Cell::new(None),
             hidings: Cell::new(0),
             plain_roots: RefCell::default(),
-            songs_hidden: Cell::new(false),
             photo_windows: RefCell::default(),
             plays_asked: Cell::new(0),
-            album_on_its_way: RefCell::default(),
-            film_on_its_way: Cell::default(),
+            incoming: RefCell::default(),
             albums_failed: Cell::new(None),
             albums_left: RefCell::default(),
             films_from: RefCell::default(),
@@ -1376,7 +1363,15 @@ impl LibrarySurface {
         album_id: String,
         done: impl FnOnce(Option<Vec<RemoteMusicTrack>>) + 'static,
     ) {
-        self.track_page(root_id, album_id, 0, Vec::new(), done);
+        let Some(me) = self.me() else { return };
+        self.track_page(root_id, album_id, 0, Vec::new(), move |result| {
+            if let Err(reason) = result.as_ref()
+                && *reason != CHOOSE_ALBUM_AGAIN
+            {
+                me.show_toast(reason);
+            }
+            done(result.ok());
+        });
     }
 
     fn track_page(
@@ -1385,22 +1380,19 @@ impl LibrarySurface {
         album_id: String,
         offset: u64,
         mut tracks: Vec<RemoteMusicTrack>,
-        done: impl FnOnce(Option<Vec<RemoteMusicTrack>>) + 'static,
+        done: impl FnOnce(Result<Vec<RemoteMusicTrack>, &str>) + 'static,
     ) {
         let request = json!({"action":"children","root":root_id,"parent":album_id,"offset":offset,
             "music":true,"reader":"albums"});
         let hidings = self.hidings.get();
         self.send(request, move |me, reply| {
             if me.hidings.get() != hidings {
-                me.songs_hidden.set(true);
-                done(None);
-                me.songs_hidden.set(false);
+                done(Err(CHOOSE_ALBUM_AGAIN));
                 return;
             }
             if let Some(error) = reply["error"].as_str() {
                 me.withdraw(&reply);
-                me.show_toast(error);
-                done(None);
+                done(Err(error));
                 return;
             }
             tracks.extend(
@@ -1424,7 +1416,7 @@ impl LibrarySurface {
                 me.track_page(root_id, album_id, next, tracks, done);
             } else {
                 tracks.sort_by_key(|t| (t.disc, t.number.unwrap_or(u32::MAX)));
-                done(Some(tracks));
+                done(Ok(tracks));
             }
         });
     }
@@ -1462,10 +1454,8 @@ impl LibrarySurface {
     fn choose_album(&self) -> Choice {
         self.returning.take();
         let choice = crate::playlist_ops::choose(&self.state);
-        *self.album_on_its_way.borrow_mut() = Some(AlbumOnItsWay {
-            choice,
-            added: Vec::new(),
-        });
+        self.incoming
+            .replace(Some(IncomingQueue::new(choice, MediaLane::Music)));
         choice
     }
 
@@ -1479,21 +1469,20 @@ impl LibrarySurface {
         crate::playlist_ops::is_last_choice(&self.state, choice)
     }
 
-    /// The album chosen with this number opens now, or will not. Returns what goes behind it.
-    fn album_settled(&self, choice: Choice) -> Vec<(Vec<PlaylistItem>, bool)> {
-        let mut album = self.album_on_its_way.borrow_mut();
-        let settled = album.take_if(|album| album.choice == choice);
-        settled.map_or_else(Vec::new, |album| album.added)
+    fn album_failed(&self, choice: Choice, reason: &str) {
+        let message = self
+            .settled(choice)
+            .map(|open| open.failure(reason, self.state.borrow().private_session));
+        self.show_toast(message.as_deref().unwrap_or(reason));
     }
 
     /// Whether the last choice is a film or an album that the server has not answered yet.
     pub(crate) fn has_a_choice_on_its_way(&self) -> bool {
-        let album = self.album_on_its_way.borrow();
+        let incoming = self.incoming.borrow();
         let returning = self.returning.borrow();
         [
-            album.as_ref().map(|album| album.choice),
+            incoming.as_ref().map(|open| open.choice),
             returning.as_ref().map(|film| film.choice),
-            self.film_on_its_way.get(),
         ]
         .into_iter()
         .flatten()
@@ -1519,30 +1508,33 @@ impl LibrarySurface {
             self.choose_album()
         };
         self.plays_asked.set(self.plays_asked.get() + 1);
-        self.load_music_album_tracks(root_id.clone(), album_id.clone(), move |tracks| {
-            read(tracks.as_ref());
-            // Whatever was chosen while they were read is the later choice.
-            let chosen = enqueue_only || me.is_last(choice);
-            if me.songs_hidden.get() && chosen {
-                me.show_toast(CHOOSE_ALBUM_AGAIN);
-            }
-            if let Some(tracks) = tracks.filter(|_| chosen) {
-                me.play_chosen_album(
-                    root_id,
-                    album_id,
-                    tracks,
-                    start_index,
-                    shuffle,
-                    enqueue_only,
-                    private,
-                    choice,
-                );
-            } else {
-                me.album_settled(choice);
-            }
-            // Not before the album itself is asked for: a policy waits for that too.
-            me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
-        });
+        self.track_page(
+            root_id.clone(),
+            album_id.clone(),
+            0,
+            Vec::new(),
+            move |tracks| {
+                read(tracks.as_ref().ok());
+                match tracks {
+                    _ if !enqueue_only && !me.is_last(choice) => {
+                        me.settled(choice);
+                    }
+                    Ok(tracks) => me.play_chosen_album(
+                        root_id,
+                        album_id,
+                        tracks,
+                        start_index,
+                        shuffle,
+                        enqueue_only,
+                        private,
+                        choice,
+                    ),
+                    Err(reason) => me.album_failed(choice, reason),
+                }
+                // Not before the album itself is asked for: a policy waits for that too.
+                me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
+            },
+        );
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1558,8 +1550,7 @@ impl LibrarySurface {
         choice: Choice,
     ) {
         if start_index >= tracks.len() {
-            self.album_settled(choice);
-            self.show_toast("No playable tracks in this album.");
+            self.album_failed(choice, "No playable tracks in this album.");
             return;
         }
         let mut ordered: Vec<_> = tracks.into_iter().map(|t| t.id).collect();
@@ -1795,11 +1786,14 @@ impl LibrarySurface {
                 if reply["expired"] == true && me.model.borrow().user.is_some() {
                     // From Home or Music nobody sees the page that says so.
                     let asked = me.returning.borrow().is_some() || me.plays_asked.get() > 0;
+                    let pending = me.incoming.take().filter(|open| me.is_last(open.choice));
                     me.leave_account(true);
                     let message = "Your Jellyfin sign-in has expired. Sign in again.";
                     me.set_notice(Some(message));
                     if asked {
-                        me.show_toast(message);
+                        let failure = pending
+                            .map(|open| open.failure(message, me.state.borrow().private_session));
+                        me.show_toast(failure.as_deref().unwrap_or(message));
                     }
                     return;
                 }
@@ -2031,7 +2025,7 @@ impl LibrarySurface {
             crate::music_lane::retire_jellyfin(&self.state);
             self.hidings.set(self.hidings.get() + 1);
             self.hide_catalogue();
-            self.album_on_its_way.take(); // it does not open, and what was added may be dead now
+            self.forget_songs(okp_core::jellyfin::is_direct_play);
             self.returning.take();
             if returns {
                 self.tell(CHOOSE_FILM_AGAIN);
@@ -2224,8 +2218,7 @@ impl LibrarySurface {
         self.viewing_writable.set(false);
         self.policy_sent.set(None);
         self.plays_asked.set(0);
-        self.album_on_its_way.take();
-        self.film_on_its_way.set(None);
+        self.incoming.take();
         self.chosen_title.take();
         crate::queue_resume::title_given_up(&mut self.state.borrow_mut(), None);
         self.albums_failed.set(None);
@@ -2745,6 +2738,7 @@ impl LibrarySurface {
         if albums_changed {
             self.notify_music_albums();
         }
+        self.forget_songs(okp_core::jellyfin::is_withdrawn_song);
         crate::music_lane::withdraw_songs(&self.state);
     }
 
@@ -3677,6 +3671,8 @@ impl LibrarySurface {
         if self.pending_collection.take().is_some() {
             self.epoch.set(self.epoch.get() + 1); // the library stays on its page behind the film
         }
+        self.incoming
+            .replace(Some(IncomingQueue::new(choice, MediaLane::Video)));
         self.open_chosen_video(id, version, start, phone, private, choice);
     }
 
@@ -3710,19 +3706,17 @@ impl LibrarySurface {
             request["edition"] = "".into();
         }
         self.show_toast("Opening…");
-        self.film_on_its_way.set(Some(choice));
         let clearings = self.viewing.clearings();
         let hidings = self.hidings.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(request, move |me, reply| {
             me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
-            if me.film_on_its_way.get() == Some(choice) {
-                me.film_on_its_way.set(None);
-            }
             if phone.as_ref().is_some_and(|phone| !(phone.wanted)()) {
+                me.settled(choice);
                 return;
             }
             if !me.is_last(choice) {
+                me.settled(choice);
                 if let Some(phone) = &phone {
                     phone.fail("Something else was chosen on the player.");
                 }
@@ -3741,6 +3735,7 @@ impl LibrarySurface {
                 return;
             }
             let failed = |message: &str| {
+                me.settled(choice);
                 me.set_notice(Some(message));
                 me.show_toast(message);
                 if let Some(phone) = &phone {
@@ -3769,6 +3764,7 @@ impl LibrarySurface {
                         failed("OK Player could not start this Jellyfin stream.");
                         return;
                     }
+                    me.settled(choice);
                     okp_core::jellyfin::film_begins(stream);
                     if private {
                         // Now, and not once it plays: the session may end while it loads.
@@ -4049,13 +4045,13 @@ impl LibrarySurface {
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
             move |me, reply| {
                 me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
-                let added = me.album_settled(choice);
                 // Whatever was chosen since is the later choice.
                 if !append && !me.is_last(choice) {
+                    me.settled(choice);
                     return;
                 }
                 if me.hidings.get() != hidings {
-                    me.show_toast(CHOOSE_ALBUM_AGAIN);
+                    me.album_failed(choice, CHOOSE_ALBUM_AGAIN);
                     return;
                 }
                 let urls: Vec<_> = reply["streams"]
@@ -4065,7 +4061,8 @@ impl LibrarySurface {
                     .filter_map(Value::as_str)
                     .collect();
                 if urls.is_empty() {
-                    me.show_toast(
+                    me.album_failed(
+                        choice,
                         reply["error"]
                             .as_str()
                             .unwrap_or("This album is unavailable."),
@@ -4083,18 +4080,31 @@ impl LibrarySurface {
                     return;
                 }
                 if append {
-                    me.add_album(items, private, choice);
+                    let title = me
+                        .model
+                        .borrow()
+                        .music_albums
+                        .iter()
+                        .find(|album| album.id == parent)
+                        .map(|album| album.title.clone());
+                    me.add_album(
+                        items,
+                        private,
+                        choice,
+                        title.as_deref().unwrap_or("the album"),
+                    );
                     return;
                 }
                 let starts = crate::playlist_ops::opens_late_after(&me.state, late, || {
                     crate::music_lane::start_lane(&me.state, MediaLane::Music, items, index, 0.0)
                 });
                 if starts {
+                    me.settled(choice);
                     if let Some(handler) = me.on_played.borrow().clone() {
                         handler(MediaLane::Music);
                     }
                 } else {
-                    me.show_toast("Could not start this album.");
+                    me.album_failed(choice, "Could not start this album.");
                     return;
                 }
                 let mut state = me.state.borrow_mut();
@@ -4106,51 +4116,8 @@ impl LibrarySurface {
                         state.playlist.set_url_title(url.to_owned(), title);
                     }
                 }
-                drop(state);
-                for (items, private) in added {
-                    let state = me.state.borrow();
-                    let over = private && !state.private_session;
-                    // A public queue names nothing that a private session added.
-                    let names = over && crate::music_lane::appends_in_public(&state);
-                    drop(state);
-                    if !names {
-                        crate::music_lane::append_album(&me.state, items);
-                    }
-                }
             },
         );
-    }
-
-    pub(crate) fn append_album(&self, items: Vec<PlaylistItem>) {
-        let private = self.state.borrow().private_session;
-        self.add_album(items, private, self.click_on_up_next());
-    }
-
-    /// `private`: it was chosen in a private session, which may be over by now. `clicked`: the
-    /// number of that click. An album that was chosen after it brings a queue without this one.
-    fn add_album(&self, items: Vec<PlaylistItem>, private: bool, clicked: Choice) {
-        let outcome = crate::music_lane::append_album(&self.state, items.clone());
-        let nothing_plays = matches!(outcome, QueueOutcome::NothingLoaded);
-        let over = private && !self.state.borrow().private_session;
-        let goes_behind_an_album = {
-            let mut album = self.album_on_its_way.borrow_mut();
-            let album = album.as_mut().filter(|album| {
-                self.is_last(album.choice)
-                    && clicked > album.choice
-                    && !matches!(outcome, QueueOutcome::NothingQueueable)
-                    && !(nothing_plays && over)
-            });
-            album.map(|album| album.added.push((items, private)))
-        }
-        .is_some();
-        let message = match outcome {
-            QueueOutcome::Queued(_) => "Added album to Up Next",
-            QueueOutcome::NothingLoaded if goes_behind_an_album => "Added album to Up Next",
-            QueueOutcome::AlreadyQueued => "Already in Up Next",
-            QueueOutcome::NothingLoaded => "Play a song before adding an album to Up Next",
-            QueueOutcome::NothingQueueable => "Could not add this album.",
-        };
-        self.show_toast(message);
     }
 
     fn start_at(&self, lane: MediaLane, stream: &str, position: f64) -> bool {
@@ -4974,6 +4941,7 @@ pub(crate) fn visibility_request(
 mod resumed_queue;
 #[cfg(test)]
 mod shelf_tests;
+mod up_next;
 
 #[cfg(test)]
 mod tests {

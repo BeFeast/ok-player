@@ -74,6 +74,7 @@ struct Host {
     expired: AtomicBool,
     /// The answer to "how can this be played" waits.
     slow: AtomicBool,
+    playback_status: AtomicUsize,
     /// It has a library of films, which the viewer can open.
     library: AtomicBool,
     /// So many more albums are in its library of music.
@@ -120,6 +121,7 @@ impl Server {
             away: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
+            playback_status: AtomicUsize::new(0),
             library: AtomicBool::new(false),
             more_albums: AtomicUsize::new(0),
             bad_page: AtomicUsize::new(0),
@@ -205,11 +207,14 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     let address = line.split(' ').nth(1).unwrap_or("");
     let (route, query) = address.split_once('?').unwrap_or((address, ""));
     let bad = host.bad_status.load(Ordering::SeqCst);
+    let playback_status = host.playback_status.load(Ordering::SeqCst);
     let (status, headers, body) = if bad != 0
         && query.contains(&format!("parentId={MUSIC}"))
         && first_row(query) == host.bad_page.load(Ordering::SeqCst)
     {
         (bad as u16, String::new(), NOT_PERMITTED.to_vec())
+    } else if route.ends_with("/PlaybackInfo") && playback_status != 0 {
+        (playback_status as u16, String::new(), Vec::new())
     } else if route.ends_with("/Ancestors") && host.refused.lock().unwrap().contains(MOVIES) {
         (404, String::new(), Vec::new())
     } else if host.refuses(query) {
