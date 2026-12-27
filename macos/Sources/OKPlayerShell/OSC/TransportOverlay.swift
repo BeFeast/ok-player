@@ -556,13 +556,6 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         return true
     }
 
-    /// Whether a scroll at `point` (window coordinates) changes the volume: over the
-    /// video or these controls, but not over a view laid over them, such as the Up
-    /// Next panel, which scrolls its own list.
-    func takesScroll(at point: NSPoint) -> Bool {
-        takesInput(at: point, hit: windowHit(at: point))
-    }
-
     private func windowHit(at point: NSPoint) -> NSView? {
         guard let root = window?.contentView else { return nil }
         return root.hitTest(root.superview?.convert(point, from: nil) ?? point)
