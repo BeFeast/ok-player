@@ -38,6 +38,11 @@ def main():
     # MIME database stays: without it GTK cannot tell that a file is an SVG, ours included.
     (scene / "no-icons").mkdir()
     (scene / "no-icons/mime").symlink_to("/usr/share/mime")
+    # The Integration page says which of these programs the machine has, and asks them.
+    (scene / "bin").mkdir()
+    for tool in ("xdg-mime", "update-desktop-database"):
+        (scene / "bin" / tool).write_text("#!/bin/sh\nexit 0\n")
+        (scene / "bin" / tool).chmod(0o755)
 
 
 if __name__ == "__main__":

@@ -184,7 +184,7 @@ surface = "settings"
 screen = "1920x1080"
 size = [870, 600]
 fixtures = ["hostile-icons"]
-env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "integration", XDG_CURRENT_DESKTOP = "KDE", GTK_DEBUG = "icontheme" }
+env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "integration", XDG_CURRENT_DESKTOP = "KDE", PATH = "{scene}/bin:/usr/bin:/bin", GTK_DEBUG = "icontheme" }
 expect = ['window["page"] == "integration"']
 log_every = [
   { line = '^interaction: chrome-icon-theme name=', match = 'name=OkpHostileTheme ', at_least = 1 },
@@ -200,7 +200,7 @@ surface = "settings"
 screen = "1920x1080"
 size = [870, 600]
 fixtures = ["no-icons"]
-env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "integration", XDG_CURRENT_DESKTOP = "KDE", GTK_DEBUG = "icontheme", XDG_DATA_DIRS = "{scene}/no-icons" }
+env = { OKP_OPEN_SETTINGS_PAGE_ON_STARTUP = "integration", XDG_CURRENT_DESKTOP = "KDE", PATH = "{scene}/bin:/usr/bin:/bin", GTK_DEBUG = "icontheme", XDG_DATA_DIRS = "{scene}/no-icons" }
 expect = ['window["page"] == "integration"']
 log_every = [
   { line = '^interaction: chrome-icon-theme name=', match = 'name=OkpStrippedTheme ', at_least = 1 },
