@@ -74,6 +74,19 @@ pub(crate) fn apply_endfile_error(
     }
 }
 
+/// Whether the queue goes on by itself to a row that can open. When none can, the player would
+/// close without a word: the card of the title that failed says why, and Up Next stays.
+fn another_row_follows(state: &PlayerState) -> bool {
+    use okp_core::jellyfin::{is_resume_placeholder, is_unavailable_playlist_stream};
+    let opens = |item: &PlaylistItem| match item {
+        PlaylistItem::Url(url) => {
+            !is_resume_placeholder(url) && !is_unavailable_playlist_stream(url)
+        }
+        PlaylistItem::Local(_) => true,
+    };
+    state.playlist.list().auto_advance_matching(opens).is_some()
+}
+
 pub(crate) fn apply_endfile_error_with_marker(
     state: &Rc<RefCell<PlayerState>>,
     error: std::ffi::c_int,
@@ -91,9 +104,9 @@ pub(crate) fn apply_endfile_error_with_marker(
     if saved_failure.is_some() && !is_stale_source_event(state, ended_entry, ended_path) {
         let skip = {
             let state = state.borrow();
-            state.playlist.list().repeat() != RepeatMode::One
-                && current_history_source(&state)
-                    .is_some_and(|item| state.playlist.skips_failed_load(&item))
+            current_history_source(&state)
+                .is_some_and(|item| state.playlist.skips_failed_load(&item))
+                && another_row_follows(&state)
         };
         if skip {
             advance_playlist_on_eof(state);
@@ -2100,11 +2113,15 @@ pub(crate) fn queue_playlist_items(
 ) -> QueueOutcome {
     let mut state = state.borrow_mut();
     let current = current_history_source(&state);
+    let asked = items.clone();
     let outcome = state.playlist.queue(items, mode, current.as_ref());
-    if let QueueOutcome::Queued(count) = outcome
-        && let Some(library) = state.library.upgrade()
-    {
-        library.remember_queued(&state, count, mode);
+    let added = match outcome {
+        QueueOutcome::Queued(count) => Some(count),
+        QueueOutcome::AlreadyQueued => Some(0),
+        _ => None,
+    };
+    if let (Some(added), Some(library)) = (added, state.library.upgrade()) {
+        library.remember_queued(&state, &asked, added, mode);
     }
     outcome
 }
@@ -2225,11 +2242,23 @@ pub(crate) fn play_playlist_item_next(state: &Rc<RefCell<PlayerState>>, index: u
 }
 
 pub(crate) fn remove_playlist_item(state: &Rc<RefCell<PlayerState>>, index: usize) -> bool {
-    state.borrow_mut().playlist.remove(index)
+    let mut state = state.borrow_mut();
+    let row = state.playlist.list().get(index).cloned();
+    let removed = state.playlist.remove(index);
+    if removed && let (Some(row), Some(library)) = (row, state.library.upgrade()) {
+        library.forget_rows(|gone| *gone == row);
+    }
+    removed
 }
 
 pub(crate) fn clear_playlist_queue(state: &Rc<RefCell<PlayerState>>) -> bool {
-    state.borrow_mut().playlist.clear_queue()
+    let mut state = state.borrow_mut();
+    let rows = state.playlist.list().items().to_vec();
+    let cleared = state.playlist.clear_queue();
+    if cleared && let Some(library) = state.library.upgrade() {
+        library.forget_rows(|gone| rows.contains(gone));
+    }
+    cleared
 }
 
 pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {

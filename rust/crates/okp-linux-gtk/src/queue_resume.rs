@@ -1146,10 +1146,24 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
         state.borrow_mut().queue_resume.keep_mark(&row, private);
         return true;
     }
-    if load_restored(state, &row, place, plays) && plays {
-        play_chosen_media(state);
+    if load_restored(state, &row, place, plays) {
+        if chosen {
+            chosen_in_queue(&mut state.borrow_mut());
+        }
+        if plays {
+            play_chosen_media(state);
+        }
     }
     true
+}
+
+/// The viewer opened the current row, also when the queue had come to it by itself before. It is
+/// not passed over when it fails now.
+fn chosen_in_queue(state: &mut PlayerState) {
+    let row = state.playlist.list().current_index();
+    if let Some(open) = row.and_then(|index| state.playlist.jump(index)) {
+        state.playlist.opened(open, OpenOutcome::Opened);
+    }
 }
 
 /// The viewer plays the title in front themselves, so a queue of it alone may come back. A longer
@@ -1402,6 +1416,9 @@ pub(crate) fn drop_file(state: &mut PlayerState, source: &PlaylistItem) {
         parked.queue.read_without(source);
     }
     crate::music_lane::drop_parked_rows(state, |row| row == source);
+    if let Some(library) = state.library.upgrade() {
+        library.forget_rows(|row| row == source);
+    }
 }
 
 /// The local file `gone` went to the Trash. It costs a queue that nobody has seen, or that waits on

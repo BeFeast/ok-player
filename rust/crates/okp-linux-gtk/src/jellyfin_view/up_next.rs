@@ -73,8 +73,25 @@ impl LibrarySurface {
             .take_if(|open| open.choice == choice)
     }
 
-    /// Read back just the accepted rows, after deduplication and URL normalization.
-    pub(crate) fn remember_queued(&self, state: &PlayerState, count: usize, mode: QueueInsertMode) {
+    /// The viewer took these rows out of the queue in front: they do not follow the next one.
+    pub(crate) fn forget_rows(&self, gone: impl Fn(&PlaylistItem) -> bool) {
+        if let Some(open) = self.incoming.borrow_mut().as_mut() {
+            for addition in &mut open.added {
+                addition.items.retain(|item| !gone(item));
+            }
+            open.added.retain(|addition| !addition.items.is_empty());
+        }
+    }
+
+    /// Read back the `count` rows that were accepted, after deduplication and URL normalization,
+    /// and those of `asked` that had been in the queue: the viewer was told that they are.
+    pub(crate) fn remember_queued(
+        &self,
+        state: &PlayerState,
+        asked: &[PlaylistItem],
+        count: usize,
+        mode: QueueInsertMode,
+    ) {
         let mut incoming = self.incoming.borrow_mut();
         let Some(open) = incoming.as_mut().filter(|open| {
             state.last_choice.is_last(open.choice) && open.lane == state.lanes.active()
@@ -88,7 +105,18 @@ impl LibrarySurface {
                 .current_index()
                 .map_or((list.len() - count).min(1), |index| index + 1),
         };
-        let items = list.items()[start..start + count].to_vec();
+        let accepted = start..start + count;
+        let rows = list.items().iter().enumerate();
+        let items: Vec<_> = rows
+            .filter(|(index, item)| {
+                accepted.contains(index)
+                    || list.current_index() != Some(*index) && asked.contains(item)
+            })
+            .map(|(_, item)| item.clone())
+            .collect();
+        if items.is_empty() {
+            return;
+        }
         open.remember(
             Addition {
                 items,

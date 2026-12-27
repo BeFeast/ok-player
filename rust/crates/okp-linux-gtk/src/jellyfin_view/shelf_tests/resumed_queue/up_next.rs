@@ -87,46 +87,93 @@ fn a_failed_open_accounts_for_the_album_that_had_nowhere_to_go() {
     });
 }
 
-fn saved_row(status: usize, automatic: bool, repeat: bool) {
-    let server = Server::start(vec![
-        film(FILM, "First"),
-        film(OTHER, "Second"),
-        film(EPISODE, "Third"),
-    ]);
-    let folder = tempfile::tempdir().unwrap();
-    let player = Player::plain_start(folder.path());
-    player.sign_in(&server);
-    let profile = player.library.playlist_profile.borrow().clone().unwrap();
-    let rows = [FILM, OTHER, EPISODE].map(|id| {
-        let reference = okp_core::queue_resume::JellyfinRef {
-            profile: profile.clone(),
-            item: id.parse().unwrap(),
-            edition: "edit1".to_owned(),
+/// Three films of the last start. The first one is back at its place, and paused.
+struct SavedFilms {
+    player: Player,
+    server: Server,
+    rows: Vec<PlaylistItem>,
+    _folder: tempfile::TempDir,
+}
+
+impl SavedFilms {
+    fn back() -> Self {
+        let server = Server::start(vec![
+            film(FILM, "First"),
+            film(OTHER, "Second"),
+            film(EPISODE, "Third"),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let profile = player.library.playlist_profile.borrow().clone().unwrap();
+        let rows = [FILM, OTHER, EPISODE].map(|id| {
+            let reference = okp_core::queue_resume::JellyfinRef {
+                profile: profile.clone(),
+                item: id.parse().unwrap(),
+                edition: "edit1".to_owned(),
+            };
+            PlaylistItem::Url(reference.unavailable_row())
+        });
+        let list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+        player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+        let state = &player.state;
+        state.borrow_mut().lanes.started(MediaLane::Video, None);
+        crate::queue_resume::wait_for_account(state, rows[0].clone(), 50.0);
+        player.settle();
+        player.until("the first film is back", || player.paused_at(50.0));
+        let films = Self {
+            rows: player.up_next(),
+            server,
+            player,
+            _folder: folder,
         };
-        PlaylistItem::Url(reference.unavailable_row())
-    });
-    let list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+        films.drain();
+        films
+    }
+
+    fn drain(&self) {
+        let toast = self.player.library.status_toast.borrow().clone().unwrap();
+        crate::track_popovers::drain_mpv_events(&self.player.state, &toast);
+    }
+
+    fn answers(&self, status: usize) {
+        let answer = &self.server.host.playback_status;
+        answer.store(status, Ordering::SeqCst);
+    }
+
+    /// The queue goes on by itself to the row at `index`, which plays.
+    fn goes_on_to(&self, index: usize) {
+        assert!(advance_playlist_on_eof(&self.player.state));
+        self.player.until("the next film plays", || {
+            self.drain();
+            let state = self.player.state.borrow();
+            state.media_load_state == network_media::MediaLoadState::Playing
+        });
+        assert_eq!(self.player.stream(), address_of(&self.rows[index]));
+    }
+
+    /// The card names the reason, and nothing has left Up Next.
+    fn stops_at(&self, index: usize) {
+        let failed = network_media::MediaLoadState::Failed;
+        self.player.until("the queue stops", || {
+            self.drain();
+            self.player.state.borrow().media_load_state == failed
+        });
+        assert_eq!(self.player.stream(), address_of(&self.rows[index]));
+        let card = self.player.card();
+        assert!(card.contains("not in your Jellyfin library"), "{card}");
+        assert_eq!(self.player.up_next(), self.rows);
+    }
+}
+
+fn saved_row(status: usize, automatic: bool) {
+    let films = SavedFilms::back();
+    let (player, saved) = (&films.player, &films.rows);
     let state = &player.state;
-    state.borrow_mut().playlist = SessionPlaylist::from(list);
-    state.borrow_mut().lanes.started(MediaLane::Video, None);
-    crate::queue_resume::wait_for_account(state, rows[0].clone(), 50.0);
-    player.settle();
-    player.until("the first film is back", || player.paused_at(50.0));
-    let toast = player.library.status_toast.borrow().clone().unwrap();
-    let drain = || {
-        crate::track_popovers::drain_mpv_events(state, &toast);
-    };
-    drain();
-    let saved = player.up_next();
+    let drain = || films.drain();
     let second = address_of(&saved[1]);
     assert!(okp_core::jellyfin::is_saved_playlist_stream(&second));
-    if repeat {
-        state
-            .borrow_mut()
-            .playlist
-            .set_repeat(okp_core::playlist::RepeatMode::All);
-    }
-    server.host.playback_status.store(status, Ordering::SeqCst);
+    films.answers(status);
     if automatic {
         assert!(advance_playlist_on_eof(state));
     } else {
@@ -143,9 +190,7 @@ fn saved_row(status: usize, automatic: bool, repeat: bool) {
         state.borrow().media_load_state,
         network_media::MediaLoadState::Failed
     );
-    if !repeat {
-        server.host.playback_status.store(0, Ordering::SeqCst);
-    }
+    films.answers(0);
     player.until("the error was handled", || {
         drain();
         let state = state.borrow();
@@ -153,22 +198,10 @@ fn saved_row(status: usize, automatic: bool, repeat: bool) {
             || state.current_url.as_ref() != Some(&second)
     });
     if automatic && status == 404 {
-        if repeat {
-            player.until("repeat ends after the last missing film", || {
-                drain();
-                let state = state.borrow();
-                assert_ne!(
-                    state.media_load_state,
-                    network_media::MediaLoadState::Failed
-                );
-                current_history_source(&state).is_none()
-            });
-        } else {
-            assert_eq!(player.stream(), address_of(&saved[2]));
-            player.until("the third film loads", || {
-                player.playback().time_pos.is_some()
-            });
-        }
+        assert_eq!(player.stream(), address_of(&saved[2]));
+        player.until("the third film loads", || {
+            player.playback().time_pos.is_some()
+        });
     } else {
         assert_eq!(player.stream(), second);
         if status == 404 {
@@ -182,22 +215,130 @@ fn saved_row(status: usize, automatic: bool, repeat: bool) {
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn automatic_advance_passes_a_missing_saved_film() {
-    on_gtk_thread(|| saved_row(404, true, false));
+    on_gtk_thread(|| saved_row(404, true));
 }
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_chosen_missing_film_and_a_server_outage_stop_the_queue() {
     on_gtk_thread(|| {
-        saved_row(404, false, false);
-        saved_row(503, true, false);
+        saved_row(404, false);
+        saved_row(503, true);
     });
 }
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn repeat_stops_when_all_saved_films_are_gone() {
-    on_gtk_thread(|| saved_row(404, true, true));
+fn the_last_missing_film_says_why_the_queue_ends() {
+    on_gtk_thread(|| {
+        let films = SavedFilms::back();
+        films.goes_on_to(1);
+        films.answers(404);
+        assert!(advance_playlist_on_eof(&films.player.state));
+        films.stops_at(2);
+
+        // Repeat All comes round to the first one, and there it ends as well.
+        let films = SavedFilms::back();
+        let repeat = okp_core::playlist::RepeatMode::All;
+        let state = &films.player.state;
+        state.borrow_mut().playlist.set_repeat(repeat);
+        films.answers(404);
+        assert!(advance_playlist_on_eof(state));
+        films.stops_at(0);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_of_a_film_that_is_gone_stays_with_it() {
+    on_gtk_thread(|| {
+        let films = SavedFilms::back();
+        films.goes_on_to(1);
+        let (player, state) = (&films.player, &films.player.state);
+        player.poll();
+        poll_queue_resume(state);
+        // It breaks off, and the server does not have it any more when the viewer is back.
+        let (path, entry) = (player.stream(), state.borrow().current_engine_entry);
+        crate::playlist_ops::apply_endfile_error(state, -14, entry, Some(&path), &[]);
+        assert!(!player.card().contains("not in your Jellyfin library"));
+        films.answers(404);
+        crate::playlist_ops::retry_failed_media(state);
+        films.stops_at(1);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_the_viewer_takes_out_meanwhile_does_not_come_back() {
+    use crate::playlist_ops::{clear_playlist_queue, remove_playlist_item};
+    on_gtk_thread(|| {
+        for case in ["remove", "clear", "trash", "over"] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.open(FILM);
+            player.library.play_home_movie(OTHER.to_owned(), 0.0);
+            let state = &player.state;
+            let files = ["gone.wav", "kept.wav"].map(|name| {
+                let path = folder.path().join(name);
+                fs::write(&path, wav(5)).unwrap();
+                PlaylistItem::Local(path)
+            });
+            let queued = queue_playlist_items(state, files.to_vec(), QueueInsertMode::Append);
+            assert_eq!(queued, QueueOutcome::Queued(2));
+            match case {
+                "remove" => assert!(remove_playlist_item(state, 1)),
+                "clear" => assert!(clear_playlist_queue(state)),
+                "trash" => crate::queue_resume::drop_file(&mut state.borrow_mut(), &files[0]),
+                // Nobody took them out: what played is over, and nothing goes on by itself.
+                _ => {
+                    state.borrow_mut().playlist.set_auto_advance(false);
+                    assert!(!advance_playlist_on_eof(state));
+                    assert_eq!(player.up_next(), []);
+                }
+            }
+            player.settle();
+            let left = match case {
+                "clear" => &files[2..],
+                "over" => &files[..],
+                _ => &files[1..],
+            };
+            assert_eq!(player.up_next()[1..], *left, "{case}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_that_is_in_the_queue_already_follows_the_film_too() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.open(FILM);
+        let files = ["first.wav", "second.wav"].map(|name| {
+            let path = folder.path().join(name);
+            fs::write(&path, wav(5)).unwrap();
+            PlaylistItem::Local(path)
+        });
+        let add = |files: &[PlaylistItem]| {
+            queue_playlist_items(&player.state, files.to_vec(), QueueInsertMode::Append)
+        };
+        assert_eq!(add(&files[..1]), QueueOutcome::Queued(1));
+        for (asked, answer) in [
+            (&files[..1], QueueOutcome::AlreadyQueued),
+            (&files[..], QueueOutcome::Queued(1)),
+        ] {
+            let film = player.up_next()[0].clone();
+            player.library.play_home_movie(OTHER.to_owned(), 0.0);
+            assert_eq!(add(asked), answer);
+            player.settle();
+            assert_ne!(player.up_next()[0], film);
+            assert_eq!(player.up_next()[1..], *asked);
+        }
+    });
 }
 
 #[test]
