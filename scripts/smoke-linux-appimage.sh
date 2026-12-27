@@ -23,6 +23,15 @@
 # fail with "Expected video frames". The release gate runs it and requires that failure.
 # OKP_SMOKE_MAX_MAIN_LOOP_GAP_MS additionally bounds time between GTK state polls after warm-up.
 # OKP_SMOKE_CONTROL=main-loop-block injects a 2 s GTK thread delay after warm-up to test that check.
+#
+# OKP_SMOKE_QUALITY=software|hardware adds a third step, after the two above: over the next 8 s
+# the clip's new frames and the sound the player sends to a PulseAudio null sink are measured
+# and judged by playback-quality.py. The clip has to come from smoke-linux-playback-quality.sh,
+# which runs this mode and its negative controls:
+#   OKP_SMOKE_CONTROL=muted    mutes the player's stream in the sound server;
+#   OKP_SMOKE_CONTROL=stalled  stops the player's process for 1 s inside the window.
+# "software" renders and decodes on the CPU like the steps above. "hardware" uses the GPU of
+# OKP_SMOKE_RENDER_NODE and also requires hardware decoding and a bounded CPU use.
 set -euo pipefail
 
 image="$(realpath "${1:?usage: smoke-linux-appimage.sh <AppImage> <video> <evidence-dir>}")"
@@ -31,7 +40,17 @@ evidence="$(realpath -m "${3:?Expected an evidence directory}")"
 mkdir -p "$evidence"
 work="$(mktemp -d)"
 sway_pid=
+pulse_pid=
+quality="${OKP_SMOKE_QUALITY:-}"
+case "$quality" in
+  ""|software|hardware) ;;
+  *) echo "OKP_SMOKE_QUALITY must be software or hardware, not $quality" >&2; exit 2 ;;
+esac
 cleanup() {
+  if [[ -n "$pulse_pid" ]]; then
+    kill "$pulse_pid" 2>/dev/null || true
+    wait "$pulse_pid" 2>/dev/null || true
+  fi
   if [[ -n "$sway_pid" ]]; then
     kill "$sway_pid" 2>/dev/null || true
     wait "$sway_pid" 2>/dev/null || true
@@ -51,8 +70,19 @@ export TMPDIR="$work" APPIMAGE_EXTRACT_AND_RUN=1 GDK_BACKEND=wayland LIBGL_ALWAY
 export GSK_RENDERER=gl OKP_PRESENT_LOG="$work/presentation.jsonl" GTK_USE_PORTAL=0 GIO_USE_VFS=local
 export OKP_SKIP_UPDATE_CHECK=1 OKP_SKIP_OPEN_INSTALLER=1 OKP_VIDEO_BACKEND=gtk
 unset WAYLAND_DISPLAY DISPLAY SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE OKP_DISABLE_MPRIS
+if [[ "$quality" == hardware ]]; then
+  unset LIBGL_ALWAYS_SOFTWARE
+  export WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE="${OKP_SMOKE_RENDER_NODE:?}"
+fi
 install -d -m700 "$XDG_RUNTIME_DIR"
-printf 'xwayland disable\noutput HEADLESS-1 mode 1280x800\n' >"$work/sway.conf"
+# The player fills the output. llvmpipe's work grows with it, and at 1280x800 it starved the sound
+# on two cores; the software quality clip gets an output of about its own size.
+output=1280x800
+case "$quality" in
+  software) output=640x400 ;;
+  hardware) output=3840x2160@60Hz ;;
+esac
+printf 'xwayland disable\noutput HEADLESS-1 mode %s\n' "$output" >"$work/sway.conf"
 sway --unsupported-gpu -c "$work/sway.conf" >"$evidence/sway.log" 2>&1 &
 sway_pid=$!
 for (( attempt=1; attempt<=40; attempt++ )); do
@@ -96,6 +126,30 @@ for line in lines:
 print(len(positions))
 PY
 export OKP_SURFACE_FRAMES="$work/surface-frames.py"
+
+if [[ -n "$quality" ]]; then
+  # A sound server of its own with a null sink: the player opens its normal PulseAudio output,
+  # and the sink's monitor gives back the samples the player sent. Without the desktop's D-Bus:
+  # a second server on one bus gives up because the first owns the name.
+  export OKP_PLAYBACK_QUALITY="$(dirname "$(realpath "$0")")/playback-quality.py"
+  export PULSE_RUNTIME_PATH="$work/pulse" PULSE_SERVER="unix:$work/pulse/native"
+  unset PULSE_SINK PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR
+  install -d -m700 "$PULSE_RUNTIME_PATH"
+  DBUS_SESSION_BUS_ADDRESS="unix:path=$work/no-bus" \
+    pulseaudio -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 --realtime=no \
+    --high-priority=no --disable-shm=yes --log-target=stderr \
+    -L "module-native-protocol-unix socket=$work/pulse/native auth-anonymous=1 auth-cookie-enabled=0" \
+    -L "module-null-sink sink_name=okp_smoke format=s16le rate=48000 channels=2" \
+    >"$evidence/pulseaudio.log" 2>&1 &
+  pulse_pid=$!
+  sink=
+  for (( attempt=1; attempt<=50; attempt++ )); do
+    sink="$(pactl list short sinks 2>/dev/null || true)"
+    if [[ "$sink" == *okp_smoke* ]]; then break; fi
+    sleep 0.2
+  done
+  [[ "$sink" == *okp_smoke* ]] || { echo "The test sound server did not start"; exit 1; }
+fi
 
 if [[ "${OKP_SMOKE_CONTROL:-}" == main-loop-block ]]; then
   cc -shared -fPIC "$(dirname "$0")/tests/gtk-main-loop-block.c" -ldl -o "$work/main-loop-block.so"
@@ -225,6 +279,71 @@ if (( end_position - start_position < 1000000 )); then
 fi
 if (( steady < 6 )); then
   echo "Expected video frames on the GTK surface while playback advanced, observed $steady in 4 s"
+  exit 1
+fi
+
+# 3. Quality: the frames and the sound of the same window.
+measure_quality() {
+  local seconds=8 player recorder skip=0 since until ticks_before ticks_after cpu
+  local capture="$evidence/audio-s16le-48000-stereo.raw" result=0
+  local -a limits
+  # The AppImage's runtime is the child of this shell; the window belongs to the player.
+  player="$(swaymsg -t get_tree -r | jq -er '
+    first(.. | objects | select(.app_id? == "com.befeast.okplayer") | .pid)')"
+  cpu_ticks() { sed 's/^.*) //' "/proc/$player/stat" | awk '{ print $12 + $13 }'; }
+
+  if [[ "${OKP_SMOKE_CONTROL:-}" == muted ]]; then
+    pactl list short sink-inputs | cut -f1 | while read -r stream; do
+      pactl set-sink-input-mute "$stream" 1
+    done
+    echo "control: the player's sound is muted"
+  fi
+  parec --device=okp_smoke.monitor --raw --format=s16le --rate=48000 --channels=2 \
+    --latency-msec=50 >"$capture" 2>"$evidence/parec.log" &
+  recorder=$!
+  for (( attempt=1; attempt<=50; attempt++ )); do
+    skip="$(stat -c %s "$capture")"
+    if (( skip >= 96000 )); then break; fi
+    sleep 0.1
+  done
+
+  ticks_before="$(cpu_ticks)"
+  since="$(monotonic_ns)"
+  if [[ "${OKP_SMOKE_CONTROL:-}" == stalled ]]; then
+    sleep 3
+    kill -STOP "$player"
+    sleep 1
+    kill -CONT "$player"
+    echo "control: the player was stopped for 1 s"
+    sleep $(( seconds - 4 ))
+  else
+    sleep "$seconds"
+  fi
+  until="$(monotonic_ns)"
+  ticks_after="$(cpu_ticks)"
+  # The rest of the sound, and the frames still in the log writer's 1 s batch.
+  sleep 1.5
+  kill "$recorder"
+  wait "$recorder" 2>/dev/null || true
+  keep_presentation_log
+  cpu="$(awk -v t=$(( ticks_after - ticks_before )) -v hz="$(getconf CLK_TCK)" 'BEGIN { print t / hz }')"
+
+  if [[ "$OKP_SMOKE_QUALITY" == hardware ]]; then
+    limits=(--min-fps 57 --max-gap-ms 100 --require-hwdec --max-cpu-cores 1.5)
+  else
+    limits=(--min-fps 45 --max-gap-ms 300)
+  fi
+  {
+    python3 "$OKP_PLAYBACK_QUALITY" video "$evidence/presentation.jsonl" "$since" "$until" \
+      --source-fps 60 --cpu-seconds "$cpu" "${limits[@]}" || result=1
+    python3 "$OKP_PLAYBACK_QUALITY" audio "$capture" --seconds "$seconds" --skip-bytes "$skip" ||
+      result=1
+  } >"$evidence/quality.txt"
+  cat "$evidence/quality.txt"
+  return "$result"
+}
+if [[ -n "${OKP_SMOKE_QUALITY:-}" ]] && ! measure_quality; then
+  echo "Playback quality ($OKP_SMOKE_QUALITY) FAILED: $(grep -E '^(video|audio): ' "$evidence/quality.txt" | paste -sd ';')"
   exit 1
 fi
 geometry="$(swaymsg -t get_tree -r | jq -er '
