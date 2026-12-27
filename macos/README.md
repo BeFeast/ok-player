@@ -1008,4 +1008,5 @@ for the separate run with a corrupt manifest signature.
 
 `scripts/tests/signed-updater-macos.Tests.py OKP_UPDATER` drives the updater
 alone, with small programs in place of the player and no window. It needs gpg
-and says "NOT RUN" without it.
+and says "NOT RUN" without it. A local build goes on then; in the hosted check
+it is a failure.
