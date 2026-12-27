@@ -20,7 +20,30 @@ permissions:
   contents: read
 
 jobs:
+  # The image and steps of the publish job, before the long build: a publisher that cannot
+  # work fails in seconds. The boto3 of Ubuntu does not know IfNoneMatch, which keeps a
+  # published build from being replaced.
+  publisher-check:
+    name: Check the publisher
+    if: github.ref == 'refs/heads/main' && inputs.operation != 'stable'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Prepare and check the publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gnupg gpgv python3-venv
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/r2-publisher"
+          "$RUNNER_TEMP/r2-publisher/bin/python" -m pip install --quiet --disable-pip-version-check boto3==1.45.0
+          "$RUNNER_TEMP/r2-publisher/bin/python" scripts/check-r2-publisher.py
+
   build:
+    needs: publisher-check
     if: github.ref == 'refs/heads/main' && inputs.operation != 'stable'
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -115,9 +138,15 @@ jobs:
         with:
           name: linux-appimage
           path: artifacts/appimage
-      - run: |
+      - name: Prepare and check the publisher
+        shell: bash
+        run: |
+          set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gnupg gpgv python3-boto3
+          sudo apt-get install -y --no-install-recommends gnupg gpgv python3-venv
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/r2-publisher"
+          "$RUNNER_TEMP/r2-publisher/bin/python" -m pip install --quiet --disable-pip-version-check boto3==1.45.0
+          "$RUNNER_TEMP/r2-publisher/bin/python" scripts/check-r2-publisher.py
       - name: Sign, publish, and verify the bytes in R2
         shell: bash
         env:
@@ -133,7 +162,7 @@ jobs:
           set -euo pipefail
           if [[ "$OPERATION" == stable ]]; then
             [[ "$PROMOTE_BUILD" =~ ^[1-9][0-9]*$ ]]
-            /usr/bin/python3 scripts/linux-appimage.py promote-stable --build "$PROMOTE_BUILD"
+            "$RUNNER_TEMP/r2-publisher/bin/python" scripts/linux-appimage.py promote-stable --build "$PROMOTE_BUILD"
           else
             directory=artifacts/appimage
             (cd "$directory" && sha256sum -c SHA256SUMS)
@@ -141,6 +170,6 @@ jobs:
             [[ "$source" == "$EXPECTED_SOURCE" ]]
             options=()
             if [[ "$OPERATION" == archive ]]; then options+=(--archive-only); fi
-            /usr/bin/python3 scripts/linux-appimage.py publish-beta --source "$source" \
+            "$RUNNER_TEMP/r2-publisher/bin/python" scripts/linux-appimage.py publish-beta --source "$source" \
               --build "$(cat "$directory/build.txt")" --image "$directory"/*.AppImage "${options[@]}"
           fi
