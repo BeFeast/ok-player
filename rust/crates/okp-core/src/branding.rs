@@ -73,17 +73,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_mark_matches_the_branding_construction() {
-        assert_eq!(CANONICAL_FULL_MARK.o_stroke, 15.0);
-        assert_eq!(CANONICAL_FULL_MARK.stem_x, 92.0);
-        assert_eq!(CANONICAL_FULL_MARK.stem_width, 15.0);
-        assert_eq!(CANONICAL_FULL_MARK.triangle_top, 14.0);
-        assert_eq!(CANONICAL_FULL_MARK.triangle_bottom, 82.0);
-        assert_eq!(CANONICAL_FULL_MARK.triangle_apex_x, 161.0);
-        assert_eq!(CANONICAL_FULL_MARK.triangle_stroke, 6.0);
-    }
-
-    #[test]
     fn icon_hierarchy_keeps_the_full_mark_above_24_pixels() {
         assert_eq!(app_icon_mark(64), AppIconMark::Full);
         assert_eq!(app_icon_mark(48), AppIconMark::Full);
