@@ -932,9 +932,7 @@ choose one of three update modes (okp-core `signed_update_state` owns all of the
 - **Background** (default): checks on launch, on activation and every 28–30
   minutes, at most once per five minutes across all three. A newer build is
   downloaded and verified in the background; Settings then shows "Update ready"
-  with **Restart Now**. Nothing is installed until that click: quitting or
-  reopening the app leaves the installed copy as it is, and the staged download
-  is discarded.
+  with **Restart Now**. Closing the app installs it.
 - **Ask**: the same checks; a newer build shows **Download Update**.
 - **Off**: no automatic checks. **Check for Updates** still finds and offers a build.
 
@@ -943,6 +941,25 @@ when the channel still points at exactly the staged build does the app quit and
 the updater install it. If the build was replaced or withdrawn, the stage is
 dropped and the app checks again. If the check cannot complete (offline), the
 app stays open and keeps the stage. Quitting during a download cancels it.
+
+An ordinary quit (⌘Q, the menu, the Dock, closing the window) installs a staged
+build in every mode, also while Restart Now still asks the channel. The app does
+not wait. When it has ended, the updater asks the signed channel once more and
+has the new build prove that it starts: `ok-player --verify-update-starts=FOLDER`
+runs from the staging folder, starts the engine with an empty profile there,
+writes which build it is and ends before it becomes an app. Then the bundles are
+exchanged, and nothing is opened. The next start is the new build.
+An app that still has the quarantine attribute of a download is not updated this
+way: macOS could stop the new build at its first start, so there only Restart
+Now, which goes back by itself, installs.
+Nothing is installed when the channel changed or gave no answer, when the build
+does not prove itself, when the player was opened again meanwhile, or when the
+updater is not done a minute after the end of the app. The reason is one line in
+the system log (`okp-updater`, "was not installed at quit"), and the next start
+downloads again. A crash, a kill, log out, restart and shut down of the Mac
+install nothing. A `.okp-update-*` folder that an interrupted updater leaves
+behind is removed by the next start, unless something still uses it.
+
 A newer build found while one is staged replaces the staged one. The earlier
 "Automatic checks" switch carries over: on becomes Background, off becomes Off.
 The Mac publication currently advances Beta. An absent Stable manifest is
@@ -984,6 +1001,11 @@ Run `scripts/verify-macos updates-status --sha <Forgejo SHA>` on a published
 source SHA. The scenario isolates the installation and update feed, changes the
 candidate bundle build from N to N+1 and re-signs it, then records the staged
 digest, quarantine attribute and relaunched process in light and dark. It
-also checks refusal of a different signing certificate and rollback after the
-candidate exits before startup confirmation. Add `--negative-control`
+also checks refusal of a different signing certificate, rollback after the
+candidate exits before startup confirmation, and that an ordinary quit installs
+the staged build without opening it while a crash installs nothing. Add `--negative-control`
 for the separate run with a corrupt manifest signature.
+
+`scripts/tests/signed-updater-macos.Tests.py OKP_UPDATER` drives the updater
+alone, with small programs in place of the player and no window. It needs gpg
+and says "NOT RUN" without it.

@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""Exercise the real signed updater on macOS: an update that is installed when the player quits.
+
+Usage: signed-updater-macos.Tests.py OKP_UPDATER
+
+Every test has an installation, a feed and a key of its own in a temporary folder. The player is
+a small program without a window. Needs the Xcode command line tools and gpg; without gpg nothing
+is tested, and the exit status says so.
+"""
+import base64
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from threading import Event, Thread
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SIGNING = ROOT / "scripts/macos-signing-identity.sh"
+SOURCE = "1" * 40
+OLD, NEW, NEWER = "100.1", "101.1", "102.1"
+APP, ARCHIVE = "OK Player.app", "ok-player-macos-arm64.zip"
+PLAYER = "Contents/MacOS/ok-player"
+WAIT = 40
+
+PLAYER_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int receipt(const char *path) {
+    FILE *out = fopen(path, "wx");
+    if (!out) return 2;
+    fprintf(out, "%s\n%s\n", BUILD, SOURCE);
+    return fclose(out);
+}
+
+static void note(const char *what) {
+    const char *path = getenv("OKP_TEST_RECORD");
+    FILE *out = path ? fopen(path, "a") : NULL;
+    if (!out) return;
+    fprintf(out, "%s %s %d\n", what, BUILD, getpid());
+    fclose(out);
+}
+
+int main(int argc, char **argv) {
+    const char *flag = "--verify-update-starts=";
+    if (argc == 2 && !strncmp(argv[1], flag, strlen(flag))) {
+        char path[2048];
+        note("proof");
+        if (PROOF == 1) return 3;
+        if (PROOF == 2) for (;;) pause();
+        if (PROOF == 3) return 0;
+        snprintf(path, sizeof path, "%s/started", argv[1] + strlen(flag));
+        return receipt(path);
+    }
+    note("opened");
+    const char *restarted = getenv("OKP_UPDATE_RESTART_RECEIPT");
+    if (restarted) return receipt(restarted);
+    for (;;) pause();
+}
+"""
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def encode(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def command(*args, **options):
+    return subprocess.run([str(a) for a in args], check=True, capture_output=True, **options)
+
+
+class Feed(SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path.endswith(self.server.slow or "\0"):
+            self.server.asked.set()
+            self.server.answer.wait(WAIT)
+        super().do_GET()
+
+
+class UpdateAtQuit(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # gpg-agent's socket must fit a short path.
+        cls.root = Path(tempfile.mkdtemp(prefix="okp-quit-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, cls.root, True)
+        cls.make_identity()
+        home = cls.root / "g"
+        home.mkdir(mode=0o700)
+        cls.gpg = ("gpg", "--homedir", home, "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase", "")
+        cls.addClassCleanup(subprocess.run, ["gpgconf", "--homedir", str(home), "--kill", "all"])
+        command(*cls.gpg, "--quick-generate-key", "OK Player fixture <test@example.invalid>", "rsa2048", "sign", "1d")
+        listing = command(*cls.gpg, "--with-colons", "--fingerprint", text=True).stdout
+        cls.fingerprint = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
+        cls.key = cls.root / "key.gpg"
+        cls.key.write_bytes(command(*cls.gpg, "--export", cls.fingerprint).stdout)
+        (cls.root / "player.c").write_text(PLAYER_C)
+        cls.old = cls.bundle(OLD)
+        cls.new = {name: cls.release_of(NEW, proof) for proof, name in enumerate(["good", "fails", "hangs", "silent"])}
+        cls.newer = cls.release_of(NEWER, 0)
+
+    @classmethod
+    def make_identity(cls):
+        folder = cls.root / "identity"
+        folder.mkdir(mode=0o700)
+        (folder / "cnf").write_text(
+            "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=OK Player updater tests\n"
+            "[ext]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=critical,codeSigning\nsubjectKeyIdentifier=hash\n")
+        password = os.urandom(20).hex()
+        command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config", folder / "cnf",
+                "-keyout", folder / "key", "-out", folder / "cert")
+        command("openssl", "pkcs12", "-export", "-inkey", folder / "key", "-in", folder / "cert", "-out", folder / "p12",
+                "-passout", f"pass:{password}", "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1")
+        shown = command("bash", SIGNING, "import", folder, text=True, env={
+            **os.environ, "OKP_MACOS_SIGNING_P12_BASE64": base64.b64encode((folder / "p12").read_bytes()).decode(),
+            "OKP_MACOS_SIGNING_P12_PASSWORD": password}).stdout
+        chosen = dict(line.split("=", 1) for line in shown.splitlines() if line.startswith("OKP_"))
+        cls.signing = {**os.environ, **chosen}
+        cls.addClassCleanup(subprocess.run, ["bash", str(SIGNING), "cleanup", chosen["OKP_CODESIGN_KEYCHAIN"]])
+
+    @classmethod
+    def bundle(cls, build, proof=0):
+        app = cls.root / f"build-{build}-{proof}" / APP
+        (app / PLAYER).parent.mkdir(parents=True)
+        command("cc", f'-DBUILD="{build}"', f'-DSOURCE="{SOURCE}"', f"-DPROOF={proof}", cls.root / "player.c",
+                "-o", app / PLAYER)
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "uk.oklabs.ok-player", "CFBundleVersion": build, "OKPSourceSHA": SOURCE,
+            "CFBundleExecutable": "ok-player", "CFBundlePackageType": "APPL"}))
+        command("bash", SIGNING, "sign", app, env=cls.signing)
+        return app
+
+    @classmethod
+    def release_of(cls, build, proof):
+        """The files of one release, signed once and copied into the feed of a test."""
+        app = cls.bundle(build, proof)
+        folder = app.parent / "release"
+        folder.mkdir()
+        package = folder / ARCHIVE
+        command("ditto", "-c", "-k", "--keepParent", app, package)
+        content = {"source": SOURCE, "build": build, "version": "0.11.0", "filename": ARCHIVE,
+                   "sha256": sha(package.read_bytes()), "size": package.stat().st_size}
+        (folder / "provenance.json").write_bytes(encode(content))
+        manifest = {**content, "provenance_sha256": sha(encode(content)), "schema": 1, "channel": "beta",
+                    "key": f"ok-player/macos/builds/{build}/{ARCHIVE}", "fingerprint": cls.fingerprint,
+                    "platform": "macos-arm64"}
+        (folder / "latest.json").write_bytes(encode(manifest))
+        for path in (package, folder / "latest.json"):
+            command(*cls.gpg, "--output", str(path) + ".sig", "--detach-sign", path)
+        return folder, manifest
+
+    def setUp(self):
+        self.work = Path(tempfile.mkdtemp(prefix="t-", dir=self.root))
+        self.addCleanup(self.end_players)
+        self.target = self.work / APP
+        command("ditto", self.old, self.target)
+        self.record = self.work / "record"
+        self.feed = self.work / "feed"
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Feed, directory=self.feed))
+        self.server.daemon_threads, self.server.block_on_close = True, False
+        self.server.slow, self.server.asked, self.server.answer = None, Event(), Event()
+        Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.answer.set)
+        self.key_file = self.work / "key.gpg"
+        shutil.copy(self.key, self.key_file)
+
+    def end_players(self):
+        for line in self.record.read_text().splitlines() if self.record.exists() else []:
+            try:
+                os.kill(int(line.split()[2]), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    # the pieces ---------------------------------------------------------------
+    def publish(self, release):
+        folder, manifest = release
+        package = self.feed / manifest["key"]
+        package.parent.mkdir(parents=True, exist_ok=True)
+        for path in folder.iterdir():
+            if path.name.startswith(ARCHIVE) or path.name == "provenance.json":
+                shutil.copy(path, package.parent / path.name)
+        latest = self.latest()
+        (latest.parent / "manifests").mkdir(parents=True, exist_ok=True)
+        shutil.copy(folder / "latest.json.sig", latest.parent / "manifests" / f"{sha(encode(manifest))}.sig")
+        shutil.copy(folder / "latest.json", latest)
+        return manifest
+
+    def latest(self):
+        return self.feed / "ok-player/macos/beta/latest.json"
+
+    def environment(self, **more):
+        return {**os.environ, "OKP_TEST_RECORD": str(self.record), **{k: str(v) for k, v in more.items()}}
+
+    def open_player(self):
+        """Open the installed player, as a viewer does, and wait until it runs."""
+        before = len(self.notes("opened"))
+        player = subprocess.Popen([self.target / PLAYER], env=self.environment())
+        self.addCleanup(lambda: player.poll() is None and (player.kill(), player.wait()))
+        self.until("the player runs", lambda: len(self.notes("opened")) > before)
+        return player
+
+    def updater(self, action, *extra, **options):
+        return subprocess.Popen([UPDATER, f"fixture-{action}", "beta", OLD, SOURCE, self.target,
+                                 str(self.server.server_port), self.key_file, *extra],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
+
+    def staged(self, release="good", **environment):
+        """A running player and an updater that holds the update for it."""
+        manifest = self.publish(self.new[release])
+        player = self.open_player()
+        updater = self.updater("install", manifest["sha256"], str(player.pid), env=self.environment(**environment))
+        self.addCleanup(lambda: updater.poll() is None and (updater.kill(), updater.wait()))
+        self.assertEqual(updater.stdout.readline(), "ready\n")
+        return player, updater
+
+    def quit(self, player, updater):
+        """What the player does at its end: the word, then nobody listens."""
+        updater.stdin.write("quit\n")
+        updater.stdin.close()
+        updater.stdout.close()
+        player.kill()
+        player.wait()
+
+    def end(self, updater):
+        for pipe in (updater.stdout, updater.stderr):
+            self.addCleanup(pipe.close)
+        return updater.wait(timeout=WAIT)
+
+    def until(self, what, done, seconds=WAIT):
+        end = time.monotonic() + seconds
+        while not done():
+            self.assertLess(time.monotonic(), end, what)
+            time.sleep(0.01)
+
+    def notes(self, what):
+        if not self.record.exists():
+            return []
+        return [tuple(line.split()[1:]) for line in self.record.read_text().splitlines() if line.startswith(what)]
+
+    def stages(self):
+        return sorted(self.work.glob(".okp-update-*"))
+
+    def installed(self):
+        command("codesign", "--verify", "--deep", "--strict", self.target)
+        return plistlib.loads((self.target / "Contents/Info.plist").read_bytes())["CFBundleVersion"]
+
+    def assert_refused(self, updater, reason):
+        self.assertEqual(self.end(updater), 1)
+        self.assertEqual(updater.stderr.read(), reason + "\n")
+
+    def assert_untouched(self, inode, opened=1):
+        self.assertEqual((self.installed(), self.target.stat().st_ino), (OLD, inode))
+        self.assertEqual(self.stages(), [])
+        self.assertEqual(len(self.notes("opened")), opened, "nobody opens a player here")
+
+    # installed ----------------------------------------------------------------
+    def test_a_quit_installs_and_opens_nothing(self):
+        player, updater = self.staged()
+        self.assertEqual(self.notes("proof"), [])
+        self.quit(player, updater)
+        self.assertEqual(self.end(updater), 0, updater.stderr.read())
+        self.assertEqual(self.installed(), NEW)
+        self.assertEqual(self.stages(), [])
+        self.assertEqual(len(self.notes("proof")), 1)
+        self.assertEqual([build for build, _ in self.notes("opened")], [OLD])
+
+    def test_a_quit_while_restart_now_asks_the_channel_installs_and_opens_nothing(self):
+        player, updater = self.staged()
+        self.server.slow = "/latest.json"
+        updater.stdin.write("confirm\n")
+        updater.stdin.flush()
+        self.assertTrue(self.server.asked.wait(WAIT))
+        self.quit(player, updater)
+        self.server.answer.set()
+        self.assertEqual(self.end(updater), 0, updater.stderr.read())
+        self.assertEqual(self.installed(), NEW)
+        self.assertEqual(self.stages(), [])
+        self.assertEqual([build for build, _ in self.notes("opened")], [OLD])
+
+    def test_restart_now_opens_the_new_build_as_before(self):
+        player, updater = self.staged()
+        for word, reply in (("confirm", "confirmed\n"), ("commit", None)):
+            updater.stdin.write(word + "\n")
+            updater.stdin.flush()
+            if reply:
+                self.assertEqual(updater.stdout.readline(), reply)
+        updater.stdin.close()
+        player.kill()
+        player.wait()
+        self.assertEqual(self.end(updater), 0, updater.stderr.read())
+        self.assertEqual(self.installed(), NEW)
+        self.assertEqual([build for build, _ in self.notes("opened")], [OLD, NEW])
+        self.assertEqual(self.notes("proof"), [])
+
+    def test_the_updater_waits_for_the_end_of_the_player(self):
+        player, updater = self.staged()
+        inode = self.target.stat().st_ino
+        self.server.slow = "/latest.json"
+        updater.stdin.write("quit\n")
+        updater.stdin.close()
+        # The player still writes its queue: nobody asks the channel meanwhile. Too short a
+        # wait could miss an updater that asks too early, but never accuse a good one.
+        self.assertFalse(self.server.asked.wait(0.5))
+        self.assertEqual(self.target.stat().st_ino, inode)
+        player.kill()
+        player.wait()
+        self.assertTrue(self.server.asked.wait(WAIT))
+        self.server.answer.set()
+        self.assertEqual(self.end(updater), 0, updater.stderr.read())
+        self.assertEqual(self.installed(), NEW)
+
+    # not installed ------------------------------------------------------------
+    def test_only_the_very_same_release_is_installed(self):
+        for change in ("replaced", "withdrawn", "offline"):
+            with self.subTest(change=change):
+                self.setUp()
+                player, updater = self.staged()
+                inode = self.target.stat().st_ino
+                if change == "replaced":
+                    self.publish(self.newer)
+                elif change == "withdrawn":
+                    self.publish(self.release_at_old())
+                else:
+                    self.latest().unlink()
+                self.quit(player, updater)
+                self.assert_refused(updater, {"replaced": "a newer build replaced it", "withdrawn": "it was withdrawn",
+                                              "offline": "the channel could not be checked"}[change])
+                self.assert_untouched(inode)
+                self.assertEqual(self.notes("proof"), [])
+
+    def release_at_old(self):
+        if not hasattr(type(self), "back"):
+            shutil.rmtree(self.root / f"build-{OLD}-4", ignore_errors=True)
+            type(self).back = self.release_of(OLD, 4)
+        return self.back
+
+    def test_no_answer_ends_after_the_limit(self):
+        player, updater = self.staged(OKP_TEST_QUIT_LIMIT_MS=1500)
+        inode = self.target.stat().st_ino
+        self.server.slow = "/latest.json"
+        self.quit(player, updater)
+        self.assert_refused(updater, "it took too long")
+        self.assertTrue(self.server.asked.is_set())
+        self.assert_untouched(inode)
+
+    def test_without_the_word_nothing_is_installed(self):
+        # A crash, a kill, a log out: stdin closes, and that is all.
+        player, updater = self.staged()
+        inode = self.target.stat().st_ino
+        updater.stdin.close()
+        player.kill()
+        player.wait()
+        self.assertEqual(self.end(updater), 0)
+        self.assert_untouched(inode)
+
+    def test_a_quit_during_the_download_cancels_it(self):
+        manifest = self.publish(self.new["good"])
+        player = self.open_player()
+        inode = self.target.stat().st_ino
+        self.server.slow = ".zip"
+        updater = self.updater("install", manifest["sha256"], str(player.pid), env=self.environment())
+        self.assertTrue(self.server.asked.wait(WAIT))
+        self.assertEqual(len(self.stages()), 1)
+        updater.stdin.write("quit\n")
+        updater.stdin.close()
+        self.assertEqual(self.end(updater), 0)
+        self.assert_untouched(inode)
+        updater.stdout.close()
+
+    def test_a_build_that_does_not_prove_itself_never_gets_into_the_place(self):
+        for how in ("fails", "hangs", "silent"):
+            with self.subTest(how=how):
+                self.setUp()
+                player, updater = self.staged(how, OKP_TEST_QUIT_LIMIT_MS=4000)
+                inode = self.target.stat().st_ino
+                self.quit(player, updater)
+                self.assert_refused(updater, {"fails": "it did not start (exit status: 3)", "hangs": "it took too long",
+                                              "silent": "it started without saying which build it is"}[how])
+                self.assert_untouched(inode)
+                (_, proof), = self.notes("proof")
+                self.until("the proof has ended", lambda: not self.runs(int(proof)))
+
+    def runs(self, pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def test_the_reason_is_in_the_system_log_without_paths(self):
+        player, updater = self.staged("fails")
+        self.quit(player, updater)
+        self.end(updater)
+        lines = []
+
+        def logged():
+            shown = command("/usr/bin/log", "show", "--last", "2m", "--style", "compact", "--predicate",
+                            f"processID == {updater.pid} AND eventMessage CONTAINS 'not installed at quit'", text=True).stdout
+            lines[:] = [line for line in shown.splitlines() if "not installed at quit" in line]
+            return lines
+        self.until("the line is in the log", logged)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith(f"OK Player update {NEW} was not installed at quit: it did not start "
+                                          "(exit status: 3)"), lines[0])
+
+    def test_an_app_that_was_replaced_meanwhile_is_left_alone(self):
+        player, updater = self.staged()
+        self.target.rename(self.work / "elsewhere")
+        command("ditto", self.old, self.target)
+        inode = self.target.stat().st_ino
+        self.quit(player, updater)
+        self.assert_refused(updater, "the installed app has changed")
+        self.assert_untouched(inode)
+
+    # opened again -------------------------------------------------------------
+    def test_a_player_that_was_opened_again_is_left_alone(self):
+        moved = self.work / "moved"
+        script = self.work / "hook"
+        script.write_text(f"#!/bin/bash\ntouch '{moved}'\n")
+        script.chmod(0o700)
+        player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=script)
+        inode = self.target.stat().st_ino
+        again = self.open_player()
+        self.quit(player, updater)
+        self.assert_refused(updater, "the player was opened again")
+        self.assertFalse(moved.exists(), "the bundles were exchanged, even if only for a moment")
+        self.assert_untouched(inode, opened=2)
+        self.assertIsNone(again.poll())
+
+    def hook(self, *moments):
+        """Open the installed player at these moments of the exchange."""
+        script = self.work / "hook"
+        script.write_text(f"""#!/bin/bash
+case " {' '.join(moments)} " in *" $1 "*) ;; *) exit 0 ;; esac
+n=$(grep -c ^opened "$OKP_TEST_RECORD")
+'{self.target / PLAYER}' >/dev/null 2>&1 &
+while [ "$(grep -c ^opened "$OKP_TEST_RECORD")" -eq "$n" ]; do sleep 0.01; done
+""")
+        script.chmod(0o700)
+        return script
+
+    def executes(self, pid):
+        return Path(command("lsof", "-a", "-p", pid, "-d", "txt", "-Fn", text=True).stdout.split("\nn")[1].split("\n")[0])
+
+    def test_an_app_in_quarantine_is_left_to_restart_now(self):
+        # The attribute comes when the player runs already: nothing with it may be started here,
+        # macOS would ask about it in a window.
+        attribute = "0081;00000000;OKPlayerTests;"
+        manifest = self.publish(self.new["good"])
+        player = self.open_player()
+        inode = self.target.stat().st_ino
+        command("xattr", "-w", "com.apple.quarantine", attribute, self.target)
+        updater = self.updater("install", manifest["sha256"], str(player.pid), env=self.environment())
+        self.assertEqual(updater.stdout.readline(), "ready\n")
+        self.quit(player, updater)
+        self.assert_refused(updater, "the installed app is in quarantine, only Restart Now installs it")
+        self.assertEqual(self.notes("proof"), [])
+        self.assert_untouched(inode)
+        self.assertEqual(command("xattr", "-p", "com.apple.quarantine", self.target, text=True).stdout.strip(), attribute)
+
+    def test_a_quarantine_that_appears_before_the_exchange_counts(self):
+        script = self.work / "hook"
+        script.write_text(f"#!/bin/bash\n[ $1 = before ] && xattr -w com.apple.quarantine '0081;0;Tests;' '{self.target}'\n")
+        script.chmod(0o700)
+        player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=script)
+        inode = self.target.stat().st_ino
+        self.quit(player, updater)
+        self.assert_refused(updater, "the installed app is in quarantine, only Restart Now installs it")
+        self.assertEqual(len(self.notes("proof")), 1)
+        self.assert_untouched(inode)
+
+    def test_a_player_opened_just_before_the_exchange_gets_its_build_back(self):
+        player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=self.hook("before"))
+        inode = self.target.stat().st_ino
+        self.quit(player, updater)
+        self.assert_refused(updater, "the player was opened again")
+        self.assert_untouched(inode, opened=2)
+        _, again = self.notes("opened")
+        self.assertEqual(again[0], OLD)
+        self.assertTrue(self.runs(int(again[1])))
+        self.assertEqual(self.executes(again[1]), self.target / PLAYER)
+
+    def test_a_player_opened_just_after_the_exchange_keeps_the_new_build(self):
+        player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=self.hook("after"))
+        self.quit(player, updater)
+        self.assertEqual(self.end(updater), 0, updater.stderr.read())
+        self.assertEqual(self.installed(), NEW)
+        self.assertEqual(self.stages(), [])
+        _, again = self.notes("opened")
+        self.assertEqual(again[0], NEW)
+        self.assertTrue(self.runs(int(again[1])))
+
+    def test_with_a_player_on_each_build_nothing_is_moved_or_removed(self):
+        player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=self.hook("before", "after"))
+        self.quit(player, updater)
+        self.assertEqual(self.end(updater), 0, updater.stderr.read())
+        self.assertEqual(self.installed(), NEW)
+        _, previous, new = self.notes("opened")
+        self.assertEqual((previous[0], new[0]), (OLD, NEW))
+        stage, = self.stages()
+        self.assertEqual(self.executes(previous[1]), stage / APP / PLAYER)
+        # The next start cleans up, but not under the player that still runs from there.
+        self.clean()
+        self.assertEqual(self.stages(), [stage])
+        os.kill(int(previous[1]), signal.SIGKILL)
+        self.until("the previous player has ended", lambda: not self.runs(int(previous[1])))
+        self.clean()
+        self.assertEqual(self.stages(), [])
+        self.assertEqual(self.installed(), NEW)
+
+    # cleaning up --------------------------------------------------------------
+    def clean(self):
+        updater = self.updater("clean", env=self.environment())
+        out, error = updater.communicate(timeout=WAIT)
+        self.assertEqual((updater.returncode, out), (0, ""), error)
+
+    def test_an_updater_that_is_ended_in_the_middle_leaves_nothing_half_done(self):
+        player, updater = self.staged("hangs")
+        inode = self.target.stat().st_ino
+        self.clean()
+        self.assertEqual(len(self.stages()), 1, "an updater that waits keeps its folder")
+        self.quit(player, updater)
+        self.until("the new build is being tried", lambda: self.notes("proof"))
+        self.clean()
+        self.assertEqual(len(self.stages()), 1, "an updater at work keeps its folder")
+        updater.kill()
+        self.end(updater)
+        self.assertEqual((self.installed(), self.target.stat().st_ino), (OLD, inode))
+        self.assertEqual(len(self.stages()), 1)
+        os.kill(int(self.notes("proof")[0][1]), signal.SIGKILL)
+        self.clean()
+        self.assert_untouched(inode)
+
+    def test_folders_of_others_stay(self):
+        earlier = self.work / ".okp-update-earlier"
+        earlier.mkdir(mode=0o700)
+        (earlier / "file").write_text("an updater without a claim")
+        elsewhere = self.work / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        (elsewhere / ".claim").touch()
+        (self.work / ".okp-update-link").symlink_to(elsewhere)
+        (self.work / "other").mkdir(mode=0o700)
+        (self.work / "other/.claim").touch()
+        self.clean()
+        for path in (earlier / "file", elsewhere / ".claim", self.work / ".okp-update-link", self.work / "other/.claim"):
+            self.assertTrue(path.exists(), path)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.platform != "darwin":
+        sys.exit("usage, on macOS: signed-updater-macos.Tests.py OKP_UPDATER")
+    UPDATER = Path(sys.argv.pop(1)).resolve()
+    if not shutil.which("gpg"):
+        print("NOT RUN: gpg is missing, so no release can be signed. Nothing was tested.", file=sys.stderr)
+        sys.exit(75)
+    unittest.main(verbosity=2)

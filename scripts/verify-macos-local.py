@@ -228,7 +228,9 @@ def tree_digest(root):
 
 
 # Update controls that end without an install: the installed app must stay byte for byte.
-UPDATE_KEEPS_INSTALLED = ("quit-before-restart", "crash-before-restart", "withdrawn")
+UPDATE_KEEPS_INSTALLED = ("crash-before-restart", "withdrawn")
+# An ordinary quit with the update staged installs it and opens nothing.
+UPDATE_AT_QUIT = "quit-before-restart"
 
 
 def command(*args, **kwargs):
@@ -2717,6 +2719,19 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
     return result
 
 
+def profile_digest(profile):
+    """The files of the app's profile, without the installation and the report beside them."""
+    return {str(path.relative_to(profile)): digest(path) for name in ("data", "config", "cache")
+            for path in sorted((profile / name).rglob("*")) if path.is_file()}
+
+
+def running_from(app):
+    """Whether any process executes a file of this bundle."""
+    listing = subprocess.run(["/usr/sbin/lsof", "-t", "--", str(app / "Contents/MacOS/ok-player")],
+                             capture_output=True, text=True, check=False)
+    return bool(listing.stdout.split())
+
+
 @contextmanager
 def update_signing_identity(work, use_hosted=True):
     script = ROOT / "scripts/macos-signing-identity.sh"
@@ -2939,6 +2954,23 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                         or any(path.startswith("/ok-player/macos/builds/") for path in requests)):
                     raise ValueError("Bad manifest reached download or changed the installed app")
                 result["refused_before_download"] = True
+            elif control == UPDATE_AT_QUIT:
+                # The app has gone. The updater proves the new build and puts it in place, all by
+                # itself; the folder of the stage is the last thing to go.
+                left = profile_digest(profile)
+                deadline = time.monotonic() + 80
+                while time.monotonic() < deadline and list(work.glob(".okp-update-*")):
+                    time.sleep(0.1)
+                observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+                command("codesign", "--verify", "--deep", "--strict", app)
+                if (observed["CFBundleVersion"] != build or observed["OKPSourceSHA"] != source
+                        or list(work.glob(".okp-update-*")) or restarted.exists()
+                        or (profile / "rollback.json").exists() or running_from(app)
+                        or profile_digest(profile) != left
+                        or requests.count("/ok-player/macos/beta/latest.json") < 3
+                        or result.get("left_before_restart") != control):
+                    raise ValueError("An ordinary quit did not install the staged build, or opened something")
+                result["installed_at_quit"] = True
             elif control in UPDATE_KEEPS_INSTALLED:
                 # The updater exits on its own once the app has gone or refused;
                 # give it time, then require that nothing was installed or relaunched.
@@ -3377,7 +3409,7 @@ def main():
             states = {result["status"] for result in receipt["appearances"]}
             if spec["id"] == UPDATES and not args.negative_control and states == {"passed"}:
                 receipt["additional_controls"] = []
-                for case in ("wrong-certificate", "rollback", *UPDATE_KEEPS_INSTALLED):
+                for case in ("wrong-certificate", "rollback", UPDATE_AT_QUIT, *UPDATE_KEEPS_INSTALLED):
                     profile, folder = temporary / case, output / case
                     folder.mkdir()
                     for directory in ("data", "config", "cache", "pictures"):

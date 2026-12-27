@@ -50,8 +50,9 @@ extension VerifyRun {
         ]
         switch ProcessInfo.processInfo.environment["OKP_VERIFY_UPDATE_CONTROL"] ?? "update" {
         case let leave where leave == "quit-before-restart" || leave == "crash-before-restart":
-            // Leave with the update staged and Restart Now never clicked. The host
-            // checks that the installed app is unchanged and the stage is gone.
+            // Leave with the update staged and Restart Now never clicked. The host checks
+            // that the ordinary quit installed the update without opening anything, and that
+            // the crash left the installed app unchanged. No stage stays in either case.
             var record = verdict
             record["left_before_restart"] = leave
             try options.write(record)

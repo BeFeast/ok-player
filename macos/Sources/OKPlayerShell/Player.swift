@@ -126,6 +126,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Key presses the window received; each one counts as activity for the transport controls.
     private(set) var keyPresses = 0
     var shuttingDown = false
+    private(set) var quitReason = QuitReason()
+    private var powerOffWatch: NSObjectProtocol?
     var closing = false
     private var waitingForViewing = false
     private var posterTurn = PosterTurn()
@@ -683,6 +685,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !SessionConfig.isPreview && verification == nil && !smoke && PlayerUpdates.restartedFixture == nil {
             settings.updates.notice = { [weak self] text in self?.statusLayer.show(toast: text) }
             settings.updates.start()
+            powerOffWatch = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.quitReason.powerOffAnnounced()
+            }
         }
         if let verification {
             connectOpenRouter(client)
@@ -1253,7 +1259,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         NSApp.terminate(nil)
     }
-    func applicationWillTerminate(_ notification: Notification) { shutdown() }
+    func applicationWillTerminate(_ notification: Notification) {
+        shutdown()
+        // Last, when the queue and the place are written and nothing can stop the quit.
+        settings.updates.appEnds(ordinary: quitReason.isOrdinary())
+    }
     func applicationDidBecomeActive(_ notification: Notification) {
         showInitialWindowIfActive()
         if !SessionConfig.isPreview && verification == nil { settings.updates.automaticallyCheck() }
@@ -1269,6 +1279,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        quitReason.asked(by: NSAppleEventManager.shared().currentAppleEvent, waits: waitingForViewing)
         // Keep the verification process alive to record the real close path.
         if verification?.scenarioID == "about-geometry" || verification?.scenarioID == "unified-finder" {
             return .terminateCancel
@@ -1741,6 +1752,7 @@ public enum PlayerLauncher {
 
     @MainActor
     public static func run() {
+        if let status = UpdateStartProof.runIfRequested(CommandLine.arguments) { exit(status) }
         if let status = DocumentTypeCheck.runIfRequested(CommandLine.arguments) { exit(status) }
         // A malformed verification invocation must never start an ordinary session.
         if CommandLine.arguments.contains(where: { $0.hasPrefix("--verify-") }),

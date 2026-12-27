@@ -61,9 +61,10 @@ final class PlayerSettings {
     var verificationSavedFrame: CGRect?
     let updates: PlayerUpdates
 
-    init(updateDefaults: UserDefaults? = .standard, appearanceDefaults: UserDefaults = .standard) {
+    init(updateDefaults: UserDefaults? = .standard, appearanceDefaults: UserDefaults = .standard,
+         updates: PlayerUpdates? = nil) {
         self.appearanceDefaults = appearanceDefaults
-        updates = PlayerUpdates(defaults: updateDefaults)
+        self.updates = updates ?? PlayerUpdates(defaults: updateDefaults)
     }
 
     func connect(_ client: SessionClient) {
