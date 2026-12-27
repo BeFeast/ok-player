@@ -423,7 +423,9 @@ impl HwdecGuard {
             return None;
         }
 
-        let previous = self.previous.replace((sample.monotonic_ns, sample.media_time));
+        let previous = self
+            .previous
+            .replace((sample.monotonic_ns, sample.media_time));
         let Some(anchor) = self.anchor else {
             self.anchor = Some(Anchor::from(sample));
             return None;
