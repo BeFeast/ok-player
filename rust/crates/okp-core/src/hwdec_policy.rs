@@ -15,7 +15,8 @@
 //! 2. **A running session self-corrects.** If the media clock falls far behind
 //!    wall time while both the decoder and the VO report zero dropped frames —
 //!    the exact signature of a read-back stall, as opposed to genuine overload,
-//!    which drops frames — hardware decoding is demoted for the session.
+//!    which drops frames — hardware decoding is demoted for that source. The
+//!    next one gets it back, unless the stall repeats there too.
 //!
 //! Both rules yield to the raw `mpv.conf` escape hatch: a user who names a
 //! `hwdec` value by hand owns the outcome, including a copy-back one.
@@ -63,6 +64,21 @@ pub const DEMOTION_WINDOW_SECONDS: f64 = 3.0;
 /// so the boundary sits far from both: anything that still advances at half
 /// speed is left alone.
 pub const DEMOTION_CLOCK_RATIO: f64 = 0.5;
+
+/// Longest silence between two observations that still counts as one span.
+///
+/// The shell observes several times a second. A longer hole means the player
+/// itself was not running (a frozen or suspended process, a blocked main loop),
+/// so the media clock standing still across it says nothing about the decoder.
+pub const MAX_OBSERVATION_GAP_SECONDS: f64 = 1.5;
+
+/// How far the media clock may step back between two observations before it
+/// counts as a seek.
+const BACKWARD_STEP_TOLERANCE_SECONDS: f64 = 0.1;
+
+/// Sources in a row that may stall before hardware decoding stays off until
+/// the player closes. A healthy span in between starts the count again.
+const MAX_STALLED_SOURCES: u8 = 2;
 
 /// Where the effective mpv `hwdec` value came from. Only [`Self::Automatic`]
 /// is subject to the runtime demotion rules; everything else is an explicit
@@ -287,16 +303,24 @@ struct Anchor {
 /// Watches a playing session and reports the single moment hardware decoding
 /// must be given back.
 ///
-/// The guard is deliberately sticky: it demotes at most once, because the
-/// demotion applies to the mpv session, and a value that flapped between
-/// hardware and software would be worse than either. A new anchor is taken
-/// whenever the measurement is invalidated (pause, seek, a dropped frame), so
-/// only sustained, drop-free slowness can trip it.
+/// The guard is sticky within one source: it demotes at most once there, because
+/// a value that flapped between hardware and software would be worse than
+/// either. The next source gets hardware decoding back
+/// ([`Self::begin_source`]), so one passing stall cannot leave a player that
+/// stays open for days decoding 4K on the CPU (#1706). It stays off only for a
+/// copy-back backend, or when [`MAX_STALLED_SOURCES`] in a row stalled. A new
+/// anchor is taken whenever the measurement is invalidated (pause, seek, a
+/// dropped frame, a hole in the observations), so only sustained, drop-free
+/// slowness can trip it.
 #[derive(Clone, Debug)]
 pub struct HwdecGuard {
     source: HwdecSource,
     demoted: bool,
     anchor: Option<Anchor>,
+    /// Time and media clock of the previous observation of the open span.
+    previous: Option<(u64, f64)>,
+    source_generation: Option<u64>,
+    stalled_sources: u8,
 }
 
 impl HwdecGuard {
@@ -305,7 +329,33 @@ impl HwdecGuard {
             source,
             demoted: false,
             anchor: None,
+            previous: None,
+            source_generation: None,
+            stalled_sources: 0,
         }
+    }
+
+    /// Tell the guard which source is open. Returns `true` when that source is
+    /// new and must get hardware decoding back; the caller then sets mpv's
+    /// `hwdec` to the automatic list, and calls [`Self::restore_failed`] when
+    /// that did not work.
+    pub fn begin_source(&mut self, generation: u64) -> bool {
+        if self.source_generation.replace(generation) == Some(generation) {
+            return false;
+        }
+        self.anchor = None;
+        if !self.demoted || self.stalled_sources >= MAX_STALLED_SOURCES {
+            return false;
+        }
+        self.demoted = false;
+        true
+    }
+
+    /// The engine refused to take hardware decoding back: software decoding is
+    /// still in effect, and the next source tries again.
+    pub fn restore_failed(&mut self) {
+        self.demoted = true;
+        self.anchor = None;
     }
 
     /// Whether this guard has already demoted hardware decoding.
@@ -328,6 +378,7 @@ impl HwdecGuard {
     /// re-arms the guard, and the next sustained stall reports again.
     pub fn demotion_failed(&mut self) {
         self.demoted = false;
+        self.stalled_sources = 0;
         self.anchor = None;
     }
 
@@ -359,6 +410,7 @@ impl HwdecGuard {
 
         if is_copy_back_hwdec(active) {
             self.demoted = true;
+            self.stalled_sources = MAX_STALLED_SOURCES;
             self.anchor = None;
             return Some(HwdecDemotion::CopyBackSelected {
                 observed: active.to_owned(),
@@ -371,10 +423,24 @@ impl HwdecGuard {
             return None;
         }
 
+        let previous = self.previous.replace((sample.monotonic_ns, sample.media_time));
         let Some(anchor) = self.anchor else {
             self.anchor = Some(Anchor::from(sample));
             return None;
         };
+
+        // A hole in the observations, or a step back since the last one (a
+        // seek, a loop), breaks the span even when the clock is still ahead of
+        // the anchor.
+        if let Some((seen_ns, seen_time)) = previous {
+            let gap = sample.monotonic_ns.saturating_sub(seen_ns) as f64 / 1e9;
+            if gap > MAX_OBSERVATION_GAP_SECONDS
+                || sample.media_time < seen_time - BACKWARD_STEP_TOLERANCE_SECONDS
+            {
+                self.anchor = Some(Anchor::from(sample));
+                return None;
+            }
+        }
 
         // Any dropped frame means the machine is genuinely overloaded rather
         // than stalled on a read-back, and dropping frames is already mpv
@@ -412,6 +478,7 @@ impl HwdecGuard {
         let clock_ratio = media_advance / expected;
         if clock_ratio < DEMOTION_CLOCK_RATIO {
             self.demoted = true;
+            self.stalled_sources = self.stalled_sources.saturating_add(1);
             self.anchor = None;
             return Some(HwdecDemotion::BelowRealtimeWithoutDrops {
                 clock_ratio,
@@ -421,6 +488,7 @@ impl HwdecGuard {
         }
 
         // Healthy span: start a fresh one so the window stays recent.
+        self.stalled_sources = 0;
         self.anchor = Some(Anchor::from(sample));
         None
     }
@@ -454,6 +522,81 @@ mod tests {
             decoder_drops: 0,
             vo_drops: 0,
         }
+    }
+
+    /// Observe one sample a second over `seconds`, the clock advancing by `rate`.
+    fn watch(
+        guard: &mut HwdecGuard,
+        seconds: std::ops::Range<u64>,
+        from: f64,
+        rate: f64,
+    ) -> Option<HwdecDemotion> {
+        let start = seconds.start;
+        seconds
+            .map(|second| {
+                let media_time = from + (second - start) as f64 * rate;
+                guard.observe(sample(second, media_time), Some("vaapi"))
+            })
+            .fold(None, Option::or)
+    }
+
+    #[test]
+    fn a_player_that_was_frozen_keeps_hardware_decoding() {
+        let mut guard = HwdecGuard::new(HwdecSource::Automatic);
+        assert_eq!(watch(&mut guard, 0..2, 10.0, 1.0), None);
+        assert_eq!(watch(&mut guard, 8..20, 11.1, 1.0), None);
+        assert!(!guard.has_demoted());
+    }
+
+    #[test]
+    fn a_short_skip_back_inside_the_window_is_not_a_stall() {
+        let mut guard = HwdecGuard::new(HwdecSource::Automatic);
+        assert_eq!(watch(&mut guard, 0..3, 10.0, 1.0), None);
+        assert_eq!(watch(&mut guard, 3..12, 10.2, 1.0), None);
+        assert!(!guard.has_demoted());
+    }
+
+    #[test]
+    fn the_next_source_gets_hardware_decoding_back_after_one_stall() {
+        let mut guard = HwdecGuard::new(HwdecSource::Automatic);
+        assert!(!guard.begin_source(1));
+        assert!(watch(&mut guard, 0..5, 10.0, 0.02).is_some());
+        assert!(!guard.begin_source(1), "the same source stays as it is");
+        assert!(guard.begin_source(2));
+        assert_eq!(watch(&mut guard, 5..12, 0.0, 1.0), None);
+
+        // The healthy source cleared the count, so a later stall is a first one.
+        assert!(watch(&mut guard, 12..17, 10.0, 0.02).is_some());
+        assert!(guard.begin_source(3));
+    }
+
+    #[test]
+    fn a_stack_that_stalls_on_every_source_stays_on_software() {
+        let mut guard = HwdecGuard::new(HwdecSource::Automatic);
+        assert!(!guard.begin_source(1));
+        assert!(watch(&mut guard, 0..5, 10.0, 0.02).is_some());
+        assert!(guard.begin_source(2));
+        assert!(watch(&mut guard, 5..10, 10.0, 0.02).is_some());
+        assert!(!guard.begin_source(3));
+
+        let mut copy_back = HwdecGuard::new(HwdecSource::Automatic);
+        assert!(!copy_back.begin_source(1));
+        assert!(
+            copy_back
+                .observe(sample(0, 0.0), Some("vaapi-copy"))
+                .is_some()
+        );
+        assert!(!copy_back.begin_source(2));
+    }
+
+    #[test]
+    fn a_restore_the_engine_refused_is_tried_again_on_the_next_source() {
+        let mut guard = HwdecGuard::new(HwdecSource::Automatic);
+        assert!(!guard.begin_source(1));
+        assert!(watch(&mut guard, 0..5, 10.0, 0.02).is_some());
+        assert!(guard.begin_source(2));
+        guard.restore_failed();
+        assert!(guard.begin_source(3));
     }
 
     #[test]
@@ -609,8 +752,7 @@ mod tests {
     fn observed_zero_copy_backend_does_not_demote() {
         let mut guard = HwdecGuard::new(HwdecSource::Automatic);
 
-        assert_eq!(guard.observe(sample(0, 0.0), Some("vaapi")), None);
-        assert_eq!(guard.observe(sample(4, 4.0), Some("vaapi")), None);
+        assert_eq!(watch(&mut guard, 0..5, 0.0, 1.0), None);
         assert!(!guard.has_demoted());
     }
 
@@ -630,8 +772,9 @@ mod tests {
 
         // The measured defect: 0.02x realtime, nothing dropped.
         assert_eq!(guard.observe(sample(0, 10.0), Some("vaapi")), None);
+        assert_eq!(guard.observe(sample(1, 10.02), Some("vaapi")), None);
         assert_eq!(guard.observe(sample(2, 10.04), Some("vaapi")), None);
-        let demotion = guard.observe(sample(5, 10.1), Some("vaapi"));
+        let demotion = guard.observe(sample(3, 10.06), Some("vaapi"));
 
         match &demotion {
             Some(HwdecDemotion::BelowRealtimeWithoutDrops {
@@ -805,9 +948,8 @@ mod tests {
     fn a_backward_seek_re_anchors_instead_of_demoting() {
         let mut guard = HwdecGuard::new(HwdecSource::Automatic);
 
-        assert_eq!(guard.observe(sample(0, 600.0), Some("vaapi")), None);
-        assert_eq!(guard.observe(sample(5, 10.0), Some("vaapi")), None);
-        assert_eq!(guard.observe(sample(10, 15.0), Some("vaapi")), None);
+        assert_eq!(watch(&mut guard, 0..3, 600.0, 1.0), None);
+        assert_eq!(watch(&mut guard, 3..10, 10.0, 1.0), None);
         assert!(!guard.has_demoted());
     }
 
@@ -818,8 +960,9 @@ mod tests {
         assert_eq!(guard.observe(sample(0, 10.0), Some("vaapi")), None);
         // Jump far ahead: the span is meaningless, so it must not be scored.
         assert_eq!(guard.observe(sample(1, 900.0), Some("vaapi")), None);
+        assert_eq!(guard.observe(sample(2, 900.01), Some("vaapi")), None);
         assert_eq!(guard.observe(sample(3, 900.02), Some("vaapi")), None);
-        assert!(guard.observe(sample(6, 900.05), Some("vaapi")).is_some());
+        assert!(guard.observe(sample(4, 900.03), Some("vaapi")).is_some());
     }
 
     #[test]
@@ -836,12 +979,12 @@ mod tests {
     fn reset_measurement_keeps_a_demotion_but_drops_the_span() {
         let mut guard = HwdecGuard::new(HwdecSource::Automatic);
 
-        assert_eq!(guard.observe(sample(0, 10.0), Some("vaapi")), None);
+        assert_eq!(watch(&mut guard, 0..3, 10.0, 0.01), None);
         guard.reset_measurement();
         // Without the reset this span would have scored 0.01x and demoted.
-        assert_eq!(guard.observe(sample(5, 10.05), Some("vaapi")), None);
+        assert_eq!(watch(&mut guard, 3..6, 10.03, 0.01), None);
 
-        assert!(guard.observe(sample(9, 10.09), Some("vaapi")).is_some());
+        assert!(guard.observe(sample(6, 10.06), Some("vaapi")).is_some());
         assert!(guard.has_demoted());
         guard.reset_measurement();
         assert!(guard.has_demoted());
