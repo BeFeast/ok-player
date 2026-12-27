@@ -652,7 +652,8 @@ exit 0"#,
 
 #[test]
 fn a_shared_copy_that_is_refused_or_damaged_is_downloaded_again() {
-    let spoil: [(&str, fn(&Bench)); 2] = [
+    type Spoil = fn(&Bench);
+    let spoil: [(&str, Spoil); 2] = [
         ("quarantined", |bench| {
             let cache = bench.cache.opened().unwrap();
             let key = okp_core::replay_cache::replay_source_key(&bench.url);
