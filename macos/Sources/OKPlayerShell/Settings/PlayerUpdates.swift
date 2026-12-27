@@ -6,10 +6,12 @@ import AppKit
 /// verified bundle is staged next to the app and the updater waits on stdin.
 /// Restart Now sends `confirm`: the updater re-checks the signed channel and
 /// answers `confirmed` (the app sends `commit` and quits; the updater installs
-/// only after that `commit`, so a quit during the re-check installs nothing), `superseded` or
+/// only after that `commit`, or after `quit`), `superseded` or
 /// `withdrawn` (it drops the stage), or `retry <reason>` (it keeps the stage).
-/// Anything else (quitting, a crash, a superseded offer) closes stdin, and the
-/// updater exits without touching the app.
+/// An ordinary quit sends `quit`: the updater waits for the end of the app, makes
+/// the same check, has the new build prove that it starts, and installs it without
+/// opening anything, unless the installed app is in quarantine. Anything else (a crash, a log out, a superseded offer) closes
+/// stdin, and the updater exits without touching the app.
 final class PlayerUpdates {
     struct Fixture {
         let port: UInt16
@@ -84,7 +86,8 @@ final class PlayerUpdates {
                            packaged: info["OKPPackageKind"] as? String == "ZIP preview",
                            persistentIdentity: info["OKPUpdateSigningMode"] as? String == "self-signed",
                            readOnly: readOnly,
-                           updaterPresent: FileManager.default.isExecutableFile(atPath: helperURL.path)),
+                           updaterPresent: FileManager.default.isExecutableFile(atPath: helperURL.path),
+                           quarantined: getxattr(bundleURL.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) >= 0),
             preferences: .init(
                 channel: defaults?.string(forKey: "signedUpdateChannel")
                     .flatMap(ZipUpdateChannel.init(rawValue:)) ?? .beta,
@@ -127,6 +130,8 @@ final class PlayerUpdates {
     func start() {
         guard view.canConfigure, !started else { return }
         started = true
+        // An updater that was ended in the middle may have left its folder next to the app.
+        run("clean") { _ in }
         automaticallyCheck()
         schedule()
     }
@@ -262,7 +267,18 @@ final class PlayerUpdates {
         dispatch("stage_lost", ["detail": "The updater stopped before the restart."])
     }
 
-    /// Restart Now: the only path that replaces the installed app, and only
+    /// The app ends now, for certain. An ordinary quit installs what is staged, also
+    /// while Restart Now waits for its verdict. Nobody waits here: the updater does its
+    /// work after the end of the app. When the Mac ends the app, nothing is installed.
+    func appEnds(ordinary: Bool) {
+        guard let helper = staged else { return }
+        staged = nil
+        confirming = nil
+        if ordinary { try? helper.input.write(contentsOf: Data("quit\n".utf8)) }
+        helper.discard()
+    }
+
+    /// Restart Now: replaces the installed app at once and opens the new one, but only
     /// after the updater confirms the channel still offers the staged build.
     func restart() {
         guard view.canRestart, let helper = staged, dispatch("restart") else { return }

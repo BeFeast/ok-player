@@ -115,7 +115,7 @@ final class ZipUpdateTests: XCTestCase {
         XCTAssertEqual(ready.phase, .ready)
         XCTAssertTrue(ready.canRestart)
         XCTAssertEqual(ready.build, "42.7")
-        XCTAssertEqual(ready.notice, "OK Player build 42.8 is ready. Restart it from Settings → Updates.")
+        XCTAssertEqual(ready.notice, "OK Player build 42.8 is ready. Closing the player installs it.")
         XCTAssertTrue(lifecycle.apply("restart", [:]))
         XCTAssertEqual(lifecycle.view()?.phase, .confirming)
         XCTAssertTrue(lifecycle.apply("confirm_failed", ["detail": "Offline"]))
@@ -197,6 +197,7 @@ final class ZipUpdateTests: XCTestCase {
             case "$1" in
               fixture-check) echo '\(offerJSON)' ;;
               fixture-install) \(install) ;;
+              fixture-clean) echo cleaned > '\(root.appendingPathComponent("cleaned").path)' ;;
             esac
             """.write(to: helper, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
@@ -209,6 +210,92 @@ final class ZipUpdateTests: XCTestCase {
     private func spin(until condition: () -> Bool, timeout: TimeInterval = 10) {
         let limit = Date().addingTimeInterval(timeout)
         while !condition() && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+
+    func testAnAppInQuarantineIsNotPromisedAnUpdateAtQuit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for quarantined in [false, true] {
+            let folder = root.appendingPathComponent("\(quarantined)")
+            _ = try scriptedUpdates("true", root: folder)
+            let app = folder.appendingPathComponent("OK Player.app")
+            // Nothing in this bundle is started: macOS would ask about it in a window.
+            if quarantined { XCTAssertEqual(setxattr(app.path, "com.apple.quarantine", "0081;0;Tests;", 13, 0, 0), 0) }
+            let updates = PlayerUpdates(bundle: try XCTUnwrap(Bundle(url: app)), defaults: nil)
+            XCTAssertEqual(updates.view.modeDescription.contains("when you close OK Player"), !quarantined)
+        }
+    }
+
+    /// An updater that holds the update and writes down what the app tells it until the app is gone.
+    private func listening(_ first: String = "echo ready") throws -> (updates: PlayerUpdates, words: () -> String?) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let heard = root.appendingPathComponent("heard")
+        // The file appears whole, when nobody can say anything more.
+        let updates = try scriptedUpdates(
+            "\(first); cat > '\(heard.path).part'; mv '\(heard.path).part' '\(heard.path)'", root: root)
+        return (updates, { try? String(contentsOf: heard, encoding: .utf8) })
+    }
+
+    func testOnlyACertainOrdinaryQuitTellsTheUpdaterToInstallAndOnlyOnce() throws {
+        for (ordinary, expected) in [(true, "quit\n"), (false, "")] {
+            let (updates, words) = try listening()
+            updates.check()
+            spin { updates.view.phase == .ready }
+            updates.appEnds(ordinary: ordinary)
+            updates.appEnds(ordinary: true)
+            spin { words() != nil }
+            XCTAssertEqual(words(), expected)
+        }
+    }
+
+    func testAQuitWhileRestartNowAsksTheChannelInstallsToo() throws {
+        let (updates, words) = try listening()
+        updates.check()
+        spin { updates.view.phase == .ready }
+        updates.restart()
+        XCTAssertEqual(updates.view.phase, .confirming)
+        updates.appEnds(ordinary: true)
+        spin { words() != nil }
+        XCTAssertEqual(words(), "confirm\nquit\n")
+    }
+
+    func testAQuitDuringTheDownloadSaysNothing() throws {
+        var (updates, words): (PlayerUpdates?, () -> String?) = try listening("true")
+        updates?.check()
+        spin { updates?.view.phase == .downloading }
+        updates?.appEnds(ordinary: true)
+        // As with the end of the app: the updater is let go.
+        updates = nil
+        spin { words() != nil }
+        XCTAssertEqual(words(), "")
+    }
+
+    /// The real delegate: being asked to quit is not the end yet, and the end sends the word.
+    @MainActor func testThePlayerSendsTheWordAtItsEndAndNotWhenItIsAsked() throws {
+        let (updates, words) = try listening()
+        updates.check()
+        spin { updates.view.phase == .ready }
+        let app = PlayerApp()
+        app.settings = PlayerSettings(updateDefaults: nil, updates: updates)
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+        XCTAssertTrue(updates.view.canRestart)
+        spin(until: { words() != nil }, timeout: 0.3)
+        XCTAssertNil(words())
+        app.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        spin { words() != nil }
+        XCTAssertEqual(words(), "quit\n")
+    }
+
+    func testTheStartAsksForWhatAnEarlierUpdaterHasLeftToBeRemoved() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let updates = try scriptedUpdates("true", root: root)
+        updates.setMode(.off)
+        updates.start()
+        let cleaned = root.appendingPathComponent("cleaned")
+        spin { FileManager.default.fileExists(atPath: cleaned.path) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cleaned.path))
     }
 
     func testRetryFromAnUpdaterThatExitsNeverBringsBackRestartNow() throws {

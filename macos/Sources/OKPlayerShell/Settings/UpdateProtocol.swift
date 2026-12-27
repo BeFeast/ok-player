@@ -38,6 +38,8 @@ struct ZipUpdateConfiguration: Encodable {
         var persistentIdentity: Bool
         var readOnly: Bool
         var updaterPresent: Bool
+        /// Then only Restart Now installs, and the words say so.
+        var quarantined = false
         var fixturePort: UInt16?
         var fixtureInstall = false
     }

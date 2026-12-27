@@ -1,10 +1,11 @@
 //! Lifecycle and presentation for the signed ZIP and AppImage delivery lanes.
 //!
 //! The macOS update mode decides what happens after a check finds a newer build:
-//! `Background` downloads and verifies it, then waits for an explicit restart;
-//! `Ask` offers the download; `Off` never checks on its own. No mode installs
-//! anything without the user's restart click: quitting or reopening the app
-//! with a staged update leaves the installed bundle untouched.
+//! `Background` downloads and verifies it; `Ask` offers the download; `Off` never
+//! checks on its own. In every mode a staged update is installed when the viewer
+//! closes the app, or at once with Restart Now. An app in quarantine is the exception:
+//! only Restart Now, which can go back, installs there. After a crash, or when the Mac
+//! ends the app at log out, the installed bundle stays untouched.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -75,7 +76,7 @@ impl std::str::FromStr for Channel {
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// Check automatically, download and verify a newer build in the
-    /// background, then wait for an explicit restart.
+    /// background. It is installed when the app is closed.
     #[default]
     Background,
     /// Check automatically and offer the download.
@@ -85,8 +86,12 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const fn description(self) -> &'static str {
+    /// `at_quit`: whether closing the app installs what was downloaded.
+    pub const fn description(self, at_quit: bool) -> &'static str {
         match self {
+            Self::Background if at_quit => {
+                "Checks automatically and downloads new builds. Installs them when you close OK Player."
+            }
             Self::Background => {
                 "Checks automatically and downloads new builds. Installs only when you restart."
             }
@@ -135,6 +140,9 @@ pub struct ZipEvidence {
     pub persistent_identity: bool,
     pub read_only: bool,
     pub updater_present: bool,
+    /// The bundle has the quarantine attribute.
+    #[serde(default)]
+    pub quarantined: bool,
     pub fixture_port: Option<u16>,
     pub fixture_install: bool,
 }
@@ -239,7 +247,7 @@ enum Phase {
     CheckFailed,
     /// The updater is downloading and verifying the offer.
     Downloading,
-    /// A verified bundle is staged and waits for the user's restart.
+    /// A verified bundle is staged until the app is closed or restarted.
     Ready,
     /// Restart Now was clicked; the updater re-checks the signed channel
     /// before the app quits.
@@ -520,12 +528,15 @@ impl ZipUpdateLifecycle {
                 self.phase = Phase::Ready;
                 self.staged = self.offer.clone();
                 if self.automatic_download {
-                    self.notice = self.offer.as_ref().map(|offer| {
-                        format!(
-                            "OK Player build {} is ready. Restart it from Settings → Updates.",
-                            offer.build
-                        )
-                    });
+                    let how = if self.config.install.quarantined {
+                        "Restart it from Settings → Updates."
+                    } else {
+                        "Closing the player installs it."
+                    };
+                    self.notice = self
+                        .offer
+                        .as_ref()
+                        .map(|offer| format!("OK Player build {} is ready. {how}", offer.build));
                 }
             }
             // From Ready: the updater holding the stage stopped before the restart.
@@ -622,7 +633,11 @@ impl ZipUpdateLifecycle {
             Phase::Downloading => "Downloading and verifying the update…".into(),
             Phase::Ready => match &self.problem {
                 Some(problem) => format!("{problem} Restart Now tries again."),
-                None => "Update ready. Restart OK Player to install it.".into(),
+                None if config.install.quarantined => {
+                    "Update ready. Restart OK Player to install it.".into()
+                }
+                None => "Update ready. Closing OK Player installs it, Restart Now does it at once."
+                    .into(),
             },
             Phase::Confirming => "Confirming the update…".into(),
             Phase::RestartPending => "Relaunching to finish the update…".into(),
@@ -655,7 +670,7 @@ impl ZipUpdateLifecycle {
             message,
             problem: self.problem.as_deref(),
             offer: self.offer.as_ref(),
-            mode_description: self.mode().description(),
+            mode_description: self.mode().description(!config.install.quarantined),
             can_check: self.can_check(),
             can_download: self.can_download(),
             can_restart: self.phase == Phase::Ready,
@@ -723,6 +738,7 @@ mod tests {
                 persistent_identity: true,
                 read_only: false,
                 updater_present: true,
+                quarantined: false,
                 fixture_port: None,
                 fixture_install: false,
             },
@@ -751,6 +767,37 @@ mod tests {
         let mut settings = config(path);
         settings.preferences.mode = Some(Mode::Ask);
         ZipUpdateLifecycle::new(settings)
+    }
+
+    #[test]
+    fn only_an_app_outside_quarantine_promises_the_install_at_quit() {
+        let path = "/Users/test/Applications/OK Player.app";
+        for quarantined in [false, true] {
+            let mut settings = config(path);
+            settings.install.quarantined = quarantined;
+            let mut model = ZipUpdateLifecycle::new(settings);
+            assert!(check(&mut model, 1.0, true));
+            checked(&mut model, 2.0, Some(offer("42.8")));
+            assert!(model.dispatch(Action::Staged));
+            let view = model.view();
+            let words = [
+                view.message.as_str(),
+                view.notice.as_deref().unwrap(),
+                view.mode_description,
+            ];
+            let promised = [
+                "Update ready. Closing OK Player installs it, Restart Now does it at once.",
+                "OK Player build 42.8 is ready. Closing the player installs it.",
+                "Checks automatically and downloads new builds. Installs them when you close OK Player.",
+            ];
+            let earlier = [
+                "Update ready. Restart OK Player to install it.",
+                "OK Player build 42.8 is ready. Restart it from Settings → Updates.",
+                "Checks automatically and downloads new builds. Installs only when you restart.",
+            ];
+            assert_eq!(words, if quarantined { earlier } else { promised });
+            assert!(view.can_restart);
+        }
     }
 
     #[test]
@@ -1038,7 +1085,7 @@ mod tests {
         assert!(view.can_restart && view.can_check && !view.can_download);
         assert_eq!(
             view.notice.as_deref(),
-            Some("OK Player build 42.8 is ready. Restart it from Settings → Updates.")
+            Some("OK Player build 42.8 is ready. Closing the player installs it.")
         );
 
         // Later checks that find the same build keep the stage and never restart.
