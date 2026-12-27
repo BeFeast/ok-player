@@ -187,6 +187,11 @@ private final class JellyfinConnection {
         }
     }
 
+    /// At once, ahead of what waits in the queue: a download may be running.
+    func allowScenes(_ allowed: Bool) {
+        if let handle { okp_jellyfin_allow_scenes(handle, allowed) }
+    }
+
     /// The session asks this client on its own worker, never on the caller.
     func authorizeQueue(of session: OpaquePointer) {
         if let handle { okp_session_set_jellyfin(session, handle) }
@@ -337,6 +342,35 @@ final class JellyfinLibrary {
 
     @ObservationIgnored private var scouted: (account: Int, ahead: Bool)?
 
+    /// Whether the actors on screen are named. Of this Mac, not of the account.
+    private(set) var namesScenes = true
+    @ObservationIgnored private var sceneStore: JellyfinSceneStore?
+    @ObservationIgnored var allowScenes: (Bool) -> Void = { _ in }
+    /// The switch was used. The player asks again for what it needs, and In Focus follows.
+    @ObservationIgnored var namesScenesChanged: () -> Void = {}
+
+    func useSceneStore(_ store: JellyfinSceneStore) {
+        sceneStore = store
+        namesScenes = store.isOn
+        allowScenes(namesScenes)
+    }
+
+    func setNamesScenes(_ on: Bool) {
+        guard on != namesScenes else { return }
+        namesScenes = on
+        sceneStore?.save(on)
+        // The core stops here, also a download. Nothing waits for the server.
+        allowScenes(on)
+        scouted = nil
+        namesScenesChanged()
+    }
+
+    /// Who is on screen in `source`. Nil while the switch is off: then In Focus has only the cast.
+    func onScreen(_ source: MediaSource, at seconds: Double,
+                  ask: (String, Double) -> FocusOverlay.OnScreen? = FocusRequest.onScreen) -> FocusOverlay.OnScreen? {
+        namesScenes && source.isJellyfinStream ? ask(source.location, seconds) : nil
+    }
+
     /// The rest of the library waits while the player or an album plays.
     func prepareScenes(during status: Status, plentiful: @autoclosure () -> Bool) {
         let resting = status != .opening && status != .playing && (musicTrack == nil || musicPaused)
@@ -346,7 +380,7 @@ final class JellyfinLibrary {
     /// Let the core work out who is on screen in an open film and, while power
     /// is plentiful, in the rest of the library ahead of time.
     func prepareScenes(ahead: Bool) {
-        guard user != nil, !applyingVisibility, !policyOwed, !privateSession, !previewing,
+        guard namesScenes, user != nil, !applyingVisibility, !policyOwed, !privateSession, !previewing,
               scouted?.account != account || scouted?.ahead != ahead else { return }
         scouted = (account, ahead)
         send(["action": "scout", "library": ahead]) { _ in }
@@ -707,6 +741,8 @@ final class JellyfinLibrary {
         authorizeQueue = connection.authorizeQueue
         shareClient = connection.share
         sortStore = JellyfinSortStore(defaults: .standard)
+        allowScenes = connection.allowScenes
+        useSceneStore(JellyfinSceneStore(defaults: .standard))
     }
     init(send: @escaping Send) { transport = send }
 

@@ -341,4 +341,33 @@ extension FocusTests {
         overlay.dismiss()
         XCTAssertNil(overlay.onScreen)
     }
+
+    /// The core may go on saying «preparing» or «offline». With the switch off neither is shown.
+    @MainActor
+    func testWithTheSceneSwitchOffThePanelHasOnlyTheCast() async throws {
+        let film = MediaSource(kind: .url, location: "okpjellyfin://film/Jellyfin.mkv")
+        let library = JellyfinLibrary { _, _ in }
+        let overlay = FocusOverlay()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        var state = FocusOverlay.OnScreen.State.preparing
+        overlay.show(in: root, positionSeconds: 5, load: { _ in Self.credits }, people: { seconds in
+            library.onScreen(film, at: seconds) { _, _ in .init(visible: [1], state: state) }
+        }, seek: { _ in })
+        defer { overlay.dismiss() }
+        await overlay.work?.value
+        XCTAssertEqual(overlay.onScreen?.state, .preparing)
+        library.setNamesScenes(false)
+        for next in [FocusOverlay.OnScreen.State.preparing, .offline, .ready] {
+            state = next
+            overlay.update(positionSeconds: 5)
+            XCTAssertNil(overlay.onScreen, "\(next)")
+        }
+        XCTAssertEqual(overlay.castCount, 2)
+        library.setNamesScenes(true)
+        overlay.update(positionSeconds: 5)
+        XCTAssertEqual(overlay.onScreen?.visible, [1])
+        XCTAssertNil(library.onScreen(MediaSource(kind: .local, location: "/m/film.mkv"), at: 5) { _, _ in
+            .init(visible: [1], state: .ready)
+        })
+    }
 }

@@ -1,10 +1,12 @@
 import AppKit
 
-/// Both controls reflect the active Jellyfin profile. Only progress sharing
-/// persists across launches, in the core's per-profile viewing store.
+/// Progress sharing and adult content reflect the active Jellyfin profile. Only
+/// progress sharing persists across launches, in the core's per-profile viewing
+/// store. Who is on screen belongs to this Mac and needs no sign-in.
 final class JellyfinSettingsPane: NSView {
     let showAdultSwitch = NSSwitch()
     let syncSwitch = NSSwitch()
+    let scenesSwitch = NSSwitch()
     private let syncNote = NSTextField(wrappingLabelWithString: "")
     private let note = NSTextField(wrappingLabelWithString: "")
     private let library: JellyfinLibrary
@@ -27,12 +29,30 @@ final class JellyfinSettingsPane: NSView {
         syncNote.font = note.font
         syncNote.textColor = .secondaryLabelColor
         let syncRow = SettingsStyle.row([syncLabel, syncNote], control: syncSwitch)
-        SettingsStyle.column([SettingsStyle.form([SettingsStyle.heading("Jellyfin"), syncRow, row])], in: self)
+        let scenesLabel = NSTextField(labelWithString: "Show who is on screen")
+        let scenesNote = NSTextField(wrappingLabelWithString: Self.scenesNote)
+        scenesSwitch.identifier = NSUserInterfaceItemIdentifier("jellyfin.scenes")
+        scenesSwitch.setAccessibilityLabel(scenesLabel.stringValue)
+        scenesSwitch.setAccessibilityHelp(scenesNote.stringValue)
+        scenesSwitch.target = self
+        scenesSwitch.action = #selector(toggleScenes)
+        scenesNote.font = note.font
+        scenesNote.textColor = .secondaryLabelColor
+        let scenesRow = SettingsStyle.row([scenesLabel, scenesNote], control: scenesSwitch)
+        SettingsStyle.column([SettingsStyle.form([SettingsStyle.heading("Jellyfin"), syncRow, scenesRow, row])], in: self)
         library.visibilityChanged = { [weak self] in self?.render() }
         render()
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(library:)") }
+
+    static let scenesNote = "In Focus names the actors in the scene. Faces are compared on this Mac. "
+        + "This needs a 39 MB model, downloaded once from GitHub."
+
+    @objc private func toggleScenes() {
+        library.setNamesScenes(scenesSwitch.state == .on)
+        render()
+    }
 
     @objc private func toggleVisibility() {
         library.setShowAdult(showAdultSwitch.state == .on)
@@ -64,6 +84,7 @@ final class JellyfinSettingsPane: NSView {
     }
 
     private func render() {
+        scenesSwitch.state = library.namesScenes ? .on : .off
         syncSwitch.state = library.syncEnabled ? .on : .off
         syncSwitch.isEnabled = library.canChangeSync && !library.revokePending
         syncNote.stringValue = library.user == nil

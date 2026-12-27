@@ -3,6 +3,29 @@ import XCTest
 @testable import OKPlayerShell
 
 final class JellyfinSyncControlsTests: XCTestCase {
+    @MainActor func testTheSceneSwitchWorksWithoutASignInAndSaysWhatItDownloads() throws {
+        _ = NSApplication.shared
+        let library = JellyfinLibrary { _, _ in }
+        var allowed: [Bool] = []
+        library.allowScenes = { allowed.append($0) }
+        let pane = JellyfinSettingsPane(library: library)
+        func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        let control = try XCTUnwrap(views(pane).compactMap { $0 as? NSSwitch }
+            .first { $0.accessibilityLabel() == "Show who is on screen" })
+        XCTAssertNil(library.user)
+        XCTAssertTrue(control.isEnabled)
+        XCTAssertEqual(control.state, .on)
+        for state in [NSControl.StateValue.off, .on] {
+            control.state = state
+            XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(control.action), to: control.target, from: control))
+            XCTAssertEqual(library.namesScenes, state == .on)
+            XCTAssertEqual(control.state, state)
+        }
+        XCTAssertEqual(allowed, [false, true])
+        let texts = views(pane).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(texts.contains { $0.contains("on this Mac") && $0.contains("39 MB") && $0.contains("GitHub") }, "\(texts)")
+    }
+
     @MainActor func testSettingsExposesProfileSyncAndTracksTheLibrary() throws {
         _ = NSApplication.shared
         var updates: [Bool] = []

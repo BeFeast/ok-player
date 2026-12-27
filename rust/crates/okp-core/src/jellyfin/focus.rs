@@ -53,6 +53,31 @@ impl Drop for FocusLease {
     }
 }
 
+/// Whether this computer may work out who is on screen. The viewer decides.
+/// Holds for every sign-in of one client and waits for none of its requests.
+#[derive(Clone)]
+pub struct ScenePermission(Arc<AtomicBool>);
+
+impl Default for ScenePermission {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+impl ScenePermission {
+    /// Taking it back stops a download, the library walk and the work for an
+    /// open film. Giving it lets them go on, also for the film that is open.
+    pub fn allow(&self, allowed: bool) {
+        if self.0.swap(allowed, Ordering::AcqRel) != allowed {
+            super::scout::wake();
+        }
+    }
+
+    pub fn is_given(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 struct Source {
     server: Weak<Server>,
     item: Uuid,

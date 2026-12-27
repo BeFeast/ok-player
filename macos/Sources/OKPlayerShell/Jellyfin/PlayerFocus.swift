@@ -89,8 +89,8 @@ extension PlayerApp {
             guard !Task.isCancelled, self?.focusLocation == source.location,
                   self?.client?.store.snapshot.source == source else { return nil }
             return image
-        }, people: { seconds in
-            source.isJellyfinStream ? FocusRequest.onScreen(source.location, seconds) : nil
+        }, people: { [weak self] seconds in
+            self?.jellyfinLibrary.onScreen(source, at: seconds)
         }, seek: { [weak self] seconds in
             guard let self, focusLocation == source.location, client?.store.snapshot.source == source,
                   seconds.isFinite, seconds >= 0 else { return }

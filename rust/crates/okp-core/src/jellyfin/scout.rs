@@ -5,7 +5,7 @@
 //! the film itself is never opened.
 
 use super::faces::{Engine, Signature, closest};
-use super::focus::{self, OnScreen};
+use super::focus::{self, OnScreen, ScenePermission};
 use super::server::{Failure, Server};
 use super::trickplay::Grid;
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,8 @@ fn sleep(seen: u64, time: Duration) {
 enum Unready {
     /// The film was closed or the session ended.
     Closed,
+    /// The viewer has switched this off.
+    Off,
     /// The recognizer is not on this computer yet.
     Model,
     /// The server or the network failed. Another attempt can succeed.
@@ -126,7 +128,12 @@ impl Drop for Scout {
 }
 
 impl Scout {
-    pub(super) fn start(server: &Arc<Server>, root: &Path, account: &str) -> Option<Self> {
+    pub(super) fn start(
+        server: &Arc<Server>,
+        root: &Path,
+        account: &str,
+        permission: &ScenePermission,
+    ) -> Option<Self> {
         // Owns the flag first: a failed second start then stops the first.
         let scout = Self {
             stop: Arc::new(AtomicBool::new(false)),
@@ -139,6 +146,8 @@ impl Scout {
                 directory: root.join("jellyfin-scenes-v1"),
                 account: account.to_owned(),
                 stop: scout.stop.clone(),
+                permission: permission.clone(),
+                model_url: MODEL_URL.to_owned(),
                 engine: None,
                 done: HashSet::new(),
                 library: library.then(|| scout.library.clone()),
@@ -155,7 +164,8 @@ impl Scout {
         Some(scout)
     }
 
-    /// Off by default and on battery power. An open film is always answered.
+    /// Off by default and on battery power. An open film is answered all the
+    /// same, unless the viewer has switched the whole thing off.
     pub(super) fn prepare_library(&self, allowed: bool) {
         if self.library.swap(allowed, Ordering::AcqRel) != allowed {
             wake();
@@ -190,6 +200,8 @@ struct Job {
     directory: PathBuf,
     account: String,
     stop: Arc<AtomicBool>,
+    permission: ScenePermission,
+    model_url: String,
     engine: Option<Engine>,
     /// Looked at in this session, including films without previews.
     done: HashSet<(Uuid, Uuid)>,
@@ -205,7 +217,12 @@ impl Job {
         loop {
             let seen = wakes();
             let Some(server) = self.server() else { return };
-            if let Some(wanted) = focus::wanted(&server) {
+            let wanted = self
+                .permission
+                .is_given()
+                .then(|| focus::wanted(&server))
+                .flatten();
+            if let Some(wanted) = wanted {
                 let (item, version) = (wanted.item, wanted.version);
                 self.film = Some(wanted);
                 let started = Instant::now();
@@ -219,6 +236,9 @@ impl Job {
                 match answer {
                     _ if !wanted.open() => {}
                     Ok(scenes) => focus::prepared(&wanted, scenes.map(Arc::new)),
+                    // No word about the film. It is asked about again when the
+                    // viewer switches this on while it is still open.
+                    Err(Unready::Off) => {}
                     // Try again while the film is open: the network may return.
                     Err(Unready::Model) => {
                         focus::offline(&wanted);
@@ -239,6 +259,11 @@ impl Job {
     fn walk(&mut self) {
         let mut next = 0;
         loop {
+            if !self.permission.is_given() {
+                // Do not keep the models in memory either.
+                self.engine = None;
+                self.pause_while(Duration::from_secs(3600), || !self.permission.is_given());
+            }
             self.make_way();
             let Some(server) = self.server() else { return };
             let time = match self.sweep(&server, next) {
@@ -251,6 +276,7 @@ impl Job {
                     Duration::from_secs(3600)
                 }
                 Err(Unready::Closed) => return,
+                Err(Unready::Off) => continue,
                 Err(_) => Duration::from_secs(300),
             };
             self.engine = None;
@@ -259,13 +285,13 @@ impl Job {
         }
     }
 
-    /// Wait the full time, unless the session ends.
+    /// Wait the full time, unless the session ends or this is switched off.
     fn pause(&self, time: Duration) {
-        self.pause_while(time, || true);
+        self.pause_while(time, || self.permission.is_given());
     }
 
     fn retry(&self, wanted: &focus::Wanted, rest: Duration) {
-        self.pause_while(rest, || wanted.open());
+        self.pause_while(rest, || wanted.open() && self.permission.is_given());
     }
 
     fn pause_while(&self, time: Duration, needed: impl Fn() -> bool) {
@@ -285,7 +311,7 @@ impl Job {
     fn make_way(&self) {
         loop {
             let seen = wakes();
-            if self.free() || self.server().is_none() {
+            if self.free() || self.server().is_none() || !self.permission.is_given() {
                 return;
             }
             sleep(seen, Duration::from_secs(600));
@@ -306,6 +332,9 @@ impl Job {
         if closed || self.server().is_none() {
             return Err(Unready::Closed);
         }
+        if !self.permission.is_given() {
+            return Err(Unready::Off);
+        }
         Ok(())
     }
 
@@ -317,6 +346,7 @@ impl Job {
 
     /// Prepare one page of films, the recently watched first.
     fn sweep(&mut self, server: &Server, offset: usize) -> Result<Option<usize>, Unready> {
+        self.proceed()?;
         let reply = server.get(
             "/Items",
             &[
@@ -346,7 +376,9 @@ impl Job {
                     let started = Instant::now();
                     match self.scan(server, row, item, version) {
                         // Without the models no other film can succeed either.
-                        Err(error @ (Unready::Closed | Unready::Model)) => return Err(error),
+                        Err(error @ (Unready::Closed | Unready::Off | Unready::Model)) => {
+                            return Err(error);
+                        }
                         // Leave the server alone, then go on. The next walk
                         // comes back to this film.
                         Err(Unready::Later) => {
@@ -378,6 +410,7 @@ impl Job {
         if self.done.contains(&(item, version)) {
             return Ok(None);
         }
+        self.proceed()?;
         let reply = server.get(
             "/Items",
             &[
@@ -411,8 +444,12 @@ impl Job {
             return Ok(None);
         }
         if self.engine.is_none() {
-            let wanted = || self.free() && self.server().is_some();
-            let bytes = model(&self.directory, wanted).ok_or(Unready::Model)?;
+            let wanted = || self.free() && self.server().is_some() && self.permission.is_given();
+            let bytes = match model(&self.directory, &self.model_url, wanted) {
+                Some(bytes) => bytes,
+                None if !self.permission.is_given() => return Err(Unready::Off),
+                None => return Err(Unready::Model),
+            };
             self.engine = Some(Engine::new(&bytes).map_err(broken)?);
         }
         let mut engine = self.engine.take().ok_or(Unready::Never)?;
@@ -543,11 +580,14 @@ fn recognize(
 }
 
 /// Stops between two reads as soon as `wanted` says no.
-fn model(directory: &Path, wanted: impl Fn() -> bool) -> Option<Vec<u8>> {
+fn model(directory: &Path, address: &str, wanted: impl Fn() -> bool) -> Option<Vec<u8>> {
     let path = directory.join("sface_2021dec.onnx");
     let genuine = |bytes: &Vec<u8>| crate::sha256sums::sha256_hex(bytes) == MODEL_SHA256;
     if let Some(bytes) = read(&path, MODEL_SIZE).filter(genuine) {
         return Some(bytes);
+    }
+    if !wanted() {
+        return None;
     }
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -555,7 +595,7 @@ fn model(directory: &Path, wanted: impl Fn() -> bool) -> Option<Vec<u8>> {
             .timeout_global(Some(Duration::from_secs(600)))
             .build(),
     );
-    let body = agent.get(MODEL_URL).call().ok()?.into_body();
+    let body = agent.get(address).call().ok()?.into_body();
     let mut reader = body.into_reader().take(MODEL_SIZE + 1);
     let bytes = read_while(&mut reader, wanted)?;
     if !genuine(&bytes) {
@@ -671,6 +711,9 @@ mod tests {
             directory: directory.to_owned(),
             account: "reader".to_owned(),
             stop: Arc::default(),
+            permission: ScenePermission::default(),
+            // Nobody answers here. No test may fetch the real one.
+            model_url: "http://127.0.0.1:9/".to_owned(),
             engine: Some(Engine::detector_only()),
             done: HashSet::new(),
             library: None,
@@ -815,6 +858,169 @@ mod tests {
         assert_eq!(calls.join().unwrap().len(), 2);
     }
 
+    /// The worker holds the server only while it works on something.
+    fn wait_until_it_rests(server: &Arc<Server>) {
+        wait("the worker rests", || Arc::strong_count(server) == 1);
+    }
+
+    #[test]
+    fn switched_off_nothing_is_asked_for() {
+        let folder = tempfile::tempdir().unwrap();
+        let (address, _calls) = serve_with_hook(vec![(503, vec![], "")], |request| {
+            panic!("asked for {}", request.line)
+        });
+        let server = Arc::new(Server::new(&address).unwrap());
+        let mut job = job(&server, folder.path());
+        job.permission.allow(false);
+        let id = Uuid::from_u128(1);
+        assert!(matches!(job.film(&server, id, id), Err(Unready::Off)));
+        job.library = Some(Arc::new(AtomicBool::new(true)));
+        assert!(matches!(job.sweep(&server, 0), Err(Unready::Off)));
+    }
+
+    #[test]
+    fn switched_off_an_open_film_is_left_alone_and_goes_on_when_it_is_on_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let permission = ScenePermission::default();
+        let (switch, mut asked) = (permission.clone(), 0);
+        let (address, calls) = serve_with_hook(
+            vec![
+                page(film(1, &[8, 9])),
+                picture(16, 24),
+                // The models have left the memory. Without a cast none is needed.
+                page(film(1, &[])),
+            ],
+            move |_| {
+                asked += 1;
+                // The viewer switches it off while the first portrait is on its way.
+                if asked == 2 {
+                    switch.allow(false);
+                }
+            },
+        );
+        let server = Arc::new(Server::new(&address).unwrap());
+        let _film = open(&server, "scout:switch", 1);
+        let mut job = job(&server, folder.path());
+        job.permission = permission.clone();
+        let stop = job.stop.clone();
+        let worker = std::thread::spawn(move || job.follow());
+        wait("switched off", || !permission.is_given());
+        wait_until_it_rests(&server);
+        // Neither answered nor given up.
+        assert!(focus::wanted(&server).is_some());
+        permission.allow(true);
+        wait("the open film is answered", || {
+            focus::wanted(&server).is_none()
+        });
+        assert_eq!(calls.join().unwrap().len(), 3);
+        stop.store(true, Ordering::Release);
+        wake();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn switched_off_the_library_walk_rests_and_takes_up_the_same_film_later() {
+        let folder = tempfile::tempdir().unwrap();
+        let permission = ScenePermission::default();
+        let (switch, mut asked) = (permission.clone(), 0);
+        let (address, calls) = serve_with_hook(
+            vec![
+                page(film(1, &[8, 9])),
+                (404, vec![], ""),
+                // The models have left the memory. Without a cast none is needed.
+                page(film(1, &[])),
+            ],
+            move |_| {
+                asked += 1;
+                if asked == 2 {
+                    switch.allow(false);
+                }
+            },
+        );
+        let server = Arc::new(Server::new(&address).unwrap());
+        let mut job = job(&server, folder.path());
+        job.library = Some(Arc::new(AtomicBool::new(true)));
+        job.permission = permission.clone();
+        let stop = job.stop.clone();
+        let worker = std::thread::spawn(move || job.walk());
+        wait("switched off", || !permission.is_given());
+        wait_until_it_rests(&server);
+        assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
+        permission.allow(true);
+        assert_eq!(calls.join().unwrap().len(), 3);
+        stop.store(true, Ordering::Release);
+        wake();
+        worker.join().unwrap();
+    }
+
+    /// Stands in for GitHub: as long as the real recognizer. The first part goes out at once,
+    /// the rest when `go` says so, until the reader leaves.
+    fn recognizer(
+        sent: std::sync::mpsc::Sender<bool>,
+        go: std::sync::mpsc::Receiver<()>,
+    ) -> String {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = format!("http://{}/model", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {MODEL_SIZE}\r\n\r\n");
+                let part = vec![7; 64 * 1024];
+                let mut ends = stream.write_all(head.as_bytes()).is_err();
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                let mut left = MODEL_SIZE as usize;
+                while !ends && left > 0 {
+                    let count = left.min(part.len());
+                    ends = stream.write_all(&part[..count]).is_err();
+                    if left == MODEL_SIZE as usize
+                        && (sent.send(false).is_err() || go.recv().is_err())
+                    {
+                        return;
+                    }
+                    left -= count;
+                }
+                // Whether the reader left before the end.
+                if sent.send(ends).is_err() {
+                    return;
+                }
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn switched_off_a_download_stops_and_starts_again_later() {
+        let folder = tempfile::tempdir().unwrap();
+        let row = page(film(1, &[8]));
+        let (address, calls) = serve_with_hook(vec![row.clone(), row], |_| {});
+        let server = Arc::new(Server::new(&address).unwrap());
+        let _film = open(&server, "scout:download", 1);
+        let (sent, news) = std::sync::mpsc::channel();
+        let (more, go) = std::sync::mpsc::channel();
+        let mut job = job(&server, folder.path());
+        job.engine = None;
+        job.model_url = recognizer(sent, go);
+        let (stop, permission) = (job.stop.clone(), job.permission.clone());
+        let worker = std::thread::spawn(move || job.follow());
+        let next = || news.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(!next(), "the download has begun");
+        permission.allow(false);
+        more.send(()).unwrap();
+        assert!(next(), "the download went on to its end");
+        wait_until_it_rests(&server);
+        // Not «offline»: the network is not what is missing.
+        assert!(matches!(
+            focus::on_screen("scout:download", 0.),
+            Some(OnScreen::Preparing)
+        ));
+        permission.allow(true);
+        assert!(!next(), "it begins again for the film that is still open");
+        stop.store(true, Ordering::Release);
+        wake();
+        drop(more);
+        worker.join().unwrap();
+        calls.join().unwrap();
+    }
+
     #[test]
     fn a_download_stops_when_nobody_waits_for_it() {
         let reads = std::cell::Cell::new(0);
@@ -865,7 +1071,9 @@ mod tests {
                 });
                 let server = Arc::new(Server::new(&address).unwrap());
                 let lease = open(&server, "scout:leaving", 1);
-                let scout = Scout::start(&server, root.path(), "reader").unwrap();
+                let scout =
+                    Scout::start(&server, root.path(), "reader", &ScenePermission::default())
+                        .unwrap();
                 ready.recv_timeout(Duration::from_secs(60)).unwrap();
                 std::thread::sleep(Duration::from_millis(delay));
                 let stop = scout.stop.clone();
