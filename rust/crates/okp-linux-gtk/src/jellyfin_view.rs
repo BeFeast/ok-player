@@ -31,6 +31,9 @@ fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
         .as_str()
         .or_else(|| entry["video"]["kind"].as_str())
         .unwrap_or("");
+    if entry["cover"].is_string() {
+        return (COVER_WIDTH, COVER_HEIGHT, "okp-video-x-generic-symbolic");
+    }
     if matches!(kind, "MusicAlbum" | "MusicArtist" | "Audio") || entry["artists"].is_array() {
         (
             ALBUM_COVER_SIZE,
@@ -65,7 +68,8 @@ pub(crate) struct HomeMovieItem {
     pub(crate) duration: Option<f64>,
     /// Where the film stopped; none when there is nothing to continue.
     pub(crate) position: Option<f64>,
-    pub(crate) artwork: bool,
+    /// The item whose picture stands for it: an episode shows the cover of its series.
+    pub(crate) cover: Option<String>,
     /// The server holds a backdrop for it: a still composed for a wide crop.
     pub(crate) backdrop: bool,
 }
@@ -155,7 +159,14 @@ pub(crate) fn arrange_entries(entries: &[Value], filter: &str, sort: LibrarySort
 }
 
 fn entry_matches(entry: &Value, needle: &str) -> bool {
-    if entry_title(entry).to_lowercase().contains(needle) {
+    // An episode under the name of its show is still found by its own.
+    if [
+        entry_title(entry),
+        entry["video"]["title"].as_str().unwrap_or(""),
+    ]
+    .iter()
+    .any(|title| title.to_lowercase().contains(needle))
+    {
         return true;
     }
     entry["artists"]
@@ -298,7 +309,27 @@ pub(crate) enum LibraryView {
 
 /// Whether an entry has a poster the server can send.
 fn entry_has_artwork(entry: &Value) -> bool {
-    entry["artwork"] == true || entry["video"]["artwork"] == true
+    entry_cover(entry).is_some()
+}
+
+/// The item whose picture an entry shows, when the server has one: an episode on the overview
+/// page names the series here.
+fn entry_cover(entry: &Value) -> Option<&str> {
+    entry["cover"].as_str().or_else(|| {
+        entry["id"]
+            .as_str()
+            .filter(|_| entry["artwork"] == true || entry["video"]["artwork"] == true)
+    })
+}
+
+/// "S1 E3" for an episode.
+fn episode_label(video: &Value) -> Option<String> {
+    (video["kind"] == "Episode").then(|| {
+        match (video["season"].as_u64(), video["episode"].as_u64()) {
+            (Some(season), Some(episode)) => format!("S{season} E{episode}"),
+            _ => "Episode".to_owned(),
+        }
+    })
 }
 
 /// The view a collection opens in. A choice the user made for it wins; otherwise a
@@ -338,7 +369,11 @@ pub(crate) fn library_row_meta(entry: &Value) -> String {
         .as_f64()
         .or_else(|| entry["duration"].as_f64())
         .and_then(library_runtime);
-    [entry_year(entry).map(|year| year.to_string()), runtime]
+    let made = entry["episodeLabel"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| entry_year(entry).map(|year| year.to_string()));
+    [made, runtime]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
@@ -424,14 +459,24 @@ impl Shelves {
                     }
                 }
                 // Shelf rows are videos: present them like a folder entry with a video.
-                json!({
+                let mut entry = json!({
                     "id": item["id"].clone(),
                     "title": item["title"].clone(),
                     "year": item["year"].clone(),
                     "folder": false,
                     "artwork": item["artwork"].clone(),
-                    "video": item,
-                })
+                });
+                // Among films an episode goes by its show, as on Home. Its own name and
+                // still say little without the season around them.
+                if let Some(label) = episode_label(&item)
+                    && let Some(series) = item["series"].as_str().filter(|name| !name.is_empty())
+                {
+                    entry["title"] = series.into();
+                    entry["episodeLabel"] = label.into();
+                    entry["cover"] = item["seriesPoster"]["id"].clone();
+                }
+                entry["video"] = item;
+                entry
             })
             .collect()
     }
@@ -474,14 +519,15 @@ fn home_item(entry: &Value, continues: bool) -> Option<HomeMovieItem> {
     };
     let title = of("title").or_else(|| of("name")).and_then(Value::as_str);
     let series = video["series"].as_str().filter(|name| !name.is_empty());
-    let episode = (video["kind"] == "Episode").then(|| {
-        match (video["season"].as_u64(), video["episode"].as_u64()) {
-            (Some(season), Some(episode)) => format!("S{season} E{episode}"),
-            _ => "Episode".to_owned(),
-        }
-    });
+    let episode = episode_label(video);
+    let id = of("id")?.as_str()?.to_owned();
+    let still = video["artwork"] == true || entry["artwork"] == true;
     Some(HomeMovieItem {
-        id: of("id")?.as_str()?.to_owned(),
+        cover: video["seriesPoster"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| still.then(|| id.clone())),
+        id,
         title: series
             .filter(|_| episode.is_some())
             .or(title)
@@ -491,7 +537,6 @@ fn home_item(entry: &Value, continues: bool) -> Option<HomeMovieItem> {
         episode,
         duration: of("duration").and_then(Value::as_f64),
         position: of("position").and_then(Value::as_f64).filter(|_| continues),
-        artwork: video["artwork"] == true || entry["artwork"] == true,
         backdrop: video["backdrop"] == true || entry["backdrop"] == true,
     })
 }
@@ -538,7 +583,9 @@ impl Model {
         ];
         let folders = self.path.iter().map(|folder| &folder.entries);
         let rows = shelves.into_iter().chain(folders).flatten();
-        let rows = rows.filter_map(|row| row["id"].as_str());
+        let rows = rows
+            .flat_map(|row| [&row["id"], &row["seriesPoster"]["id"]])
+            .filter_map(Value::as_str);
         let albums = self.music_albums.iter().map(|album| album.id.as_str());
         rows.chain(albums).map(str::to_owned).collect()
     }
@@ -2476,8 +2523,7 @@ impl LibrarySurface {
             let home = model.shelves.home(private);
             let artwork: Vec<String> = home
                 .iter()
-                .filter(|movie| movie.artwork)
-                .map(|movie| movie.id.clone())
+                .filter_map(|movie| movie.cover.clone())
                 .collect();
             let overview_changed = model.overview != overview;
             let home_changed = model.home_movies != home;
@@ -2872,11 +2918,7 @@ impl LibrarySurface {
                 self.entry_card(entry, in_album)
             };
             self.grid.insert(&card, -1);
-            if let Some(id) = entry["id"].as_str()
-                && (entry["artwork"] == true || entry["video"]["artwork"] == true)
-            {
-                wanted.push(id.to_owned());
-            }
+            wanted.extend(entry_cover(entry).map(str::to_owned));
         }
         self.fetch_artwork(wanted);
     }
@@ -2902,7 +2944,6 @@ impl LibrarySurface {
     /// and a slim progress bar when something is part watched.
     fn entry_row(&self, entry: &Value) -> gtk::Widget {
         let action = entry_action(entry, false);
-        let id = entry["id"].as_str().unwrap_or("").to_owned();
         let (cover_w, cover_h, glyph) = card_cover_size(entry);
         let (thumb_w, thumb_h) = match cover_w.cmp(&cover_h) {
             std::cmp::Ordering::Greater => (56, 32),
@@ -2928,13 +2969,13 @@ impl LibrarySurface {
         icon.set_halign(gtk::Align::Center);
         icon.set_valign(gtk::Align::Center);
         thumb.set_child(Some(&icon));
-        if entry_has_artwork(entry) {
+        if let Some(id) = entry_cover(entry) {
             let picture = gtk::Picture::new();
             picture.set_size_request(thumb_w, thumb_h);
             picture.set_content_fit(gtk::ContentFit::Cover);
             picture.set_can_shrink(true);
-            picture.set_widget_name(&id);
-            if let Some(texture) = self.model.borrow().textures.get(&id) {
+            picture.set_widget_name(id);
+            if let Some(texture) = self.model.borrow().textures.get(id) {
                 picture.set_paintable(Some(texture));
                 icon.set_visible(false);
             }
@@ -2995,7 +3036,6 @@ impl LibrarySurface {
 
     fn entry_card(&self, entry: &Value, in_album: bool) -> gtk::Widget {
         let action = entry_action(entry, in_album);
-        let id = entry["id"].as_str().unwrap_or("").to_owned();
         if in_album {
             // Songs: a track row, number, title and duration.
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -3059,9 +3099,9 @@ impl LibrarySurface {
         cover.set_size_request(cover_w, cover_h);
         cover.set_content_fit(gtk::ContentFit::Cover);
         cover.set_can_shrink(true);
-        if entry["artwork"] == true || entry["video"]["artwork"] == true {
-            cover.set_widget_name(&id);
-            if let Some(texture) = self.model.borrow().textures.get(&id) {
+        if let Some(id) = entry_cover(entry) {
+            cover.set_widget_name(id);
+            if let Some(texture) = self.model.borrow().textures.get(id) {
                 cover.set_paintable(Some(texture));
                 ph_icon.set_visible(false);
             }
@@ -3125,6 +3165,9 @@ impl LibrarySurface {
                 .join(", "),
             (EntryAction::Open, _) => entry["kind"].as_str().unwrap_or("Folder").to_owned(),
             (EntryAction::Photo, _) => "Photo".to_owned(),
+            _ if entry["episodeLabel"].is_string() => {
+                entry["episodeLabel"].as_str().unwrap_or("").to_owned()
+            }
             (_, Some(year)) => year.to_string(),
             _ => String::new(),
         };
@@ -3205,7 +3248,7 @@ impl LibrarySurface {
         poster.set_content_fit(gtk::ContentFit::Cover);
         poster.set_can_shrink(true);
         poster.set_valign(gtk::Align::Start);
-        let entry_id = entry["id"].as_str().unwrap_or(&id);
+        let entry_id = entry_cover(&entry).unwrap_or(&id);
         let poster_tex = {
             let model = self.model.borrow();
             model
@@ -3230,6 +3273,10 @@ impl LibrarySurface {
         info.append(&title);
 
         let mut meta_parts = Vec::new();
+        if let Some(label) = entry["episodeLabel"].as_str() {
+            meta_parts.push(label.to_owned());
+            meta_parts.extend(entry["video"]["title"].as_str().map(str::to_owned));
+        }
         if let Some(year) = entry_year(&entry) {
             meta_parts.push(year.to_string());
         }
@@ -4215,7 +4262,11 @@ impl LibrarySurface {
                         {
                             let mut model = me.model.borrow_mut();
                             model.textures.insert(id.clone(), texture.clone());
-                            if model.home_movies.iter().any(|m| &m.id == id) {
+                            if model
+                                .home_movies
+                                .iter()
+                                .any(|m| m.cover.as_ref() == Some(id))
+                            {
                                 movie_hit = true;
                             }
                             if model.music_albums.iter().any(|a| &a.id == id) {
