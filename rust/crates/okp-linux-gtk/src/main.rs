@@ -3005,7 +3005,7 @@ impl AboutSnapshot {
     fn capture_cheap(state: &Rc<RefCell<PlayerState>>) -> Self {
         let state = state.borrow();
         let hwdec = state.settings.hardware_decode_label().to_owned();
-        Self {
+        let snapshot = Self {
             version: about_display_version(APP_BUILD_VERSION),
             package_version: APP_BUILD_VERSION.to_owned(),
             channel: about_display_channel(APP_BUILD_VERSION),
@@ -3035,6 +3035,19 @@ impl AboutSnapshot {
                 state.linux_update.describe().claim
             }
             .build_status_label(),
+        };
+        if about::about_preview() {
+            Self {
+                version: "1.2.3".to_owned(),
+                channel: "Preview".to_owned(),
+                build: "0000000".to_owned(),
+                gtk: "4.0.0".to_owned(),
+                cpu: "x86_64".to_owned(),
+                update_status: "Updates are disabled.".to_owned(),
+                ..snapshot
+            }
+        } else {
+            snapshot
         }
     }
 }

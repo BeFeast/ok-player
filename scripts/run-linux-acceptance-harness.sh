@@ -22,7 +22,7 @@ mkdir -p "$OUT_DIR/captures" "$OUT_DIR/measurements"
 "$ROOT/scripts/smoke-linux-empty-states.sh" "$BINARY" "$OUT_DIR/empty-states"
 "$ROOT/scripts/smoke-linux-side-panel.sh" "$BINARY" "$OUT_DIR/chapters"
 "$ROOT/scripts/smoke-linux-settings.sh" "$BINARY" "$OUT_DIR/settings"
-"$ROOT/scripts/smoke-linux-narrow-width.sh" "$BINARY" "$OUT_DIR/narrow"
+"$ROOT/scripts/smoke-linux-scenes.sh" --geometry-only "$BINARY" "$OUT_DIR/narrow" osc-beside-side-panel
 "$ROOT/scripts/smoke-linux-playback-acceptance.sh" "$BINARY" "$OUT_DIR/fixtures" "$OUT_DIR/playback"
 "$ROOT/scripts/smoke-linux-playback-interactions.sh" "$BINARY" "$OUT_DIR/playback-interactions"
 "$ROOT/scripts/smoke-linux-fullscreen-chrome.sh" \
@@ -42,7 +42,7 @@ cp "$OUT_DIR/playback/chapter-context.png" "$OUT_DIR/captures/chapter-context.pn
 cp "$OUT_DIR/playback/chapters-loaded.png" "$OUT_DIR/captures/chapters.png"
 cp "$OUT_DIR/empty-states/up-next-empty.png" "$OUT_DIR/captures/up-next.png"
 cp "$OUT_DIR/settings/settings.png" "$OUT_DIR/captures/settings-about.png"
-cp "$OUT_DIR/narrow/narrow.png" "$OUT_DIR/captures/narrow-layout.png"
+cp "$OUT_DIR/narrow/osc-beside-side-panel/actual.png" "$OUT_DIR/captures/narrow-layout.png"
 cp "$OUT_DIR/playback/bright-video-background.png" "$OUT_DIR/captures/bright-video-background.png"
 cp "$OUT_DIR/playback/dark-video-background.png" "$OUT_DIR/captures/dark-video-background.png"
 cp "$OUT_DIR/fullscreen/fullscreen-playing.png" "$OUT_DIR/captures/fullscreen.png"

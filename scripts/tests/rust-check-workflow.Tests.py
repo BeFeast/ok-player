@@ -127,6 +127,33 @@ class Steps(unittest.TestCase):
             output = root / "output"
             return result, output.read_text() if output.exists() else ""
 
+    def smokes_run_for(self, *changed):
+        """Whether the smokes start on a pull request that changes these files."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "changed").write_text("\n".join(changed) + "\n")
+            script = "git() { cat changed; }\n" + step(
+                "Does the change touch what the smokes cover?")["run"]
+            subprocess.run(["bash", "-e", "-c", script], cwd=root, check=True, text=True,
+                           capture_output=True, env={**os.environ, "BASE_SHA": "a" * 40,
+                                                     "GITHUB_OUTPUT": f"{root}/output"})
+            output = root / "output"
+            return output.exists() and "smokes=true" in output.read_text()
+
+    def test_a_change_of_anything_the_scenes_draw_starts_the_smokes(self):
+        shell = "rust/crates/okp-linux-gtk/src/"
+        for path in (*(shell + name for name in (
+                "main.rs", "up_next_view.rs", "geometry_diagnostics.rs", "about.rs", "window.rs")),
+                "rust/crates/okp-linux-gtk/icons/okp-go-up-symbolic.svg",
+                "rust/crates/okp-core/src/interaction_geometry.rs",
+                "rust/crates/okp-core/src/settings_geometry.rs",
+                "scripts/scenes/linux.toml", "scripts/scenes/baselines/linux/osc-floor.png"):
+            with self.subTest(path):
+                self.assertTrue(self.smokes_run_for("README.md", path))
+        self.assertFalse(self.smokes_run_for(
+            "README.md", "macos/Package.swift", "rust/crates/okp-core/src/playlist.rs",
+            "rust/crates/okp-ffi/src/lib.rs", "docs/scripts/x.md"))
+
     def evidence_arguments(self, context):
         item = step("Reuse source evidence for the same tree")
         stub = '#!/bin/sh\nprintf "%s|" "$@"\n'

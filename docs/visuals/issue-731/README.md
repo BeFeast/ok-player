@@ -14,7 +14,8 @@ carries a name keeps it, whatever the application ships. The chrome now asks for
 which no icon theme defines, and gets the 44 symbolic SVGs compiled into the binary.
 
 All captures are the light scheme on a 1920×1080 virtual display, Settings opened on Integration,
-taken with `scripts/smoke-linux-chrome-icons.sh` — the same harness the CI check uses.
+taken with `scripts/smoke-linux-chrome-icons.sh`, the CI check until #739 replaced it with the
+`icons-*` scenes in `scripts/scenes/linux.toml`.
 
 ## The report, reproduced and fixed
 
@@ -65,6 +66,7 @@ interaction: chrome-icon-theme name=OkpHostileTheme count=44
 interaction: chrome-icon name=okp-system-search-symbolic source=resource:///com/befeast/okplayer/icons/scalable/actions/okp-system-search-symbolic.svg
 ```
 
-`scripts/smoke-linux-chrome-icons.sh` asserts that the theme under test really was selected, that
+`scripts/smoke-linux-chrome-icons.sh` asserted that the theme under test really was selected, that
 every source is a `resource://` URI under our prefix, that no standard name is looked up at all,
-that nothing fell through to `image-missing`, and that the surface drew more than one colour.
+that nothing fell through to `image-missing`, and that the surface drew more than one colour. The
+scenes assert the same, with a baseline in place of the count of colours.

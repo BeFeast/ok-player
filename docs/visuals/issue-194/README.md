@@ -39,7 +39,7 @@ scripts/smoke-linux-settings.sh <binary> <out> subtitles light
 scripts/smoke-linux-settings.sh <binary> <out> subtitles dark
 scripts/smoke-linux-track-popovers.sh <binary> <out>
 scripts/smoke-linux-subtitle-style.sh <binary> <out>
-scripts/smoke-linux-narrow-width.sh <binary> <out>
+scripts/smoke-linux-scenes.sh <binary> <out> osc-beside-side-panel
 ```
 
 The subtitle-style smoke renders a real embedded SRT through libmpv. It verifies the Classic

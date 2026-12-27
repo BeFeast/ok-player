@@ -143,10 +143,10 @@ class LinuxSmokes(unittest.TestCase):
         self.assertIn(f"\n{len(self.green.calls)} passed, 0 failed, 0 not run", self.green.report)
 
     def test_a_failure_in_the_middle_hides_nothing(self):
-        run = Run("smoke-linux-settings-about.sh")
+        run = Run("smoke-linux-queue-resume.sh")
         self.assertTrue(run.red)
         self.assertEqual(run.calls, self.green.calls)
-        self.assertEqual(run.listed("FAILED"), ["./scripts/smoke-linux-settings-about.sh (exit 1)"])
+        self.assertEqual(run.listed("FAILED"), ["./scripts/smoke-linux-queue-resume.sh (exit 1)"])
         self.assertEqual(run.listed("Not run"), [])
         self.assertEqual(len(run.red_steps), 2, "the check and the list")
 
@@ -240,9 +240,9 @@ class LinuxSmokes(unittest.TestCase):
         self.assertFalse(run.red)
 
     def test_a_cancel_stops_the_job_even_after_a_failure(self):
-        run = Run("osc-contrast-guard.Tests.sh", cancel_during="smoke-linux-recents-shelf.sh")
+        run = Run("linux-scenes.Tests.py", cancel_during="smoke-linux-scenes.sh")
         self.assertEqual(run.calls, self.green.calls[:len(run.calls)])
-        self.assertTrue(run.calls[-1].startswith("smoke-linux-recents-shelf.sh"))
+        self.assertTrue(run.calls[-1].startswith("smoke-linux-scenes.sh"))
         self.assertTrue(run.red)
 
 

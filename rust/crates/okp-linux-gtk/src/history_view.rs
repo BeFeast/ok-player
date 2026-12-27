@@ -1130,7 +1130,7 @@ pub(crate) fn recent_card(
     button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
     // A card is exactly this wide however wide its cell turns out to be, so the row stays
     // uniform even where the flow box has leftover width to hand out. This is the invariant
-    // the shelf's grid rests on: `scripts/smoke-linux-recents-shelf.sh` asserts it.
+    // the shelf's grid rests on: the `home-shelf-*` scenes in `scripts/scenes/linux.toml` assert it.
     button.set_size_request(RECENT_CARD_WIDTH, -1);
     button.set_hexpand(false);
     // Centered rather than start-aligned inside that cell. The flow box hands every column

@@ -52,7 +52,7 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick python3-yaml
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev libmpv-dev libgl1-mesa-dev libegl1-mesa-dev libglx-dev mpv ffmpeg dbus xvfb xfwm4 xdotool x11-utils x11-xserver-utils imagemagick fonts-dejavu-core python3-yaml
           echo "/usr/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust toolchain

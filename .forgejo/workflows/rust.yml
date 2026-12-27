@@ -152,7 +152,8 @@ jobs:
           && cat "$GITHUB_OUTPUT"
 
       # The whole rule for "Linux smokes" on a pull request: scripts and packaging, the
-      # signed updater, and the player's window, OSC, idle canvas and settings layout.
+      # signed updater, the whole Linux shell, and the geometry of the core. Any file of the
+      # shell can change what a scene draws, and a list of them was missing some (#739).
       # Other changes get their smokes on main. A title or body edit changes nothing they
       # cover, so it starts none; main looks past that skip at the head's real result.
       - name: Does the change touch what the smokes cover?
@@ -164,8 +165,8 @@ jobs:
           changed="$(git diff --name-only "$BASE_SHA...HEAD")"
           if grep -E \
             -e '^(\.forgejo/workflows/rust\.yml$|scripts/|installer/|rust/packaging/)' \
-            -e '^rust/crates/okp-core/src/(bin/|signed_update)' \
-            -e '^rust/crates/okp-linux-gtk/(icons/|src/(window|mpv_bridge|held_buttons|compact_mode|top_bar|osc_bar|controls|home_view|settings_window|css|shell_css|chrome_icons))' \
+            -e '^rust/crates/okp-core/src/(bin/|signed_update|interaction_geometry|settings_geometry|osc_overflow|window_fit)' \
+            -e '^rust/crates/okp-linux-gtk/' \
             <<<"$changed"; then
             echo "smokes=true" >>"$GITHUB_OUTPUT"
           else
@@ -456,13 +457,9 @@ jobs:
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/candidate-gate-split.Tests.sh
 
-      - name: Narrow-width seam aiming tests
+      - name: Scene harness tests
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/narrow-width-seam.Tests.sh
-
-      - name: OSC contrast guard tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/osc-contrast-guard.Tests.sh
+        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/linux-scenes.Tests.py
 
       - name: Night GUI QA driver policy tests
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
@@ -657,29 +654,31 @@ jobs:
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-video-click.sh "$PWD/rust/target/debug/okp-linux-gtk"
 
-      - name: Continue-watching shelf stays a grid under a virtual display
+      # Settings, chrome icons, Home and the control bar: one row of scripts/scenes/linux.toml
+      # each, one screenshot against its baseline and exact claims over published geometry.
+      - name: Scenes look like their baselines
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-recents-shelf.sh
+        run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-scenes.sh "$PWD/rust/target/debug/okp-linux-gtk" "$RUNNER_TEMP/scenes"
 
-      - name: Settings opens About whole and on one grid under a virtual display
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-settings-about.sh
-
-      - name: Idle canvas survives a narrow window and gives its geometry back
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-idle-narrow-canvas.sh
-
-      - name: Playback OSC reflows instead of clipping at a narrow window
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-osc-narrow-bar.sh
+      # The screenshots and the image diffs. smoke-linux-scenes.sh --accept takes the new
+      # baselines from here, so nobody needs a machine that draws like this one.
+      - name: Keep the screenshots of scenes that changed
+        if: ${{ failure() && steps.source-evidence.outputs.reused != 'true' }}
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: linux-scenes
+          path: |
+            ${{ runner.temp }}/scenes/*/*.png
+            ${{ runner.temp }}/scenes/*/*.txt
+            ${{ runner.temp }}/scenes/*/*.json
+            ${{ runner.temp }}/scenes/*/*.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Volume thumb follows the pointer under a virtual display
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-volume-pointer.sh "$PWD/rust/target/debug/okp-linux-gtk"
-
-      - name: Chrome icons come out of the binary, not the host icon theme
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-chrome-icons.sh
 
       # Named on its own rather than folded into another playback smoke: a file watched
       # to the end reopening near the end (#766) shipped because nothing ever played a

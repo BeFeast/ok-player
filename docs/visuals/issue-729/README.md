@@ -25,8 +25,8 @@ the wide case is untouched.
 
 Taken from the per-plane rectangles the interaction geometry diagnostic publishes under
 `OKP_DEBUG_INTERACTIONS` (#690), which is also what
-[`scripts/smoke-linux-osc-narrow-bar.sh`](../../../scripts/smoke-linux-osc-narrow-bar.sh)
-asserts against.
+`scripts/smoke-linux-osc-narrow-bar.sh` asserted against. Since #739 the
+[`osc-*` scenes](../../../scripts/scenes/linux.toml) assert it instead.
 
 | Measurement | Before | After |
 |---|---|---|

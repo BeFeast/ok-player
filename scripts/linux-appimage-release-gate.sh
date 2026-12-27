@@ -32,7 +32,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 DEFAULT_IMAGE=debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
 DEFAULT_UBUNTU_IMAGE=ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 DEFAULT_DISTROS="debian ubuntu"
-DEFAULT_SMOKES="resume-after-eof auto-advance recents-shelf chapters-panel lyrics-session \
+DEFAULT_SMOKES="resume-after-eof auto-advance scenes chapters-panel lyrics-session \
 lyrics-lookup screenshots-session media-info-session open-url-session replay-cache-session \
 clip-export-session save-video-session"
 
@@ -349,8 +349,13 @@ if [[ "${1:-}" == --inner ]]; then
   # 3. Session smokes through the AppImage's own entry point.
   for smoke in $OKP_GATE_SMOKES; do
     started=$(date +%s)
-    if as_okp timeout 900 "/src/scripts/smoke-linux-$smoke.sh" "$root/AppRun" "$out/$smoke" \
-      >"$out/$smoke.log" 2>&1; then result=PASS; else result="FAIL rc=$?"; fi
+    options=() scenes=()
+    if [[ "$smoke" == scenes ]]; then
+      # The baselines are drawn by another GTK, so the package is judged by its geometry.
+      options=(--geometry-only) scenes=(home-shelf-default home-shelf-resized)
+    fi
+    if as_okp timeout 900 "/src/scripts/smoke-linux-$smoke.sh" ${options[@]+"${options[@]}"} \
+      "$root/AppRun" "$out/$smoke" ${scenes[@]+"${scenes[@]}"} >"$out/$smoke.log" 2>&1; then result=PASS; else result="FAIL rc=$?"; fi
     verdict "smoke $smoke $result $(( $(date +%s) - started ))s"
   done
 
