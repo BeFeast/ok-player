@@ -60,7 +60,12 @@ cleanup() {
       fusermount3 -uz "$mount" 2>/dev/null || true
     done
   fi
-  rm -rf -- "$work"
+  # The player may still be writing its state while it closes; that is no verdict on playback.
+  for (( attempt=1; attempt<=40; attempt++ )); do
+    if rm -rf -- "$work" 2>/dev/null; then return; fi
+    sleep 0.25
+  done
+  echo "Could not remove $work" >&2
 }
 trap cleanup EXIT
 export XDG_RUNTIME_DIR="$work/runtime" WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman
