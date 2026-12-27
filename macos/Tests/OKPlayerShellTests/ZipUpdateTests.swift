@@ -181,7 +181,7 @@ final class ZipUpdateTests: XCTestCase {
 
     /// A packaged bundle whose okp-updater is SCRIPT's install step; its check step
     /// offers build 42.8.
-    private func scriptedUpdates(_ install: String, root: URL) throws -> PlayerUpdates {
+    private func scriptedUpdates(_ install: String, root: URL, defaults: UserDefaults? = nil) throws -> PlayerUpdates {
         let contents = root.appendingPathComponent("OK Player.app/Contents")
         try FileManager.default.createDirectory(at: contents.appendingPathComponent("MacOS"),
                                                 withIntermediateDirectories: true)
@@ -202,7 +202,7 @@ final class ZipUpdateTests: XCTestCase {
             """.write(to: helper, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
         let updates = PlayerUpdates(bundle: try XCTUnwrap(Bundle(url: contents.deletingLastPathComponent())),
-                                    defaults: nil)
+                                    defaults: defaults)
         updates.configureFixture(.init(port: 43123, key: root.path, allowsInstall: true))
         return updates
     }
@@ -222,6 +222,7 @@ final class ZipUpdateTests: XCTestCase {
             // Nothing in this bundle is started: macOS would ask about it in a window.
             if quarantined { XCTAssertEqual(setxattr(app.path, "com.apple.quarantine", "0081;0;Tests;", 13, 0, 0), 0) }
             let updates = PlayerUpdates(bundle: try XCTUnwrap(Bundle(url: app)), defaults: nil)
+            updates.configureFixture(.init(port: 43123, key: root.path, allowsInstall: true))
             XCTAssertEqual(updates.view.modeDescription.contains("when you close OK Player"), !quarantined)
         }
     }
@@ -258,6 +259,51 @@ final class ZipUpdateTests: XCTestCase {
         updates.appEnds(ordinary: true)
         spin { words() != nil }
         XCTAssertEqual(words(), "confirm\nquit\n")
+    }
+
+    /// The quit waits for the last report of a film, and the verdict for Restart Now arrives meanwhile.
+    func testAVerdictDuringTheQuitDoesNotOpenThePlayerAgain() throws {
+        for ordinary in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let heard = root.appendingPathComponent("heard"), go = root.appendingPathComponent("go")
+            let updates = try scriptedUpdates("""
+                echo ready; read -r word; while [ ! -e '\(go.path)' ]; do sleep 0.01; done
+                echo confirmed; cat > '\(heard.path).part'; mv '\(heard.path).part' '\(heard.path)'
+                """, root: root)
+            updates.willRelaunch = { XCTFail("the player was asked to open the new build") }
+            updates.check()
+            spin { updates.view.phase == .ready }
+            updates.restart()
+            updates.quitIsAccepted()
+            try Data().write(to: go)
+            // The verdict has to be read before the end comes.
+            spin { FileManager.default.fileExists(atPath: heard.path + ".part") }
+            spin(until: { false }, timeout: 0.3)
+            updates.appEnds(ordinary: ordinary)
+            spin { FileManager.default.fileExists(atPath: heard.path) }
+            XCTAssertEqual(try String(contentsOf: heard, encoding: .utf8), ordinary ? "quit\n" : "")
+        }
+    }
+
+    func testABuildThatWasTakenBackIsNotInstalledAtAQuitAgain() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let name = "OKPlayerTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        for (taken, expected) in [("42.8", ""), ("42.6", "quit\n")] {
+            defaults.set(taken, forKey: UpdateFirstStart.takenBackKey)
+            let folder = root.appendingPathComponent(taken), heard = folder.appendingPathComponent("heard")
+            let updates = try scriptedUpdates(
+                "echo ready; cat > '\(heard.path).part'; mv '\(heard.path).part' '\(heard.path)'", root: folder, defaults: defaults)
+            updates.check()
+            spin { updates.view.phase == .ready }
+            XCTAssertTrue(updates.view.canRestart)
+            updates.appEnds(ordinary: true)
+            spin { FileManager.default.fileExists(atPath: heard.path) }
+            XCTAssertEqual(try String(contentsOf: heard, encoding: .utf8), expected, taken)
+        }
     }
 
     func testAQuitDuringTheDownloadSaysNothing() throws {

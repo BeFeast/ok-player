@@ -40,6 +40,8 @@ struct ZipUpdateConfiguration: Encodable {
         var updaterPresent: Bool
         /// Then only Restart Now installs, and the words say so.
         var quarantined = false
+        /// Installed at a quit, and did not get through its first start.
+        var takenBack: String?
         var fixturePort: UInt16?
         var fixtureInstall = false
     }
@@ -75,6 +77,7 @@ struct ZipUpdateView: Decodable {
     let canCheck: Bool
     let canDownload: Bool
     let canRestart: Bool
+    let installsAtQuit: Bool
     let canSkip: Bool
     let canConfigure: Bool
     let skipped: Bool
@@ -89,8 +92,8 @@ struct ZipUpdateView: Decodable {
              installKind: configuration.install.packaged ? "Unavailable" : "Development build",
              installGuidance: nil, feedUrl: nil, releasesUrl: nil, downloadUrl: nil, lastCheck: nil,
              phase: .unavailable, message: "Update checks are unavailable for this build.", problem: nil,
-             offer: nil, modeDescription: "", canCheck: false, canDownload: false, canRestart: false, canSkip: false,
-             canConfigure: false, skipped: false, checkInterval: nil, discardStage: false,
+             offer: nil, modeDescription: "", canCheck: false, canDownload: false, canRestart: false, installsAtQuit: false,
+             canSkip: false, canConfigure: false, skipped: false, checkInterval: nil, discardStage: false,
              startDownload: false, notice: nil, recheck: false)
     }
 }
