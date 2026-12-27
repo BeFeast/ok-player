@@ -26,7 +26,7 @@
 #
 # OKP_SMOKE_QUALITY=software|hardware adds a third step, after the two above: over the next 8 s
 # the clip's new frames and the sound the player sends to a PulseAudio null sink are measured
-# and judged by playback-quality.py. The clip has to come from smoke-linux-playback-quality.sh,
+# and judged by measure-playback-quality.sh and playback-quality.py. The clip has to come from smoke-linux-playback-quality.sh,
 # which runs this mode and its negative controls:
 #   OKP_SMOKE_CONTROL=muted    mutes the player's stream in the sound server;
 #   OKP_SMOKE_CONTROL=stalled  stops the player's process for 1 s inside the window.
@@ -34,6 +34,11 @@
 # OKP_SMOKE_RENDER_NODE and also requires hardware decoding and a bounded CPU use.
 set -euo pipefail
 
+quality="${OKP_SMOKE_QUALITY:-}"
+case "$quality" in
+  ""|software|hardware) ;;
+  *) echo "OKP_SMOKE_QUALITY must be software or hardware, not $quality" >&2; exit 2 ;;
+esac
 image="$(realpath "${1:?usage: smoke-linux-appimage.sh <AppImage> <video> <evidence-dir>}")"
 media="$(realpath "${2:?Expected a video file}")"
 evidence="$(realpath -m "${3:?Expected an evidence directory}")"
@@ -41,11 +46,6 @@ mkdir -p "$evidence"
 work="$(mktemp -d)"
 sway_pid=
 pulse_pid=
-quality="${OKP_SMOKE_QUALITY:-}"
-case "$quality" in
-  ""|software|hardware) ;;
-  *) echo "OKP_SMOKE_QUALITY must be software or hardware, not $quality" >&2; exit 2 ;;
-esac
 cleanup() {
   if [[ -n "$pulse_pid" ]]; then
     kill "$pulse_pid" 2>/dev/null || true
@@ -136,14 +136,18 @@ if [[ -n "$quality" ]]; then
   # A sound server of its own with a null sink: the player opens its normal PulseAudio output,
   # and the sink's monitor gives back the samples the player sent. Without the desktop's D-Bus:
   # a second server on one bus gives up because the first owns the name.
-  export OKP_PLAYBACK_QUALITY="$(dirname "$(realpath "$0")")/playback-quality.py"
-  export PULSE_RUNTIME_PATH="$work/pulse" PULSE_SERVER="unix:$work/pulse/native"
-  unset PULSE_SINK PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR
+  # Server and clients find each other by PULSE_RUNTIME_PATH alone: PULSE_SERVER and module
+  # arguments are split at spaces, and TMPDIR may have one.
+  OKP_MEASURE_QUALITY="$(dirname "$(realpath "$0")")/measure-playback-quality.sh"
+  export OKP_MEASURE_QUALITY
+  export PULSE_RUNTIME_PATH="$work/pulse" PULSE_CLIENTCONFIG="$work/pulse-client.conf"
+  echo 'autospawn = no' >"$PULSE_CLIENTCONFIG"
+  unset PULSE_SERVER PULSE_SINK PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR
   install -d -m700 "$PULSE_RUNTIME_PATH"
-  DBUS_SESSION_BUS_ADDRESS="unix:path=$work/no-bus" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/bus" \
     pulseaudio -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 --realtime=no \
     --high-priority=no --disable-shm=yes --log-target=stderr \
-    -L "module-native-protocol-unix socket=$work/pulse/native auth-anonymous=1 auth-cookie-enabled=0" \
+    -L "module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0" \
     -L "module-null-sink sink_name=okp_smoke format=s16le rate=48000 channels=2" \
     >"$evidence/pulseaudio.log" 2>&1 &
   pulse_pid=$!
@@ -288,68 +292,8 @@ if (( steady < 6 )); then
 fi
 
 # 3. Quality: the frames and the sound of the same window.
-measure_quality() {
-  local seconds=8 player recorder skip=0 since until ticks_before ticks_after cpu
-  local capture="$evidence/audio-s16le-48000-stereo.raw" result=0
-  local -a limits
-  # The AppImage's runtime is the child of this shell; the window belongs to the player.
-  player="$(swaymsg -t get_tree -r | jq -er '
-    first(.. | objects | select(.app_id? == "com.befeast.okplayer") | .pid)')"
-  cpu_ticks() { sed 's/^.*) //' "/proc/$player/stat" | awk '{ print $12 + $13 }'; }
-
-  if [[ "${OKP_SMOKE_CONTROL:-}" == muted ]]; then
-    pactl list short sink-inputs | cut -f1 | while read -r stream; do
-      pactl set-sink-input-mute "$stream" 1
-    done
-    echo "control: the player's sound is muted"
-  fi
-  parec --device=okp_smoke.monitor --raw --format=s16le --rate=48000 --channels=2 \
-    --latency-msec=50 >"$capture" 2>"$evidence/parec.log" &
-  recorder=$!
-  for (( attempt=1; attempt<=50; attempt++ )); do
-    skip="$(stat -c %s "$capture")"
-    if (( skip >= 96000 )); then break; fi
-    sleep 0.1
-  done
-
-  ticks_before="$(cpu_ticks)"
-  since="$(monotonic_ns)"
-  if [[ "${OKP_SMOKE_CONTROL:-}" == stalled ]]; then
-    sleep 3
-    kill -STOP "$player"
-    sleep 1
-    kill -CONT "$player"
-    echo "control: the player was stopped for 1 s"
-    sleep $(( seconds - 4 ))
-  else
-    sleep "$seconds"
-  fi
-  until="$(monotonic_ns)"
-  ticks_after="$(cpu_ticks)"
-  # The rest of the sound, and the frames still in the log writer's 1 s batch.
-  sleep 1.5
-  kill "$recorder"
-  wait "$recorder" 2>/dev/null || true
-  keep_presentation_log
-  cpu="$(awk -v t=$(( ticks_after - ticks_before )) -v hz="$(getconf CLK_TCK)" 'BEGIN { print t / hz }')"
-
-  if [[ "$OKP_SMOKE_QUALITY" == hardware ]]; then
-    limits=(--min-fps 57 --max-gap-ms 100 --require-hwdec --max-cpu-cores 1.5)
-  else
-    limits=(--min-fps 45 --max-gap-ms 300)
-  fi
-  {
-    python3 "$OKP_PLAYBACK_QUALITY" video "$evidence/presentation.jsonl" "$since" "$until" \
-      --source-fps 60 --cpu-seconds "$cpu" "${limits[@]}" || result=1
-    python3 "$OKP_PLAYBACK_QUALITY" audio "$capture" --seconds "$seconds" --skip-bytes "$skip" ||
-      result=1
-  } >"$evidence/quality.txt"
-  cat "$evidence/quality.txt"
-  return "$result"
-}
-if [[ -n "${OKP_SMOKE_QUALITY:-}" ]] && ! measure_quality; then
-  echo "Playback quality ($OKP_SMOKE_QUALITY) FAILED: $(grep -E '^(video|audio): ' "$evidence/quality.txt" | paste -sd ';')"
-  exit 1
+if [[ -n "${OKP_SMOKE_QUALITY:-}" ]]; then
+  "$OKP_MEASURE_QUALITY" "$evidence"
 fi
 geometry="$(swaymsg -t get_tree -r | jq -er '
   first(.. | objects | select(.app_id? == "com.befeast.okplayer") | .rect)

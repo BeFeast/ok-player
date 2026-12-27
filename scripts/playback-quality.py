@@ -2,14 +2,22 @@
 """Judge how smoothly a player played a test clip: frame rate, and the tone it sent out.
 
   playback-quality.py video LOG FROM_NS UNTIL_NS --source-fps FPS --min-fps FPS --max-gap-ms MS
-                      [--cpu-seconds S] [--max-cpu-cores N] [--require-hwdec]
+                      [--cpu-seconds S] [--max-cpu-cores N] [--require-hwdec NAME]
       LOG is an OKP_PRESENT_LOG. A frame counts when libmpv handed the GTK surface a new one
       (MPV_RENDER_FRAME_INFO_PRESENT without REDRAW or REPEAT), so a surface that repaints a
       frozen picture shows no frames. The gap includes the edges of the window.
+      --require-hwdec takes mpv's exact hwdec-current name, for the whole window. The gate asks
+      for "vaapi". "vaapi-copy" decodes on the GPU too, but copies every frame back to memory;
+      the player's own policy avoids it for that, so here it is a defect. So is "nvdec": the gate
+      picks its GPU by a VA-API probe.
 
   playback-quality.py audio CAPTURE --seconds S [--skip-bytes N] [--tone HZ] [--level DBFS]
       CAPTURE is raw s16le 48 kHz stereo. Both channels must carry the pure tone at its level
-      in every 20 ms, without silence, clipping, or a jump in phase (lost or repeated samples).
+      in every 20 ms, without silence, clipping, or a jump in phase (lost or repeated samples),
+      and the capture must last the whole S seconds.
+      Blind spot: a pure tone looks the same after whole periods are cut out or repeated. At
+      1 kHz these are multiples of 48 samples (1 ms), and near misses of up to 2 samples. Lost
+      sound that the server fills with silence is seen at any length.
 
 Prints one "name=value" line per measurement and one "video: ..." or "audio: ..." line per
 defect. Exit 0: no defect. Exit 1: defects. Exit 2: usage.
@@ -68,8 +76,9 @@ def judge_video(args):
         defects.append(f"{fps:.1f} new frames a second from a {args.source_fps:g} fps clip")
     if gap_ms > args.max_gap_ms:
         defects.append(f"no new frame for {gap_ms:.0f} ms, limit {args.max_gap_ms:g} ms")
-    if args.require_hwdec and (not decoders or "no" in decoders):
-        defects.append(f"expected hardware decoding, the player used {decoders or 'nothing'}")
+    if args.require_hwdec and decoders != [args.require_hwdec]:
+        defects.append(f"expected {args.require_hwdec} decoding, "
+                       f"the player reported {', '.join(decoders) or 'nothing'}")
     if args.cpu_seconds is not None:
         cores = args.cpu_seconds / seconds
         print(f"cpu_cores={cores:.2f}")
@@ -98,17 +107,20 @@ def spans(blocks):
 def judge_channel(name, samples, args):
     cosine = [math.cos(2 * math.pi * args.tone * n / RATE) for n in range(BLOCK)]
     sine = [math.sin(2 * math.pi * args.tone * n / RATE) for n in range(BLOCK)]
-    silent, impure, jumps = [], [], []
+    silent, impure, jumps, uneven = [], [], [], {}
     energy = 0
     previous = None
     for index in range(len(samples) // BLOCK):
         block = samples[index * BLOCK:(index + 1) * BLOCK]
         power = sum(v * v for v in block)
         energy += power
-        if decibels(math.sqrt(power / BLOCK)) < args.level - SILENCE_BELOW_LEVEL_DB:
+        block_level = decibels(math.sqrt(power / BLOCK))
+        if block_level < args.level - SILENCE_BELOW_LEVEL_DB:
             silent.append(index)
             previous = None
             continue
+        if abs(block_level - args.level) > LEVEL_TOLERANCE_DB:
+            uneven[index] = block_level
         real = sum(map(float.__mul__, map(float, block), cosine))
         imaginary = sum(map(float.__mul__, map(float, block), sine))
         if 2 * (real * real + imaginary * imaginary) / (BLOCK * power) < MIN_PURITY:
@@ -134,22 +146,25 @@ def judge_channel(name, samples, args):
         defects.append(f"{name} channel lost or repeated samples at {spans(jumps)}")
     if clipped:
         defects.append(f"{name} channel clipped in {clipped} samples")
-    if abs(level - args.level) > LEVEL_TOLERANCE_DB:
-        defects.append(f"{name} channel level {level:.1f} dBFS, expected {args.level:.1f}")
+    if uneven:
+        worst = max(uneven.values(), key=lambda value: abs(value - args.level))
+        defects.append(f"{name} channel level {worst:.1f} dBFS, expected {args.level:.1f}, "
+                       f"at {spans(uneven)}")
     return defects
 
 
 def judge_audio(args):
     with open(args.capture, "rb") as capture:
         capture.seek(args.skip_bytes - args.skip_bytes % (2 * CHANNELS))
-        data = capture.read(round(args.seconds * RATE) * 2 * CHANNELS)
+        wanted = round(args.seconds * RATE) * 2 * CHANNELS
+        data = capture.read(wanted)
     samples = array.array("h")
     samples.frombytes(data[:len(data) - len(data) % (2 * CHANNELS)])
     if sys.byteorder == "big":
         samples.byteswap()
     captured = len(samples) / CHANNELS / RATE
     print(f"captured_s={captured:.2f}")
-    if captured < args.seconds * 0.95:
+    if len(data) < wanted:
         return [f"captured {captured:.2f} s of sound, expected {args.seconds:g} s"]
     return [defect for number, name in enumerate(("left", "right"))
             for defect in judge_channel(name, samples[number::CHANNELS], args)]
@@ -167,7 +182,7 @@ def main():
     video.add_argument("--max-gap-ms", type=float, required=True)
     video.add_argument("--cpu-seconds", type=float)
     video.add_argument("--max-cpu-cores", type=float)
-    video.add_argument("--require-hwdec", action="store_true")
+    video.add_argument("--require-hwdec", metavar="NAME")
     audio = kinds.add_parser("audio")
     audio.add_argument("capture")
     audio.add_argument("--seconds", type=float, required=True)
@@ -178,6 +193,12 @@ def main():
     args = parser.parse_args()
     if args.kind == "video" and args.until_ns <= args.from_ns:
         parser.error("the window is empty")
+    if args.kind == "video":
+        if args.cpu_seconds is None:
+            if args.max_cpu_cores is not None:
+                parser.error("--max-cpu-cores needs --cpu-seconds")
+        elif not (math.isfinite(args.cpu_seconds) and args.cpu_seconds > 0):
+            parser.error("--cpu-seconds must be a positive number: a playing player uses CPU time")
     defects = judge_video(args) if args.kind == "video" else judge_audio(args)
     for defect in defects:
         print(f"{args.kind}: {defect}")

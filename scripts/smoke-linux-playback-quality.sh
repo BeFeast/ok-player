@@ -10,10 +10,12 @@
 #                    Two free cores reach 60 fps with gaps of 22 ms; the rest is room for a
 #                    loaded builder. The sound has no such room: 8 s of the tone, on both
 #                    channels, at its level, without silence, clipping, lost or repeated samples.
-#   control-muted    the same with the sound muted: must fail on the sound;
-#   control-stalled  the same with the player stopped for 1 s: must fail on the frames;
-#   hardware         3840x2160 HEVC Main10 on a GPU: >= 57 fps, no gap over 100 ms, hardware
-#                    decoding, at most 1.5 CPU cores, the same sound.
+#   control-muted    the same with the sound muted: both channels must be found silent for the
+#                    whole 8 s, which takes a complete recording;
+#   control-stalled  the same with the player stopped for 1 s: a gap of about that length must be
+#                    found. A low frame rate alone does not count.
+#   hardware         3840x2160 HEVC Main10 on a GPU: >= 57 fps, no gap over 100 ms, VA-API
+#                    decoding without copy-back ("vaapi", not "vaapi-copy"), at most 1.5 CPU cores, the same sound.
 #
 # OKP_QUALITY_GPU: "auto" (default) runs "hardware" when ffmpeg can decode the clip on a VA-API
 # render node and says SKIP otherwise, "required" fails instead of skipping, "off" never tries.
@@ -82,21 +84,35 @@ expect_pass() { # part mode clip
   fi
 }
 
-expect_defect() { # part control kind-of-defect clip
-  if play "$1" software "$2" "$4"; then
-    verdict "$1" FAIL "| the gate passed a $2 player"
-  elif grep -q '^control: ' "$evidence/$1.log" && grep -q "^$3: " "$evidence/$1.log"; then
-    verdict "$1" PASS "| refused: $(grep -m1 "^$3: " "$evidence/$1.log")"
+# The defect that each control has to cause, and no other one in its place.
+found_muted() {
+  grep -qx 'audio: left channel silent at 0.00-8.00 s' "$1" &&
+    grep -qx 'audio: right channel silent at 0.00-8.00 s' "$1"
+}
+found_stalled() {
+  local gap
+  gap="$(sed -nE 's/^video: no new frame for ([0-9]+) ms, .*/\1/p' "$1")"
+  [[ -n "$gap" ]] && (( gap >= 900 ))
+}
+
+expect_defect() { # control kind-of-defect clip
+  local part="control-$1" log="$evidence/control-$1.log"
+  if play "$part" software "$1" "$3"; then
+    verdict "$part" FAIL "| the gate passed a $1 player"
+  elif ! grep -q '^control: ' "$log" || ! grep -q '^Playback quality (software) FAILED: ' "$log"; then
+    verdict "$part" FAIL "| not measured: $(tail -n 1 "$log")"
+  elif "found_$1" "$log"; then
+    verdict "$part" PASS "| refused: $(grep -m1 -E "^$2: (no new frame|.* silent)" "$log")"
   else
-    verdict "$1" FAIL "| no $3 defect found: $(tail -n 1 "$evidence/$1.log")"
+    verdict "$part" FAIL "| refused for another reason: $(tail -n 1 "$log")"
   fi
 }
 
 clip="$work/quality.mkv"
 make_clip 640x360 "$clip" -c:v libx264 -preset ultrafast -pix_fmt yuv420p
 expect_pass software software "$clip"
-expect_defect control-muted muted audio "$clip"
-expect_defect control-stalled stalled video "$clip"
+expect_defect muted audio "$clip"
+expect_defect stalled video "$clip"
 
 hardware() {
   local clip="$work/quality-4k.mkv" node

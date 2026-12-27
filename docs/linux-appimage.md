@@ -113,7 +113,7 @@ pinned by digest, and runs five steps:
 5. **Playback quality.** `scripts/smoke-linux-playback-quality.sh` plays a 60 fps clip with a
    1 kHz tone. Over 8 s the player must show at least 45 new frames a second with no gap over
    300 ms, and the sound it sends to a PulseAudio null sink must be that tone, on both channels
-   and at its level, without silence, clipping, or lost or repeated samples. A run with the
+   and at its level all the time, without silence, clipping, or lost or repeated samples. A run with the
    sound muted and a run with the player stopped for a second are the negative controls and
    have to fail. The good run gets one second attempt, which the summary names.
 
@@ -143,7 +143,7 @@ PulseAudio:
 OKP_QUALITY_GPU=required scripts/smoke-linux-playback-quality.sh path/to/OK-Player.AppImage path/to/new-evidence-dir
 ```
 
-It adds a 3840x2160 60 fps HEVC Main10 clip that must be decoded by the GPU at 57 fps or more, with
+It adds a 3840x2160 60 fps HEVC Main10 clip that must be decoded by VA-API without copy-back (`vaapi`, not `vaapi-copy`) at 57 fps or more, with
 no gap over 100 ms and at most 1.5 CPU cores. Without `required` this part says `SKIP` on a
 machine whose GPU cannot decode the clip.
 
