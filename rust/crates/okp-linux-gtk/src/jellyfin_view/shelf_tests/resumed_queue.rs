@@ -3,6 +3,7 @@
 mod album_places;
 mod content_switch;
 mod refused_queue;
+mod up_next;
 
 use super::*;
 use crate::queue_resume::{begin_queue_resume, poll_queue_resume, save_queue_for_next_start};
@@ -3027,7 +3028,7 @@ fn an_album_added_while_another_one_is_on_its_way_is_not_lost() {
             library.read_and_play_album(root, album, 0, false, false, |_| {});
             let added = PlaylistItem::Local(folder.path().join("added.wav"));
             fs::write(folder.path().join("added.wav"), b"media").unwrap();
-            library.append_album(vec![added.clone()]);
+            library.append_album(vec![added.clone()], "Added");
             if !opens {
                 player.open_local("film.mkv"); // the later choice
             }
@@ -3089,7 +3090,7 @@ impl Player {
         let song = self.folder.join(name);
         fs::write(&song, wav(5)).unwrap();
         let song = PlaylistItem::Local(song);
-        self.library.append_album(vec![song.clone()]);
+        self.library.append_album(vec![song.clone()], name);
         song
     }
 
@@ -3220,6 +3221,7 @@ fn why_an_album_did_not_open_is_the_last_word() {
             }
             player.settle();
             let last = player.toasts.borrow().last().cloned().unwrap();
+            assert!(last.contains("added.wav"), "{why}: {last}");
             assert!(!last.starts_with("Added album"), "{why}: {last}");
             assert!(!last.starts_with("Play a song"), "{why}: {last}");
             assert_eq!(player.up_next(), [], "{why}");

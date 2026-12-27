@@ -2512,7 +2512,7 @@ impl MusicSurface {
                             .map(|t| PlaylistItem::Local(t.path.clone()))
                             .collect();
                         if let Some(lib) = me3.library.borrow().as_ref().and_then(|w| w.upgrade()) {
-                            lib.append_album(items);
+                            lib.append_album(items, &local.title);
                         }
                     }
                     SelectedAlbum::Remote(remote) => {

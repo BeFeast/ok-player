@@ -81,18 +81,32 @@ pub(crate) fn apply_endfile_error_with_marker(
     ended_path: Option<&str>,
     diagnostic_messages: &[String],
 ) -> Option<String> {
-    let diagnostic = state
+    let saved_failure = state
         .borrow()
         .current_url
         .as_deref()
-        .and_then(okp_core::jellyfin::saved_open_failure)
-        .unwrap_or_else(|| {
-            okp_core::playback_failure::diagnose_mpv_failure(
-                error,
-                diagnostic_messages,
-                configured_codec_environment(),
-            )
-        });
+        .and_then(okp_core::jellyfin::saved_open_failure);
+    // A network failure also withdraws the ticket. Only a confirmed refusal has a
+    // saved diagnostic, and the session excludes account hours and explicit opens.
+    if saved_failure.is_some() && !is_stale_source_event(state, ended_entry, ended_path) {
+        let skip = {
+            let state = state.borrow();
+            state.playlist.list().repeat() != RepeatMode::One
+                && current_history_source(&state)
+                    .is_some_and(|item| state.playlist.skips_failed_load(&item))
+        };
+        if skip {
+            advance_playlist_on_eof(state);
+            return None;
+        }
+    }
+    let diagnostic = saved_failure.unwrap_or_else(|| {
+        okp_core::playback_failure::diagnose_mpv_failure(
+            error,
+            diagnostic_messages,
+            configured_codec_environment(),
+        )
+    });
     let fatal_marker = (diagnostic.kind
         == okp_core::playback_failure::PlaybackFailureKind::MissingCodec)
         .then(|| {
@@ -2086,7 +2100,13 @@ pub(crate) fn queue_playlist_items(
 ) -> QueueOutcome {
     let mut state = state.borrow_mut();
     let current = current_history_source(&state);
-    state.playlist.queue(items, mode, current.as_ref())
+    let outcome = state.playlist.queue(items, mode, current.as_ref());
+    if let QueueOutcome::Queued(count) = outcome
+        && let Some(library) = state.library.upgrade()
+    {
+        library.remember_queued(&state, count, mode);
+    }
+    outcome
 }
 
 pub(crate) fn queue_media_paths(
