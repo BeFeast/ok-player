@@ -20,7 +20,7 @@ struct UpdateFirstStart {
     /// Only the installed app looks, or the disposable one of a check. Next to any other copy,
     /// as in Downloads, a look at its neighbours would make macOS ask for permission.
     init(bundle: Bundle = .main, home: URL = FileManager.default.homeDirectoryForCurrentUser,
-         isFixture: Bool = PlayerUpdates.isTemporaryFixture) {
+         isFixture: Bool = PlayerUpdates.isTemporaryFixture, arguments: [String] = CommandLine.arguments) {
         app = bundle.bundleURL.resolvingSymlinksInPath()
         build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? ""
         source = bundle.infoDictionary?["OKPSourceSHA"] as? String ?? ""
@@ -28,7 +28,10 @@ struct UpdateFirstStart {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         var found: (URL, Note)?
-        if app.path == installed.path || isFixture {
+        // A check with a profile of its own is no start of the viewer. It proves nothing about
+        // that, and a call that is refused is no attempt.
+        let isCheck = arguments.contains { $0.hasPrefix("--verify-") || $0 == "--smoke-test" }
+        if !isCheck, app.path == installed.path || isFixture {
             let place = app.deletingLastPathComponent()
             let names = (try? FileManager.default.contentsOfDirectory(atPath: place.path)) ?? []
             for name in names where name.hasPrefix(".okp-update-") {

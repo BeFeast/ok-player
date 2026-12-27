@@ -96,8 +96,20 @@ struct Previous {
 }
 
 impl Previous {
-    fn read(stage: &Path) -> Option<Self> {
-        serde_json::from_slice(&fs::read(stage.join(PREVIOUS)).ok()?).ok()
+    /// `None` when there is no note. A note that cannot be read is an error.
+    fn read(stage: &Path) -> Result<Option<Self>> {
+        match fs::read(stage.join(PREVIOUS)) {
+            Ok(note) => Ok(Some(serde_json::from_slice(&note)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Whether the bundle beside this note is still wanted: the build it waits for is
+    /// the installed one.
+    fn waits_for(&self, installed: &Path) -> Result<bool> {
+        Ok(bundle_value(installed, "CFBundleVersion")? == self.build
+            && bundle_value(installed, "OKPSourceSHA")? == self.source)
     }
 }
 
@@ -163,10 +175,11 @@ fn free_stages(directory: &Path) -> Result<Vec<(PathBuf, File)>> {
 pub fn remove_abandoned_stages(target: &Path, fixture: bool) -> Result<()> {
     let directory = installation_directory(target, fixture)?;
     for (stage, _claim) in free_stages(&directory)? {
-        let waits = Previous::read(&stage).is_some_and(|previous| {
-            validate_bundle(&directory.join(APP_NAME), &previous.build, &previous.source).is_ok()
-        });
-        if !waits {
+        let installed = directory.join(APP_NAME);
+        let waits = Previous::read(&stage)
+            .and_then(|note| note.map_or(Ok(false), |note| note.waits_for(&installed)));
+        // What could not be found out is no reason to remove the only way back.
+        if matches!(waits, Ok(false)) {
             remove_stage(&stage);
         }
     }
@@ -222,7 +235,7 @@ pub fn go_back(
     let target = directory.join(APP_NAME);
     validate_bundle(&target, build, source)?;
     for (stage, _claim) in free_stages(&directory)? {
-        let Some(previous) = Previous::read(&stage) else {
+        let Ok(Some(previous)) = Previous::read(&stage) else {
             continue;
         };
         if (previous.build.as_str(), previous.source.as_str()) != (build, source)
@@ -383,6 +396,9 @@ impl Installation {
         // After a power loss right after the exchange the new build has to be whole: a cut
         // one could not even note that it was tried. SAFETY: takes nothing, returns nothing.
         unsafe { libc::sync() };
+        self.pause("proved");
+        // Not under the lock: the limit needs it, and must not wait for a tool that hangs.
+        validate_signature(candidate, &self.requirement).map_err(|_| bad_update)?;
         let mut stage: MutexGuard<Stage> = stage.lock().unwrap_or_else(PoisonError::into_inner);
         self.require_unchanged()?;
         let unknown = "the running programs could not be listed";
@@ -391,7 +407,6 @@ impl Installation {
         }
         self.pause("before");
         self.require_no_quarantine(candidate)?;
-        validate_signature(candidate, &self.requirement).map_err(|_| bad_update)?;
         swap(candidate, &self.target).map_err(|_| "the bundles could not be exchanged")?;
         self.pause("after");
         *stage = Stage::Committed;
@@ -536,16 +551,20 @@ fn check_zip(payload: &Path) -> Result<()> {
     Ok(())
 }
 
+fn bundle_value(app: &Path, key: &str) -> Result<String> {
+    let value = run(Command::new("/usr/bin/plutil")
+        .args(["-extract", key, "raw", "-o", "-"])
+        .arg(app.join("Contents/Info.plist")))?;
+    Ok(value.trim().to_owned())
+}
+
 fn validate_bundle(app: &Path, build: &str, source: &str) -> Result<()> {
     for (key, expected) in [
         ("CFBundleIdentifier", BUNDLE_ID),
         ("CFBundleVersion", build),
         ("OKPSourceSHA", source),
     ] {
-        let value = run(Command::new("/usr/bin/plutil")
-            .args(["-extract", key, "raw", "-o", "-"])
-            .arg(app.join("Contents/Info.plist")))?;
-        if value.trim() != expected {
+        if bundle_value(app, key)? != expected {
             return Err(format!("The app bundle does not match its expected {key}.").into());
         }
     }

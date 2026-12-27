@@ -1012,8 +1012,9 @@ candidate bundle build from N to N+1 and re-signs it, then records the staged
 digest, quarantine attribute and relaunched process in light and dark. It
 also checks refusal of a different signing certificate, rollback after the
 candidate exits before startup confirmation. An ordinary quit has to install the
-staged build without opening it; its first start is made to fail, and the second
-one has to go back. A crash installs nothing. Add `--negative-control`
+staged build without opening it. Two good starts have to keep that build; then its
+first start is made to fail, and the second one has to go back. A crash installs
+nothing. Add `--negative-control`
 for the separate run with a corrupt manifest signature.
 
 `scripts/tests/signed-updater-macos.Tests.py OKP_UPDATER` drives the updater

@@ -60,6 +60,31 @@ final class UpdateFirstStartTests: XCTestCase {
         XCTAssertEqual(became.count, 0)
     }
 
+    /// What the app calls when its window, its video layer and its profile are there.
+    func testTheConfirmedStartOfTheAppIsTheOneThatIsThrough() throws {
+        let bundle = try bundle()
+        try leaveNote()
+        PlayerUpdates.confirmStartup(of: start(bundle))
+        XCTAssertFalse(has(".previous"))
+        _ = start(bundle)
+        XCTAssertEqual(asked, [])
+    }
+
+    func testAStartOfACheckIsNeitherAnAttemptNorAProof() throws {
+        let bundle = try bundle()
+        try leaveNote()
+        for argument in ["--verify-scenario=x", "--verify-", "--smoke-test"] {
+            let check = UpdateFirstStart(bundle: bundle, isFixture: true, arguments: ["ok-player", argument])
+            check.begin(defaults: nil, goBack: { _, _ in XCTFail(argument); return false }, become: { _, _ in })
+            XCTAssertFalse(has(".tried"), argument)
+            check.succeeded()
+            XCTAssertTrue(has(".previous"), argument)
+        }
+        // A film whose name only looks like it is a start of the viewer.
+        UpdateFirstStart(bundle: bundle, isFixture: true, arguments: ["ok-player", "/films/--verify-me.mkv"]).begin(defaults: nil)
+        XCTAssertTrue(has(".tried"))
+    }
+
     func testAStartAfterOneThatFailedGoesBackAndRemembersTheBuild() throws {
         let bundle = try bundle()
         try leaveNote()

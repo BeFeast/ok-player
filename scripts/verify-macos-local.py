@@ -2727,8 +2727,11 @@ def profile_digest(profile):
 
 def running_from(app):
     """Whether any process executes a file of this bundle."""
-    listing = subprocess.run(["/usr/sbin/lsof", "-w", "-t", "--", str(app / "Contents/MacOS/ok-player")],
-                             capture_output=True, text=True, check=False)
+    try:
+        listing = subprocess.run(["/usr/sbin/lsof", "-w", "-t", "--", str(app / "Contents/MacOS/ok-player")],
+                                 capture_output=True, text=True, check=False, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise ValueError("lsof did not tell in time who runs the app") from None
     # Nobody has it open: status 1 and not a word. Anything else without a PID is no answer.
     if not listing.stdout.split() and (listing.returncode != 1 or listing.stderr.strip()):
         raise ValueError(f"lsof could not tell who runs the app: {listing.stderr.strip() or listing.returncode}")
@@ -2988,11 +2991,28 @@ def run_update_appearance(executable, scenario, video, profile, output, folder, 
                         or result.get("left_before_restart") != control):
                     raise ValueError("An ordinary quit did not install the staged build, or opened something")
                 result["installed_at_quit"] = True
-                # Its first start fails after the window, the video layer and the profile. The
-                # second one becomes the previous build, in the same process.
                 environment = {"OKP_VERIFY_UPDATE_PORT": str(server.server_port), "OKP_VERIFY_UPDATE_KEY": str(pubkey),
-                               "OKP_VERIFY_UPDATE_RESTART_PROFILE": str(profile), "OKP_VERIFY_UPDATE_FAIL_STARTUP": "1",
+                               "OKP_VERIFY_UPDATE_RESTART_PROFILE": str(profile),
                                "OKP_UPDATE_RESTART_RECEIPT": str(work / "first-start")}
+                # A first start that gets through takes the note away, so the second one stays.
+                note = (kept[0] / ".previous").read_bytes()
+                for start in ("first", "second"):
+                    restarted.unlink(missing_ok=True)
+                    pid, status = start_until_it_ends(app, environment)
+                    through = json.loads(restarted.read_text()) if restarted.is_file() else {}
+                    observed = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+                    if (status != 0 or through.get("pid") != pid or through.get("build") != build
+                            or observed["CFBundleVersion"] != build or (kept[0] / ".previous").exists()
+                            or not (kept[0] / ".tried").is_file() or (profile / "rollback.json").exists()):
+                        raise ValueError(f"The {start} good start of the installed build did not keep it")
+                result["kept_after_a_good_start"] = through
+                # The same installation once more, as if it had never been started. Now its first
+                # start fails after the window, the video layer and the profile. The second one
+                # becomes the previous build, in the same process.
+                restarted.unlink()
+                (kept[0] / ".previous").write_bytes(note)
+                (kept[0] / ".tried").unlink()
+                environment["OKP_VERIFY_UPDATE_FAIL_STARTUP"] = "1"
                 _, status = start_until_it_ends(app, environment)
                 refusal = json.loads((profile / "startup-refusal.json").read_text())
                 if status != 42 or refusal["build"] != build or not (kept[0] / ".tried").is_file():

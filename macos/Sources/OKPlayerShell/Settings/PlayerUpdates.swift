@@ -448,15 +448,16 @@ final class PlayerUpdates {
         return Bundle.main.bundleURL.resolvingSymlinksInPath().path.hasPrefix(temporary + "/")
     }
 
-    static func confirmStartup() {
+    static func confirmStartup(of firstStart: UpdateFirstStart = UpdateFirstStart()) {
         let environment = ProcessInfo.processInfo.environment
-        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-              let source = Bundle.main.object(forInfoDictionaryKey: "OKPSourceSHA") as? String else { return }
         let fixture = restartedFixture
         let path = environment["OKP_UPDATE_RESTART_RECEIPT"]
         let rollback = environment["OKP_UPDATE_RESTART_ERROR"]
         let crash = fixture != nil && path != nil && environment["OKP_VERIFY_UPDATE_FAIL_STARTUP"] == "1"
-        if !crash { UpdateFirstStart().succeeded() }
+        // Without this every healthy build would be taken back at its second start.
+        if !crash { firstStart.succeeded() }
+        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              let source = Bundle.main.object(forInfoDictionaryKey: "OKPSourceSHA") as? String else { return }
         if let path, !crash {
             try? Data("\(build)\n\(source)\n".utf8).write(
                 to: URL(fileURLWithPath: path), options: [.withoutOverwriting]

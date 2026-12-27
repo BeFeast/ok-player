@@ -502,7 +502,7 @@ class UpdateAtQuit(unittest.TestCase):
     def test_a_player_that_was_opened_again_is_left_alone(self):
         moved = self.work / "moved"
         script = self.work / "hook"
-        script.write_text(f"#!/bin/bash\ntouch '{moved}'\n")
+        script.write_text(f"#!/bin/bash\n[ $1 = before ] && touch '{moved}'\n")
         script.chmod(0o700)
         player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=script)
         inode = self.target.stat().st_ino
@@ -557,12 +557,23 @@ while [ "$(grep -c ^opened "$OKP_TEST_RECORD")" -eq "$n" ]; do sleep 0.01; done
 
     def test_a_build_that_changed_after_its_proof_does_not_get_the_place(self):
         script = self.work / "hook"
-        script.write_text(f"#!/bin/bash\n[ $1 = before ] && echo x >> '{self.work}'/.okp-update-*/'{APP}/{PLAYER}'\n")
+        script.write_text(f"#!/bin/bash\n[ $1 = proved ] && echo x >> '{self.work}'/.okp-update-*/'{APP}/{PLAYER}'\n")
         script.chmod(0o700)
         player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=script)
         inode = self.target.stat().st_ino
         self.quit(player, updater)
         self.assert_refused(updater, "the signature of the update is not valid")
+        self.assert_untouched(inode)
+
+    def test_the_limit_also_ends_a_last_look_that_hangs(self):
+        script = self.work / "hook"
+        script.write_text("#!/bin/bash\n[ $1 != proved ] || exec sleep 20\n")
+        script.chmod(0o700)
+        player, updater = self.staged(OKP_TEST_EXCHANGE_HOOK=script, OKP_TEST_QUIT_LIMIT_MS=5000)
+        inode = self.target.stat().st_ino
+        self.quit(player, updater)
+        self.assert_refused(updater, "it took too long")
+        self.assertEqual(len(self.notes("proof")), 1)
         self.assert_untouched(inode)
 
     def test_a_player_opened_just_before_the_exchange_gets_its_build_back(self):
@@ -683,6 +694,20 @@ while [ "$(grep -c ^opened "$OKP_TEST_RECORD")" -eq "$n" ]; do sleep 0.01; done
         self.assertEqual((status, said), (1, ""))
         self.assertIn("codesign failed", error)
         self.assertEqual(self.installed(), NEW)
+
+    def test_a_clean_up_that_cannot_find_out_leaves_the_previous_build(self):
+        stage = self.installed_at_quit()
+        information = self.target / "Contents/Info.plist"
+        for name, broken, repair in (
+                ("the installed build cannot be read", lambda: information.chmod(0), lambda: information.chmod(0o644)),
+                ("the note cannot be read", lambda: (stage / ".previous").chmod(0), lambda: (stage / ".previous").chmod(0o600)),
+                ("the note is cut off", lambda: (stage / ".previous").write_text("{"), lambda: None)):
+            with self.subTest(name):
+                broken()
+                self.clean()
+                self.assertEqual(self.stages(), [stage])
+                self.assertEqual(self.build_of(stage / APP), OLD)
+                repair()
 
     def test_the_way_back_of_another_build_is_no_way_back(self):
         # The viewer has put a copy of his own there since.
