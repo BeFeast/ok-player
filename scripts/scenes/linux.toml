@@ -211,8 +211,8 @@ log_words_absent = [{ word = 'looking up icon ([\w.+-]+)', file = "standard-icon
 
 # --- Home's card grid (#702, #1329, #1624) ---------------------------------------------------
 #
-# Cards are 236px: a 224px picture and 6px of padding on each side. Below 640px the page has
-# one column whose cards fill it.
+# Cards are 236px: a 224px picture and 6px of padding on each side. Below 640px they fill the
+# page instead. At every width as many stand side by side as the room has space for.
 
 [[scene]]
 name = "home-shelf-default"
@@ -225,7 +225,7 @@ steps = [{ plane = "recent-card-3" }]
 absent = ["recent-card-4"]
 inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
 expect = ['plane("recents-more-0").w <= 236', 'plane("recents-more-0").h <= 236']
-grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, fluid_below = 640, shelf = "idle-shelf-0", above = "home-section-1" }
 
 [[scene]]
 name = "home-shelf-1900"
@@ -239,7 +239,7 @@ steps = [{ plane = "recent-card-3" }]
 absent = ["recent-card-4"]
 inside = ["welcome", "recent-card-*", "recents-more-0"]
 expect = ['plane("recents-more-0").w <= 236', 'plane("recents-more-0").h <= 236']
-grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, fluid_below = 640, shelf = "idle-shelf-0", above = "home-section-1" }
 
 [[scene]]
 name = "home-shelf-600"
@@ -253,7 +253,7 @@ steps = [{ plane = "recent-card-3" }]
 absent = ["recent-card-4"]
 inside = ["welcome", "recent-card-*", "recents-more-0"]
 expect = ['plane("recents-more-0").w <= 236', 'plane("recents-more-0").h <= 236']
-grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, fluid_below = 640, shelf = "idle-shelf-0", above = "home-section-1" }
 
 [[scene]]
 name = "home-shelf-resized"
@@ -274,7 +274,7 @@ steps = [
 absent = ["recent-card-4"]
 inside = ["welcome", "recent-card-*", "recents-more-0"]
 expect = ['plane("recents-more-0").w <= 236', 'plane("recents-more-0").h <= 236']
-grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, fluid_below = 640, shelf = "idle-shelf-0", above = "home-section-1" }
 
 # --- The idle canvas in the shape a portrait clip leaves (#716) ------------------------------
 #
@@ -292,7 +292,7 @@ env = { OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
 steps = [{ plane = "recent-card-3" }]
 inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
 required = ["idle-footer-button-0", "idle-footer-button-1"]
-grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, fluid_below = 640, shelf = "idle-shelf-0", above = "home-section-1" }
 
 [[scene]]
 name = "idle-below-portrait-width"
@@ -305,7 +305,7 @@ env = { OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
 steps = [{ plane = "recent-card-3" }]
 inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
 required = ["idle-footer-button-0", "idle-footer-button-1"]
-grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, fluid_below = 640, shelf = "idle-shelf-0", above = "home-section-1" }
 
 [[scene]]
 name = "idle-smallest-desktop"
@@ -318,7 +318,7 @@ env = { OKP_POSTER_FIXTURE_DIR = "{scene}/posters" }
 steps = [{ plane = "recent-card-3" }]
 inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
 required = ["idle-footer-button-0", "idle-footer-button-1"]
-grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, fluid_below = 640, shelf = "idle-shelf-0", above = "home-section-1" }
 
 [[scene]]
 name = "idle-floor"
@@ -334,7 +334,7 @@ steps = [
 ]
 inside = ["welcome", "idle-shelf-*", "idle-footer-*", "recent-card-*", "recents-more-0"]
 required = ["idle-footer-button-0", "idle-footer-button-1"]
-grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, one_column_below = 640, above = "home-section-1" }
+grid = { cards = "recent-card-*", count = 4, container = "welcome", card_width = 236, gap = 2, fluid_below = 640, shelf = "idle-shelf-0", above = "home-section-1" }
 
 [[scene]]
 name = "idle-after-playback"
@@ -349,7 +349,7 @@ steps = [
   { open = "media/portrait.mkv" },
   { remember = "portrait" },
   { key = "x" }, { until = 'plane("welcome")["interactive"] == 1' },
-  { remember = "after-portrait" },
+  { remember = "after-portrait" }, { check = "" },
   { open = "media/landscape.mkv" },
   { key = "x" }, { until = 'plane("welcome")["interactive"] == 1' },
   # The toast about the closed file leaves by itself, which no record says.

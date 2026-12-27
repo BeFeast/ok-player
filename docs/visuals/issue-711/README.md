@@ -22,7 +22,7 @@ same harness the CI check uses.
 ## What the numbers say
 
 Read off the `interaction: settings-geometry` record the window publishes under
-`OKP_DEBUG_INTERACTIONS`, which is what the `settings-*` scenes (`scripts/scenes/linux.toml`) subtracts:
+`OKP_DEBUG_INTERACTIONS`, which is what `scripts/smoke-linux-settings-about.sh` subtracted:
 
 | Measurement | Before | After |
 |---|---|---|
@@ -53,8 +53,10 @@ older than this change and is left alone.
 
 ## Negative control
 
-Every assertion in the `settings-*` scenes (`scripts/scenes/linux.toml`) was checked by putting the defect
-back and re-running it:
+Every assertion in `scripts/smoke-linux-settings-about.sh` was checked by putting the defect
+back and re-running it. These are that script's results and messages. #739 replaced it with the
+`settings-*` scenes in `scripts/scenes/linux.toml`, for which this table was not repeated: they
+state the same geometry, and a rule that is not painted is a difference from the baseline.
 
 | Defect reintroduced | Reported failure |
 |---|---|

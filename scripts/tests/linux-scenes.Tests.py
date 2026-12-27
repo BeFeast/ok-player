@@ -9,6 +9,7 @@ import contextlib
 import copy
 import importlib.util
 import io
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -62,16 +63,17 @@ class Baselines(unittest.TestCase):
             shutil.copy(committed, self.out / name / "actual.png")
             (self.out / name / "toolkit.txt").write_text(
                 self.table["reference"]["version"] + "5\n")
+            harness.write_verdict({"name": name}, self.out / name, 0, "")
         self.table["reference"]["baselines"] = str(self.baselines)
 
-    def run_harness(self, *options):
+    def run_harness(self, *options, drawn=(0, "")):
         """The command line as CI runs it; only the drawing is replaced, by its own result."""
         words = ["harness.py", "--table", str(TABLE), *options, sys.executable, str(self.out),
                  *self.scenes]
         output = io.StringIO()
         with (mock.patch.object(sys, "argv", words), contextlib.redirect_stdout(output),
               mock.patch.object(harness, "load_table", return_value=self.table),
-              mock.patch.object(harness, "draw", return_value=(0, "")),
+              mock.patch.object(harness, "draw", return_value=drawn),
               mock.patch.object(harness.shutil, "which", desktop_tools)):
             status = harness.main()
         return status, output.getvalue()
@@ -113,11 +115,64 @@ class Baselines(unittest.TestCase):
         name = self.scenes[1]
         self.corrupt(self.baselines / f"{name}.png")
         before = (self.baselines / f"{name}.png").read_bytes()
-        (self.out / name / "failure.txt").write_text("osc-pill-0 is not on screen\n")
+        for option in ("--update", "--accept"):
+            with self.subTest(option):
+                # --accept reads the verdict that the failed --update run left.
+                status, output = self.run_harness(option, drawn=(1, "osc-pill-0 is not on screen"))
+                self.assertEqual(status, 1)
+                self.assertIn("osc-pill-0 is not on screen", output)
+                self.assertEqual((self.baselines / f"{name}.png").read_bytes(), before)
+
+    def test_a_scene_whose_claims_failed_still_shows_its_image_diff(self):
+        name = self.scenes[1]
+        self.corrupt(self.baselines / f"{name}.png")
+        status, output = self.run_harness(drawn=(1, "osc-pill-0 is not on screen"))
+        self.assertEqual(status, 1)
+        line, = [line for line in output.splitlines() if line.startswith(f"FAILED    {name}")]
+        self.assertIn("osc-pill-0 is not on screen; looks different from its baseline (400", line)
+        self.assertTrue((self.out / name / "diff.png").exists())
+        # The scene that still looks right reports its claim alone.
+        self.assertIn(f"FAILED    {self.scenes[0]} (0s): osc-pill-0 is not on screen\n", output)
+
+    def test_only_a_complete_run_that_passed_proves_a_screenshot(self):
+        name = self.scenes[1]
+        self.corrupt(self.baselines / f"{name}.png")
+        before = (self.baselines / f"{name}.png").read_bytes()
+        path = self.out / name / "verdict.json"
+        proof = json.loads(path.read_text())
+        for text, message in (
+                (None, "verdict.json is missing"),
+                ("{", "verdict.json is missing or unreadable"),
+                ("[]", "not about this scene"),
+                ({**proof, "scene": "another"}, "not about this scene"),
+                ({**proof, "checks_passed": False, "exit": 1}, "its checks did not pass"),
+                ({**proof, "exit": 1}, "its checks did not pass"),
+                ({"scene": name, "command_status": 1, "status": "fail"}, "checks did not pass"),
+                ({**proof, "screenshot_sha256": "0" * 64}, "not the screenshot"),
+                ({**proof, "screenshot_sha256": None}, "not the screenshot")):
+            with self.subTest(message=message, text=text):
+                path.unlink(missing_ok=True)
+                if text is not None:
+                    path.write_text(text if isinstance(text, str) else json.dumps(text))
+                status, output = self.run_harness("--accept")
+                self.assertEqual(status, 1, output)
+                self.assertIn(message, output)
+                self.assertEqual((self.baselines / f"{name}.png").read_bytes(), before)
+
+    def test_a_missing_screenshot_is_not_accepted(self):
+        (self.out / self.scenes[0] / "actual.png").unlink()
         status, output = self.run_harness("--accept")
         self.assertEqual(status, 1)
-        self.assertIn("osc-pill-0 is not on screen", output)
-        self.assertEqual((self.baselines / f"{name}.png").read_bytes(), before)
+        self.assertIn("actual.png is not the screenshot", output)
+
+    def test_accepting_needs_no_display_tools(self):
+        desktop = ("Xvfb", "xfwm4", "xdotool", "xprop", "ffmpeg", "gdbus", "import")
+        with mock.patch(f"{__name__}.desktop_tools",
+                        side_effect=lambda tool: None if tool in desktop else WHICH(tool)):
+            self.assertEqual(self.run_harness("--accept")[0], 0)
+            with contextlib.redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(self.run_harness()[0], 127)
+        self.assertIn("xfwm4", error.getvalue())
 
     def test_another_size_is_a_difference_that_says_so(self):
         path = self.baselines / f"{self.scenes[0]}.png"
@@ -154,6 +209,7 @@ class NotReady(unittest.TestCase):
                 mock.patch.object(sys, "argv", ["harness.py", "--table", str(TABLE),
                                                 sys.executable, directory, "osc-floor"]), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
+            (Path(directory) / "osc-floor").mkdir()
             self.assertEqual(harness.main(), harness.NOT_READY)
         self.assertIn("NOT READY osc-floor", output.getvalue())
 
@@ -212,15 +268,16 @@ class Claims(unittest.TestCase):
         self.refuse(scene, record("w=547 h=973"), "not true", idle)
 
     def cards(self, **moved):
-        planes = {"welcome": (0, 0, 700, 800), "recent_card_0": (30, 300, 236, 170),
+        planes = {"welcome": (0, 0, 700, 800), "idle_shelf_0": (30, 300, 474, 350),
+                  "recent_card_0": (30, 300, 236, 170),
                   "recent_card_1": (268, 300, 236, 170), "recent_card_2": (30, 480, 236, 170),
                   "home_section_1": (30, 660, 640, 90)}
         return record("w=700 h=800", **{**planes, **moved})
 
     def test_a_shelf_that_is_no_grid(self):
         scene = {"grid": {"cards": "recent-card-*", "count": 3, "container": "welcome",
-                          "card_width": 236, "gap": 2, "one_column_below": 640,
-                          "above": "home-section-1"}}
+                          "card_width": 236, "gap": 2, "fluid_below": 640,
+                          "shelf": "idle-shelf-0", "above": "home-section-1"}}
         harness.check_geometry(scene, read(self.cards()), {})
         for moved, message in (
                 ({"recent_card_1": (268, 300, 300, 170)}, "recent-card-1 is 300px wide"),
@@ -232,6 +289,72 @@ class Claims(unittest.TestCase):
                 ({"recent_card_3": (268, 480, 236, 170)}, "4 cards match")):
             with self.subTest(message):
                 self.refuse(scene, self.cards(**moved), message)
+
+
+    def test_a_narrow_shelf_uses_the_room_it_has(self):
+        scene = {"grid": {"cards": "recent-card-*", "count": 2, "container": "welcome",
+                          "card_width": 236, "gap": 2, "fluid_below": 640,
+                          "shelf": "idle-shelf-0", "above": "home-section-1"}}
+
+        def page(shelf, *cards):
+            return record("w=547 h=700", welcome=(0, 0, 547, 700), idle_shelf_0=shelf,
+                          home_section_1=(20, 660, 507, 90),
+                          **{f"recent_card_{n}": card for n, card in enumerate(cards)})
+
+        harness.check_geometry(
+            scene, read(page((20, 300, 507, 200), (20, 300, 507, 64), (20, 366, 507, 64))), {})
+        harness.check_geometry(
+            scene, read(page((20, 300, 507, 200), (20, 300, 150, 64), (172, 300, 150, 64))), {})
+        # Cards of 150px in one column leave room for more, however the shelf is measured:
+        # as wide as the page, or shrunk around the one card.
+        for shelf in ((20, 300, 507, 200), (20, 300, 150, 200)):
+            with self.subTest(shelf):
+                self.refuse(scene, page(shelf, (20, 300, 150, 64), (20, 366, 150, 64)),
+                            "1 cards side by side where 2 fit in 507px")
+
+
+class Steps(unittest.TestCase):
+    """A real row of the table walked over records written here instead of by the player."""
+
+    def walk(self, **after_portrait):
+        table = harness.load_table(TABLE)
+        scene, = [row for row in table["scene"] if row["name"] == "idle-after-playback"]
+        home = {"welcome": (0, 0, 1280, 800), "idle_shelf_0": (20, 500, 950, 170),
+                "idle_footer_0": (0, 0, 1280, 52), "idle_footer_button_0": (1100, 9, 34, 34),
+                "recent_card_0": (20, 500, 236, 170), "recents_more_0": (1180, 470, 80, 20)}
+
+        class Walk(harness.Stage):
+            opened = 0
+            playing = False
+
+            def record(self):
+                if self.playing:
+                    return read(record("w=547 h=972"))
+                moved = after_portrait if self.opened == 1 else {}
+                return read(record("w=1280 h=800", **{**home, **moved}))
+
+            settled = record
+
+            def step_open(self, _):
+                self.opened, self.playing = self.opened + 1, True
+
+            def step_key(self, _):
+                self.playing = False
+
+            def step_plane(self, _):
+                pass
+
+            step_until = step_sleep = step_plane
+
+        stage = Walk(table, scene, "player", Path("."))
+        with mock.patch.object(harness, "run"):
+            final = stage.walk()
+        harness.check_geometry(scene, final, stage.remembered)
+
+    def test_a_control_cut_off_only_after_the_portrait_clip(self):
+        self.walk()
+        with self.assertRaisesRegex(harness.SceneFailure, "idle-footer-button-0 spans 1266..1300"):
+            self.walk(idle_footer_button_0=(1266, 9, 34, 34))
 
 
 class Logs(unittest.TestCase):

@@ -16,8 +16,8 @@ built by [`scripts/make-linux-recents-fixture.py`](../../../scripts/make-linux-r
 
 Taken from the per-plane rectangles the interaction geometry diagnostic publishes under
 `OKP_DEBUG_INTERACTIONS` (#690), which is also what
-[the `home-shelf-*` scenes](../../../scripts/scenes/linux.toml)
-asserts against.
+`scripts/smoke-linux-recents-shelf.sh` asserted against. Since #739 the
+[`home-shelf-*` scenes](../../../scripts/scenes/linux.toml) assert it instead.
 
 | Surface | Before | After |
 |---|---|---|

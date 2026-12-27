@@ -11,6 +11,8 @@ the table. README.md next to this file explains the table and the commands.
 """
 import argparse
 import fnmatch
+import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -130,14 +132,14 @@ def check_grid(record, grid):
         gutter = right - left - first.w
         if abs(gutter - grid["gap"]) > 2:
             raise SceneFailure(f"a {gutter:g}px gutter between cards instead of {grid['gap']}px")
-    # The room is the container without its two margins, not the grid's own box, which can
-    # shrink around one card.
+    if container.w >= grid["fluid_below"] and abs(first.w - grid["card_width"]) > 1:
+        raise SceneFailure(f"the cards are {first.w:g}px wide instead of {grid['card_width']}px")
+    # The room is the wider of two: the container without its margins, because the shelf can
+    # shrink around one card, and the shelf, because cards that fill nothing look like margin.
+    # What fits is counted with the cards as they are, at every width.
     margin = min(card.x for card in cards) - container.x
-    room, fitting = container.w - 2 * margin, 1
-    if container.w >= grid["one_column_below"]:
-        if abs(first.w - grid["card_width"]) > 1:
-            raise SceneFailure(f"the cards are {first.w:g}px wide instead of {grid['card_width']}px")
-        fitting = min(len(cards), int((room + grid["gap"]) // (grid["card_width"] + grid["gap"])))
+    room = max(container.w - 2 * margin, record.plane(grid["shelf"]).w)
+    fitting = min(len(cards), int((room + grid["gap"] + 0.5) // (first.w + grid["gap"])))
     if len(columns) != fitting:
         raise SceneFailure(f"{len(columns)} cards side by side where {fitting} fit in {room:g}px")
     if margin < 0 or max(card.right for card in cards) > container.right + 0.5:
@@ -623,39 +625,74 @@ def draw(table, arguments, scene, directory):
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
     (directory / "session.log").write_text(result.stdout)
+    if result.returncode == 0:
+        return 0, ""
     failure = directory / "failure.txt"
     reason = failure.read_text().strip() if failure.exists() else result.stdout.strip()[-600:]
     return result.returncode, reason
 
 
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def write_verdict(scene, directory, status, reason):
+    """The proof --accept asks for: this screenshot, and that everything exact held for it.
+
+    Written last. A run that was cut off leaves none, and nothing is read into its absence.
+    """
+    (directory / "verdict.json").write_text(json.dumps({
+        "scene": scene["name"], "checks_passed": status == 0, "exit": status, "reason": reason,
+        "screenshot_sha256": digest(directory / "actual.png")}, indent=2) + "\n")
+
+
+def read_verdict(scene, directory):
+    """What an earlier run said: None when its screenshot may be accepted, else why not."""
+    try:
+        verdict = json.loads((directory / "verdict.json").read_text())
+    except (OSError, ValueError):
+        return "no complete run of it is here: verdict.json is missing or unreadable"
+    if not isinstance(verdict, dict) or verdict.get("scene") != scene["name"]:
+        return "its verdict.json is not about this scene"
+    if verdict.get("checks_passed") is not True or verdict.get("exit") != 0:
+        return str(verdict.get("reason") or "its checks did not pass")
+    if verdict.get("screenshot_sha256") != digest(directory / "actual.png") \
+            or not verdict["screenshot_sha256"]:
+        return "actual.png is not the screenshot its checks passed for"
+    return None
+
+
 def judge(table, arguments, scene):
     """(verdict, text) of one scene: passed, updated, failed or not ready."""
-    directory = arguments.out / scene["name"]
+    directory, problems = arguments.out / scene["name"], []
     if arguments.accept:
-        if not (directory / "actual.png").exists():
-            return "failed", f"no screenshot of it in {arguments.out}"
-        if (directory / "failure.txt").exists():
-            return "failed", (directory / "failure.txt").read_text().strip()
+        refused = read_verdict(scene, directory)
     else:
         status, reason = draw(table, arguments, scene, directory)
-        if status:
-            return ("not ready" if status == NOT_READY else "failed"), reason
+        write_verdict(scene, directory, status, reason)
+        if status == NOT_READY:
+            return "not ready", reason
+        refused = (reason or f"exit {status}") if status else None
+    if refused:
+        problems.append(refused)
+    actual, diff = directory / "actual.png", directory / "diff.png"
     if arguments.geometry_only:
-        return "passed", "geometry only"
-    same, toolkit = same_toolkit(table, directory)
-    if not same:
-        return "failed", (f"drawn by {toolkit}, but the baselines are of "
-                          f"{table['reference']['version']}: compare it in "
-                          f"{table['reference']['where']}, or use --geometry-only")
-    baseline, diff = baseline_of(table, scene), directory / "diff.png"
-    problem = compare_scene(scene, baseline, directory / "actual.png", diff, table["compare"])
-    if problem and (arguments.update or arguments.accept):
-        baseline.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(directory / "actual.png", baseline)
-        return "updated", problem + (f"; look at {diff}" if diff.exists() else "")
-    if problem:
-        return "failed", problem + (f"; see {diff}" if diff.exists() else "")
-    return "passed", ""
+        return ("failed", refused) if refused else ("passed", "geometry only")
+    # A scene whose claims failed is compared too: the image diff shows a reader what broke.
+    if actual.exists():
+        same, toolkit = same_toolkit(table, directory)
+        if not same:
+            problems.append(f"drawn by {toolkit}, but the baselines are of "
+                            f"{table['reference']['version']}: compare it in "
+                            f"{table['reference']['where']}, or use --geometry-only")
+        elif look := compare_scene(scene, baseline_of(table, scene), actual, diff,
+                                   table["compare"]):
+            if not refused and (arguments.update or arguments.accept):
+                baseline_of(table, scene).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(actual, baseline_of(table, scene))
+                return "updated", look + (f"; look at {diff}" if diff.exists() else "")
+            problems.append(look + (f"; see {diff}" if diff.exists() else ""))
+    return ("failed", "; ".join(problems)) if problems else ("passed", "")
 
 
 def main():
@@ -701,7 +738,9 @@ def main():
     if unknown := set(words[2:]) - set(known):
         parser.error(f"no scene {', '.join(sorted(unknown))}; --list names them")
     scenes = [known[name] for name in words[2:]] or table["scene"]
-    needed = [*app["tools"], *([] if shutil.which("magick") else ["convert", "compare", "identify"])]
+    # Finished screenshots are only compared: no display, window manager or player.
+    needed = [*([] if arguments.accept else app["tools"]),
+              *([] if shutil.which("magick") else ["convert", "compare", "identify"])]
     if missing := [tool for tool in needed if not shutil.which(tool)]:
         print(f"Missing required tool: {', '.join(missing)}", file=sys.stderr)
         return 127

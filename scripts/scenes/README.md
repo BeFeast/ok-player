@@ -10,7 +10,7 @@ steps, and judges two things apart from each other:
   read pixels.
 - **The look** is one screenshot compared with `baselines/linux/<scene>.png`.
 
-A failure names the scene and leaves `diff.png`: the baseline, this run, and the changed pixels
+A failure names the scene and, when the look changed too, leaves `diff.png`: the baseline, this run, and the changed pixels
 in red.
 
 ```
@@ -39,7 +39,9 @@ A scene whose exact claims fail is never accepted.
 Text and shadows depend on the GTK version, so the baselines belong to one: the `[reference]`
 table names it, and it is the one CI has. On another GTK the harness refuses to compare. There,
 take the pictures CI drew: a failed «Linux smokes» job keeps them as the artifact `linux-scenes`.
-Unpack it and run `--accept BINARY DIRECTORY` (the binary is not started). A move of CI to a new
+Unpack it and run `--accept BINARY DIRECTORY`: the binary is not started, and only ImageMagick is
+needed. A screenshot counts only with its `verdict.json`, which says that the exact claims held for
+that very image; a run that was cut off or failed is refused. A move of CI to a new
 GTK is one `--update` and the new `version` in `[reference]`.
 
 ## A new scene

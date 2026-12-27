@@ -152,7 +152,8 @@ jobs:
           && cat "$GITHUB_OUTPUT"
 
       # The whole rule for "Linux smokes" on a pull request: scripts and packaging, the
-      # signed updater, and what the scenes draw: window, OSC, side panel, Home, settings.
+      # signed updater, the whole Linux shell, and the geometry of the core. Any file of the
+      # shell can change what a scene draws, and a list of them was missing some (#739).
       # Other changes get their smokes on main. A title or body edit changes nothing they
       # cover, so it starts none; main looks past that skip at the head's real result.
       - name: Does the change touch what the smokes cover?
@@ -164,8 +165,8 @@ jobs:
           changed="$(git diff --name-only "$BASE_SHA...HEAD")"
           if grep -E \
             -e '^(\.forgejo/workflows/rust\.yml$|scripts/|installer/|rust/packaging/)' \
-            -e '^rust/crates/okp-core/src/(bin/|signed_update)' \
-            -e '^rust/crates/okp-linux-gtk/(icons/|src/(window|mpv_bridge|held_buttons|compact_mode|top_bar|osc_bar|controls|home_view|history_view|settings_|about|panels|palette|css|shell_css|chrome_icons))' \
+            -e '^rust/crates/okp-core/src/(bin/|signed_update|interaction_geometry|settings_geometry|osc_overflow|window_fit)' \
+            -e '^rust/crates/okp-linux-gtk/' \
             <<<"$changed"; then
             echo "smokes=true" >>"$GITHUB_OUTPUT"
           else
@@ -666,6 +667,7 @@ jobs:
           path: |
             ${{ runner.temp }}/scenes/*/*.png
             ${{ runner.temp }}/scenes/*/*.txt
+            ${{ runner.temp }}/scenes/*/*.json
             ${{ runner.temp }}/scenes/*/*.log
           if-no-files-found: ignore
           retention-days: 7

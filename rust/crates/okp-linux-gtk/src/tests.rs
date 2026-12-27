@@ -184,6 +184,17 @@ fn software_renderer_failure_reuses_the_in_player_error_surface() {
 }
 
 #[test]
+fn about_shows_preview_names_only_when_asked_with_a_true_value() {
+    for value in ["1", "true", "TRUE", " 1 "] {
+        assert!(about_preview_requested(Some(value)), "{value:?}");
+    }
+    for value in ["0", "false", "", "no"] {
+        assert!(!about_preview_requested(Some(value)), "{value:?}");
+    }
+    assert!(!about_preview_requested(None));
+}
+
+#[test]
 fn about_display_version_keeps_about_layout_compact() {
     assert_eq!(about_display_version("0.1.0-linux-alpha.77"), "0.1.0");
     assert_eq!(about_display_version("1.0.0"), "1.0.0");

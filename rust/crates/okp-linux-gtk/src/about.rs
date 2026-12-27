@@ -23,7 +23,15 @@ pub(crate) struct AboutDeferredFields {
 /// decides where its rows wrap and how tall the window opens. With the hook they are the
 /// same everywhere, so a screenshot can be compared with one taken on another machine.
 pub(crate) fn about_preview() -> bool {
-    env::var_os("OKP_ABOUT_PREVIEW").is_some()
+    about_preview_requested(env::var("OKP_ABOUT_PREVIEW").ok().as_deref())
+}
+
+/// Only `1` and `true` ask for it, so that `0` or an empty value leaves the real names.
+pub(crate) fn about_preview_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
 }
 
 impl AboutDeferredFields {

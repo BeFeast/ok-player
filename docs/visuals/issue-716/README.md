@@ -22,8 +22,8 @@ built by [`scripts/make-linux-recents-fixture.py`](../../../scripts/make-linux-r
 
 Taken from the per-plane rectangles the interaction geometry diagnostic publishes under
 `OKP_DEBUG_INTERACTIONS` (#690), which is also what
-[the `idle-*` scenes](../../../scripts/scenes/linux.toml)
-asserts against.
+`scripts/smoke-linux-idle-narrow-canvas.sh` asserted against. Since #739 the
+[`idle-*` scenes](../../../scripts/scenes/linux.toml) assert it instead.
 
 | Measurement | Before | After |
 |---|---|---|
