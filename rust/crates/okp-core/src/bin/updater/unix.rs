@@ -38,6 +38,10 @@ pub fn run() -> Result<()> {
         "install" => ("install", false),
         "fixture-check" => ("check", true),
         "fixture-install" => ("install", true),
+        #[cfg(target_os = "macos")]
+        "clean" => ("clean", false),
+        #[cfg(target_os = "macos")]
+        "fixture-clean" => ("clean", true),
         _ => return Err("Unknown updater operation.".into()),
     };
     let channel: Channel = args.next().ok_or("Missing release channel.")?.parse()?;
@@ -52,6 +56,10 @@ pub fn run() -> Result<()> {
     } else {
         Feed::production()?
     };
+    #[cfg(target_os = "macos")]
+    if operation == "clean" {
+        return adapter::remove_abandoned_stages(&target, fixture);
+    }
     if operation == "check" {
         if args.next().is_some() {
             return Err("Unexpected check arguments.".into());
@@ -91,6 +99,9 @@ pub fn run() -> Result<()> {
     if let Stage::Preparing(path) = &mut *preparing {
         *path = Some(staging.path().to_owned());
     }
+    // Held until this process ends, whatever ends it: a stage nobody holds is abandoned.
+    #[cfg(target_os = "macos")]
+    let _claim = adapter::claim(staging.path())?;
     drop(preparing);
     let payload = feed.stage(&release, staging.path())?;
     let prepared = old.prepare(&payload, &release)?;
@@ -104,7 +115,22 @@ pub fn run() -> Result<()> {
         // exactly the staged release. `confirm` waits for the verdict before the
         // player quits. `relaunch` (first-generation shells) quits at once, so a
         // refusal reopens the installed app instead of leaving the user without one.
+        // `quit` (macOS) comes with an ordinary quit: the player does not wait, so the
+        // check follows its end.
         let legacy = match commands.recv() {
+            #[cfg(target_os = "macos")]
+            Ok(command) if command == "quit" => {
+                let check = || feed.check(adapter::PLATFORM, channel, &build, &source);
+                return install_after_quit(
+                    check,
+                    &old,
+                    &prepared,
+                    &release,
+                    &player,
+                    &staging_guard,
+                    staging,
+                );
+            }
             Ok(command) if command == "confirm" => false,
             Ok(command) if command == "relaunch" => true,
             // Quit, a crash or an unknown command: leave the app untouched.
@@ -121,6 +147,20 @@ pub fn run() -> Result<()> {
                     // re-check ran closes stdin instead, and nothing is installed.
                     Revalidation::Current => match commands.recv() {
                         Ok(command) if command == "commit" => break,
+                        // The viewer quit instead of waiting for the verdict.
+                        #[cfg(target_os = "macos")]
+                        Ok(command) if command == "quit" => {
+                            let check = || feed.check(adapter::PLATFORM, channel, &build, &source);
+                            return install_after_quit(
+                                check,
+                                &old,
+                                &prepared,
+                                &release,
+                                &player,
+                                &staging_guard,
+                                staging,
+                            );
+                        }
                         _ => return Ok(()),
                     },
                     Revalidation::Superseded => "A newer build replaced this update.".to_owned(),
@@ -152,6 +192,63 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+/// The player was closed in the ordinary way. Wait for its end, ask the channel once
+/// more, and install without opening anything. Whatever is not certain leaves the
+/// installed app as it is, and the reason in the system log: nobody listens any more.
+#[cfg(target_os = "macos")]
+fn install_after_quit(
+    check: impl FnOnce() -> std::result::Result<Option<Release>, String>,
+    old: &adapter::Installation,
+    prepared: &Path,
+    release: &Release,
+    player: &std::os::fd::OwnedFd,
+    stage: &Arc<Mutex<Stage>>,
+    staging: tempfile::TempDir,
+) -> Result<()> {
+    let installed = (|| {
+        if !matches!(adapter::wait_for_exit(player), Ok(true)) {
+            return Err("the player did not end".to_owned());
+        }
+        limit(stage, old.quit_limit(), &release.build.to_string());
+        let fresh = check().map_err(|_| "the channel could not be checked".to_owned())?;
+        match Revalidation::of(fresh.as_ref(), release) {
+            Revalidation::Current => {}
+            Revalidation::Superseded => return Err("a newer build replaced it".to_owned()),
+            Revalidation::Withdrawn => return Err("it was withdrawn".to_owned()),
+        }
+        old.install_unopened(prepared, release, stage)
+    })();
+    match installed {
+        Ok(adapter::Exchange::Done) => Ok(()),
+        // A player runs from the previous bundle. The next start removes it.
+        Ok(adapter::Exchange::PreviousRuns) => {
+            let _ = staging.keep();
+            Ok(())
+        }
+        Err(reason) => {
+            adapter::log_not_installed(&release.build.to_string(), &reason);
+            Err(reason.into())
+        }
+    }
+}
+
+/// How long the updater goes on after the player has ended, whatever the network, the
+/// tools or the new build do.
+#[cfg(target_os = "macos")]
+fn limit(stage: &Arc<Mutex<Stage>>, limit: Duration, build: &str) {
+    let (stage, build) = (Arc::clone(stage), build.to_owned());
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        let stage = stage.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Stage::Leaving(path) = &*stage {
+            let reason = "it took too long";
+            adapter::log_not_installed(&build, reason);
+            let _ = writeln!(io::stderr(), "{reason}");
+            abandon(Some(path), 1);
+        }
+    });
+}
+
 /// What closing stdin means. Until the player authorizes the install (`commit`,
 /// or the first-generation `relaunch`), it has gone or given up: the helper stops
 /// any tool it runs, removes its staging directory and exits at once, even while
@@ -160,7 +257,28 @@ pub fn run() -> Result<()> {
 enum Stage {
     Preparing(Option<PathBuf>),
     Staged(PathBuf),
+    /// The player quits and has authorized the install with `quit`. The main thread
+    /// goes on, but not for longer than `limit` allows. The exchange of the two bundles
+    /// happens under the lock of this value, so the limit cannot fall into it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Leaving(PathBuf),
     Committed,
+}
+
+/// Stop any tool still writing into the stage, remove it and end this process.
+fn abandon(path: Option<&Path>, status: i32) -> ! {
+    let children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
+    for &pid in children.iter() {
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    if let Some(path) = path {
+        let _ = fs::remove_dir_all(path);
+        if !children.is_empty() {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+    process::exit(status)
 }
 
 /// Read the player's commands on a separate thread, so that its exit (stdin
@@ -183,31 +301,22 @@ fn watch_input() -> (mpsc::Receiver<String>, Arc<Mutex<Stage>>) {
                         *stage = Stage::Committed;
                     }
                 }
+                if command == "quit" && cfg!(target_os = "macos") {
+                    let mut stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Stage::Staged(path) = &*stage {
+                        *stage = Stage::Leaving(path.clone());
+                    }
+                }
                 if sender.send(command.to_owned()).is_err() {
                     return;
                 }
                 continue;
             }
             let stage = watched.lock().unwrap_or_else(PoisonError::into_inner);
-            let path = match &*stage {
-                Stage::Preparing(path) => path.as_deref(),
-                Stage::Staged(path) => Some(path.as_path()),
-                Stage::Committed => None,
-            };
-            if !matches!(*stage, Stage::Committed) {
-                // Stop any tool still writing into the stage, then remove it.
-                let children = CHILDREN.lock().unwrap_or_else(PoisonError::into_inner);
-                for &pid in children.iter() {
-                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-                }
-                if let Some(path) = path {
-                    let _ = fs::remove_dir_all(path);
-                    if !children.is_empty() {
-                        std::thread::sleep(Duration::from_millis(200));
-                        let _ = fs::remove_dir_all(path);
-                    }
-                }
-                process::exit(0);
+            match &*stage {
+                Stage::Preparing(path) => abandon(path.as_deref(), 0),
+                Stage::Staged(path) => abandon(Some(path), 0),
+                Stage::Leaving(_) | Stage::Committed => {}
             }
             return;
         }
