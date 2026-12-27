@@ -1000,8 +1000,12 @@ final class JellyfinLibrary {
             guard let self, epoch == account else { return }
             payingPolicy = false
             if reply.expired == true { policyExpired(reply); return }
-            // Whatever this answer is, it is about the list from before.
-            if refreshesAgain { payPolicy(); return }
+            // Try Again is answered by this one when it is good and about the same private libraries.
+            // Sent once more, the core would drop the Play Next that it has just given back.
+            if refreshesAgain, reply.error != nil || (try? privateLibraries()).map(Set.init) != roots {
+                payPolicy()
+                return
+            }
             if let error = reply.error {
                 policyIsOwed(error)
                 answerWaiting(JellyfinReply(error: policyProblem))
