@@ -8,6 +8,9 @@ out = "artifacts/manual-ui/linux-scenes"
 tools = ["Xvfb", "xauth", "xfwm4", "xdotool", "xprop", "xwininfo", "import", "ffmpeg", "gdbus",
          "dbus-run-session"]
 window_manager = ["xfwm4", "--sm-client-disable"]
+# Where the scenes see their files. Home names the folder of a film, but says «Temp» for all of
+# /tmp and «Documents» for anything below a folder of that name; this path has no such name.
+stage = "/dev/shm"
 # A record that has not changed for this long is a layout that has settled.
 settle_seconds = 2.0
 # The stylesheet asks for Noto Sans and falls back; one family everywhere keeps text the same.

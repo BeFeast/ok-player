@@ -28,7 +28,8 @@ scripts/smoke-linux-scenes.sh --accept BINARY OUT_DIR         # the same, from f
 scripts/smoke-linux-scenes.sh --geometry-only                 # exact claims only
 ```
 
-Exit codes: 0 passed, 1 a scene failed, 75 the machine was not ready, 127 a tool is missing.
+Exit codes: 0 passed, 1 a scene failed, 75 the machine was not ready twice in a
+row for a scene, 127 a tool is missing.
 
 ## Accepting a new look
 
@@ -66,7 +67,8 @@ Add a row, run `--update` for it, commit the row and the image. No script and no
 | `allowed_pixels` | how many pixels may differ, instead of the `[compare]` default |
 
 Every scene draws with one font family and without animations. A picture must not depend on the
-machine, the build or the clock: prefer a still fixture or a preview hook (`OKP_ABOUT_PREVIEW`)
+machine, the build, the clock or the output directory (a scene sees its files below `stage`, whatever
+OUT_DIR is): prefer a still fixture or a preview hook (`OKP_ABOUT_PREVIEW`)
 over a mask.
 
 ## In another project

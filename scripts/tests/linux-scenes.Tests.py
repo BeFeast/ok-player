@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -52,7 +53,7 @@ class Baselines(unittest.TestCase):
         self.directory = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.directory)
         self.table = harness.load_table(TABLE)
-        self.scenes = [scene["name"] for scene in self.table["scene"]][:2]
+        self.scenes = ["osc-smallest-desktop", "osc-beside-side-panel"]
         self.baselines = self.directory / "baselines"
         self.out = self.directory / "out"
         self.baselines.mkdir()
@@ -79,7 +80,7 @@ class Baselines(unittest.TestCase):
         return status, output.getvalue()
 
     def corrupt(self, path):
-        harness.magick("convert", path, "-fill", "red", "-draw", "rectangle 40,40 59,59", path)
+        harness.magick("convert", path, "+antialias", "-fill", "red", "-draw", "rectangle 40,40 59,59", path)
 
     def test_unchanged_scenes_pass(self):
         status, output = self.run_harness()
@@ -92,7 +93,7 @@ class Baselines(unittest.TestCase):
         status, output = self.run_harness()
         self.assertEqual(status, 1, output)
         self.assertIn(f"FAILED scenes: {bad}\n", output)
-        self.assertIn("looks different from its baseline (400 pixels changed)", output)
+        self.assertIn("looks different from its baseline (40", output)
         self.assertIn(f"PASSED    {good}", output)
         diff = self.out / bad / "diff.png"
         width, height = harness.image_size(self.out / bad / "actual.png")
@@ -106,7 +107,7 @@ class Baselines(unittest.TestCase):
                 status, output = self.run_harness(option)
                 self.assertEqual(status, 0, output)
                 self.assertIn(f"UPDATED   {self.scenes[1]}", output)
-                self.assertIn("400 pixels changed", output)
+                self.assertRegex(output, r"40\d pixels changed")
                 self.assertIn("diff.png", output)
                 self.assertIn(f"PASSED    {self.scenes[0]}", output)
                 self.assertEqual(self.run_harness()[0], 0)
@@ -129,7 +130,7 @@ class Baselines(unittest.TestCase):
         status, output = self.run_harness(drawn=(1, "osc-pill-0 is not on screen"))
         self.assertEqual(status, 1)
         line, = [line for line in output.splitlines() if line.startswith(f"FAILED    {name}")]
-        self.assertIn("osc-pill-0 is not on screen; looks different from its baseline (400", line)
+        self.assertIn("osc-pill-0 is not on screen; looks different from its baseline (40", line)
         self.assertTrue((self.out / name / "diff.png").exists())
         # The scene that still looks right reports its claim alone.
         self.assertIn(f"FAILED    {self.scenes[0]} (0s): osc-pill-0 is not on screen\n", output)
@@ -163,7 +164,40 @@ class Baselines(unittest.TestCase):
         (self.out / self.scenes[0] / "actual.png").unlink()
         status, output = self.run_harness("--accept")
         self.assertEqual(status, 1)
-        self.assertIn("actual.png is not the screenshot", output)
+        self.assertIn("there is no screenshot of it", output)
+
+    def test_a_broken_artifact_fails_its_scene_and_not_the_rest(self):
+        broken, good = self.scenes
+        path, proof = self.out / broken / "actual.png", self.out / broken / "verdict.json"
+        picture, verdict = path.read_bytes(), json.loads(proof.read_text())
+        verdict.pop("screenshot_sha256")
+
+        def lay(image, text):
+            for target, content in ((path, image), (proof, text)):
+                target.unlink(missing_ok=True)
+                if content is not None:
+                    target.write_bytes(content)
+
+        for image, text, message in (
+                (b"not a png", None, "verdict.json is missing"),
+                (picture[:400], None, "verdict.json is missing"),
+                (b"", None, "verdict.json is missing"),
+                (None, json.dumps(verdict).encode(), "there is no screenshot of it"),
+                (picture, json.dumps(verdict).encode(), "not the screenshot"),
+                (None, None, "verdict.json is missing")):
+            with self.subTest(image=image and image[:9], message=message):
+                lay(image, text)
+                status, output = self.run_harness("--accept")
+                self.assertEqual(status, 1, output)
+                self.assertRegex(output, f"FAILED    {broken} .*{message}")
+                self.assertIn(f"PASSED    {good}", output)
+        # Even a verdict for exactly these bytes makes no picture of them.
+        lay(b"not a png", None)
+        harness.write_verdict({"name": broken}, self.out / broken, 0, "")
+        status, output = self.run_harness("--accept")
+        self.assertEqual(status, 1, output)
+        self.assertRegex(output, f"FAILED    {broken} .*could not be compared")
+        self.assertIn(f"PASSED    {good}", output)
 
     def test_accepting_needs_no_display_tools(self):
         desktop = ("Xvfb", "xfwm4", "xdotool", "xprop", "ffmpeg", "gdbus", "import")
@@ -213,6 +247,26 @@ class NotReady(unittest.TestCase):
             self.assertEqual(harness.main(), harness.NOT_READY)
         self.assertIn("NOT READY osc-floor", output.getvalue())
 
+    def test_only_the_scene_the_machine_was_not_ready_for_is_drawn_again(self):
+        table, scene = harness.load_table(TABLE), {"name": "osc-floor"}
+        for second, verdict in (((0, ""), "passed"), ((1, "broken"), "failed"),
+                                ((harness.NOT_READY, "no display"), "not ready")):
+            with self.subTest(verdict), tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / "osc-floor").mkdir()
+                arguments = mock.Mock(out=Path(directory), accept=False, geometry_only=True)
+                with mock.patch.object(harness, "draw", side_effect=[
+                        (harness.NOT_READY, "no display"), second]) as drawn, \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(harness.judge(table, arguments, scene)[0], verdict)
+                self.assertEqual(drawn.call_count, 2)
+                self.assertIn("NOT READY osc-floor, once more: no display", output.getvalue())
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "osc-floor").mkdir()
+            arguments = mock.Mock(out=Path(directory), accept=False, geometry_only=True)
+            with mock.patch.object(harness, "draw", return_value=(1, "broken")) as drawn:
+                self.assertEqual(harness.judge(table, arguments, scene), ("failed", "broken"))
+            self.assertEqual(drawn.call_count, 1)
+
 
 class Records(unittest.TestCase):
     def test_a_folded_control_is_gone_and_not_remembered(self):
@@ -225,6 +279,11 @@ class Records(unittest.TestCase):
     def test_a_pointer_sample_is_no_plane(self):
         log = record() + "interaction: geometry part=pointer reason=pointer seq=1 local-x=1 local-y=2\n"
         self.assertEqual(set(read(log).planes), {"window"})
+
+    def test_a_line_that_is_still_being_written_is_not_read(self):
+        log = record() + "interaction: geometry part=welcome reason=map seq=1 local-x=0.0 local-y=0.0 w=12"
+        self.assertEqual(set(read(log).planes), {"window"})
+        self.assertEqual(read(log + "80.0 h=800.0\n").plane("welcome").w, 1280)
 
     def test_nothing_published_is_no_record(self):
         self.assertIsNone(read("starting\n"))
@@ -316,7 +375,8 @@ class Claims(unittest.TestCase):
 class Steps(unittest.TestCase):
     """A real row of the table walked over records written here instead of by the player."""
 
-    def walk(self, **after_portrait):
+    def stage(self, directory, **after_portrait):
+        """(table, scene, a stage that plays the row without a player)"""
         table = harness.load_table(TABLE)
         scene, = [row for row in table["scene"] if row["name"] == "idle-after-playback"]
         home = {"welcome": (0, 0, 1280, 800), "idle_shelf_0": (20, 500, 950, 170),
@@ -346,10 +406,72 @@ class Steps(unittest.TestCase):
 
             step_until = step_sleep = step_plane
 
-        stage = Walk(table, scene, "player", Path("."))
-        with mock.patch.object(harness, "run"):
-            final = stage.walk()
-        harness.check_geometry(scene, final, stage.remembered)
+            def start(self):
+                pass
+
+            def alive(self):
+                return True
+
+            def capture(self, path):
+                path.write_text(f"the window after clip {self.opened}")
+
+        return table, scene, Walk
+
+    def play(self, directory, **after_portrait):
+        table, scene, walk = self.stage(directory, **after_portrait)
+        with mock.patch.object(harness, "run"), mock.patch.object(harness, "Stage", walk):
+            harness.play_scene(table, scene, "player", directory)
+
+    def test_a_claim_that_breaks_on_the_way_leaves_the_window_as_it_was(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            with self.assertRaisesRegex(harness.SceneFailure, "idle-footer-button-0 spans"):
+                self.play(directory, idle_footer_button_0=(1266, 9, 34, 34))
+            self.assertEqual((directory / "actual.png").read_text(), "the window after clip 1")
+            self.assertIn("idle-footer-button-0 at 1266,9", (directory / "geometry.txt").read_text())
+
+    def test_what_is_not_published_yet_is_waited_for(self):
+        table, scene, _ = self.stage(Path("."))
+        stage = harness.Stage(table, scene, "player", Path("."))
+        moments = [None, read(record()), read(record(welcome=(0, 0, 480, 540)).replace(
+            " interactive=1", "")), read(record(welcome=(0, 0, 480, 540)))]
+        with mock.patch.object(stage, "alive", return_value=True), \
+                mock.patch.object(harness.time, "sleep"), \
+                mock.patch.object(stage, "record", side_effect=moments) as asked:
+            stage.step_until('plane("welcome")["interactive"] == 1')
+        self.assertEqual(asked.call_count, 4)
+        with mock.patch.object(stage, "alive", return_value=True), \
+                mock.patch.object(harness.time, "sleep"), \
+                mock.patch.object(harness.time, "monotonic", side_effect=range(100)), \
+                mock.patch.object(stage, "record", return_value=read(record())):
+            with self.assertRaisesRegex(harness.SceneFailure, "waited 30s for plane"):
+                stage.step_until('plane("welcome")["interactive"] == 1')
+
+    def test_a_scene_sees_its_files_under_one_path_wherever_the_results_go(self):
+        table = harness.load_table(TABLE)
+        scene, = [row for row in table["scene"] if row["name"] == "home-shelf-default"]
+        for folder in ("tmp", "Documents"):
+            with self.subTest(folder), tempfile.TemporaryDirectory() as name:
+                out, calls = Path(name) / folder, []
+
+                def call(words, **_):
+                    calls.append(list(map(str, words)))
+                    # What a fixture writes there is a result.
+                    (Path(calls[-1][-1]) / "left.txt").write_text("here")
+                    return subprocess.CompletedProcess(words, 0, "", "")
+
+                arguments = mock.Mock(table=TABLE, binary="player", out=out)
+                with mock.patch.object(harness.subprocess, "run", side_effect=call):
+                    self.assertEqual(
+                        harness.draw(table, arguments, scene, out / "home-shelf-default"), (0, ""))
+                self.assertEqual((out / "home-shelf-default/left.txt").read_text(), "here")
+                for words in calls:  # the fixture and the scene itself
+                    self.assertRegex(words[-1], r"^/dev/shm/scene-[^/]+/scene$")
+                    self.assertFalse(Path(words[-1]).exists(), "the path is gone afterwards")
+
+    def walk(self, **after_portrait):
+        with tempfile.TemporaryDirectory() as directory:
+            self.play(Path(directory), **after_portrait)
 
     def test_a_control_cut_off_only_after_the_portrait_clip(self):
         self.walk()

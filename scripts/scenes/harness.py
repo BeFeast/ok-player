@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 
@@ -94,7 +95,8 @@ class Record:
 def read_record(log, prefix):
     """The record with the newest sequence number, or None before the first one."""
     records, seq = {}, None
-    for line in log.splitlines():
+    # The last line may still be on its way.
+    for line in log[:log.rfind("\n") + 1].splitlines():
         if not line.startswith(prefix + " part="):
             continue
         fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
@@ -155,6 +157,14 @@ def evaluate(expression, record, remembered=None):
              "before": lambda name: remembered[name],
              "abs": abs, "min": min, "max": max, "len": len, "all": all, "any": any}
     return eval(expression, {"__builtins__": {}, **names})  # noqa: S307
+
+
+def holds_yet(expression, record):
+    """The expression while the application is still at it: what is not there yet is no answer."""
+    try:
+        return record is not None and evaluate(expression, record)
+    except (SceneFailure, KeyError):
+        return False
 
 
 def check_geometry(scene, record, remembered):
@@ -225,7 +235,10 @@ def magick(tool, *arguments, check=True):
 
 
 def image_size(path):
-    return tuple(map(int, magick("identify", "-format", "%w %h", path).stdout.split()))
+    size = magick("identify", "-format", "%w %h", path).stdout.split()
+    if len(size) != 2:
+        raise NotReady(f"{path.name} is not one image")
+    return tuple(map(int, size))
 
 
 def changed_pixels(baseline, actual, highlight, fuzz):
@@ -440,7 +453,7 @@ class Stage:
         rules = self.app["open"]
         log = self.log()
         loaded, fitted = (len(re.findall(rules[key], log)) for key in ("loaded", "fitted"))
-        path = (self.directory / media).resolve()
+        path = self.directory / media
         self.wait("the remote control", lambda: subprocess.run(
             ["gdbus", "introspect", "--session", *rules["object"]],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0)
@@ -481,7 +494,7 @@ class Stage:
         self.wait(f"the log to say {pattern}", lambda: re.search(pattern, self.log(), re.MULTILINE))
 
     def step_until(self, expression):
-        self.wait(expression, lambda: evaluate(expression, self.record()), 30)
+        self.wait(expression, lambda: holds_yet(expression, self.record()), 30)
 
     def step_sleep(self, seconds):
         """For what ends without a word, and only that."""
@@ -501,12 +514,15 @@ class Stage:
         for step in self.scene.get("steps", []):
             (name, value), = step.items()
             getattr(self, f"step_{name}")(value)
+        self.rest_pointer()
+        return self.settled()
+
+    def rest_pointer(self):
         # The pointer rests where the row says, or away from the window: a hover is a state.
         if "pointer" in self.scene:
             self.step_pointer(self.scene["pointer"])
         else:
             run("xdotool", "mousemove", 0, 0)
-        return self.settled()
 
     # The screenshot
 
@@ -545,13 +561,24 @@ class Stage:
 
 def play_scene(table, scene, binary, directory):
     """Runs inside the scene's own display and bus. Leaves actual.png and geometry.txt."""
-    stage = Stage(table, scene, binary, directory)
+    stage, problems = Stage(table, scene, binary, directory), []
+
+    def walk():
+        try:
+            record = stage.walk()
+        except SceneFailure:
+            # The scene stopped on its way. The window as it is then is what a reader needs.
+            if stage.record():
+                (directory / "geometry.txt").write_text(f"{stage.record()}\n")
+            if stage.alive():
+                stage.rest_pointer()
+            raise
+        (directory / "geometry.txt").write_text(f"{record}\n")
+        check_geometry(scene, record, stage.remembered)
+
     try:
         stage.start()
-        record = stage.walk()
-        (directory / "geometry.txt").write_text(f"{record}\n")
-        problems = []
-        for check in (lambda: check_geometry(scene, record, stage.remembered),
+        for check in (walk,
                       lambda: stage.capture(directory / "actual.png"),
                       lambda: check_log({**scene, "log_absent": [
                           *table["app"]["log_absent"], *scene.get("log_absent", [])]},
@@ -606,6 +633,15 @@ def draw(table, arguments, scene, directory):
     """Start a display and a bus for one scene. Returns (exit status, what went wrong)."""
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
+    # An application may show where a file is, so the scene sees its directory under a path
+    # that does not depend on where the results go.
+    with tempfile.TemporaryDirectory(prefix="scene-", dir=table["app"]["stage"]) as stage:
+        seen = Path(stage) / "scene"
+        seen.symlink_to(directory)
+        return draw_at(table, arguments, scene, seen)
+
+
+def draw_at(table, arguments, scene, directory):
     for name in scene.get("fixtures", []):
         for command in table["fixture"][name]["run"]:
             words = [word.replace("{scene}", str(directory)) for word in command]
@@ -620,7 +656,7 @@ def draw(table, arguments, scene, directory):
                str(ROOT / "scripts/run-linux-isolated-dbus-session.sh"),
                directory / "dbus-evidence.txt",
                sys.executable, "-B", __file__, "--table", arguments.table,
-               "--play", scene["name"], arguments.binary, arguments.out]
+               "--play", scene["name"], arguments.binary, directory]
     result = subprocess.run([str(word) for word in command], env=environment, text=True,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
@@ -656,8 +692,9 @@ def read_verdict(scene, directory):
         return "its verdict.json is not about this scene"
     if verdict.get("checks_passed") is not True or verdict.get("exit") != 0:
         return str(verdict.get("reason") or "its checks did not pass")
-    if verdict.get("screenshot_sha256") != digest(directory / "actual.png") \
-            or not verdict["screenshot_sha256"]:
+    if digest(directory / "actual.png") is None:
+        return "there is no screenshot of it"
+    if verdict.get("screenshot_sha256") != digest(directory / "actual.png"):
         return "actual.png is not the screenshot its checks passed for"
     return None
 
@@ -669,6 +706,10 @@ def judge(table, arguments, scene):
         refused = read_verdict(scene, directory)
     else:
         status, reason = draw(table, arguments, scene, directory)
+        if status == NOT_READY:
+            # Nothing is known about the scene yet. One scene again is cheaper than all of them.
+            print(f"NOT READY {scene['name']}, once more: {reason}", flush=True)
+            status, reason = draw(table, arguments, scene, directory)
         write_verdict(scene, directory, status, reason)
         if status == NOT_READY:
             return "not ready", reason
@@ -679,19 +720,26 @@ def judge(table, arguments, scene):
     if arguments.geometry_only:
         return ("failed", refused) if refused else ("passed", "geometry only")
     # A scene whose claims failed is compared too: the image diff shows a reader what broke.
-    if actual.exists():
+    if not actual.exists():
+        return "failed", "; ".join(problems) or "it left no screenshot"
+    try:
+        look = None
         same, toolkit = same_toolkit(table, directory)
         if not same:
             problems.append(f"drawn by {toolkit}, but the baselines are of "
                             f"{table['reference']['version']}: compare it in "
                             f"{table['reference']['where']}, or use --geometry-only")
-        elif look := compare_scene(scene, baseline_of(table, scene), actual, diff,
-                                   table["compare"]):
-            if not refused and (arguments.update or arguments.accept):
-                baseline_of(table, scene).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(actual, baseline_of(table, scene))
-                return "updated", look + (f"; look at {diff}" if diff.exists() else "")
-            problems.append(look + (f"; see {diff}" if diff.exists() else ""))
+        else:
+            look = compare_scene(scene, baseline_of(table, scene), actual, diff, table["compare"])
+    except NotReady as failure:
+        # One unreadable image is the problem of its scene, not of the rest.
+        problems.append(f"its images could not be compared: {failure}")
+    if look:
+        if not refused and (arguments.update or arguments.accept):
+            baseline_of(table, scene).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(actual, baseline_of(table, scene))
+            return "updated", look + (f"; look at {diff}" if diff.exists() else "")
+        problems.append(look + (f"; see {diff}" if diff.exists() else ""))
     return ("failed", "; ".join(problems)) if problems else ("passed", "")
 
 
@@ -712,9 +760,9 @@ def main():
     table = load_table(arguments.table)
     words = arguments.words
     if arguments.play:
-        name, binary, out = words
+        name, binary, directory = words
         scene = next(scene for scene in table["scene"] if scene["name"] == name)
-        directory = Path(out) / name
+        directory = Path(directory)
         try:
             play_scene(table, scene, binary, directory)
         except SceneFailure as failure:
