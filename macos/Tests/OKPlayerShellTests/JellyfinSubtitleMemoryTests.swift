@@ -237,6 +237,30 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         choose(1)
         arrive(russian)
         XCTAssertEqual(selected, 1)
+        // A row of a playlist has no key: its track may be the one chosen in the row before.
+        film = nil
+        open(embedded: ["eng"])
+        arrive(russian)
+        XCTAssertEqual(selected, 1)
+        open()
+        arrive(russian)
+        XCTAssertEqual(selected, 1, "with nothing on, the language of Settings is still used")
+    }
+
+    func testAForcedTrackDoesNotReplaceTheDialogueOfAnotherLanguage() async throws {
+        let forced = try await server(1, "rus"), deaf = try await server(2, "rus")
+        preferred = "ru,rus"
+        server = [.init(index: 1, language: "rus", forced: true)]
+        open(embedded: ["eng"])
+        arrive(forced)
+        XCTAssertEqual(selected, 1)
+        XCTAssertEqual(sent, [])
+        server.append(.init(index: 2, language: "rus", hearingImpaired: true))
+        open(embedded: ["eng"])
+        arrive(forced)
+        XCTAssertEqual(selected, 1)
+        arrive(deaf)
+        XCTAssertEqual(selected, 3, "the one for the hard of hearing has it")
     }
 
     func testTheFullTrackOfALanguageGoesBeforeTheOthersWhateverComesFirst() async throws {

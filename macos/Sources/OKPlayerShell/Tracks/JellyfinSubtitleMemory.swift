@@ -176,14 +176,17 @@ final class JellyfinSubtitleMemory {
         case nil:
             guard !languages.isEmpty else { return }
             if let selected = now.selected {
-                // The film's own track gives way only when it is known to be in another language.
+                // The film's own track gives way only when it is known to be in another language. In a
+                // row of a playlist or a folder it may be the viewer's, carried on from the row before.
                 let track = now.snapshot.tracks.first { $0.kind == .subtitle && $0.id == selected }
-                guard let own = Self.language(track), !languages.contains(own) else { languages = []; return }
+                guard now.film != nil, let own = Self.language(track), !languages.contains(own) else { languages = []; return }
             }
             // They arrive one by one, so the best is known before it is there. Without a list it is
             // the best of those that are there.
             let tracks = now.listing?.tracks ?? now.sidecars.map { JellyfinSubtitleTrack(index: $0.index, language: $0.language) }
-            let best = tracks.filter { languages.contains($0.language) && !now.failed.contains($0.index) }
+            // A forced one has no dialogue, so it does not replace a track that is on.
+            let last = now.selected == nil ? 2 : 1
+            let best = tracks.filter { languages.contains($0.language) && !now.failed.contains($0.index) && $0.rank <= last }
                 .min { ($0.rank, $0.index) < ($1.rank, $1.index) }
             if let best, let there = now.sidecars.first(where: { $0.index == best.index }) { select(there) }
         }
