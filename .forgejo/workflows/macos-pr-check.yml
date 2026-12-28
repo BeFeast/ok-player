@@ -49,14 +49,17 @@ permissions:
 jobs:
   bridge:
     name: Apple Silicon app (GitHub-hosted)
-    # PR and main builds can use a dedicated polling runner. Manual Beta
-    # publication still needs the standard image and its package manager.
-    runs-on: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) || 'ubuntu-latest' }}
+    # Every event (PR, push to main, and manual Beta dispatch) waits on the dedicated
+    # polling runner when configured, so Beta builds also get the 150-minute ceiling.
+    # Signed Beta publication runs in a separate job on the standard image.
+    runs-on: ${{ vars.MAC_CI_BRIDGE_RUNNER || 'ubuntu-latest' }}
     # The polling runner allows 160 minutes. There mac-ci-bridge.py waits up to 150, so
     # that a build GitHub refused a runner once and one without any helper both fit. On the
     # standard runner, which stops a job after 90 minutes, it waits up to 82. The rest is
-    # for checkout, artifact download, optional beta publish and Forgejo artifact upload.
+    # for checkout, artifact download and Forgejo artifact upload.
     timeout-minutes: 158
+    outputs:
+      relevant: ${{ steps.scope.outputs.relevant }}
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.beta_source || github.sha }}
       # Empty for a manual run, which builds without the path check.
@@ -96,10 +99,47 @@ jobs:
         if: steps.scope.outputs.relevant != 'true'
         run: echo "No macOS-relevant change; passing without a Mac build."
 
-      # Before the Mac build, so that a publisher that cannot work fails in seconds. The boto3
-      # of Ubuntu does not know IfNoneMatch, which keeps a published build from being replaced.
+      - name: Build, test and smoke on a GitHub-hosted Mac
+        if: steps.scope.outputs.relevant == 'true'
+        env:
+          MAC_CI_GITHUB_TOKEN: ${{ secrets.MAC_CI_GITHUB_TOKEN }}
+          # The same condition as runs-on: the polling runner or the standard one.
+          MAX_WAIT_MINUTES: ${{ vars.MAC_CI_BRIDGE_RUNNER && '150' || '82' }}
+          # Time the jobs may run, without the queue: the limit of the Mac that builds and
+          # verifies, or what fits under the ceiling of the standard runner.
+          ACTIVE_MINUTES: ${{ vars.MAC_CI_BRIDGE_RUNNER && '145' || '75' }}
+        run: |
+          ref="mac-ci/$BRANCH"
+          if [ "$EVENT_NAME" = pull_request ]; then ref="mac-ci/pr-$PR_NUMBER"; fi
+          python3 scripts/mac-ci-bridge.py run --sha "$HEAD_SHA" --ref "$ref" \
+            --timeout-minutes "$ACTIVE_MINUTES" --max-timeout-minutes "$MAX_WAIT_MINUTES" \
+            --download-dir mac-ci-artifact
+
+      - name: Publish the Mac build
+        if: always() && steps.scope.outputs.relevant == 'true'
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: macos-player-${{ env.HEAD_SHA }}
+          path: mac-ci-artifact/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  publisher-check:
+    name: Check Beta publisher
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.beta_source != ''
+    # Runs in parallel with the Mac build so a broken publisher fails in seconds without
+    # adding a dependency that would skip pull request checks.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # The boto3 of Ubuntu does not know IfNoneMatch, which keeps a published build from
+      # being replaced.
       - name: Prepare and check the Beta publisher
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.beta_source != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -109,24 +149,53 @@ jobs:
           "$RUNNER_TEMP/r2-publisher/bin/python" -m pip install --quiet --disable-pip-version-check boto3==1.45.0
           "$RUNNER_TEMP/r2-publisher/bin/python" scripts/check-r2-publisher.py
 
-      - name: Build, test and smoke on a GitHub-hosted Mac
-        if: steps.scope.outputs.relevant == 'true'
-        env:
-          MAC_CI_GITHUB_TOKEN: ${{ secrets.MAC_CI_GITHUB_TOKEN }}
-          # The same condition as runs-on: the polling runner or the standard one.
-          MAX_WAIT_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '150' || '82' }}
-          # Time the jobs may run, without the queue: the limit of the Mac that builds and
-          # verifies, or what fits under the ceiling of the standard runner.
-          ACTIVE_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '145' || '75' }}
+  publish-beta:
+    name: Publish signed macOS Beta
+    needs: [publisher-check, bridge]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.beta_source != '' && needs.bridge.outputs.relevant == 'true'
+    # Signing and R2 publication need the standard image and its package manager.
+    # Signing and R2 secrets exist only in this job, never in the bridge job.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: ok-player-macos-beta-publication
+      cancel-in-progress: false
+    env:
+      HEAD_SHA: ${{ inputs.beta_source }}
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select the exact main revision for Beta publication
+        shell: bash
         run: |
-          ref="mac-ci/$BRANCH"
-          if [ "$EVENT_NAME" = pull_request ]; then ref="mac-ci/pr-$PR_NUMBER"; fi
-          python3 scripts/mac-ci-bridge.py run --sha "$HEAD_SHA" --ref "$ref" \
-            --timeout-minutes "$ACTIVE_MINUTES" --max-timeout-minutes "$MAX_WAIT_MINUTES" \
-            --download-dir mac-ci-artifact
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git rev-list --first-parent HEAD | grep -Fx "$HEAD_SHA" >/dev/null
+
+      - name: Download the verified Mac build
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e
+        with:
+          name: macos-player-${{ env.HEAD_SHA }}
+          path: mac-ci-artifact
+
+      # The boto3 of Ubuntu does not know IfNoneMatch, which keeps a published build from
+      # being replaced.
+      - name: Prepare and check the Beta publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gnupg gpgv python3-venv
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/r2-publisher"
+          "$RUNNER_TEMP/r2-publisher/bin/python" -m pip install --quiet --disable-pip-version-check boto3==1.45.0
+          "$RUNNER_TEMP/r2-publisher/bin/python" scripts/check-r2-publisher.py
 
       - name: Publish the signed macOS Beta update
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.beta_source != ''
         shell: bash
         env:
           OKP_GPG_PRIVATE_KEY: ${{ secrets.OKP_GPG_PRIVATE_KEY }}
@@ -138,12 +207,3 @@ jobs:
           set -euo pipefail
           test -s mac-ci-artifact/ok-player-macos-arm64.zip
           "$RUNNER_TEMP/r2-publisher/bin/python" scripts/publish-macos-beta.py --artifact mac-ci-artifact --source "$HEAD_SHA"
-
-      - name: Publish the Mac build
-        if: always() && steps.scope.outputs.relevant == 'true'
-        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: macos-player-${{ env.HEAD_SHA }}
-          path: mac-ci-artifact/
-          if-no-files-found: ignore
-          retention-days: 3

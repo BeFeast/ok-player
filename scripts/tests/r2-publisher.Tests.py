@@ -63,16 +63,24 @@ class Workflows(unittest.TestCase):
                 self.assertTrue(lines)
                 self.assertEqual(set(lines), {INSTALL})
 
-    def test_macos_checks_the_publisher_before_the_mac_build(self):
-        steps = jobs("macos-pr-check.yml")["bridge"]["steps"]
-        check, build = only(steps, VERIFY), only(steps, "mac-ci-bridge.py run")
-        publish = only(steps, "scripts/publish-macos-beta.py")
-        self.assertLess(check, build)
-        self.assertLess(build, publish)
-        self.assert_prepares(steps[check])
-        self.assertEqual(steps[check]["if"], steps[publish]["if"])
+    def test_macos_checks_the_publisher_before_publishing(self):
+        workflow = jobs("macos-pr-check.yml")
+        check, bridge, publish = (workflow[name] for name in ("publisher-check", "bridge", "publish-beta"))
+        self.assertEqual(publish["needs"], ["publisher-check", "bridge"])
+        self.assertEqual(check["runs-on"], publish["runs-on"])
+        self.assertNotIn("continue-on-error", check)
+        self.assertIn(check["if"], publish["if"])
+        prepare = check["steps"][only(check["steps"], VERIFY)]
+        self.assert_prepares(prepare)
+        # The bridge job runs on the polling runner and carries no signing or publish steps.
+        only(bridge["steps"], "mac-ci-bridge.py run")
+        self.assertEqual([s for s in bridge["steps"] if "publish-macos-beta.py" in s.get("run", "")], [])
+        # A new job is a new container: publish-beta prepares the same publisher again.
+        again, upload = only(publish["steps"], VERIFY), only(publish["steps"], "scripts/publish-macos-beta.py")
+        self.assertLess(again, upload)
+        self.assertEqual(commands(publish["steps"][again]), commands(prepare))
         self.assertTrue(any(line.startswith(f"{PYTHON} scripts/publish-macos-beta.py ")
-                            for line in commands(steps[publish])))
+                            for line in commands(publish["steps"][upload])))
 
     def test_linux_checks_the_publisher_before_the_build_job(self):
         workflow = jobs("linux-appimage.yml")

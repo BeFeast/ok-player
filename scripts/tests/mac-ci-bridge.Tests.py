@@ -2,6 +2,7 @@
 """The Forgejo-to-GitHub macOS bridge reports green only for a passed, verified build."""
 import hashlib
 import http.client
+import calendar
 import http.server
 import importlib.util
 import io
@@ -1216,6 +1217,121 @@ class KilledBridgeTests(unittest.TestCase):
         args = mock.Mock(github_repo="o/r", github_api="unused", sha=SHA)
         with mock.patch.object(bridge.GitHub, "_json", side_effect=AssertionError("asked GitHub")):
             self.assertEqual(bridge.release(args, told, sleep=clock.sleep), 0)
+
+    def test_the_guard_pins_its_own_run_id_and_ignores_a_later_run_for_the_same_sha(self):
+        args = mock.Mock(github_repo="o/r", github_api="unused", sha=SHA)
+        told = [json.dumps({"ref": REF, "known": [50]})]
+        cancelled = []
+        polls = {"runs": 0, "run": 0}
+
+        def fake_runs(self, ref, sha):
+            polls["runs"] += 1
+            if polls["runs"] == 1:
+                return [
+                    {"id": 50, "status": "completed", "created_at": "2026-12-28T11:50:00Z"},
+                    {"id": 100, "status": "queued", "created_at": "2026-12-28T11:57:00Z"},
+                ]
+            # If release re-listed by SHA on poll 2, it would see newer run 200 and cancel it.
+            return [
+                {"id": 50, "status": "completed", "created_at": "2026-12-28T11:50:00Z"},
+                {"id": 100, "status": "completed", "created_at": "2026-12-28T11:57:00Z"},
+                {"id": 200, "status": "in_progress", "created_at": "2026-12-28T11:57:32Z"},
+            ]
+
+        def fake_run(self, run_id):
+            if run_id != 100:
+                raise AssertionError(f"unexpected run_id {run_id}")
+            polls["run"] += 1
+            return {"id": 100, "status": "completed"}
+
+        died_at = calendar.timegm(time.strptime("2026-12-28T11:57:06Z", "%Y-%m-%dT%H:%M:%SZ"))
+        with mock.patch.object(bridge.GitHub, "runs", fake_runs), \
+                mock.patch.object(bridge.GitHub, "run", fake_run), \
+                mock.patch.object(bridge.GitHub, "cancel", lambda _self, run_id: cancelled.append(run_id)):
+            self.assertEqual(bridge.release(args, told, sleep=lambda _s: None, utcnow=lambda: died_at), 0)
+        self.assertEqual(cancelled, [100])
+        self.assertEqual(polls["runs"], 1)
+        self.assertEqual(polls["run"], 2)
+
+    def test_the_guard_ignores_a_newer_bridges_run_when_killed_before_its_own_push(self):
+        args = mock.Mock(github_repo="o/r", github_api="unused", sha=SHA)
+        told = [json.dumps({"ref": REF, "known": [50]})]
+        cancelled = []
+
+        def fake_runs(self, ref, sha):
+            # Only a later bridge's run exists, created 30s after this bridge died.
+            return [
+                {"id": 50, "status": "completed", "created_at": "2026-12-28T11:50:00Z"},
+                {"id": 200, "status": "in_progress", "created_at": "2026-12-28T11:57:36Z"},
+            ]
+
+        died_at = calendar.timegm(time.strptime("2026-12-28T11:57:06Z", "%Y-%m-%dT%H:%M:%SZ"))
+        with mock.patch.object(bridge.GitHub, "runs", fake_runs), \
+                mock.patch.object(bridge.GitHub, "cancel", lambda _self, run_id: cancelled.append(run_id)):
+            self.assertEqual(bridge.release(args, told, sleep=lambda _s: None, utcnow=lambda: died_at), 1)
+        self.assertEqual(cancelled, [])
+
+    def test_the_guard_picks_the_earliest_unknown_run_when_a_newer_run_already_exists(self):
+        args = mock.Mock(github_repo="o/r", github_api="unused", sha=SHA)
+        told = [json.dumps({"ref": REF, "known": [50]})]
+        cancelled = []
+
+        def fake_runs(self, ref, sha):
+            # Run 100 (this bridge's run) is already completed; run 200 belongs to a newer bridge.
+            return [
+                {"id": 50, "status": "completed", "created_at": "2026-12-28T11:50:00Z"},
+                {"id": 100, "status": "completed", "created_at": "2026-12-28T11:57:00Z"},
+                {"id": 200, "status": "in_progress", "created_at": "2026-12-28T11:57:10Z"},
+            ]
+
+        def fake_run(self, run_id):
+            if run_id != 100:
+                raise AssertionError(f"touched another bridge's run {run_id}")
+            return {"id": 100, "status": "completed"}
+
+        died_at = calendar.timegm(time.strptime("2026-12-28T11:57:06Z", "%Y-%m-%dT%H:%M:%SZ"))
+        with mock.patch.object(bridge.GitHub, "runs", fake_runs), \
+                mock.patch.object(bridge.GitHub, "run", fake_run), \
+                mock.patch.object(bridge.GitHub, "cancel", lambda _self, run_id: cancelled.append(run_id)):
+            self.assertEqual(bridge.release(args, told, sleep=lambda _s: None, utcnow=lambda: died_at), 0)
+        self.assertEqual(cancelled, [])
+
+    def test_macos_pr_check_splits_bridge_polling_from_signed_beta_publication(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        workflow = yaml.safe_load((ROOT / ".forgejo/workflows/macos-pr-check.yml").read_text())
+        bridge_job = workflow["jobs"]["bridge"]
+        check_job = workflow["jobs"]["publisher-check"]
+        publish_job = workflow["jobs"]["publish-beta"]
+
+        # Bridge uses the polling runner on workflow_dispatch too (no exclusion of workflow_dispatch).
+        self.assertIn("vars.MAC_CI_BRIDGE_RUNNER", bridge_job["runs-on"])
+        self.assertNotIn("workflow_dispatch", bridge_job["runs-on"])
+        for job_name, job_obj in (("bridge", bridge_job), ("publisher-check", check_job)):
+            text = str(job_obj)
+            for secret in ("OKP_GPG_PRIVATE_KEY", "OKP_GPG_PASSPHRASE",
+                           "R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+                self.assertNotIn(secret, text, f"{job_name} job must not receive {secret}")
+        for secret in ("OKP_GPG_PRIVATE_KEY", "OKP_GPG_PASSPHRASE",
+                       "R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+            self.assertIn(secret, str(publish_job), f"publish-beta job must receive {secret}")
+
+        # Publish job runs only on workflow_dispatch of main with beta_source, on ubuntu-latest,
+        # after both publisher-check and bridge succeed.
+        self.assertEqual(publish_job["needs"], ["publisher-check", "bridge"])
+        self.assertEqual(publish_job["runs-on"], "ubuntu-latest")
+        self.assertEqual(check_job["runs-on"], "ubuntu-latest")
+        self.assertIn("workflow_dispatch", publish_job["if"])
+        self.assertIn("refs/heads/main", publish_job["if"])
+        self.assertIn("inputs.beta_source != ''", publish_job["if"])
+        self.assertIn("needs.bridge.outputs.relevant == 'true'", publish_job["if"])
+
+        # Uploaded and downloaded artifact names match.
+        upload = next(s for s in bridge_job["steps"] if "upload-artifact@" in s.get("uses", ""))
+        download = next(s for s in publish_job["steps"] if "download-artifact@" in s.get("uses", ""))
+        self.assertEqual(upload["with"]["name"], download["with"]["name"])
 
 
 class DeadlineAndProgressTests(unittest.TestCase):

@@ -34,6 +34,7 @@ had no runner, the bridge first has GitHub run the failed jobs again, which keep
 jobs that passed. A missing token is a failure too: nothing was built.
 """
 import argparse
+import calendar
 import hashlib
 import http.client
 import importlib.util
@@ -618,20 +619,46 @@ class Guard:
             pass  # Without its guard the bridge still works, and still cleans up itself.
 
 
-def release(args, lines=sys.stdin, sleep=time.sleep):
+GUARD_CLOCK_SKEW_SECONDS = 15
+
+
+def _created_within_guard_window(run, died_at):
+    created = run.get("created_at")
+    if not created:
+        return True
+    try:
+        ts = calendar.timegm(time.strptime(created, "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return True
+    return ts <= died_at + GUARD_CLOCK_SKEW_SECONDS
+
+
+def release(args, lines=sys.stdin, sleep=time.sleep, utcnow=time.time):
     """The guard's side: wait for the bridge to end, then cancel the run it left behind."""
     facts = {}
     for line in lines:
         facts.update(json.loads(line))
+    died_at = utcnow()
     if facts.get("done") or "ref" not in facts:
         return 0
     github = GitHub(args.github_repo, os.environ.get("MAC_CI_GITHUB_TOKEN", ""), args.github_api)
+    target_id = facts.get("run_id")
     ended = 0
     for _ in range(12):
         try:
-            # The run may not be listed yet when the bridge is killed right after its push.
-            runs = [github.run(facts["run_id"])] if "run_id" in facts else [
-                run for run in github.runs(facts["ref"], args.sha) if run["id"] not in facts["known"]]
+            # Pin to this bridge's single run id so a later bridge run for the same SHA is
+            # not cancelled while this guard waits for its own run to finish cancelling.
+            if target_id is not None:
+                runs = [github.run(target_id)]
+            else:
+                unknown = [run for run in github.runs(facts["ref"], args.sha)
+                           if run["id"] not in facts["known"]
+                           and _created_within_guard_window(run, died_at)]
+                if unknown:
+                    target_id = min(unknown, key=lambda run: run["id"])["id"]
+                    runs = [run for run in unknown if run["id"] == target_id]
+                else:
+                    runs = []
             going = [run for run in runs if run.get("status") != "completed"]
             # A rerun that the bridge had just asked for starts a moment after it was asked.
             ended = ended + 1 if runs and not going else 0

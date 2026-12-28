@@ -263,7 +263,7 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   mirror. The base is the commit of Forgejo's `main` it stands on; the build tells a commit
   of `main` from a test build by it.
   That push starts `.github/workflows/macos-player-preview.yml`; no GitHub pull request
-  is opened. The bridge waits up to 150 minutes (82 when started by hand), prints the
+  is opened. The bridge waits up to 150 minutes when `MAC_CI_BRIDGE_RUNNER` is set (82 on the standard runner), prints the
   run link, fails unless the run's build job and aggregate job passed and its
   `ok-player-macos-arm64.zip` matches `SHA256SUMS.txt`, prints the failing job's log tail when it did not, and deletes the
   branch. Before it looks for the ZIP, the check summary names the cause of a failed
