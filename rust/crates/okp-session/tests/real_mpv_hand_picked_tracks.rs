@@ -118,6 +118,16 @@ impl Season {
         }
     }
 
+    /// Whether a shell is told that the subtitles are those of an earlier episode.
+    fn carried(&self) -> bool {
+        match self.session.query(&Query::SceneSelection {}) {
+            QueryResult::SceneSelection {
+                subtitle_carried, ..
+            } => subtitle_carried,
+            other => panic!("not a scene selection: {other:?}"),
+        }
+    }
+
     fn pick(&self, kind: TrackKind, id: Option<i64>) {
         self.dispatch(Command::SelectTrack { kind, id });
     }
@@ -200,8 +210,10 @@ fn tracks_picked_by_hand_go_on_and_the_delay_does_not() {
     season.pick_second(Some(second));
     season.dispatch(Command::SetSubtitleDelay { seconds: 0.5 });
     season.has(all, "episode 1");
+    assert!(!season.carried(), "it was picked here");
     season.next(&two);
     season.has(all, "episode 2");
+    assert!(season.carried());
     assert_eq!(season.session.snapshot().subtitle_delay, 0.0);
 
     // Off is a choice too.
@@ -211,12 +223,14 @@ fn tracks_picked_by_hand_go_on_and_the_delay_does_not() {
     season.has((None, None, None), "episode 2, all off");
     season.next(&three);
     season.has((None, None, None), "episode 3");
+    assert!(season.carried(), "Off as well");
 
     // Episode 2 has them as its own when it is opened by itself, and a film has nothing of them.
     season.queue(&[&two]);
     season.has((None, None, None), "episode 2 again");
     season.queue(&[&season.episode("film")]);
     assert_eq!(season.selected(), own, "a film opened by itself");
+    assert!(!season.carried());
 }
 
 #[test]
@@ -249,6 +263,103 @@ fn an_entry_that_history_knows_has_its_own_tracks_and_leaves_them_to_nobody() {
     season.has((Some(2), None, None), "its own");
     season.next(&three);
     season.has(picked, "what was picked in episode 1");
+}
+
+/// The memory of a shell keeps to the same rule as History.
+#[test]
+fn what_a_shell_restores_in_an_entry_goes_no_further_and_leaves_the_wish() {
+    let _engine = engine_lock();
+    let season = Season::new();
+    let own = season.own();
+    let first = other_subtitle(own);
+    let restore = |id: Option<i64>, path: Option<&Path>| {
+        season.dispatch(Command::Subtitles {
+            action: SubtitleAction::Restore {
+                id,
+                path: path.map(|path| path.to_string_lossy().into_owned()),
+                remembered: true,
+            },
+        });
+    };
+    let [one, two, three] = ["one", "two", "three"].map(|name| season.episode(name));
+    season.queue(&[&one, &two, &three]);
+    season.next(&two);
+    restore(None, None);
+    season.has((own.0, None, None), "Off is remembered for episode 2");
+    season.next(&three);
+    assert_eq!(season.selected(), own, "nothing was picked");
+    assert!(!season.carried());
+
+    let [one, two, three, four] = ["a", "b", "c", "d"].map(|name| season.episode(name));
+    season.queue(&[&one, &two, &three, &four]);
+    season.pick(TrackKind::Subtitle, None);
+    season.has((own.0, None, None), "episode 1, off by hand");
+    season.next(&two);
+    restore(Some(first), None);
+    season.has((own.0, Some(first), None), "episode 2 has its own");
+    season.next(&three);
+    season.has((own.0, None, None), "off, as in episode 1");
+    let missing = season.root.path().join("missing.srt");
+    fs::write(&missing, CUE).unwrap();
+    let by_path = |path: &Path| {
+        season.session.dispatch(&Command::Subtitles {
+            action: SubtitleAction::Restore {
+                id: None,
+                path: Some(path.to_string_lossy().into_owned()),
+                remembered: true,
+            },
+        })
+    };
+    assert_eq!(by_path(&missing), DispatchResult::NoOp {});
+    assert_eq!(season.view().subtitles.len(), 3, "Off and two tracks");
+    let german = three.with_extension("de.srt");
+    assert!(matches!(by_path(&german), DispatchResult::Accepted { .. }));
+    season.has((own.0, Some(1), None), "by its file in episode 3");
+    assert_eq!(season.view().subtitles.len(), 3, "it is not there twice");
+    season.next(&four);
+    season.has((own.0, None, None), "still off");
+    assert!(season.carried());
+}
+
+#[test]
+fn what_a_shell_remembers_for_the_first_entry_is_the_wish_unless_the_viewer_picked() {
+    let _engine = engine_lock();
+    let season = Season::new();
+    let own = season.own();
+    let first = other_subtitle(own);
+    let restore = |id: Option<i64>, remembered: bool| {
+        season.dispatch(Command::Subtitles {
+            action: SubtitleAction::Restore {
+                id,
+                path: None,
+                remembered,
+            },
+        });
+        season.has((own.0, id, None), "restored");
+    };
+    // `picked` by hand before it, and what the second episode has.
+    for (n, id, remembered, picked, then) in [
+        (0, None, true, false, None),
+        (1, Some(first), true, false, Some(first)),
+        (2, Some(first), false, false, own.1),
+        (3, Some(first), true, true, None),
+    ] {
+        let [one, two, three] =
+            ["one", "two", "three"].map(|name| season.episode(&format!("{name} {n}")));
+        season.queue(&[&one, &two, &three]);
+        if picked {
+            season.pick(TrackKind::Subtitle, None);
+            season.has((own.0, None, None), "off by hand");
+        }
+        restore(id, remembered);
+        season.next(&two);
+        season.has((own.0, then, None), &format!("episode 2 of queue {n}"));
+        assert_eq!(season.carried(), remembered);
+        // Further on it is that episode's own.
+        restore(own.1, true);
+        season.next(&three);
+        season.has((own.0, then, None), &format!("episode 3 of queue {n}"));
+    }
 }
 
 #[test]

@@ -13,6 +13,8 @@ struct SubtitleServicesReply: Decodable, Sendable {
     var error, title, path: String?
     var results: [Release]?
     var notice, srt, language: String?
+    /// The name of the viewer's own file, of which `srt` is a copy.
+    var name: String?
     var ready: Bool?
     var rows: [Row]?
     var count: Int?

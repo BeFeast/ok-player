@@ -242,6 +242,7 @@ mod tests {
             start_seconds: start,
             end_seconds: end,
             text: text.to_string(),
+            lines: text.to_string(),
         }
     }
 

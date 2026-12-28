@@ -1015,7 +1015,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         if subtitleSnapshotChanged {
-            if case .sceneSelection(let path?, let trackId?, let generation)? = client.query(.sceneSelection) {
+            if case .sceneSelection(let path?, let trackId?, let generation, _)? = client.query(.sceneSelection) {
                 sceneSelection = SceneSelection(path: path, trackId: trackId, sourceGeneration: generation)
             } else {
                 sceneSelection = nil

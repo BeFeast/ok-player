@@ -8,7 +8,7 @@
 //!
 //! A queue that begins with a file History knows goes on where the viewer stopped, so what the
 //! file has there is the wish too. An entry further on that History knows keeps its tracks to
-//! itself.
+//! itself. Both hold for the choice that a shell remembers for a file History does not know.
 //!
 //! What was picked in a private session goes no further than the queue of that session.
 
@@ -146,10 +146,13 @@ pub enum Opens {
     Again,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct HandPickedTracks {
     /// A file of this queue has loaded.
     begun: bool,
+    /// The open file is the first of this queue, History does not know it, and the viewer has not
+    /// picked a subtitle in it.
+    first: bool,
     /// The tracks that the open file had when it loaded, before anything was added to it.
     open: Option<Vec<Track>>,
     /// Those of the file the picks were made in.
@@ -170,6 +173,7 @@ impl HandPickedTracks {
             };
         } else if opens == Opens::InQueue {
             self.open = None;
+            self.first = false;
         }
     }
 
@@ -193,6 +197,7 @@ impl HandPickedTracks {
             return PickedTracks::default();
         }
         let begins = !std::mem::replace(&mut self.begun, true);
+        self.first = begins && known.is_none();
         let gets = match known {
             Some(own) => {
                 if begins {
@@ -208,6 +213,13 @@ impl HandPickedTracks {
         };
         self.open = Some(open);
         gets
+    }
+
+    /// A shell gave the file the subtitle that it remembers for it, or turned it off.
+    pub fn remembered(&mut self, id: Option<i64>, private: bool) {
+        if self.first {
+            self.picked(TrackSlot::Subtitle, id, private);
+        }
     }
 
     /// The viewer added a file of subtitles, which is selected with that. No other file has it.
@@ -249,6 +261,7 @@ impl HandPickedTracks {
         match slot {
             TrackSlot::Audio => self.picks.audio = pick,
             TrackSlot::Subtitle => {
+                self.first = false;
                 self.picks.subtitle = pick;
                 // One track is not both.
                 if pick.is_some_and(|id| id.is_some()) && self.picks.secondary_subtitle == pick {

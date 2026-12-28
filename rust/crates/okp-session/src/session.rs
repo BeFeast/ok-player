@@ -191,6 +191,8 @@ struct State {
     tracks: TrackState,
     /// What the viewer picked by hand goes on along the queue.
     hand_picked: HandPickedTracks,
+    /// The generation of the source that was given a subtitle, or Off, of those.
+    subtitle_carried: Option<u64>,
     /// Selected external track, latest search hits and one-step sync undo.
     cue_sync: Option<subtitles::CueSync>,
     text_direction: TextDirection,
@@ -945,6 +947,7 @@ impl Session {
                 status: StatusState::default(),
                 tracks: initial_tracks,
                 hand_picked: HandPickedTracks::default(),
+                subtitle_carried: None,
                 cue_sync: None,
                 text_direction: TextDirection::new(Arc::new(move || direction_signal.notify())),
                 dialogue: dialogue::Dialogue::default(),
@@ -1899,6 +1902,7 @@ impl Session {
                         .and_then(|_| subtitles::primary_track_id(&state.tracks, snapshot)),
                     path,
                     source_generation: state.source_generation,
+                    subtitle_carried: state.subtitle_carried == Some(state.source_generation),
                 }
             }),
             Query::SubtitleSearch { query, limit } => {
@@ -2515,6 +2519,37 @@ impl Session {
                         result: SubtitleActionResult::Failed { message },
                     },
                 }
+            }
+            SubtitleAction::Restore {
+                id,
+                path,
+                remembered,
+            } => {
+                let mut state = lock(&self.shared.state);
+                state.refresh(engine, Instant::now());
+                let id = match path {
+                    // Added again while it still loads, it would be there twice.
+                    Some(path) => match state.tracks.subtitle_from(path) {
+                        Some(id) => Some(id),
+                        None => return DispatchResult::NoOp {},
+                    },
+                    None => *id,
+                };
+                let command = Command::SelectTrack {
+                    kind: TrackKind::Subtitle,
+                    id,
+                };
+                let mut picked = state.hand_picked.clone();
+                let result = state.dispatch_player(engine, &command);
+                if *remembered
+                    && path.is_none()
+                    && matches!(result, DispatchResult::Accepted { .. })
+                {
+                    let private = state.history.is_private() || state.playlist.is_guest();
+                    picked.remembered(id, private);
+                }
+                state.hand_picked = picked;
+                result
             }
             SubtitleAction::ReplayDialogue {}
             | SubtitleAction::SecondaryOnPause { .. }
@@ -9317,7 +9352,10 @@ impl State {
                     self.explicit_audio_off = id.is_none();
                     TrackSlot::Audio
                 }
-                TrackKind::Subtitle => TrackSlot::Subtitle,
+                TrackKind::Subtitle => {
+                    self.subtitle_carried = Some(self.source_generation);
+                    TrackSlot::Subtitle
+                }
             };
             let choice = PickedTracks::only(slot, id).into();
             self.history.record_choice(choice, now);

@@ -38,6 +38,11 @@ final class JellyfinSubtitlePreloaderTests: XCTestCase {
         XCTAssertTrue(paths.allSatisfy { FileManager.default.fileExists(atPath: $0) })
         files.clearUnlessPlaying(nil)
         XCTAssertFalse(paths.contains { FileManager.default.fileExists(atPath: $0) })
+        // A row that opens again at the same address has none of them.
+        loader.start(source, generation: 13, files: files) { commands.append($0); return true }
+        await loader.pending?.value
+        XCTAssertEqual(requests, [-1, 1, 2, 3, -1, 1, 2, 3])
+        XCTAssertEqual(commands.count, 4)
     }
 
     @MainActor
