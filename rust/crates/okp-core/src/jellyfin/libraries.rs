@@ -582,7 +582,7 @@ impl Libraries {
                 if music {
                     "Overview,Genres,Tags,CustomRating,ParentId"
                 } else {
-                    "Overview,Genres,MediaSourceCount,Tags,CustomRating,ParentId,ProviderIds"
+                    "Overview,Genres,MediaSourceCount,RecursiveItemCount,Tags,CustomRating,ParentId,ProviderIds"
                 },
             ),
         ];
@@ -694,6 +694,11 @@ impl Libraries {
                     && id(row).is_some_and(|child| child != parent && child != root)
             }),
         )?;
+        // Only a film library is sure to hold nothing but videos.
+        let videos_only = visibility
+            .roots()
+            .iter()
+            .any(|row| id(row) == Some(root) && row["CollectionType"] == "movies");
         let mut entries = Vec::new();
         let mut catalogue_rows = Vec::new();
         let mut page_identities = HashMap::new();
@@ -721,6 +726,15 @@ impl Libraries {
             };
             if is_folder {
                 super::posters::project_artwork(row, &mut node);
+                // The server counts titles the content policy hides, so a
+                // filtered account gets no number at all.
+                if row["Type"] == "Folder"
+                    && !visibility.restricted()
+                    && let Some(count) = row["RecursiveItemCount"].as_u64()
+                {
+                    node["itemCount"] = count.into();
+                    node["videosOnly"] = videos_only.into();
+                }
                 if !music && node["artwork"] == true {
                     catalogue_rows.push(node.clone());
                 }
