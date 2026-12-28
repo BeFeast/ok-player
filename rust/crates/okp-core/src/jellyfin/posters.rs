@@ -83,6 +83,22 @@ pub(super) fn project_artwork(row: &Value, node: &mut Value) {
     node["artwork"] = true.into();
 }
 
+/// The cover of the show an episode belongs to. The episode's own picture is
+/// a still from it, which does not name the show on a mixed shelf.
+pub(super) fn series_poster(row: &Value, visibility: &super::Visibility) -> Option<Value> {
+    if row["Type"] != "Episode" {
+        return None;
+    }
+    let series = uuid::Uuid::parse_str(field(row, "SeriesId").ok()?).ok()?;
+    let tag = field(row, "SeriesPrimaryImageTag").ok()?;
+    visibility.not_denied(series).then(|| {
+        serde_json::json!({
+            "id": series.simple().to_string(),
+            "artworkTag": crate::sha256sums::sha256_hex(tag.as_bytes()),
+        })
+    })
+}
+
 /// Resolve only advertised images for an authorized video. A failed
 /// thumbnail is optional, but losing the session always stops the lookup.
 pub(super) fn video_thumbnail(
@@ -117,7 +133,9 @@ pub(super) fn get(
     catalogue: &Catalogue,
     cache: Option<&Cache>,
 ) -> Result<String, Failure> {
-    let row = catalogue.artwork_row(id);
+    let row = catalogue
+        .artwork_row(id)
+        .or_else(|| catalogue.series_poster(id));
     // Personal photos are not poster cache entries. Keep these in memory.
     let path = cache
         .filter(|_| !row.is_some_and(|r| r["kind"] == "Photo"))
