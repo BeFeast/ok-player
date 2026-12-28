@@ -112,6 +112,15 @@ pub(crate) fn update_up_next_panel(
         }
     };
 
+    apply_side_panel_snapshot(controls, state, chrome, snapshot);
+}
+
+fn apply_side_panel_snapshot(
+    controls: &Controls,
+    state: &Rc<RefCell<PlayerState>>,
+    chrome: &ChromeVisibility,
+    snapshot: SidePanelSnapshot,
+) {
     {
         let mut state = state.borrow_mut();
         if state.chapters_snapshot != snapshot.chapters {
@@ -1367,6 +1376,8 @@ pub(crate) fn open_side_panel_preview(
 ) {
     controls.side_panel_preview_frozen.set(true);
 
+    // Like a tab click, the startup choice survives late chapter or duration data.
+    controls.side_panel_manual_mode.set(true);
     controls.side_panel_mode.set(mode);
     set_side_panel_user_visible(
         &controls.up_next_revealer,
@@ -1412,6 +1423,56 @@ pub(crate) fn open_side_panel_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn startup_up_next_survives_late_duration() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder()
+                .application(&crate::tests::test_application())
+                .build();
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let chrome = Rc::new(ChromeVisibility::new());
+            let controls = build_controls(
+                &window,
+                Rc::new(RefCell::new(None)),
+                Rc::clone(&state),
+                Rc::new(Cell::new(false)),
+                Rc::new(Cell::new(false)),
+                Rc::new(StatusToast::new()),
+                Rc::clone(&chrome),
+            );
+            for late in [false, true] {
+                open_side_panel_preview(
+                    &controls,
+                    &state,
+                    &chrome,
+                    SidePanelMode::UpNext,
+                    side_panel_preview_sample(),
+                );
+                state.borrow_mut().current_file = Some("landscape.mkv".into());
+                if late {
+                    // The path is known before mpv reports the duration.
+                    update_up_next_panel(&controls, &state, &chrome);
+                }
+                let mut live = SidePanelSnapshot {
+                    has_media: true,
+                    current_file: state.borrow().current_file.clone(),
+                    duration: Some(600.0),
+                    ..Default::default()
+                };
+                live.chapters_view = sample_chapters_view(&live, None, &[], Default::default());
+                assert!(!live.chapters_view.markers.is_empty());
+                apply_side_panel_snapshot(&controls, &state, &chrome, live);
+                assert_eq!(
+                    controls.side_panel_stack.visible_child_name().as_deref(),
+                    Some(SIDE_PANEL_PAGE_UP_NEXT),
+                    "late duration: {late}"
+                );
+            }
+            window.close();
+        });
+    }
 
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
