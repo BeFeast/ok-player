@@ -32,16 +32,19 @@ import tempfile
 import time
 
 TASKS = ("clippy", "tests")
-WAIT_MINUTES = 20
-# A slow machine needed more than 30 minutes for tests that take 10 elsewhere.
-RUN_MINUTES = 50
-# Less than both together: some runners stop a job at 60 minutes, whatever it allows itself,
-# and the job needs a minute before and after this. Then the answer is ours, with its reason.
-DEADLINE_SECONDS = 55 * 60
+WAIT_MINUTES = 15
+# A normal workspace run takes 12-14 minutes; 28 minutes gives a slow machine 2x headroom
+# while staying inside DEADLINE_SECONDS so the queue stops a prompt task before we do.
+RUN_MINUTES = 28
+# Same-repository pull requests on the light runner have a 40-minute job timeout, and the
+# job spends a few minutes on checkout, gates, client setup and post-queue steps. Ending at
+# 32 minutes lets this client withdraw both tasks and print INFRASTRUCTURE before the
+# runner cuts the job off.
+DEADLINE_SECONDS = 32 * 60
 NO_MACHINE_SECONDS = 5 * 60
-# A task can lose its place and wait again. Later than this the container, which needs some
-# 25 minutes, would not end inside the same 60.
-LAST_CHANCE_SECONDS = 25 * 60
+# A task can lose its place and wait again. Only fail fast for a retry while enough time
+# remains inside DEADLINE_SECONDS for a normal 12-14 minute run to finish.
+LAST_CHANCE_SECONDS = 15 * 60
 GRACE = 15
 INFRASTRUCTURE = 75
 NO_MACHINE = 3

@@ -8,8 +8,10 @@ check: repository gates, formatting, Clippy and the workspace tests. "Linux smok
 the packaging policy tests, the virtual display smokes and the longest playback test on
 `main`, and on pull requests that touch what they cover. The repository variable
 `RUST_CHECK_RUNNER` names the runner label of the required job for same-repository pull
-requests; without it, and for pushes to `main` or pull requests from forks, the job runs on
-`ubuntu-latest`. The job always stays in its
+requests (40-minute job timeout, with a 32-minute build-queue client deadline so the client
+withdraws tasks and reports `INFRASTRUCTURE` before the runner cuts the job off); without it,
+and for pushes to `main` or pull requests from forks, the job runs on `ubuntu-latest` with
+a 90-minute timeout. The job always stays in its
 container, but Clippy and the tests of a same-repository pull request go to the build queue,
 which runs them side by side. That needs four repository secrets: `OKP_QUEUE_KEY`,
 `OKP_QUEUE_KNOWN_HOSTS`, `OKP_QUEUE_HOST` and `OKP_QUEUE_USER`. Only the step "Build queue
