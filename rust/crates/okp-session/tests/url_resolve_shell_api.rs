@@ -4,6 +4,7 @@
 //! stands in for the real tool.
 #![cfg(unix)]
 
+use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,18 @@ fn resolver(mode: UrlResolverMode, executable: Option<&Path>) -> SessionUrlResol
     resolver
 }
 
+thread_local! {
+    /// The longest time that a pause of this test took beyond its own length.
+    static OVERSLEPT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+fn pause(length: Duration) {
+    let start = Instant::now();
+    std::thread::sleep(length);
+    let over = start.elapsed().saturating_sub(length);
+    OVERSLEPT.set(OVERSLEPT.get().max(over));
+}
+
 /// Poll like the shell's tick until the resolution finished.
 fn settle(resolver: &mut SessionUrlResolver) -> Option<ResolveCompletion> {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -47,7 +60,7 @@ fn settle(resolver: &mut SessionUrlResolver) -> Option<ResolveCompletion> {
         if Instant::now() > deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        pause(Duration::from_millis(10));
     }
 }
 
@@ -142,7 +155,7 @@ fn next_probe(listener: &TcpListener) -> (String, TcpStream) {
             Ok((socket, _)) => break socket,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(Instant::now() < deadline, "missing loopback probe");
-                std::thread::sleep(Duration::from_millis(5));
+                pause(Duration::from_millis(5));
             }
             Err(error) => panic!("accept probe: {error}"),
         }
@@ -190,8 +203,10 @@ esac"#
     )
 }
 
-/// Whether the recovery completes before the peer of the refused track is answered.
-fn recovers_before_the_peer(refused: &str, status: u16) -> bool {
+/// Whether the recovery completes before the peer of the refused track is answered, and whether
+/// this test was held up meanwhile.
+fn recovers_before_the_peer(refused: &str, status: u16) -> (bool, bool) {
+    OVERSLEPT.set(Duration::ZERO);
     let dir = unique_temp_dir("okp-probe-recovery");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -204,6 +219,7 @@ fn recovers_before_the_peer(refused: &str, status: u16) -> bool {
     let [(path, rejected), (_, peer)] = pair;
     assert_eq!(path, refused);
     let (release, gate) = std::sync::mpsc::channel();
+    let holding = Instant::now();
     let held = std::thread::spawn(move || {
         // Break a deadlock on the old resolver. A probe gives up after 3 seconds, and past that a
         // resolver that waits for the peer would recover before its answer as well.
@@ -213,6 +229,8 @@ fn recovers_before_the_peer(refused: &str, status: u16) -> bool {
     });
     let start = Instant::now();
     answer(rejected, status);
+    let late = Duration::from_millis(200);
+    let answered_late = holding.elapsed() > late;
     let (path, recovered) = next_probe(&listener);
     assert_eq!(path, "/recovered");
     answer(recovered, 206);
@@ -220,26 +238,37 @@ fn recovers_before_the_peer(refused: &str, status: u16) -> bool {
     let elapsed = start.elapsed();
     let _ = release.send(());
     let before_peer = held.join().unwrap();
-    eprintln!(
-        "refusal={status} recovery_ms={} before_peer={before_peer}",
-        elapsed.as_millis()
-    );
+    let held_up = answered_late || OVERSLEPT.get() > late;
+    if !before_peer {
+        // Past the capture of the test harness, so that a green run tells it as well.
+        let _ = writeln!(
+            std::io::stderr(),
+            "refusal={status} recovery_ms={} did not come before the peer, held_up={held_up}",
+            elapsed.as_millis()
+        );
+    }
     assert_eq!(done.request_id, 7);
     assert_eq!(done.resume_from, Some(12.0));
     assert_eq!(done.outcome.unwrap().media_url, format!("{base}/recovered"));
     assert!(resolver.poll().is_none());
     assert!(resolver.take_access_events().is_empty());
-    before_peer
+    (before_peer, held_up)
 }
 
 #[test]
 fn a_refused_track_allows_recovery_while_its_peer_is_still_pending() {
     for (refused, status) in [("/video", 403), ("/audio", 410), ("/audio", 429)] {
-        // A busy machine can be too slow once. A resolver that waits for the peer always is.
-        assert!(
-            (0..5).any(|_| recovers_before_the_peer(refused, status)),
-            "recovery waited for a peer of {status}"
-        );
+        // A resolver that waits for the peer always comes after it. A busy machine does so now and
+        // then: an attempt in which this test was held up proves nothing. The start of the fake
+        // yt-dlp can be slow without a sign of it here, which is forgiven once.
+        let mut unexplained = 0;
+        let recovered = (0..5).any(|_| {
+            let (before_peer, held_up) = recovers_before_the_peer(refused, status);
+            unexplained += usize::from(!before_peer && !held_up);
+            assert!(unexplained < 2, "recovery waited for a peer of {status}");
+            before_peer
+        });
+        assert!(recovered, "recovery waited for a peer of {status}");
     }
 }
 
