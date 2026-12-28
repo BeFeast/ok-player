@@ -623,6 +623,33 @@ fn only_the_text_that_stays_in_the_filter_is_searched_for() {
         server.host.slow.store(false, Ordering::SeqCst);
         player.until("the last text is searched for", answered);
         assert_eq!(searched(), ["night", "sea"]);
+
+        // A search that failed is told beside the row that matches, and Enter repeats it.
+        let status = &player.library.status;
+        server.host.away.store(true, Ordering::SeqCst);
+        type_in("at");
+        player.until("the search fails", answered);
+        assert!(status.is_visible(), "nothing says that the search failed");
+        let failed = searched().len();
+        server.host.away.store(false, Ordering::SeqCst);
+        player
+            .library
+            .toolbar
+            .filter
+            .emit_by_name::<()>("activate", &[]);
+        player.until("the text is searched for again", answered);
+        assert_eq!(searched().len(), failed + 1);
+        assert!(!status.is_visible(), "{}", status.text());
+
+        // "This computer" has nothing to search in, nor a grid.
+        type_in("night");
+        player.library.open_root(COMPUTER_ID);
+        let left = Instant::now();
+        player.until("a pause", || left.elapsed() > SEARCH_PAUSE * 2);
+        player.settle();
+        assert_eq!(searched().len(), failed + 1);
+        let toolbar = &player.library.toolbar;
+        assert!(!toolbar.view_tabs.is_visible() && !toolbar.view_toggle.is_visible());
     });
 }
 

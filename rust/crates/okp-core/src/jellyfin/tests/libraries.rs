@@ -652,6 +652,34 @@ fn a_video_deep_inside_an_open_folder_is_found_from_there() {
 }
 
 #[test]
+fn a_server_that_ignores_the_text_inside_a_collection_is_not_asked() {
+    let films = || page(vec![node(4, "River", "Movie"), node(5, "Sea", "Movie")]);
+    for kind in ["BoxSet", "Playlist"] {
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Gathered", "boxsets")]),
+            page(vec![child(1, 2, "Water", kind)]),
+            films(),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        request(
+            &mut client,
+            json!({"action":"visibility","libraries":true,"show_adult":false,
+            "private_libraries":[]}),
+        );
+        children(&mut client, 1, 1, 0);
+        let find = json!({"action":"find","root":format!("{:032x}", 1),
+            "parent":format!("{:032x}", 2),"query":"river"});
+        assert_eq!(request(&mut client, find)["items"], json!([]), "{kind}");
+        let inside = children(&mut client, 1, 2, 0);
+        assert_eq!(inside["entries"].as_array().unwrap().len(), 2, "{kind}");
+        let log = calls.join().unwrap();
+        assert!(!log.iter().any(|call| call.line.contains("searchTerm")));
+    }
+}
+
+#[test]
 fn a_search_finds_nothing_in_a_folder_that_browsing_hides() {
     let library = root(1, "Published", "homevideos");
     let folders = || {

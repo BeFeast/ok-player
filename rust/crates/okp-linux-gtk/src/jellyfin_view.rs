@@ -2633,7 +2633,11 @@ impl LibrarySurface {
             self.set_notice(None);
             self.epoch.set(self.epoch.get() + 1);
             self.showing_computer.set(true);
-            self.model.borrow_mut().path.clear();
+            {
+                let mut model = self.model.borrow_mut();
+                model.drop_found();
+                model.path.clear();
+            }
             self.browse_stack.set_visible_child_name("computer");
             self.render_collections();
             return;
@@ -3077,7 +3081,8 @@ impl LibrarySurface {
     fn search_inside(&self) {
         let (request, turn) = {
             let mut model = self.model.borrow_mut();
-            let wanted = model.wanted_search().filter(|_| !self.policy_owed.get());
+            let waits = self.policy_owed.get() || self.showing_computer.get();
+            let wanted = model.wanted_search().filter(|_| !waits);
             if let (Some(found), Some((page, query, _))) = (&model.found, &wanted)
                 && found.page == *page
                 && found.query == *query
@@ -3166,8 +3171,9 @@ impl LibrarySurface {
             )
         };
         let list = !in_album && view == LibraryView::List;
-        self.toolbar
-            .show_view(if in_album { None } else { Some(view) });
+        // The text of the filter can arrive after the viewer went to "This computer".
+        let laid_out = !in_album && !self.showing_computer.get();
+        self.toolbar.show_view(laid_out.then_some(view));
         if list {
             self.grid.add_css_class("is-list");
         } else {
@@ -3210,7 +3216,9 @@ impl LibrarySurface {
                 "Nothing to continue or recently added. Pick a library above."
             });
             self.status.set_visible(true);
-        } else if !entries.is_empty() && self.status.text() != "Loading…" {
+        } else if !entries.is_empty()
+            && !(self.status.is_visible() && self.status.text() == "Loading…")
+        {
             // The rows of the page match, and what is deeper inside is not known.
             if let Some(error) = &search_error {
                 self.status.set_text(error);
