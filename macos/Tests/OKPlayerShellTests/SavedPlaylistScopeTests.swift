@@ -205,6 +205,50 @@ final class SavedPlaylistScopeTests: XCTestCase {
         XCTAssertEqual(model.playlists.map(\.label), ["Evening"])
         XCTAssertNil(model.problem)
     }
+
+    /// ok-player#1746
+    @MainActor
+    func testPickedVideosGoToTheEndOfASavedPlaylist() async throws {
+        let fixture = try Fixture(current: 3)
+        defer { fixture.close() }
+        let library = fixture.app.jellyfinLibrary, model = fixture.app.browser.chrome.saved
+        library.later = { _, _ in }
+        library.setShowAdult(true)
+        let store = SavedPlaylistStore(configDirectory: fixture.root)
+        let clip = SavedPlaylistEntry(label: "Clip", source: .youtube(url: "https://www.youtube.com/watch?v=fixture0001"))
+        _ = try await store.saveSnapshot(label: "Evening", entries: [clip])
+        _ = try await store.saveOriginal(label: "Link", url: "https://www.youtube.com/playlist?list=PLmix")
+        model.reload()
+        for _ in 0..<500 where model.busy || model.playlists.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.copies.map(\.label), ["Evening"], "a link to YouTube takes no other videos")
+
+        let ids = [UUID(), UUID(), UUID()]
+        let rows = try ids.map { id in
+            try JSONDecoder().decode(JellyfinNode.self, from: Data("""
+            {"id":"\(id)","title":"Take","kind":"Video","folder":false,
+             "video":{"id":"\(id)","title":"Take","kind":"Video","duration":5,"position":0,"progress":0,"artwork":false}}
+            """.utf8))
+        }
+        let page = JellyfinDirectory(rows[0])
+        page.append(rows)
+        page.startPicking(rows[2])
+        page.pick(rows[0], through: false, in: rows)
+        let copy = try XCTUnwrap(model.copies.first)
+        // The core refuses all of them: nothing is saved, and the choice stays.
+        model.add(page, copy)
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(page.picked.count, 2)
+        let take = SavedPlaylistEntry(label: "Take", source: .jellyfin(profile: Fixture.adult, item: ids[0], edition: "cut"))
+        fixture.captured = [take]
+        model.add(page, copy)
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(fixture.asked, [ids[0].uuidString, ids[2].uuidString])
+        XCTAssertFalse(page.picking)
+        let saved = try await store.load()
+        XCTAssertEqual(saved.first?.content, .snapshot(entries: [clip, take]))
+        XCTAssertEqual(model.copies.first?.content, .snapshot(entries: [clip, take]))
+        XCTAssertTrue(fixture.commands.allSatisfy { $0 != .close }, "what plays goes on")
+    }
 }
 
 /// Stands in for the window of the player. Neither is ever shown.
@@ -228,6 +272,8 @@ private final class Fixture {
     var commands: [Command] = []
     var visibilityRequests = 0
     var answers = true
+    var captured: [SavedPlaylistEntry] = []
+    var asked: [String] = []
     static let adult = String(repeating: "ab", count: 32)
 
     init(current: Int = 1) throws {
@@ -253,6 +299,9 @@ private final class Fixture {
                 if self?.answers == false { reply(JellyfinReply(error: "Could not reach Jellyfin.")); return }
                 let profile = request["show_adult"] as? Bool == true ? Fixture.adult : "filtered"
                 reply(JellyfinReply(viewing: true, playlistProfile: profile))
+            case "captureplaylist":
+                self?.asked = request["videos"] as? [String] ?? []
+                reply(JellyfinReply(playlistEntries: self?.captured))
             default: reply(JellyfinReply(items: []))
             }
         }
