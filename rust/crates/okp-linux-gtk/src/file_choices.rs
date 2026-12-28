@@ -13,6 +13,11 @@
 use super::*;
 use okp_core::hand_picked_tracks::{HandPickedTracks, Opens, PickedTracks, TrackSlot};
 use okp_core::history::{HistoryOpenIntent, Preferences};
+use okp_core::jellyfin::{
+    OpenTrack, Playing, SubtitleAction, SubtitleFilm, SubtitleListing, SubtitleMemory,
+    SubtitleRequest,
+};
+use okp_core::media_lanes::MediaLane;
 
 #[derive(Debug, Default)]
 pub(crate) struct ViewerChoices {
@@ -27,48 +32,76 @@ pub(crate) struct ViewerChoices {
 struct OfFile {
     /// The engine has loaded it. Whatever loads now is the same file once more.
     loaded: bool,
+    /// The rules for the subtitles of a server have seen it, and have it when it loads once more.
+    /// The player can tell of one load twice before that: they still have the film from before.
+    seen: bool,
     /// Some of them were made in a private session.
     private: bool,
     chosen: Preferences,
-    server: ServerPicks,
-    /// Those that wait for their file: the engine has loaded the film again without it.
-    awaited: ServerPicks,
+    /// The second subtitle, when it is a file of the server, by the server's number.
+    server_secondary: Option<i32>,
+    /// It waits for its file: the engine has loaded the film again without it.
+    awaited_secondary: Option<i32>,
+    /// The row before in the queue was a film of a server too.
+    follows: bool,
     ab_loop: AbLoopState,
 }
 
-/// Subtitles of the server that the viewer chose, by the server's own numbers. The engine gives
-/// them another number each time, and has them only some time after the film.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ServerPicks {
-    first: Option<i32>,
-    secondary: Option<i32>,
-}
-
-impl ServerPicks {
-    fn set(&mut self, slot: TrackSlot, index: Option<i32>) {
-        match slot {
-            TrackSlot::Audio => {}
-            TrackSlot::Subtitle => self.first = index,
-            TrackSlot::SecondarySubtitle => self.secondary = index,
-        }
-    }
-}
-
 impl OfFile {
+    /// `index` is a file of the server, which has another number in the engine each time and is
+    /// there only some time after the film. So the choice of the file does not name its number.
     fn pick_of_server(&mut self, slot: TrackSlot, index: Option<i32>) {
-        self.server.set(slot, index);
-        self.awaited.set(slot, None);
-        if index.is_some() {
-            let chosen = &mut self.chosen;
-            let (enabled, id) = if slot == TrackSlot::Subtitle {
-                (&mut chosen.subtitle_enabled, &mut chosen.subtitle_track_id)
-            } else {
+        let chosen = &mut self.chosen;
+        let (enabled, id) = match slot {
+            TrackSlot::Audio => return,
+            TrackSlot::Subtitle => (&mut chosen.subtitle_enabled, &mut chosen.subtitle_track_id),
+            TrackSlot::SecondarySubtitle => {
+                (self.server_secondary, self.awaited_secondary) = (index, None);
                 (
                     &mut chosen.secondary_subtitle_enabled,
                     &mut chosen.secondary_subtitle_track_id,
                 )
-            };
+            }
+        };
+        if index.is_some() {
             (*enabled, *id) = (None, None);
+        }
+    }
+}
+
+/// The film of a server that is open: what it says of its subtitles, and which it begins with.
+#[derive(Debug, Default)]
+pub(crate) struct ServerFilm {
+    pub(crate) memory: SubtitleMemory,
+    /// Each load has its own number, also of the same address.
+    opening: u64,
+    again: bool,
+    /// The first subtitle, or Off, came along the queue.
+    carried: bool,
+    listing: Option<SubtitleListing>,
+    /// So often it was asked and did not answer.
+    asked: u32,
+}
+
+impl ServerFilm {
+    /// How many polls the film has to tell of its subtitles. Without an answer the files that
+    /// come are all there is to go by.
+    const ATTEMPTS: u32 = 20;
+
+    fn loaded(&mut self, again: bool, carried: bool) {
+        self.opening += 1;
+        (self.again, self.carried) = (again, carried);
+        (self.listing, self.asked) = (None, 0);
+    }
+
+    /// It answers from the moment the engine has opened the stream, and without the network.
+    fn ask(&mut self, film: &str) {
+        if self.listing.is_none() {
+            let reply = okp_core::jellyfin::subtitles(film, None);
+            self.asked += 1;
+            self.listing = reply
+                .map(|reply| SubtitleListing::from_reply(&reply))
+                .or_else(|| (self.asked >= Self::ATTEMPTS).then(SubtitleListing::default));
         }
     }
 }
@@ -133,6 +166,10 @@ pub(crate) fn opens(
         && current_history_source(state)
             .is_some_and(|open| crate::queue_resume::same_title(&open, source));
     let queue_step = state.queue_step;
+    let before = state.current_url.as_deref();
+    // A film that the viewer opens in the Library loads as a row of its new queue too.
+    let step = queue_step && !state.lane_opening;
+    let follows = step && before.is_some_and(okp_core::jellyfin::is_direct_play);
     let choices = &mut state.choices;
     let opens = if std::mem::take(&mut choices.returns) || again {
         Opens::Again
@@ -145,7 +182,10 @@ pub(crate) fn opens(
     if again && (private || !choices.file.private) {
         choices.file.loaded = false;
     } else {
-        choices.file = OfFile::default();
+        choices.file = OfFile {
+            follows,
+            ..OfFile::default()
+        };
     }
 }
 
@@ -169,6 +209,7 @@ pub(crate) fn loaded(
     let waiting = state.pending_preferences.take();
     let waiting = waiting.filter(|(of, _)| *of == source).map(|(_, it)| it);
     let mut choices = remembered.or(waiting).unwrap_or_default();
+    let mut named_by_link = false;
     if !again {
         // What a link names for this open wins over the picks.
         let named = state
@@ -185,6 +226,7 @@ pub(crate) fn loaded(
         };
         let known = state.history.own_tracks(&tracks).map(without_named);
         let given = without_named(state.choices.hand_picked.loaded(&tracks, known));
+        named_by_link = subtitle;
         let given = Preferences::from(given.fitting(&tracks));
         if !given.is_empty() {
             state.history.choose(given.clone()); // they are its own from now on
@@ -193,7 +235,18 @@ pub(crate) fn loaded(
     }
     choices.merge(state.choices.file.chosen.clone());
     state.choices.file.chosen = per_file(&choices);
-    state.choices.file.awaited = state.choices.file.server;
+    state.choices.file.awaited_secondary = state.choices.file.server_secondary;
+    // Also when the film loads once more: what came along the queue is among them.
+    let carried = named_by_link || state.choices.file.chosen.subtitle_enabled.is_some();
+    // The choices go with their film: Retry, or a song that played over it, leaves them.
+    let once_more = state.choices.file.seen;
+    state.server_film.loaded(once_more, carried);
+    if !once_more
+        && std::mem::take(&mut state.choices.file.follows)
+        && let Some(film) = state.current_url.as_deref()
+    {
+        state.server_film.memory.follow(film);
+    }
     let ab_loop = state.choices.file.ab_loop;
     if ab_loop.is_active()
         && let Some(Err(error)) = state.mpv.as_ref().map(|mpv| mpv.restore_ab_loop(ab_loop))
@@ -233,6 +286,9 @@ pub(crate) fn pick_track(
             state.choices.file.private |= private;
         } else {
             chose(&mut state, PickedTracks::only(slot, id).into());
+        }
+        if slot == TrackSlot::Subtitle {
+            asked_for(&mut state, SubtitleRequest::Track(id));
         }
     }
     picked
@@ -277,7 +333,7 @@ fn film_to_ask_for(state: &PlayerState) -> Option<String> {
     asks.then(|| film.to_owned())
 }
 
-/// Give the engine the files that have come, and the viewer the one they had chosen. Runs with
+/// Give the engine the files that have come, and the film the subtitles it begins with. Runs with
 /// every engine poll.
 pub(crate) fn add_server_subtitles(state: &mut PlayerState) {
     if state.private_session {
@@ -286,52 +342,136 @@ pub(crate) fn add_server_subtitles(state: &mut PlayerState) {
     if state.media_load_state != network_media::MediaLoadState::Playing {
         return;
     }
+    if state.server_subtitles.is_busy() || state.choices.file.awaited_secondary.is_some() {
+        hand_over(state);
+    }
+    if let Some(now) = playing(state) {
+        let actions = state.server_film.memory.observe(&now);
+        carry_out(state, actions);
+    }
+}
+
+fn hand_over(state: &mut PlayerState) {
     let Some(mpv) = state.mpv.as_ref() else {
         return;
     };
-    let awaited = state.choices.file.awaited;
-    if !state.server_subtitles.is_busy() && awaited == ServerPicks::default() {
-        return;
-    }
     let tracks = mpv.observed_tracks();
-    let has = |path: &Path| {
-        let mut files = tracks
-            .iter()
-            .filter_map(|it| it.external_filename.as_deref());
-        files.any(|file| Path::new(file) == path)
+    let id_of = |path: &Path| {
+        let mut tracks = tracks.iter();
+        let file = |it: &str| Path::new(it) == path;
+        let track = tracks.find(|it| it.external_filename.as_deref().is_some_and(file));
+        track.map(|track| track.id)
     };
-    if let Some(file) = state.server_subtitles.next_file(has)
+    if let Some(file) = state
+        .server_subtitles
+        .next_file(|path| id_of(path).is_some())
         && let Some(path) = file.path().to_str()
         && let Err(error) = mpv.add_server_subtitle(path, file.language())
     {
         eprintln!("Failed to add a subtitle of the server: {error}");
     }
-    if awaited == ServerPicks::default() {
-        return;
+    let awaited = state.choices.file.awaited_secondary;
+    let mut given = state.server_subtitles.given();
+    if let Some(file) = given.find(|file| Some(file.index()) == awaited)
+        && let Some(id) = id_of(file.path())
+    {
+        state.choices.file.awaited_secondary = None;
+        if let Err(error) = mpv.select_secondary_subtitle(Some(id)) {
+            eprintln!("Failed to select a subtitle of the server: {error}");
+        }
     }
-    let there = |index: Option<i32>| {
-        let mut subtitles = tracks.iter().filter(|it| it.kind == TrackKind::Subtitle);
-        let of_index = |path: &str| state.server_subtitles.index_of(path);
-        let track = subtitles.find(|track| {
-            index.is_some() && track.external_filename.as_deref().and_then(of_index) == index
-        });
-        track.map(|track| track.id)
+}
+
+/// The film of a server that is on, as the rules for its subtitles see it.
+fn playing(state: &mut PlayerState) -> Option<Playing> {
+    if state.lanes.active() != MediaLane::Video
+        || state.media_load_state != network_media::MediaLoadState::Playing
+    {
+        return None;
+    }
+    let location = state.current_url.clone()?;
+    if !okp_core::jellyfin::is_direct_play(&location) {
+        return None;
+    }
+    if !state.choices.file.loaded {
+        return None; // what is known is still of the film before
+    }
+    state.choices.file.seen = true;
+    state.server_film.ask(&location);
+    let state = &*state;
+    let mpv = state.mpv.as_ref()?;
+    let listing = state.server_film.listing.clone();
+    let film = if in_private(state) {
+        SubtitleFilm::Nobody
+    } else {
+        let library = state.library.upgrade();
+        match (library, &listing) {
+            (Some(library), Some(listing)) => library.subtitle_film(listing),
+            _ => SubtitleFilm::Unknown,
+        }
     };
-    let (first, secondary) = (there(awaited.first), there(awaited.secondary));
-    let selected = [
-        first.map(|id| mpv.select_subtitle(Some(id))),
-        secondary.map(|id| mpv.select_secondary_subtitle(Some(id))),
-    ];
-    for error in selected.into_iter().flatten().filter_map(Result::err) {
-        eprintln!("Failed to select a subtitle of the server: {error}");
+    let secondary = mpv.observed_secondary_subtitle_id();
+    let tracks = mpv.observed_tracks().into_iter();
+    let tracks: Vec<_> = tracks.filter(|it| it.kind == TrackKind::Subtitle).collect();
+    let mut selected = tracks.iter().filter(|track| track.selected);
+    let selected = selected.find(|track| Some(track.id) != secondary);
+    let served = state.server_subtitles.given();
+    let served = served.filter_map(|it| Some((it.index(), it.path().to_str()?.to_owned())));
+    Some(Playing {
+        location,
+        opening: state.server_film.opening,
+        again: state.server_film.again,
+        selected: selected.map(|track| track.id),
+        served: served.collect(),
+        listing,
+        loads: film_to_ask_for(state).is_some(),
+        failed: state.server_subtitles.failed().to_vec(),
+        carried: state.server_film.carried,
+        delay: mpv.observed_subtitle_delay(),
+        asked_delay: subtitle_delay(state),
+        film,
+        preferred: crate::mpv_bridge::subtitle_languages(&state.settings),
+        tracks: tracks
+            .into_iter()
+            .map(|track| OpenTrack {
+                id: track.id,
+                language: track.lang,
+                file: track.external_filename.filter(|_| track.external),
+            })
+            .collect(),
+    })
+}
+
+fn carry_out(state: &PlayerState, actions: Vec<SubtitleAction>) {
+    let Some(mpv) = state.mpv.as_ref() else {
+        return;
+    };
+    for action in actions {
+        let done = match action {
+            SubtitleAction::Select(id) => mpv.select_subtitle(id),
+            // A film that loads once more has its own already.
+            SubtitleAction::Delay(_) if state.choices.file.chosen.subtitle_delay.is_some() => {
+                Ok(())
+            }
+            SubtitleAction::Delay(seconds) => mpv.set_subtitle_delay(seconds),
+        };
+        if let Err(error) = done {
+            eprintln!("Failed to give the film its subtitles: {error}");
+        }
     }
-    let awaited = &mut state.choices.file.awaited;
-    if first.is_some() {
-        awaited.first = None;
+}
+
+/// The viewer asked for a subtitle or a delay, and the engine was told.
+fn asked_for(state: &mut PlayerState, request: SubtitleRequest) {
+    if let Some(now) = playing(state) {
+        let actions = state.server_film.memory.asked(request, &now);
+        carry_out(state, actions);
     }
-    if secondary.is_some() {
-        awaited.secondary = None;
-    }
+}
+
+/// The viewer moved the subtitles in time.
+pub(crate) fn delay_asked(state: &mut PlayerState) {
+    asked_for(state, SubtitleRequest::Delay);
 }
 
 /// The viewer chose this for the open file. History hears of it with its next save.
@@ -355,13 +495,16 @@ pub(crate) fn named_by_link(state: &mut PlayerState, slot: TrackSlot, id: Option
 }
 
 /// The viewer added a file of subtitles to the open file.
-pub(crate) fn subtitle_added(state: &mut PlayerState) {
+pub(crate) fn subtitle_added(state: &mut PlayerState, file: &Path) {
     let private = in_private(state);
     state.choices.hand_picked.subtitle_added(private);
     let slot = TrackSlot::Subtitle;
     state.choices.file.pick_of_server(slot, None);
     let chosen = &mut state.choices.file.chosen;
     (chosen.subtitle_enabled, chosen.subtitle_track_id) = (None, None);
+    if let Some(file) = file.to_str() {
+        asked_for(state, SubtitleRequest::File(file.to_owned()));
+    }
 }
 
 /// The viewer set, moved or cleared the A-B loop.

@@ -918,6 +918,190 @@ fn the_subtitles_beside_a_film_are_in_the_menu_and_the_chosen_one_stays() {
     });
 }
 
+/// The subtitles of the open film: their languages, and the one that is on.
+fn subtitles_of(player: &Player) -> (Vec<String>, Option<String>) {
+    let tracks = crate::track_popovers::read_tracks(&player.state).into_iter();
+    let tracks = tracks.filter(|track| track.kind == TrackKind::Subtitle);
+    let tracks: Vec<_> = tracks
+        .map(|track| (track.lang.unwrap_or_default(), track.selected))
+        .collect();
+    let on = tracks.iter().find(|(_, selected)| *selected);
+    let on = on.map(|(language, _)| language.clone());
+    (
+        tracks.into_iter().map(|(language, _)| language).collect(),
+        on,
+    )
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_subtitles_chosen_for_a_film_come_back_and_go_on_to_the_next_row() {
+    use okp_core::hand_picked_tracks::TrackSlot;
+    use okp_core::jellyfin::{SubtitleChoices, SubtitleMemory};
+    on_gtk_thread(|| {
+        let films = [FILM, OTHER, EPISODE].map(|id| {
+            let mut film = film(id, id);
+            let subtitle = |index: i32, language: &str| {
+                json!({"Type":"Subtitle","IsExternal":true,"IsTextSubtitleStream":true,
+                    "Codec":"subrip","Index":index,"Language":language})
+            };
+            film["MediaStreams"] = json!([subtitle(0, "heb"), subtitle(1, "rus")]);
+            film
+        });
+        let server = Server::start(films.to_vec());
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("jellyfin-subtitles.json");
+        let started = || {
+            let player = Player::start(&server, folder.path());
+            let silent = [("ao".to_owned(), "null".to_owned())];
+            let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+            let per_file = okp_core::hand_picked_tracks::PER_FILE_OPTIONS;
+            mpv.reset_with_each_file(per_file).unwrap();
+            mpv.start_event_pump();
+            let choices = SubtitleChoices::at(file.clone());
+            let mut state = player.state.borrow_mut();
+            state.server_film.memory = SubtitleMemory::new(choices);
+            state.mpv = Some(mpv);
+            drop(state);
+            player
+        };
+        let has_loaded = |player: &Player| {
+            player.until("the film plays", || {
+                let state = player.state.borrow();
+                let playback = state.mpv.as_ref().unwrap().observed_playback_state();
+                playback.time_pos.is_some_and(|at| at > 0.0)
+            });
+            player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+            // The engine can tell of it twice.
+            crate::playlist_ops::history_media_loaded(&player.state);
+            crate::playlist_ops::history_media_loaded(&player.state);
+            crate::playlist_ops::try_pending_playback_preferences(&player.state);
+        };
+        // Both files are there, and nothing changes any more.
+        let on = |player: &Player, expected: Option<&str>| {
+            let expected = (
+                vec!["heb".to_owned(), "rus".to_owned()],
+                expected.map(str::to_owned),
+            );
+            player.until(&format!("it has {expected:?}"), || {
+                crate::playlist_ops::refresh_history(&player.state);
+                subtitles_of(player) == expected
+            });
+            let since = Instant::now();
+            player.until("a moment", || {
+                crate::playlist_ops::refresh_history(&player.state);
+                since.elapsed() > Duration::from_millis(300)
+            });
+            assert_eq!(subtitles_of(player), expected);
+        };
+        let opens = |player: &Player, id: &str, expected: Option<&str>| {
+            player.open(id);
+            has_loaded(player);
+            on(player, expected);
+        };
+        let pick = |player: &Player, language: Option<&str>| {
+            let tracks = crate::track_popovers::read_tracks(&player.state);
+            let track = |language| {
+                tracks
+                    .iter()
+                    .find(|it| it.lang.as_deref() == Some(language))
+            };
+            let id = language.map(|it| track(it).unwrap().id);
+            let state = &player.state;
+            assert!(crate::file_choices::pick_track(
+                state,
+                TrackSlot::Subtitle,
+                id
+            ));
+            on(player, language);
+        };
+        let delay = |player: &Player| {
+            let state = player.state.borrow();
+            state.mpv.as_ref().unwrap().observed_subtitle_delay()
+        };
+
+        let player = started();
+        opens(&player, FILM, None);
+        assert!(!file.exists(), "nobody chose anything");
+        pick(&player, Some("rus"));
+        crate::playback::adjust_subtitle_delay(&player.state, -0.5);
+        player.until("it is moved", || delay(&player) == -0.5);
+        on(&player, Some("rus"));
+        // Another film has nothing of it.
+        opens(&player, OTHER, None);
+        assert_eq!(delay(&player), 0.0);
+        opens(&player, FILM, Some("rus"));
+        player.until("the delay is back", || delay(&player) == -0.5);
+
+        // Off is this film's, and not that of another one that the viewer opens.
+        pick(&player, None);
+        let state = &player.state;
+        state
+            .borrow_mut()
+            .settings
+            .set_subtitle_default_language(Some("he,heb"));
+        opens(&player, OTHER, Some("heb"));
+        opens(&player, FILM, None);
+
+        // After a restart too. The next row of the queue takes over Off, and never the delay.
+        drop(player);
+        let player = started();
+        opens(&player, FILM, None);
+        // Opened on its page, it brings the rest of its folder into Up Next.
+        let film = ChosenVideo {
+            id: FILM.to_owned(),
+            version: None,
+            folder: vec![FILM.to_owned(), OTHER.to_owned(), EPISODE.to_owned()],
+        };
+        let start = VideoStart::Resume(0.0);
+        player.library.open_choice(film, start, None);
+        player.settle();
+        has_loaded(&player);
+        on(&player, None);
+        let next_row = |expected: Option<&str>| {
+            let before = player.stream();
+            assert!(crate::playlist_ops::advance_playlist_on_eof(&player.state));
+            player.settle();
+            player.until("the next row opens", || player.stream() != before);
+            has_loaded(&player);
+            on(&player, expected);
+            assert_eq!(delay(&player), 0.0);
+        };
+        let languages = Some("he,heb");
+        let state = &player.state;
+        state
+            .borrow_mut()
+            .settings
+            .set_subtitle_default_language(languages);
+        next_row(None);
+        // A language goes on as well, before that of Settings.
+        pick(&player, Some("rus"));
+        next_row(Some("rus"));
+        // Also when it loads once more.
+        player.play_song("song.wav");
+        has_loaded(&player);
+        player.return_to_film();
+        player.settle();
+        has_loaded(&player);
+        on(&player, Some("rus"));
+        pick(&player, Some("heb"));
+
+        // Nothing of a private session is written down.
+        let before = fs::read(&file).unwrap();
+        crate::playback::switch_private_session(&player.state);
+        pick(&player, Some("rus"));
+        crate::playback::switch_private_session(&player.state);
+        on(&player, Some("rus"));
+        assert_eq!(fs::read(&file).unwrap(), before);
+        opens(&player, EPISODE, Some("heb"));
+
+        // They go with the history.
+        crate::playback::clear_history_state(&mut player.state.borrow_mut()).unwrap();
+        assert!(!file.exists());
+        opens(&player, FILM, Some("heb")); // that of Settings, and Off is forgotten
+    });
+}
+
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_library_film_comes_back_after_music_where_it_was_and_is_followed_again() {

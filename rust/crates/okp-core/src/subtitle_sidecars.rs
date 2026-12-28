@@ -61,6 +61,22 @@ impl Language {
                 .any(|alias| alias.eq_ignore_ascii_case(code))
     }
 
+    /// One name for `en`, `eng` and the older three-letter codes.
+    pub(crate) fn name_of_code(code: &str) -> Option<&'static str> {
+        let code = if code.eq_ignore_ascii_case("iw") {
+            "he"
+        } else {
+            code
+        };
+        let mut rows = include_str!("subtitle_languages.txt").lines();
+        rows.find_map(|row| {
+            let mut fields = row.split('|');
+            let codes: [&str; 3] = std::array::from_fn(|_| fields.next().unwrap_or_default());
+            let found = !code.is_empty() && codes.iter().any(|it| it.eq_ignore_ascii_case(code));
+            found.then_some(codes[0])
+        })
+    }
+
     /// Match the spelling in mpv's preferred language list if possible. Older
     /// libmpv builds compare the literal codes (e.g. `en` and `eng` differ).
     pub fn code(self, preferred: &str) -> &str {

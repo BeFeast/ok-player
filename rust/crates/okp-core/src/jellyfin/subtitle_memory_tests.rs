@@ -1,0 +1,1053 @@
+//! The scenarios of `JellyfinSubtitleMemoryTests.swift`, over a player that answers when the test
+//! says so.
+
+use super::*;
+use serde_json::json;
+
+const HEBREW: (i32, &str) = (4, "heb");
+const RUSSIAN: (i32, &str) = (7, "rus");
+const MINE: &str = "/m/mine.srt";
+
+fn sidecar((index, language): (i32, &str)) -> Option<Pick> {
+    let language = language.to_owned();
+    Some(Pick::Sidecar { index, language })
+}
+
+fn embedded(id: i64, language: &str) -> Option<Pick> {
+    let language = Some(language.to_owned());
+    Some(Pick::Embedded { id, language })
+}
+
+fn path((index, language): (i32, &str)) -> String {
+    format!("/tmp/{index}.{language}.srt")
+}
+
+struct Player {
+    memory: SubtitleMemory,
+    now: Playing,
+    /// The server's own list, in its order.
+    server: Vec<Listed>,
+    sent: Vec<Action>,
+    /// What the engine was told and has not done yet.
+    waiting: Vec<Action>,
+    at_once: bool,
+    opened: u64,
+}
+
+fn listed((index, language): (i32, &str), rank: u8) -> Listed {
+    let language = language.to_owned();
+    Listed {
+        index,
+        language,
+        rank,
+    }
+}
+
+fn known(name: &str) -> Film {
+    Film::Known(name.to_owned())
+}
+
+impl Player {
+    fn new(preferred: &str) -> Self {
+        Self {
+            memory: SubtitleMemory::default(),
+            now: Playing {
+                location: String::new(),
+                opening: 0,
+                again: false,
+                tracks: vec![],
+                selected: None,
+                served: vec![],
+                listing: None,
+                loads: true,
+                failed: vec![],
+                carried: false,
+                delay: 0.0,
+                asked_delay: 0.0,
+                film: known("film"),
+                preferred: Some(preferred.to_owned()),
+            },
+            server: vec![listed(HEBREW, 0), listed(RUSSIAN, 0)],
+            sent: vec![],
+            waiting: vec![],
+            at_once: true,
+            opened: 0,
+        }
+    }
+
+    /// A new address every time. `languages` are the film's own tracks, the first one selected.
+    fn open_with(&mut self, languages: &[&str], listing: Option<Listing>) {
+        self.opened += 1;
+        self.now.location = format!("okpjellyfin://{}/Film.mkv", self.opened);
+        self.load(languages, listing);
+    }
+
+    fn load(&mut self, languages: &[&str], listing: Option<Listing>) {
+        self.sent.clear();
+        self.waiting.clear();
+        let now = &mut self.now;
+        (now.failed, now.served) = (vec![], vec![]);
+        (now.delay, now.asked_delay) = (0.0, 0.0);
+        now.listing = listing;
+        let track = |(id, language): (i64, &&str)| OpenTrack {
+            id,
+            language: Some((*language).to_owned()),
+            file: None,
+        };
+        now.tracks = (1..).zip(languages).map(track).collect();
+        now.selected = now.tracks.first().map(|track| track.id);
+        self.look();
+    }
+
+    fn listing(&self) -> Listing {
+        Listing {
+            tracks: Some(self.server.clone()),
+            ..Listing::default()
+        }
+    }
+
+    fn open(&mut self, languages: &[&str]) {
+        let listing = self.listing();
+        self.open_with(languages, Some(listing));
+    }
+
+    fn page(&mut self, languages: &[&str], chosen: Chosen) {
+        let mut listing = self.listing();
+        listing.chosen = Some(chosen);
+        self.open_with(languages, Some(listing));
+    }
+
+    fn add(&mut self, file: &str, language: Option<&str>) -> i64 {
+        let id = self.now.tracks.len() as i64 + 1;
+        self.now.tracks.push(OpenTrack {
+            id,
+            language: language.map(str::to_owned),
+            file: Some(file.to_owned()),
+        });
+        id
+    }
+
+    /// A file of the server is handed over, and the engine loads it.
+    fn arrive(&mut self, track: (i32, &str)) {
+        self.now.served.push((track.0, path(track)));
+        self.add(&path(track), Some(track.1));
+        self.look();
+    }
+
+    fn fail(&mut self, failed: &[i32]) {
+        self.now.failed = failed.to_vec();
+        self.look();
+    }
+
+    fn look(&mut self) {
+        for _ in 0..2 {
+            let actions = self.memory.observe(&self.now);
+            self.told(actions);
+        }
+    }
+
+    fn told(&mut self, actions: Vec<Action>) {
+        for action in &actions {
+            if let Action::Delay(seconds) = action {
+                self.now.asked_delay = *seconds;
+            }
+        }
+        self.sent.extend(actions.iter().cloned());
+        self.waiting.extend(actions);
+        if self.at_once {
+            self.answer();
+        }
+    }
+
+    /// The engine does what it was told.
+    fn answer(&mut self) {
+        for action in std::mem::take(&mut self.waiting) {
+            match action {
+                Action::Select(id) => self.now.selected = id,
+                Action::Delay(seconds) => self.now.delay = seconds,
+            }
+        }
+    }
+
+    fn ask(&mut self, request: Request, does: Action) {
+        self.waiting.push(does);
+        if self.at_once {
+            self.answer();
+        }
+        let actions = self.memory.asked(request, &self.now);
+        self.told(actions);
+        self.look();
+    }
+
+    /// The viewer picks a track, or Off.
+    fn choose(&mut self, id: Option<i64>) {
+        self.ask(Request::Track(id), Action::Select(id));
+    }
+
+    fn set_delay(&mut self, seconds: f64) {
+        self.now.asked_delay = seconds;
+        self.ask(Request::Delay, Action::Delay(seconds));
+    }
+
+    /// The viewer adds a file.
+    fn add_file(&mut self, file: &str) {
+        let mut tracks = self.now.tracks.iter();
+        let there = tracks.find(|track| track.file.as_deref() == Some(file));
+        let id = there.map(|track| track.id);
+        let id = id.unwrap_or_else(|| self.add(file, None));
+        self.ask(Request::File(file.to_owned()), Action::Select(Some(id)));
+    }
+
+    fn film(&mut self, name: &str) {
+        self.now.film = known(name);
+    }
+
+    /// The next episode opens at the address that `open` gives it.
+    fn next(&mut self, name: &str, languages: &[&str]) {
+        self.film(name);
+        let location = format!("okpjellyfin://{}/Film.mkv", self.opened + 1);
+        self.memory.follow(&location);
+        self.open(languages);
+    }
+
+    fn on(&self) -> Option<i64> {
+        self.now.selected
+    }
+
+    fn kept(&self, film: &str) -> Option<Pick> {
+        self.memory.choices.choice(film)?.pick
+    }
+
+    fn kept_delay(&self, film: &str) -> Option<f64> {
+        Some(self.memory.choices.choice(film)?.delay)
+    }
+}
+
+#[test]
+fn a_chosen_server_track_comes_back_when_it_has_arrived() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None, "nothing is chosen for the viewer");
+    player.choose(Some(2));
+    player.open(&[]);
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), None, "the other one does not take its place");
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2));
+    assert_eq!(player.sent, [Action::Select(Some(2))], "once");
+    player.film("another");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+}
+
+#[test]
+fn two_tracks_of_a_language_are_told_by_their_files() {
+    let mut player = Player::new("");
+    let (first, second) = ((1, "rus"), (2, "rus"));
+    player.server = vec![listed(first, 0), listed(second, 0)];
+    player.open(&[]);
+    player.now.served.push((1, path(first))); // the engine could not read this one
+    player.arrive(second);
+    player.choose(Some(1));
+    assert_eq!(player.kept("film"), sidecar(second));
+    player.open(&[]);
+    player.arrive(first);
+    assert_eq!(player.on(), None);
+    player.arrive(second);
+    assert_eq!(player.on(), Some(2));
+}
+
+#[test]
+fn off_is_stronger_than_the_language_of_settings_and_the_films_own_track() {
+    let mut player = Player::new("ru,rus");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2), "as with a local file");
+    assert_eq!(
+        player.memory.choices.choice("film"),
+        None,
+        "nobody chose it"
+    );
+    player.choose(None);
+    player.open(&["eng"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+    // It is that film's: another one that the viewer opens has its subtitles.
+    player.film("another");
+    player.open(&["eng"]);
+    assert_eq!(player.on(), Some(1));
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2));
+}
+
+#[test]
+fn off_and_a_choice_made_while_files_arrive_stay() {
+    let mut player = Player::new("ru,rus");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.choose(None);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+    player.film("second");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.choose(Some(1));
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1));
+}
+
+#[test]
+fn a_choice_is_kept_when_the_engine_has_it_and_only_once() {
+    let mut player = Player::new("");
+    player.at_once = false;
+    player.open(&["eng", "rus"]);
+    player.choose(Some(2));
+    assert_eq!(
+        player.kept("film"),
+        None,
+        "the old one is still on the screen"
+    );
+    player.answer();
+    player.look();
+    assert_eq!(player.kept("film"), embedded(2, "rus"));
+    player.now.selected = Some(1); // the engine's own doing
+    player.look();
+    assert_eq!(player.kept("film"), embedded(2, "rus"));
+
+    // One that the engine never took is not kept, for no film.
+    player.film("never");
+    player.open(&["eng", "rus"]);
+    player.choose(Some(2));
+    player.film("another");
+    player.open(&["eng", "rus"]);
+    player.now.selected = Some(2);
+    player.look();
+    assert_eq!((player.kept("never"), player.kept("another")), (None, None));
+}
+
+#[test]
+fn the_films_own_track_gives_way_only_when_its_language_is_known_and_another() {
+    let mut player = Player::new("ru,rus");
+    player.open(&["eng"]);
+    assert_eq!(player.on(), Some(1), "until the better one is there");
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2));
+    assert_eq!(player.kept("film"), None, "it is no choice of the viewer");
+    for own in ["rus", "ru", "RU-ru", "und", ""] {
+        player.open(&[own]);
+        player.arrive(RUSSIAN);
+        assert_eq!((player.on(), player.sent.len()), (Some(1), 0), "{own}");
+    }
+    // One that the viewer turned on stays, in any language.
+    player.open(&["eng"]);
+    player.choose(Some(1));
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1));
+}
+
+#[test]
+fn a_track_carried_along_the_queue_stays_unless_the_film_has_its_own_choice() {
+    let mut player = Player::new("ru,rus");
+    for film in [known("film"), Film::Nobody] {
+        player.now.film = film;
+        player.now.carried = true;
+        player.open(&["eng"]);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), Some(1));
+        player.open(&[]);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), None, "Off is carried on as well");
+        assert!(player.sent.is_empty());
+        player.now.carried = false;
+        player.open(&["eng"]);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), Some(2));
+    }
+    assert_eq!(player.memory.choices.choice("film"), None);
+    player.film("own");
+    player.open(&["eng"]);
+    player.arrive(RUSSIAN);
+    player.choose(Some(2));
+    player.now.carried = true;
+    player.open(&["eng"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2));
+}
+
+#[test]
+fn a_remembered_track_that_is_gone_leaves_its_language_and_then_that_of_settings() {
+    let mut player = Player::new("ru,rus");
+    let renumbered = (9, "heb");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.choose(Some(1));
+    player.server = vec![listed(RUSSIAN, 0), listed(renumbered, 0)];
+    player.open(&["eng"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1), "Hebrew is still to come");
+    player.arrive(renumbered);
+    assert_eq!(player.on(), Some(3), "the same language by another number");
+    player.server = vec![listed(RUSSIAN, 0)];
+    player.open(&["eng"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2), "removed from the server");
+    player.server = vec![listed(HEBREW, 0), listed(RUSSIAN, 0)];
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+    player.fail(&[4]);
+    assert_eq!(player.on(), Some(1), "it could not be loaded");
+    assert_eq!(player.kept("film"), sidecar(HEBREW), "and is still theirs");
+
+    // A track inside the film, when that is another file now.
+    player.film("file");
+    player.server = vec![listed(RUSSIAN, 0)];
+    player.open(&["eng", "heb"]);
+    player.choose(Some(2));
+    player.open(&["eng", "fra", "heb"]);
+    assert_eq!(player.on(), Some(3));
+    player.open(&["eng"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2));
+}
+
+#[test]
+fn a_forced_track_does_not_replace_the_dialogue_of_another_language() {
+    let mut player = Player::new("ru,rus");
+    let (forced, deaf) = ((1, "rus"), (2, "rus"));
+    player.server = vec![listed(forced, 2)];
+    player.open(&["eng"]);
+    player.arrive(forced);
+    assert_eq!((player.on(), player.sent.len()), (Some(1), 0));
+    player.server.push(listed(deaf, 1));
+    player.open(&["eng"]);
+    player.arrive(forced);
+    assert_eq!(player.on(), Some(1));
+    player.arrive(deaf);
+    assert_eq!(
+        player.on(),
+        Some(3),
+        "the one for the hard of hearing has it"
+    );
+}
+
+#[test]
+fn the_full_text_goes_before_the_others_whatever_comes_first() {
+    let mut player = Player::new("ru,rus");
+    let (forced, deaf, full) = ((1, "rus"), (2, "rus"), (3, "rus"));
+    player.server = vec![listed(forced, 2), listed(deaf, 1), listed(full, 0)];
+    player.open(&[]);
+    player.arrive(forced);
+    player.arrive(deaf);
+    assert_eq!(player.on(), None, "the full one is still to come");
+    player.arrive(full);
+    assert_eq!(player.on(), Some(3));
+    // One that cannot be loaded leaves its place to the next one.
+    player.open(&[]);
+    player.arrive(forced);
+    player.arrive(deaf);
+    player.fail(&[3]);
+    assert_eq!(player.on(), Some(2));
+    player.open(&[]);
+    player.arrive(forced);
+    player.fail(&[2, 3]);
+    assert_eq!(player.on(), Some(1));
+}
+
+#[test]
+fn the_choice_on_the_page_goes_before_everything() {
+    let mut player = Player::new("he,heb");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.choose(Some(1));
+    player.set_delay(-1.0);
+    let file = Chosen::File {
+        path: "/tmp/page.srt".to_owned(),
+        index: 7,
+        language: "rus".to_owned(),
+    };
+    let pages = [
+        (file, vec![], Some(1), sidecar(RUSSIAN)),
+        (
+            Chosen::Track(2),
+            vec!["eng", "fre"],
+            Some(2),
+            embedded(2, "fre"),
+        ),
+        (Chosen::Off, vec!["eng"], None, Some(Pick::Off)),
+    ];
+    for (chosen, languages, on, kept) in pages {
+        // The film opens with it already on the screen.
+        player.open_with(&languages, None);
+        if matches!(chosen, Chosen::File { .. }) {
+            player.add("/tmp/page.srt", Some("rus"));
+        }
+        player.now.selected = on;
+        player.look();
+        player.arrive(HEBREW);
+        assert_eq!(player.on(), on, "nothing is decided before it is known");
+        let mut listing = player.listing();
+        listing.chosen = Some(chosen);
+        player.now.listing = Some(listing);
+        player.look();
+        assert_eq!(player.on(), on);
+        assert_eq!(player.sent, [Action::Delay(-1.0)]);
+        assert_eq!(player.kept("film"), kept);
+    }
+    // In a private session it holds as well, and nothing is kept.
+    player.now.film = Film::Nobody;
+    player.page(&[], Chosen::Off);
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), None);
+    player.film("private");
+    player.look();
+    assert_eq!((player.on(), player.kept("private")), (None, None));
+}
+
+#[test]
+fn a_choice_on_the_page_that_could_not_be_read_at_once_still_wins() {
+    let mut player = Player::new("he,heb");
+    let page = Chosen::Missing {
+        index: 7,
+        language: "rus".to_owned(),
+    };
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.choose(Some(1));
+    player.page(&["eng"], page.clone());
+    player.arrive(HEBREW);
+    assert_eq!(
+        player.on(),
+        Some(1),
+        "neither the remembered one nor Settings"
+    );
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(3));
+    assert_eq!(player.kept("film"), sidecar(RUSSIAN), "it is the viewer's");
+    player.choose(Some(2));
+    // It does not come at all, or nothing loads it.
+    player.page(&[], page.clone());
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), None);
+    player.fail(&[7]);
+    assert_eq!(player.on(), Some(1), "the remembered one");
+    player.choose(None);
+    player.now.loads = false;
+    player.page(&["eng"], page.clone());
+    assert_eq!(player.on(), None, "the remembered Off");
+    player.now.loads = true;
+    // What the viewer picks meanwhile stays.
+    player.page(&["eng"], page);
+    player.choose(Some(1));
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1));
+}
+
+#[test]
+fn a_film_that_plays_before_its_account_is_known_waits_for_its_own_choice() {
+    let mut player = Player::new("ru,rus");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.choose(None);
+    player.set_delay(-1.0);
+    player.now.film = Film::Unknown;
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert!(player.sent.is_empty(), "nor the language of Settings");
+    player.film("film");
+    player.look();
+    assert_eq!((player.on(), player.now.delay), (None, -1.0));
+    // What the viewer does meanwhile is kept as soon as the account is known.
+    player.now.film = Film::Unknown;
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.choose(Some(1));
+    player.film("film");
+    player.look();
+    assert_eq!(player.on(), Some(1));
+    assert_eq!(player.kept("film"), sidecar(HEBREW));
+}
+
+#[test]
+fn the_next_episode_takes_over_the_language_or_off_and_never_the_delay() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    player.choose(Some(1));
+    player.set_delay(-2.0);
+    player.now.preferred = Some("ru,rus".to_owned());
+    for episode in ["two", "three"] {
+        player.next(episode, &["eng"]);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), Some(1), "Hebrew is still to come");
+        player.arrive(HEBREW);
+        assert_eq!((player.on(), player.now.delay), (Some(3), 0.0), "{episode}");
+        assert_eq!(player.kept(episode), None, "it is not chosen for this one");
+    }
+    player.choose(None);
+    player.next("four", &["eng"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+    // Its own choice goes first, and is what the next one takes over.
+    player.next("film", &[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1));
+    player.server.clear();
+    player.next("five", &["rus", "he-IL"]);
+    assert_eq!(player.on(), Some(2), "inside the film, by another name");
+}
+
+#[test]
+fn an_episode_without_the_language_goes_back_to_settings_and_another_film_takes_nothing() {
+    let mut player = Player::new("ru,rus");
+    player.server = vec![listed(RUSSIAN, 0)];
+    player.open(&["rus", "heb"]);
+    player.choose(Some(2));
+    player.next("two", &["eng"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2), "no Hebrew here, so Russian");
+    player.next("three", &["heb"]);
+    player.film("film");
+    player.open(&["rus", "heb"]);
+    assert_eq!(player.on(), Some(2));
+    player.memory.follow("okpjellyfin://never/Film.mkv"); // it was not opened after all
+    player.film("another");
+    player.open(&["eng", "heb"]);
+    assert_eq!(player.on(), Some(1));
+}
+
+#[test]
+fn the_next_episode_takes_nothing_from_a_private_session_or_a_cleared_history() {
+    let mut player = Player::new("");
+    player.now.film = Film::Nobody;
+    player.open(&["eng", "heb"]);
+    player.choose(Some(2));
+    player.next("two", &["eng", "heb"]);
+    assert_eq!(player.on(), Some(1));
+    player.film("film");
+    player.open(&["eng", "heb"]);
+    player.choose(Some(2));
+    player.memory.clear().unwrap();
+    player.next("three", &["eng", "heb"]);
+    assert_eq!(player.on(), Some(1));
+}
+
+#[test]
+fn a_language_has_one_name_whatever_the_film_or_the_server_calls_it() {
+    let french = (7, "fre");
+    let mut player = Player::new("fr,fra");
+    player.server = vec![listed(french, 0)];
+    player.open(&[]);
+    player.arrive(french);
+    assert_eq!(player.on(), Some(1));
+    for (one, other) in [
+        ("en-US", "eng"),
+        ("ger", "deu"),
+        ("de", "ger"),
+        ("iw", "heb"),
+        ("RUS", "ru_RU"),
+        ("cze", "cs"),
+        ("mac", "mkd"),
+    ] {
+        assert!(name_of(Some(one)).is_some());
+        assert_eq!(name_of(Some(one)), name_of(Some(other)), "{one}");
+    }
+    assert_ne!(name_of(Some("ru")), name_of(Some("uk")));
+    assert_eq!(name_of(Some("x-klingon")).as_deref(), Some("x"));
+    for nothing in ["und", "", " ", "zxx", "mul"] {
+        assert_eq!(name_of(Some(nothing)), None);
+    }
+}
+
+#[test]
+fn a_track_is_turned_on_only_once_the_engine_has_its_file() {
+    let mut player = Player::new("ru,rus");
+    player.open(&[]);
+    player.now.served = vec![(7, path(RUSSIAN))];
+    player.look();
+    assert!(player.sent.is_empty(), "it is still loading");
+    player.add(&path(RUSSIAN), Some("rus"));
+    player.look();
+    assert_eq!(player.on(), Some(1));
+    assert_eq!(player.sent, [Action::Select(Some(1))], "once");
+}
+
+#[test]
+fn a_choice_of_a_track_that_is_not_reported_yet_is_kept_when_it_is() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    let tracks = std::mem::take(&mut player.now.tracks);
+    player.choose(Some(1));
+    player.set_delay(-2.0);
+    assert_eq!(player.memory.choices.choice("film"), None);
+    player.now.tracks = tracks;
+    player.look();
+    assert_eq!(player.kept("film"), sidecar(RUSSIAN));
+    assert_eq!(player.kept_delay("film"), Some(-2.0));
+    assert!(player.sent.is_empty());
+}
+
+#[test]
+fn a_row_that_opens_again_at_the_same_address_begins_anew() {
+    let mut player = Player::new("ru,rus");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    player.choose(None);
+    // Repeat One: the film is loaded again, with a track of its own turned on.
+    player.now.opening = 1;
+    let listing = Some(player.listing());
+    player.load(&["eng"], listing.clone());
+    assert_eq!(player.on(), None, "the remembered Off");
+    player.film("another");
+    player.now.opening = 2;
+    player.load(&[], listing);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1), "nothing is left of the choice before");
+}
+
+/// Retry, or a film that comes back from under a song. macOS leaves this to its session.
+#[test]
+fn a_film_that_loads_once_more_goes_on_with_a_choice_that_is_written_nowhere() {
+    let mut player = Player::new("ru,rus");
+    player.now.film = Film::Nobody;
+    player.open(&["eng"]);
+    player.arrive(HEBREW);
+    player.at_once = false; // the engine needs a moment
+    player.choose(Some(2));
+    player.answer();
+    player.look();
+    player.at_once = true;
+    let listing = Some(player.listing());
+    player.now.opening = 1;
+    player.now.again = true;
+    player.load(&["eng"], listing.clone());
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1), "Hebrew is still to come");
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(3));
+    // Off, and the film loads again before the engine has answered.
+    player.at_once = false;
+    player.choose(None);
+    player.at_once = true;
+    player.now.opening = 5;
+    player.load(&["eng"], listing.clone());
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), None);
+    player.choose(Some(2));
+    // The session is over: the film goes on, and nothing of it is written down.
+    player.film("film");
+    player.now.opening = 2;
+    player.load(&["eng"], listing.clone());
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(2));
+    assert_eq!(player.memory.choices.choice("film"), None);
+    // Opened by the viewer it is a new film.
+    player.now.again = false;
+    player.now.opening = 3;
+    player.load(&["eng"], listing);
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(1));
+}
+
+#[test]
+fn a_choice_right_before_the_film_loads_again_is_kept_too() {
+    let mut player = Player::new("");
+    player.open(&["eng"]);
+    player.arrive(HEBREW);
+    player.choose(Some(2));
+    for (choice, kept) in [(None, Some(Pick::Off)), (Some(2), sidecar(HEBREW))] {
+        let before = player.kept("film");
+        player.at_once = false;
+        player.choose(choice);
+        assert_eq!(player.kept("film"), before, "the engine does not have it");
+        player.at_once = true;
+        player.now.opening += 1;
+        player.now.again = true;
+        let listing = Some(player.listing());
+        player.load(&["eng"], listing);
+        player.arrive(HEBREW);
+        assert_eq!((player.on(), player.kept("film")), (choice, kept));
+    }
+}
+
+#[test]
+fn a_delay_stays_with_its_own_file() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    player.choose(Some(1));
+    player.add_file(MINE);
+    player.set_delay(-3.0);
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1));
+    assert_eq!(player.now.delay, 0.0, "that was the time of the added file");
+    player.set_delay(1.5);
+    player.add_file(MINE);
+    player.set_delay(-3.0);
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.now.delay, 1.5);
+    // A file of the server that was chosen on the page is the server's.
+    player.film("page");
+    let mut listing = player.listing();
+    listing.chosen = Some(Chosen::File {
+        path: "/tmp/page.srt".to_owned(),
+        index: 7,
+        language: "rus".to_owned(),
+    });
+    player.open_with(&[], Some(listing));
+    player.add("/tmp/page.srt", Some("rus"));
+    player.now.selected = Some(1);
+    player.look();
+    player.set_delay(2.0);
+    assert_eq!(player.kept_delay("page"), Some(2.0));
+}
+
+#[test]
+fn a_choice_made_before_the_film_is_known_stays() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.choose(Some(1));
+    player.set_delay(-1.0);
+    player.open_with(&["eng"], None);
+    player.set_delay(2.0);
+    player.choose(None);
+    player.now.listing = Some(player.listing());
+    player.arrive(HEBREW);
+    assert_eq!((player.on(), player.now.delay), (None, 2.0));
+    assert!(player.sent.is_empty());
+}
+
+#[test]
+fn without_a_list_the_files_that_are_there_are_still_used() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.choose(Some(1));
+    player.film("another");
+    player.now.preferred = Some("ru,rus".to_owned());
+    player.open_with(&["eng"], None);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1), "it may still come");
+    player.now.listing = Some(Listing::default());
+    player.look();
+    assert_eq!(player.on(), Some(3));
+    player.film("film");
+    player.open_with(&[], Some(Listing::default()));
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(1), "and so is the remembered choice");
+}
+
+#[test]
+fn the_reply_about_the_open_film_is_understood() {
+    let chosen = |chosen: Value| Listing::from_reply(&json!({"chosen": chosen})).chosen;
+    assert_eq!(chosen(json!({"off": {}})), Some(Chosen::Off));
+    assert_eq!(chosen(json!({"track": {"id": 2}})), Some(Chosen::Track(2)));
+    let (index, language) = (3, "rus".to_owned());
+    assert_eq!(
+        chosen(json!({"missing": {"index": 3, "language": "rus"}})),
+        Some(Chosen::Missing {
+            index,
+            language: language.clone()
+        })
+    );
+    assert_eq!(
+        chosen(json!({"file": {"path": "/a", "index": 3, "language": "rus"}})),
+        Some(Chosen::File {
+            path: "/a".to_owned(),
+            index,
+            language
+        })
+    );
+    let listing = Listing::from_reply(&json!({"item": "a", "edition": "b", "tracks": [
+        {"index": 1, "language": "rus", "forced": true},
+        {"index": 2, "language": "rus", "hearingImpaired": true},
+        {"index": 3, "language": "rus"},
+    ]}));
+    let ranks: Vec<_> = listing.tracks.unwrap().iter().map(|it| it.rank).collect();
+    assert_eq!(ranks, [2, 1, 0]);
+    assert_eq!(listing.item.as_deref(), Some("a"));
+    assert_eq!(Listing::from_reply(&json!({})), Listing::default());
+}
+
+#[test]
+fn an_embedded_track_comes_back_only_in_the_same_file() {
+    let mut player = Player::new("");
+    player.open(&["eng", "rus"]);
+    player.choose(Some(2));
+    player.open(&["eng", "rus"]);
+    assert_eq!(player.on(), Some(2));
+    player.open(&["eng", "fre"]);
+    assert_eq!(player.on(), Some(1));
+}
+
+#[test]
+fn the_delay_comes_back_and_can_be_taken_away() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    player.set_delay(-2.4);
+    player.open(&[]);
+    assert_eq!((player.on(), player.now.delay), (None, -2.4));
+    player.set_delay(0.0);
+    player.open(&[]);
+    assert_eq!(player.now.delay, 0.0);
+    assert!(player.sent.is_empty());
+
+    // One that is overtaken before the engine gets to it does not stop the keeping.
+    player.set_delay(-2.4);
+    player.at_once = false;
+    player.open(&[]);
+    player.waiting.clear();
+    for delay in [1.0, 1.5] {
+        player.set_delay(delay);
+        player.answer();
+        player.look();
+        assert_eq!(player.kept_delay("film"), Some(delay));
+    }
+}
+
+#[test]
+fn only_the_viewer_turns_subtitles_off_and_moves_the_delay() {
+    // What the engine shows for a moment while files change.
+    fn lose(player: &mut Player) {
+        let now = &mut player.now;
+        (now.tracks, now.selected) = (vec![], None);
+        (now.delay, now.asked_delay) = (0.0, 0.0);
+        player.look();
+    }
+    type Happens = fn(&mut Player);
+    let moments: [(&str, Happens); 4] = [
+        ("the end of the file", lose),
+        ("another film begins", |player| {
+            lose(player);
+            player.film("another");
+            player.open(&[]);
+            lose(player);
+            assert_eq!(player.memory.choices.choice("another"), None);
+        }),
+        ("a private session and back", |player| {
+            player.now.film = Film::Nobody;
+            lose(player);
+            player.film("film");
+            player.look();
+        }),
+        ("a file added by hand", |player| {
+            player.add_file(MINE);
+            lose(player);
+        }),
+    ];
+    for (moment, happens) in moments {
+        let mut player = Player::new("");
+        player.open(&[]);
+        player.arrive(HEBREW);
+        player.arrive(RUSSIAN);
+        player.choose(Some(2));
+        player.set_delay(-2.4);
+        happens(&mut player);
+        assert_eq!(player.kept("film"), sidecar(RUSSIAN), "{moment}");
+        assert_eq!(player.kept_delay("film"), Some(-2.4), "{moment}");
+    }
+}
+
+#[test]
+fn nothing_of_a_private_session_is_kept() {
+    let mut player = Player::new("");
+    player.now.film = Film::Nobody;
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    player.choose(Some(1));
+    player.set_delay(1.0);
+    player.film("film"); // the session ends while the film goes on
+    player.look();
+    assert_eq!(player.memory.choices.choice("film"), None);
+    // It ends before the engine has what was chosen in it.
+    player.now.film = Film::Nobody;
+    player.at_once = false;
+    player.choose(None);
+    player.film("film");
+    player.look();
+    player.answer();
+    player.look();
+    assert_eq!(player.on(), None);
+    assert_eq!(player.memory.choices.choice("film"), None);
+    player.choose(Some(1));
+    player.now.film = Film::Nobody; // and one begins before the engine has answered
+    player.look();
+    player.answer();
+    player.look();
+    player.film("film");
+    player.look();
+    assert_eq!(player.memory.choices.choice("film"), None);
+}
+
+#[test]
+fn a_choice_made_before_the_film_was_seen_is_not_taken_back() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    player.choose(Some(1));
+    player.now.location = "okpjellyfin://new/Film.mkv".to_owned();
+    player.choose(None);
+    assert_eq!((player.on(), player.kept("film")), (None, Some(Pick::Off)));
+}
+
+#[test]
+fn accounts_films_and_editions_have_choices_of_their_own() {
+    let films = [
+        Film::of("anna", "a1", ""),
+        Film::of("boris", "a1", ""),
+        Film::of("anna", "a1", "4K"),
+        Film::of("anna", "a2", ""),
+    ];
+    for (at, film) in films.iter().enumerate() {
+        assert!(!films[..at].contains(film));
+        assert!(film.key().is_some_and(|key| key.len() == 64));
+    }
+    // SHA-256 of the three lines, as `JellyfinSubtitleMemory.digest` has it.
+    let abc = "ea7fb08b7a2dc4619ffb7c7bb38d95a2047935fa165d71b12efd3852a2e6d0cc";
+    assert_eq!(Film::of("a", "b", "c"), known(abc));
+}
+
+#[test]
+fn choices_are_on_disk_and_go_with_the_history() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("data/jellyfin-subtitles.json");
+    let restarted = || SubtitleMemory::new(SubtitleChoices::at(file.clone()));
+    let mut player = Player::new("");
+    player.memory = restarted();
+    player.now.film = Film::of("account", "26d0a6ed", "edition");
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    player.choose(Some(1));
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("26d0a6ed") && !saved.contains("account"));
+    player.memory = restarted();
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1), "after a restart");
+    player.memory.clear().unwrap();
+    assert!(!file.exists());
+    player.choose(None);
+    assert!(
+        !file.exists(),
+        "the open film is kept when it is opened anew"
+    );
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+    player.choose(Some(1));
+    assert!(file.exists());
+}

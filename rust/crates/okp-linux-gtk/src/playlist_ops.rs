@@ -2515,6 +2515,7 @@ pub(crate) fn save_current_preferences_with_subtitle_delay(
     subtitle_delay: f64,
 ) {
     save_current_preferences_impl(state, Some(subtitle_delay), None, None);
+    crate::file_choices::delay_asked(&mut state.borrow_mut());
 }
 
 /// Persist the subtitle scale just sent to mpv instead of re-reading the asynchronous observed
@@ -3367,7 +3368,7 @@ pub(crate) fn load_subtitle_import(
 
     match result {
         Some(Ok(())) => {
-            crate::file_choices::subtitle_added(&mut state.borrow_mut());
+            crate::file_choices::subtitle_added(&mut state.borrow_mut(), &path);
             true
         }
         Some(Err(error)) => {
@@ -3408,7 +3409,7 @@ pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
         };
 
         if matches!(result, Some(Ok(()))) {
-            crate::file_choices::subtitle_added(&mut state.borrow_mut());
+            crate::file_choices::subtitle_added(&mut state.borrow_mut(), &path);
         } else {
             retry.push(path);
         }

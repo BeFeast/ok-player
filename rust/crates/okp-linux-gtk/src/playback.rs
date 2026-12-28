@@ -1250,6 +1250,8 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     let films = crate::queue_resume::open_films(state);
     let library = state.library.upgrade();
     let films_cleared = library.is_none_or(|library| library.clear_viewing(&films));
+    // So are the subtitles chosen for them.
+    let subtitles = state.server_film.memory.clear();
     // The side panel and History/Continue Watching surfaces read directly from
     // this store on their next UI poll. Clearing the pending restore state keeps
     // the currently open file from re-applying data that no longer exists.
@@ -1258,6 +1260,7 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     if !films_cleared {
         return Err(std::io::Error::other("a place in a Jellyfin film stays"));
     }
+    subtitles?;
     Ok(removed)
 }
 
