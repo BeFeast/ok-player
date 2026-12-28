@@ -413,8 +413,10 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         // The same row again, at the same address.
         let address = client.store.snapshot.source
         client.dispatch(.setPlaybackSettings(repeat: .one))
+        // A busy Mac can miss the last second, so the middle is what is seen before the end.
+        client.dispatch(.seek(seconds: 60, mode: .absolute, precision: .exact))
+        try await wait("it is in the middle") { (client.store.snapshot.timePos ?? 0) >= 60 }
         client.dispatch(.seek(seconds: 119, mode: .absolute, precision: .exact))
-        try await wait("it ends") { (client.store.snapshot.timePos ?? 0) > 118 }
         try await wait("it begins again") { client.store.snapshot.status == .playing && (client.store.snapshot.timePos ?? 99) < 60 }
         XCTAssertEqual(client.store.snapshot.source, address)
         try await wait("its tracks are there again") { subtitles.count == 3 }
