@@ -395,6 +395,23 @@ pub(crate) fn library_row_meta(entry: &Value) -> String {
         .join(" · ")
 }
 
+/// "Folder · 17 videos": what a place to open is, and how much is inside when the server
+/// says so. The bare word alone does not tell what the folder is for.
+fn folder_caption(entry: &Value) -> String {
+    let kind = entry["kind"].as_str().unwrap_or("Folder");
+    let Some(count) = entry["itemCount"].as_u64() else {
+        return kind.to_owned();
+    };
+    let noun = match (entry["videosOnly"] == true, count) {
+        (_, 0) => return format!("{kind} · Empty"),
+        (true, 1) => "video",
+        (true, _) => "videos",
+        (false, 1) => "item",
+        (false, _) => "items",
+    };
+    format!("{kind} · {count} {noun}")
+}
+
 /// The fraction watched, when it is worth a progress bar.
 fn entry_progress(entry: &Value) -> Option<f64> {
     let pos = entry["video"]["position"]
@@ -3046,9 +3063,7 @@ impl LibrarySurface {
         crate::home_view::break_without_hyphens(&title);
         text.append(&title);
         let meta = match (&action, library_row_meta(entry)) {
-            (EntryAction::Open, meta) if meta.is_empty() => {
-                entry["kind"].as_str().unwrap_or("Folder").to_owned()
-            }
+            (EntryAction::Open, meta) if meta.is_empty() => folder_caption(entry),
             (_, meta) => meta,
         };
         if !meta.is_empty() {
@@ -3211,7 +3226,7 @@ impl LibrarySurface {
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join(", "),
-            (EntryAction::Open, _) => entry["kind"].as_str().unwrap_or("Folder").to_owned(),
+            (EntryAction::Open, _) => folder_caption(entry),
             (EntryAction::Photo, _) => "Photo".to_owned(),
             _ if entry["episodeLabel"].is_string() => {
                 entry["episodeLabel"].as_str().unwrap_or("").to_owned()
@@ -5279,6 +5294,20 @@ mod tests {
         let no_year = json!({"id": "b", "duration": 2880.0});
         assert_eq!(library_row_meta(&no_year), "48 min");
         assert_eq!(library_row_meta(&json!({"id": "c"})), "");
+    }
+
+    #[test]
+    fn a_folder_caption_tells_how_much_is_inside() {
+        let folder = |count: u64, videos: bool| {
+            folder_caption(
+                &json!({"kind": "Folder", "folder": true, "itemCount": count, "videosOnly": videos}),
+            )
+        };
+        assert_eq!(folder(17, true), "Folder · 17 videos");
+        assert_eq!(folder(1, true), "Folder · 1 video");
+        assert_eq!(folder(24, false), "Folder · 24 items");
+        assert_eq!(folder(0, true), "Folder · Empty");
+        assert_eq!(folder_caption(&json!({"kind": "Series"})), "Series");
     }
 
     fn rows() -> Vec<Value> {

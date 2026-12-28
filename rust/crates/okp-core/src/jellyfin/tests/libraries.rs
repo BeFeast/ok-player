@@ -1636,3 +1636,63 @@ fn review_1667_no_tv_source_is_not_a_policy_refusal() {
     assert!(reply["policyRefusal"].is_null());
     calls.join().unwrap();
 }
+
+#[test]
+fn a_folder_says_how_much_of_it_the_viewer_can_open() {
+    let folder = |n| {
+        let mut row = child(n, 5, "Awards 2026", "Folder");
+        row["RecursiveItemCount"] = 17.into();
+        row
+    };
+    let mut labelled = child(5, 9, "Labelled", "Movie");
+    labelled["Genres"] = json!(["Adult"]);
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Films", "movies"),
+            root(2, "Clips", "homevideos"),
+        ]),
+        page(vec![folder(1)]),
+        page(vec![folder(2)]),
+        page(vec![root(1, "Films", "movies")]),
+        page(vec![folder(50)]),
+        page(vec![
+            // The storage directory of the library is among its own contents.
+            child(1, 50, "films", "Folder"),
+            folder(50),
+            child(5, 6, "Extras", "Folder"),
+            child(5, 7, "Opening", "Movie"),
+            child(6, 8, "Interview", "Movie"),
+            labelled,
+            child(50, 10, "Beside the folder", "Movie"),
+        ]),
+        page(vec![root(1, "Films", "movies")]),
+        page(vec![folder(1)]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility", "libraries":true, "show_adult":true, "private_libraries":[]}),
+    );
+    let films = children(&mut client, 1, 1, 0);
+    assert_eq!(films["entries"][0]["itemCount"], 17);
+    assert_eq!(films["entries"][0]["videosOnly"], true);
+    let clips = children(&mut client, 2, 2, 0);
+    assert_eq!(clips["entries"][0]["itemCount"], 17);
+    assert_eq!(clips["entries"][0]["videosOnly"], false);
+    // Labelled titles are hidden now, and the number is of what the folder will list.
+    request(
+        &mut client,
+        json!({"action":"visibility", "libraries":true, "show_adult":false, "private_libraries":[]}),
+    );
+    let filtered = children(&mut client, 1, 1, 0);
+    assert_eq!(filtered["entries"][0]["itemCount"], 2);
+    // A private library needs proof of ancestry for each title: no number.
+    configure(&mut client, false);
+    let private = children(&mut client, 1, 1, 0);
+    assert_eq!(private["entries"][0]["title"], "Awards 2026");
+    assert!(private["entries"][0]["itemCount"].is_null());
+    let calls = calls.join().unwrap();
+    assert!(calls[2].line.contains("RecursiveItemCount"));
+}
