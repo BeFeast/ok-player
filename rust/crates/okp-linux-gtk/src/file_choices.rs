@@ -272,19 +272,26 @@ pub(crate) fn add_server_subtitles(state: &mut PlayerState) {
     let Some(mpv) = state.mpv.as_ref() else {
         return;
     };
-    for file in state.server_subtitles.arrived() {
-        let Some(path) = file.path().to_str() else {
-            continue;
-        };
-        if let Err(error) = mpv.add_server_subtitle(path, file.language()) {
-            eprintln!("Failed to add a subtitle of the server: {error}");
-        }
-    }
     let awaited = state.choices.file.awaited;
-    if awaited == ServerPicks::default() {
+    if !state.server_subtitles.is_busy() && awaited == ServerPicks::default() {
         return;
     }
     let tracks = mpv.observed_tracks();
+    let has = |path: &Path| {
+        let mut files = tracks
+            .iter()
+            .filter_map(|it| it.external_filename.as_deref());
+        files.any(|file| Path::new(file) == path)
+    };
+    if let Some(file) = state.server_subtitles.next_file(has)
+        && let Some(path) = file.path().to_str()
+        && let Err(error) = mpv.add_server_subtitle(path, file.language())
+    {
+        eprintln!("Failed to add a subtitle of the server: {error}");
+    }
+    if awaited == ServerPicks::default() {
+        return;
+    }
     let there = |index: Option<i32>| {
         let mut subtitles = tracks.iter().filter(|it| it.kind == TrackKind::Subtitle);
         let of_index = |path: &str| state.server_subtitles.index_of(path);

@@ -1,8 +1,8 @@
 //! The subtitle files that lie beside an open film on the server, one after another.
 //!
 //! libmpv reads only the film. A shell calls [`SubtitleLoader::begin`] when the engine has loaded
-//! one, looks at [`SubtitleLoader::arrived`] with each poll and adds what is there to the engine,
-//! without choosing it. A file lives as long as its film is open: libmpv and the search in the
+//! one, asks for [`SubtitleLoader::next_file`] with each poll and adds that file to the engine, without
+//! choosing it. A file lives as long as its film is open: libmpv and the search in the
 //! text read it again.
 
 use super::subtitles;
@@ -12,6 +12,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// How long the engine may take for one file before the next is given to it all the same.
+const ENGINE_WAIT: Duration = Duration::from_secs(2);
 
 /// The title that the track gets in the engine: the labels know it by that.
 pub const SUBTITLE_TITLE: &str = "Jellyfin";
@@ -73,6 +77,9 @@ impl Drop for Job {
 pub struct SubtitleLoader {
     job: Option<Job>,
     files: Vec<ServerSubtitle>,
+    /// So many of them were given to the engine, the last one at this time.
+    given: usize,
+    given_at: Option<Instant>,
 }
 
 impl SubtitleLoader {
@@ -123,27 +130,39 @@ impl SubtitleLoader {
         });
     }
 
-    /// The files that came since the last call, in the order of the server.
-    pub fn arrived(&mut self) -> &[ServerSubtitle] {
-        let known = self.files.len();
-        if let Some(job) = &self.job {
-            loop {
-                match job.arrivals.try_recv() {
-                    Ok(file) => self.files.push(file),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.job = None;
-                        break;
-                    }
-                }
-            }
+    /// The next file for the engine, once that `has` the one before. It would add several at once in
+    /// any order, and they are in that of the server.
+    pub fn next_file(&mut self, has: impl FnOnce(&Path) -> bool) -> Option<&ServerSubtitle> {
+        self.take_in();
+        let next = self.files.get(self.given)?;
+        if let (Some(at), Some(last)) = (self.given_at, self.given.checked_sub(1))
+            && at.elapsed() < ENGINE_WAIT
+            && !has(self.files[last].path())
+        {
+            return None;
         }
-        &self.files[known..]
+        self.given += 1;
+        self.given_at = Some(Instant::now());
+        Some(next)
     }
 
-    /// Whether more files may come.
+    fn take_in(&mut self) {
+        while let Some(job) = &self.job {
+            match job.arrivals.try_recv() {
+                Ok(file) => self.files.push(file),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => self.job = None,
+            }
+        }
+    }
+
+    /// Whether the engine may still get a file.
     #[must_use]
-    pub fn is_loading(&self) -> bool {
+    pub fn is_busy(&self) -> bool {
+        self.is_loading() || self.given < self.files.len()
+    }
+
+    fn is_loading(&self) -> bool {
         self.job.is_some()
     }
 
@@ -154,8 +173,7 @@ impl SubtitleLoader {
 
     /// The film is gone, and its files with it.
     pub fn clear(&mut self) {
-        self.job = None;
-        self.files.clear();
+        *self = Self::default();
     }
 
     /// The file that the engine has under `path`.
@@ -171,7 +189,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::path::PathBuf;
-    use std::time::{Duration, Instant};
 
     const SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\nשלום\n";
 
@@ -183,16 +200,21 @@ mod tests {
         ]})
     }
 
-    /// The numbers that come until the server is done.
+    /// The numbers that come until the server is done. The engine has each file at once.
     fn all(loader: &mut SubtitleLoader) -> Vec<i32> {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut came = Vec::new();
-        while loader.is_loading() {
+        loop {
+            let loading = loader.is_loading();
+            while let Some(file) = loader.next_file(|_| true) {
+                came.push(file.index());
+            }
+            if !loading {
+                return came;
+            }
             assert!(Instant::now() < deadline, "the reader never ended");
-            came.extend(loader.arrived().iter().map(ServerSubtitle::index));
             std::thread::sleep(Duration::from_millis(1));
         }
-        came
     }
 
     #[test]
@@ -204,7 +226,7 @@ mod tests {
             Some(_) => Some(json!({"srt":SRT})),
         });
         assert_eq!(all(&mut loader), [0, 3]);
-        assert!(loader.arrived().is_empty(), "each comes once");
+        assert!(loader.next_file(|_| true).is_none(), "each comes once");
         let paths: Vec<PathBuf> = loader.files.iter().map(|it| it.path().into()).collect();
         for path in &paths {
             assert_eq!(std::fs::read_to_string(path).unwrap(), SRT);
@@ -224,29 +246,50 @@ mod tests {
     }
 
     #[test]
-    fn what_comes_after_another_film_was_opened_is_dropped() {
-        let (go, wait) = mpsc::channel::<()>();
-        let (written, writes) = mpsc::channel();
+    fn the_engine_gets_a_file_when_it_has_the_one_before() {
         let mut loader = SubtitleLoader::default();
-        loader.begin_with(move |index| match index {
-            None => Some(listing()),
-            Some(index) => {
-                let _ = written.send(index);
-                let _ = wait.recv();
-                Some(json!({"srt":SRT}))
-            }
-        });
-        assert_eq!(writes.recv(), Ok(0));
-        loader.begin_with(|index| {
-            Some(match index {
-                None => json!({"tracks":[{"index":7,"language":"ukr"}]}),
-                Some(_) => json!({"srt":SRT}),
-            })
-        });
-        go.send(()).unwrap();
-        // The first reader ends without asking for the next file.
-        assert!(writes.recv().is_err());
-        assert_eq!(all(&mut loader), [7]);
-        assert_eq!(loader.files.len(), 1);
+        loader.begin_with(|index| Some(index.map_or_else(listing, |_| json!({"srt":SRT}))));
+        while loader.is_loading() {
+            loader.take_in();
+        }
+        let first = loader.next_file(|_| false).unwrap().path().to_owned();
+        assert!(loader.next_file(|_| false).is_none(), "it is still busy");
+        let next = loader
+            .next_file(|path| path == first)
+            .map(ServerSubtitle::index);
+        assert_eq!(next, Some(1));
+        // One that the engine never takes does not hold up the others for ever.
+        loader.given_at = Instant::now().checked_sub(ENGINE_WAIT);
+        let next = loader.next_file(|_| false).map(ServerSubtitle::index);
+        assert_eq!(next, Some(3));
+    }
+
+    #[test]
+    fn what_comes_after_another_film_was_opened_is_dropped() {
+        for late in [Some(json!({"srt":SRT})), None] {
+            let (go, wait) = mpsc::channel::<()>();
+            let (written, asked) = mpsc::channel();
+            let mut loader = SubtitleLoader::default();
+            loader.begin_with(move |index| match index {
+                None => Some(listing()),
+                Some(index) => {
+                    let _ = written.send(index);
+                    let _ = wait.recv();
+                    late.clone()
+                }
+            });
+            assert_eq!(asked.recv(), Ok(0));
+            loader.begin_with(|index| {
+                Some(match index {
+                    None => json!({"tracks":[{"index":7,"language":"ukr"}]}),
+                    Some(_) => json!({"srt":SRT}),
+                })
+            });
+            go.send(()).unwrap();
+            // The first reader ends without asking for the next file.
+            assert!(asked.recv().is_err());
+            assert_eq!(all(&mut loader), [7]);
+            assert_eq!(loader.files.len(), 1);
+        }
     }
 }
