@@ -44,17 +44,13 @@ final class JellyfinDirectory {
     // Filtered results have their own scroll target. A match may be far
     // from the row that was visible before the user started typing.
     var filteredAnchor: String?
-    var filter = "" {
-        didSet { if picking && !filter.isEmpty { filtersPicking = true } }
-    }
+    var filter = ""
     var listMode = false
     var photo: JellyfinNode?
     /// Clicks pick videos for a playlist instead of opening them.
     private(set) var picking = false
     private(set) var picked: [String: JellyfinNode] = [:]
     private var pickedLast: String?
-    /// This choice of videos has used the filter, so its field stays, even while it is empty.
-    private(set) var filtersPicking = false
     /// The server order of this list. Album tracks have none.
     private(set) var sort: JellyfinSort?
     /// Whether the core applies an order here. Unknown until the first page.
@@ -77,7 +73,6 @@ final class JellyfinDirectory {
 
     func startPicking(_ node: JellyfinNode? = nil) {
         picking = true
-        if !filter.isEmpty { filtersPicking = true }
         if let node { pick(node, through: false, in: []) }
     }
 
@@ -85,7 +80,6 @@ final class JellyfinDirectory {
         picking = false
         picked = [:]
         pickedLast = nil
-        filtersPicking = false
     }
 
     /// Add or remove one video. With `through`, add every video of `rows`
