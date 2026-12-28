@@ -581,6 +581,80 @@ impl Player {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn only_the_text_that_stays_in_the_filter_is_searched_for() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "A Night at Sea")]);
+        server.host.library.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        let searched = || -> Vec<String> {
+            let lines = server.host.lines.lock().unwrap();
+            let terms = lines.iter().filter_map(|line| {
+                let (_, rest) = line.split_once("searchTerm=")?;
+                Some(rest.split(['&', ' ']).next()?.to_owned())
+            });
+            terms.collect()
+        };
+        let type_in = |text: &str| {
+            let filter = &player.library.toolbar.filter;
+            filter.set_text(text);
+            filter.emit_by_name::<()>("search-changed", &[]);
+        };
+        let answered = || {
+            let model = player.library.model.borrow();
+            model.found.as_ref().is_some_and(|found| !found.searching)
+        };
+        for text in ["ni", "nig", "night"] {
+            type_in(text);
+        }
+        player.until("the last text is searched for", answered);
+        assert_eq!(searched(), ["night"]);
+
+        // Something else holds the queue, and the viewer types on slowly meanwhile.
+        server.host.slow.store(true, Ordering::SeqCst);
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        for text in ["se", "sea"] {
+            type_in(text);
+            let typed = Instant::now();
+            player.until("a pause", || typed.elapsed() > SEARCH_PAUSE * 2);
+        }
+        server.host.slow.store(false, Ordering::SeqCst);
+        player.until("the last text is searched for", answered);
+        assert_eq!(searched(), ["night", "sea"]);
+
+        // A search that failed is told beside the row that matches, and Enter repeats it.
+        let status = &player.library.status;
+        server.host.away.store(true, Ordering::SeqCst);
+        type_in("at");
+        player.until("the search fails", answered);
+        assert!(status.is_visible(), "nothing says that the search failed");
+        let failed = searched().len();
+        server.host.away.store(false, Ordering::SeqCst);
+        player
+            .library
+            .toolbar
+            .filter
+            .emit_by_name::<()>("activate", &[]);
+        player.until("the text is searched for again", answered);
+        assert_eq!(searched().len(), failed + 1);
+        assert!(!status.is_visible(), "{}", status.text());
+
+        // "This computer" has nothing to search in, nor a grid.
+        type_in("night");
+        player.library.open_root(COMPUTER_ID);
+        let left = Instant::now();
+        player.until("a pause", || left.elapsed() > SEARCH_PAUSE * 2);
+        player.settle();
+        assert_eq!(searched().len(), failed + 1);
+        let toolbar = &player.library.toolbar;
+        assert!(!toolbar.view_tabs.is_visible() && !toolbar.view_toggle.is_visible());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_library_film_comes_back_after_music_where_it_was_and_is_followed_again() {
     on_gtk_thread(|| {
         let server = Server::start(vec![reported(film(FILM, "A Night at Sea"), 60.0)]);

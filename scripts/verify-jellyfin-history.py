@@ -27,6 +27,7 @@ COPY_STEP = 4 * 1024 * 1024
 COPY_REVISION = "copy-v1"
 SHOW = "de156422da74442e901315986002eb46"
 SHOW_TITLE = "Midnight Line"
+SEASON = "de156422da74442e901315986002eb47"
 EPISODES = {4: "53ad4c677b2043478921541db8745104", 5: "54bd1c677b2043478921541db8745105"}
 EDITIONS = {4: "31f12af6db174e4d942a48a45ee70004", 5: "31f12af6db174e4d942a48a45ee70005"}
 
@@ -124,7 +125,7 @@ class Series(History):
         if number == 4:
             progress.update(LastPlayedDate="2026-01-01T00:00:00Z", PlayCount=1, PlaybackPositionTicks=80_000_000)
         return {
-            "Id": EPISODES[number], "SeriesId": SHOW, "SeriesName": SHOW_TITLE,
+            "Id": EPISODES[number], "ParentId": SEASON, "SeriesId": SHOW, "SeriesName": SHOW_TITLE,
             "Name": "Last Train" if number == 4 else "The Tunnel", "Type": "Episode",
             "IndexNumber": number, "ParentIndexNumber": 1, "UserData": progress,
             "RunTimeTicks": self.server.fixture[0]["RunTimeTicks"], "MediaSourceCount": 1, "MediaType": "Video",
@@ -170,6 +171,13 @@ class Series(History):
             for n, item in EPISODES.items():
                 if path == f"/Items/{item}":
                     self.reply(self.episode(n))
+                    return
+                if path == f"/Items/{item}/Ancestors":
+                    # A search shows an episode only when every folder above it may be shown.
+                    self.reply([{"Name": "Season 1", "Id": SEASON, "Type": "Season", "ParentId": SHOW},
+                                {"Name": SHOW_TITLE, "Id": SHOW, "Type": "Series", "ParentId": hover.FOLDER},
+                                {"Name": "Series", "Id": hover.FOLDER, "Type": "CollectionFolder",
+                                 "CollectionType": "tvshows"}])
                     return
                 if path == f"/Items/{item}/PlaybackInfo":
                     self.reply({"MediaSources": [{"Id": EDITIONS[n], "Protocol": "File",

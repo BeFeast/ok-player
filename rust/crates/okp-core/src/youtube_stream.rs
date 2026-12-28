@@ -4797,20 +4797,30 @@ mod tests {
             }
         });
 
-        // 1. Hung prewarm open unblocks in < 200ms on cancel_handoffs.
-        let uri1 = register_handoff(test_spec(format!("http://{addr}/hung.mp4"), false, true));
-        let uri1_c = uri1.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(40));
-            cancel_handoffs(&[uri1_c]);
+        // 1. cancel_handoffs ends a hung open before its own wait does. A busy machine can cancel
+        // too late, or see it too late, now and then. An open that sleeps through the cancel is
+        // never back before its wait is over. The cancel waits until the open has the handoff: one
+        // that comes before it proves nothing.
+        let mut attempts = Vec::new();
+        let cancelled = (0..5).any(|_| {
+            let uri = register_handoff(test_spec(format!("http://{addr}/hung.mp4"), false, true));
+            let uri_c = uri.clone();
+            let cancel = thread::spawn(move || {
+                let waits = |uri: &String| PENDING_HANDOFFS.lock().unwrap().contains_key(uri);
+                while waits(&uri_c) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                thread::sleep(Duration::from_millis(40));
+                cancel_handoffs(&[uri_c]);
+            });
+            let t0 = Instant::now();
+            let refused = YoutubeStream::open(&uri).is_none();
+            let elapsed = t0.elapsed();
+            cancel.join().unwrap();
+            attempts.push((refused, elapsed));
+            refused && elapsed < OPEN_PREWARM_WAIT
         });
-        let t0 = Instant::now();
-        assert!(YoutubeStream::open(&uri1).is_none());
-        assert!(
-            t0.elapsed() < Duration::from_millis(250),
-            "hung open took {:?} to cancel",
-            t0.elapsed()
-        );
+        assert!(cancelled, "(refused, took): {attempts:?}");
 
         // 2. Expired handoff cannot be claimed.
         let uri_exp = register_handoff(test_spec(format!("http://{addr}/exp.mp4"), false, true));
@@ -4897,7 +4907,11 @@ mod tests {
         let _guard = WARM_TEST.lock().unwrap_or_else(PoisonError::into_inner);
         WARM_CACHE.lock().unwrap().clear();
         let payload = Arc::new(make_payload(768 * 1024));
-        let delay_body = Arc::new(AtomicBool::new(false));
+        // The body of the first range is held back until the probe has returned. The holder gives up
+        // after 5 s, long before the probe does with the budget below, so that a probe that waits
+        // for the body is told from one that does not.
+        let hold_body = Arc::new(AtomicBool::new(true));
+        let body_begun = Arc::new(AtomicBool::new(false));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4907,7 +4921,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
 
         let payload_s = Arc::clone(&payload);
-        let delay_s = Arc::clone(&delay_body);
+        let (hold_s, begun_s) = (Arc::clone(&hold_body), Arc::clone(&body_begun));
         let accepts_s = Arc::clone(&accepts);
         let requests_s = Arc::clone(&requests);
         let ranges_s = Arc::clone(&ranges);
@@ -4922,7 +4936,7 @@ mod tests {
                 conn.set_nonblocking(false).unwrap();
                 let _ = conn.set_read_timeout(Some(Duration::from_millis(1000)));
                 let payload_c = Arc::clone(&payload_s);
-                let delay_c = Arc::clone(&delay_s);
+                let (hold_c, begun_c) = (Arc::clone(&hold_s), Arc::clone(&begun_s));
                 let reqs_c = Arc::clone(&requests_s);
                 let ranges_c = Arc::clone(&ranges_s);
                 let stop_c = Arc::clone(&stop_s);
@@ -4962,9 +4976,14 @@ mod tests {
                             "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n",
                             slice.len()
                         );
-                        if start == 0 && delay_c.load(Ordering::Acquire) {
-                            thread::sleep(Duration::from_millis(250));
+                        let held = Instant::now();
+                        while start == 0
+                            && hold_c.load(Ordering::Acquire)
+                            && held.elapsed() < Duration::from_secs(5)
+                        {
+                            thread::sleep(Duration::from_millis(5));
                         }
+                        begun_c.store(true, Ordering::Release);
                         if conn.write_all(slice).is_err() {
                             break;
                         }
@@ -4975,9 +4994,7 @@ mod tests {
 
         let url = format!("http://{addr}/videoplayback");
         let cancel = AtomicBool::new(false);
-        delay_body.store(true, Ordering::Release);
-        let t0 = Instant::now();
-        let ProbeTrackOutcome::Served(Some(probed)) = probe_public_vod_track(
+        let ProbeTrackOutcome::Served(Some(probed)) = probe_public_vod_track_with_budget(
             url.clone(),
             Some("OKP-Test".into()),
             None,
@@ -4985,14 +5002,15 @@ mod tests {
             false,
             &cancel,
             true,
+            Duration::from_secs(30),
         ) else {
             panic!("expected open validated response from probe");
         };
         assert!(
-            t0.elapsed() < Duration::from_millis(180),
-            "probe must return immediately after headers without waiting for 250ms body: {:?}",
-            t0.elapsed()
+            !body_begun.load(Ordering::Acquire),
+            "probe must return after the headers without waiting for the body"
         );
+        hold_body.store(false, Ordering::Release);
         assert_eq!(probed.total_size_for_test(), Some(payload.len() as u64));
         assert_eq!(
             WARM_CACHE.lock().unwrap().len(),

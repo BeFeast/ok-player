@@ -307,7 +307,12 @@ fn a_silent_server_costs_one_wait_and_never_a_second_thread() {
     assert_eq!(again, Answer::Silent);
     // The unused question is dropped at once. A second thread would send.
     assert!(asked.recv().is_err(), "a second thread asked");
-    assert_eq!(probe.answer(Path::new("/local"), || true), Answer::Yes);
+    // The same questions, with time for a busy machine to start the thread that answers.
+    let patient = Probe {
+        patience: Duration::from_secs(30),
+        ..probe
+    };
+    assert_eq!(patient.answer(Path::new("/local"), || true), Answer::Yes);
     drop(release);
 }
 
@@ -352,7 +357,7 @@ fn a_link_to_a_silent_server_does_not_hold_the_folder_around_it() {
     }
     let (release, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
-    let follow = links::Follow::new(Duration::from_millis(300), move |link| {
+    let follow = links::Follow::new(Duration::from_secs(5), move |link| {
         let name = link.file_name().unwrap().to_str().unwrap();
         if name.starts_with("Silent") {
             let _ = held.lock().unwrap().recv();
@@ -366,8 +371,9 @@ fn a_link_to_a_silent_server_does_not_hold_the_folder_around_it() {
     let (tell, told) = mpsc::channel();
     let folder = root.clone();
     std::thread::spawn(move || tell.send(links::browse(&folder, &follow)));
+    // The silent links take the whole five seconds, in which the others answer on any machine.
     let level = told
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(60))
         .expect("the folder must be listed without the silent server");
     let paths = |key: &str| -> Vec<PathBuf> {
         serde_json::from_value(

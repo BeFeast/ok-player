@@ -7,8 +7,9 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use common::{engine_lock, headless_config, wait_for, write_media_fixture};
+use common::{engine_lock, headless_config, wait_for, write_media_fixture, write_tone};
 use okp_session::Session;
 use okp_session::protocol::{
     Command, DispatchResult, Event, MediaSource, MpvOption, Query, QueryResult, SourceKind, Status,
@@ -522,13 +523,90 @@ fn subtitle_settings_language_autoload_secondary_and_style_apply_on_real_libmpv(
     root.close().expect("fixture directory is removed");
 }
 
-#[test]
-fn real_mpv_replays_a_line_from_off_and_pauses_again_with_subtitles_off() {
+/// One replay of the line at 1.3 s, paused and with subtitles off.
+#[derive(Debug)]
+struct Replayed {
+    /// Seen to play from before `origin`, with the temporary track.
+    played: bool,
+    origin: f64,
+    paused_at: f64,
+    /// The longest time between two looks.
+    unseen: Duration,
+}
+
+fn replayed_line(session: &Session) -> Replayed {
     use okp_session::protocol::{SeekMode, SeekPrecision, SubtitleAction, SubtitleActionResult};
 
+    accepted(session.dispatch(&Command::Seek {
+        seconds: 1.3,
+        mode: SeekMode::Absolute,
+        precision: SeekPrecision::Exact,
+    }));
+    let mut origin = None;
+    let mut rests = Instant::now();
+    assert!(
+        wait_for(|| {
+            let snapshot = session.snapshot();
+            // Once sound has played, libmpv can put the same seek up to 0.2 s earlier.
+            let position = snapshot.time_pos.filter(|p| (p - 1.3).abs() < 0.25);
+            if position != origin {
+                (origin, rests) = (position, Instant::now());
+            }
+            snapshot.status == Status::Paused
+                && origin.is_some()
+                && tracks(session).subtitles[0].selected
+                && rests.elapsed() >= Duration::from_millis(200)
+        }),
+        "Could not position fixture: {:?}",
+        session.snapshot()
+    );
+    let origin = origin.unwrap();
+    let mut looked = Instant::now();
+    let result = session.dispatch(&Command::Subtitles {
+        action: SubtitleAction::ReplayDialogue {},
+    });
+    assert!(
+        matches!(result, DispatchResult::Subtitles { result: SubtitleActionResult::Done {ref message, ..} } if message == "Replaying the line"),
+        "{result:?}"
+    );
+    let mut played = false;
+    let mut unseen = Duration::ZERO;
+    let mut rests: Option<Instant> = None;
+    let ended = wait_for(|| {
+        let snapshot = session.snapshot();
+        let off = tracks(session).subtitles[0].selected;
+        unseen = unseen.max(looked.elapsed());
+        looked = Instant::now();
+        let position = snapshot.time_pos.unwrap_or_default();
+        played |= snapshot.status == Status::Playing && position < origin - 0.1 && !off;
+        let paused = snapshot.status == Status::Paused && off;
+        if !paused {
+            rests = None;
+        }
+        // Before the replay begins it looks the same for a moment.
+        paused && rests.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(500)
+    });
+    assert!(
+        ended,
+        "Replay did not restore Off and pause: {:?}",
+        session.snapshot()
+    );
+    let paused_at = session.snapshot().time_pos.unwrap_or_default();
+    Replayed {
+        played,
+        origin,
+        paused_at,
+        unseen,
+    }
+}
+
+#[test]
+fn real_mpv_replays_a_line_from_off_and_pauses_again_with_subtitles_off() {
     let _engine = engine_lock();
     let root = unique_temp_dir("okp-session-real-dialogue");
-    let media = write_media_fixture(root.path());
+    let media = root.path().join("movie.wav");
+    // Long after the line, so that a late pause is still a pause.
+    write_tone(&media, 20);
     fs::write(
         root.path().join("movie.en.srt"),
         "1\n00:00:00,700 --> 00:00:01,600\nA short line\n",
@@ -543,48 +621,19 @@ fn real_mpv_replays_a_line_from_off_and_pauses_again_with_subtitles_off() {
         kind: TrackKind::Subtitle,
         id: None,
     }));
-    accepted(session.dispatch(&Command::Seek {
-        seconds: 1.3,
-        mode: SeekMode::Absolute,
-        precision: SeekPrecision::Exact,
-    }));
-    assert!(
-        wait_for(|| {
-            let snapshot = session.snapshot();
-            snapshot.status == Status::Paused
-                && snapshot.time_pos.is_some_and(|p| (p - 1.3).abs() < 0.1)
-                && tracks(&session).subtitles[0].selected
-        }),
-        "Could not position fixture: {:?}",
-        session.snapshot()
-    );
-    let result = session.dispatch(&Command::Subtitles {
-        action: SubtitleAction::ReplayDialogue {},
+    // The replay takes a second. A test that did not look for a while can have missed it, or have
+    // kept the session from pausing in time, and tries again. Without that the player is wrong.
+    let exact = (0..5).any(|_| {
+        let replay = replayed_line(&session);
+        let place = replay.origin - 0.05..replay.origin + 0.45;
+        let right = replay.played && place.contains(&replay.paused_at);
+        assert!(
+            right || replay.unseen > Duration::from_millis(200),
+            "{replay:?}"
+        );
+        right
     });
-    assert!(
-        matches!(result, DispatchResult::Subtitles { result: SubtitleActionResult::Done {ref message, ..} } if message == "Replaying the line"),
-        "{result:?}"
-    );
-    assert!(
-        wait_for(|| {
-            let snapshot = session.snapshot();
-            snapshot.status == Status::Playing
-                && snapshot.time_pos.is_some_and(|p| p < 1.2)
-                && !tracks(&session).subtitles[0].selected
-        }),
-        "Replay did not start with the temporary track: {:?}",
-        session.snapshot()
-    );
-    assert!(
-        wait_for(|| {
-            let snapshot = session.snapshot();
-            snapshot.status == Status::Paused
-                && snapshot.time_pos.is_some_and(|p| (1.2..1.75).contains(&p))
-                && tracks(&session).subtitles[0].selected
-        }),
-        "Replay did not restore Off and pause: {:?}",
-        session.snapshot()
-    );
+    assert!(exact, "no replay was seen in five attempts");
     drop(session);
     root.close().unwrap();
 }

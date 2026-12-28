@@ -2642,6 +2642,8 @@ impl SplitTrackedHttpServer {
                         let refusals = Arc::clone(&refusals_bg);
                         let stats = Arc::clone(&stats_bg);
                         thread::spawn(move || {
+                            // Darwin inherits O_NONBLOCK from the listener.
+                            let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let mut buf = Vec::new();
                             let mut chunk = [0u8; 2048];

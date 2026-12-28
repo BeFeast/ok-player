@@ -128,6 +128,12 @@ enum Action {
         #[serde(default)]
         browse: bool,
     },
+    /// Videos with that name at any depth inside a folder that is open.
+    Find {
+        root: Uuid,
+        parent: Uuid,
+        query: String,
+    },
     Visibility {
         show_adult: bool,
         private_libraries: Vec<String>,
@@ -1066,6 +1072,30 @@ impl Jellyfin {
                         )?;
                         (Shelf::Search, browse, page, identities)
                     }
+                    Action::Find {
+                        root,
+                        parent,
+                        query,
+                    } => {
+                        if !self.libraries.is_open(&(root, parent))
+                            || !visibility.not_denied(parent)
+                        {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        // Some folders the server cannot search. Their page lists the titles itself.
+                        let searched = self.libraries.is_searched(&(root, parent));
+                        let query = if searched { query.trim() } else { "" };
+                        let (page, identities) = catalogue(
+                            server,
+                            visibility,
+                            Some(parent),
+                            false,
+                            Some(query),
+                            true,
+                            &self.viewing,
+                        )?;
+                        (Shelf::Found(root, parent), true, page, identities)
+                    }
                     Action::Discover(options) => return Ok(self.catalogue.discover(options)),
                     Action::VideoThumbnail { id } => {
                         if self.viewing.private {
@@ -1498,7 +1528,7 @@ fn allowed(
     discover::project(row, true, visibility).ok_or(Failure::NotListed)
 }
 
-/// `within` limits the search to the contents of one library.
+/// `within` limits the search to the contents of one library or folder.
 fn catalogue(
     server: &Server,
     visibility: &Visibility,
@@ -1516,13 +1546,18 @@ fn catalogue(
 > {
     visibility.retry_absent();
     let limit = PAGE_SIZE.to_string();
+    let fields = if query.is_some() {
+        format!("{},ParentId", fields(browse))
+    } else {
+        fields(browse).to_owned()
+    };
     let mut params = vec![
         ("limit", limit.as_str()),
         (
             "enableUserData",
             if viewing.private { "false" } else { "true" },
         ),
-        ("fields", fields(browse)),
+        ("fields", fields.as_str()),
     ];
     let within = within.map(|root| root.simple().to_string());
     if let Some(root) = &within {
@@ -1556,12 +1591,17 @@ fn catalogue(
         }
         let reply = server.get(path, &page_params)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-        visibility.prepare(server, &rows[..rows.len().min(PAGE_SIZE)])?;
-        for row in rows
-            .iter()
-            .take(PAGE_SIZE)
-            .filter(|row| visibility.permits(row))
-        {
+        let listed = &rows[..rows.len().min(PAGE_SIZE)];
+        if query.is_some() {
+            visibility.prepare_found(server, listed)?;
+        } else {
+            visibility.prepare(server, listed)?;
+        }
+        let permitted = |row: &&Value| match query {
+            Some(_) => visibility.permits_found(row),
+            None => visibility.permits(row),
+        };
+        for row in listed.iter().filter(permitted) {
             if items.len() == PAGE_SIZE {
                 break;
             }

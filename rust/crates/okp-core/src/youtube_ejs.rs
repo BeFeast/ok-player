@@ -2199,7 +2199,7 @@ exit 127
             fs::write(solver_dir.join("core.min.js"), TEST_CORE_JS).unwrap();
 
             let fake_worker_py = dir.join("fake-worker.py");
-            let worker_body = r#"import json, re, sys, time
+            let worker_body = r#"import json, os, re, sys, time
 worker_js = open(sys.argv[1], encoding="utf-8").read()
 wlog = sys.argv[2]
 m = re.search(r'const NONCE = "([^"]+)"', worker_js)
@@ -2220,7 +2220,12 @@ for line in sys.stdin:
         time.sleep(60)
         continue
     if player.startswith("SLOW_BG_"):
-        time.sleep(0.6)
+        # Held until the test lets go, or for less than the time a solve may take.
+        open(wlog + ".slow-begun", "w").close()
+        until = time.monotonic() + 15
+        while not os.path.exists(wlog + ".slow-release") and time.monotonic() < until:
+            time.sleep(0.005)
+        open(wlog + ".slow-over", "w").close()
     if op == "preprocess":
         if player == "STRAY_STDOUT":
             print("STRAY_NOISE_BEFORE_FRAME", flush=True)
@@ -2512,17 +2517,19 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN"
             let bg_handle = thread::spawn(move || {
                 b_bg.solve_script_for_test(&bg_script, false, WorkerPriority::Background)
             });
-            thread::sleep(Duration::from_millis(80));
-            let fg_start = Instant::now();
+            let sign = |name: &str| PathBuf::from(format!("{}.worker.{name}", log_file.display()));
+            let deadline = Instant::now() + WORKER_SOLVE_TIMEOUT;
+            while !sign("slow-begun").exists() {
+                assert!(Instant::now() < deadline, "the background solve began");
+                thread::sleep(Duration::from_millis(5));
+            }
             let fg_out = broker
                 .solve_script_for_test(&fg_script, false, WorkerPriority::Foreground)
                 .unwrap();
-            let fg_elapsed = fg_start.elapsed();
+            let waited = sign("slow-over").exists();
+            fs::write(sign("slow-release"), "").unwrap();
             assert!(fg_out.contains("\"f1\":\"PRE:f1\""), "{fg_out}");
-            assert!(
-                fg_elapsed < Duration::from_millis(450),
-                "foreground waited on slow background slot: {fg_elapsed:?}"
-            );
+            assert!(!waited, "foreground waited on slow background slot");
             assert!(
                 bg_handle
                     .join()
