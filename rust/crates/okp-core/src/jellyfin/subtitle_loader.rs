@@ -20,12 +20,17 @@ const ENGINE_WAIT: Duration = Duration::from_secs(2);
 /// The title that the track gets in the engine: the labels know it by that.
 pub const SUBTITLE_TITLE: &str = "Jellyfin";
 
+const FILE_PREFIX: &str = ".okp-server-subtitle-";
+
 /// One file of the server, readable for this user only. It is deleted with this.
 #[derive(Debug)]
 pub struct ServerSubtitle {
     index: i32,
     language: String,
     file: tempfile::TempPath,
+    /// Locked for as long as the player has the file: see [`remove_left_behind`].
+    #[cfg(unix)]
+    _lock: std::fs::File,
 }
 
 impl ServerSubtitle {
@@ -49,15 +54,51 @@ impl ServerSubtitle {
     fn write(index: i32, language: &str, srt: &str) -> std::io::Result<Self> {
         // Neither the name of the film nor that of the server gets into the file system.
         let mut file = tempfile::Builder::new()
-            .prefix(".okp-server-subtitle-")
+            .prefix(FILE_PREFIX)
             .suffix(&format!(".{language}.srt"))
             .tempfile()?;
+        #[cfg(unix)]
+        {
+            // Where the folder knows no locks, nobody can take the file for one left behind.
+            let _ = file.as_file().lock();
+            if !file.path().exists() {
+                // Another player was at its start and came before the lock.
+                return Self::write(index, language, srt);
+            }
+        }
         file.write_all(srt.as_bytes())?;
+        #[cfg(unix)]
+        let (_lock, file) = file.into_parts();
+        #[cfg(not(unix))]
+        let file = file.into_temp_path();
         Ok(Self {
             index,
             language: language.to_owned(),
-            file: file.into_temp_path(),
+            file,
+            #[cfg(unix)]
+            _lock,
         })
+    }
+}
+
+/// Delete the files of a player that was killed or crashed. Those of one that still runs are
+/// locked, and the lock ends with its process, however that ends.
+#[cfg(unix)]
+pub fn remove_left_behind() {
+    remove_left_behind_in(&std::env::temp_dir());
+}
+
+#[cfg(unix)]
+fn remove_left_behind_in(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(FILE_PREFIX)
+            && entry.file_type().is_ok_and(|it| it.is_file());
+        if ours
+            && let Ok(file) = std::fs::File::open(entry.path())
+            && file.try_lock().is_ok()
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -80,6 +121,8 @@ pub struct SubtitleLoader {
     /// So many of them were given to the engine, the last one at this time.
     given: usize,
     given_at: Option<Instant>,
+    /// The reader came to its end: there is nothing more to ask for.
+    complete: bool,
 }
 
 impl SubtitleLoader {
@@ -92,6 +135,24 @@ impl SubtitleLoader {
 
     fn begin_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
         self.clear();
+        self.read_with(read);
+    }
+
+    /// Ask for what [`Self::stop`] left out of the film at `location`, or for all of it when
+    /// nothing was asked for. What is there stays and does not come again.
+    pub fn resume(&mut self, location: &str) {
+        let location = location.to_owned();
+        self.resume_with(move |index| subtitles(&location, index));
+    }
+
+    fn resume_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
+        if self.job.is_none() && !self.complete {
+            self.read_with(read);
+        }
+    }
+
+    fn read_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
+        let here: Vec<i32> = self.files.iter().map(ServerSubtitle::index).collect();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (sender, arrivals) = mpsc::channel();
         let stop = Arc::clone(&cancelled);
@@ -107,6 +168,9 @@ impl SubtitleLoader {
                     let (Some(index), Some(language)) = (index, track["language"].as_str()) else {
                         continue;
                     };
+                    if here.contains(&index) {
+                        continue;
+                    }
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
@@ -151,7 +215,10 @@ impl SubtitleLoader {
             match job.arrivals.try_recv() {
                 Ok(file) => self.files.push(file),
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => self.job = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.job = None;
+                    self.complete = true;
+                }
             }
         }
     }
@@ -262,6 +329,62 @@ mod tests {
         loader.given_at = Instant::now().checked_sub(ENGINE_WAIT);
         let next = loader.next_file(|_| false).map(ServerSubtitle::index);
         assert_eq!(next, Some(3));
+    }
+
+    #[test]
+    fn what_a_stop_left_out_comes_later_and_nothing_twice() {
+        let (go, wait) = mpsc::channel::<()>();
+        let mut loader = SubtitleLoader::default();
+        loader.begin_with(move |index| {
+            if index == Some(1) {
+                let _ = wait.recv();
+            }
+            Some(index.map_or_else(listing, |_| json!({"srt":SRT})))
+        });
+        while loader.next_file(|_| true).is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        loader.stop();
+        let _ = go.send(());
+        assert!(!loader.is_busy());
+
+        let (asked, log) = mpsc::channel();
+        let read = move |index: Option<i32>| {
+            let _ = asked.send(index);
+            Some(index.map_or_else(listing, |_| json!({"srt":SRT})))
+        };
+        loader.resume_with(read.clone());
+        assert_eq!(all(&mut loader), [1, 3]);
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), [None, Some(1), Some(3)]);
+        // With all of them here the server is not asked again.
+        loader.stop();
+        loader.resume_with(read);
+        assert!(!loader.is_busy());
+        assert_eq!(log.try_iter().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_removes_what_a_killed_player_left_and_nothing_of_one_that_runs() {
+        let folder = tempfile::tempdir().unwrap();
+        let of_running = ServerSubtitle::write(0, "heb", SRT).unwrap();
+        let running = folder.path().join(format!("{FILE_PREFIX}running.srt"));
+        let left = folder.path().join(format!("{FILE_PREFIX}left.srt"));
+        let other = folder.path().join("Film.srt");
+        for path in [&running, &left, &other] {
+            std::fs::write(path, SRT).unwrap();
+        }
+        let lock = std::fs::File::open(&running).unwrap();
+        lock.lock().unwrap();
+        remove_left_behind_in(folder.path());
+        assert!(running.exists() && other.exists() && !left.exists());
+        // The end of the process ends its lock.
+        drop(lock);
+        remove_left_behind_in(folder.path());
+        assert!(!running.exists() && other.exists());
+
+        remove_left_behind_in(of_running.path().parent().unwrap());
+        assert!(of_running.path().exists());
     }
 
     #[test]

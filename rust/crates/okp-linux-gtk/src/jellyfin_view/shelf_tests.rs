@@ -762,6 +762,18 @@ fn the_subtitles_beside_a_film_are_in_the_menu_and_the_chosen_one_stays() {
         has_loaded();
         shows(&[(russian, false), (english, false)]);
 
+        // A short private session stops them on their way. They come when it is over.
+        player.play_song("song.wav");
+        has_loaded();
+        player.return_to_film();
+        player.settle();
+        has_loaded();
+        crate::playback::switch_private_session(&player.state);
+        shows(&[]);
+        assert!(!player.state.borrow().server_subtitles.is_busy());
+        crate::playback::switch_private_session(&player.state);
+        shows(&[(russian, false), (english, false)]);
+
         // Nothing is asked for in a private session.
         let before = asked();
         crate::playback::switch_private_session(&player.state);
@@ -774,6 +786,26 @@ fn the_subtitles_beside_a_film_are_in_the_menu_and_the_chosen_one_stays() {
         });
         assert_eq!((asked(), menu()), (before, Vec::new()));
         server.never_heard_of_playback();
+
+        // Closing the player leaves none of the files.
+        crate::playback::switch_private_session(&player.state);
+        player.open(FILM);
+        has_loaded();
+        shows(&[(russian, false), (english, false)]);
+        let files: Vec<_> = crate::track_popovers::read_tracks(&player.state)
+            .into_iter()
+            .filter_map(|track| track.external_filename)
+            .collect();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|file| Path::new(file).exists()));
+        let app = crate::tests::test_application();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        window.present();
+        let state = Rc::clone(&player.state);
+        crate::keyboard::connect_progress_persistence(&app, &window, state, Rc::default());
+        window.close();
+        assert!(!files.iter().any(|file| Path::new(file).exists()));
+        settle_main_loop(20); // the shutdown ends
     });
 }
 

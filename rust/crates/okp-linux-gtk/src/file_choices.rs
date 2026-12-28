@@ -250,20 +250,37 @@ fn server_index(state: &PlayerState, id: i64) -> Option<i32> {
 /// The engine has loaded the open media. When that is a film of a Jellyfin server, its subtitle
 /// files are asked for, but never in a private session.
 pub(crate) fn ask_for_server_subtitles(state: &mut PlayerState) {
-    let film = state.current_url.as_deref();
-    let film = film.filter(|url| okp_core::jellyfin::is_direct_play(url));
-    match film {
-        Some(film) if !in_private(state) && state.settings.subtitle_auto_load_external() => {
-            state.server_subtitles.begin(film);
-        }
-        _ => state.server_subtitles.clear(),
+    match film_to_ask_for(state) {
+        Some(film) => state.server_subtitles.begin(&film),
+        None => state.server_subtitles.clear(),
     }
+}
+
+/// A private session is over, and the film that is open may lack files because of it.
+pub(crate) fn ask_for_the_other_server_subtitles(state: &mut PlayerState) {
+    // One that is still loading asks for its files when it has loaded.
+    if state.mpv.is_some()
+        && state.media_load_state == network_media::MediaLoadState::Playing
+        && let Some(film) = film_to_ask_for(state)
+    {
+        state.server_subtitles.resume(&film);
+    }
+}
+
+/// Only the session itself forbids it, as on macOS. What was open in one stays out of History
+/// afterwards, but its server knows of the film anyway.
+fn film_to_ask_for(state: &PlayerState) -> Option<String> {
+    let film = state.current_url.as_deref()?;
+    let asks = okp_core::jellyfin::is_direct_play(film)
+        && !state.private_session
+        && state.settings.subtitle_auto_load_external();
+    asks.then(|| film.to_owned())
 }
 
 /// Give the engine the files that have come, and the viewer the one they had chosen. Runs with
 /// every engine poll.
 pub(crate) fn add_server_subtitles(state: &mut PlayerState) {
-    if in_private(state) {
+    if state.private_session {
         state.server_subtitles.stop();
     }
     if state.media_load_state != network_media::MediaLoadState::Playing {
