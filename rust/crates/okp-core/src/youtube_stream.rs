@@ -3900,7 +3900,9 @@ mod tests {
                 conn.set_nonblocking(false).unwrap();
                 conn.set_write_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                // Leave idle keep-alives available while a test thread is descheduled.
+                conn.set_read_timeout(Some(Duration::from_secs(60)))
+                    .unwrap();
                 let payload_c = Arc::clone(&payload);
                 let reqs_c = Arc::clone(&requests_w);
                 let ranges_c = Arc::clone(&ranges_w);
@@ -4396,7 +4398,7 @@ mod tests {
         priv_spec.content_length = Some(payload.len() as u64);
         priv_spec.cache_scope = Some("scope-a".into());
         let mut s_priv = YoutubeStream::open(&register_handoff(priv_spec)).unwrap();
-        assert_eq!(read_exact_or_eof_stream(&mut s_priv, &mut b).unwrap(), 4096);
+        assert_eq!(read_all(&mut s_priv).unwrap(), *payload);
         assert!(requests.load(Ordering::Acquire) > reqs_priv);
         drop(s_priv);
 
@@ -4406,13 +4408,11 @@ mod tests {
         other_spec.content_length = Some(payload.len() as u64);
         other_spec.cache_scope = Some("scope-b".into());
         let mut s_other = YoutubeStream::open(&register_handoff(other_spec)).unwrap();
-        assert_eq!(
-            read_exact_or_eof_stream(&mut s_other, &mut b).unwrap(),
-            4096
-        );
+        // Consume each cold stream to EOF before measuring the warm open on
+        // this same URL. Its readahead then has no outstanding range to start.
+        assert_eq!(read_all(&mut s_other).unwrap(), *payload);
         assert!(requests.load(Ordering::Acquire) > reqs_other_scope);
         drop(s_other);
-        thread::sleep(Duration::from_millis(30));
 
         // 4. Same scope reopens head + saved seek block with ZERO network requests.
         let reqs_before_warm = requests.load(Ordering::Acquire);
@@ -4934,7 +4934,8 @@ mod tests {
                 };
                 accepts_s.fetch_add(1, Ordering::AcqRel);
                 conn.set_nonblocking(false).unwrap();
-                let _ = conn.set_read_timeout(Some(Duration::from_millis(1000)));
+                conn.set_read_timeout(Some(Duration::from_secs(60)))
+                    .unwrap();
                 let payload_c = Arc::clone(&payload_s);
                 let (hold_c, begun_c) = (Arc::clone(&hold_s), Arc::clone(&begun_s));
                 let reqs_c = Arc::clone(&requests_s);
