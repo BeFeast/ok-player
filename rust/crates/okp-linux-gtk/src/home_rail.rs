@@ -95,6 +95,7 @@ impl HomeRail {
                 .cover
                 .as_ref()
                 .and_then(|cover| textures.get(cover))
+                .or_else(|| textures.get(&movie.id)) // a frame made here
                 .cloned();
             let card = match old.iter().position(|card| card.movie.id == movie.id) {
                 Some(at) => {
