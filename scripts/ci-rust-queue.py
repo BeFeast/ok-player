@@ -3,7 +3,7 @@
 
 Exit code:
   3   no machine: a task was without one for NO_MACHINE_SECONDS or never began, and nothing
-      has failed. The tasks are withdrawn, and the job runs the checks in its container
+      has failed. The tasks are withdrawn, and the workflow reports infrastructure failure
   0   both tasks passed: exit 0, a receipt that agrees, their own "finished" line and, for
       the tests, `test result:` lines
   1   Clippy or a test failed, by the task's own word

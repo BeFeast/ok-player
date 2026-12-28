@@ -4,16 +4,13 @@
 # Reads the four OKP_QUEUE_ secrets, which only the step that calls this script gets. The key can do two things: fetch the client and submit a task of
 # this project to a machine that is deleted afterwards.
 #
-# Says `ready=true` in $GITHUB_OUTPUT when the client is there. Anything else is not an
-# error: the job then runs Clippy and the tests in its container, as it does for a fork.
 # The log of this job is public. Nothing ssh says is printed, since it names the host.
 set -uo pipefail
 umask 077
 
 unavailable() {
-  echo "::warning::The build queue is not available: $1. Clippy and the tests run in this container."
-  echo "ready=false" >>"$GITHUB_OUTPUT"
-  exit 0
+  echo "INFRASTRUCTURE, not a test failure: the build queue is unavailable: $1." >&2
+  exit 75
 }
 
 for name in OKP_QUEUE_KEY OKP_QUEUE_KNOWN_HOSTS OKP_QUEUE_HOST OKP_QUEUE_USER; do

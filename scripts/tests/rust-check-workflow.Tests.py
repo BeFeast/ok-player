@@ -260,9 +260,13 @@ class Where(unittest.TestCase):
             self.assertFalse(self.may_use_the_queue(pull("opened", **{**self.OWN, **change})),
                              change)
 
-    def test_the_job_never_leaves_its_container(self):
-        for context in (pull("opened", **self.OWN), push(**self.OWN)):
-            self.assertEqual(render(JOB["runs-on"], context), "ubuntu-latest")
+    def test_only_same_repository_pull_requests_use_the_configured_runner(self):
+        own = {**self.OWN, "vars.RUST_CHECK_RUNNER": "light"}
+        fork = {**own, "github.event.pull_request.head.repo.full_name": "eve/player"}
+        for context, light in ((pull("opened", **own), True), (push(**own), False),
+                               (pull("opened", **fork), False), (pull("opened", **self.OWN), False)):
+            self.assertEqual(render(JOB["runs-on"], context), "light" if light else "ubuntu-latest")
+            self.assertEqual(render(JOB["env"]["RUST_LIGHT_RUNNER"], context), str(light).lower())
         self.assertEqual(WORKFLOW["jobs"]["smokes"]["runs-on"], "ubuntu-latest")
 
     def test_one_step_gets_the_secrets(self):
@@ -297,23 +301,32 @@ class Where(unittest.TestCase):
         self.assertEqual((sent[1], awaited[1]), ("start", "wait"))
         self.assertEqual((sent[0], sent[2]), (awaited[0], awaited[2]))
 
-    def test_queue_that_does_not_answer_leaves_the_work_to_the_container(self):
-        for ready in ("", "false"):
-            names = self.names(**{**NO_MACHINE, "steps.queue.outputs.ready": ready})
-            self.assertEqual(names - self.names(), {"Build queue client"})
-            self.assertEqual(self.names() - names, set())
+    def test_heavy_steps_require_both_queue_and_light_runner_to_be_off(self):
+        heavy = {"Install Linux dependencies", "Restore Cargo dependencies and build outputs",
+                 "Clippy", "Test"}
+        for queue in ("true", "false"):
+            for light in ("true", "false"):
+                for ready in ("true", ""):
+                    names = self.names(**{**NO_MACHINE, "env.RUST_QUEUE": queue,
+                                          "env.RUST_LIGHT_RUNNER": light,
+                                          "steps.queue.outputs.ready": ready})
+                    self.assertEqual(names & heavy, heavy if queue == light == "false" else set())
+                    self.assertNotIn("Install Linux dependencies after the build queue had no machine", names)
 
-    def test_queue_without_a_machine_leaves_the_work_to_the_container(self):
-        more = ["Install Linux dependencies after the build queue had no machine",
-                "Restore Cargo dependencies and build outputs", "Clippy", "Test"]
-        self.assertEqual(self.names(**NO_MACHINE) - self.names(**QUEUE), set(more))
-        self.assertEqual(self.names(**QUEUE) - self.names(**NO_MACHINE), set())
-        # Only after the queue had its say.
-        names = [item.get("name") for item in STEPS]
-        order = ["Clippy and tests in the build queue", *more]
-        places = [names.index(name) for name in order]
-        self.assertEqual(places, sorted(places))
-        self.assertEqual(step(order[0])["id"], "queue-answer")
+    def test_light_runner_requires_the_queue_before_starting_work(self):
+        context = pull("opened", **{**self.OWN, "vars.RUST_CHECK_RUNNER": "light",
+                                    "secrets.OKP_QUEUE_KEY": ""})
+        for name in ("RUST_QUEUE", "RUST_LIGHT_RUNNER"):
+            context["env." + name] = render(JOB["env"][name], context)
+        guard = step("Require the build queue on a light runner")
+        self.assertLess(STEPS.index(guard), STEPS.index(step("Build queue client")))
+        self.assertTrue(runs_step(guard, context))
+        result = subprocess.run(["bash", "-c", guard["run"]], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 75)
+        self.assertIn("INFRASTRUCTURE, not a test failure", result.stderr)
+        for key, value in (("steps.source-evidence.outputs.reused", "true"),
+                           ("env.RUST_QUEUE", "true"), ("env.RUST_LIGHT_RUNNER", "false")):
+            self.assertFalse(runs_step(guard, {**context, key: value}))
 
 
 class Client(unittest.TestCase):
@@ -322,7 +335,7 @@ class Client(unittest.TestCase):
     SECRETS = {"OKP_QUEUE_KEY": "PRIVATE-KEY", "OKP_QUEUE_KNOWN_HOSTS": "queue.internal ssh-ed25519 A",
                "OKP_QUEUE_HOST": "queue.internal", "OKP_QUEUE_USER": "somebody"}
 
-    def connect(self, ssh, **changes):
+    def connect(self, ssh, expected=0, **changes):
         """(what the script printed, its outputs, its home)."""
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -335,11 +348,14 @@ class Client(unittest.TestCase):
         for name in ("mkdir", "cat", "chmod", "head", "timeout"):
             (tools / name).symlink_to(shutil.which(name))
         files = {name: str(home / name) for name in ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH")}
+        Path(files["GITHUB_OUTPUT"]).touch()
         result = subprocess.run(
             [shutil.which("bash"), ROOT / "scripts/ci-rust-queue-client.sh"], text=True,
             capture_output=True, env={"HOME": str(home), "PATH": str(tools), **files,
                                       **self.SECRETS, **changes})
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        if expected:
+            self.assertIn("INFRASTRUCTURE, not a test failure", result.stderr)
         printed = result.stdout + result.stderr
         for secret in ("PRIVATE-KEY", "queue.internal", "somebody"):
             self.assertNotIn(secret, printed)
@@ -360,14 +376,14 @@ class Client(unittest.TestCase):
         for name in ("GITHUB_ENV", "GITHUB_PATH"):
             self.assertNotIn("PRIVATE-KEY", (home / name).read_text())
 
-    def test_every_other_answer_is_a_warning_and_not_an_error(self):
+    def test_unavailable_client_is_infrastructure(self):
         lost = "echo 'ssh: connect to host queue.internal port 22: refused' >&2; exit 255"
         for ssh, changes in ((lost, {}), ("echo refused", {}), ("true", {}), (None, {}),
                              ("echo '#!/bin/sh'", {"OKP_QUEUE_USER": ""}),
                              ("echo '#!/bin/sh'", {"OKP_QUEUE_HOST": ""})):
-            printed, outputs, _ = self.connect(ssh, **changes)
-            self.assertEqual(outputs, "ready=false\n", (ssh, changes))
-            self.assertIn("::warning::The build queue is not available", printed)
+            _, outputs, _ = self.connect(ssh, expected=75, **changes)
+            self.assertEqual(outputs, "", (ssh, changes))
+
 
 
 if __name__ == "__main__":
