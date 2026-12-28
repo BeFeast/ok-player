@@ -29,17 +29,35 @@ thread_local! {
 /// it at once. When one of them does not come in time, no other one is asked for: a server that hangs
 /// would hang again.
 pub(crate) fn in_turn<T>(limit: Duration, work: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Instant>);
+    with_deadline(limit, true, work)
+}
+
+/// An optional probe can run out of time while its enclosing request still has time.
+pub(super) fn in_probe_turn<T>(limit: Duration, work: impl FnOnce() -> T) -> T {
+    with_deadline(limit, false, work)
+}
+
+fn with_deadline<T>(limit: Duration, end_outer: bool, work: impl FnOnce() -> T) -> T {
+    struct Restore {
+        outer: Option<Instant>,
+        end_outer: bool,
+    }
     impl Drop for Restore {
         fn drop(&mut self) {
-            // What used up its time in a part of the turn would do it in the next part too.
-            let over = self.0.is_some() && turn_is_over();
-            TURN.set(if over { Some(Instant::now()) } else { self.0 });
+            let over = self.end_outer && self.outer.is_some() && turn_is_over();
+            TURN.set(if over {
+                Some(Instant::now())
+            } else {
+                self.outer
+            });
         }
     }
-    let outer = Restore(TURN.get());
+    let outer = Restore {
+        outer: TURN.get(),
+        end_outer,
+    };
     let end = Instant::now() + limit;
-    TURN.set(Some(outer.0.map_or(end, |outer| outer.min(end))));
+    TURN.set(Some(outer.outer.map_or(end, |outer| outer.min(end))));
     work()
 }
 

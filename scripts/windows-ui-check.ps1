@@ -993,6 +993,7 @@ function New-JellyfinServer([switch]$Playable, [switch]$Refusing) {
   $server.Json('^GET /System/Info/Public', "{`"Id`":`"$(& $id 8)`",`"ServerName`":`"Shelf`",`"Version`":`"10.11.0`"}")
   $server.Json('^GET /UserViews', (& $page $views))
   $server.Json('^GET /UserItems/Resume', (& $page $films))
+  $server.Json("^GET /Items\?ids=$(& $id 1)&.*enableImages=false", (& $page @($views[0])))
   foreach ($root in 1, 2) { # what is in which library
     $inside = $root -eq 1 ? '1\d\d' : '[23]\d\d'
     $server.Json("^GET /Items/0+$inside/Ancestors", (ConvertTo-Json -InputObject @($views[$root - 1]) -Depth 5 -Compress))

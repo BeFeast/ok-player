@@ -62,6 +62,7 @@ fn server_history_requires_an_actual_date_and_respects_account_and_visibility() 
         (200, account(1)),
         body(r#"{"Items":[]}"#),
         body(&rows.to_string()),
+        body(VISIBLE_ANCESTRY),
         (204, vec![]),
         (200, account(2)),
         (200, page()),
@@ -1479,4 +1480,189 @@ fn a_rate_limit_stops_checks_and_preserves_completed_answers() {
     let calls = calls.join().unwrap();
     assert!(calls[5].line.contains("/Users/Me "));
     assert!(calls[6].line.contains(&format!("/Items/{:032x} ", 3)));
+}
+
+#[test]
+fn continue_watching_cannot_play_a_history_title_in_a_hidden_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut film = movie();
+    let folder = Uuid::from_u128(99);
+    let library = Uuid::from_u128(100);
+    film["ParentId"] = json!(folder);
+    film["ImageTags"] = json!({"Primary":"hidden-cover"});
+    let (url, calls) = serve_routed(move |path| {
+        if path.starts_with("/UserViews") || path.starts_with("/UserItems/Resume?") {
+            body(r#"{"Items":[]}"#)
+        } else if path.contains("sortBy=DatePlayed") {
+            body(&json!({"Items":[film]}).to_string())
+        } else if path.ends_with("/Ancestors") {
+            body(
+                &json!([
+                    {"Id":folder,"Name":"Trips","Type":"Folder","Tags":["Adult"]},
+                    {"Id":library,"Name":"Films","Type":"CollectionFolder"}
+                ])
+                .to_string(),
+            )
+        } else {
+            (404, Vec::new())
+        }
+    });
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let mut policy = scope(&dir, false);
+    policy["show_adult"] = false.into();
+    request(&mut client, policy);
+    request(&mut client, json!({"action":"resume","browse":true}));
+    let reply = request(&mut client, json!({"action":"history"}));
+    assert_eq!(reply["items"], json!([]));
+    assert_eq!(reply["home"]["continuing"], json!([]));
+    for action in ["play", "artwork"] {
+        assert!(request(&mut client, json!({"action":action,"id":ID}))["error"].is_string());
+    }
+    request(&mut client, json!({"action":"logout"}));
+    assert!(
+        calls
+            .join()
+            .unwrap()
+            .iter()
+            .all(|path| !path.ends_with("/PlaybackInfo"))
+    );
+}
+
+#[test]
+fn next_up_does_not_offer_an_episode_from_a_hidden_season() {
+    assert_hidden_episode_offer(false);
+}
+
+#[test]
+fn following_does_not_offer_an_episode_from_a_hidden_season() {
+    assert_hidden_episode_offer(true);
+}
+
+fn assert_hidden_episode_offer(following: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let next = Uuid::from_u128(901).simple().to_string();
+    let series = Uuid::from_u128(900).simple().to_string();
+    let season = Uuid::from_u128(800).simple().to_string();
+    let hidden_season = Uuid::from_u128(801).simple().to_string();
+    let library = json!({"Id":Uuid::from_u128(99),"Name":"Series","Type":"CollectionFolder"});
+    let mut anchor = movie();
+    anchor["Type"] = json!("Episode");
+    anchor["SeriesId"] = json!(series);
+    anchor["ParentId"] = json!(season);
+    anchor["UserData"]["Played"] = json!(!following);
+    let successor = json!({"Id":next,"Type":"Episode","Name":"Hidden successor","SeriesId":series,
+        "ParentId":hidden_season,"ImageTags":{"Primary":"hidden-cover"}});
+    let successor_id = next.clone();
+    let (address, calls) = serve_routed_with_headers(move |path| {
+        let answer = if path.starts_with("/UserViews") {
+            json!({"Items":[library]})
+        } else if path.starts_with("/Shows/NextUp?") {
+            json!({"Items":[successor]})
+        } else if path.starts_with("/Shows/") && path.contains("/Episodes?") {
+            json!({"Items":[anchor,successor]})
+        } else if path == format!("/Items/{ID}/Ancestors") {
+            json!([{"Id":season,"Name":"Season 1","Type":"Season"},library])
+        } else if path == format!("/Items/{successor_id}/Ancestors") {
+            json!([{"Id":hidden_season,"Name":"Season 2","Type":"Season","Tags":["Adult"]},library])
+        } else if path.starts_with("/Videos/") {
+            return (206, vec![0], PROBE);
+        } else if path == format!("/Items/{ID}/PlaybackInfo") {
+            return (200, original(&["cut"]), "");
+        } else if path.starts_with("/Items?") {
+            json!({"Items":[anchor]})
+        } else {
+            return (404, Vec::new(), "");
+        };
+        (200, serde_json::to_vec(&answer).unwrap(), "")
+    });
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = scope(&dir, false);
+    settings["show_adult"] = false.into();
+    request(&mut client, settings);
+    let history = request(&mut client, json!({"action":"history"}));
+    assert_eq!(history["items"][0]["id"], ID);
+    if following {
+        let play = request(&mut client, json!({"action":"play","id":ID}));
+        request(&mut client, observe(&play["stream"], 7190.0, false));
+        let mut stop = observe(&play["stream"], 7200.0, true);
+        stop["finished"] = true.into();
+        assert_eq!(request(&mut client, stop)["saved"], true);
+        let offer = request(&mut client, json!({"action":"following","id":ID}));
+        assert_eq!(offer["items"], json!([]));
+    } else {
+        assert_eq!(history["items"].as_array().unwrap().len(), 1);
+    }
+    for action in ["play", "artwork"] {
+        assert!(request(&mut client, json!({"action":action,"id":next}))["error"].is_string());
+    }
+    request(&mut client, json!({"action":"logout"}));
+    assert!(
+        calls
+            .join()
+            .unwrap()
+            .iter()
+            .any(|path| path == &format!("/Items/{next}/Ancestors"))
+    );
+}
+
+#[test]
+fn a_local_viewing_place_cannot_return_a_hidden_title_to_continue_watching() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut film = movie();
+    let folder = Uuid::from_u128(99);
+    film["ParentId"] = json!(folder);
+    let (address, calls) = serve_routed_with_headers(move |path| {
+        let answer = if path.starts_with("/UserViews") || path.contains("sortBy=DatePlayed") {
+            json!({"Items":[]})
+        } else if path.ends_with("/Ancestors") {
+            json!([{"Id":folder,"Name":"Adult","Type":"Folder"},
+                {"Id":Uuid::from_u128(100),"Name":"Films","Type":"CollectionFolder"}])
+        } else if path.starts_with("/Items?") {
+            json!({"Items":[film]})
+        } else if path.starts_with("/Videos/") {
+            return (206, vec![0], PROBE);
+        } else if path == format!("/Items/{ID}/PlaybackInfo") {
+            return (200, original(&["cut"]), "");
+        } else if path == "/Users/Me" {
+            json!({"Id":Uuid::from_u128(21),"Policy":{"EnableAllFolders":true}})
+        } else {
+            return (404, Vec::new(), "");
+        };
+        (200, serde_json::to_vec(&answer).unwrap(), "")
+    });
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = scope(&dir, false);
+    request(&mut client, settings.clone());
+    request(&mut client, json!({"action":"recent","browse":true}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    request(&mut client, observe(&play["stream"], 4000.0, false));
+    assert_eq!(
+        request(&mut client, observe(&play["stream"], 4000.0, true))["saved"],
+        true
+    );
+
+    settings["show_adult"] = false.into();
+    request(&mut client, settings);
+    let reply = request(&mut client, json!({"action":"history"}));
+    assert_eq!(reply["items"], json!([]));
+    assert_eq!(reply["home"]["continuing"], json!([]));
+    assert!(request(&mut client, json!({"action":"play","id":ID}))["error"].is_string());
+    request(&mut client, json!({"action":"logout"}));
+    let calls = calls.join().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|path| path.starts_with(&format!("/Items?ids={ID}&")))
+    );
+    assert!(calls.iter().any(|path| path.ends_with("/Ancestors")));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|path| path.ends_with("/PlaybackInfo"))
+            .count(),
+        1
+    );
 }

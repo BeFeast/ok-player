@@ -1594,6 +1594,7 @@ fn catalogue(
         "/Items"
     };
     let mut items = Vec::new();
+    let mut folders = visibility::FolderChecks::default();
     let mut identities = std::collections::HashMap::new();
     // Fill gaps left by hidden entries without an unbounded scan of the server.
     for page in 0..8 {
@@ -1606,7 +1607,7 @@ fn catalogue(
         let reply = server.get(path, &page_params)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let listed = &rows[..rows.len().min(PAGE_SIZE)];
-        visibility.prepare_found(server, listed)?;
+        visibility.prepare_found_rows(server, listed.iter(), &mut folders)?;
         for row in listed.iter().filter(|row| visibility.permits_found(row)) {
             if items.len() == PAGE_SIZE {
                 break;

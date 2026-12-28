@@ -120,6 +120,14 @@ class History(hover.Fixture):
 class Series(History):
     """Two distinct Direct Play items, backed by one disposable synthetic video."""
 
+    series_library = {"Name": "Series", "Id": hover.FOLDER, "Type": "CollectionFolder",
+                      "CollectionType": "tvshows"}
+    show = {"Name": SHOW_TITLE, "Id": SHOW, "Type": "Series", "ParentId": hover.FOLDER}
+    season = {"Name": "Season 1", "Id": SEASON, "Type": "Season", "ParentId": SHOW}
+
+    def folders(self):
+        return (self.series_library, self.show, self.season)
+
     def episode(self, number):
         progress = {"ItemId": EPISODES[number], "Played": False, "PlayCount": 0, "PlaybackPositionTicks": 0}
         if number == 4:
@@ -142,12 +150,13 @@ class Series(History):
             self.send_error(401)
             return
         if path == "/UserViews":
-            self.reply({"Items": [{"Name": "Series", "Id": hover.FOLDER, "Type": "CollectionFolder",
-                                   "CollectionType": "tvshows"}]})
+            self.reply({"Items": [self.series_library]})
         elif path == "/UserItems/Resume":
             self.episodes([4])
         elif path == "/Items":
-            if "ids" in params:
+            if "ids" in params and params.get("enableImages") == ["false"]:
+                self.folder_batch(params["ids"][0])
+            elif "ids" in params:
                 ids = params["ids"][0].split(",")
                 self.episodes(n for n, item in EPISODES.items() if item in ids)
             elif "searchTerm" in params:
@@ -174,10 +183,7 @@ class Series(History):
                     return
                 if path == f"/Items/{item}/Ancestors":
                     # A search shows an episode only when every folder above it may be shown.
-                    self.reply([{"Name": "Season 1", "Id": SEASON, "Type": "Season", "ParentId": SHOW},
-                                {"Name": SHOW_TITLE, "Id": SHOW, "Type": "Series", "ParentId": hover.FOLDER},
-                                {"Name": "Series", "Id": hover.FOLDER, "Type": "CollectionFolder",
-                                 "CollectionType": "tvshows"}])
+                    self.reply([self.season, self.show, self.series_library])
                     return
                 if path == f"/Items/{item}/PlaybackInfo":
                     self.reply({"MediaSources": [{"Id": EDITIONS[n], "Protocol": "File",

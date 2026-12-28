@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 
 fn film(n: u32) -> Value {
     json!({"Id":format!("{n:032x}"),"Name":format!("Film {n}"),"Type":"Movie","RunTimeTicks":10_000_000})
@@ -521,4 +522,232 @@ fn a_long_list_is_confirmed_in_parts() {
     over.store(true, Ordering::SeqCst);
     drop(TcpStream::connect(address));
     host.join().unwrap();
+}
+
+#[test]
+fn shelf_ancestry_groups_films_and_episodes_before_probing() {
+    let library = root(800);
+    let mut shows = root(801);
+    shows["Name"] = json!("Shows");
+    shows["CollectionType"] = json!("tvshows");
+    let mut films = Vec::new();
+    let mut episodes = Vec::new();
+    let mut folders = HashMap::new();
+    let id = |n| Uuid::from_u128(n).simple().to_string();
+    for n in 1..=36 {
+        let mut movie = film(n as u32);
+        let folder = 100 + n;
+        movie["ParentId"] = id(folder).into();
+        folders.insert(
+            id(folder),
+            json!({"Id":id(folder),"ParentId":id(700),"Name":"Film folder","Type":"Folder"}),
+        );
+        films.push(movie);
+
+        let season = 200 + (n - 1) / 3;
+        let show = season + 100;
+        episodes.push(
+            json!({"Id":id(400+n),"ParentId":id(season),"SeriesId":id(show),
+            "Name":format!("Episode {n}"),"Type":"Episode"}),
+        );
+        folders.insert(
+            id(season),
+            json!({"Id":id(season),"ParentId":id(show),"Name":"Season","Type":"Season"}),
+        );
+        folders.insert(
+            id(show),
+            json!({"Id":id(show),"ParentId":id(801),"Name":"Show","Type":"Series"}),
+        );
+    }
+    let titles: HashMap<_, _> = films
+        .iter()
+        .chain(&episodes)
+        .map(|row| (row["Id"].as_str().unwrap().to_owned(), row.clone()))
+        .collect();
+    let (url, calls) = serve_routed(move |path| {
+        if path == "/UserViews?includeExternalContent=false" {
+            return page(vec![library.clone(), shows.clone()]);
+        }
+        if let Some(ids) = path.strip_prefix("/Items?ids=") {
+            return page(
+                ids.split('&')
+                    .next()
+                    .unwrap()
+                    .replace("%2C", ",")
+                    .split(',')
+                    .filter_map(|id| folders.get(id).cloned())
+                    .collect(),
+            );
+        }
+        if let Some(title) = path
+            .strip_prefix("/Items/")
+            .and_then(|path| path.strip_suffix("/Ancestors"))
+        {
+            let mut place = titles[title]["ParentId"].as_str().unwrap();
+            let mut chain = Vec::new();
+            while let Some(folder) = folders.get(place) {
+                chain.push(folder.clone());
+                place = folder["ParentId"].as_str().unwrap();
+            }
+            chain.push(if place == id(700) {
+                library.clone()
+            } else {
+                shows.clone()
+            });
+            return ancestry(chain);
+        }
+        if path.starts_with("/UserItems/Resume?") {
+            page(episodes.clone())
+        } else {
+            assert!(
+                path.starts_with("/Items?") && path.contains("DateCreated"),
+                "{path}"
+            );
+            page(films.clone())
+        }
+    });
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(
+        &mut client,
+        json!({"action":"visibility","show_adult":false,"private_libraries":[]}),
+    );
+    for action in ["recent", "resume", "recent", "resume"] {
+        let reply = request(&mut client, json!({"action":action,"browse":true}));
+        assert_eq!(reply["items"].as_array().unwrap().len(), 36);
+    }
+    request(&mut client, json!({"action":"logout"}));
+    let calls = calls.join().unwrap();
+    let requests: Vec<_> = calls
+        .iter()
+        .map(|call| {
+            if call.contains("/Ancestors") {
+                "proof"
+            } else if call.starts_with("/Items?ids=") {
+                "parents"
+            } else if call.starts_with("/UserItems/Resume?") {
+                "resume"
+            } else if call.contains("DateCreated") {
+                "recent"
+            } else {
+                "session"
+            }
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            "session", "session", "recent", "parents", "proof", "resume", "parents", "proof",
+            "recent", "resume", "session"
+        ]
+    );
+}
+
+#[test]
+fn a_failed_ancestry_probe_keeps_the_rest_of_the_shelf() {
+    for status in [429, 503] {
+        let library = root(800);
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![library.clone()]),
+            page(vec![film(1), film(2), film(3)]),
+            ancestry(vec![library.clone()]),
+            (status, vec![]),
+            ancestry(vec![library.clone()]),
+            page(vec![film(1), film(2), film(3)]),
+            ancestry(vec![library]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        request(
+            &mut client,
+            json!({"action":"visibility","show_adult":false,"private_libraries":[]}),
+        );
+        let recent = json!({"action":"recent"});
+        let first = request(&mut client, recent.clone());
+        let titles: Vec<_> = first["items"]
+            .as_array()
+            .expect("part of the shelf is still known")
+            .iter()
+            .map(|row| row["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["Film 1", "Film 3"]);
+        assert_eq!(
+            request(&mut client, recent)["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let calls = calls.join().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r.line.contains("/Ancestors"))
+                .count(),
+            4
+        );
+    }
+}
+
+#[test]
+fn a_slow_folder_cannot_use_the_whole_turn_or_erase_a_proven_title() {
+    let (address, calls) = serve_routed(|path| {
+        if path.starts_with("/UserViews") {
+            page(vec![root(800)])
+        } else if path.starts_with("/Items?") {
+            page(vec![film(1), film(2)])
+        } else {
+            assert!(path.ends_with("/Ancestors"), "{path}");
+            if path.contains(&format!("/Items/{:032x}/", 2)) {
+                thread::sleep(Duration::from_millis(5500));
+            }
+            ancestry(vec![root(800)])
+        }
+    });
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","show_adult":false,"private_libraries":[]}),
+    );
+    in_turn(Duration::from_secs(10), || {
+        let reply = request(&mut client, json!({"action":"recent"}));
+        assert_eq!(reply["items"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["items"][0]["title"], "Film 1");
+        assert!(!turn_is_over());
+    });
+    request(&mut client, json!({"action":"logout"}));
+    assert_eq!(
+        calls
+            .join()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("/Ancestors"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn an_expired_ancestry_probe_still_reports_expiration() {
+    let library = root(800);
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![library.clone()]),
+        page(vec![film(1), film(2)]),
+        ancestry(vec![library]),
+        (401, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","show_adult":false,"private_libraries":[]}),
+    );
+    assert_eq!(
+        request(&mut client, json!({"action":"recent"}))["expired"],
+        true
+    );
+    assert_eq!(calls.join().unwrap().len(), 5);
 }

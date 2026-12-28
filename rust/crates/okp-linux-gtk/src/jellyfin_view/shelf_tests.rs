@@ -266,6 +266,27 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         return json!({"TotalRecordCount":more.len(),"Items":*more});
     }
     let folders = host.folders.lock().unwrap();
+    if route.ends_with("/Items")
+        && query.contains("enableImages=false")
+        && let Some(ids) = query
+            .split('&')
+            .find_map(|field| field.strip_prefix("ids="))
+    {
+        let ids = ids.replace("%2C", ",");
+        let movie_root = json!({"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"});
+        let music_root = json!({"Id":MUSIC,"Name":"Music","Type":"CollectionFolder"});
+        let rows: Vec<_> = [&movie_root, &music_root]
+            .into_iter()
+            .chain(more.iter())
+            .chain(folders.values().flatten())
+            .filter(|row| {
+                row["Id"]
+                    .as_str()
+                    .is_some_and(|id| ids.split(',').any(|asked| asked == id))
+            })
+            .collect();
+        return json!({"Items":rows,"TotalRecordCount":rows.len()});
+    }
     let inside = folders
         .iter()
         .find(|(id, _)| query.contains(&format!("parentId={id}")));

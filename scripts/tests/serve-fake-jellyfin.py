@@ -35,6 +35,9 @@ class Fixture(hover.Fixture):
     """The parent's movies, with a resume point for the playable one, and one show with one
     episode, which is followed by another. They play the same file."""
 
+    def folders(self):
+        return (*super().folders(), SHOW_LIBRARY, SERIES, SEASON_ROW)
+
     def rows(self, *rows):
         self.reply({"Items": list(rows), "TotalRecordCount": len(rows)})
 
@@ -60,6 +63,8 @@ class Fixture(hover.Fixture):
             self.reply([SEASON_ROW, SERIES, SHOW_LIBRARY])
         elif uri.path == f"/Items/{SHOW}/Ancestors":
             self.reply([SHOW_LIBRARY])
+        elif uri.path == "/Items" and "ids" in params and params.get("enableImages") == "false":
+            self.folder_batch(params["ids"])
         elif uri.path == "/Items" and parent == SHOW:
             self.rows(SEASON_ROW)
         elif uri.path == "/Items" and "ids" in params and "MediaSources" in params.get("fields", ""):

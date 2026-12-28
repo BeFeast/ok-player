@@ -215,6 +215,70 @@ fn serve_with_writer(
     (address, handle)
 }
 
+/// An origin whose replies depend on the route, allowing requests in any order.
+fn serve_routed(
+    answer: impl Fn(&str) -> (u16, Vec<u8>) + Send + 'static,
+) -> (String, thread::JoinHandle<Vec<String>>) {
+    serve_routed_with_headers(move |path| {
+        let (status, data) = answer(path);
+        (status, data, "")
+    })
+}
+
+fn serve_routed_with_headers(
+    answer: impl Fn(&str) -> (u16, Vec<u8>, &'static str) + Send + 'static,
+) -> (String, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        let mut calls = Vec::new();
+        loop {
+            let deadline = Instant::now() + SERVER_WAIT;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(error) => panic!("waiting for a fixture request: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let request = read_request(&stream);
+            let path = request.line.split_whitespace().nth(1).unwrap();
+            calls.push(path.to_owned());
+            let (status, data, headers) = match path {
+                "/Users/AuthenticateByName" => (
+                    200,
+                    json!({
+                        "User":{"Name":"Viewer","Id":Uuid::from_u128(21)},
+                        "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    "",
+                ),
+                "/Sessions/Logout" => (204, Vec::new(), ""),
+                _ => answer(path),
+            };
+            // A caller with a shorter deadline can leave before the reply.
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+                data.len()
+            ).and_then(|()| stream.write_all(&data));
+            if status == 204 && path == "/Sessions/Logout" {
+                return calls;
+            }
+        }
+    });
+    (address, handle)
+}
+
 /// What a server answers for a folder that it closes to the account, with 401.
 pub(crate) const NOT_PERMITTED: &[u8] = br#""Ada is not permitted to access Library Screen.""#;
 /// The body of a 403 that the account gets for everything. A real one has none.

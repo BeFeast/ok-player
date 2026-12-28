@@ -8,6 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod found;
+
+pub(super) use found::FolderChecks;
+use found::Place;
+
 const MAX_ROOTS: usize = 256;
 const MAX_ENTRIES: usize = 65_536;
 const MAX_PROBES: usize = 72;
@@ -32,25 +37,6 @@ pub(super) struct Visibility {
     confirmed: RwLock<Confirmed>,
     /// Whether browsing would get to what is in this place, when no whole library is hidden.
     places: RwLock<HashMap<Place, bool>>,
-}
-
-/// Where a search found something: in this folder, or somewhere above this title.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Place {
-    Folder(Uuid),
-    Title(Uuid),
-}
-
-impl Place {
-    fn of(row: &Value) -> Option<Self> {
-        let parent = row["ParentId"]
-            .as_str()
-            .and_then(|raw| Uuid::parse_str(raw).ok())
-            .filter(|parent| !parent.is_nil());
-        parent
-            .map(Self::Folder)
-            .or_else(|| id(row).ok().map(Self::Title))
-    }
 }
 
 #[derive(Default)]
@@ -324,77 +310,6 @@ impl Visibility {
                 .collect::<Vec<_>>()
         };
         Self::probe(&pending, |item| self.check(server, item))
-    }
-
-    pub(super) fn checks_folders(&self) -> bool {
-        !self.show_adult && !self.restricted()
-    }
-
-    /// A shelf, search or lookup can find something inside a folder that browsing hides.
-    /// Learn what is above these rows once for each folder, then use [`Self::permits_found`].
-    pub(super) fn prepare_found(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {
-        self.prepare(server, rows)?;
-        if !self.checks_folders() {
-            return Ok(());
-        }
-        let pending = {
-            let known = self.places.read().map_err(|_| Failure::Unavailable)?;
-            let mut unique = HashSet::new();
-            rows.iter()
-                .filter(|row| self.permits_child(row))
-                .filter_map(|row| Some((id(row).ok()?, Place::of(row)?)))
-                .filter(|(_, place)| !known.contains_key(place) && unique.insert(*place))
-                .collect::<Vec<_>>()
-        };
-        Self::probe(&pending, |(item, place)| {
-            if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
-                return Err(Failure::InvalidRequest);
-            }
-            let path = format!("/Items/{}/Ancestors", item.simple());
-            let open = match server.get(&path, &[]) {
-                Ok(reply) => self.open_ancestry(item, &reply),
-                Err(Failure::NotListed | Failure::Denied | Failure::InvalidReply) => None,
-                Err(error) => return Err(error),
-            };
-            // An incomplete answer does not prove that the folder is hidden. Ask again next time.
-            if let Some(open) = open
-                && let Ok(mut known) = self.places.write()
-                && known.len() < MAX_ENTRIES
-            {
-                known.insert(place, open);
-            }
-            Ok(())
-        })
-    }
-
-    /// Whether the row itself and every folder above it can be shown.
-    pub(super) fn permits_found(&self, row: &Value) -> bool {
-        self.permits(row)
-            && (!self.checks_folders()
-                || self.permits_child(row)
-                    && Place::of(row).is_some_and(|place| {
-                        self.places
-                            .read()
-                            .is_ok_and(|known| known.get(&place) == Some(&true))
-                    }))
-    }
-
-    /// Returns None if the reply does not establish where the title is.
-    fn open_ancestry(&self, item: Uuid, reply: &Value) -> Option<bool> {
-        let chain = reply.as_array().filter(|rows| rows.len() <= MAX_DEPTH)?;
-        let mut seen = HashSet::from([item]);
-        let mut library = false;
-        let mut open = true;
-        for row in chain {
-            if !seen.insert(id(row).ok()?) {
-                return None;
-            }
-            let name = field(row, "Name").ok()?;
-            let kind = field(row, "Type").ok()?;
-            library |= kind == "CollectionFolder";
-            open &= self.permits_child(row) && !explicit(name);
-        }
-        library.then_some(open)
     }
 
     /// An ids query may include closed titles. Return only definite withdrawals.

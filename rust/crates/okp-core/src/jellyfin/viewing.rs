@@ -242,7 +242,9 @@ impl Viewing {
         visibility.retry_absent();
         let profile = self.pages().ok_or(Failure::InvalidRequest)?;
         let mut result = Vec::new();
+        let mut folders = super::visibility::FolderChecks::default();
         let mut seen = HashSet::new();
+        let fields = super::found_fields(visibility, true, false);
         for offset in (0..LIMIT).step_by(PAGE) {
             let reply = server.get(
                 "/Items",
@@ -253,7 +255,7 @@ impl Viewing {
                     ("sortBy", "DatePlayed"),
                     ("sortOrder", "Descending"),
                     ("enableUserData", "true"),
-                    ("fields", super::fields(true)),
+                    ("fields", &fields),
                     ("startIndex", &offset.to_string()),
                     ("limit", &PAGE.to_string()),
                 ],
@@ -261,7 +263,7 @@ impl Viewing {
             let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
             // DatePlayed pages can end with a full shelf of unwatched items.
             // These rows cannot enter History and need no membership lookup.
-            visibility.prepare_rows(
+            visibility.prepare_found_rows(
                 server,
                 rows.iter().take(PAGE).filter(|row| {
                     uuid(row, "Id").is_some_and(|id| {
@@ -271,6 +273,7 @@ impl Viewing {
                                     .is_some_and(|date| profile.kept(date)))
                     })
                 }),
+                &mut folders,
             )?;
             for row in rows.iter().take(PAGE) {
                 if let Some(id) = uuid(row, "Id")
@@ -306,17 +309,18 @@ impl Viewing {
                 &[
                     ("ids", &ids),
                     ("enableUserData", "true"),
-                    ("fields", super::fields(true)),
+                    ("fields", &fields),
                     ("collapseBoxSetItems", "false"),
                     ("limit", &PAGE.to_string()),
                 ],
             )?;
             let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-            visibility.prepare_rows(
+            visibility.prepare_found_rows(
                 server,
                 rows.iter().take(PAGE).filter(|row| {
                     uuid(row, "Id").is_some_and(|id| chunk.contains(&id) && !seen.contains(&id))
                 }),
+                &mut folders,
             )?;
             for row in rows.iter().take(PAGE) {
                 if let Some(id) = uuid(row, "Id")
@@ -325,9 +329,9 @@ impl Viewing {
                 {
                     if !visibility.permits(row) {
                         withdrawn(id);
-                        continue;
+                    } else if visibility.permits_found(row) {
+                        candidates.push((id, row.clone()));
                     }
-                    candidates.push((id, row.clone()));
                 }
             }
         }
@@ -349,7 +353,7 @@ impl Viewing {
             .iter()
             .any(|r| r["kind"] == "Episode" && r["played"] == true)
         {
-            match profile.next_up(server, visibility, &result, &seen) {
+            match profile.next_up(server, visibility, &result, &seen, &mut folders) {
                 Ok(next) => result.extend(next),
                 Err(Failure::Expired) => return Err(Failure::Expired),
                 Err(_) => {} // A missing NextUp shelf must not hide playback history.
@@ -420,7 +424,7 @@ impl Viewing {
 
 impl store::Pages {
     fn project(&self, row: &Value, visibility: &Visibility, id: Uuid) -> Option<Value> {
-        if !visibility.permits(row) {
+        if !visibility.permits_found(row) {
             return None;
         }
         let mut item = discover::project(row, true, visibility)?;
@@ -461,6 +465,7 @@ impl store::Pages {
         visibility: &Visibility,
         history: &[Value],
         seen: &HashSet<Uuid>,
+        folders: &mut super::visibility::FolderChecks,
     ) -> Result<Vec<Value>, Failure> {
         let reply = server.get(
             "/Shows/NextUp",
@@ -468,7 +473,7 @@ impl store::Pages {
                 ("enableUserData", "true"),
                 ("enableResumable", "false"),
                 ("enableRewatching", "false"),
-                ("fields", super::fields(true)),
+                ("fields", &super::found_fields(visibility, true, false)),
                 ("limit", &PAGE.to_string()),
             ],
         )?;
@@ -480,7 +485,7 @@ impl store::Pages {
             .filter(|item| item["played"] == true)
             .filter_map(|item| item["seriesID"].as_str())
             .collect();
-        visibility.prepare_rows(
+        visibility.prepare_found_rows(
             server,
             rows.iter().take(PAGE).filter(|row| {
                 row["Type"] == "Episode"
@@ -488,13 +493,14 @@ impl store::Pages {
                     && uuid(row, "SeriesId")
                         .is_some_and(|parent| watched.contains(self.key(parent).as_str()))
             }),
+            folders,
         )?;
         for row in rows.iter().take(PAGE) {
             let (Some(id), Some(parent)) = (uuid(row, "Id"), uuid(row, "SeriesId")) else {
                 continue;
             };
             if row["Type"] != "Episode"
-                || !visibility.permits(row)
+                || !visibility.permits_found(row)
                 || seen.contains(&id) && !row["UserData"]["LastPlayedDate"].is_null()
             {
                 continue;
@@ -545,7 +551,7 @@ impl Viewing {
             "/Items",
             &[
                 ("ids", &item.simple().to_string()),
-                ("fields", super::fields(true)),
+                ("fields", &super::found_fields(visibility, true, false)),
                 ("limit", "1"),
             ],
         )?;
@@ -553,8 +559,9 @@ impl Viewing {
         if uuid(current, "Id") != Some(item) || current["Type"] != "Episode" {
             return Err(Failure::InvalidReply);
         }
-        visibility.prepare(server, std::slice::from_ref(current))?;
-        if !visibility.permits(current) {
+        let mut folders = super::visibility::FolderChecks::default();
+        visibility.prepare_found_rows(server, std::iter::once(current), &mut folders)?;
+        if !visibility.permits_found(current) {
             return Err(Failure::InvalidReply);
         }
         let series = uuid(current, "SeriesId").ok_or(Failure::InvalidReply)?;
@@ -565,7 +572,7 @@ impl Viewing {
                 ("limit", "2"),
                 ("enableUserData", "true"),
                 ("isMissing", "false"),
-                ("fields", super::fields(true)),
+                ("fields", &super::found_fields(visibility, true, false)),
             ],
         )?;
         let rows = episodes["Items"].as_array().ok_or(Failure::InvalidReply)?;
@@ -588,8 +595,8 @@ impl Viewing {
         {
             return Ok(json!({"items":[]}));
         }
-        visibility.prepare(server, std::slice::from_ref(next))?;
-        if !visibility.permits(next) {
+        visibility.prepare_found_rows(server, std::iter::once(next), &mut folders)?;
+        if !visibility.permits_found(next) {
             return Ok(json!({"items":[]}));
         }
         let mut projected =

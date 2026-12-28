@@ -131,6 +131,14 @@ class Fixture(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def folders(self):
+        return (MOVIE_LIBRARY,)
+
+    def folder_batch(self, raw_ids):
+        ids = set(raw_ids.replace("-", "").split(","))
+        rows = [row for row in self.folders() if row["Id"] in ids]
+        self.reply({"Items": rows, "TotalRecordCount": len(rows)})
+
     def do_GET(self):
         uri = urlsplit(self.path)
         params = parse_qs(uri.query)
@@ -143,6 +151,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply([MOVIE_LIBRARY])
         elif uri.path == "/UserItems/Resume":
             self.reply({"Items": [], "TotalRecordCount": 0})
+        elif uri.path == "/Items" and "ids" in params and params.get("enableImages") == ["false"]:
+            self.folder_batch(params["ids"][0])
         elif uri.path == "/Items":
             row = dict(movie)
             if params.get("includeItemTypes") == ["Movie"] and "startIndex" in params and "parentId" not in params:
