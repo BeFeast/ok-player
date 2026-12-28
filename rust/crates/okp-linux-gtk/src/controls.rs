@@ -2629,13 +2629,17 @@ pub(crate) fn set_side_panel_user_visible(
 pub(crate) fn sync_transport_buttons(
     previous: &gtk::Button,
     next: &gtk::Button,
-    step: Option<chapter_math::TransportStep>,
+    steps: [Option<chapter_math::TransportStep>; 2],
 ) {
-    let (previous_tip, next_tip) = match step {
-        Some(chapter_math::TransportStep::Item) => ("Previous item", "Next item"),
-        Some(chapter_math::TransportStep::Chapter) | None => ("Previous chapter", "Next chapter"),
-    };
-    for (button, tip) in [(previous, previous_tip), (next, next_tip)] {
+    let [back, forward] = steps;
+    for (button, step, item, chapter) in [
+        (previous, back, "Previous item", "Previous chapter"),
+        (next, forward, "Next item", "Next chapter"),
+    ] {
+        let tip = match step {
+            Some(chapter_math::TransportStep::Item) => item,
+            Some(chapter_math::TransportStep::Chapter) | None => chapter,
+        };
         button.set_sensitive(step.is_some());
         if button.tooltip_text().as_deref() != Some(tip) {
             button.set_tooltip_text(Some(tip));

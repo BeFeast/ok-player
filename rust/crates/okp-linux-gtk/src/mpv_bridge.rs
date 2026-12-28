@@ -2228,7 +2228,7 @@ pub(crate) fn connect_state_poll(
         let seek_preview = env::var_os("OKP_OPEN_SEEK_PREVIEW_ON_STARTUP").is_some();
         let command_preview = env::var_os("OKP_OPEN_MORE_POPOVER_ON_STARTUP").is_some();
         let volume_preview = env::var_os("OKP_VOLUME_PREVIEW").is_some();
-        let transport_step = transport_step(&state.borrow());
+        let transport_steps = [-1, 1].map(|way| transport_step(&state.borrow(), way));
         crate::music_lane::sync_loaded(&state, has_media);
         let (music_owns, music_parked, parked_video) = {
             let state = state.borrow();
@@ -2286,7 +2286,7 @@ pub(crate) fn connect_state_poll(
             let state_ref = state.borrow();
             controls
                 .osc_bar
-                .set_show_prev_next(transport_step.is_some());
+                .set_show_prev_next(transport_steps[1].is_some());
             let title_display = if media_title.is_empty() {
                 "OK Player".to_owned()
             } else {
@@ -2497,7 +2497,7 @@ pub(crate) fn connect_state_poll(
             sync_transport_buttons(
                 &controls.previous_button,
                 &controls.next_button,
-                transport_step,
+                transport_steps,
             );
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
@@ -2579,7 +2579,7 @@ pub(crate) fn connect_state_poll(
             sync_transport_buttons(
                 &controls.previous_button,
                 &controls.next_button,
-                transport_step,
+                transport_steps,
             );
             controls.chapters_button.set_sensitive(has_media);
             controls.screenshot_button.set_sensitive(has_media);
