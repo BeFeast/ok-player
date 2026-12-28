@@ -326,70 +326,75 @@ impl Visibility {
         Self::probe(&pending, |item| self.check(server, item))
     }
 
-    /// A search looks into every folder, also into one that browsing hides, and its rows do not say
-    /// so. Learn what is above them, once for each folder. Ask [`Self::permits_found`] then.
+    pub(super) fn checks_folders(&self) -> bool {
+        !self.show_adult && !self.restricted()
+    }
+
+    /// A shelf, search or lookup can find something inside a folder that browsing hides.
+    /// Learn what is above these rows once for each folder, then use [`Self::permits_found`].
     pub(super) fn prepare_found(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {
         self.prepare(server, rows)?;
-        if self.restricted() || self.show_adult {
+        if !self.checks_folders() {
             return Ok(());
         }
-        let mut items = Vec::new();
-        let mut places = HashMap::new();
-        {
+        let pending = {
             let known = self.places.read().map_err(|_| Failure::Unavailable)?;
             let mut unique = HashSet::new();
-            for row in rows.iter().filter(|row| self.permits(row)) {
-                if let (Ok(item), Some(place)) = (id(row), Place::of(row))
-                    && !known.contains_key(&place)
-                    && unique.insert(place)
-                {
-                    items.push(item);
-                    places.insert(item, place);
-                }
-            }
-        }
-        Self::probe(&items, |item| {
+            rows.iter()
+                .filter(|row| self.permits_child(row))
+                .filter_map(|row| Some((id(row).ok()?, Place::of(row)?)))
+                .filter(|(_, place)| !known.contains_key(place) && unique.insert(*place))
+                .collect::<Vec<_>>()
+        };
+        Self::probe(&pending, |(item, place)| {
             if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
                 return Err(Failure::InvalidRequest);
             }
             let path = format!("/Items/{}/Ancestors", item.simple());
             let open = match server.get(&path, &[]) {
                 Ok(reply) => self.open_ancestry(item, &reply),
-                // Nobody knows where it is, so it is not shown. The next search asks again.
-                Err(Failure::NotListed | Failure::Denied | Failure::InvalidReply) => return Ok(()),
+                Err(Failure::NotListed | Failure::Denied | Failure::InvalidReply) => None,
                 Err(error) => return Err(error),
             };
-            if let Ok(mut known) = self.places.write()
+            // An incomplete answer does not prove that the folder is hidden. Ask again next time.
+            if let Some(open) = open
+                && let Ok(mut known) = self.places.write()
                 && known.len() < MAX_ENTRIES
             {
-                known.insert(places[&item], open);
+                known.insert(place, open);
             }
             Ok(())
         })
     }
 
-    /// Whether a row of a search may be shown: it is itself allowed, and so is every folder above it.
+    /// Whether the row itself and every folder above it can be shown.
     pub(super) fn permits_found(&self, row: &Value) -> bool {
         self.permits(row)
-            && (self.restricted()
-                || self.show_adult
-                || Place::of(row).is_some_and(|place| {
-                    let known = self.places.read();
-                    known.is_ok_and(|known| known.get(&place) == Some(&true))
-                }))
+            && (!self.checks_folders()
+                || self.permits_child(row)
+                    && Place::of(row).is_some_and(|place| {
+                        self.places
+                            .read()
+                            .is_ok_and(|known| known.get(&place) == Some(&true))
+                    }))
     }
 
-    /// Whether every folder up to the library is one that browsing shows.
-    fn open_ancestry(&self, item: Uuid, reply: &Value) -> bool {
-        let Some(chain) = reply.as_array().filter(|rows| rows.len() <= MAX_DEPTH) else {
-            return false;
-        };
+    /// Returns None if the reply does not establish where the title is.
+    fn open_ancestry(&self, item: Uuid, reply: &Value) -> Option<bool> {
+        let chain = reply.as_array().filter(|rows| rows.len() <= MAX_DEPTH)?;
         let mut seen = HashSet::from([item]);
-        chain.iter().all(|row| {
-            id(row).is_ok_and(|above| seen.insert(above))
-                && self.permits_child(row)
-                && !row["Name"].as_str().is_some_and(explicit)
-        }) && chain.iter().any(|row| row["Type"] == "CollectionFolder")
+        let mut library = false;
+        let mut open = true;
+        for row in chain {
+            if !seen.insert(id(row).ok()?) {
+                return None;
+            }
+            let name = field(row, "Name").ok()?;
+            let kind = field(row, "Type").ok()?;
+            library |= kind == "CollectionFolder";
+            open &= self.permits_child(row) && !explicit(name);
+        }
+        library.then_some(open)
     }
 
     /// An ids query may include closed titles. Return only definite withdrawals.
@@ -470,9 +475,9 @@ impl Visibility {
         }
     }
 
-    fn probe(
-        pending: &[Uuid],
-        check: impl Fn(Uuid) -> Result<(), Failure> + Sync,
+    fn probe<T: Copy + Sync>(
+        pending: &[T],
+        check: impl Fn(T) -> Result<(), Failure> + Sync,
     ) -> Result<(), Failure> {
         let check = &check;
         if pending.len() <= WORKERS {

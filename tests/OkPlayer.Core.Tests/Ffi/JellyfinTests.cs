@@ -29,6 +29,8 @@ public sealed class JellyfinTests : IDisposable
     {
         "/Users/AuthenticateByName" => HttpAnswer.Json("""{"User":{"Name":"Ада"},"AccessToken":"private-token"}"""),
         "/Sessions/Logout" => HttpAnswer.Json("", 204),
+        $"/Items/{Film}/Ancestors" => HttpAnswer.Json(
+            """[{"Id":"00000000000000000000000000000901","Name":"Movies","Type":"CollectionFolder"}]"""),
         $"/Items/{Film}/PlaybackInfo" => HttpAnswer.Json(
             $$"""{"MediaSources":[{"Id":"{{Edition}}","Protocol":"File","SupportsDirectPlay":true,"Container":"mkv"}]}"""),
         var target when target.StartsWith($"/Items/{Actor}/Images/") || target.Contains("/Trickplay/") => new(200, Sheet),

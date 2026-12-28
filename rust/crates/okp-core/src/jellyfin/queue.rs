@@ -31,7 +31,7 @@ impl Queue {
             };
             match server
                 .item(id)
-                .and_then(|row| super::allowed(server, &policy, id, &row))
+                .and_then(|row| super::allowed(server, &policy, id, &row, false))
             {
                 Ok(_) => {
                     allowed.insert(id);

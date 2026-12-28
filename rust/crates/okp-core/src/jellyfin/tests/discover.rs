@@ -127,6 +127,7 @@ fn browsing_preserves_playback_across_shelves_and_refresh_replaces_only_one_shel
         page(vec![movie(5)]),
         page(vec![]),
         page(vec![movie(6)]),
+        (200, VISIBLE_ANCESTRY.as_bytes().to_vec(), ""),
         (204, vec![], ""),
         (200, LOGIN.as_bytes().to_vec(), ""),
     ]);
@@ -171,7 +172,7 @@ fn browsing_preserves_playback_across_shelves_and_refresh_replaces_only_one_shel
     request(&mut client, json!({"action":"logout"}));
     login(&mut client, &address);
     assert!(client.catalogue.title(&format!("{:032x}", 6)).is_err());
-    assert_eq!(calls.join().unwrap().len(), 15);
+    assert_eq!(calls.join().unwrap().len(), 16);
 }
 
 /// What is above a title that a search found: nothing but its library.
@@ -184,7 +185,7 @@ fn above() -> (u16, Vec<u8>) {
 #[test]
 fn movie_copies_on_home_and_search_keep_scopes_distinct_and_resume_first() {
     let film = |id, key: &str, position: u64| {
-        json!({"Id":movie(id)["Id"], "Type":"Movie", "Name":"River", "ProviderIds":{"Tmdb":key},
+        json!({"Id":movie(id)["Id"], "Type":"Movie", "Name":"River", "ParentId":Uuid::from_u128(800), "ProviderIds":{"Tmdb":key},
                "RunTimeTicks":9_000_000_000_u64, "UserData":{"PlaybackPositionTicks":position * 10_000_000}})
     };
     let mut episode = film(6, "42", 0);
@@ -193,6 +194,7 @@ fn movie_copies_on_home_and_search_keep_scopes_distinct_and_resume_first() {
     let (address, calls) = serve(vec![
         body(LOGIN),
         page(vec![film(1, "42", 150), film(2, "42", 400)]),
+        above(),
         page(vec![
             film(3, "42", 0),
             film(4, "70", 0),
@@ -200,9 +202,6 @@ fn movie_copies_on_home_and_search_keep_scopes_distinct_and_resume_first() {
             episode.clone(),
         ]),
         page(vec![film(2, "42", 400), episode, film(3, "42", 0)]),
-        above(),
-        above(),
-        above(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -242,9 +241,9 @@ fn movie_copies_on_home_and_search_keep_scopes_distinct_and_resume_first() {
     assert!(search["items"][1].get("movieKey").is_none());
     let calls = calls.join().unwrap();
     assert!(
-        calls[1..4]
+        [1, 3, 4]
             .iter()
-            .all(|call| call.line.contains("ProviderIds"))
+            .all(|&i| calls[i].line.contains("ProviderIds"))
     );
 }
 
@@ -450,6 +449,7 @@ fn backdrop_is_local_to_the_catalogue_and_cannot_expire_the_session() {
     let (address, calls) = serve(vec![
         body(LOGIN),
         body(&row.to_string()),
+        above(),
         (200, jpeg.clone()),
         (200, image(1081)),
         (401, vec![]),
@@ -474,12 +474,12 @@ fn backdrop_is_local_to_the_catalogue_and_cannot_expire_the_session() {
     );
     let calls = calls.join().unwrap();
     assert!(
-        calls[2]
+        calls[3]
             .line
             .starts_with(&format!("GET /jf/Items/{ID}/Images/Backdrop/0?"))
     );
     for param in ["maxWidth=1920", "maxHeight=1080", "format=Jpg"] {
-        assert!(calls[2].line.contains(param));
+        assert!(calls[3].line.contains(param));
     }
 }
 

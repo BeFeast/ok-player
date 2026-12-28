@@ -1468,6 +1468,15 @@ fn fields(browse: bool) -> &'static str {
     }
 }
 
+fn found_fields(visibility: &Visibility, browse: bool, search: bool) -> String {
+    let fields = fields(browse);
+    if search || visibility.checks_folders() {
+        format!("{fields},ParentId")
+    } else {
+        fields.to_owned()
+    }
+}
+
 fn refused_at(error: &Failure, stream: &str) -> Option<(String, Instant)> {
     matches!(error, Failure::AccountClosed).then(|| (stream.to_owned(), Instant::now()))
 }
@@ -1488,12 +1497,13 @@ fn title(
     private: bool,
 ) -> Result<Value, Failure> {
     visibility.retry_absent();
+    let fields = found_fields(visibility, true, false);
     let reply = server.get(
         "/Items",
         &[
             ("ids", &item.simple().to_string()),
             ("enableUserData", if private { "false" } else { "true" }),
-            ("fields", fields(true)),
+            ("fields", fields.as_str()),
             ("collapseBoxSetItems", "false"),
             ("limit", "1"),
         ],
@@ -1501,7 +1511,7 @@ fn title(
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
     match rows.as_slice() {
         [] => Err(Failure::NotListed),
-        [row] => allowed(server, visibility, item, row),
+        [row] => allowed(server, visibility, item, row, true),
         _ => Err(Failure::InvalidReply),
     }
 }
@@ -1513,16 +1523,24 @@ fn allowed(
     visibility: &Visibility,
     item: Uuid,
     row: &Value,
+    lookup: bool,
 ) -> Result<Value, Failure> {
     if row["Id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) != Some(item) {
         return Err(Failure::InvalidReply);
     }
-    visibility.prepare(server, std::slice::from_ref(row))?;
+    let rows = std::slice::from_ref(row);
+    let permitted = if lookup {
+        visibility.prepare_found(server, rows)?;
+        visibility.permits_found(row)
+    } else {
+        visibility.prepare(server, rows)?;
+        visibility.permits(row)
+    };
     let film = matches!(
         row["Type"].as_str(),
         Some("Movie" | "Episode" | "Video" | "MusicVideo")
     );
-    if !film || row["IsFolder"] == true || !visibility.permits(row) {
+    if !film || row["IsFolder"] == true || !permitted {
         return Err(Failure::NotListed);
     }
     discover::project(row, true, visibility).ok_or(Failure::NotListed)
@@ -1546,11 +1564,7 @@ fn catalogue(
 > {
     visibility.retry_absent();
     let limit = PAGE_SIZE.to_string();
-    let fields = if query.is_some() {
-        format!("{},ParentId", fields(browse))
-    } else {
-        fields(browse).to_owned()
-    };
+    let fields = found_fields(visibility, browse, query.is_some());
     let mut params = vec![
         ("limit", limit.as_str()),
         (
@@ -1592,16 +1606,8 @@ fn catalogue(
         let reply = server.get(path, &page_params)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let listed = &rows[..rows.len().min(PAGE_SIZE)];
-        if query.is_some() {
-            visibility.prepare_found(server, listed)?;
-        } else {
-            visibility.prepare(server, listed)?;
-        }
-        let permitted = |row: &&Value| match query {
-            Some(_) => visibility.permits_found(row),
-            None => visibility.permits(row),
-        };
-        for row in listed.iter().filter(permitted) {
+        visibility.prepare_found(server, listed)?;
+        for row in listed.iter().filter(|row| visibility.permits_found(row)) {
             if items.len() == PAGE_SIZE {
                 break;
             }

@@ -208,6 +208,8 @@ fn respond(mut socket: TcpStream, data: &[u8], log: &Mutex<Vec<Request>>) {
     }
     let response = if login {
         json!({"User":{"Name":"Viewer"},"AccessToken":"fictional-token"})
+    } else if target == format!("/Items/{ID}/Ancestors") {
+        json!([{"Id":"00000000000000000000000000000901","Name":"Movies","Type":"CollectionFolder"}])
     } else if target.starts_with("/Items?") {
         json!({"Items":[{"Id":ID,"Name":"Clock test","Type":"Movie"}]})
     } else {

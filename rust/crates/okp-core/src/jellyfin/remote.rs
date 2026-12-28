@@ -338,7 +338,7 @@ impl Jellyfin {
             if private {
                 row["UserData"] = Value::Null; // no trace of what was watched
             }
-            allowed(server, policy, item, &row)
+            allowed(server, policy, item, &row, false)
         });
         match row {
             Ok(row) => self.offer(vec![(row, None)], None).map(drop),

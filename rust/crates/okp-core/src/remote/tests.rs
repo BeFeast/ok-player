@@ -943,6 +943,46 @@ fn search_finds_a_show_by_its_name_and_opens_it() {
 }
 
 #[test]
+fn phone_search_hides_shows_in_folders_hidden_by_browsing() {
+    let tv = root(2, "Series", "tvshows");
+    let (client, calls) = library(
+        &[],
+        vec![tv.clone()],
+        vec![
+            page(
+                vec![
+                    row(2, 20, "Space", "Series"),
+                    row(3, 30, "Space secret", "Series"),
+                ],
+                2,
+            ),
+            (200, json!([tv]).to_string().into_bytes(), ""),
+            (
+                200,
+                json!([row(2, 3, "XXX", "Folder"), tv])
+                    .to_string()
+                    .into_bytes(),
+                "",
+            ),
+            page(vec![], 0),
+        ],
+    );
+    let (player, token) = Player::with_library(&client);
+    let found = player
+        .get("/v1/search?source=jellyfin&q=space", &token)
+        .json();
+    assert_eq!(titles(&found), ["Space"]);
+    let hidden = format!("/v1/browse?node=jellyfin.folder.{}.{}", hex(2), hex(30));
+    assert_ne!(player.get(&hidden, &token).status, 200);
+    let calls = calls.join().unwrap();
+    assert!(
+        calls[4]
+            .line
+            .contains(&format!("/Items/{}/Ancestors", hex(30)))
+    );
+}
+
+#[test]
 fn search_never_names_a_show_the_policy_cannot_place() {
     let ancestors = |root: u128, name: &str| {
         let chain = json!([{"Id":hex(root),"Name":name,"Type":"CollectionFolder"}]);
@@ -1110,6 +1150,7 @@ fn a_refused_library_does_not_stop_a_search_of_the_others() {
             // The server fails on the films.
             page(vec![], 0),
             page(vec![row(3, 30, "Space", "Series")], 1),
+            item(json!([root(3, "More series", "tvshows")])),
             (500, Vec::new(), ""),
         ],
     );
@@ -1144,6 +1185,7 @@ fn a_library_that_refused_a_search_is_asked_whether_it_is_open_before_the_row_to
             film(),
             page(vec![], 0),
             page(vec![row(2, 22, "Arrival", "Episode")], 1),
+            item(json!([root(2, "Series", "tvshows")])),
         ],
     );
     let (player, token) = Player::with_library(&client);
@@ -1165,11 +1207,13 @@ fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
         vec![
             film(),
             arrival(),
+            item(json!([root(2, "Series", "tvshows")])),
             denied(), // the list of the films
             // What is to be continued in a closed library a server tells all the same. So that one is
             // asked first whether it is open again.
             denied(),
             arrival(),
+            item(json!([root(2, "Series", "tvshows")])),
             denied(), // the shows
             denied(),
             denied(),
@@ -1178,6 +1222,7 @@ fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
             film(),
             page(vec![], 0),
             arrival(),
+            item(json!([root(2, "Series", "tvshows")])),
         ],
     );
     let (player, token) = Player::with_library(&client);
@@ -1198,6 +1243,7 @@ fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
     let calls = calls.join().unwrap();
     let resumes = calls[2..]
         .iter()
+        .filter(|call| !call.line.contains("/Ancestors"))
         .map(|call| call.line.contains("/UserItems/Resume"));
     let resumes: Vec<_> = resumes.collect();
     let expected = [
@@ -1560,8 +1606,8 @@ fn a_film_that_the_server_denied_stays_closed_though_a_shelf_of_the_window_has_i
         vec![root(1, "Films", "movies")],
         vec![
             page(vec![film()], 1),
-            page(vec![film()], 1),
             above(),
+            page(vec![film()], 1),
             denied(),
             not_there(),
             not_there(),
@@ -1660,6 +1706,10 @@ fn a_library_that_fails_does_not_stop_a_search_of_the_others() {
             // The row to continue.
             failed(400),
             page(vec![row(30, 33, "Landing", "Episode")], 1),
+            item(json!([
+                row(3, 30, "Space", "Series"),
+                root(3, "More series", "tvshows")
+            ])),
             // The server is away: the other library is not asked.
             failed(503),
             failed(503),
@@ -1966,6 +2016,7 @@ fn film_libraries_stay_apart_and_the_main_one_leads() {
                 vec![watched(3, 13, "Newest", "Episode", "2026-01-03T00:00:00Z")],
                 1,
             ),
+            item(json!([root(3, "Series", "tvshows")])),
         ],
     );
     let player = Player::start();
@@ -2028,6 +2079,7 @@ fn film_libraries_stay_apart_and_the_main_one_leads() {
         .unwrap()
         .into_iter()
         .map(|call| call.line)
+        .filter(|line| !line.contains("/Ancestors"))
         .collect();
     for (line, library) in lines[2..].iter().zip([2, 1, 2, 3]) {
         assert!(

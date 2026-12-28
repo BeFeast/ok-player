@@ -25,6 +25,7 @@ SUBTITLES = {
     1: ("rus", "Ночной экспресс прибывает."),
 }
 FOLDER = "960c62bad83a41628da1ef5089b3a944"
+MOVIE_LIBRARY = {"Name": "Movies", "Id": FOLDER, "Type": "CollectionFolder", "CollectionType": "movies"}
 ACTORS = [
     ("714674a5eed849b4b10523c35ec2afa7", "Lea Hart", "Mira"),
     ("2a308ae62f4b4531b83617e41921fd61", "Ellis Lane", "The conductor"),
@@ -74,7 +75,7 @@ def make_fixture(path, ffmpeg=None):
         "-frames:v", "1", "-c:v", "mjpeg", "-f", "image2pipe", "-",
     ], timeout=45)
     movie = {
-        "Id": MOVIE, "Name": "Midnight", "Type": "Movie", "MediaType": "Video",
+        "Id": MOVIE, "ParentId": FOLDER, "Name": "Midnight", "Type": "Movie", "MediaType": "Video",
         "RunTimeTicks": round(duration * 10_000_000), "MediaSourceCount": 1,
     }
     return movie, grid, sheet, portrait
@@ -137,10 +138,9 @@ class Fixture(BaseHTTPRequestHandler):
         if uri.path == "/QuickConnect/Connect":
             self.reply({"Authenticated": False})
         elif uri.path == "/UserViews":
-            self.reply({"Items": [{
-                "Name": "Movies", "Id": FOLDER, "Type": "CollectionFolder",
-                "CollectionType": "movies",
-            }]})
+            self.reply({"Items": [MOVIE_LIBRARY]})
+        elif uri.path == f"/Items/{MOVIE}/Ancestors":
+            self.reply([MOVIE_LIBRARY])
         elif uri.path == "/UserItems/Resume":
             self.reply({"Items": [], "TotalRecordCount": 0})
         elif uri.path == "/Items":

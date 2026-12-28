@@ -55,6 +55,8 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
         "/Users/AuthenticateByName" => HttpAnswer.Json(
             $$$"""{"User":{"Name":"Ada","Id":"{{{Film}}}"},"AccessToken":"{{{Token}}}","ServerId":"{{{Film}}}"}"""),
         "/Sessions/Logout" => HttpAnswer.Json("", 204),
+        $"/Items/{Film}/Ancestors" => HttpAnswer.Json(
+            """[{"Id":"00000000000000000000000000000901","Name":"Movies","Type":"CollectionFolder"}]"""),
         $"/Items/{Film}/PlaybackInfo" => HttpAnswer.Json(
             """{"MediaSources":[{"Id":"edition1","Protocol":"File","SupportsDirectPlay":true,"Container":"wav"}]}"""),
         var target when target.StartsWith("/Videos/") => HttpAnswer.Part(call, File),

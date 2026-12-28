@@ -47,6 +47,8 @@ public sealed class JellyfinViewingTests : IDisposable
         "/Users/AuthenticateByName" => HttpAnswer.Json(
             $$"""{"User":{"Name":"Ada","Id":"{{Film}}"},"AccessToken":"private-token","ServerId":"{{Film}}"}"""),
         "/Sessions/Logout" or Stopped => HttpAnswer.Json("", 204),
+        $"/Items/{Film}/Ancestors" => HttpAnswer.Json(
+            """[{"Id":"00000000000000000000000000000901","Name":"Movies","Type":"CollectionFolder"}]"""),
         $"/Items/{Film}/PlaybackInfo" => HttpAnswer.Json(
             """
             {"MediaSources":[{"Id":"edition1","Protocol":"File","SupportsDirectPlay":true,"Container":"mkv",

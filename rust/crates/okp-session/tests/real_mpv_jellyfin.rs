@@ -86,11 +86,11 @@ fn serve(
         // The details route reads PlaybackInfo and credits first. The
         // player then opens the chosen sidecars before any preview calls.
         let steps: &[usize] = if preselect {
-            &[0, 1, 2, 9, 2, 10, 3, 4, 7, 8, 5, 6]
+            &[0, 1, 11, 2, 9, 2, 10, 3, 4, 7, 8, 5, 6]
         } else if sound.is_empty() {
-            &[0, 1, 2, 3, 4, 5, 6]
+            &[0, 1, 11, 2, 3, 4, 5, 6]
         } else {
-            &[0, 1, 2, 3, 4, 5, 6, 7, 8]
+            &[0, 1, 11, 2, 3, 4, 5, 6, 7, 8]
         };
         for &step in steps {
             let mut socket = None;
@@ -132,6 +132,11 @@ fn serve(
                        {"Type":"Audio","Index":1,"Codec":"aac","Language":"eng"},
                        {"Type":"Audio","Index":7,"Codec":"aac","Language":"rus","Path":"/movies/Film.ru.m4a","IsExternal":true}
                     ]}]}).to_string().into_bytes()),
+                11 => {
+                    assert!(line.starts_with(&format!("GET /Items/{MOVIE}/Ancestors ")));
+                    (200, String::new(), json!([{"Id":"00000000000000000000000000000901",
+                        "Name":"Movies","Type":"CollectionFolder"}]).to_string().into_bytes())
+                }
                 9 => {
                     assert!(line.contains("People"));
                     (200,String::new(),json!({"Items":[{"Id":MOVIE,"Name":"By the Sea","Type":"Movie"}]}).to_string().into_bytes())

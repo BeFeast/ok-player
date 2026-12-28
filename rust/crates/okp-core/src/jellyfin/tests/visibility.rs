@@ -30,7 +30,12 @@ fn explicit_poster_metadata_is_hidden_without_a_private_root() {
     for row in &mut rows {
         row["ImageTags"] = json!({"Primary":"private"});
     }
-    let (address, calls) = serve(vec![body(LOGIN), page(vec![root(800)]), page(rows)]);
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(800)]),
+        page(rows),
+        ancestry(vec![root(800)]),
+    ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
     request(
@@ -45,7 +50,7 @@ fn explicit_poster_metadata_is_hidden_without_a_private_root() {
         request(&mut client, json!({"action":"artworks","ids":hidden})),
         json!({"images":{}})
     );
-    assert_eq!(calls.join().unwrap().len(), 3);
+    assert_eq!(calls.join().unwrap().len(), 4);
 }
 
 #[test]
@@ -210,6 +215,7 @@ fn hidden_first_page_cannot_empty_recent_when_visible_titles_follow() {
         body(LOGIN),
         body(&first.to_string()),
         page(vec![film(2)]),
+        ancestry(vec![root(800)]),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);

@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 const ID: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
 const LOGIN: &str = r#"{"User":{"Name":"Ada"},"AccessToken":"private-token","SessionInfo":{"Path":"private-path"}}"#;
+const VISIBLE_ANCESTRY: &str =
+    r#"[{"Id":"0000000000000000000000000000f00d","Name":"Library","Type":"CollectionFolder"}]"#;
 const CODE: &str = r#"{"Authenticated":false,"Secret":"private-secret","Code":"123456"}"#;
 
 /// Upper bound on one step of the fake server, so that a missing request fails
@@ -159,12 +161,10 @@ fn serve_with_writer(
                     saved_lookup = false;
                     continue;
                 }
-                // A search asks what is above what it found. A test about something else
-                // does not script that: it is all in a plain library then.
+                // Shelves and searches can ask what is above what they found. If a test has
+                // scripted the next JSON object, answer this extra request with a plain library.
                 if request.line.contains("/Ancestors") && status == 200 && body.starts_with(b"{") {
-                    let library = json!([{"Id":Uuid::from_u128(0xf00d),"Name":"Library",
-                        "Type":"CollectionFolder"}]);
-                    answer(stream, &(200, library.to_string()));
+                    answer(stream, &(200, VISIBLE_ANCESTRY.to_owned()));
                     continue;
                 }
                 if questions == 0 || !request.line.contains("/Users/Me ") {
@@ -336,6 +336,7 @@ fn quick_connect_preserves_device_identity_and_projects_only_catalogue_fields() 
         body(LOGIN),
         body(&json!({"Id":Uuid::from_u128(33)}).to_string()),
         body(&episode.to_string()),
+        body(VISIBLE_ANCESTRY),
         (204, vec![]),
     ]);
     let mut client = Jellyfin::default();
@@ -387,7 +388,7 @@ fn quick_connect_preserves_device_identity_and_projects_only_catalogue_fields() 
     assert!(requests[4].line.starts_with("GET /jf/Users/Me "));
     assert!(requests[5].line.starts_with("GET /jf/UserItems/Resume?"));
     assert!(requests[5].line.contains("mediaTypes=Video"));
-    assert!(requests[6].line.starts_with("POST /jf/Sessions/Logout "));
+    assert!(requests[7].line.starts_with("POST /jf/Sessions/Logout "));
     for req in &requests[4..] {
         assert_eq!(
             req.auth,
@@ -1031,6 +1032,7 @@ fn a_list_of_titles_outside_the_hours_of_the_account_closes_nothing() {
     let (address, calls) = serve_with_headers(vec![
         (200, LOGIN.as_bytes().to_vec(), ""),
         (200, item_page(), ""),
+        (200, VISIBLE_ANCESTRY.as_bytes().to_vec(), ""),
         (403, vec![], ""),
     ]);
     let mut client = signed_in(&address);
@@ -1038,7 +1040,7 @@ fn a_list_of_titles_outside_the_hours_of_the_account_closes_nothing() {
     assert_eq!(reply["error"], Failure::AccountClosed.message(), "{reply}");
     assert!(reply["accessDenied"].is_null() && reply["expired"] == false);
     assert!(client.catalogue.title(ID).is_ok());
-    assert_eq!(calls.join().unwrap().len(), 3, "and nothing else is asked");
+    assert_eq!(calls.join().unwrap().len(), 4, "and nothing else is asked");
 }
 
 /// A real server gives the bytes of a film to anybody who knows its id, also when the library is
@@ -1060,6 +1062,7 @@ fn no_stream_is_asked_for_before_the_server_says_that_the_title_is_there() {
             let (address, calls) = serve_with_headers(vec![
                 (200, LOGIN.as_bytes().to_vec(), ""),
                 (200, item_page(), ""),
+                (200, VISIBLE_ANCESTRY.as_bytes().to_vec(), ""),
                 (status, vec![], ""),
             ]);
             let mut client = signed_in(&address);
@@ -1073,7 +1076,7 @@ fn no_stream_is_asked_for_before_the_server_says_that_the_title_is_there() {
             );
             let calls = calls.join().unwrap();
             let info = format!("/Items/{ID}/PlaybackInfo ");
-            assert!(calls[2].line.contains(&info), "{}", calls[2].line);
+            assert!(calls[3].line.contains(&info), "{}", calls[3].line);
         }
     }
 }

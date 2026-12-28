@@ -833,6 +833,116 @@ fn a_search_finds_nothing_in_a_folder_that_browsing_hides() {
 }
 
 #[test]
+fn hidden_folders_do_not_leak_into_recently_added() {
+    hidden_folders_on_shelves("recent", "resume");
+}
+
+#[test]
+fn hidden_folders_do_not_leak_into_continue_watching() {
+    hidden_folders_on_shelves("resume", "recent");
+}
+
+fn hidden_folders_on_shelves(first: &str, second: &str) {
+    let library = root(1, "Home videos", "homevideos");
+    let mut hidden = child(3, 7, "Hidden", "Video");
+    hidden["ImageTags"] = json!({"Primary":"hidden-poster"});
+    let videos = || {
+        page(vec![
+            child(2, 5, "Open", "Video"),
+            child(2, 6, "Also open", "Video"),
+            hidden.clone(),
+            child(4, 8, "Unknown", "Video"),
+        ])
+    };
+    let ancestry = |folder| body(&json!([folder, library]).to_string());
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![library.clone()]),
+        videos(),
+        ancestry(child(1, 2, "Trips", "Folder")),
+        ancestry(child(1, 3, "XXX", "Folder")),
+        body("[]"),
+        videos(),
+        ancestry(child(1, 4, "Family", "Folder")),
+        page(vec![library.clone()]),
+        videos(),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let policy = |show_adult| {
+        json!({
+            "action":"visibility","libraries":true,"show_adult":show_adult,"private_libraries":[]
+        })
+    };
+    request(&mut client, policy(false));
+    let shelf = |client: &mut Jellyfin, action| {
+        let reply = request(client, json!({"action":action,"browse":true}));
+        reply["items"]
+            .as_array()
+            .expect("shelf items")
+            .iter()
+            .map(|row| row["title"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shelf(&mut client, first),
+        vec![json!("Open"), json!("Also open")]
+    );
+    for action in ["artwork", "play"] {
+        let reply = request(&mut client, json!({"action":action,"id":hidden["Id"]}));
+        assert!(reply["error"].is_string(), "{reply}");
+    }
+    assert_eq!(
+        shelf(&mut client, second),
+        vec![json!("Open"), json!("Also open"), json!("Unknown")]
+    );
+    request(&mut client, policy(true));
+    assert_eq!(shelf(&mut client, first).len(), 4);
+
+    let calls = calls.join().unwrap();
+    assert_eq!(calls.len(), 10);
+    assert!(calls[2].line.contains("ParentId"));
+    assert!(calls[6].line.contains("ParentId"));
+    assert!(!calls[9].line.contains("ParentId"));
+    let probes: Vec<_> = calls
+        .iter()
+        .filter(|call| call.line.contains("/Ancestors"))
+        .collect();
+    assert_eq!(probes.len(), 4);
+    for (call, item) in probes.into_iter().zip([5, 7, 8, 8]) {
+        assert!(call.line.contains(&format!("/Items/{item:032x}/Ancestors")));
+    }
+}
+
+#[test]
+fn lookup_does_not_ask_for_playback_from_a_hidden_folder() {
+    let library = root(1, "Home videos", "homevideos");
+    let hidden = child(2, 3, "Hidden", "Video");
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![library.clone()]),
+        page(vec![hidden.clone()]),
+        body(&json!([child(1, 2, "XXX", "Folder"), library]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({
+            "action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]
+        }),
+    );
+    let reply = request(
+        &mut client,
+        json!({"action":"play","lookup":true,"id":hidden["Id"]}),
+    );
+    assert!(reply["error"].is_string(), "{reply}");
+    let calls = calls.join().unwrap();
+    assert!(calls[3].line.contains("/Ancestors"), "{}", calls[3].line);
+    assert!(calls[2].line.contains("ParentId"));
+}
+
+#[test]
 fn missing_parent_needs_proof_and_a_foreign_parent_never_issues_a_grant() {
     let visible = root(1, "Home", "unknown");
     let other = root(2, "New", "trailers");

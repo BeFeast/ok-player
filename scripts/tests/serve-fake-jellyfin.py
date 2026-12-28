@@ -26,6 +26,9 @@ SHOW = "3f7f511162bd420abe5bf5d3d76b28fb"
 SEASON = "4f7f511162bd420abe5bf5d3d76b28fb"
 EPISODE = "5f7f511162bd420abe5bf5d3d76b28fb"
 NEXT = "6f7f511162bd420abe5bf5d3d76b28fb"
+SHOW_LIBRARY = {"Name": "Shows", "Id": SHOWS, "Type": "CollectionFolder", "CollectionType": "tvshows"}
+SERIES = {"Id": SHOW, "ParentId": SHOWS, "Name": "Midnight Line", "Type": "Series"}
+SEASON_ROW = {"Id": SEASON, "ParentId": SHOW, "Name": "Season 1", "Type": "Season"}
 
 
 class Fixture(hover.Fixture):
@@ -52,10 +55,13 @@ class Fixture(hover.Fixture):
         if uri.path == f"/UserItems/{hover.MOVIE}/UserData":
             self.reply(self.server.fixture[0]["UserData"])
         elif uri.path == "/UserViews":
-            self.rows({"Name": "Movies", "Id": hover.FOLDER, "Type": "CollectionFolder", "CollectionType": "movies"},
-                      {"Name": "Shows", "Id": SHOWS, "Type": "CollectionFolder", "CollectionType": "tvshows"})
+            self.rows(hover.MOVIE_LIBRARY, SHOW_LIBRARY)
+        elif uri.path in {f"/Items/{EPISODE}/Ancestors", f"/Items/{NEXT}/Ancestors"}:
+            self.reply([SEASON_ROW, SERIES, SHOW_LIBRARY])
+        elif uri.path == f"/Items/{SHOW}/Ancestors":
+            self.reply([SHOW_LIBRARY])
         elif uri.path == "/Items" and parent == SHOW:
-            self.rows({"Id": SEASON, "ParentId": SHOW, "Name": "Season 1", "Type": "Season"})
+            self.rows(SEASON_ROW)
         elif uri.path == "/Items" and "ids" in params and "MediaSources" in params.get("fields", ""):
             # A saved playlist asks which files a film has before it opens one of them.
             film = self.server.fixture[0]
@@ -80,7 +86,7 @@ class Fixture(hover.Fixture):
             self.reply(following(self.server.fixture[0])["UserData"])
         elif uri.path == "/Items" and parent == SHOWS:
             found = term is None or term.lower() in "midnight line"
-            self.rows(*[{"Id": SHOW, "ParentId": SHOWS, "Name": "Midnight Line", "Type": "Series"}] * found)
+            self.rows(*[SERIES] * found)
         elif uri.path == "/Items" and term is not None and term.lower() not in "last local":
             self.rows()
         else:
@@ -103,7 +109,7 @@ def following(film):
 
 def movie(seconds):
     return {
-        "Id": hover.MOVIE, "Name": "Last Local", "Type": "Movie", "MediaType": "Video", "ProductionYear": 2025,
+        "Id": hover.MOVIE, "ParentId": hover.FOLDER, "Name": "Last Local", "Type": "Movie", "MediaType": "Video", "ProductionYear": 2025,
         "RunTimeTicks": int(seconds * 10_000_000), "MediaSourceCount": 1,
         "UserData": {"ItemId": hover.MOVIE, "Played": False, "PlayCount": 1,
                      "LastPlayedDate": "2026-01-01T00:00:00Z", "PlaybackPositionTicks": RESUME_TICKS},

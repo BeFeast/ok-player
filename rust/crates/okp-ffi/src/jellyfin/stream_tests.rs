@@ -172,6 +172,9 @@ fn answer(mut socket: &TcpStream, film: &[u8]) -> Call {
                 "ServerId": "00000000000000000000000000000321", "AccessToken": TOKEN}),
         ),
         ("/Sessions/Logout", _) => (204, String::new(), Vec::new()),
+        (path, _) if path == format!("/Items/{ITEM}/Ancestors") => page(
+            json!([{"Id":"00000000000000000000000000000901","Name":"Movies","Type":"CollectionFolder"}]),
+        ),
         (path, _) if path.contains("/PlaybackInfo") => page(json!({"MediaSources": [{
             "Id": "edition1", "Protocol": "File", "SupportsDirectPlay": true, "Container": "mkv"}]})),
         (path, _) if path.starts_with("/Items?") => {

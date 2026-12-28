@@ -588,7 +588,7 @@ impl Libraries {
         visibility.retry_absent();
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let rows = &rows[..rows.len().min(MAX_SERIES)];
-        visibility.prepare(server, rows)?;
+        visibility.prepare_found(server, rows)?;
         let mut found = Vec::new();
         for row in rows {
             let (Some(series), Some(mut node)) = (id(row), entry(row, true)) else {
@@ -596,7 +596,7 @@ impl Libraries {
             };
             if row["Type"] != "Series"
                 || self.folders.contains_key(&(series, series))
-                || !visibility.permits(row)
+                || !visibility.permits_found(row)
                 || (visibility.restricted() && visibility.proven_root(series) != Some(root))
             {
                 continue;
