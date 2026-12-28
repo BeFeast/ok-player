@@ -30,6 +30,27 @@ pub(super) struct Visibility {
     // Unlike invalid ancestry, a server 404 may change when a library reopens.
     absent: RwLock<HashSet<Uuid>>,
     confirmed: RwLock<Confirmed>,
+    /// Whether browsing would get to what is in this place, when no whole library is hidden.
+    places: RwLock<HashMap<Place, bool>>,
+}
+
+/// Where a search found something: in this folder, or somewhere above this title.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    Folder(Uuid),
+    Title(Uuid),
+}
+
+impl Place {
+    fn of(row: &Value) -> Option<Self> {
+        let parent = row["ParentId"]
+            .as_str()
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+            .filter(|parent| !parent.is_nil());
+        parent
+            .map(Self::Folder)
+            .or_else(|| id(row).ok().map(Self::Title))
+    }
 }
 
 #[derive(Default)]
@@ -305,6 +326,72 @@ impl Visibility {
         Self::probe(&pending, |item| self.check(server, item))
     }
 
+    /// A search looks into every folder, also into one that browsing hides, and its rows do not say
+    /// so. Learn what is above them, once for each folder. Ask [`Self::permits_found`] then.
+    pub(super) fn prepare_found(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {
+        self.prepare(server, rows)?;
+        if self.restricted() || self.show_adult {
+            return Ok(());
+        }
+        let mut items = Vec::new();
+        let mut places = HashMap::new();
+        {
+            let known = self.places.read().map_err(|_| Failure::Unavailable)?;
+            let mut unique = HashSet::new();
+            for row in rows.iter().filter(|row| self.permits(row)) {
+                if let (Ok(item), Some(place)) = (id(row), Place::of(row))
+                    && !known.contains_key(&place)
+                    && unique.insert(place)
+                {
+                    items.push(item);
+                    places.insert(item, place);
+                }
+            }
+        }
+        Self::probe(&items, |item| {
+            if server.stopped() || !std::ptr::eq(self, server.visibility()?.as_ref()) {
+                return Err(Failure::InvalidRequest);
+            }
+            let path = format!("/Items/{}/Ancestors", item.simple());
+            let open = match server.get(&path, &[]) {
+                Ok(reply) => self.open_ancestry(item, &reply),
+                // Nobody knows where it is, so it is not shown. The next search asks again.
+                Err(Failure::NotListed | Failure::Denied | Failure::InvalidReply) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if let Ok(mut known) = self.places.write()
+                && known.len() < MAX_ENTRIES
+            {
+                known.insert(places[&item], open);
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether a row of a search may be shown: it is itself allowed, and so is every folder above it.
+    pub(super) fn permits_found(&self, row: &Value) -> bool {
+        self.permits(row)
+            && (self.restricted()
+                || self.show_adult
+                || Place::of(row).is_some_and(|place| {
+                    let known = self.places.read();
+                    known.is_ok_and(|known| known.get(&place) == Some(&true))
+                }))
+    }
+
+    /// Whether every folder up to the library is one that browsing shows.
+    fn open_ancestry(&self, item: Uuid, reply: &Value) -> bool {
+        let Some(chain) = reply.as_array().filter(|rows| rows.len() <= MAX_DEPTH) else {
+            return false;
+        };
+        let mut seen = HashSet::from([item]);
+        chain.iter().all(|row| {
+            id(row).is_ok_and(|above| seen.insert(above))
+                && self.permits_child(row)
+                && !row["Name"].as_str().is_some_and(explicit)
+        }) && chain.iter().any(|row| row["Type"] == "CollectionFolder")
+    }
+
     /// An ids query may include closed titles. Return only definite withdrawals.
     /// A failed optional check leaves the batched answer intact. Playback still
     /// requires its own PlaybackInfo request. So a long list on a slow server is
@@ -453,6 +540,9 @@ impl Visibility {
         }
         if let Ok(mut known) = self.membership.write() {
             known.retain(|_, parent| *parent != Some(root));
+        }
+        if let Ok(mut known) = self.places.write() {
+            known.clear();
         }
     }
 
