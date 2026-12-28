@@ -12,6 +12,14 @@ pub struct SrtCue {
     pub text: String,
 }
 
+impl SrtCue {
+    /// It ends after it begins, within the 99 hours a file can name.
+    #[must_use]
+    pub fn has_time(&self) -> bool {
+        self.end_seconds > self.start_seconds && self.end_seconds < 360_000.0
+    }
+}
+
 pub fn parse(text: Option<&str>) -> Vec<SrtCue> {
     let mut cues = Vec::new();
     let Some(text) = text else {

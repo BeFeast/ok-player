@@ -243,16 +243,16 @@ pub(super) fn resolve(
             ));
         } else {
             let version = source["Id"].as_str().ok_or(Failure::InvalidRequest)?;
-            let bytes = server.get_bytes(
-                &format!(
-                    "/Videos/{}/{version}/Subtitles/{index}/0/Stream.srt",
-                    item.simple()
-                ),
-                &[],
-            )?;
-            if !std::str::from_utf8(&bytes).is_ok_and(subtitles::valid_srt) {
-                return Err(Failure::InvalidReply);
-            }
+            let path = format!(
+                "/Videos/{}/{version}/Subtitles/{index}/0/Stream.srt",
+                item.simple()
+            );
+            let bytes = match server.get_bytes(&path, &[]) {
+                Ok(bytes) if std::str::from_utf8(&bytes).is_ok_and(subtitles::valid_srt) => bytes,
+                Err(failure @ (Failure::Expired | Failure::Denied)) => return Err(failure),
+                // The film is worth more than its subtitle.
+                _ => continue,
+            };
             let mut file = tempfile::Builder::new()
                 .suffix(".srt")
                 .tempfile()

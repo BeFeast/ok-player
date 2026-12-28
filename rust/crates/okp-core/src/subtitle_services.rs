@@ -752,8 +752,9 @@ impl Preview {
         if self.contents.contains('\0') || self.contents.lines().any(|line| line.len() > 32_768) {
             return Err("Choose an uncompressed UTF-8 subtitle file with normal line lengths.");
         }
-        let cues = srt::parse(Some(&self.contents));
-        if cues.is_empty() || cues.iter().any(|cue| cue.end_seconds <= cue.start_seconds) {
+        let mut cues = srt::parse(Some(&self.contents));
+        cues.retain(srt::SrtCue::has_time);
+        if cues.is_empty() {
             return Err(NO_CUES);
         }
         let rows: Vec<_> = cues
@@ -1571,6 +1572,13 @@ mod tests {
             fs::read_to_string(saved["path"].as_str().unwrap()).unwrap(),
             text
         );
+        assert_eq!(call(&mut client, &media, action.clone())["count"], 1);
+        // A cue that ends before it begins costs only itself.
+        fs::write(
+            &file,
+            format!("{text}\r\n2\r\n00:00:04,000 --> 00:00:03,000\r\nBack\r\n"),
+        )
+        .unwrap();
         assert_eq!(call(&mut client, &media, action.clone())["count"], 1);
         fs::write(&file, "<html>sign in</html>").unwrap();
         assert_eq!(call(&mut client, &media, action)["error"], NO_CUES);

@@ -137,6 +137,24 @@ fn plain_cues_keep_timing_and_reject_markup_only_or_invalid_responses() {
 }
 
 #[test]
+fn a_damaged_cue_costs_itself() {
+    let raw = "1\n00:00:01,000 --> 00:00:02,000\n<i>- Ты где?</i>\n- Дома.\n\n\
+        2\n00:00:02,500 --> 00:00:02,300\nНазад\n\n\
+        3\n00:00:03,000 --> 00:00:03,500\n<b></b>\n\n\
+        4\n00:00:05,000 --> 00:00:06,000\n- מי שם?\n- אני {x} --> {\\an8}.\n";
+    assert_eq!(
+        sanitize(raw).unwrap(),
+        "1\n00:00:01,000 --> 00:00:02,000\n- Ты где? - Дома.\n\n\
+         2\n00:00:05,000 --> 00:00:06,000\n- מי שם? - אני --› .\n\n"
+    );
+    let long = format!(
+        "{raw}\n5\n00:00:07,000 --> 00:00:08,000\n{}\n",
+        "x".repeat(40_000)
+    );
+    assert_eq!(sanitize(&long), sanitize(raw));
+}
+
+#[test]
 #[ignore = "explicit live public domain movie search and download"]
 fn live_metropolis_search_and_preview() {
     let reply = search("Metropolis 1927", "eng", None, None).unwrap();

@@ -5717,6 +5717,54 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
+    /// The server's file goes to libmpv as it is, so what a damaged cue does there matters.
+    #[test]
+    fn cues_beside_a_damaged_one_keep_their_time_and_lines() {
+        if !enter_real_mpv_case(
+            "damaged-cues",
+            "player::tests::cues_beside_a_damaged_one_keep_their_time_and_lines",
+        ) {
+            return;
+        }
+        let dir = unique_temp_dir("okp-mpv-damaged-cues");
+        let song = dir.path().join("Film.wav");
+        write_silent_wav(&song);
+        // Eight seconds instead of a half: only the two lengths in the header change.
+        let mut wav = fs::read(&song).unwrap();
+        wav.resize(44 + 128_000, 0);
+        wav[4..8].copy_from_slice(&(36u32 + 128_000).to_le_bytes());
+        wav[40..44].copy_from_slice(&128_000u32.to_le_bytes());
+        fs::write(&song, wav).unwrap();
+        let text = "1\n00:00:01,000 --> 00:00:02,000\nПервая\n\n\
+            2\n00:00:02,100 --> 00:00:02,200\n\n\
+            3\n00:00:02,800 --> 00:00:02,600\nНазад\n\n\
+            4\n00:00:03,000 --> 00:00:04,000\n- Да.\n\n- Нет.\n\n\
+            5\n00:00:05,000 --> 00:00:06,000\n- מי שם?\n- אני.\n";
+        fs::write(dir.path().join("Film.srt"), text).unwrap();
+        let mut mpv = test_mpv();
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&song).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mpv.reader().get_string("sub-text").ok().flatten().is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut seen = Vec::new();
+        for time in [1.5, 2.4, 3.5, 4.5, 5.5] {
+            mpv.command(&["seek", &time.to_string(), "absolute+exact"])
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            let shown = mpv.reader().get_string("sub-text").ok().flatten();
+            seen.push(shown.unwrap_or_default());
+        }
+        assert_eq!(seen[0], "Первая");
+        assert_eq!(seen[1], "", "neither the empty cue nor the reversed one");
+        assert!(seen[2].starts_with("- Да."), "{seen:?}");
+        assert_eq!(seen[3], "", "{seen:?}");
+        assert_eq!(seen[4], "- מי שם?\n- אני.");
+    }
+
     #[test]
     fn optional_option_fallback_ignores_only_unknown_option_names() {
         assert!(optional_option_result(0).expect("success"));

@@ -382,17 +382,15 @@ fn stamp(s: f64) -> String {
 // Re-emit plain cues. Ignore archive filenames, attachments, formatting,
 // executable player directives and non-subtitle material around the SRT.
 fn sanitize(text: &str) -> Result<String> {
-    if text.contains('\0') || text.lines().any(|line| line.len() > 32768) {
+    if text.contains('\0') {
         return Err(BAD_FILE);
     }
     let mut output = String::new();
-    for (index, cue) in srt::parse(Some(text)).into_iter().enumerate() {
-        if cue.end_seconds <= cue.start_seconds
-            || cue.end_seconds >= 360_000.0
-            || cue.text.len() > 32768
-        {
-            return Err(BAD_FILE);
-        }
+    // A cue that cannot be shown costs that cue and not the file.
+    let cues = srt::parse(Some(text))
+        .into_iter()
+        .filter(|cue| cue.has_time() && cue.text.len() <= 32768);
+    for (index, cue) in cues.enumerate() {
         let line = cue
             .text
             .replace('{', "｛")
