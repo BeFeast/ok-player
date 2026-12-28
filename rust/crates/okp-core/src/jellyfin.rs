@@ -275,6 +275,11 @@ enum Action {
         /// edition its place was kept in opens. An empty `edition` asks for none.
         #[serde(default)]
         lookup: bool,
+        /// The videos of the folder it was opened from, in their order. The reply then also has
+        /// `playlistStreams` for them, `playlistIndex` of this one and the `playlistBatch` to
+        /// activate. Without these the title opens alone.
+        #[serde(default)]
+        folder: Vec<Uuid>,
     },
     Logout,
 }
@@ -1202,6 +1207,7 @@ impl Jellyfin {
                         selection,
                         allow_copy,
                         lookup,
+                        folder,
                     } => {
                         let found;
                         let mut edition = edition;
@@ -1234,7 +1240,7 @@ impl Jellyfin {
                             (None, Some(edition)) => direct::Wanted::Kept(edition),
                             (None, None) => direct::Wanted::Any,
                         };
-                        let result = direct::prepare(
+                        let mut result = direct::prepare(
                             server,
                             &id,
                             row,
@@ -1249,6 +1255,21 @@ impl Jellyfin {
                             && let Some(copy) = self.viewing.copy_fallback(row)
                         {
                             return Ok(copy);
+                        }
+                        if let Ok(reply) = &mut result
+                            && let Some(opened) = reply["stream"].as_str().and_then(resume_pin)
+                            && let Some(profile) = self.viewing.playlist_profile(visibility)
+                        {
+                            let account = self.viewing.account().unwrap_or_default().to_owned();
+                            // The title that was chosen opens also when its folder does not.
+                            if let Ok(queue) = self
+                                .saved
+                                .prepare_folder(server, &account, &profile, &folder, opened)
+                            {
+                                for key in ["playlistBatch", "playlistStreams", "playlistIndex"] {
+                                    reply[key] = queue[key].clone();
+                                }
+                            }
                         }
                         return result;
                     }

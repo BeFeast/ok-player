@@ -25,6 +25,10 @@ const EPISODE_COVER_WIDTH: i32 = 208;
 const EPISODE_COVER_HEIGHT: i32 = 117;
 const HOME_MOVIE_LIMIT: usize = 10;
 const MUSIC_ALBUM_PAGE_LIMIT: usize = 200;
+/// The longest queue made of a folder of videos.
+const FOLDER_QUEUE: usize = 500;
+/// A folder reads its next pages by itself up to this row, so that its queue is whole.
+const FOLDER_READ_AHEAD: u64 = FOLDER_QUEUE as u64;
 
 fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
     let kind = entry["kind"]
@@ -205,6 +209,41 @@ pub(crate) enum EntryAction {
     None,
 }
 
+/// The video ids of a folder in the order on screen, for the queue that `id` opens in. A film
+/// chosen at the top of a library opens alone: that is the whole collection, not a folder.
+fn folder_queue(entries: &[Value], id: &str, inside: bool, sort: LibrarySort) -> Vec<String> {
+    let kind = |entry: &Value| {
+        let kind = entry["kind"]
+            .as_str()
+            .or_else(|| entry["video"]["kind"].as_str());
+        kind.unwrap_or("Movie").to_owned()
+    };
+    let videos: Vec<_> = arrange_entries(entries, "", sort)
+        .into_iter()
+        .filter_map(|entry| match entry_action(&entry, false) {
+            EntryAction::Video(id) if inside || kind(&entry) != "Movie" => Some(id),
+            _ => None,
+        })
+        .collect();
+    let Some(at) = videos.iter().position(|video| video == id) else {
+        return Vec::new();
+    };
+    // The core takes no more than this at once.
+    let first = at.saturating_sub(FOLDER_QUEUE / 2);
+    videos.into_iter().skip(first).take(FOLDER_QUEUE).collect()
+}
+
+/// The streams of the folder that a film was opened from, and which one is the film.
+fn queue_of_folder(reply: &Value) -> Option<(Vec<&str>, usize)> {
+    let streams: Vec<_> = reply["playlistStreams"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let index = usize::try_from(reply["playlistIndex"].as_u64()?).ok()?;
+    (index < streams.len()).then_some((streams, index))
+}
+
 pub(crate) fn entry_action(entry: &Value, in_music_album: bool) -> EntryAction {
     if entry["folder"] == true {
         return EntryAction::Open;
@@ -285,6 +324,14 @@ fn store_saved_session(session: &SavedSession) -> bool {
 
 fn forget_saved_session() {
     let _ = fs::remove_file(saved_session_path());
+}
+
+/// A video of the library that the viewer opens.
+struct ChosenVideo {
+    id: String,
+    version: Option<String>,
+    /// The videos it is queued with, itself among them. Empty when it opens alone.
+    folder: Vec<String>,
 }
 
 /// One step of the folder path. The first step is the library root.
@@ -2699,7 +2746,7 @@ impl LibrarySurface {
                 return;
             }
             // The page belongs to its folder, also when the viewer has opened something inside it.
-            let (on_screen, more_songs) = {
+            let (on_screen, more_rows) = {
                 let mut model = me.model.borrow_mut();
                 let depth = model
                     .path
@@ -2716,8 +2763,13 @@ impl LibrarySurface {
                     folder.entries.extend(entries);
                     folder.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
                 }
-                let more_songs = depth > 0 && folder.music && folder.next.is_some();
-                (on_screen, more_songs)
+                // An album and a folder of videos are queued whole.
+                let more_rows = depth > 0
+                    && reply["error"].is_null()
+                    && folder
+                        .next
+                        .is_some_and(|next| folder.music || next < FOLDER_READ_AHEAD);
+                (on_screen, more_rows)
             };
             if reply["expired"] == true {
                 me.model.borrow_mut().path.clear();
@@ -2748,7 +2800,7 @@ impl LibrarySurface {
                 me.status.set_visible(true);
                 return;
             }
-            if more_songs {
+            if more_rows {
                 me.load_more();
                 return;
             }
@@ -3409,7 +3461,7 @@ impl LibrarySurface {
             let vid = id.clone();
             play_btn.connect_clicked(move |_| {
                 if let Some(me) = me_play.upgrade() {
-                    me.play_video_with_resume(vid.clone(), resume_at);
+                    me.open_from_folder(vid.clone(), VideoStart::Resume(resume_at));
                 }
             });
         }
@@ -3422,7 +3474,7 @@ impl LibrarySurface {
             let vid = id.clone();
             restart_btn.connect_clicked(move |_| {
                 if let Some(me) = me_restart.upgrade() {
-                    me.open_video(vid.clone(), None, VideoStart::Beginning, None);
+                    me.open_from_folder(vid.clone(), VideoStart::Beginning);
                 }
             });
             actions.append(&restart_btn);
@@ -3596,7 +3648,7 @@ impl LibrarySurface {
                     let vid = vid_for_chapters.clone();
                     btn.connect_clicked(move |_| {
                         if let Some(me) = me_ch.upgrade() {
-                            me.open_video(vid.clone(), None, VideoStart::Chapter(start), None);
+                            me.open_from_folder(vid.clone(), VideoStart::Chapter(start));
                         }
                     });
                     ch_box.append(&btn);
@@ -3799,6 +3851,23 @@ impl LibrarySurface {
         self.open_video(id, None, VideoStart::Resume(resume_at), None);
     }
 
+    /// Chosen on its page in the library: the other videos of its folder are Up Next.
+    fn open_from_folder(&self, id: String, start: VideoStart) {
+        let folder = {
+            let model = self.model.borrow();
+            let folder = model.path.last();
+            folder.map_or_else(Vec::new, |folder| {
+                folder_queue(&folder.entries, &id, model.path.len() > 1, model.sort)
+            })
+        };
+        let film = ChosenVideo {
+            id,
+            version: None,
+            folder,
+        };
+        self.open_choice(film, start, None);
+    }
+
     fn open_video(
         &self,
         id: String,
@@ -3806,6 +3875,15 @@ impl LibrarySurface {
         start: VideoStart,
         phone: Option<PhonePlay>,
     ) {
+        let film = ChosenVideo {
+            id,
+            version,
+            folder: Vec::new(),
+        };
+        self.open_choice(film, start, phone);
+    }
+
+    fn open_choice(&self, film: ChosenVideo, start: VideoStart, phone: Option<PhonePlay>) {
         let private = self.state.borrow().private_session;
         let choice = crate::playlist_ops::choose(&self.state);
         if self.pending_collection.take().is_some() {
@@ -3813,20 +3891,24 @@ impl LibrarySurface {
         }
         self.incoming
             .replace(Some(IncomingQueue::new(choice, MediaLane::Video)));
-        self.open_chosen_video(id, version, start, phone, private, choice);
+        self.open_chosen_video(film, start, phone, private, choice);
     }
 
     /// `private`: it was chosen in a private session. That may be over when the server answers,
     /// and the film is one of that session all the same.
     fn open_chosen_video(
         &self,
-        id: String,
-        version: Option<String>,
+        film: ChosenVideo,
         start: VideoStart,
         phone: Option<PhonePlay>,
         private: bool,
         choice: Choice,
     ) {
+        let ChosenVideo {
+            id,
+            version,
+            folder,
+        } = film;
         // The later choice wins over a film that is still coming back.
         self.returning.take();
         // One chosen in a private session that is over since opens under its policy.
@@ -3844,6 +3926,9 @@ impl LibrarySurface {
             } // or the core knows it
         } else {
             request["edition"] = "".into();
+        }
+        if !private && folder.len() > 1 {
+            request["folder"] = json!(folder);
         }
         self.show_toast("Opening…");
         let clearings = self.viewing.clearings();
@@ -3871,7 +3956,12 @@ impl LibrarySurface {
             };
             if me.hidings.get() != hidings {
                 // The new policy decides whether it opens, and says so when it does not.
-                me.open_chosen_video(id, version, start, phone, private, choice);
+                let film = ChosenVideo {
+                    id,
+                    version,
+                    folder,
+                };
+                me.open_chosen_video(film, start, phone, private, choice);
                 return;
             }
             let failed = |message: &str| {
@@ -3890,21 +3980,36 @@ impl LibrarySurface {
             if version.is_none()
                 && let Some(first) = reply["versions"][0]["id"].as_str()
             {
-                let version = Some(first.to_owned());
-                me.open_chosen_video(id.clone(), version, start, phone, private, choice);
+                let film = ChosenVideo {
+                    id: id.clone(),
+                    version: Some(first.to_owned()),
+                    folder,
+                };
+                me.open_chosen_video(film, start, phone, private, choice);
                 return;
             }
             let late = private && !me.state.borrow().private_session;
             let private = private || me.state.borrow().private_session;
             let pos = crate::jellyfin_viewing::start_position(start, &reply, private);
-            match reply["stream"].as_str() {
-                Some(stream) => {
-                    let start = || me.start_at(MediaLane::Video, stream, pos);
+            // A private session keeps no queue of the account.
+            let queue = (!private).then_some(&reply).and_then(queue_of_folder);
+            let alone = || Some((vec![reply["stream"].as_str()?], 0));
+            match queue.clone().or_else(alone) {
+                Some((streams, index)) => {
+                    let stream = streams[index];
+                    let start = || me.start_at(MediaLane::Video, &streams, index, pos);
                     if !crate::playlist_ops::opens_late_after(&me.state, late, start) {
                         failed("OK Player could not start this Jellyfin stream.");
                         return;
                     }
                     me.settled(choice);
+                    if queue.is_some() {
+                        let batch = &reply["playlistBatch"];
+                        me.send(
+                            json!({"action":"activateplaylist","batch":batch}),
+                            |_, _| {},
+                        );
+                    }
                     okp_core::jellyfin::film_begins(stream);
                     if private {
                         // Now, and not once it plays: the session may end while it loads.
@@ -4260,16 +4365,25 @@ impl LibrarySurface {
         );
     }
 
-    fn start_at(&self, lane: MediaLane, stream: &str, position: f64) -> bool {
+    fn start_at(&self, lane: MediaLane, streams: &[&str], index: usize, position: f64) -> bool {
         self.set_notice(None);
-        let title = okp_core::jellyfin::direct_play_title(stream);
-        let items = vec![PlaylistItem::Url(stream.to_owned())];
-        if crate::music_lane::start_lane(&self.state, lane, items, 0, position) {
-            if let Some(title) = title {
+        let titles: Vec<_> = streams
+            .iter()
+            .filter_map(|stream| {
+                let title = okp_core::jellyfin::direct_play_title(stream)?;
+                Some(((*stream).to_owned(), title))
+            })
+            .collect();
+        let items = streams
+            .iter()
+            .map(|stream| PlaylistItem::Url((*stream).to_owned()))
+            .collect();
+        if crate::music_lane::start_lane(&self.state, lane, items, index, position) {
+            for (stream, title) in titles {
                 self.state
                     .borrow_mut()
                     .playlist
-                    .set_url_title(stream.to_owned(), title);
+                    .set_url_title(stream, title);
             }
             let handler = self.on_played.borrow().clone();
             if let Some(handler) = handler {
