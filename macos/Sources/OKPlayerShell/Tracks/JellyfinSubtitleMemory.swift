@@ -233,10 +233,10 @@ final class JellyfinSubtitleMemory {
     }
 
     private func restore(_ now: Playing, send: (Command) -> Bool) {
-        /// The player selects the track it has from this file; it loads none twice.
+        /// The file is handed over before the player has loaded it. Until then this is refused, and
+        /// asked again when the track is reported.
         func select(_ sidecar: JellyfinSubtitleFile) {
-            stopLooking()
-            if now.selectedFile != sidecar.url.path { _ = send(.subtitles(action: .restore(path: sidecar.url.path))) }
+            if now.selectedFile == sidecar.url.path || send(.subtitles(action: .restore(path: sidecar.url.path))) { stopLooking() }
         }
         /// What was remembered is not there any more: its language, and then those of Settings.
         func lost(_ language: String?, embedded: Bool) {

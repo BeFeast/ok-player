@@ -494,9 +494,10 @@ it again after `subtitles_changed`. Send advanced actions through
   stay selected. This session-only flag is omitted in the settings view
   when false.
 - `restore {id, path, remembered}` gives the film the choice that a shell remembers for
-  it, or makes by the language of Settings: a track, Off (null ID), or a file
-  when `path` is there. It works like `select_track` and `add_subtitle`, but
-  neither starts nor ends a pick that goes on along the queue. The exception
+  it, or makes by the language of Settings: a track, Off (null ID), or the
+  track from the file at `path`. While the player does not have that file yet
+  the answer is `no_op`: ask again when the tracks change. It works like
+  `select_track`, but neither starts nor ends a pick that goes on along the queue. The exception
   is a track or Off sent with `remembered: true` for the first film of a queue,
   which goes on unless the viewer has picked a subtitle there.
 - `replay_dialogue {}` replays the current or recent SRT/LRC line with

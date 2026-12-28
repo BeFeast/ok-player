@@ -299,10 +299,23 @@ fn what_a_shell_restores_in_an_entry_goes_no_further_and_leaves_the_wish() {
     season.has((own.0, Some(first), None), "episode 2 has its own");
     season.next(&three);
     season.has((own.0, None, None), "off, as in episode 1");
-    let added = season.root.path().join("added.srt");
-    fs::write(&added, CUE).unwrap();
-    restore(None, Some(&added));
-    season.has((own.0, Some(3), None), "a file in episode 3");
+    let missing = season.root.path().join("missing.srt");
+    fs::write(&missing, CUE).unwrap();
+    let by_path = |path: &Path| {
+        season.session.dispatch(&Command::Subtitles {
+            action: SubtitleAction::Restore {
+                id: None,
+                path: Some(path.to_string_lossy().into_owned()),
+                remembered: true,
+            },
+        })
+    };
+    assert_eq!(by_path(&missing), DispatchResult::NoOp {});
+    assert_eq!(season.view().subtitles.len(), 3, "Off and two tracks");
+    let german = three.with_extension("de.srt");
+    assert!(matches!(by_path(&german), DispatchResult::Accepted { .. }));
+    season.has((own.0, Some(1), None), "by its file in episode 3");
+    assert_eq!(season.view().subtitles.len(), 3, "it is not there twice");
     season.next(&four);
     season.has((own.0, None, None), "still off");
     assert!(season.carried());

@@ -2525,15 +2525,20 @@ impl Session {
                 path,
                 remembered,
             } => {
-                let command = match path {
-                    Some(path) => Command::AddSubtitle { path: path.clone() },
-                    None => Command::SelectTrack {
-                        kind: TrackKind::Subtitle,
-                        id: *id,
-                    },
-                };
                 let mut state = lock(&self.shared.state);
                 state.refresh(engine, Instant::now());
+                let id = match path {
+                    // Added again while it still loads, it would be there twice.
+                    Some(path) => match state.tracks.subtitle_from(path) {
+                        Some(id) => Some(id),
+                        None => return DispatchResult::NoOp {},
+                    },
+                    None => *id,
+                };
+                let command = Command::SelectTrack {
+                    kind: TrackKind::Subtitle,
+                    id,
+                };
                 let mut picked = state.hand_picked.clone();
                 let result = state.dispatch_player(engine, &command);
                 if *remembered
@@ -2541,7 +2546,7 @@ impl Session {
                     && matches!(result, DispatchResult::Accepted { .. })
                 {
                     let private = state.history.is_private() || state.playlist.is_guest();
-                    picked.remembered(*id, private);
+                    picked.remembered(id, private);
                 }
                 state.hand_picked = picked;
                 result

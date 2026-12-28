@@ -57,6 +57,7 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         var command = command
         // What it does to the player.
         if case .subtitles(.restore(let id, let path, _)) = command {
+            if let path, !files.values.contains(path) { return false }
             command = path.map { .addSubtitle(path: $0) } ?? .selectTrack(kind: .subtitle, id: id)
         }
         sent.append(command)
@@ -535,6 +536,18 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         choose(1)
         arrive(russian)
         XCTAssertEqual(selected, 1)
+    }
+
+    func testATrackIsTurnedOnOnlyOnceThePlayerHasItsFile() {
+        preferred = "ru,rus"
+        open()
+        sidecars = [russian]
+        look()
+        XCTAssertEqual(sent, [], "it is still loading")
+        add(russian.url.path, title: "Jellyfin", language: "rus")
+        look()
+        XCTAssertEqual(selected, 1)
+        XCTAssertEqual(sent, [.addSubtitle(path: russian.url.path)], "once")
     }
 
     func testAChoiceOfATrackThatTheSnapshotDoesNotHaveYetIsKept() {
