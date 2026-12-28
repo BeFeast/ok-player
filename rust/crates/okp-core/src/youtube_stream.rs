@@ -4799,12 +4799,17 @@ mod tests {
 
         // 1. cancel_handoffs ends a hung open before its own wait does. A busy machine can cancel
         // too late, or see it too late, now and then. An open that sleeps through the cancel is
-        // never back before its wait is over.
+        // never back before its wait is over. The cancel waits until the open has the handoff: one
+        // that comes before it proves nothing.
         let mut attempts = Vec::new();
-        let cancelled = (0..20).any(|_| {
+        let cancelled = (0..5).any(|_| {
             let uri = register_handoff(test_spec(format!("http://{addr}/hung.mp4"), false, true));
             let uri_c = uri.clone();
             let cancel = thread::spawn(move || {
+                let waits = |uri: &String| PENDING_HANDOFFS.lock().unwrap().contains_key(uri);
+                while waits(&uri_c) {
+                    thread::sleep(Duration::from_millis(1));
+                }
                 thread::sleep(Duration::from_millis(40));
                 cancel_handoffs(&[uri_c]);
             });
