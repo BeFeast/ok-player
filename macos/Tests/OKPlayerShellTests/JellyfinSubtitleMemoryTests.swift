@@ -25,6 +25,7 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
     /// What the open film says of its subtitles.
     private var listing: JellyfinSubtitleReply? = JellyfinSubtitleReply(tracks: [])
     private var failed: Set<Int32> = []
+    private var loads = true
     private var sent: [Command] = []
     /// What the player was told and has not done yet.
     private var waiting: [Command] = []
@@ -47,7 +48,7 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
     private var selected: Int64? { snapshot.tracks.first { $0.kind == .subtitle && $0.selected }?.id }
     private var now: JellyfinSubtitleMemory.Playing {
         .init(snapshot: snapshot, opening: turn, selected: selected, selectedFile: selected.flatMap { files[$0] }, sidecars: sidecars,
-              listing: listing, failed: failed, carried: carried, delay: delay, film: account ? film.map { .film($0) } ?? .nobody : .unknown, preferred: preferred)
+              listing: listing, loads: loads, failed: failed, carried: carried, delay: delay, film: account ? film.map { .film($0) } ?? .nobody : .unknown, preferred: preferred)
     }
 
     private func send(_ command: Command) -> Bool {
@@ -495,6 +496,38 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         let listing = JellyfinSubtitleReply(tracks: [], item: "film", edition: "edition")
         XCTAssertEqual(library.subtitleFilm(listing), .unknown)
         XCTAssertEqual(library.subtitleFilm(nil), .unknown)
+    }
+
+    func testAChoiceOnThePageThatCouldNotBeReadAtOnceStillWins() {
+        let page = JellyfinSubtitleReply.Chosen.missing(index: 7, language: "rus")
+        preferred = "he,heb"
+        open()
+        arrive(hebrew)
+        choose(1)
+        open(embedded: ["eng"], page: page)
+        arrive(hebrew)
+        XCTAssertEqual(selected, 1, "neither the remembered one nor that of Settings")
+        arrive(russian)
+        XCTAssertEqual(selected, 3)
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .sidecar(index: 7, language: "rus"), "it is the viewer's")
+        choose(2)
+        // It does not come at all, or nothing loads it.
+        open(page: page)
+        arrive(hebrew)
+        XCTAssertNil(selected)
+        failed = [7]
+        look()
+        XCTAssertEqual(selected, 1, "the remembered one")
+        choose(nil)
+        loads = false
+        open(embedded: ["eng"], page: page)
+        XCTAssertNil(selected, "the remembered Off")
+        loads = true
+        // What the viewer picks meanwhile stays.
+        open(embedded: ["eng"], page: page)
+        choose(1)
+        arrive(russian)
+        XCTAssertEqual(selected, 1)
     }
 
     func testARowThatOpensAgainAtTheSameAddressBeginsAnew() {

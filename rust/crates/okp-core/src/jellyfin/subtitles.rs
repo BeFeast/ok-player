@@ -40,6 +40,12 @@ pub(super) enum Chosen {
         index: i32,
         language: String,
     },
+    /// A track of the server that could not be read before the film opened. It may
+    /// still come with the others.
+    Missing {
+        index: i32,
+        language: String,
+    },
 }
 
 pub(super) fn tracks(streams: &Value) -> Vec<Track> {

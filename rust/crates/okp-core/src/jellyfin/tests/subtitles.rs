@@ -285,7 +285,12 @@ fn a_damaged_cue_costs_itself_and_not_the_file_nor_the_film() {
             .unwrap_or_else(|| panic!("{reply}"));
         let _reader = DirectStream::open(uri).unwrap();
         let listed = subtitles(uri, None).unwrap();
-        assert_eq!(listed["chosen"].is_null(), !readable, "{listed}");
+        let missing = json!({"missing":{"index":0,"language":"rus"}});
+        assert_eq!(listed["chosen"] == missing, !readable, "{listed}");
+        assert_eq!(
+            listed["tracks"].as_array().unwrap().len(),
+            usize::from(!readable)
+        );
         calls.join().unwrap();
     }
 }

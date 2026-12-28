@@ -242,6 +242,11 @@ pub(super) fn resolve(
                 (1 + tracks.iter().filter(|t| t["external"] == false).count()).to_string(),
             ));
         } else {
+            let language = subtitles::tracks(&source["MediaStreams"])
+                .into_iter()
+                .find(|track| track.index == index)
+                .map(|track| track.language)
+                .ok_or(Failure::InvalidRequest)?;
             let version = source["Id"].as_str().ok_or(Failure::InvalidRequest)?;
             let path = format!(
                 "/Videos/{}/{version}/Subtitles/{index}/0/Stream.srt",
@@ -251,13 +256,11 @@ pub(super) fn resolve(
                 Ok(Ok(text)) if subtitles::valid_srt(&text) => text,
                 Err(failure @ (Failure::Expired | Failure::Denied)) => return Err(failure),
                 // The film is worth more than its subtitle.
-                _ => continue,
+                _ => {
+                    initial.chosen = Some(subtitles::Chosen::Missing { index, language });
+                    continue;
+                }
             };
-            let language = subtitles::tracks(&source["MediaStreams"])
-                .into_iter()
-                .find(|track| track.index == index)
-                .map(|track| track.language)
-                .ok_or(Failure::InvalidRequest)?;
             let mut file = subtitles::page_file(&language).map_err(|_| Failure::Unavailable)?;
             file.write_all(crate::srt::without_reversed_cues(&text).as_bytes())
                 .map_err(|_| Failure::Unavailable)?;

@@ -29,6 +29,8 @@ struct JellyfinSubtitleReply: Decodable, Sendable {
         case off
         case track(id: Int64)
         case file(path: String, index: Int32, language: String)
+        /// It could not be read before the film opened, and may still come with the others.
+        case missing(index: Int32, language: String)
     }
 
     var tracks: [JellyfinSubtitleTrack]?
