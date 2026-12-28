@@ -34,6 +34,10 @@ pub(crate) const AUDIO_NORMALIZATION_FILTER_LABEL: &str = "@okpnorm";
 const AUDIO_NORMALIZATION_FILTER: &str = "@okpnorm:dynaudnorm";
 const AUDIO_DEVICE_AUTO: &str = "auto";
 const LEGACY_TRANSPARENT_SUBTITLE_BACKGROUND: &str = "0.0/0.0";
+/// The style override in libmpv 0.36, and its name in later ones.
+const TEXT_DIRECTION_OPTIONS: [&str; 2] = ["sub-ass-force-style", "sub-ass-style-overrides"];
+/// libass: the base direction of a line is that of its first letter.
+const FOLLOW_TEXT_DIRECTION: &str = "Encoding=-1";
 const DEFERRED_TERMINATE_TIMEOUT: Duration = Duration::from_millis(250);
 const WAYLAND_EMBED_DISPLAY_OPTION: &str = "wayland-embed-display";
 const WAYLAND_EMBED_PARENT_OPTION: &str = "wayland-embed-parent";
@@ -1436,6 +1440,7 @@ pub struct Mpv {
     /// video. Empty when the viewer's mpv.conf decides about scaling.
     usual_scaling: Vec<(&'static str, String)>,
     viewer_chose_scaling: bool,
+    viewer_chose_direction: bool,
     light_scaling: AtomicBool,
     discover_subtitles: bool,
     discover_audio: bool,
@@ -1613,6 +1618,7 @@ impl Mpv {
             default_video_aspect: "no".to_owned(),
             usual_scaling: Vec::new(),
             viewer_chose_scaling: false,
+            viewer_chose_direction: false,
             light_scaling: AtomicBool::new(false),
             discover_subtitles: true,
             discover_audio: true,
@@ -1665,6 +1671,15 @@ impl Mpv {
         // the native-style boundary.
         self.set_option("sub-ass-override", "scale")?;
         self.set_option_if_supported("secondary-sub-ass-override", "scale")?;
+        // libass lays every line out from the left unless it is told to look at the text.
+        // The session turns this off for the tracks it would harm.
+        self.viewer_chose_direction = options
+            .iter()
+            .any(|(name, _)| TEXT_DIRECTION_OPTIONS.contains(&name.as_str()));
+        #[cfg(target_os = "macos")]
+        if !self.viewer_chose_direction {
+            self.set_option_if_supported(TEXT_DIRECTION_OPTIONS[0], FOLLOW_TEXT_DIRECTION)?;
+        }
         self.apply_options(options)?;
         self.viewer_chose_scaling = okp_core::render_load::viewer_chose_scaling(options);
         // The sound server shows this beside the stream, in every volume mixer. The default is the
@@ -2705,6 +2720,16 @@ impl Mpv {
     pub fn select_subtitle(&self, id: Option<i64>) -> Result<(), MpvError> {
         let value = track_id_or_off(id);
         self.command(&["set", "sid", &value])
+    }
+
+    /// Take the direction of each subtitle line from its text, or lay all of them out from the
+    /// left. Only the Mac's libmpv has been looked at with this; elsewhere nothing changes.
+    pub fn follow_subtitle_text_direction(&self, follow: bool) -> Result<(), MpvError> {
+        if !cfg!(target_os = "macos") || self.viewer_chose_direction {
+            return Ok(());
+        }
+        let style = if follow { FOLLOW_TEXT_DIRECTION } else { "" };
+        self.command(&["set", TEXT_DIRECTION_OPTIONS[0], style])
     }
 
     pub fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), MpvError> {
@@ -5481,6 +5506,27 @@ mod tests {
             secondary.is_none() || secondary.as_deref() == Some("scale"),
             "supported secondary override must preserve native styling: {secondary:?}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn subtitle_lines_follow_their_text_until_a_track_needs_the_left() {
+        if !enter_real_mpv_case(
+            "text-direction",
+            "player::tests::subtitle_lines_follow_their_text_until_a_track_needs_the_left",
+        ) {
+            return;
+        }
+        let style = |mpv: &Mpv| {
+            let value = mpv.reader().get_string("sub-ass-force-style");
+            value.expect("read the style override").unwrap_or_default()
+        };
+        let mpv = test_mpv();
+        assert_eq!(style(&mpv), "Encoding=-1");
+        mpv.follow_subtitle_text_direction(false).unwrap();
+        assert_eq!(style(&mpv), "");
+        mpv.follow_subtitle_text_direction(true).unwrap();
+        assert_eq!(style(&mpv), "Encoding=-1");
     }
 
     #[test]

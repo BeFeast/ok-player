@@ -29,6 +29,8 @@ use crate::tracks::{SubtitleValue, TrackChoice, TrackState};
 /// Maximum external subtitle file size read for in-memory text search (8 MiB).
 const MAX_SEARCHABLE_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_SEARCH_LIMIT: usize = 8;
+/// The lines offered without a search, each with its own number key on the Mac.
+const NEARBY_LINES: usize = 9;
 const MAX_SEARCH_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +502,24 @@ pub(crate) fn load_cue_index(path: &Path) -> Result<SubtitleCueIndex, String> {
     load_with_revision(path).map(|(index, _)| index)
 }
 
+/// Whether libmpv should take the direction of each line from its text. Authored ASS/SSA has
+/// its own layout, and a file typed for a left-to-right player is right only in that one.
+pub(crate) fn follows_text_direction(codec: Option<&str>, file: Option<&Path>) -> bool {
+    match codec {
+        None => false,
+        Some(codec)
+            if ["ass", "ssa"]
+                .iter()
+                .any(|own| codec.eq_ignore_ascii_case(own)) =>
+        {
+            false
+        }
+        Some(_) => !file
+            .and_then(|path| load_cue_index(path).ok())
+            .is_some_and(|index| index.is_reordered_for_left_to_right()),
+    }
+}
+
 fn load_with_revision(path: &Path) -> Result<(SubtitleCueIndex, u64), String> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let metadata = fs::metadata(path).map_err(|_| "Could not read subtitle file".to_owned())?;
@@ -509,16 +529,17 @@ fn load_with_revision(path: &Path) -> Result<(SubtitleCueIndex, u64), String> {
     if metadata.len() > MAX_SEARCHABLE_SUBTITLE_BYTES {
         return Err("Subtitle file is too large to search".to_owned());
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     fs::File::open(path)
         .and_then(|file| {
             file.take(MAX_SEARCHABLE_SUBTITLE_BYTES + 1)
-                .read_to_string(&mut text)
+                .read_to_end(&mut bytes)
         })
         .map_err(|_| "Could not read subtitle file".to_owned())?;
-    if text.len() as u64 > MAX_SEARCHABLE_SUBTITLE_BYTES {
+    if bytes.len() as u64 > MAX_SEARCHABLE_SUBTITLE_BYTES {
         return Err("Subtitle file is too large to search".to_owned());
     }
+    let text = okp_core::subtitle_text::decode(&bytes);
     let Some(index) = SubtitleCueIndex::from_path_text(path, Some(&text)) else {
         return Err("Search supports SRT and LRC subtitle files".to_owned());
     };
@@ -582,19 +603,19 @@ pub(crate) fn search_cues(
     if sync.revision.replace(revision) != Some(revision) {
         sync.first_anchor = None;
     }
-    if query.trim().is_empty() {
-        return SubtitleSearchView {
-            available: true,
-            status: "Enter subtitle text".to_owned(),
-            matches: Vec::new(),
-        };
-    }
-    let limit = limit
-        .map(|value| value as usize)
-        .unwrap_or(DEFAULT_SEARCH_LIMIT)
-        .clamp(1, MAX_SEARCH_LIMIT);
-    let matches: Vec<SubtitleCueMatchView> = index
-        .search(query, limit)
+    let nearby = query.trim().is_empty();
+    let hits = if nearby {
+        // On the subtitle's own clock, whatever the delay is now.
+        let delay = tracks.delay(snapshot.subtitle_delay);
+        index.around(snapshot.time_pos.unwrap_or(0.0) - delay, NEARBY_LINES)
+    } else {
+        let limit = limit
+            .map(|value| value as usize)
+            .unwrap_or(DEFAULT_SEARCH_LIMIT)
+            .clamp(1, MAX_SEARCH_LIMIT);
+        index.search(query, limit)
+    };
+    let matches: Vec<SubtitleCueMatchView> = hits
         .into_iter()
         .map(|hit| SubtitleCueMatchView {
             cue_index: hit.cue_index as u64,
@@ -606,7 +627,9 @@ pub(crate) fn search_cues(
         .collect();
     sync.hits
         .extend(matches.iter().map(|hit| (hit.cue_index, hit.start_seconds)));
-    let status = if matches.is_empty() {
+    let status = if nearby {
+        "Lines around this moment".to_owned()
+    } else if matches.is_empty() {
         "No matching cues".to_owned()
     } else if matches.len() == 1 {
         "1 matching cue".to_owned()

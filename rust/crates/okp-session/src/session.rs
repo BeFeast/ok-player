@@ -192,6 +192,8 @@ struct State {
     hand_picked: HandPickedTracks,
     /// Selected external track, latest search hits and one-step sync undo.
     cue_sync: Option<subtitles::CueSync>,
+    /// The subtitles the direction of the lines was last chosen for, and that choice.
+    text_direction: (Vec<tracks::ShownSubtitle>, bool),
     dialogue: dialogue::Dialogue,
     /// Local sidecar lyrics for the current audio track.
     lyrics: SessionLyrics,
@@ -943,6 +945,7 @@ impl Session {
                 tracks: initial_tracks,
                 hand_picked: HandPickedTracks::default(),
                 cue_sync: None,
+                text_direction: (Vec::new(), true),
                 dialogue: dialogue::Dialogue::default(),
                 lyrics: SessionLyrics::new(
                     Arc::new(move || lyrics_signal.notify()),
@@ -10054,9 +10057,27 @@ impl State {
         event_matches_source(Some(source), path)
     }
 
+    /// libmpv has one setting for both subtitles on the screen, so what one of them must not
+    /// have the other goes without.
+    fn follow_text_direction(&mut self, engine: &dyn Engine) {
+        let shown = self.tracks.shown_subtitles();
+        if shown.is_empty() || shown == self.text_direction.0 {
+            return;
+        }
+        let follow = shown.iter().all(|track| {
+            subtitles::follows_text_direction(track.codec.as_deref(), track.file.as_deref())
+        });
+        let taken = follow == self.text_direction.1
+            || engine.follow_subtitle_text_direction(follow).is_ok();
+        if taken {
+            self.text_direction = (shown, follow);
+        }
+    }
+
     fn reconcile_observation(&mut self, engine: &dyn Engine, observation: &Observation) {
         self.tracks
             .observe(observation, is_loaded(self.machine.machine().status()));
+        self.follow_text_direction(engine);
         let playback = observation.playback;
         self.volume.observe(playback.volume);
         if self.pending_speed == playback.speed {
@@ -10548,6 +10569,7 @@ mod tests {
         secondary_subtitles: Mutex<Vec<Option<i64>>>,
         preloaded_subtitles: Mutex<Vec<(String, String)>>,
         subtitle_styles: Mutex<Vec<Vec<(String, String)>>>,
+        text_directions: Mutex<Vec<bool>>,
         subtitle_positions: Mutex<Vec<f64>>,
         subtitle_languages: Mutex<Vec<String>>,
         subtitle_autoloads: Mutex<Vec<bool>>,
@@ -10810,6 +10832,11 @@ mod tests {
                     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                     .collect(),
             );
+            Ok(())
+        }
+
+        fn follow_subtitle_text_direction(&self, follow: bool) -> Result<(), String> {
+            lock(&self.0.text_directions).push(follow);
             Ok(())
         }
 

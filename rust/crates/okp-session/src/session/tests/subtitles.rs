@@ -1247,3 +1247,107 @@ fn dialogue_replay_refuses_a_live_source_without_a_track_or_timeline_change() {
     ));
     assert_eq!(handle.forwarded(), before);
 }
+
+#[test]
+fn an_empty_search_offers_the_lines_around_this_moment_and_any_of_them_can_be_synced() {
+    let dir = unique_temp_dir("okp-session-nearby");
+    let (session, fake) = session_with_profile(dir.path());
+    let srt = dir.path().join("film.srt");
+    let text: String = (0..30)
+        .map(|n| {
+            let (minute, second) = (n * 10 / 60, n * 10 % 60);
+            format!(
+                "{}\n00:{minute:02}:{second:02},000 --> 00:{minute:02}:{:02},000\nСтрока {n}\n\n",
+                n + 1,
+                second + 2
+            )
+        })
+        .collect();
+    // Not UTF-8: such a file could not be searched at all.
+    let windows_1251 = |c: char| match u32::from(c) {
+        code @ 0x410..=0x44f => u8::try_from(code - 0x410 + 0xc0).unwrap(),
+        code => u8::try_from(code).unwrap(),
+    };
+    fs::write(&srt, text.chars().map(windows_1251).collect::<Vec<_>>()).unwrap();
+    let film = dir.path().join("film.mp4");
+    let track = mpv_sub(1, "ru", "subrip", true, srt.to_str(), true);
+    load_file(&session, &fake, film.to_str().unwrap(), vec![track]);
+    let nearby = || {
+        let query = Query::SubtitleSearch {
+            query: " ".to_owned(),
+            limit: None,
+        };
+        let QueryResult::SubtitleSearch { search } = session.query(&query) else {
+            panic!("expected subtitle search result");
+        };
+        assert!(search.available, "{}", search.status);
+        assert_eq!(search.status, "Lines around this moment");
+        search.matches
+    };
+    fake.publish(
+        |observation| {
+            observation.playback.duration = Some(300.0);
+            observation.playback.time_pos = Some(102.4);
+        },
+        vec![],
+    );
+    assert!(wait_for(|| session.snapshot().time_pos == Some(102.4)));
+    let lines = nearby();
+    let numbers: Vec<_> = lines.iter().map(|line| line.cue_index).collect();
+    assert_eq!(numbers, [7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    assert_eq!(lines[3].text, "Строка 10");
+    // The viewer hears line 12, which the late subtitles show in 17.6 seconds.
+    let heard = SubtitleAction::SyncCue {
+        cue_index: 12,
+        context: lines[5].context,
+    };
+    let SubtitleActionResult::Done { settings, .. } = subtitle_action(&session, heard) else {
+        panic!("the line was not synced");
+    };
+    assert!((settings.delay.value - (102.4 - 120.0)).abs() < 1e-6);
+    // The list goes by the subtitle's clock, so line 12 is the current one now.
+    assert_eq!(nearby()[3].cue_index, 12);
+}
+
+#[test]
+fn lines_follow_their_text_except_in_the_tracks_that_would_come_out_wrong() {
+    let dir = unique_temp_dir("okp-session-direction");
+    let (session, fake) = session_with_profile(dir.path());
+    let write = |name: &str, line: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, format!("1\n00:00:01,000 --> 00:00:02,000\n{line}\n")).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let natural = write("natural.srt", "שלום, עולם.");
+    let reordered = write("reordered.srt", ".שלום, עולם");
+    let films = std::cell::Cell::new(0);
+    let seen = |tracks: Vec<okp_mpv::Track>| {
+        films.set(films.get() + 1);
+        let film = dir.path().join(format!("{}.mkv", films.get()));
+        let count = tracks.len() + 1;
+        load_file(&session, &fake, film.to_str().unwrap(), tracks);
+        assert!(wait_for(
+            || sub_settings(&session).primary_tracks.len() == count
+        ));
+        lock(&fake.text_directions).clone()
+    };
+    let srt = |id, file: &str| mpv_sub(id, "he", "subrip", true, Some(file), true);
+    // As the engine begins, so nothing is sent.
+    assert!(seen(vec![srt(1, &natural)]).is_empty());
+    assert_eq!(seen(vec![srt(1, &reordered)]), [false]);
+    assert_eq!(
+        seen(vec![mpv_sub(1, "he", "subrip", false, None, true)]),
+        [false, true]
+    );
+    assert_eq!(
+        seen(vec![mpv_sub(1, "he", "ass", false, None, true)]),
+        [false, true, false]
+    );
+    assert_eq!(seen(vec![srt(1, &natural)]).last(), Some(&true));
+    // One setting for both: authored styling is not harmed for the other's sake.
+    let ass = mpv_sub(2, "ru", "ass", false, None, true);
+    assert_eq!(seen(vec![srt(1, &natural), ass]).last(), Some(&false));
+    // A track that is only offered does not count.
+    let offered = mpv_sub(2, "ru", "ass", false, None, false);
+    assert_eq!(seen(vec![srt(1, &natural), offered]).last(), Some(&true));
+}

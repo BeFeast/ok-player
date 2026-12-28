@@ -119,6 +119,7 @@ pub mod subtitle_services;
 pub mod subtitle_sidecars;
 pub mod subtitle_style;
 pub mod subtitle_sync;
+pub mod subtitle_text;
 pub mod subtitle_tracks;
 pub mod time_code;
 pub mod timeline_buffer;
