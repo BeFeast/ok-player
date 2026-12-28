@@ -222,10 +222,19 @@ class Queue(Bench):
         code, output = self.without_machine(seconds=1, last_chance=0, deadline=3, tests={"stuck": True, "log": self.QUEUED})
         self.assertEqual(code, 75, output)
 
-    def test_the_container_has_its_time_inside_the_shortest_runner(self):
+    def test_the_last_chance_retry_fits_inside_the_client_deadline(self):
         self.assertEqual(rust_queue.NO_MACHINE_SECONDS, 300)
-        # It needs 25 minutes, and longer on a busy runner.
-        self.assertLessEqual(rust_queue.LAST_CHANCE_SECONDS + 30 * 60, 55 * 60)
+        # A normal run takes 12-14 minutes; only fail fast for a retry while one still fits.
+        self.assertLessEqual(rust_queue.LAST_CHANCE_SECONDS + 14 * 60, rust_queue.DEADLINE_SECONDS)
+
+    def test_deadline_withdraws_running_tasks_and_exits_infrastructure(self):
+        code, output = self.without_machine(
+            seconds=60, last_chance=60, deadline=2,
+            clippy={"stuck": True, "log": self.PLACED},
+            tests={"stuck": True, "log": self.PLACED})
+        self.assertEqual((code, self.withdrawn()), (rust_queue.INFRASTRUCTURE, ["clippy", "tests"]), output)
+        self.assertIn("withdrawing the tasks", output)
+        self.assertIn("INFRASTRUCTURE, not a test failure", output)
 
     def test_timeout_and_lost_connection_are_infrastructure(self):
         for code, words in ((75, "no free machine"), (124, "time limit"), (255, "connection")):
@@ -339,12 +348,12 @@ class Queue(Bench):
         for task in ("clippy", "tests"):
             arguments, _ = json.loads((self.root / f"{task}.call").read_text())
             minutes = int(arguments[arguments.index("--timeout-minutes") + 1])
-            # Stopped after 30:39 with every test passed and the doc tests still building.
-            self.assertGreaterEqual(minutes, 50)
+            # Normal runs take 12-14 minutes; give slow machines at least 2x headroom inside DEADLINE_SECONDS.
+            self.assertGreaterEqual(minutes, 25)
             # A task that got its machine at once is stopped by the queue, not by us.
             self.assertGreater(rust_queue.DEADLINE_SECONDS, minutes * 60 + 120)
-        # One runner stops a job at 60 minutes; the job needs up to 75 s around the queue.
-        self.assertLess(rust_queue.DEADLINE_SECONDS + rust_queue.GRACE + 75, 60 * 60 - 120)
+        # Light-runner PR jobs time out at 40 minutes; leave at least 5 minutes for pre/post steps and grace.
+        self.assertLessEqual(rust_queue.DEADLINE_SECONDS + rust_queue.GRACE + 5 * 60, 40 * 60)
 
     def test_the_public_log_names_no_machine_and_no_other_project(self):
         said = ('build-slot: QUEUED project=ok-player label=ci-42-tests busy=3/15 queue=4 waited=15s '

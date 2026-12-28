@@ -41,6 +41,8 @@ def evaluate(expression, context):
             word = {"&&": " and ", "||": " or ", "!": " not "}[word]
         elif word in ("true", "false"):
             word = str(word == "true")
+        elif word.isdigit():
+            pass
         elif word[0] not in "'()=!" and word not in FUNCTIONS:
             word = repr(context.get(word, ""))
         words.append(word)
@@ -267,7 +269,19 @@ class Where(unittest.TestCase):
                                (pull("opened", **fork), False), (pull("opened", **self.OWN), False)):
             self.assertEqual(render(JOB["runs-on"], context), "light" if light else "ubuntu-latest")
             self.assertEqual(render(JOB["env"]["RUST_LIGHT_RUNNER"], context), str(light).lower())
+            self.assertEqual(render(str(JOB["timeout-minutes"]), context), "40" if light else "90")
         self.assertEqual(WORKFLOW["jobs"]["smokes"]["runs-on"], "ubuntu-latest")
+
+    def test_queue_client_deadline_fits_inside_light_runner_timeout(self):
+        spec = importlib.util.spec_from_file_location("rust_queue", ROOT / "scripts/ci-rust-queue.py")
+        rust_queue = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rust_queue)
+        own = {**self.OWN, "vars.RUST_CHECK_RUNNER": "light"}
+        light_timeout_s = int(render(str(JOB["timeout-minutes"]), pull("opened", **own))) * 60
+        # Leave at least 5 minutes for checkout, gates, client setup, grace and post steps.
+        self.assertLessEqual(rust_queue.DEADLINE_SECONDS + rust_queue.GRACE + 5 * 60, light_timeout_s)
+        self.assertLessEqual(rust_queue.RUN_MINUTES * 60, rust_queue.DEADLINE_SECONDS)
+        self.assertLessEqual(rust_queue.LAST_CHANCE_SECONDS + 14 * 60, rust_queue.DEADLINE_SECONDS)
 
     def test_one_step_gets_the_secrets(self):
         holders = [item for item in STEPS if "secrets.OKP_QUEUE" in str(item)]

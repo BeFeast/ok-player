@@ -51,11 +51,11 @@ jobs:
   rust:
     name: Rust workspace (Linux)
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.RUST_CHECK_RUNNER) || 'ubuntu-latest' }}
-    # Not every runner behind ubuntu-latest honours this: a runner's own job
-    # timeout wins when it is shorter, and one of them stops a job at 60
-    # minutes, post steps included (#1235). Keep a cold-cache pull request
-    # well inside 60 minutes rather than relying on this value.
-    timeout-minutes: 90
+    # Same-repository pull requests on the light queue-submit runner have a 40-minute
+    # ceiling (above the 32-minute queue client deadline plus pre/post steps). Main and
+    # fork runs build in the container and keep 90 minutes (a runner's own shorter cap
+    # still wins on ubuntu-latest, #1235).
+    timeout-minutes: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.RUST_CHECK_RUNNER != '' && 40) || 90 }}
     outputs:
       smokes: ${{ steps.smoke-scope.outputs.smokes }}
     env:
