@@ -4,9 +4,6 @@
 #   ci-rust-queue-background.sh start DIRECTORY   submit the tasks and return at once
 #   ci-rust-queue-background.sh wait DIRECTORY    print what it said and exit as it did
 #
-# `wait` writes `done=true` to $GITHUB_OUTPUT when the queue gave the answer. Without a machine
-# there it ends with 0 and without that line, and the job runs the checks in its container.
-#
 # The short checks of the job need minutes on a busy runner, and the queue's machines can
 # work meanwhile. When the job ends early, its container goes and the tasks are withdrawn.
 set -uo pipefail
@@ -50,8 +47,8 @@ case "${1:-}" in
     cat "$directory/output.log"
     status="$(cat "$directory/exit")"
     if [[ "$status" == 3 ]]; then
-      echo "::warning::The build queue has no machine. Clippy and the tests run in this container."
-      exit 0
+      echo "INFRASTRUCTURE, not a test failure: the build queue has no machine." >&2
+      exit 75
     fi
     echo "done=true" >>"$GITHUB_OUTPUT"
     exit "$status"

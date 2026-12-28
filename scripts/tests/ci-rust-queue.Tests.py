@@ -433,12 +433,15 @@ class Background(Bench):
 
     def test_the_queue_answers_unless_it_had_no_machine(self):
         for code, waited, said in ((0, 0, "done=true\n"), (1, 1, "done=true\n"), (75, 75, "done=true\n"),
-                                   (rust_queue.NO_MACHINE, 0, "")):
+                                   (rust_queue.NO_MACHINE, 75, "")):
             shutil.rmtree(self.root / "queue", ignore_errors=True)
             answer = self.root / "github-output"
             answer.write_text("")
             self.call("start", f"import sys\nsys.exit({code})")
-            self.assertEqual((self.call("wait")[0], answer.read_text()), (waited, said))
+            status, output, _ = self.call("wait")
+            self.assertEqual((status, answer.read_text()), (waited, said))
+            if code == rust_queue.NO_MACHINE:
+                self.assertIn("INFRASTRUCTURE, not a test failure", output)
 
     def test_wait_is_never_green_without_an_answer(self):
         code, output, _ = self.call("wait")
