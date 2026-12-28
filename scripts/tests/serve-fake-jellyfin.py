@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Serve the synthetic Jellyfin of scripts/verify-jellyfin-hover.py on loopback for an XCTest.
 
-Usage: serve-fake-jellyfin.py MEDIA SECONDS
+Usage: serve-fake-jellyfin.py MEDIA SECONDS [DELAY]
 
 It needs no ffmpeg: MEDIA is served as the movie's file. Prints the port, then serves
-until its standard input closes, so it never outlives the test that started it.
+until its standard input closes, so it never outlives the test that started it. With DELAY it
+takes so many seconds to say which files a film has, as a server far away does.
 """
 from hashlib import md5
 import importlib.util
@@ -13,6 +14,7 @@ import json
 from pathlib import Path
 import sys
 from threading import Thread
+from time import sleep
 from urllib.parse import parse_qs, urlsplit
 
 SPEC = importlib.util.spec_from_file_location("hover", Path(__file__).resolve().parents[1] / "verify-jellyfin-hover.py")
@@ -55,6 +57,11 @@ class Fixture(hover.Fixture):
             self.rows({"Id": SEASON, "ParentId": SHOW, "Name": "Season 1", "Type": "Season"})
         elif uri.path == "/Items" and (parent == SEASON or params.get("ids", "").replace("-", "") == EPISODE):
             self.rows(episode(self.server.fixture[0]))
+        elif uri.path == "/Items" and params.get("ids") == hover.MOVIE and "MediaSources" in params.get("fields", ""):
+            # A saved playlist asks which files the film has before it opens one of them.
+            self.rows(dict(self.server.fixture[0], MediaSources=[
+                {"Id": hover.EDITION, "Protocol": "File", "Type": "Default", "Container": "mp4", "SupportsDirectPlay": True,
+                 "MediaStreams": [{"Type": "Video", "Codec": "h264", "Height": 720, "Index": 0}]}]))
         elif uri.path == f"/Items/{EPISODE}":
             self.reply(episode(self.server.fixture[0]))
         elif uri.path == f"/UserItems/{EPISODE}/UserData":
@@ -65,6 +72,8 @@ class Fixture(hover.Fixture):
         elif uri.path == "/Items" and term is not None and term.lower() not in "last local":
             self.rows()
         else:
+            if uri.path.endswith("/PlaybackInfo"):
+                sleep(self.server.delay)
             self.path = self.path.replace(EPISODE, hover.MOVIE)
             super().do_GET()
 
@@ -84,11 +93,12 @@ def movie(seconds):
     }
 
 
-def main(media, seconds):
+def main(media, seconds, delay="0"):
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.fixture = (movie(float(seconds)), {}, b"", b"")
         server.video = Path(media)
         server.sheets = 0
+        server.delay = float(delay)
         server.subtitle_requests = []
         Thread(target=server.serve_forever, daemon=True).start()
         print(server.server_port, flush=True)

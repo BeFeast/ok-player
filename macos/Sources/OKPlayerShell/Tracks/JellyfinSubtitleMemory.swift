@@ -180,8 +180,10 @@ final class JellyfinSubtitleMemory {
                 let track = now.snapshot.tracks.first { $0.kind == .subtitle && $0.id == selected }
                 guard let own = Self.language(track), !languages.contains(own) else { languages = []; return }
             }
-            // They arrive one by one, so the best is known before it is there.
-            let best = now.listing?.tracks?.filter { languages.contains($0.language) && !now.failed.contains($0.index) }
+            // They arrive one by one, so the best is known before it is there. Without a list it is
+            // the best of those that are there.
+            let tracks = now.listing?.tracks ?? now.sidecars.map { JellyfinSubtitleTrack(index: $0.index, language: $0.language) }
+            let best = tracks.filter { languages.contains($0.language) && !now.failed.contains($0.index) }
                 .min { ($0.rank, $0.index) < ($1.rank, $1.index) }
             if let best, let there = now.sidecars.first(where: { $0.index == best.index }) { select(there) }
         }
@@ -288,7 +290,9 @@ extension PlayerApp {
               case .subtitleSettings(let settings)? = client.query(.subtitleSettings),
               case .sceneSelection(let path, let track, _)? = client.query(.sceneSelection) else { return }
         let selected = tracks.subtitles.first(where: \.selected)?.id
-        let listing = jellyfinSubtitleListing.reply(for: source.location) { [weak self] in self?.updateJellyfinSubtitles() }
+        let status = client.store.snapshot.status
+        let listing = status != .playing && status != .paused ? nil
+            : jellyfinSubtitleListing.reply(for: source.location) { [weak self] in self?.updateJellyfinSubtitles() }
         jellyfinSubtitlePreloader.onFailure = { [weak self] in self?.updateJellyfinSubtitles() }
         let now = JellyfinSubtitleMemory.Playing(
             snapshot: client.store.snapshot, selected: selected, selectedFile: track == selected ? path : nil,

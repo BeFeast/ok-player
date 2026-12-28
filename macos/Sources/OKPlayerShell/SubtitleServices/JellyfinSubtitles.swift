@@ -47,26 +47,39 @@ struct JellyfinSubtitleReply: Decodable, Sendable {
     }
 }
 
-/// What the open film says of its subtitles, read once for each playback and without the network.
+/// What the open film says of its subtitles, kept for each playback and read without the network.
+/// It answers from the moment libmpv has opened the stream, and nobody answers before that.
 @MainActor
 final class JellyfinSubtitleListing {
+    static let attempts = 8
     private let read: (String) async -> JellyfinSubtitleReply?
+    private let pause: Duration
     private var location: String?
     private var reply: JellyfinSubtitleReply?
+    private var asked = 0
+    private var asking = false
 
-    init(read: @escaping (String) async -> JellyfinSubtitleReply? = { await JellyfinSubtitleReply.read($0, -1) }) {
+    init(pause: Duration = .milliseconds(500), read: @escaping (String) async -> JellyfinSubtitleReply? = { await JellyfinSubtitleReply.read($0, -1) }) {
+        self.pause = pause
         self.read = read
     }
 
-    /// nil until it is known, and `arrived` is called then.
+    /// Ask for a film that plays. nil until it is known, and `arrived` is called to ask again. A
+    /// film that never answers gets a reply without a list, so that nobody waits for ever.
     func reply(for source: String, arrived: @escaping @MainActor () -> Void) -> JellyfinSubtitleReply? {
-        guard location != source else { return reply }
-        location = source
-        reply = nil
-        Task { [weak self, read] in
-            let answer = await read(source) ?? JellyfinSubtitleReply(tracks: [])
+        if location != source {
+            location = source
+            (reply, asked, asking) = (nil, 0, false)
+        }
+        if let reply { return reply }
+        guard !asking else { return nil }
+        guard asked < Self.attempts else { return JellyfinSubtitleReply() }
+        (asked, asking) = (asked + 1, true)
+        Task { [weak self, read, pause] in
+            let answer = await read(source)
+            if answer == nil { try? await Task.sleep(for: pause) }
             guard let self, location == source else { return }
-            reply = answer
+            (reply, asking) = (answer, false)
             arrived()
         }
         return nil

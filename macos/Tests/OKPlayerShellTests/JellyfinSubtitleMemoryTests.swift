@@ -315,17 +315,60 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertEqual(sent, [])
     }
 
-    func testTheListingIsReadOnceForEachPlayback() async {
-        var reads: [String] = []
-        let listing = JellyfinSubtitleListing { reads.append($0); return $0 == "a" ? JellyfinSubtitleReply(tracks: [], chosen: .off) : nil }
-        for (source, chosen) in [("a", JellyfinSubtitleReply.Chosen.off as JellyfinSubtitleReply.Chosen?), ("b", nil)] {
+    /// Ask until there is an answer, as the events of the player do.
+    private func answer(_ listing: JellyfinSubtitleListing, _ source: String) async -> JellyfinSubtitleReply? {
+        for _ in 0...JellyfinSubtitleListing.attempts {
             let arrived = expectation(description: source)
-            XCTAssertNil(listing.reply(for: source) { arrived.fulfill() })
+            if let reply = listing.reply(for: source, arrived: { arrived.fulfill() }) {
+                arrived.fulfill()
+                await fulfillment(of: [arrived], timeout: 1)
+                return reply
+            }
+            // Everything that happens meanwhile asks as well, and starts no second reading.
+            XCTAssertNil(listing.reply(for: source) { XCTFail("only one waits") })
             await fulfillment(of: [arrived], timeout: 2)
-            XCTAssertEqual(listing.reply(for: source) { XCTFail("read twice") }?.chosen, chosen)
         }
-        XCTAssertNotNil(listing.reply(for: "b") {}, "a film without an answer has no subtitles of its own")
-        XCTAssertEqual(reads, ["a", "b"])
+        return nil
+    }
+
+    func testTheListingIsAskedForAgainUntilTheFilmAnswersAndNoLonger() async {
+        var reads: [String: Int] = [:]
+        let listing = JellyfinSubtitleListing(pause: .milliseconds(1)) { source in
+            reads[source, default: 0] += 1
+            if source == "late", reads[source]! < 3 { return nil }
+            return source == "never" ? nil : JellyfinSubtitleReply(tracks: [], chosen: .off)
+        }
+        for (source, count) in [("at once", 1), ("late", 3)] {
+            let reply = await answer(listing, source)
+            XCTAssertEqual(reply?.chosen, .off, source)
+            XCTAssertNotNil(listing.reply(for: source) { XCTFail("read after the answer") })
+            XCTAssertEqual(reads[source], count)
+        }
+        let reply = await answer(listing, "never")
+        XCTAssertNotNil(reply, "nobody waits for ever")
+        XCTAssertNil(reply?.tracks, "which is not the same as no tracks")
+        _ = await answer(listing, "never")
+        XCTAssertEqual(reads["never"], JellyfinSubtitleListing.attempts)
+    }
+
+    func testWithoutAListTheTracksThatAreThereAreStillUsed() {
+        open()
+        arrive(hebrew)
+        choose(1)
+        film = "another"
+        preferred = "ru,rus"
+        open(embedded: ["eng"], listed: false)
+        arrive(hebrew)
+        arrive(russian)
+        XCTAssertEqual(selected, 1, "it may still come")
+        listing = JellyfinSubtitleReply()
+        look()
+        XCTAssertEqual(selected, 3)
+        film = "film"
+        open(listed: false)
+        listing = JellyfinSubtitleReply()
+        arrive(hebrew)
+        XCTAssertEqual(selected, 1, "and so is the remembered choice")
     }
 
     func testTheReplyOfTheCoreIsUnderstood() throws {
