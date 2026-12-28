@@ -5,7 +5,13 @@ import Observation
 struct JellyfinSubtitleTrack: Decodable, Equatable, Identifiable, Sendable {
     let index: Int32
     let language: String
+    var forced: Bool? = nil
+    var hearingImpaired: Bool? = nil
     var id: Int32 { index }
+
+    /// Among tracks of one language: the full text, the one for the hard of hearing, and last the
+    /// one that has only what is foreign in the film.
+    var rank: Int { forced == true ? 2 : hearingImpaired == true ? 1 : 0 }
 
     var label: String {
         switch language {
@@ -18,7 +24,15 @@ struct JellyfinSubtitleTrack: Decodable, Equatable, Identifiable, Sendable {
 }
 
 struct JellyfinSubtitleReply: Decodable, Sendable {
+    /// What the viewer chose on the page of the film. The player has it already.
+    enum Chosen: Decodable, Equatable, Sendable {
+        case off
+        case track(id: Int64)
+        case file(path: String, index: Int32, language: String)
+    }
+
     var tracks: [JellyfinSubtitleTrack]?
+    var chosen: Chosen? = nil
     var srt: String?
 
     static func read(_ location: String, _ index: Int32) async -> Self? {
@@ -30,6 +44,32 @@ struct JellyfinSubtitleReply: Decodable, Sendable {
                 return try? JSONDecoder().decode(Self.self, from: Data(bytes: raw, count: strlen(raw)))
             }
         }.value
+    }
+}
+
+/// What the open film says of its subtitles, read once for each playback and without the network.
+@MainActor
+final class JellyfinSubtitleListing {
+    private let read: (String) async -> JellyfinSubtitleReply?
+    private var location: String?
+    private var reply: JellyfinSubtitleReply?
+
+    init(read: @escaping (String) async -> JellyfinSubtitleReply? = { await JellyfinSubtitleReply.read($0, -1) }) {
+        self.read = read
+    }
+
+    /// nil until it is known, and `arrived` is called then.
+    func reply(for source: String, arrived: @escaping @MainActor () -> Void) -> JellyfinSubtitleReply? {
+        guard location != source else { return reply }
+        location = source
+        reply = nil
+        Task { [weak self, read] in
+            let answer = await read(source) ?? JellyfinSubtitleReply(tracks: [])
+            guard let self, location == source else { return }
+            reply = answer
+            arrived()
+        }
+        return nil
     }
 }
 

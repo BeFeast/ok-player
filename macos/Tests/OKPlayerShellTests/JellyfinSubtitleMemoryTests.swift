@@ -15,10 +15,15 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
     /// The files of the player's external tracks.
     private var files: [Int64: String] = [:]
     private var delay = 0.0
+    /// What the open film says of its subtitles.
+    private var listing: JellyfinSubtitleReply? = JellyfinSubtitleReply(tracks: [])
+    private var failed: Set<Int32> = []
     private var sent: [Command] = []
     /// What the player was told and has not done yet.
     private var waiting: [Command] = []
     private var answersAtOnce = true
+    /// The server's own list, in its order.
+    private var server = [JellyfinSubtitleTrack(index: 4, language: "heb"), JellyfinSubtitleTrack(index: 7, language: "rus")]
     private var hebrew: JellyfinSubtitleFile!
     private var russian: JellyfinSubtitleFile!
 
@@ -35,7 +40,7 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
     private var selected: Int64? { snapshot.tracks.first { $0.kind == .subtitle && $0.selected }?.id }
     private var now: JellyfinSubtitleMemory.Playing {
         .init(snapshot: snapshot, selected: selected, selectedFile: selected.flatMap { files[$0] }, sidecars: sidecars,
-              delay: delay, film: film, preferred: preferred)
+              listing: listing, failed: failed, delay: delay, film: film, preferred: preferred)
     }
 
     private func send(_ command: Command) -> Bool {
@@ -87,8 +92,10 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
     private func choose(_ id: Int64?) { ask(.selectTrack(kind: .subtitle, id: id)) }
 
     /// A new address every time. `embedded` are the file's own languages, the first one selected.
-    private func open(embedded: [String] = []) {
+    private func open(embedded: [String] = [], page chosen: JellyfinSubtitleReply.Chosen? = nil, listed: Bool = true) {
         opened += 1
+        failed = []
+        listing = listed ? JellyfinSubtitleReply(tracks: server, chosen: chosen) : nil
         (sent, waiting, sidecars, files, delay) = ([], [], [], [:], 0)
         snapshot = SessionSnapshot(status: .playing, source: MediaSource(kind: .url, location: "okpjellyfin://\(opened)/Film.mkv"))
         snapshot.tracks = embedded.enumerated().map {
@@ -125,6 +132,7 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
 
     func testTwoTracksOfALanguageAreToldByTheirFiles() async throws {
         let first = try await server(1, "rus"), second = try await server(2, "rus")
+        server = [.init(index: 1, language: "rus"), .init(index: 2, language: "rus")]
         open()
         sidecars.append(first) // the player could not read this one
         arrive(second)
@@ -211,12 +219,123 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertNil(memory.choice(for: "another"))
     }
 
-    func testThePreferredLanguageLeavesASubtitleThatIsOn() {
+    func testATrackTheFileTurnedOnGivesWayToThePreferredLanguageOnlyWhenItsOwnIsKnownAndAnother() {
         preferred = "ru,rus"
         open(embedded: ["eng"])
+        XCTAssertEqual(selected, 1, "until the better one is there")
+        arrive(russian)
+        XCTAssertEqual(selected, 2)
+        XCTAssertNil(memory.choice(for: "film"), "it is no choice of the viewer")
+        for own in ["rus", "ru", "RU-ru", "und", ""] {
+            open(embedded: [own])
+            arrive(russian)
+            XCTAssertEqual(selected, 1, own)
+            XCTAssertEqual(sent, [], own)
+        }
+        // A track the viewer turned on himself stays, in any language.
+        open(embedded: ["eng"])
+        choose(1)
         arrive(russian)
         XCTAssertEqual(selected, 1)
+    }
+
+    func testTheFullTrackOfALanguageGoesBeforeTheOthersWhateverComesFirst() async throws {
+        let forced = try await server(1, "rus"), deaf = try await server(2, "rus"), full = try await server(3, "rus")
+        server = [.init(index: 1, language: "rus", forced: true), .init(index: 2, language: "rus", hearingImpaired: true),
+                  .init(index: 3, language: "rus")]
+        preferred = "ru,rus"
+        open()
+        arrive(forced)
+        arrive(deaf)
+        XCTAssertNil(selected, "the full one is still to come")
+        arrive(full)
+        XCTAssertEqual(selected, 3)
+        // A track that cannot be loaded leaves its place to the next one.
+        open()
+        arrive(forced)
+        arrive(deaf)
+        failed = [3]
+        look()
+        XCTAssertEqual(selected, 2)
+        open()
+        arrive(forced)
+        failed = [2, 3]
+        look()
+        XCTAssertEqual(selected, 1)
+    }
+
+    func testTheChoiceOnThePageGoesBeforeEverything() {
+        open()
+        arrive(hebrew)
+        choose(1)
+        ask(.setSubtitleDelay(seconds: -1))
+        preferred = "he,heb"
+        /// The film opens with what the page asked for already on the screen.
+        func page(_ chosen: JellyfinSubtitleReply.Chosen, embedded: [String] = [], on: Int64?) {
+            open(embedded: embedded, page: chosen, listed: false)
+            if case .file(let path, _, let language) = chosen { add(path, title: "page", language: language) }
+            pick(on)
+            look()
+            arrive(hebrew)
+            XCTAssertEqual(selected, on, "nothing is decided before the choice is known")
+            listing = JellyfinSubtitleReply(tracks: server, chosen: chosen)
+            look()
+            XCTAssertEqual(selected, on)
+            XCTAssertEqual(sent, [.setSubtitleDelay(seconds: -1)])
+        }
+        page(.file(path: "/tmp/page.srt", index: 7, language: "rus"), on: 1)
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .sidecar(index: 7, language: "rus"), "the page is a choice of the viewer")
+        page(.track(id: 2), embedded: ["eng", "fre"], on: 2)
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .embedded(id: 2, language: "fre"))
+        page(.off, embedded: ["eng"], on: nil)
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .off)
+        // In a private session it holds as well, and nothing is kept.
+        film = nil
+        open(page: .off)
+        arrive(hebrew)
+        XCTAssertNil(selected)
+        film = "private"
+        look()
+        XCTAssertNil(selected)
+        XCTAssertNil(memory.choice(for: "private"))
+    }
+
+    func testAChoiceMadeBeforeTheFilmIsKnownStays() {
+        open()
+        arrive(hebrew)
+        choose(1)
+        ask(.setSubtitleDelay(seconds: -1))
+        open(embedded: ["eng"], listed: false)
+        ask(.setSubtitleDelay(seconds: 2))
+        choose(nil)
+        listing = JellyfinSubtitleReply(tracks: server)
+        arrive(hebrew)
+        XCTAssertNil(selected)
+        XCTAssertEqual(snapshot.subtitleDelay, 2)
         XCTAssertEqual(sent, [])
+    }
+
+    func testTheListingIsReadOnceForEachPlayback() async {
+        var reads: [String] = []
+        let listing = JellyfinSubtitleListing { reads.append($0); return $0 == "a" ? JellyfinSubtitleReply(tracks: [], chosen: .off) : nil }
+        for (source, chosen) in [("a", JellyfinSubtitleReply.Chosen.off as JellyfinSubtitleReply.Chosen?), ("b", nil)] {
+            let arrived = expectation(description: source)
+            XCTAssertNil(listing.reply(for: source) { arrived.fulfill() })
+            await fulfillment(of: [arrived], timeout: 2)
+            XCTAssertEqual(listing.reply(for: source) { XCTFail("read twice") }?.chosen, chosen)
+        }
+        XCTAssertNotNil(listing.reply(for: "b") {}, "a film without an answer has no subtitles of its own")
+        XCTAssertEqual(reads, ["a", "b"])
+    }
+
+    func testTheReplyOfTheCoreIsUnderstood() throws {
+        func read(_ json: String) throws -> JellyfinSubtitleReply { try JSONDecoder().decode(JellyfinSubtitleReply.self, from: Data(json.utf8)) }
+        XCTAssertEqual(try read(#"{"tracks":[],"chosen":{"off":{}}}"#).chosen, .off)
+        XCTAssertEqual(try read(#"{"tracks":[],"chosen":{"track":{"id":2}}}"#).chosen, .track(id: 2))
+        XCTAssertEqual(try read(#"{"tracks":[],"chosen":{"file":{"path":"/a","index":3,"language":"rus"}}}"#).chosen,
+                       .file(path: "/a", index: 3, language: "rus"))
+        let tracks = try read(#"{"tracks":[{"index":1,"language":"rus","forced":true},{"index":2,"language":"rus","hearingImpaired":true},{"index":3,"language":"rus"}]}"#).tracks
+        XCTAssertEqual(tracks?.map(\.rank), [2, 1, 0])
     }
 
     func testAnEmbeddedTrackComesBackOnlyInTheSameFile() {

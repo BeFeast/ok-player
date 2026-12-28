@@ -27,6 +27,7 @@ pub(super) struct Initial {
     pub(super) options: Vec<(&'static str, String)>,
     pub(super) file: Option<tempfile::NamedTempFile>,
     pub(super) subtitle: Option<i32>,
+    pub(super) chosen: Option<subtitles::Chosen>,
 }
 
 fn text<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
@@ -199,6 +200,7 @@ pub(super) fn resolve(
         let Some(index) = index else { continue };
         if option == "sid" && index == -1 {
             initial.options.push(("sid", "no".into()));
+            initial.chosen = Some(subtitles::Chosen::Off {});
             continue;
         }
         let tracks = choices(source, kind);
@@ -225,6 +227,10 @@ pub(super) fn resolve(
             .count();
         if track["external"] == false {
             initial.options.push((option, (count + 1).to_string()));
+            if option == "sid" {
+                let id = i64::try_from(count + 1).map_err(|_| Failure::InvalidRequest)?;
+                initial.chosen = Some(subtitles::Chosen::Track { id });
+            }
         } else if option == "aid" {
             let a = audio
                 .iter()
@@ -252,16 +258,24 @@ pub(super) fn resolve(
                 .tempfile()
                 .map_err(|_| Failure::Unavailable)?;
             file.write_all(&bytes).map_err(|_| Failure::Unavailable)?;
-            initial.options.push((
-                "sub-file",
-                file.path().to_str().ok_or(Failure::Unavailable)?.to_owned(),
-            ));
+            let path = file.path().to_str().ok_or(Failure::Unavailable)?.to_owned();
+            initial.options.push(("sub-file", path.clone()));
             initial.options.push((
                 "sid",
                 (1 + tracks.iter().filter(|t| t["external"] == false).count()).to_string(),
             ));
             initial.file = Some(file);
             initial.subtitle = Some(index);
+            let language = subtitles::tracks(&source["MediaStreams"])
+                .into_iter()
+                .find(|track| track.index == index)
+                .map(|track| track.language)
+                .ok_or(Failure::InvalidRequest)?;
+            initial.chosen = Some(subtitles::Chosen::File {
+                path,
+                index,
+                language,
+            });
         }
     }
     Ok(initial)

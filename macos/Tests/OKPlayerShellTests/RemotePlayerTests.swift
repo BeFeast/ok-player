@@ -327,6 +327,67 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         XCTAssertTrue(saved.contains("rus"), saved)
     }
 
+    func testTheChoiceOnThePageOfAFilmGoesBeforeTheRememberedOneAndTheLanguageOfSettings() async throws {
+        try await signIn(try makeMedia(seconds: 120), seconds: 120)
+        app.tracks.dispatch = { [client] in client!.dispatch($0) }
+        app.followSubtitleCommands(of: client)
+        let library = app.jellyfinLibrary
+        var shown: String? {
+            guard case .tracks(let view)? = client.query(.tracks) else { return nil }
+            return view.subtitles.first(where: \.selected)?.label
+        }
+        var count: Int {
+            guard case .tracks(let view)? = client.query(.tracks) else { return 0 }
+            return view.subtitles.count
+        }
+        /// What is on the screen once every track of the server is in the menu.
+        func settled(after source: MediaSource?) async throws -> String? {
+            try await wait("the film opens with its tracks") { client.store.snapshot.source != source && count == 3 }
+            try await Task.sleep(nanoseconds: 500_000_000)
+            return shown
+        }
+        var before = client.store.snapshot.source
+        library.playChosen("c30fc5b63d8e4a96a5a930e70298a452", position: 0, fromStart: true, wanted: { true },
+                           failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
+        _ = try await settled(after: before)
+        guard case .tracks(let view)? = client.query(.tracks) else { return XCTFail("no tracks") }
+        app.tracks.choose(.select(kind: .subtitle, id: view.subtitles[1].id))
+        try await wait("Hebrew is taken") { shown?.contains("עברית") == true }
+        let id = try XCTUnwrap(library.playbackTitle(for: client.store.snapshot.source)).id
+        /// Open the page, choose there (nil is Automatic) and play.
+        func play(_ choice: Int?, next: Bool = false) async throws -> String? {
+            before = client.store.snapshot.source
+            // Its place moves on while it plays, and a page belongs to the row that is listed now.
+            let film = try XCTUnwrap((library.viewingHistory + library.items).first { $0.id == id })
+            library.selection = nil
+            library.selection = film
+            try await wait("the page knows the file") {
+                library.loadDetails(film) // as the page does when it appears
+                return library.chosen?.revision != nil
+            }
+            library.subtitleIndex = choice
+            if next {
+                library.queueNext(film)
+                try await wait("it is queued: \(library.problem ?? "")") { !library.queued.isEmpty }
+                library.playQueued(ready: { [app] in _ = app?.play($0, resumeFrom: $1) }, unavailable: { XCTFail("not queued") })
+            } else {
+                library.play(film, fromStart: true) { [app] in _ = app?.play($0, resumeFrom: $1) }
+            }
+            return try await settled(after: before)
+        }
+        var now = try await play(1)
+        XCTAssertFalse(now == "Off" || now?.contains("עברית") == true, "Russian of the page, not the remembered Hebrew: \(now ?? "-")")
+        now = try await play(nil)
+        XCTAssertEqual(now?.contains("Русский"), true, "it is remembered as a choice of the viewer: \(now ?? "-")")
+        client.dispatch(.subtitles(action: .updateSettings(defaultLanguage: "ru,rus")))
+        now = try await play(-1)
+        XCTAssertEqual(now, "Off", "Off of the page, not the language of Settings")
+        now = try await play(nil)
+        XCTAssertEqual(now, "Off", "and it is remembered")
+        now = try await play(0, next: true)
+        XCTAssertFalse(now == "Off" || now?.contains("Русский") == true, "Play Next has the choice of its page: \(now ?? "-")")
+    }
+
     func testAPhoneBrowsesTheLibraryAndItsChoicePlaysAsIfClicked() async throws {
         let media = try makeMedia(seconds: 120)
         try await signIn(media, seconds: 120)

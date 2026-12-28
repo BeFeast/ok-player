@@ -15,8 +15,10 @@ fn replies() -> Vec<(u16, Vec<u8>, &'static str)> {
             {"Type":"Subtitle","IsExternal":true,"IsTextSubtitleStream":true,
              "Codec":"subrip","Index":0,"Language":"heb","DeliveryMethod":null,
              "Path":"private-path","DeliveryUrl":"https://different.example.org/private-token"},
-            {"Type":"Subtitle","IsExternal":true,"Codec":"SRT","Index":1,"Language":"RUS"},
-            {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":7,"Language":"private-token"},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"SRT","Index":1,"Language":"RUS",
+             "IsForced":true,"IsHearingImpaired":false},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":7,"Language":"private-token",
+             "IsForced":null,"IsHearingImpaired":true},
             {"Type":"Subtitle","IsExternal":false,"Codec":"srt","Index":2},
             {"Type":"Subtitle","IsExternal":true,"Codec":"ass","Index":3},
             {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":4},
@@ -86,8 +88,8 @@ fn lists_only_the_selected_editions_sidecars_and_fetches_by_stream_index() {
     let (mut client, uri, _reader) = open(&address);
     let expected = json!({"tracks":[
         {"index":0,"language":"heb"},
-        {"index":1,"language":"rus"},
-        {"index":7,"language":"und"}
+        {"index":1,"language":"rus","forced":true},
+        {"index":7,"language":"und","hearingImpaired":true}
     ]});
     assert_eq!(subtitles(&uri, None).unwrap(), expected);
     for i in [-1, 2, 3, 4, 5, 6, 9, i32::MAX] {
@@ -111,6 +113,74 @@ fn lists_only_the_selected_editions_sidecars_and_fetches_by_stream_index() {
         assert!(call.range.is_empty());
     }
     assert!(calls[6].line.starts_with("POST /jf/Sessions/Logout "));
+}
+
+/// The player is told whose choice its first subtitle is, for a film opened
+/// from its page and for one that waited as the next.
+#[test]
+fn the_choice_on_the_page_reaches_its_own_film_also_as_the_next_one() {
+    let streams = json!([
+        {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":0,"Language":"rus"},
+        {"Type":"Video","Codec":"h264","Index":1},
+        {"Type":"Subtitle","IsExternal":false,"Codec":"subrip","Index":2,"Language":"eng"},
+        {"Type":"Subtitle","IsExternal":false,"Codec":"subrip","Index":3,"Language":"heb"},
+    ]);
+    let info = json!({"MediaSources":[{"Id":VERSION,"Container":"mkv","Protocol":"File",
+        "SupportsDirectPlay":true,"MediaStreams":streams}]});
+    let info = || (200, info.to_string().into_bytes(), "");
+    for (index, sidecar) in [
+        (None, false),
+        (Some(-1), false),
+        (Some(3), false),
+        (Some(0), true),
+    ] {
+        for next in [false, true] {
+            let mut responses = vec![
+                (200, LOGIN.as_bytes().to_vec(), ""),
+                (200, item_page(), ""),
+                info(),
+                focus::page(json!([focus::film()])),
+            ];
+            responses.push(info());
+            if sidecar {
+                responses.push((200, SRT.as_bytes().to_vec(), ""));
+            }
+            responses.push((206, vec![7], PROBE));
+            let (address, calls) = serve_with_headers(responses);
+            let mut client = signed_in(&address);
+            let details = request(&mut client, json!({"action":"details","id":ID}));
+            let revision = &details["versions"][0]["revision"];
+            let selection = json!({"revision":revision,"subtitle":index});
+            let mut ask = json!({"action":"play","id":ID,"version":VERSION,"selection":selection});
+            if next {
+                ask["action"] = "enqueue".into();
+                let queued = request(&mut client, ask);
+                assert!(queued["error"].is_null(), "{queued}");
+                ask = json!({"action":"playqueued","id":ID});
+            }
+            let reply = request(&mut client, ask);
+            let uri = reply["stream"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{reply}"));
+            let reader = DirectStream::open(uri).unwrap();
+            let listed = subtitles(uri, None).unwrap();
+            let chosen = &listed["chosen"];
+            match index {
+                None => assert!(chosen.is_null()),
+                Some(-1) => assert_eq!(*chosen, json!({"off":{}})),
+                Some(3) => assert_eq!(*chosen, json!({"track":{"id":2}})),
+                _ => {
+                    assert_eq!(chosen["file"]["index"], 0);
+                    assert_eq!(chosen["file"]["language"], "rus");
+                    let path = chosen["file"]["path"].as_str().unwrap();
+                    assert_eq!(std::fs::read(path).unwrap(), SRT.as_bytes());
+                    assert_eq!(listed["tracks"], json!([]), "the player has it already");
+                }
+            }
+            drop(reader);
+            calls.join().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -191,8 +261,15 @@ fn a_late_subtitle_response_cannot_follow_a_reopened_playlist_row() {
             started.recv_timeout(Duration::from_secs(5)).unwrap();
             let (server, item) = subtitle_source(&uri).unwrap();
             drop(reader);
-            let next =
-                SubtitleLease::register(&uri, Arc::downgrade(&server), item, VERSION, None, vec![]);
+            let next = SubtitleLease::register(
+                &uri,
+                Arc::downgrade(&server),
+                item,
+                VERSION,
+                None,
+                vec![],
+                None,
+            );
             resume.send(()).unwrap();
             assert!(fetch.join().unwrap().is_none());
             assert_eq!(subtitles(&uri, None), Some(json!({"tracks":[]})));
