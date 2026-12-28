@@ -100,6 +100,8 @@ final class SessionClient {
     var onBatch: ((EventBatch) -> Void)?
     /// Called with what is about to be opened, and with `nil` if the session refuses it.
     var onChoice: ((MediaSource?) -> Void)?
+    /// Called with every command and what the session answered.
+    var onCommand: ((Command, DispatchResult) -> Void)?
     /// The session handle, for the render layer's `okp_session_render_*` calls.
     /// `nil` once closed.
     private(set) var handle: OpaquePointer?
@@ -149,6 +151,7 @@ final class SessionClient {
             if case .history(action: .setPrivate) = command, case .history(.done) = result {
                 drainEvents()
             }
+            onCommand?(command, result)
             return result
         } catch {
             if chosen != nil { onChoice?(nil) }

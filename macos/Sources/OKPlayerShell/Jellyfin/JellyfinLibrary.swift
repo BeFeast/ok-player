@@ -108,6 +108,8 @@ struct JellyfinReply: Decodable {
     var multiple: Bool?
     var versions: [JellyfinVersion]?
     var version: String?
+    /// The edition that a Direct Play reply opened.
+    var opened: String?
     var stream: String?
     var canResume: Bool?
     var page: JellyfinPage?
@@ -586,7 +588,7 @@ final class JellyfinLibrary {
         let item: String
         let version: String?
     }
-    @ObservationIgnored private var openedEdition: (source: MediaSource, edition: PlaybackEdition, title: JellyfinTitle)?
+    @ObservationIgnored private var openedEdition: (source: MediaSource, edition: PlaybackEdition, title: JellyfinTitle, version: String?)?
     @ObservationIgnored private var thumbnailSource: MediaSource?
     @ObservationIgnored private var thumbnailEpoch = 0
     @ObservationIgnored var playbackThumbnailChanged: ((MediaSource, CGImage?) -> Void)?
@@ -596,6 +598,14 @@ final class JellyfinLibrary {
               openedEdition.edition.account == account else { return nil }
         return openedEdition.edition
     }
+
+    /// The account, film and edition of what this library opened, for the subtitles chosen there.
+    func subtitleKey(for source: MediaSource?) -> String? {
+        guard let edition = playbackEdition(for: source), let preferenceProfile else { return nil }
+        return JellyfinSubtitleMemory.digest(account: preferenceProfile, item: edition.item, version: openedEdition?.version)
+    }
+
+    func subtitleChoicesRemain() { problem = "The saved subtitle choices could not be removed." }
 
     /// What this library opened as `source`, while its account is signed in.
     func playbackTitle(for source: MediaSource?) -> JellyfinTitle? {
@@ -1638,7 +1648,7 @@ final class JellyfinLibrary {
             }
             let start = library.startPosition(reply, item: item, asked: asked, fromStart: fromStart, preview: preview,
                                               explicitVersion: version != nil)
-            library.arm(source, item: item, version: picked?.id ?? reply.version)
+            library.arm(source, item: item, version: picked?.id ?? reply.version, opened: reply.opened)
             ready(source, chapter ?? start)
         }
     }
@@ -2807,7 +2817,7 @@ extension JellyfinLibrary {
                 unavailable()
                 return
             }
-            arm(source, item: first)
+            arm(source, item: first, opened: reply.opened)
             ready(source, startPosition(reply, item: first, asked: asked))
         }
         return true
@@ -2866,8 +2876,9 @@ extension JellyfinLibrary {
 }
 
 extension JellyfinLibrary {
-    private func arm(_ source: MediaSource, item: JellyfinTitle, version: String? = nil) {
-        openedEdition = privateSession ? nil : (source, PlaybackEdition(account: account, item: item.id, version: version), item)
+    private func arm(_ source: MediaSource, item: JellyfinTitle, version: String? = nil, opened: String?) {
+        openedEdition = privateSession ? nil : (source, PlaybackEdition(account: account, item: item.id, version: version), item,
+                                                 opened ?? version)
         skipNextEpisode()
         episodeSource = nil
         guard viewingWritable, !privateSession else { return }

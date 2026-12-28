@@ -223,6 +223,12 @@ impl SubtitleCueIndex {
         Self { cues }
     }
 
+    pub fn is_reordered_for_left_to_right(&self) -> bool {
+        crate::subtitle_text::is_reordered_for_left_to_right(
+            self.cues.iter().map(|cue| cue.text.as_str()),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
         self.cues.is_empty()
     }
@@ -266,6 +272,28 @@ impl SubtitleCueIndex {
                 })
             })
             .take(limit)
+            .collect()
+    }
+
+    /// The lines around `position_seconds` of the subtitle's own clock, in their order. A line
+    /// that is heard now is among them while the subtitles are early or late by a few lines.
+    pub fn around(&self, position_seconds: f64, limit: usize) -> Vec<SubtitleSearchMatch> {
+        let next = self
+            .cues
+            .partition_point(|cue| cue.start_seconds <= position_seconds);
+        let first = next
+            .saturating_sub(limit / 2)
+            .min(self.cues.len().saturating_sub(limit));
+        self.cues
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(limit)
+            .map(|(cue_index, cue)| SubtitleSearchMatch {
+                cue_index,
+                start_seconds: cue.start_seconds,
+                text: cue.text.clone(),
+            })
             .collect()
     }
 
@@ -602,6 +630,33 @@ mod tests {
             None,
         );
         assert_seconds(index.adjacent_start(9.5, SubtitleCueDirection::Next), None);
+    }
+
+    #[test]
+    fn the_lines_around_a_moment_stay_in_order_and_fill_the_list_at_both_ends() {
+        let cue = |start: f64| SubtitleCue {
+            start_seconds: start,
+            end_seconds: Some(start + 1.0),
+            text: start.to_string(),
+        };
+        let index = SubtitleCueIndex::new((0..20).map(|n| cue(f64::from(n) * 10.0)).collect());
+        let starts = |position| -> Vec<usize> {
+            index
+                .around(position, 5)
+                .iter()
+                .map(|hit| hit.cue_index)
+                .collect()
+        };
+        assert_eq!(starts(100.0), [9, 10, 11, 12, 13]);
+        assert_eq!(starts(99.0), [8, 9, 10, 11, 12]);
+        assert_eq!(starts(-4.0), [0, 1, 2, 3, 4]);
+        assert_eq!(starts(900.0), [15, 16, 17, 18, 19]);
+        assert_eq!(index.around(100.0, 5)[1].start_seconds, 100.0);
+        assert_eq!(
+            SubtitleCueIndex::new(vec![cue(3.0)]).around(0.0, 5).len(),
+            1
+        );
+        assert!(SubtitleCueIndex::default().around(0.0, 5).is_empty());
     }
 
     #[test]

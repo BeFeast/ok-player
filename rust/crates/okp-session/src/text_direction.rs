@@ -1,0 +1,206 @@
+//! Whether libmpv takes the direction of the subtitle lines on the screen from their text.
+//!
+//! It has one setting for both subtitles, so what one of them must not have the other goes
+//! without. The answer can depend on the text of a file, and a volume that does not respond holds
+//! its reader for minutes: the session never reads here. Until an answer comes the lines follow
+//! their text, which is right for most files.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::subtitles::is_reordered_file;
+use crate::tracks::ShownSubtitle;
+
+type Waker = Arc<dyn Fn() + Send + Sync>;
+type Answer = Arc<Mutex<Option<bool>>>;
+
+pub(crate) struct TextDirection {
+    /// The opening they are shown in: the file behind the same path may be another by the next.
+    generation: u64,
+    shown: Vec<ShownSubtitle>,
+    /// What the engine has, which begins with following, and what it should have.
+    follows: bool,
+    wanted: bool,
+    reading: Option<Answer>,
+    wake: Waker,
+    read: fn(&Path) -> bool,
+}
+
+impl TextDirection {
+    pub(crate) fn new(wake: Waker) -> Self {
+        Self {
+            generation: 0,
+            shown: Vec::new(),
+            follows: true,
+            wanted: true,
+            reading: None,
+            wake,
+            read: is_reordered_file,
+        }
+    }
+
+    /// Tell the engine through `set` when the subtitles on the screen need the other setting.
+    pub(crate) fn update(
+        &mut self,
+        generation: u64,
+        shown: Vec<ShownSubtitle>,
+        set: impl FnOnce(bool) -> Result<(), String>,
+    ) {
+        if !shown.is_empty() && (generation, &shown) != (self.generation, &self.shown) {
+            // An answer for other tracks finds nobody waiting.
+            self.reading = None;
+            self.wanted = shown
+                .iter()
+                .all(|track| follows_by_format(track.codec.as_deref()));
+            if self.wanted {
+                self.begin_reading(
+                    shown
+                        .iter()
+                        .filter_map(|track| track.file.clone())
+                        .collect(),
+                );
+            }
+            self.generation = generation;
+            self.shown = shown;
+        } else if let Some(reordered) = self
+            .reading
+            .as_ref()
+            .and_then(|answer| *answer.lock().unwrap_or_else(PoisonError::into_inner))
+        {
+            self.reading = None;
+            self.wanted = !reordered;
+        }
+        if self.wanted != self.follows && set(self.wanted).is_ok() {
+            self.follows = self.wanted;
+        }
+    }
+
+    fn begin_reading(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        let answer = Answer::default();
+        self.reading = Some(Arc::clone(&answer));
+        let (wake, read) = (Arc::clone(&self.wake), self.read);
+        // One reader for each choice of tracks. A stuck one ends with its volume and holds nothing.
+        let _ = std::thread::Builder::new()
+            .name("okp-subtitle-direction".to_owned())
+            .spawn(move || {
+                let reordered = files.iter().any(|file| read(file));
+                *answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(reordered);
+                wake();
+            });
+    }
+}
+
+/// Authored ASS/SSA has its own layout.
+fn follows_by_format(codec: Option<&str>) -> bool {
+    codec.is_some_and(|codec| {
+        !["ass", "ssa"]
+            .iter()
+            .any(|own| codec.eq_ignore_ascii_case(own))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn track(id: i64, codec: &str, file: Option<&str>) -> ShownSubtitle {
+        ShownSubtitle {
+            id,
+            codec: Some(codec.to_owned()),
+            file: file.map(PathBuf::from),
+        }
+    }
+
+    /// A volume that does not respond, for as long as the test runs.
+    fn never(_: &Path) -> bool {
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn a_volume_that_does_not_respond_holds_neither_the_session_nor_the_next_track() {
+        let (woken, wakes) = mpsc::channel();
+        let mut direction = TextDirection::new(Arc::new(move || woken.send(()).unwrap()));
+        let mut sent = Vec::new();
+        direction.read = never;
+        let started = std::time::Instant::now();
+        for _ in 0..3 {
+            direction.update(1, vec![track(1, "subrip", Some("/stuck.srt"))], |follow| {
+                sent.push(follow);
+                Ok(())
+            });
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(sent.is_empty(), "a file is ordinary until it has been read");
+
+        direction.read = |_| true;
+        let other = || vec![track(2, "subrip", Some("/other.srt"))];
+        direction.update(1, other(), |_| panic!("not read yet, or read too early"));
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+        direction.update(1, other(), |follow| {
+            sent.push(follow);
+            Ok(())
+        });
+        assert_eq!(sent, [false]);
+    }
+
+    #[test]
+    fn an_answer_for_a_track_that_is_gone_changes_nothing() {
+        let (woken, wakes) = mpsc::channel();
+        let mut direction = TextDirection::new(Arc::new(move || woken.send(()).unwrap()));
+        direction.read = |_| true;
+        direction.update(1, vec![track(1, "subrip", Some("/a.srt"))], |_| Ok(()));
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 0..2 {
+            direction.update(1, vec![track(2, "subrip", None)], |_| {
+                panic!("the answer was for track 1")
+            });
+        }
+        assert!(direction.follows);
+    }
+
+    #[test]
+    fn a_file_is_read_once_for_each_opening() {
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (woken, wakes) = mpsc::channel();
+        let mut direction = TextDirection::new(Arc::new(move || woken.send(()).unwrap()));
+        direction.read = |_| READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+        let mut open = |generation| {
+            let mut sent = None;
+            let shown = || vec![track(1, "subrip", Some("/a.srt"))];
+            direction.update(generation, shown(), |_| Ok(()));
+            wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+            for _ in 0..3 {
+                direction.update(generation, shown(), |follow| {
+                    sent = Some(follow);
+                    Ok(())
+                });
+            }
+            sent
+        };
+        assert_eq!(open(1), None);
+        assert_eq!(open(2), Some(false), "the same path with another text");
+        assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_setting_the_engine_did_not_take_is_sent_again() {
+        let mut direction = TextDirection::new(Arc::new(|| {}));
+        let shown = || vec![track(1, "ass", None)];
+        direction.update(1, shown(), |_| Err("busy".to_owned()));
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            direction.update(1, shown(), |follow| {
+                sent.push(follow);
+                Ok(())
+            });
+        }
+        assert_eq!(sent, [false]);
+    }
+}

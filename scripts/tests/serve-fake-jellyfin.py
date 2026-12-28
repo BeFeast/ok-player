@@ -6,8 +6,10 @@ Usage: serve-fake-jellyfin.py MEDIA SECONDS
 It needs no ffmpeg: MEDIA is served as the movie's file. Prints the port, then serves
 until its standard input closes, so it never outlives the test that started it.
 """
+from hashlib import md5
 import importlib.util
 from http.server import ThreadingHTTPServer
+import json
 from pathlib import Path
 import sys
 from threading import Thread
@@ -29,6 +31,15 @@ class Fixture(hover.Fixture):
 
     def rows(self, *rows):
         self.reply({"Items": list(rows), "TotalRecordCount": len(rows)})
+
+    def do_POST(self):
+        """Every name is an account of its own, as on a real server."""
+        if self.path != "/Users/AuthenticateByName":
+            super().do_POST()
+            return
+        name = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["Username"]
+        self.reply({"User": {"Name": name, "Id": md5(name.encode()).hexdigest()}, "AccessToken": "fixture",
+                    "ServerId": md5(b"server").hexdigest()})
 
     def do_GET(self):
         uri = urlsplit(self.path)

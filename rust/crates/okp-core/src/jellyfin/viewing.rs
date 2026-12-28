@@ -41,7 +41,7 @@ pub(super) struct Viewing {
     data_directory: Option<PathBuf>,
 }
 
-fn digest(text: &str) -> String {
+pub(super) fn digest(text: &str) -> String {
     crate::sha256sums::sha256_hex(text.as_bytes())
 }
 

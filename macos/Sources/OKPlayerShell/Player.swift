@@ -88,6 +88,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     lazy var jellyfinLibrary = JellyfinLibrary()
     @MainActor lazy var jellyfinSubtitleFiles = JellyfinSubtitleFiles()
     @MainActor lazy var jellyfinSubtitlePreloader = JellyfinSubtitlePreloader()
+    @MainActor lazy var jellyfinSubtitleMemory = JellyfinSubtitleMemory()
+    /// The commands now sent are the memory's own, not the viewer's.
+    var restoringSubtitles = false
     @MainActor lazy var focus = FocusOverlay()
     @MainActor var focusLocation: String?
     @MainActor var focusButton: NSButton?
@@ -490,6 +493,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             behaviour.subtitleSession = client
         }
         client.onBatch = { [weak self] batch in self?.sessionChanged(batch) }
+        followSubtitleCommands(of: client)
         client.onChoice = { [weak self] source in
             guard let self else { return }
             posterTurn.choose(source)
@@ -1006,6 +1010,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if subtitleSnapshotChanged || historyChanged {
             MainActor.assumeIsolated {
                 jellyfinSubtitlePreloader.observe(client, files: jellyfinSubtitleFiles)
+                updateJellyfinSubtitles()
             }
         }
         if subtitleSnapshotChanged {

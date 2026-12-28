@@ -101,6 +101,7 @@ use crate::seek_details::{
 use crate::settings::{self, PlaybackSettingsView, SettingsView};
 use crate::status::{self, StatusState, TimedUrlStep, UrlOpenStep};
 use crate::subtitles::{self, SubtitleAction, SubtitleActionResult, SubtitleCueStep};
+use crate::text_direction::TextDirection;
 use crate::tracks::{self, TrackState};
 use crate::transport::{TransportView, VolumeTarget};
 use crate::url_resolve::{SessionUrlResolver, StreamRecovery, UrlOpenUpdate};
@@ -192,6 +193,7 @@ struct State {
     hand_picked: HandPickedTracks,
     /// Selected external track, latest search hits and one-step sync undo.
     cue_sync: Option<subtitles::CueSync>,
+    text_direction: TextDirection,
     dialogue: dialogue::Dialogue,
     /// Local sidecar lyrics for the current audio track.
     lyrics: SessionLyrics,
@@ -826,6 +828,7 @@ impl Session {
         let playlist_signal = Arc::clone(&signal);
         let history_signal = Arc::clone(&signal);
         let lyrics_signal = Arc::clone(&signal);
+        let direction_signal = Arc::clone(&signal);
         let karaoke_signal = Arc::clone(&signal);
         let badges_signal = Arc::clone(&signal);
         let url_signal = Arc::clone(&signal);
@@ -943,6 +946,7 @@ impl Session {
                 tracks: initial_tracks,
                 hand_picked: HandPickedTracks::default(),
                 cue_sync: None,
+                text_direction: TextDirection::new(Arc::new(move || direction_signal.notify())),
                 dialogue: dialogue::Dialogue::default(),
                 lyrics: SessionLyrics::new(
                     Arc::new(move || lyrics_signal.notify()),
@@ -10057,6 +10061,13 @@ impl State {
     fn reconcile_observation(&mut self, engine: &dyn Engine, observation: &Observation) {
         self.tracks
             .observe(observation, is_loaded(self.machine.machine().status()));
+        if engine.offers_subtitle_text_direction() {
+            let shown = self.tracks.shown_subtitles();
+            self.text_direction
+                .update(self.source_generation, shown, |follow| {
+                    engine.follow_subtitle_text_direction(follow)
+                });
+        }
         let playback = observation.playback;
         self.volume.observe(playback.volume);
         if self.pending_speed == playback.speed {
@@ -10548,6 +10559,8 @@ mod tests {
         secondary_subtitles: Mutex<Vec<Option<i64>>>,
         preloaded_subtitles: Mutex<Vec<(String, String)>>,
         subtitle_styles: Mutex<Vec<Vec<(String, String)>>>,
+        text_directions: Mutex<Vec<bool>>,
+        no_text_direction: AtomicBool,
         subtitle_positions: Mutex<Vec<f64>>,
         subtitle_languages: Mutex<Vec<String>>,
         subtitle_autoloads: Mutex<Vec<bool>>,
@@ -10810,6 +10823,15 @@ mod tests {
                     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                     .collect(),
             );
+            Ok(())
+        }
+
+        fn offers_subtitle_text_direction(&self) -> bool {
+            !self.0.no_text_direction.load(Ordering::SeqCst)
+        }
+
+        fn follow_subtitle_text_direction(&self, follow: bool) -> Result<(), String> {
+            lock(&self.0.text_directions).push(follow);
             Ok(())
         }
 

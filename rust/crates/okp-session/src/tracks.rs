@@ -15,6 +15,7 @@
 //! snapshot, so a shell reads it from `tracks`.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use okp_core::subtitle_delay::{self, MAX_ENTRY_SECONDS};
 use okp_core::{media_formats, subtitle_style, subtitle_tracks, track_label};
@@ -90,6 +91,13 @@ pub struct SubtitleValue {
     /// libmpv's last report of the value; `None` before its first. It differs
     /// from `value` while a change is on its way to libmpv.
     pub reported: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShownSubtitle {
+    pub(crate) id: i64,
+    pub(crate) codec: Option<String>,
+    pub(crate) file: Option<PathBuf>,
 }
 
 /// The track details labels need and the snapshot leaves out, and the
@@ -183,6 +191,19 @@ impl TrackState {
             .iter()
             .find(|detail| detail.kind == okp_mpv::TrackKind::Subtitle && detail.id == track_id)
             .and_then(|detail| detail.codec.as_deref())
+    }
+
+    /// The subtitles on the screen, the second track included: id, codec and file.
+    pub(crate) fn shown_subtitles(&self) -> Vec<ShownSubtitle> {
+        self.details
+            .iter()
+            .filter(|detail| detail.kind == okp_mpv::TrackKind::Subtitle && detail.selected)
+            .map(|detail| ShownSubtitle {
+                id: detail.id,
+                codec: detail.codec.clone(),
+                file: detail.external_filename.as_ref().map(PathBuf::from),
+            })
+            .collect()
     }
 
     /// The delay the delay keys build on: the one asked for last, else
