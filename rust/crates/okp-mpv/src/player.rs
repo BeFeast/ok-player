@@ -2365,10 +2365,15 @@ impl Mpv {
     /// Like [`Self::add_subtitle_file`], without waiting for the file: the reply to `request_id`
     /// tells how it went.
     pub fn add_subtitle_file_async(&self, path: &str, request_id: u64) -> Result<(), MpvError> {
+        let (title, language) = crate::subtitle_charset::names(&self.reader(), Path::new(path));
+        let mut args = vec!["sub-add", path, "cached"];
+        if !title.is_empty() {
+            args.extend([title.as_str(), language.as_str()]);
+        }
         if let Some(pump) = &self.pump {
             pump.note_subtitle(request_id, PathBuf::from(path));
         }
-        self.command_async_with_userdata(&["sub-add", path, "cached"], request_id)
+        self.command_async_with_userdata(&args, request_id)
     }
 
     /// Change the hardware decoder of a running engine.
