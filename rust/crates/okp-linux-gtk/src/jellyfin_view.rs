@@ -5194,6 +5194,45 @@ mod tests {
         assert_eq!(video_credit(&json!({"title":"Clip"})), None);
     }
 
+    #[test]
+    fn among_films_an_episode_goes_by_the_cover_and_name_of_its_series() {
+        let episode = json!({"id":"e","title":"Arrival","kind":"Episode","series":"Space",
+            "season":2,"episode":1,"year":2022,"duration":5160.0,"position":444.0,
+            "artwork":true,"seriesPoster":{"id":"s","artworkTag":"one"}});
+        let mut bare = episode.clone();
+        bare["id"] = "b".into();
+        bare.as_object_mut().unwrap().remove("seriesPoster");
+        let shelves = Shelves {
+            continuing: vec![episode, bare],
+            ..Shelves::default()
+        };
+
+        let overview = shelves.overview(false);
+        assert_eq!(entry_title(&overview[0]), "Space");
+        assert_eq!(entry_cover(&overview[0]), Some("s"));
+        assert_eq!(library_row_meta(&overview[0]), "S2 E1 · 1 h 26 min");
+        let (width, height, _) = card_cover_size(&overview[0]);
+        assert_eq!((width, height), (COVER_WIDTH, COVER_HEIGHT));
+        // Without a cover of the series its own still is better than nothing, in its own shape.
+        assert_eq!(entry_cover(&overview[1]), Some("b"));
+        let (width, height, _) = card_cover_size(&overview[1]);
+        assert_eq!((width, height), (EPISODE_COVER_WIDTH, EPISODE_COVER_HEIGHT));
+        // It plays the episode, and the filter finds it by either name.
+        assert_eq!(
+            entry_action(&overview[0], false),
+            EntryAction::Video("e".into())
+        );
+        for name in ["space", "arrival"] {
+            let found = arrange_entries(&overview, name, LibrarySort::Default);
+            assert_eq!(found.len(), 2, "{name}");
+        }
+
+        let home = shelves.home(false);
+        let covers: Vec<_> = home.iter().map(|movie| movie.cover.as_deref()).collect();
+        assert_eq!(covers, [Some("s"), Some("b")]);
+        assert_eq!(home[0].id, "e");
+    }
+
     fn film(id: &str, artwork: bool) -> Value {
         json!({"id": id, "name": id, "kind": "Movie", "artwork": artwork})
     }

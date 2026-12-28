@@ -865,6 +865,38 @@ fn a_film_left_in_the_middle_here_is_listed_with_its_place_also_after_a_restart(
     });
 }
 
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_episode_to_continue_is_drawn_with_the_cover_of_its_series() {
+    on_gtk_thread(|| {
+        let series = "51d0a6ed629f4ef78fbe19b4c45195ff";
+        let mut episode = reported(film(EPISODE, "The Lighthouse"), 30.0);
+        episode["Type"] = "Episode".into();
+        episode["SeriesName"] = "Tides".into();
+        episode["SeriesId"] = series.into();
+        episode["ImageTags"] = json!({"Primary":"still"});
+        episode["SeriesPrimaryImageTag"] = "cover".into();
+        let server = Server::start(vec![episode]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        player.library.show_overview();
+        player.settle();
+        for view in [LibraryView::Grid, LibraryView::List] {
+            player.library.choose_view(view);
+            let grid = player.library.grid.upcast_ref::<gtk::Widget>();
+            assert!(find_picture(grid, series).is_some(), "{view:?}");
+            assert!(find_picture(grid, EPISODE).is_none(), "{view:?}");
+        }
+        let lines = server.host.lines.lock().unwrap();
+        let asked = |id: &str| {
+            let path = format!("/Items/{id}/Images/Primary");
+            lines.iter().any(|line| line.contains(&path))
+        };
+        assert!(asked(series));
+        assert!(!asked(EPISODE));
+    });
+}
+
 /// A long history takes several requests: what is new must not wait for them.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
