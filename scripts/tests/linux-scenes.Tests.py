@@ -133,7 +133,7 @@ class Baselines(unittest.TestCase):
         self.assertIn("osc-pill-0 is not on screen; looks different from its baseline (40", line)
         self.assertTrue((self.out / name / "diff.png").exists())
         # The scene that still looks right reports its claim alone.
-        self.assertIn(f"FAILED    {self.scenes[0]} (0s): osc-pill-0 is not on screen\n", output)
+        self.assertRegex(output, rf"(?m)^FAILED    {self.scenes[0]} \(\d+s\): osc-pill-0 is not on screen\n")
 
     def test_only_a_complete_run_that_passed_proves_a_screenshot(self):
         name = self.scenes[1]
@@ -220,7 +220,7 @@ class Baselines(unittest.TestCase):
         (self.baselines / f"{self.scenes[0]}.png").rename(self.baselines / "gone.png")
         status, output = self.run_harness()
         self.assertEqual(status, 1)
-        self.assertIn(f"{self.scenes[0]} (0s): has no baseline", output)
+        self.assertRegex(output, rf"(?m)^FAILED    {self.scenes[0]} \(\d+s\): has no baseline\n")
         self.assertIn("no scene draws the baseline gone", output)
 
     def test_another_toolkit_is_refused_and_not_passed(self):
