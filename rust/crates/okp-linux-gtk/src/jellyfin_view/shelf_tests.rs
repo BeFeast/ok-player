@@ -50,8 +50,10 @@ fn wav(seconds: u32) -> Vec<u8> {
     out
 }
 
+/// It has a cover: for one without, the player asks for a frame whenever it has time.
 fn film(id: &str, name: &str) -> Value {
     json!({"Id":id,"Name":name,"Type":"Movie","ProductionYear":1999,
+        "ImageTags":{"Primary":"one"},
         "RunTimeTicks":(LENGTH * TICKS) as u64,
         "UserData":{"PlaybackPositionTicks":0,"Played":false}})
 }
@@ -1169,7 +1171,9 @@ fn scroll_to(surface: &EmptySurface, place: f64) {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_video_without_a_picture_gives_no_frame_while_any_video_plays() {
     on_gtk_thread(|| {
-        let server = Server::start(vec![film(FILM, "A Night at Sea")]);
+        let mut bare = film(FILM, "A Night at Sea");
+        bare["ImageTags"] = json!({});
+        let server = Server::start(vec![bare]);
         let folder = tempfile::tempdir().unwrap();
         let state = Rc::new(RefCell::new(PlayerState::default()));
         let library = LibrarySurface::new(Rc::clone(&state));
