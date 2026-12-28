@@ -265,6 +265,9 @@ pub(super) fn project_with_identity(
     if browse {
         if result["posterHidden"] != true {
             super::posters::project_artwork(row, &mut result);
+            if let Some(poster) = super::posters::series_poster(row, visibility) {
+                result["seriesPoster"] = poster;
+            }
         } else {
             result["artwork"] = false.into();
         }
@@ -890,6 +893,7 @@ impl Catalogue {
             return false;
         }
         self.title(id).is_ok()
+            || self.series_poster(id).is_some()
             || self.pages.iter().any(|(shelf, page)| {
                 (matches!(shelf, Shelf::Children(..) | Shelf::Offered)
                     || matches!(shelf, Shelf::Music(r, p, ..) if r == p))
@@ -973,6 +977,18 @@ impl Catalogue {
             })
             .max_by_key(|(generation, _)| *generation)
             .map(|(_, row)| row)
+    }
+
+    /// The cover of a show is granted only while one of its episodes is listed.
+    pub(super) fn series_poster(&self, id: &str) -> Option<&Value> {
+        self.pages
+            .values()
+            .filter_map(|page| {
+                let mut posters = page.rows.iter().map(|row| &row["seriesPoster"]);
+                Some((page.generation, posters.find(|poster| poster["id"] == id)?))
+            })
+            .max_by_key(|(generation, _)| *generation)
+            .map(|(_, poster)| poster)
     }
 
     pub(super) fn title(&self, id: &str) -> Result<&str, Failure> {
