@@ -1646,7 +1646,10 @@ fn a_folder_says_how_much_is_inside_unless_the_content_policy_hides_titles() {
     };
     let (address, calls) = serve(vec![
         body(LOGIN),
-        page(vec![root(1, "Films", "movies"), root(2, "Clips", "homevideos")]),
+        page(vec![
+            root(1, "Films", "movies"),
+            root(2, "Clips", "homevideos"),
+        ]),
         page(vec![folder(1)]),
         page(vec![folder(2)]),
         page(vec![root(1, "Films", "movies")]),
