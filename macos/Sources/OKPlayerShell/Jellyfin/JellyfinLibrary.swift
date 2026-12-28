@@ -112,8 +112,6 @@ struct JellyfinReply: Decodable {
     var multiple: Bool?
     var versions: [JellyfinVersion]?
     var version: String?
-    /// The edition that a Direct Play reply opened.
-    var opened: String?
     var stream: String?
     var canResume: Bool?
     var page: JellyfinPage?
@@ -570,6 +568,8 @@ final class JellyfinLibrary {
     @ObservationIgnored var hasPlaylistStreams: () -> Bool = { false }
     @ObservationIgnored var visibilityChanged: (() -> Void)?
     @ObservationIgnored var viewingChanged: (() -> Void)?
+    /// The offered episode is about to open as this.
+    @ObservationIgnored var nextEpisodeOpens: ((MediaSource) -> Void)?
     /// The regular profile is ready, or there is no sign-in to wait for.
     @ObservationIgnored var signInSettled: (() -> Void)?
     /// Lets a session authorize the Jellyfin rows of its restored queue.
@@ -592,7 +592,7 @@ final class JellyfinLibrary {
         let item: String
         let version: String?
     }
-    @ObservationIgnored private var openedEdition: (source: MediaSource, edition: PlaybackEdition, title: JellyfinTitle, version: String?)?
+    @ObservationIgnored private var openedEdition: (source: MediaSource, edition: PlaybackEdition, title: JellyfinTitle)?
     @ObservationIgnored private var thumbnailSource: MediaSource?
     @ObservationIgnored private var thumbnailEpoch = 0
     @ObservationIgnored var playbackThumbnailChanged: ((MediaSource, CGImage?) -> Void)?
@@ -603,10 +603,14 @@ final class JellyfinLibrary {
         return openedEdition.edition
     }
 
-    /// The account, film and edition of what this library opened, for the subtitles chosen there.
-    func subtitleKey(for source: MediaSource?) -> String? {
-        guard let edition = playbackEdition(for: source), let preferenceProfile else { return nil }
-        return JellyfinSubtitleMemory.digest(account: preferenceProfile, item: edition.item, version: openedEdition?.version)
+    /// The film an open stream belongs to, for the subtitles chosen there. A film that came back
+    /// with the player can play before its account is known.
+    func subtitleFilm(_ listing: JellyfinSubtitleReply?) -> JellyfinSubtitleMemory.Film {
+        guard !privateSession else { return .nobody }
+        guard let listing else { return .unknown }
+        guard let item = listing.item, let edition = listing.edition else { return .nobody }
+        guard let preferenceProfile else { return user == nil || applyingVisibility ? .unknown : .nobody }
+        return .film(JellyfinSubtitleMemory.digest(account: preferenceProfile, item: item, version: edition))
     }
 
     func subtitleChoicesRemain() { problem = "The saved subtitle choices could not be removed." }
@@ -1652,7 +1656,7 @@ final class JellyfinLibrary {
             }
             let start = library.startPosition(reply, item: item, asked: asked, fromStart: fromStart, preview: preview,
                                               explicitVersion: version != nil)
-            library.arm(source, item: item, version: picked?.id ?? reply.version, opened: reply.opened)
+            library.arm(source, item: item, version: picked?.id ?? reply.version)
             ready(source, chapter ?? start)
         }
     }
@@ -2825,7 +2829,7 @@ extension JellyfinLibrary {
                 unavailable()
                 return
             }
-            arm(source, item: first, opened: reply.opened)
+            arm(source, item: first)
             ready(source, startPosition(reply, item: first, asked: asked))
         }
         return true
@@ -2884,9 +2888,8 @@ extension JellyfinLibrary {
 }
 
 extension JellyfinLibrary {
-    private func arm(_ source: MediaSource, item: JellyfinTitle, version: String? = nil, opened: String?) {
-        openedEdition = privateSession ? nil : (source, PlaybackEdition(account: account, item: item.id, version: version), item,
-                                                 opened ?? version)
+    private func arm(_ source: MediaSource, item: JellyfinTitle, version: String? = nil) {
+        openedEdition = privateSession ? nil : (source, PlaybackEdition(account: account, item: item.id, version: version), item)
         skipNextEpisode()
         episodeSource = nil
         guard viewingWritable, !privateSession else { return }
@@ -2921,6 +2924,9 @@ extension JellyfinLibrary {
     func playNextEpisode(ready: @escaping (MediaSource, Double) -> Void) {
         guard let nextEpisode, !privateSession, !busy else { return }
         selectViewing(nextEpisode)
-        play(nextEpisode, ready: ready)
+        play(nextEpisode) { [weak self] source, start in
+            self?.nextEpisodeOpens?(source)
+            ready(source, start)
+        }
     }
 }

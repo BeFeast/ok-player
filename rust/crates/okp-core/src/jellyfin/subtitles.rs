@@ -238,7 +238,12 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
         }
         json!({"srt":text})
     } else {
-        let mut reply = json!({"tracks":source.tracks});
+        // The film and the edition by names of their own, the same however it was opened.
+        let mut reply = json!({
+            "tracks": source.tracks,
+            "item": source.item.simple().to_string(),
+            "edition": super::viewing::digest(&format!("edition\0{}", source.version)),
+        });
         if let Some(chosen) = &source.chosen {
             reply["chosen"] = json!(chosen);
         }

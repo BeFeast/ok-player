@@ -48,7 +48,7 @@ final class ScenesWindow: NSPanel, NSWindowDelegate {
     }
 
     private static func selection(for player: Player) -> SceneSelection? {
-        guard case .sceneSelection(let path?, let trackId?, let generation)? = player.client?.query(.sceneSelection)
+        guard case .sceneSelection(let path?, let trackId?, let generation, _)? = player.client?.query(.sceneSelection)
         else { return nil }
         return SceneSelection(path: path, trackId: trackId, sourceGeneration: generation)
     }

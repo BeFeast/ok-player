@@ -339,7 +339,8 @@ enum QueryResult: Codable, Equatable {
     case advancedSettings(settings: AdvancedSettingsView)
     case screenshotSettings(settings: ScreenshotSettingsView)
     case subtitleSettings(settings: SubtitleSettingsView)
-    case sceneSelection(path: String?, trackId: Int64?, sourceGeneration: UInt64)
+    /// `subtitleCarried`: the subtitle that is on, or Off, was picked in an earlier row of the queue.
+    case sceneSelection(path: String?, trackId: Int64?, sourceGeneration: UInt64, subtitleCarried: Bool)
     case subtitleSearch(search: SubtitleSearchView)
     case saveVideo(state: SaveVideoView)
     case rejected(reason: RejectReason, message: String)

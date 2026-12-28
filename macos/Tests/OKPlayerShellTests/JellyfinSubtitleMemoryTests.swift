@@ -7,7 +7,14 @@ import XCTest
 @MainActor
 final class JellyfinSubtitleMemoryTests: XCTestCase {
     private var memory = JellyfinSubtitleMemory()
+    /// nil in a private session.
     private var film: String? = "film"
+    /// The account of the film is known.
+    private var account = true
+    /// The number of the opening, when one address opens twice.
+    private var turn: UInt64 = 0
+    /// The session brought the track on from the row before.
+    private var carried = false
     private var preferred: String?
     private var opened = 0
     private var snapshot = SessionSnapshot()
@@ -39,8 +46,8 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
 
     private var selected: Int64? { snapshot.tracks.first { $0.kind == .subtitle && $0.selected }?.id }
     private var now: JellyfinSubtitleMemory.Playing {
-        .init(snapshot: snapshot, selected: selected, selectedFile: selected.flatMap { files[$0] }, sidecars: sidecars,
-              listing: listing, failed: failed, delay: delay, film: film, preferred: preferred)
+        .init(snapshot: snapshot, opening: turn, selected: selected, selectedFile: selected.flatMap { files[$0] }, sidecars: sidecars,
+              listing: listing, failed: failed, carried: carried, delay: delay, film: account ? film.map { .film($0) } ?? .nobody : .unknown, preferred: preferred)
     }
 
     private func send(_ command: Command) -> Bool {
@@ -237,14 +244,70 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         choose(1)
         arrive(russian)
         XCTAssertEqual(selected, 1)
-        // A row of a playlist has no key: its track may be the one chosen in the row before.
-        film = nil
+    }
+
+    func testATrackCarriedOnFromTheRowBeforeStaysUnlessTheFilmHasAChoiceOfItsOwn() {
+        preferred = "ru,rus"
+        for name in ["film", nil] { // nil: in a private session too
+            film = name
+            carried = true
+            open(embedded: ["eng"])
+            arrive(russian)
+            XCTAssertEqual(selected, 1)
+            open()
+            arrive(russian)
+            XCTAssertNil(selected, "Off is carried on as well")
+            XCTAssertEqual(sent, [])
+            carried = false
+            open(embedded: ["eng"])
+            arrive(russian)
+            XCTAssertEqual(selected, 2, "the file's own gives way")
+        }
+        XCTAssertNil(memory.choice(for: "film"))
+        film = "own"
         open(embedded: ["eng"])
         arrive(russian)
-        XCTAssertEqual(selected, 1)
+        choose(2)
+        carried = true
+        open(embedded: ["eng"])
+        arrive(russian)
+        XCTAssertEqual(selected, 2)
+    }
+
+    func testARememberedTrackThatIsGoneLeavesItsLanguageAndThenThatOfSettings() async throws {
+        let renumbered = try await server(9, "heb")
+        preferred = "ru,rus"
+        open()
+        arrive(hebrew)
+        choose(1)
+        server = [.init(index: 7, language: "rus"), .init(index: 9, language: "heb")]
+        open(embedded: ["eng"])
+        arrive(russian)
+        XCTAssertEqual(selected, 1, "Hebrew is still to come")
+        arrive(renumbered)
+        XCTAssertEqual(selected, 3, "the same language by another number")
+        server = [.init(index: 7, language: "rus")]
+        open(embedded: ["eng"])
+        arrive(russian)
+        XCTAssertEqual(selected, 2, "removed from the server")
+        server = [.init(index: 4, language: "heb"), .init(index: 7, language: "rus")]
         open()
         arrive(russian)
-        XCTAssertEqual(selected, 1, "with nothing on, the language of Settings is still used")
+        XCTAssertNil(selected)
+        failed = [4]
+        look()
+        XCTAssertEqual(selected, 1, "it could not be loaded")
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .sidecar(index: 4, language: "heb"), "and is still the viewer's")
+        // A track in the file, when the file is another one now.
+        film = "file"
+        server = [.init(index: 7, language: "rus")]
+        open(embedded: ["eng", "heb"])
+        choose(2)
+        open(embedded: ["eng", "fra", "heb"])
+        XCTAssertEqual(selected, 3)
+        open(embedded: ["eng"])
+        arrive(russian)
+        XCTAssertEqual(selected, 2)
     }
 
     func testAForcedTrackDoesNotReplaceTheDialogueOfAnotherLanguage() async throws {
@@ -324,6 +387,137 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertNil(memory.choice(for: "private"))
     }
 
+    func testAFilmThatPlaysBeforeItsAccountIsKnownWaitsForItsOwnChoice() {
+        preferred = "ru,rus"
+        open()
+        arrive(hebrew)
+        choose(nil)
+        ask(.setSubtitleDelay(seconds: -1))
+        account = false
+        open()
+        arrive(hebrew)
+        arrive(russian)
+        XCTAssertEqual(sent, [], "neither the language of Settings nor anything else")
+        account = true
+        look()
+        XCTAssertNil(selected)
+        XCTAssertEqual(snapshot.subtitleDelay, -1)
+        // What the viewer does meanwhile is kept as soon as the account is known.
+        account = false
+        open()
+        arrive(hebrew)
+        choose(1)
+        account = true
+        look()
+        XCTAssertEqual(selected, 1)
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .sidecar(index: 4, language: "heb"))
+    }
+
+    /// The next episode opens at the address `open` gives it.
+    private func next(_ name: String, embedded: [String] = []) {
+        film = name
+        memory.follow(at: "okpjellyfin://\(opened + 1)/Film.mkv")
+        open(embedded: embedded)
+    }
+
+    func testTheNextEpisodeTakesOverTheLanguageOrOffAndNeverTheDelay() {
+        open()
+        arrive(hebrew)
+        arrive(russian)
+        choose(1)
+        ask(.setSubtitleDelay(seconds: -2))
+        preferred = "ru,rus"
+        for episode in ["two", "three"] {
+            next(episode, embedded: ["eng"])
+            arrive(russian)
+            XCTAssertEqual(selected, 1, "Hebrew is still to come")
+            arrive(hebrew)
+            XCTAssertEqual(selected, 3, episode)
+            XCTAssertEqual(snapshot.subtitleDelay, 0)
+            XCTAssertNil(memory.choice(for: episode), "it is not chosen for this one")
+        }
+        choose(nil)
+        next("four", embedded: ["eng"])
+        arrive(russian)
+        XCTAssertNil(selected)
+        // Its own choice goes first, and is what the next one takes over.
+        next("film")
+        arrive(hebrew)
+        arrive(russian)
+        XCTAssertEqual(selected, 1)
+        server = []
+        next("five", embedded: ["rus", "he-IL"])
+        XCTAssertEqual(selected, 2, "a track in the file, by another name of the language, when the server has none")
+    }
+
+    func testAnEpisodeWithoutTheLanguageGoesBackToThatOfSettingsAndAnotherFilmTakesNothingOver() {
+        server = [.init(index: 7, language: "rus")]
+        preferred = "ru,rus"
+        open(embedded: ["rus", "heb"])
+        choose(2)
+        next("two", embedded: ["eng"])
+        arrive(russian)
+        XCTAssertEqual(selected, 2, "no Hebrew here, so Russian")
+        next("three", embedded: ["heb"])
+        film = "film"
+        open(embedded: ["rus", "heb"])
+        XCTAssertEqual(selected, 2)
+        memory.follow(at: "okpjellyfin://never/Film.mkv") // the offer was not taken after all
+        film = "another"
+        open(embedded: ["eng", "heb"])
+        XCTAssertEqual(selected, 1)
+    }
+
+    func testTheNextEpisodeTakesNothingFromAPrivateSessionOrAClearedHistory() {
+        film = nil
+        open(embedded: ["eng", "heb"])
+        choose(2)
+        next("two", embedded: ["eng", "heb"])
+        XCTAssertEqual(selected, 1)
+        film = "film"
+        open(embedded: ["eng", "heb"])
+        choose(2)
+        XCTAssertTrue(memory.clear())
+        next("three", embedded: ["eng", "heb"])
+        XCTAssertEqual(selected, 1)
+    }
+
+    func testALanguageHasOneNameWhateverTheFileOrTheServerCallsIt() async throws {
+        preferred = "fr,fra"
+        server = [.init(index: 7, language: "fre")]
+        open()
+        arrive(try await server(7, "fre"))
+        XCTAssertEqual(selected, 1)
+    }
+
+    func testAFilmThatCameBackHasNoOwnerUntilTheLibrarySignsIn() {
+        let library = JellyfinLibrary(send: { _, _ in })
+        let listing = JellyfinSubtitleReply(tracks: [], item: "film", edition: "edition")
+        XCTAssertEqual(library.subtitleFilm(listing), .unknown)
+        XCTAssertEqual(library.subtitleFilm(nil), .unknown)
+    }
+
+    func testARowThatOpensAgainAtTheSameAddressBeginsAnew() {
+        preferred = "ru,rus"
+        open()
+        arrive(hebrew)
+        arrive(russian)
+        choose(nil)
+        // Repeat One: the file is loaded again, with a track of its own turned on.
+        turn = 1
+        let address = snapshot.source
+        opened -= 1
+        open(embedded: ["eng"])
+        XCTAssertEqual(snapshot.source, address)
+        XCTAssertNil(selected, "the remembered Off")
+        film = "another"
+        turn = 2
+        opened -= 1
+        open()
+        arrive(russian)
+        XCTAssertEqual(selected, 1, "nothing is left of the choice before")
+    }
+
     func testAChoiceMadeBeforeTheFilmIsKnownStays() {
         open()
         arrive(hebrew)
@@ -368,6 +562,8 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
             XCTAssertNotNil(listing.reply(for: source) { XCTFail("read after the answer") })
             XCTAssertEqual(reads[source], count)
         }
+        XCTAssertNil(listing.reply(for: "late", opening: 1) {}, "the same address, opened again")
+        await Task.yield()
         let reply = await answer(listing, "never")
         XCTAssertNotNil(reply, "nobody waits for ever")
         XCTAssertNil(reply?.tracks, "which is not the same as no tracks")

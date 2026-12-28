@@ -118,6 +118,16 @@ impl Season {
         }
     }
 
+    /// Whether a shell is told that the subtitles are those of an earlier episode.
+    fn carried(&self) -> bool {
+        match self.session.query(&Query::SceneSelection {}) {
+            QueryResult::SceneSelection {
+                subtitle_carried, ..
+            } => subtitle_carried,
+            other => panic!("not a scene selection: {other:?}"),
+        }
+    }
+
     fn pick(&self, kind: TrackKind, id: Option<i64>) {
         self.dispatch(Command::SelectTrack { kind, id });
     }
@@ -200,8 +210,10 @@ fn tracks_picked_by_hand_go_on_and_the_delay_does_not() {
     season.pick_second(Some(second));
     season.dispatch(Command::SetSubtitleDelay { seconds: 0.5 });
     season.has(all, "episode 1");
+    assert!(!season.carried(), "it was picked here");
     season.next(&two);
     season.has(all, "episode 2");
+    assert!(season.carried());
     assert_eq!(season.session.snapshot().subtitle_delay, 0.0);
 
     // Off is a choice too.
@@ -211,12 +223,14 @@ fn tracks_picked_by_hand_go_on_and_the_delay_does_not() {
     season.has((None, None, None), "episode 2, all off");
     season.next(&three);
     season.has((None, None, None), "episode 3");
+    assert!(season.carried(), "Off as well");
 
     // Episode 2 has them as its own when it is opened by itself, and a film has nothing of them.
     season.queue(&[&two]);
     season.has((None, None, None), "episode 2 again");
     season.queue(&[&season.episode("film")]);
     assert_eq!(season.selected(), own, "a film opened by itself");
+    assert!(!season.carried());
 }
 
 #[test]

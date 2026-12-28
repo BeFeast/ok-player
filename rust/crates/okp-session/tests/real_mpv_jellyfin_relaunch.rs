@@ -22,7 +22,8 @@ use std::{
 };
 const ITEM: &str = "00000000000000000000000000000003";
 
-fn answer(client: &TcpStream, media: &[u8]) -> Option<()> {
+fn answer(client: &TcpStream, media: &[u8], kind: &str) -> Option<()> {
+    let route = if kind == "Audio" { "Audio" } else { "Videos" };
     let mut input = BufReader::new(client);
     let mut request = String::new();
     input.read_line(&mut request).ok()?;
@@ -47,7 +48,7 @@ fn answer(client: &TcpStream, media: &[u8]) -> Option<()> {
     let (status, extra, body) = if request.contains("/PlaybackInfo") {
         let body = json!({"MediaSources": [edition]});
         (200, String::new(), body.to_string().into_bytes())
-    } else if request.starts_with(&format!("GET /Audio/{ITEM}/stream?")) {
+    } else if request.starts_with(&format!("GET /{route}/{ITEM}/stream?")) {
         let (first, last) = range?;
         let last = last.min(media.len() - 1);
         let extra = format!(
@@ -56,7 +57,7 @@ fn answer(client: &TcpStream, media: &[u8]) -> Option<()> {
         );
         (206, extra, media[first..=last].to_vec())
     } else if request.starts_with("GET /Items?") {
-        let body = json!({"Items": [{"Id": ITEM, "Type": "Audio", "Name": "Saved track",
+        let body = json!({"Items": [{"Id": ITEM, "Type": kind, "Name": "Saved track",
             "MediaSources": [edition]}]});
         (200, String::new(), body.to_string().into_bytes())
     } else if request.contains("/AuthenticateByName") {
@@ -77,14 +78,14 @@ fn answer(client: &TcpStream, media: &[u8]) -> Option<()> {
 }
 
 /// Serves `media` until the test process ends.
-fn serve(media: Vec<u8>) -> String {
+fn serve(media: Vec<u8>, kind: &'static str) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let media = Arc::new(media);
     std::thread::spawn(move || {
         for client in listener.incoming().map_while(Result::ok) {
             let media = Arc::clone(&media);
-            std::thread::spawn(move || answer(&client, &media));
+            std::thread::spawn(move || answer(&client, &media, kind));
         }
     });
     address
@@ -110,6 +111,13 @@ fn playlist(session: &Session) -> PlaylistState {
     playlist
 }
 
+/// The film and the edition by which a shell keeps its subtitles.
+/// None for a song.
+fn names(location: &str) -> Option<[Value; 2]> {
+    let listed = okp_core::jellyfin::subtitles(location, None)?;
+    Some([listed["item"].clone(), listed["edition"].clone()])
+}
+
 fn paused_at(snapshot: &SessionSnapshot, seconds: f64) -> bool {
     snapshot.status == Status::Paused
         && snapshot
@@ -119,6 +127,15 @@ fn paused_at(snapshot: &SessionSnapshot, seconds: f64) -> bool {
 
 #[test]
 fn a_jellyfin_row_resumes_paused_where_it_was_once_the_late_sign_in_arrives() {
+    comes_back("Audio");
+}
+
+#[test]
+fn a_film_that_comes_back_has_the_names_its_subtitles_are_kept_by() {
+    comes_back("Movie");
+}
+
+fn comes_back(kind: &'static str) {
     let _engine = engine_lock();
     let root = unique_temp_dir("okp-jellyfin-relaunch");
     let mut config = headless_config(root.path());
@@ -126,7 +143,7 @@ fn a_jellyfin_row_resumes_paused_where_it_was_once_the_late_sign_in_arrives() {
     let after = root.path().join("after.wav");
     write_tone(&remote, 120);
     write_tone(&after, 10);
-    let server = serve(std::fs::read(&remote).unwrap());
+    let server = serve(std::fs::read(&remote).unwrap(), kind);
 
     let (mut client, profile) = sign_in(&server, root.path());
     let batch = client.request(
@@ -141,6 +158,7 @@ fn a_jellyfin_row_resumes_paused_where_it_was_once_the_late_sign_in_arrives() {
             .as_bytes(),
     );
     let before = MediaSource::url(batch["playlistStreams"][0].as_str().unwrap());
+    let first;
     {
         let session = Session::new(&config).expect("libmpv starts");
         // This checks what a quit saves, not how fast the disk syncs it.
@@ -157,6 +175,7 @@ fn a_jellyfin_row_resumes_paused_where_it_was_once_the_late_sign_in_arrives() {
             "{opened:?}"
         );
         assert!(wait_for(|| paused_at(&session.snapshot(), 0.0)));
+        first = names(&before.location);
         session.dispatch(&Command::Seek {
             seconds: 77.0,
             mode: SeekMode::Absolute,
@@ -172,6 +191,11 @@ fn a_jellyfin_row_resumes_paused_where_it_was_once_the_late_sign_in_arrives() {
         });
     }
     drop(client);
+    assert_eq!(first.is_some(), kind == "Movie");
+    if let Some([item, edition]) = &first {
+        assert_eq!(item, ITEM);
+        assert!(edition.as_str().is_some_and(|edition| !edition.is_empty()));
+    }
 
     // From here on only the restored queue itself can hold playback.
     config.mpv_options.retain(|option| option.name != "pause");
@@ -197,6 +221,8 @@ fn a_jellyfin_row_resumes_paused_where_it_was_once_the_late_sign_in_arrives() {
     let restored = session.snapshot().source.unwrap();
     assert!(is_direct_play(&restored.location));
     assert_ne!(restored, before, "the old grant is not reused");
+    // What a shell keeps for this film is found again, though the address is another.
+    assert_eq!(names(&restored.location), first);
     let list = playlist(&session);
     assert_eq!(list.current_index, Some(0));
     assert_eq!(list.items[0].title, "Saved track");

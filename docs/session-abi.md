@@ -521,7 +521,9 @@ it again after `subtitles_changed`. Send advanced actions through
 - `scene_selection {}` is a separate metadata query. The result carries
   `source_generation`, `path` and `track_id` for the searchable primary
   external SRT/LRC track. The last two fields are null without a supported
-  absolute UTF-8 path. This query never reads subtitle contents. Check the
+  absolute UTF-8 path. `subtitle_carried` is true when the session gave this
+  source a subtitle, or Off, picked by hand in an earlier entry of the queue.
+  This query never reads subtitle contents. Check the
   generation and track again before applying an asynchronous result.
 - `cycle_style` steps through the curated text presets. ASS/SSA keeps its
   authored style and image subtitles retain their bitmap appearance.

@@ -38,6 +38,12 @@ fn replies() -> Vec<(u16, Vec<u8>, &'static str)> {
     ]
 }
 
+/// What an open film says of itself beside its tracks.
+fn listed(tracks: &Value) -> Value {
+    let edition = crate::jellyfin::viewing::digest(&format!("edition\0{VERSION}"));
+    json!({"tracks":tracks,"item":ID,"edition":edition})
+}
+
 fn open(address: &str) -> (Jellyfin, String, DirectStream) {
     let mut client = signed_in(address);
     let reply = request(
@@ -69,7 +75,7 @@ fn empty_track_lists_are_distinct_from_invalid_or_closed_sources() {
     let reply = request(&mut client, play);
     let uri = reply["stream"].as_str().unwrap();
     let reader = DirectStream::open(uri).unwrap();
-    assert_eq!(subtitles(uri, None).unwrap(), json!({"tracks":[]}));
+    assert_eq!(subtitles(uri, None).unwrap(), listed(&json!([])));
     assert!(subtitles(uri, Some(0)).is_none());
     drop(reader);
     assert!(subtitles(uri, None).is_none());
@@ -86,11 +92,11 @@ fn lists_only_the_selected_editions_sidecars_and_fetches_by_stream_index() {
     ]);
     let (address, calls) = serve_with_headers(responses);
     let (mut client, uri, _reader) = open(&address);
-    let expected = json!({"tracks":[
+    let expected = listed(&json!([
         {"index":0,"language":"heb"},
         {"index":1,"language":"rus","forced":true},
         {"index":7,"language":"und","hearingImpaired":true}
-    ]});
+    ]));
     assert_eq!(subtitles(&uri, None).unwrap(), expected);
     for i in [-1, 2, 3, 4, 5, 6, 9, i32::MAX] {
         assert!(subtitles(&uri, Some(i)).is_none());
@@ -272,7 +278,7 @@ fn a_late_subtitle_response_cannot_follow_a_reopened_playlist_row() {
             );
             resume.send(()).unwrap();
             assert!(fetch.join().unwrap().is_none());
-            assert_eq!(subtitles(&uri, None), Some(json!({"tracks":[]})));
+            assert_eq!(subtitles(&uri, None), Some(listed(&json!([]))));
             drop(next);
             assert!(subtitles(&uri, None).is_none());
         });

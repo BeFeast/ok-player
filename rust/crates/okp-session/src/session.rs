@@ -191,6 +191,8 @@ struct State {
     tracks: TrackState,
     /// What the viewer picked by hand goes on along the queue.
     hand_picked: HandPickedTracks,
+    /// The generation of the source that was given a subtitle, or Off, of those.
+    subtitle_carried: Option<u64>,
     /// Selected external track, latest search hits and one-step sync undo.
     cue_sync: Option<subtitles::CueSync>,
     text_direction: TextDirection,
@@ -945,6 +947,7 @@ impl Session {
                 status: StatusState::default(),
                 tracks: initial_tracks,
                 hand_picked: HandPickedTracks::default(),
+                subtitle_carried: None,
                 cue_sync: None,
                 text_direction: TextDirection::new(Arc::new(move || direction_signal.notify())),
                 dialogue: dialogue::Dialogue::default(),
@@ -1899,6 +1902,7 @@ impl Session {
                         .and_then(|_| subtitles::primary_track_id(&state.tracks, snapshot)),
                     path,
                     source_generation: state.source_generation,
+                    subtitle_carried: state.subtitle_carried == Some(state.source_generation),
                 }
             }),
             Query::SubtitleSearch { query, limit } => {
@@ -9317,7 +9321,10 @@ impl State {
                     self.explicit_audio_off = id.is_none();
                     TrackSlot::Audio
                 }
-                TrackKind::Subtitle => TrackSlot::Subtitle,
+                TrackKind::Subtitle => {
+                    self.subtitle_carried = Some(self.source_generation);
+                    TrackSlot::Subtitle
+                }
             };
             let choice = PickedTracks::only(slot, id).into();
             self.history.record_choice(choice, now);

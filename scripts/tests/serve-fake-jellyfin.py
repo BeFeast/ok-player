@@ -25,11 +25,12 @@ SHOWS = "2f7f511162bd420abe5bf5d3d76b28fb"
 SHOW = "3f7f511162bd420abe5bf5d3d76b28fb"
 SEASON = "4f7f511162bd420abe5bf5d3d76b28fb"
 EPISODE = "5f7f511162bd420abe5bf5d3d76b28fb"
+NEXT = "6f7f511162bd420abe5bf5d3d76b28fb"
 
 
 class Fixture(hover.Fixture):
     """The parent's movies, with a resume point for the playable one, and one show with one
-    episode. It plays the same file."""
+    episode, which is followed by another. They play the same file."""
 
     def rows(self, *rows):
         self.reply({"Items": list(rows), "TotalRecordCount": len(rows)})
@@ -66,6 +67,14 @@ class Fixture(hover.Fixture):
             self.reply(episode(self.server.fixture[0]))
         elif uri.path == f"/UserItems/{EPISODE}/UserData":
             self.reply(episode(self.server.fixture[0])["UserData"])
+        elif uri.path == f"/Shows/{SHOW}/Episodes":
+            self.rows(episode(self.server.fixture[0]), following(self.server.fixture[0]))
+        elif uri.path == "/Items" and params.get("ids", "").replace("-", "") == NEXT:
+            self.rows(following(self.server.fixture[0]))
+        elif uri.path == f"/Items/{NEXT}":
+            self.reply(following(self.server.fixture[0]))
+        elif uri.path == f"/UserItems/{NEXT}/UserData":
+            self.reply(following(self.server.fixture[0])["UserData"])
         elif uri.path == "/Items" and parent == SHOWS:
             found = term is None or term.lower() in "midnight line"
             self.rows(*[{"Id": SHOW, "ParentId": SHOWS, "Name": "Midnight Line", "Type": "Series"}] * found)
@@ -74,7 +83,7 @@ class Fixture(hover.Fixture):
         else:
             if uri.path.endswith("/PlaybackInfo"):
                 sleep(self.server.delay)
-            self.path = self.path.replace(EPISODE, hover.MOVIE)
+            self.path = self.path.replace(EPISODE, hover.MOVIE).replace(NEXT, hover.MOVIE)
             super().do_GET()
 
 
@@ -82,6 +91,11 @@ def episode(film):
     return dict(film, Id=EPISODE, Name="The Signal", Type="Episode", ParentId=SEASON, SeasonId=SEASON, SeriesId=SHOW,
                 SeriesName="Midnight Line", ParentIndexNumber=1, IndexNumber=2,
                 UserData=dict(film["UserData"], ItemId=EPISODE))
+
+
+def following(film):
+    return dict(episode(film), Id=NEXT, Name="The Answer", IndexNumber=3,
+                UserData={"ItemId": NEXT, "Played": False, "PlayCount": 0, "PlaybackPositionTicks": 0})
 
 
 def movie(seconds):

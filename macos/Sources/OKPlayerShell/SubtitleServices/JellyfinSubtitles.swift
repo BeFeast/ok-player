@@ -33,6 +33,9 @@ struct JellyfinSubtitleReply: Decodable, Sendable {
 
     var tracks: [JellyfinSubtitleTrack]?
     var chosen: Chosen? = nil
+    /// The film and its edition, by the same names however it was opened.
+    var item: String? = nil
+    var edition: String? = nil
     var srt: String?
 
     static func read(_ location: String, _ index: Int32) async -> Self? {
@@ -55,6 +58,7 @@ final class JellyfinSubtitleListing {
     private let read: (String) async -> JellyfinSubtitleReply?
     private let pause: Duration
     private var location: String?
+    private var opening: UInt64 = 0
     private var reply: JellyfinSubtitleReply?
     private var asked = 0
     private var asking = false
@@ -66,9 +70,9 @@ final class JellyfinSubtitleListing {
 
     /// Ask for a film that plays. nil until it is known, and `arrived` is called to ask again. A
     /// film that never answers gets a reply without a list, so that nobody waits for ever.
-    func reply(for source: String, arrived: @escaping @MainActor () -> Void) -> JellyfinSubtitleReply? {
-        if location != source {
-            location = source
+    func reply(for source: String, opening: UInt64 = 0, arrived: @escaping @MainActor () -> Void) -> JellyfinSubtitleReply? {
+        if location != source || self.opening != opening {
+            (location, self.opening) = (source, opening)
             (reply, asked, asking) = (nil, 0, false)
         }
         if let reply { return reply }
@@ -78,7 +82,7 @@ final class JellyfinSubtitleListing {
         Task { [weak self, read, pause] in
             let answer = await read(source)
             if answer == nil { try? await Task.sleep(for: pause) }
-            guard let self, location == source else { return }
+            guard let self, location == source, self.opening == opening else { return }
             (reply, asking) = (answer, false)
             arrived()
         }
