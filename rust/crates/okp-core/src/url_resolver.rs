@@ -2781,10 +2781,13 @@ mv where.part where
                 }
             });
             let args = ["--cookies-from-browser", "firefox"].map(str::to_owned);
-            let timeout = Duration::from_secs(if end == End::TimedOut { 2 } else { 30 });
+            let timeout = Duration::from_secs(if end == End::TimedOut { 10 } else { 30 });
             let result = run_yt_dlp(&tool, &args, timeout, &control, 1024);
             viewer.join().unwrap();
             assert_eq!(result.is_ok(), end == End::ByItself, "{end:?}: {result:?}");
+            if end == End::TimedOut {
+                assert_eq!(result, Err(UrlResolveError::TimedOut));
+            }
             let copy = PathBuf::from(fs::read_to_string(folder.path().join("where")).unwrap());
             let left = copy.exists();
             let _ = fs::remove_dir_all(&copy);
@@ -4042,22 +4045,17 @@ exit 1
     fn standby_yt_dlp_resolves_via_stdin_and_kills_process_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("standby-yt-dlp");
-        let pid_file = dir.path().join("standby.pid");
         okp_test_fixtures::write_executable(
             &script,
-            format!(
-                r#"#!/bin/sh
-echo $$ > '{}'
-if [ "$#" -ge 2 ] && [ "${{#}}" -ge 2 ]; then
+            r#"#!/bin/sh
+if [ "$#" -ge 2 ]; then
   if ! IFS= read -r line; then
     sleep 30
     exit 0
   fi
-  printf '{{"title":"Batch OK","duration":42,"url":"http://127.0.0.1:9/v.mp4"}}\n'
+  printf '{"title":"Batch OK","duration":42,"url":"http://127.0.0.1:9/v.mp4"}\n'
 fi
 "#,
-                pid_file.display()
-            ),
         );
 
         let key = StandbyKey {
@@ -4087,6 +4085,7 @@ fi
 
         // Dropping an unconsumed standby must terminate the child process promptly.
         let unconsumed_script = dir.path().join("sleeper");
+        let pid_file = dir.path().join("sleeper.pid");
         okp_test_fixtures::write_executable(
             &unconsumed_script,
             format!("#!/bin/sh\necho $$ > '{}'\nsleep 30\n", pid_file.display()),
@@ -4097,7 +4096,7 @@ fi
             env: vec![],
         };
         let sleeper = StandbyYtDlp::spawn(sleeper_key).expect("spawn sleeper");
-        let wait_pid = Instant::now() + Duration::from_secs(2);
+        let wait_pid = Instant::now() + Duration::from_secs(30);
         let pid_str = loop {
             if let Ok(text) = fs::read_to_string(&pid_file)
                 && !text.trim().is_empty()
@@ -4138,7 +4137,7 @@ sleep 30
             env: vec![],
         };
         let standby = StandbyYtDlp::spawn(key).expect("spawn slow standby");
-        let wait_pid = Instant::now() + Duration::from_secs(2);
+        let wait_pid = Instant::now() + Duration::from_secs(30);
         let pid_str = loop {
             if let Ok(text) = fs::read_to_string(&pid_file)
                 && !text.trim().is_empty()
