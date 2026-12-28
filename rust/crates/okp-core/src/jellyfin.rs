@@ -234,6 +234,16 @@ enum Action {
     Artworks {
         ids: Vec<String>,
     },
+    /// A picture for a video that the server has none for: the one made before,
+    /// or an address from which the shell decodes a frame.
+    Still {
+        id: String,
+    },
+    /// The frame the shell has made, a JPEG in Base64.
+    KeepStill {
+        id: String,
+        image: String,
+    },
     Details {
         id: String,
     },
@@ -1109,6 +1119,31 @@ impl Jellyfin {
                             &self.catalogue,
                             self.viewing.posters.as_ref(),
                         );
+                    }
+                    Action::Still { id } => {
+                        let row = self.catalogue.row(&id)?;
+                        if row["artwork"] == true
+                            || !matches!(self.scope, Scope::Legacy)
+                                && !self.catalogue.allows_artwork(&id)
+                        {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        let kept = posters::kept_still(self.viewing.posters.as_ref(), &id, row);
+                        return Ok(match kept {
+                            Some(image) => json!({"images":{(id):image}}),
+                            None => json!({"stream":direct::still(server, &id)?}),
+                        });
+                    }
+                    Action::KeepStill { id, image } => {
+                        // The access may have ended while the frame was decoded.
+                        let row = self.catalogue.row(&id)?;
+                        if !matches!(self.scope, Scope::Legacy)
+                            && !self.catalogue.allows_artwork(&id)
+                        {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        posters::keep_still(self.viewing.posters.as_ref(), &id, row, &image)?;
+                        return Ok(json!({"images":{(id):image}}));
                     }
                     Action::Details { id } => {
                         self.catalogue.title(&id)?;

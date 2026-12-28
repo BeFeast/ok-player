@@ -50,8 +50,10 @@ fn wav(seconds: u32) -> Vec<u8> {
     out
 }
 
+/// It has a cover: for one without, the player asks for a frame whenever it has time.
 fn film(id: &str, name: &str) -> Value {
     json!({"Id":id,"Name":name,"Type":"Movie","ProductionYear":1999,
+        "ImageTags":{"Primary":"one"},
         "RunTimeTicks":(LENGTH * TICKS) as u64,
         "UserData":{"PlaybackPositionTicks":0,"Played":false}})
 }
@@ -1163,4 +1165,37 @@ fn scroll_of(surface: &EmptySurface) -> gtk::Adjustment {
 fn scroll_to(surface: &EmptySurface, place: f64) {
     scroll_of(surface).set_value(place);
     settle_main_loop(10);
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_video_without_a_picture_gives_no_frame_while_any_video_plays() {
+    on_gtk_thread(|| {
+        let mut bare = film(FILM, "A Night at Sea");
+        bare["ImageTags"] = json!({});
+        let server = Server::start(vec![bare]);
+        let folder = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let library = LibrarySurface::new(Rc::clone(&state));
+        let player = Player::signed_out(folder.path(), state, library);
+        let asked = || {
+            let lines = server.host.lines.lock().unwrap();
+            lines.iter().any(|line| line.contains("/PlaybackInfo"))
+        };
+        // Not from Jellyfin: the library does not follow it.
+        player.state.borrow_mut().current_url = Some("https://example.com/clip.mp4".to_owned());
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+        player.poll();
+        player.sign_in(&server);
+        player.poll();
+        let model = player.library.model.borrow();
+        assert_eq!(model.still_queue, [FILM], "it waits for its frame");
+        drop(model);
+        assert!(!asked(), "the video that plays has the machine for itself");
+
+        player.state.borrow_mut().current_url = None;
+        player.poll();
+        player.until("the frame is asked for", asked);
+        player.settle();
+    });
 }
