@@ -303,13 +303,15 @@ final class JellyfinDirectoryGridTests: XCTestCase {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             } while Date() < deadline
         }
-        for width in [600, 900] {
+        for width in [600, 700, 900] {
             window.setContentSize(CGSize(width: width, height: 720))
             page.filter = "Shot"
             render()
             try XCTUnwrap(controls["directory.pick"]?.activate)()
             page.pick(clips[0], through: false, in: clips)
             render()
+            let menu = try XCTUnwrap(controls["directory.addToPlaylist"]?.frame)
+            XCTAssertLessThan(menu.width, 90, "\(width): only the symbol, the name of the folder needs the room")
             for text in ["Rehearsal", "", "Shot"] {
                 let field = try XCTUnwrap(controls["directory.filter"]?.frame, "\(width), before “\(text)”")
                 XCTAssertGreaterThan(field.width, 100)

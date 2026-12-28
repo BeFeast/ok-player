@@ -257,7 +257,8 @@ struct JellyfinDirectoryView: View {
                     }
                 }
             } label: {
-                if width < 665 { Image(systemName: "text.badge.plus") }
+                // Beside the filter the words would leave no room for the name of the folder.
+                if width < (page.filtersPicking ? 980 : 665) { Image(systemName: "text.badge.plus") }
                 else { Label("Add to Playlist", systemImage: "text.badge.plus") }
             }
             .menuStyle(.button).buttonStyle(.borderedProminent).fixedSize()
