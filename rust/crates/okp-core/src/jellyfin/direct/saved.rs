@@ -9,6 +9,8 @@ use std::collections::HashSet;
 
 const PAGE: usize = 64;
 const MAX_ENTRIES: usize = 10_000;
+/// The longest queue made of a folder: the title that was chosen waits for the answer.
+const MAX_FOLDER: usize = 500;
 /// The label of a saved row without a title. Access to it may have been
 /// withdrawn, so it says nothing about what the row was.
 const UNTITLED: &str = "Jellyfin title";
@@ -473,6 +475,61 @@ impl Playlists {
         }
         let reply = json!({"playlistBatch":batch.id,"playlistStreams":batch.streams});
         self.staged = Some(batch);
+        Ok(reply)
+    }
+
+    /// The queue of the folder that `opened` (profile, item, edition) was chosen in. A video
+    /// that cannot be played as it is stays out of it.
+    pub(in crate::jellyfin) fn prepare_folder(
+        &mut self,
+        server: &Arc<Server>,
+        account: &str,
+        profile: &str,
+        videos: &[Uuid],
+        opened: (String, Uuid, String),
+    ) -> Result<Value, Failure> {
+        let (_, chosen, chosen_edition) = opened;
+        if !(2..=MAX_FOLDER).contains(&videos.len()) || !videos.contains(&chosen) {
+            return Err(Failure::InvalidRequest);
+        }
+        let rows = visible_rows(server, videos)?;
+        let mut seen = HashSet::new();
+        let mut index = None;
+        let mut sources = Vec::new();
+        for item in videos.iter().copied().filter(|item| seen.insert(*item)) {
+            let row = rows.get(&item);
+            let plays = |edition: &str| matches!(resolve(row, edition), Ok(Some(m)) if !m.music);
+            let edition = if item == chosen {
+                Some(chosen_edition.as_str()).filter(|edition| plays(edition))
+            } else {
+                row.and_then(|row| versions(row).ok())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(file_source_id)
+                    .find(|edition| plays(edition))
+            };
+            let Some(edition) = edition else { continue };
+            if item == chosen {
+                index = Some(sources.len());
+            }
+            sources.push(PlaylistSource::Jellyfin {
+                profile: profile.to_owned(),
+                item,
+                edition: edition.to_owned(),
+            });
+        }
+        let index = index
+            .filter(|_| sources.len() > 1)
+            .ok_or(Failure::NoDirectPlay)?;
+        let mut reply = self.prepare(server, account, profile, sources)?;
+        // It may have gone between the two answers.
+        if reply["playlistStreams"][index]
+            .as_str()
+            .is_none_or(is_unavailable_playlist_stream)
+        {
+            return Err(Failure::NotListed);
+        }
+        reply["playlistIndex"] = index.into();
         Ok(reply)
     }
 
