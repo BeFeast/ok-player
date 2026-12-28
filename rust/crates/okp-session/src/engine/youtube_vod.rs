@@ -439,20 +439,31 @@ fn respond_cdn_physics(
     Ok(())
 }
 
+/// Two looks further apart than this were kept apart by the machine and not by the player.
+const LOOKS_APART: Duration = Duration::from_millis(100);
+
 /// Wait for playback at `target`, asked for at `since`. Returns when it began, and for how long
 /// the clock was seen to stand still after that.
 fn await_motion(engine: &MpvEngine, target: f64, since: Instant) -> (u128, u128) {
     let mut first_ms = None;
     let mut prev = target;
-    let mut still_since = None;
-    let mut max_gap = 0u128;
+    let mut looked = since;
+    let mut away = Duration::ZERO;
+    let mut still = Duration::ZERO;
+    let mut max_gap = Duration::ZERO;
     loop {
+        // Read before the position, which is then never older than the clock says.
+        let now = Instant::now();
+        let apart = now - looked;
+        looked = now;
+        if apart > LOOKS_APART {
+            away += apart;
+        }
         let obs = engine.observe();
-        let elapsed = since.elapsed().as_millis();
+        let elapsed = (now - since).as_millis();
         assert!(elapsed < 10_000, "timeout awaiting motion near {target}");
-        // This thread can come back late and find the player further on, but never further than
-        // it can have played.
-        let furthest = target + 2.0 + since.elapsed().as_secs_f64();
+        // Only while nobody looked can the player have gone further than the look finds it.
+        let furthest = target + 2.0 + away.as_secs_f64();
         let position = obs
             .playback
             .time_pos
@@ -460,13 +471,13 @@ fn await_motion(engine: &MpvEngine, target: f64, since: Instant) -> (u128, u128)
         if let Some(first) = first_ms {
             if let Some(t) = position.filter(|t| *t > prev) {
                 prev = t;
-                still_since = None;
-            } else {
-                // Only what is seen counts: between two looks the player may have gone on.
-                max_gap = max_gap.max(elapsed - *still_since.get_or_insert(elapsed));
+                still = Duration::ZERO;
+            } else if apart <= LOOKS_APART {
+                still += apart;
+                max_gap = max_gap.max(still);
             }
             if position.is_some_and(|t| t >= target + 0.45) && !obs.buffering {
-                return (first, max_gap);
+                return (first, max_gap.as_millis());
             }
         } else if let Some(t) = position.filter(|t| *t >= target + 0.04 && !obs.buffering) {
             first_ms = Some(elapsed);
