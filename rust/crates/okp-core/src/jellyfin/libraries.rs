@@ -350,7 +350,6 @@ fn folder_counts(
     };
     let known: HashMap<Uuid, &Value> = inside
         .iter()
-        .chain(rows)
         .filter_map(|row| Some((id(row)?, row)))
         .collect();
     let mut counts = HashMap::new();
@@ -359,19 +358,23 @@ fn folder_counts(
         let mut top = None;
         for _ in 0..MAX_DEPTH {
             if !visibility.eligible(row) {
-                top = None;
                 break;
             }
             let above = row["ParentId"]
                 .as_str()
                 .and_then(|raw| Uuid::parse_str(raw).ok());
-            let Some((above, next)) = above.and_then(|key| Some((key, *known.get(&key)?))) else {
+            // Stop at the listed folder: the storage directory of the library is in the
+            // reply as well, above it.
+            top = above.filter(|key| told.contains_key(key));
+            if top.is_some() {
+                break;
+            }
+            let Some(next) = above.and_then(|key| known.get(&key)) else {
                 break;
             };
-            top = Some(above);
             row = next;
         }
-        if let Some(top) = top.filter(|top| told.contains_key(top)) {
+        if let Some(top) = top {
             *counts.entry(top).or_insert(0) += 1;
         }
     }
