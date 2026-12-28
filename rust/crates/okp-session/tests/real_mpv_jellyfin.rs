@@ -281,6 +281,21 @@ fn exercise_playback(preselect: bool) {
                 session.snapshot().tracks
             );
         }
+        // It is one of the server's, whatever its temporary file is called.
+        let QueryResult::Tracks { tracks } = session.query(&Query::Tracks {}) else {
+            panic!("no tracks");
+        };
+        assert_eq!(tracks.subtitles[1].label, "English · Jellyfin");
+        assert!(tracks.subtitles[1].selected);
+        let information = session.query(&Query::MediaInformation {
+            app_build: "test".to_owned(),
+            platform: "test".to_owned(),
+        });
+        let told = format!("{information:?}");
+        assert!(
+            told.contains("Jellyfin") && !told.contains(".srt"),
+            "{told}"
+        );
     }
     let QueryResult::SeekDetails { view } = session.query(&Query::SeekDetails {}) else {
         panic!("expected seek details")

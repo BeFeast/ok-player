@@ -253,10 +253,12 @@ pub(super) fn resolve(
                 // The film is worth more than its subtitle.
                 _ => continue,
             };
-            let mut file = tempfile::Builder::new()
-                .suffix(".srt")
-                .tempfile()
-                .map_err(|_| Failure::Unavailable)?;
+            let language = subtitles::tracks(&source["MediaStreams"])
+                .into_iter()
+                .find(|track| track.index == index)
+                .map(|track| track.language)
+                .ok_or(Failure::InvalidRequest)?;
+            let mut file = subtitles::page_file(&language).map_err(|_| Failure::Unavailable)?;
             file.write_all(&bytes).map_err(|_| Failure::Unavailable)?;
             let path = file.path().to_str().ok_or(Failure::Unavailable)?.to_owned();
             initial.options.push(("sub-file", path.clone()));
@@ -266,11 +268,6 @@ pub(super) fn resolve(
             ));
             initial.file = Some(file);
             initial.subtitle = Some(index);
-            let language = subtitles::tracks(&source["MediaStreams"])
-                .into_iter()
-                .find(|track| track.index == index)
-                .map(|track| track.language)
-                .ok_or(Failure::InvalidRequest)?;
             initial.chosen = Some(subtitles::Chosen::File {
                 path,
                 index,

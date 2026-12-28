@@ -199,6 +199,28 @@ pub(super) fn open_audio(
         })
 }
 
+const PAGE_FILE: &str = ".okp-jellyfin-";
+
+/// A subtitle chosen on the page of a film opens with the film, and libmpv names it after its
+/// file. So the name of that file says whose it is.
+pub(super) fn page_file(language: &str) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(PAGE_FILE)
+        .suffix(&format!(".{language}.srt"))
+        .tempfile()
+}
+
+/// The language of such a file; None for any other.
+#[must_use]
+pub fn page_subtitle_language(path: &str) -> Option<&str> {
+    let name = std::path::Path::new(path).file_name()?.to_str()?;
+    let (_, language) = name
+        .strip_prefix(PAGE_FILE)?
+        .strip_suffix(".srt")?
+        .rsplit_once('.')?;
+    Some(language)
+}
+
 /// None lists tracks without I/O. Only a viewer-selected Jellyfin stream index
 /// makes a request. A late response cannot outlive its reader or sign-in.
 pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {

@@ -450,8 +450,24 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             try await wait("the next one opens with its tracks") { client.store.snapshot.source != before && subtitles.count == 3 }
             try await Task.sleep(nanoseconds: 500_000_000)
             let shown = subtitles.first(where: \.selected)?.label
-            if choice == -1 { XCTAssertEqual(shown, "Off") } else { XCTAssertFalse(shown == "Off" || shown?.contains("Русский") == true, shown ?? "-") }
+            XCTAssertEqual(shown, choice == -1 ? "Off" : "עברית · Jellyfin")
         }
+        // The one from the page has the name of the server's tracks wherever it is seen.
+        let names: Set = ["Off", "עברית · Jellyfin", "Русский · Jellyfin"]
+        XCTAssertEqual(Set(subtitles.map(\.label)), names)
+        app.tracks.query = { [client] in if case .tracks(let view)? = client!.query(.tracks) { return view }; return nil }
+        let menu = app.tracks.menuItems(.subtitle).map(\.title)
+        XCTAssertTrue(names.isSubset(of: menu), "\(menu)")
+        XCTAssertFalse(menu.contains { $0.contains(".srt") }, "\(menu)")
+        guard case .subtitleSettings(let settings)? = client.query(.subtitleSettings) else { return XCTFail("no settings") }
+        XCTAssertEqual(Set(settings.primaryTracks.map(\.label)), names)
+        let source = try XCTUnwrap(store.snapshot.source)
+        let services = SubtitleServicesModel(source: source, duration: 120, page: .search, current: { source.location }, privacy: { false },
+                                             attach: { _ in false }, playbackFiles: app.jellyfinSubtitleFiles, playbackStore: store,
+                                             send: { _ in .init() })
+        await services.loadServerTracks()
+        XCTAssertEqual(services.serverTrackStatus.inMenu.map(\.label), ["עברית", "Русский"])
+        XCTAssertEqual(services.serverTrackStatus.onServer, [])
         XCTAssertEqual(early, 0, "a film that opens is not asked")
     }
 

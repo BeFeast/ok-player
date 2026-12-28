@@ -179,6 +179,9 @@ fn the_choice_on_the_page_reaches_its_own_film_also_as_the_next_one() {
                     assert_eq!(chosen["file"]["index"], 0);
                     assert_eq!(chosen["file"]["language"], "rus");
                     let path = chosen["file"]["path"].as_str().unwrap();
+                    use crate::jellyfin::page_subtitle_language;
+                    assert_eq!(page_subtitle_language(path), Some("rus"));
+                    assert_eq!(page_subtitle_language("/films/Film.rus.srt"), None);
                     assert_eq!(std::fs::read(path).unwrap(), SRT.as_bytes());
                     assert_eq!(listed["tracks"], json!([]), "the player has it already");
                 }

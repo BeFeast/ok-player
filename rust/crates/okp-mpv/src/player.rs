@@ -614,6 +614,22 @@ impl RawReader {
         }))
     }
 
+    /// The title and the language of a track. A subtitle chosen on the page of a Jellyfin film is
+    /// one of the server's, though libmpv knows only its temporary file.
+    fn track_names(&self, prefix: &str) -> Result<[Option<String>; 2], MpvError> {
+        let file = self.get_string(&format!("{prefix}/external-filename"))?;
+        if let Some(language) = file
+            .as_deref()
+            .and_then(okp_core::jellyfin::page_subtitle_language)
+        {
+            return Ok([Some("Jellyfin".to_owned()), Some(language.to_owned())]);
+        }
+        Ok([
+            self.get_string(&format!("{prefix}/title"))?,
+            self.get_string(&format!("{prefix}/lang"))?,
+        ])
+    }
+
     pub(crate) fn tracks(&self) -> Result<Vec<Track>, MpvError> {
         let count = self.get_i64("track-list/count")?.unwrap_or(0).max(0);
         let mut tracks = Vec::new();
@@ -629,6 +645,7 @@ impl RawReader {
                 _ => continue,
             };
 
+            let [title, lang] = self.track_names(&prefix)?;
             tracks.push(Track {
                 id: self.get_i64(&format!("{prefix}/id"))?.unwrap_or(0),
                 kind,
@@ -642,8 +659,8 @@ impl RawReader {
                 default: self
                     .get_flag(&format!("{prefix}/default"))?
                     .unwrap_or(false),
-                title: self.get_string(&format!("{prefix}/title"))?,
-                lang: self.get_string(&format!("{prefix}/lang"))?,
+                title,
+                lang,
                 codec: self.get_string(&format!("{prefix}/codec"))?,
                 audio_channels: self.get_string(&format!("{prefix}/audio-channels"))?,
             });
@@ -1067,13 +1084,12 @@ impl RawReader {
             };
 
             let id = self.get_i64(&format!("{prefix}/id"))?.unwrap_or(0);
-            let title = self
-                .get_string(&format!("{prefix}/title"))?
-                .or(self.get_string(&format!("{prefix}/lang"))?)
+            let [title, language] = self.track_names(&prefix)?;
+            let title = title
+                .or_else(|| language.clone())
                 .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| format!("Track {id}"));
             let codec = self.get_string(&format!("{prefix}/codec"))?;
-            let language = self.get_string(&format!("{prefix}/lang"))?;
             let external = self
                 .get_flag(&format!("{prefix}/external"))?
                 .unwrap_or(false);
