@@ -504,7 +504,11 @@ fn videos_are_added_after_the_rows_a_copy_already_has() {
         }
     );
     assert!(library.append_snapshot(link, &[video(3)]).is_err());
-    assert!(library.append_snapshot(Uuid::new_v4(), &[video(3)]).is_err());
+    assert!(
+        library
+            .append_snapshot(Uuid::new_v4(), &[video(3)])
+            .is_err()
+    );
     assert!(library.append_snapshot(copy, &[]).is_err());
     assert_eq!(library.list().unwrap(), saved);
 

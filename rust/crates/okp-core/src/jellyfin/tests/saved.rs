@@ -1063,7 +1063,10 @@ fn picked_videos_keep_their_order_and_leave_out_what_has_no_single_file() {
     };
     assert_eq!(
         reply["playlistEntries"],
-        json!([entry("Third", id(13), "three"), entry("First", id(11), "one")]),
+        json!([
+            entry("Third", id(13), "three"),
+            entry("First", id(11), "one")
+        ]),
         "{reply}"
     );
     assert!(request(&mut client, ask(vec![]))["error"].is_string());
