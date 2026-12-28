@@ -337,3 +337,52 @@ fn the_scene_switch_holds_for_the_workers_of_a_later_sign_in() {
     drop(client);
     calls.join().unwrap();
 }
+
+#[test]
+fn a_video_without_a_picture_gives_its_bytes_once_and_keeps_the_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = || body(&json!({"Items":[movie()],"TotalRecordCount":1}).to_string());
+    let range = "Content-Range: bytes 0-0/4\r\n";
+    let whole = "Content-Range: bytes 0-3/4\r\n";
+    let plain = |(status, body): (u16, Vec<u8>)| (status, body, "");
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        plain(bare()),
+        (200, original(&["edit"]), ""),
+        (206, b"f".to_vec(), range),
+        (206, b"film".to_vec(), whole),
+        plain(movies("a cover")),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, config(&dir, false));
+    let still = json!({"action":"still","id":ID});
+    let error = request(&mut client, still.clone());
+    assert!(error["error"].is_string(), "nothing lists it yet");
+    assert_eq!(browse(&mut client)["artwork"], false);
+
+    let reply = request(&mut client, still.clone());
+    let stream = reply["stream"].as_str().expect("an address").to_owned();
+    assert!(!stream.contains(ID), "it names nothing of the server");
+    let mut bytes = DirectStream::open(&stream).expect("it opens");
+    assert_eq!(bytes.read_chunk(9).unwrap(), b"film");
+    assert!(DirectStream::open(&stream).is_none(), "but only once");
+
+    let keep = |image: &str| json!({"action":"keepstill","id":ID,"image":image});
+    let error = request(&mut client, keep(&STANDARD.encode(b"no picture")));
+    assert!(error["error"].is_string());
+    let frame = STANDARD.encode(poster(10).1);
+    assert_eq!(
+        request(&mut client, keep(&frame))["images"][ID],
+        frame.as_str()
+    );
+    // From the cache: the server is not asked again.
+    assert_eq!(
+        request(&mut client, still.clone())["images"][ID],
+        frame.as_str()
+    );
+    browse(&mut client);
+    let error = request(&mut client, still);
+    assert!(error["error"].is_string(), "the server has a cover now");
+    calls.join().unwrap();
+}

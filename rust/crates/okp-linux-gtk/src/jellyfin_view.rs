@@ -1885,6 +1885,16 @@ impl LibrarySurface {
         })
     }
 
+    /// One engine poll: whether a video from anywhere plays or opens. No frames are made then.
+    pub(crate) fn stills_give_way(&self, to_video: bool) {
+        let waited = self
+            .stills_wait
+            .swap(to_video, std::sync::atomic::Ordering::AcqRel);
+        if waited && !to_video {
+            self.make_next_still();
+        }
+    }
+
     /// One engine poll: the media open now, where its playhead is, and whether the session
     /// is private. Takes no borrow of the player state.
     pub(crate) fn follow_playback(
@@ -1906,16 +1916,6 @@ impl LibrarySurface {
             self.follow_restored(open, playhead);
         }
         self.viewing.follow(open, playhead, private);
-        let plays = open.is_some()
-            && playhead.is_none_or(|at| at.playing)
-            && self.state.borrow().lanes.active() == MediaLane::Video;
-        if self
-            .stills_wait
-            .swap(plays, std::sync::atomic::Ordering::AcqRel)
-            && !plays
-        {
-            self.make_next_still();
-        }
         if self.shelves_private.replace(private) != private {
             self.shelves_changed();
             if !private {

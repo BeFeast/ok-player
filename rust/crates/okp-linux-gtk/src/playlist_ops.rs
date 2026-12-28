@@ -2690,7 +2690,12 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
                 }
                 _ => None,
             };
-            (library, open, playhead, state.private_session)
+            let video = matches!(
+                status,
+                okp_core::player::PlaybackStatus::Opening
+                    | okp_core::player::PlaybackStatus::Playing
+            ) && state.lanes.active() == okp_core::media_lanes::MediaLane::Video;
+            (library, open, playhead, state.private_session, video)
         });
         let report = EngineReport {
             status,
@@ -2704,7 +2709,8 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
         (report, jellyfin)
     };
     let _ = state.borrow_mut().history.refresh(report);
-    if let Some((library, open, playhead, private)) = jellyfin {
+    if let Some((library, open, playhead, private, video)) = jellyfin {
+        library.stills_give_way(video);
         library.follow_playback(open.as_deref(), playhead, private);
     }
 }
