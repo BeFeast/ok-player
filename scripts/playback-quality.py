@@ -16,8 +16,9 @@
       in every 20 ms, without silence, clipping, or a jump in phase (lost or repeated samples),
       and the capture must last the whole S seconds.
       Blind spot: a pure tone looks the same after whole periods are cut out or repeated. At
-      1 kHz these are multiples of 48 samples (1 ms), and near misses of up to 2 samples. Lost
-      sound that the server fills with silence is seen at any length.
+      1 kHz these are multiples of 48 samples (1 ms), and near misses of up to 2 samples. A
+      silence-filled dropout is flagged from 8 consecutive zero samples on either channel,
+      including across 20 ms block boundaries.
 
 Prints one "name=value" line per measurement and one "video: ..." or "audio: ..." line per
 defect. Exit 0: no defect. Exit 1: defects. Exit 2: usage.
@@ -38,6 +39,7 @@ LEVEL_TOLERANCE_DB = 1.0
 SILENCE_BELOW_LEVEL_DB = 20.0
 MIN_PURITY = 0.98
 MAX_PHASE_STEP = 0.3  # radians; 2.3 samples at 1 kHz
+MIN_ZERO_RUN = 8  # A normal zero crossing of the 1 kHz gate tone is at most 2 samples.
 
 
 def read_log(path):
@@ -104,6 +106,17 @@ def spans(blocks):
     return text + (f" and {len(runs) - 5} more" if len(runs) > 5 else "")
 
 
+def longest_zero_run(samples):
+    longest = run = 0
+    for sample in samples:
+        if sample == 0:
+            run += 1
+            longest = max(longest, run)
+        else:
+            run = 0
+    return longest
+
+
 def judge_channel(name, samples, args):
     cosine = [math.cos(2 * math.pi * args.tone * n / RATE) for n in range(BLOCK)]
     sine = [math.sin(2 * math.pi * args.tone * n / RATE) for n in range(BLOCK)]
@@ -140,6 +153,9 @@ def judge_channel(name, samples, args):
     defects = []
     if silent:
         defects.append(f"{name} channel silent at {spans(silent)}")
+    zero_run = longest_zero_run(samples)
+    if zero_run >= MIN_ZERO_RUN:
+        defects.append(f"{name} channel zero-sample dropout (longest run: {zero_run} samples)")
     if impure:
         defects.append(f"{name} channel is not a clean {args.tone:g} Hz tone at {spans(impure)}")
     if jumps:

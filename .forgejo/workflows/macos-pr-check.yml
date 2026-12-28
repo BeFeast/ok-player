@@ -96,6 +96,19 @@ jobs:
         if: steps.scope.outputs.relevant != 'true'
         run: echo "No macOS-relevant change; passing without a Mac build."
 
+      # Before the Mac build, so that a publisher that cannot work fails in seconds. The boto3
+      # of Ubuntu does not know IfNoneMatch, which keeps a published build from being replaced.
+      - name: Prepare and check the Beta publisher
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.beta_source != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gnupg gpgv python3-venv
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/r2-publisher"
+          "$RUNNER_TEMP/r2-publisher/bin/python" -m pip install --quiet --disable-pip-version-check boto3==1.45.0
+          "$RUNNER_TEMP/r2-publisher/bin/python" scripts/check-r2-publisher.py
+
       - name: Build, test and smoke on a GitHub-hosted Mac
         if: steps.scope.outputs.relevant == 'true'
         env:
@@ -124,9 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           test -s mac-ci-artifact/ok-player-macos-arm64.zip
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gnupg gpgv python3-boto3
-          /usr/bin/python3 scripts/publish-macos-beta.py --artifact mac-ci-artifact --source "$HEAD_SHA"
+          "$RUNNER_TEMP/r2-publisher/bin/python" scripts/publish-macos-beta.py --artifact mac-ci-artifact --source "$HEAD_SHA"
 
       - name: Publish the Mac build
         if: always() && steps.scope.outputs.relevant == 'true'
