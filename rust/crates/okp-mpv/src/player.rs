@@ -7291,7 +7291,7 @@ mod tests {
         mpv.set_subtitle_scale_async(1.35)
             .expect("async subtitle scale update should queue");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + LOAD_LIMIT;
         while (mpv.observed_subtitle_scale() - 1.35).abs() >= 0.005
             && std::time::Instant::now() < deadline
         {
@@ -7322,7 +7322,7 @@ mod tests {
         mpv.set_subtitle_position_async(65.0)
             .expect("async integer subtitle position update should queue");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + LOAD_LIMIT;
         while mpv
             .subtitle_position()
             .ok()
@@ -7352,7 +7352,7 @@ mod tests {
             mpv.set_subtitle_position_async(82.5)
                 .expect("async subtitle position update should queue");
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = Instant::now() + LOAD_LIMIT;
             while mpv
                 .subtitle_position()
                 .ok()
@@ -7371,7 +7371,7 @@ mod tests {
 
         mpv.set_subtitle_position_async(125.0)
             .expect("async clamped subtitle position update should queue");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + LOAD_LIMIT;
         while mpv
             .subtitle_position()
             .ok()
