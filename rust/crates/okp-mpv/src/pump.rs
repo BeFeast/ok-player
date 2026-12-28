@@ -192,6 +192,8 @@ struct PumpShared {
     /// allocates entry ids in increasing order, so the next queued load gets at
     /// least `entry_floor + 1` (#769, #1162).
     entry_floor: AtomicI64,
+    /// Subtitle files that libmpv was asked for in the background, by the request.
+    subtitles_asked: Mutex<Vec<(u64, PathBuf)>>,
     /// A-B loop writes this client has finished. See [`EventPump::note_ab_loop_write`].
     ab_loop_writes: AtomicU64,
     /// Opt-in open trace only: when picture and sound start moving after the
@@ -260,6 +262,7 @@ impl EventPump {
             auto_load_external_subtitles,
             software_rotation,
             entry_floor: AtomicI64::new(0),
+            subtitles_asked: Mutex::new(Vec::new()),
             ab_loop_writes: AtomicU64::new(0),
             onset: Mutex::new(OnsetTrace::default()),
         });
@@ -411,6 +414,11 @@ impl EventPump {
         }
         let snapshot = lock(&self.shared.snapshot);
         snapshot.media_info_entry.zip(snapshot.media_info.clone())
+    }
+
+    /// `path` is being added by the command `request_id`.
+    pub(crate) fn note_subtitle(&self, request_id: u64, path: PathBuf) {
+        lock(&self.shared.subtitles_asked).push((request_id, path));
     }
 
     /// Record a playlist entry id libmpv reported for this engine.
@@ -887,6 +895,16 @@ fn drain_events(
                 }
             }
             ffi::MPV_EVENT_COMMAND_REPLY if event.reply_userdata != 0 => {
+                let asked = {
+                    let mut asked = lock(&shared.subtitles_asked);
+                    asked
+                        .iter()
+                        .position(|(id, _)| *id == event.reply_userdata)
+                        .map(|place| asked.swap_remove(place).1)
+                };
+                if let Some(path) = asked.filter(|_| event.error >= 0) {
+                    crate::subtitle_charset::loaded(&shared.reader, &path);
+                }
                 if event.error >= 0
                     && let Some(frame) = unsafe { extract_raw_screenshot(event) }
                 {

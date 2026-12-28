@@ -2359,16 +2359,16 @@ impl Mpv {
     }
 
     pub fn add_subtitle_file(&self, path: &Path) -> Result<(), MpvError> {
-        let command = CString::new("sub-add")?;
-        let path = path_to_cstring(path)?;
-        let args = [
-            command.as_ptr(),
-            path.as_ptr(),
-            c"cached".as_ptr(),
-            ptr::null(),
-        ];
+        check(crate::subtitle_charset::add(&self.reader(), path)?)
+    }
 
-        check(unsafe { ffi::mpv_command(self.handle.as_ptr(), args.as_ptr()) })
+    /// Like [`Self::add_subtitle_file`], without waiting for the file: the reply to `request_id`
+    /// tells how it went.
+    pub fn add_subtitle_file_async(&self, path: &str, request_id: u64) -> Result<(), MpvError> {
+        if let Some(pump) = &self.pump {
+            pump.note_subtitle(request_id, PathBuf::from(path));
+        }
+        self.command_async_with_userdata(&["sub-add", path, "cached"], request_id)
     }
 
     /// Change the hardware decoder of a running engine.
@@ -5532,6 +5532,71 @@ mod tests {
         assert_eq!(style(&mpv), "");
         mpv.follow_subtitle_text_direction(true).unwrap();
         assert_eq!(style(&mpv), "Encoding=-1");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_utf_16_file_keeps_the_first_letter_of_every_line() {
+        if !enter_real_mpv_case(
+            "utf-16-subtitles",
+            "player::tests::a_utf_16_file_keeps_the_first_letter_of_every_line",
+        ) {
+            return;
+        }
+        let dir = unique_temp_dir("okp-mpv-utf-16");
+        let song = dir.path().join("Film.wav");
+        write_silent_wav(&song);
+        let text = "Вы не видели?\nОна здесь.\nראית? 🙂";
+        let cue = format!("1\n00:00:00,000 --> 00:00:04,000\n{text}\n");
+        let write = |name: &str, mark: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+            let path = dir.path().join(name);
+            let units = cue.encode_utf16().flat_map(unit);
+            fs::write(&path, mark.into_iter().chain(units).collect::<Vec<_>>()).unwrap();
+            path
+        };
+        // One comes with the film, and the others are added by hand.
+        write("Film.srt", [0xff, 0xfe], u16::to_le_bytes);
+        let big = write("big.srt", [0xfe, 0xff], u16::to_be_bytes);
+        let plain = dir.path().join("plain.srt");
+        fs::write(&plain, &cue).unwrap();
+        let mut mpv = test_mpv();
+        // As in the app: the files beside a film are then found and added by okp-mpv.
+        mpv.start_event_pump_without_audio_devices();
+        let shown = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let shown = mpv.reader().get_string("sub-text").ok().flatten();
+                if shown.as_deref().is_some_and(|shown| !shown.is_empty())
+                    || Instant::now() > deadline
+                {
+                    return shown.unwrap_or_default();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        mpv.load_file(&song).unwrap();
+        assert_eq!(shown(), text, "beside the film");
+        for path in [&big, &plain] {
+            mpv.select_subtitle(None).unwrap();
+            mpv.add_subtitle_file(path).unwrap();
+            assert_eq!(shown(), text, "{path:?}");
+        }
+        // The way of the app: libmpv answers when it has the file, and the first look is spoiled.
+        let again = write("again.srt", [0xff, 0xfe], u16::to_le_bytes);
+        mpv.select_subtitle(None).unwrap();
+        mpv.add_subtitle_file_async(again.to_str().unwrap(), 41)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shown() != text && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(shown(), text, "in the background");
+        let usual = mpv.reader().get_string("options/sub-codepage").unwrap();
+        assert_eq!(
+            usual.as_deref(),
+            Some("auto"),
+            "the next file is looked at as before"
+        );
     }
 
     #[test]

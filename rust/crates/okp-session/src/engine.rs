@@ -1337,9 +1337,7 @@ impl Engine for MpvEngine {
             // `cached` selects an existing same-path external track instead of
             // duplicating an auto-loaded subtitle. New files are loaded and
             // selected; an unreadable file fails through the command's reply.
-            Command::AddSubtitle { path } => {
-                engine.command_async_with_userdata(&["sub-add", path, "cached"], request_id)
-            }
+            Command::AddSubtitle { path } => engine.add_subtitle_file_async(path, request_id),
             Command::SetSubtitleScale { scale } => engine.set_subtitle_scale(*scale),
             // The session resolves a size nudge into a `set_subtitle_scale` first.
             Command::NudgeSubtitleScale { .. } => {
