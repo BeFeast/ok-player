@@ -25,12 +25,19 @@ const EPISODE_COVER_WIDTH: i32 = 208;
 const EPISODE_COVER_HEIGHT: i32 = 117;
 const HOME_MOVIE_LIMIT: usize = 10;
 const MUSIC_ALBUM_PAGE_LIMIT: usize = 200;
+/// The longest queue made of a folder of videos.
+const FOLDER_QUEUE: usize = 500;
+/// A folder reads its next pages by itself up to this row, so that its queue is whole.
+const FOLDER_READ_AHEAD: u64 = FOLDER_QUEUE as u64;
 
 fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
     let kind = entry["kind"]
         .as_str()
         .or_else(|| entry["video"]["kind"].as_str())
         .unwrap_or("");
+    if entry["cover"].is_string() {
+        return (COVER_WIDTH, COVER_HEIGHT, "okp-video-x-generic-symbolic");
+    }
     if matches!(kind, "MusicAlbum" | "MusicArtist" | "Audio") || entry["artists"].is_array() {
         (
             ALBUM_COVER_SIZE,
@@ -65,7 +72,8 @@ pub(crate) struct HomeMovieItem {
     pub(crate) duration: Option<f64>,
     /// Where the film stopped; none when there is nothing to continue.
     pub(crate) position: Option<f64>,
-    pub(crate) artwork: bool,
+    /// The item whose picture stands for it: an episode shows the cover of its series.
+    pub(crate) cover: Option<String>,
     /// The server holds a backdrop for it: a still composed for a wide crop.
     pub(crate) backdrop: bool,
 }
@@ -155,7 +163,14 @@ pub(crate) fn arrange_entries(entries: &[Value], filter: &str, sort: LibrarySort
 }
 
 fn entry_matches(entry: &Value, needle: &str) -> bool {
-    if entry_title(entry).to_lowercase().contains(needle) {
+    // An episode under the name of its show is still found by its own.
+    if [
+        entry_title(entry),
+        entry["video"]["title"].as_str().unwrap_or(""),
+    ]
+    .iter()
+    .any(|title| title.to_lowercase().contains(needle))
+    {
         return true;
     }
     entry["artists"]
@@ -192,6 +207,41 @@ pub(crate) enum EntryAction {
     Photo,
     /// Nothing this client can play (books, unsupported rows).
     None,
+}
+
+/// The video ids of a folder in the order on screen, for the queue that `id` opens in. A film
+/// chosen at the top of a library opens alone: that is the whole collection, not a folder.
+fn folder_queue(entries: &[Value], id: &str, inside: bool, sort: LibrarySort) -> Vec<String> {
+    let kind = |entry: &Value| {
+        let kind = entry["kind"]
+            .as_str()
+            .or_else(|| entry["video"]["kind"].as_str());
+        kind.unwrap_or("Movie").to_owned()
+    };
+    let videos: Vec<_> = arrange_entries(entries, "", sort)
+        .into_iter()
+        .filter_map(|entry| match entry_action(&entry, false) {
+            EntryAction::Video(id) if inside || kind(&entry) != "Movie" => Some(id),
+            _ => None,
+        })
+        .collect();
+    let Some(at) = videos.iter().position(|video| video == id) else {
+        return Vec::new();
+    };
+    // The core takes no more than this at once.
+    let first = at.saturating_sub(FOLDER_QUEUE / 2);
+    videos.into_iter().skip(first).take(FOLDER_QUEUE).collect()
+}
+
+/// The streams of the folder that a film was opened from, and which one is the film.
+fn queue_of_folder(reply: &Value) -> Option<(Vec<&str>, usize)> {
+    let streams: Vec<_> = reply["playlistStreams"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let index = usize::try_from(reply["playlistIndex"].as_u64()?).ok()?;
+    (index < streams.len()).then_some((streams, index))
 }
 
 pub(crate) fn entry_action(entry: &Value, in_music_album: bool) -> EntryAction {
@@ -276,6 +326,14 @@ fn forget_saved_session() {
     let _ = fs::remove_file(saved_session_path());
 }
 
+/// A video of the library that the viewer opens.
+struct ChosenVideo {
+    id: String,
+    version: Option<String>,
+    /// The videos it is queued with, itself among them. Empty when it opens alone.
+    folder: Vec<String>,
+}
+
 /// One step of the folder path. The first step is the library root.
 #[derive(Clone, Debug)]
 struct Folder {
@@ -298,7 +356,42 @@ pub(crate) enum LibraryView {
 
 /// Whether an entry has a poster the server can send.
 fn entry_has_artwork(entry: &Value) -> bool {
-    entry["artwork"] == true || entry["video"]["artwork"] == true
+    entry_cover(entry).is_some()
+}
+
+/// The item whose picture an entry shows, when the server has one: an episode on the overview
+/// page names the series here.
+fn entry_cover(entry: &Value) -> Option<&str> {
+    entry["cover"].as_str().or_else(|| {
+        entry["id"]
+            .as_str()
+            .filter(|_| entry["artwork"] == true || entry["video"]["artwork"] == true)
+    })
+}
+
+/// A video without a picture on the server: the player makes one from a frame of it.
+fn entry_without_picture(entry: &Value) -> Option<&str> {
+    let video = &entry["video"];
+    let may = entry["folder"] != true
+        && entry["posterHidden"] != true
+        && video["posterHidden"] != true
+        && entry_cover(entry).is_none();
+    video["id"].as_str().filter(|_| may)
+}
+
+/// Whose picture an entry shows, sooner or later.
+fn entry_picture(entry: &Value) -> Option<&str> {
+    entry_cover(entry).or_else(|| entry_without_picture(entry))
+}
+
+/// "S1 E3" for an episode.
+fn episode_label(video: &Value) -> Option<String> {
+    (video["kind"] == "Episode").then(|| {
+        match (video["season"].as_u64(), video["episode"].as_u64()) {
+            (Some(season), Some(episode)) => format!("S{season} E{episode}"),
+            _ => "Episode".to_owned(),
+        }
+    })
 }
 
 /// The view a collection opens in. A choice the user made for it wins; otherwise a
@@ -338,11 +431,32 @@ pub(crate) fn library_row_meta(entry: &Value) -> String {
         .as_f64()
         .or_else(|| entry["duration"].as_f64())
         .and_then(library_runtime);
-    [entry_year(entry).map(|year| year.to_string()), runtime]
+    let made = entry["episodeLabel"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| entry_year(entry).map(|year| year.to_string()));
+    [made, runtime]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// "Folder · 17 videos": what a place to open is, and how much is inside when the server
+/// says so. The bare word alone does not tell what the folder is for.
+fn folder_caption(entry: &Value) -> String {
+    let kind = entry["kind"].as_str().unwrap_or("Folder");
+    let Some(count) = entry["itemCount"].as_u64() else {
+        return kind.to_owned();
+    };
+    let noun = match (entry["videosOnly"] == true, count) {
+        (_, 0) => return format!("{kind} · Empty"),
+        (true, 1) => "video",
+        (true, _) => "videos",
+        (false, 1) => "item",
+        (false, _) => "items",
+    };
+    format!("{kind} · {count} {noun}")
 }
 
 /// The fraction watched, when it is worth a progress bar.
@@ -424,14 +538,24 @@ impl Shelves {
                     }
                 }
                 // Shelf rows are videos: present them like a folder entry with a video.
-                json!({
+                let mut entry = json!({
                     "id": item["id"].clone(),
                     "title": item["title"].clone(),
                     "year": item["year"].clone(),
                     "folder": false,
                     "artwork": item["artwork"].clone(),
-                    "video": item,
-                })
+                });
+                // Among films an episode goes by its show, as on Home. Its own name and
+                // still say little without the season around them.
+                if let Some(label) = episode_label(&item)
+                    && let Some(series) = item["series"].as_str().filter(|name| !name.is_empty())
+                {
+                    entry["title"] = series.into();
+                    entry["episodeLabel"] = label.into();
+                    entry["cover"] = item["seriesPoster"]["id"].clone();
+                }
+                entry["video"] = item;
+                entry
             })
             .collect()
     }
@@ -474,14 +598,15 @@ fn home_item(entry: &Value, continues: bool) -> Option<HomeMovieItem> {
     };
     let title = of("title").or_else(|| of("name")).and_then(Value::as_str);
     let series = video["series"].as_str().filter(|name| !name.is_empty());
-    let episode = (video["kind"] == "Episode").then(|| {
-        match (video["season"].as_u64(), video["episode"].as_u64()) {
-            (Some(season), Some(episode)) => format!("S{season} E{episode}"),
-            _ => "Episode".to_owned(),
-        }
-    });
+    let episode = episode_label(video);
+    let id = of("id")?.as_str()?.to_owned();
+    let still = video["artwork"] == true || entry["artwork"] == true;
     Some(HomeMovieItem {
-        id: of("id")?.as_str()?.to_owned(),
+        cover: video["seriesPoster"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| still.then(|| id.clone())),
+        id,
         title: series
             .filter(|_| episode.is_some())
             .or(title)
@@ -491,7 +616,6 @@ fn home_item(entry: &Value, continues: bool) -> Option<HomeMovieItem> {
         episode,
         duration: of("duration").and_then(Value::as_f64),
         position: of("position").and_then(Value::as_f64).filter(|_| continues),
-        artwork: video["artwork"] == true || entry["artwork"] == true,
         backdrop: video["backdrop"] == true || entry["backdrop"] == true,
     })
 }
@@ -510,6 +634,9 @@ struct Model {
     requested_art: HashSet<String>,
     artwork_queue: std::collections::VecDeque<String>,
     fetching_art: bool,
+    /// Videos that wait for a frame of their own. One is made at a time.
+    still_queue: std::collections::VecDeque<String>,
+    making_still: bool,
     sort: LibrarySort,
     filter: String,
     busy: bool,
@@ -527,6 +654,7 @@ impl Model {
         self.music_albums.clear();
         self.requested_art.clear();
         self.artwork_queue.clear();
+        self.still_queue.clear();
     }
 
     /// Everything that some page lists now.
@@ -538,7 +666,9 @@ impl Model {
         ];
         let folders = self.path.iter().map(|folder| &folder.entries);
         let rows = shelves.into_iter().chain(folders).flatten();
-        let rows = rows.filter_map(|row| row["id"].as_str());
+        let rows = rows
+            .flat_map(|row| [&row["id"], &row["seriesPoster"]["id"]])
+            .filter_map(Value::as_str);
         let albums = self.music_albums.iter().map(|album| album.id.as_str());
         rows.chain(albums).map(str::to_owned).collect()
     }
@@ -652,6 +782,8 @@ pub(crate) struct LibrarySurface {
     grid: gtk::FlowBox,
     status: gtk::Label,
     model: RefCell<Model>,
+    /// A video plays: the disk, the network and the decoder are its own, so no frames are made.
+    stills_wait: Arc<std::sync::atomic::AtomicBool>,
     /// The film or episode this library opened last, for the desktop's media controls.
     playing: RefCell<Option<PlayingVideo>>,
     returning: RefCell<Option<Returning>>,
@@ -935,6 +1067,7 @@ impl LibrarySurface {
             grid,
             status,
             model: RefCell::new(Model::default()),
+            stills_wait: Arc::default(),
             playing: RefCell::new(None),
             returning: RefCell::new(None),
             account: RefCell::new(None),
@@ -1816,6 +1949,16 @@ impl LibrarySurface {
         })
     }
 
+    /// One engine poll: whether a video from anywhere plays or opens. No frames are made then.
+    pub(crate) fn stills_give_way(&self, to_video: bool) {
+        let waited = self
+            .stills_wait
+            .swap(to_video, std::sync::atomic::Ordering::AcqRel);
+        if waited && !to_video {
+            self.make_next_still();
+        }
+    }
+
     /// One engine poll: the media open now, where its playhead is, and whether the session
     /// is private. Takes no borrow of the player state.
     pub(crate) fn follow_playback(
@@ -2470,13 +2613,17 @@ impl LibrarySurface {
     /// Show the shelves as they are now. What did not change is not drawn again.
     fn shelves_changed(&self) {
         let private = self.state.borrow().private_session;
-        let (overview, home, artwork) = {
+        let (overview, home, artwork, bare) = {
             let mut model = self.model.borrow_mut();
             let overview = model.shelves.overview(private);
             let home = model.shelves.home(private);
             let artwork: Vec<String> = home
                 .iter()
-                .filter(|movie| movie.artwork)
+                .filter_map(|movie| movie.cover.clone())
+                .collect();
+            let bare: Vec<String> = home
+                .iter()
+                .filter(|movie| movie.cover.is_none())
                 .map(|movie| movie.id.clone())
                 .collect();
             let overview_changed = model.overview != overview;
@@ -2487,6 +2634,7 @@ impl LibrarySurface {
                 overview_changed && model.path.is_empty(),
                 home_changed,
                 artwork,
+                bare,
             )
         };
         if overview {
@@ -2494,6 +2642,7 @@ impl LibrarySurface {
         }
         if home {
             self.fetch_artwork(artwork);
+            self.make_stills(bare);
             self.notify_home_movies();
         }
     }
@@ -2597,7 +2746,7 @@ impl LibrarySurface {
                 return;
             }
             // The page belongs to its folder, also when the viewer has opened something inside it.
-            let (on_screen, more_songs) = {
+            let (on_screen, more_rows) = {
                 let mut model = me.model.borrow_mut();
                 let depth = model
                     .path
@@ -2614,8 +2763,13 @@ impl LibrarySurface {
                     folder.entries.extend(entries);
                     folder.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
                 }
-                let more_songs = depth > 0 && folder.music && folder.next.is_some();
-                (on_screen, more_songs)
+                // An album and a folder of videos are queued whole.
+                let more_rows = depth > 0
+                    && reply["error"].is_null()
+                    && folder
+                        .next
+                        .is_some_and(|next| folder.music || next < FOLDER_READ_AHEAD);
+                (on_screen, more_rows)
             };
             if reply["expired"] == true {
                 me.model.borrow_mut().path.clear();
@@ -2646,7 +2800,7 @@ impl LibrarySurface {
                 me.status.set_visible(true);
                 return;
             }
-            if more_songs {
+            if more_rows {
                 me.load_more();
                 return;
             }
@@ -2700,7 +2854,12 @@ impl LibrarySurface {
             // again.
             let listed = model.listed();
             model.artwork_queue.retain(|id| listed.contains(id));
-            let waits: HashSet<_> = model.artwork_queue.iter().collect();
+            model.still_queue.retain(|id| listed.contains(id));
+            let waits: HashSet<_> = model
+                .artwork_queue
+                .iter()
+                .chain(&model.still_queue)
+                .collect();
             let textures = &model.textures;
             model
                 .requested_art
@@ -2864,7 +3023,9 @@ impl LibrarySurface {
         } else if !entries.is_empty() && self.status.text() != "Loading…" {
             self.status.set_visible(false);
         }
+        self.forget_waiting_stills();
         let mut wanted = Vec::new();
+        let mut bare = Vec::new();
         for entry in &entries {
             let card = if list {
                 self.entry_row(entry)
@@ -2872,13 +3033,11 @@ impl LibrarySurface {
                 self.entry_card(entry, in_album)
             };
             self.grid.insert(&card, -1);
-            if let Some(id) = entry["id"].as_str()
-                && (entry["artwork"] == true || entry["video"]["artwork"] == true)
-            {
-                wanted.push(id.to_owned());
-            }
+            wanted.extend(entry_cover(entry).map(str::to_owned));
+            bare.extend(entry_without_picture(entry).map(str::to_owned));
         }
         self.fetch_artwork(wanted);
+        self.make_stills(bare);
     }
 
     /// Which choice of Grid or List applies here: the open folder, or the overview.
@@ -2902,7 +3061,6 @@ impl LibrarySurface {
     /// and a slim progress bar when something is part watched.
     fn entry_row(&self, entry: &Value) -> gtk::Widget {
         let action = entry_action(entry, false);
-        let id = entry["id"].as_str().unwrap_or("").to_owned();
         let (cover_w, cover_h, glyph) = card_cover_size(entry);
         let (thumb_w, thumb_h) = match cover_w.cmp(&cover_h) {
             std::cmp::Ordering::Greater => (56, 32),
@@ -2928,13 +3086,13 @@ impl LibrarySurface {
         icon.set_halign(gtk::Align::Center);
         icon.set_valign(gtk::Align::Center);
         thumb.set_child(Some(&icon));
-        if entry_has_artwork(entry) {
+        if let Some(id) = entry_picture(entry) {
             let picture = gtk::Picture::new();
             picture.set_size_request(thumb_w, thumb_h);
             picture.set_content_fit(gtk::ContentFit::Cover);
             picture.set_can_shrink(true);
-            picture.set_widget_name(&id);
-            if let Some(texture) = self.model.borrow().textures.get(&id) {
+            picture.set_widget_name(id);
+            if let Some(texture) = self.model.borrow().textures.get(id) {
                 picture.set_paintable(Some(texture));
                 icon.set_visible(false);
             }
@@ -2957,9 +3115,7 @@ impl LibrarySurface {
         crate::home_view::break_without_hyphens(&title);
         text.append(&title);
         let meta = match (&action, library_row_meta(entry)) {
-            (EntryAction::Open, meta) if meta.is_empty() => {
-                entry["kind"].as_str().unwrap_or("Folder").to_owned()
-            }
+            (EntryAction::Open, meta) if meta.is_empty() => folder_caption(entry),
             (_, meta) => meta,
         };
         if !meta.is_empty() {
@@ -2995,7 +3151,6 @@ impl LibrarySurface {
 
     fn entry_card(&self, entry: &Value, in_album: bool) -> gtk::Widget {
         let action = entry_action(entry, in_album);
-        let id = entry["id"].as_str().unwrap_or("").to_owned();
         if in_album {
             // Songs: a track row, number, title and duration.
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -3059,9 +3214,9 @@ impl LibrarySurface {
         cover.set_size_request(cover_w, cover_h);
         cover.set_content_fit(gtk::ContentFit::Cover);
         cover.set_can_shrink(true);
-        if entry["artwork"] == true || entry["video"]["artwork"] == true {
-            cover.set_widget_name(&id);
-            if let Some(texture) = self.model.borrow().textures.get(&id) {
+        if let Some(id) = entry_picture(entry) {
+            cover.set_widget_name(id);
+            if let Some(texture) = self.model.borrow().textures.get(id) {
                 cover.set_paintable(Some(texture));
                 ph_icon.set_visible(false);
             }
@@ -3123,8 +3278,11 @@ impl LibrarySurface {
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join(", "),
-            (EntryAction::Open, _) => entry["kind"].as_str().unwrap_or("Folder").to_owned(),
+            (EntryAction::Open, _) => folder_caption(entry),
             (EntryAction::Photo, _) => "Photo".to_owned(),
+            _ if entry["episodeLabel"].is_string() => {
+                entry["episodeLabel"].as_str().unwrap_or("").to_owned()
+            }
             (_, Some(year)) => year.to_string(),
             _ => String::new(),
         };
@@ -3199,13 +3357,19 @@ impl LibrarySurface {
 
         let hero = gtk::Box::new(gtk::Orientation::Horizontal, 24);
         hero.add_css_class("okp-library-details-hero");
+        let bare = entry_without_picture(&entry);
+        // A frame of the video is shown whole; a cover has the shape of the cards.
+        let (cover_w, cover_h) = if bare.is_some() {
+            (400, 225)
+        } else {
+            (180, 270)
+        };
         let poster = gtk::Picture::new();
-        poster.add_css_class("okp-library-cover");
-        poster.set_size_request(180, 270);
+        poster.set_size_request(cover_w, cover_h);
         poster.set_content_fit(gtk::ContentFit::Cover);
         poster.set_can_shrink(true);
-        poster.set_valign(gtk::Align::Start);
-        let entry_id = entry["id"].as_str().unwrap_or(&id);
+        let entry_id = entry_cover(&entry).unwrap_or(&id);
+        poster.set_widget_name(entry_id);
         let poster_tex = {
             let model = self.model.borrow();
             model
@@ -3214,10 +3378,34 @@ impl LibrarySurface {
                 .or_else(|| model.textures.get(&id))
                 .cloned()
         };
-        if let Some(tex) = poster_tex {
-            poster.set_paintable(Some(&tex));
+        poster.set_paintable(poster_tex.as_ref());
+        if poster_tex.is_some() && bare.is_none() {
+            poster.add_css_class("okp-library-cover");
+            poster.set_valign(gtk::Align::Start);
+            hero.append(&poster);
+        } else {
+            // Until the picture is there, or when there is none: the tile and glyph of the cards.
+            let cover = gtk::Overlay::new();
+            cover.add_css_class("okp-library-cover");
+            cover.set_size_request(cover_w, cover_h);
+            cover.set_overflow(gtk::Overflow::Hidden);
+            cover.set_valign(gtk::Align::Start);
+            let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            placeholder.add_css_class("okp-library-cover-placeholder");
+            let glyph = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
+            glyph.add_css_class("okp-library-cover-glyph");
+            glyph.set_pixel_size(40);
+            glyph.set_vexpand(true);
+            glyph.set_visible(poster_tex.is_none());
+            placeholder.append(&glyph);
+            cover.set_child(Some(&placeholder));
+            cover.add_overlay(&poster);
+            cover.set_measure_overlay(&poster, false);
+            hero.append(&cover);
+            if let Some(id) = bare.filter(|_| poster_tex.is_none()) {
+                self.make_still_first(id);
+            }
         }
-        hero.append(&poster);
 
         let info = gtk::Box::new(gtk::Orientation::Vertical, 10);
         info.set_hexpand(true);
@@ -3230,6 +3418,10 @@ impl LibrarySurface {
         info.append(&title);
 
         let mut meta_parts = Vec::new();
+        if let Some(label) = entry["episodeLabel"].as_str() {
+            meta_parts.push(label.to_owned());
+            meta_parts.extend(entry["video"]["title"].as_str().map(str::to_owned));
+        }
         if let Some(year) = entry_year(&entry) {
             meta_parts.push(year.to_string());
         }
@@ -3269,7 +3461,7 @@ impl LibrarySurface {
             let vid = id.clone();
             play_btn.connect_clicked(move |_| {
                 if let Some(me) = me_play.upgrade() {
-                    me.play_video_with_resume(vid.clone(), resume_at);
+                    me.open_from_folder(vid.clone(), VideoStart::Resume(resume_at));
                 }
             });
         }
@@ -3282,7 +3474,7 @@ impl LibrarySurface {
             let vid = id.clone();
             restart_btn.connect_clicked(move |_| {
                 if let Some(me) = me_restart.upgrade() {
-                    me.open_video(vid.clone(), None, VideoStart::Beginning, None);
+                    me.open_from_folder(vid.clone(), VideoStart::Beginning);
                 }
             });
             actions.append(&restart_btn);
@@ -3456,7 +3648,7 @@ impl LibrarySurface {
                     let vid = vid_for_chapters.clone();
                     btn.connect_clicked(move |_| {
                         if let Some(me) = me_ch.upgrade() {
-                            me.open_video(vid.clone(), None, VideoStart::Chapter(start), None);
+                            me.open_from_folder(vid.clone(), VideoStart::Chapter(start));
                         }
                     });
                     ch_box.append(&btn);
@@ -3659,6 +3851,23 @@ impl LibrarySurface {
         self.open_video(id, None, VideoStart::Resume(resume_at), None);
     }
 
+    /// Chosen on its page in the library: the other videos of its folder are Up Next.
+    fn open_from_folder(&self, id: String, start: VideoStart) {
+        let folder = {
+            let model = self.model.borrow();
+            let folder = model.path.last();
+            folder.map_or_else(Vec::new, |folder| {
+                folder_queue(&folder.entries, &id, model.path.len() > 1, model.sort)
+            })
+        };
+        let film = ChosenVideo {
+            id,
+            version: None,
+            folder,
+        };
+        self.open_choice(film, start, None);
+    }
+
     fn open_video(
         &self,
         id: String,
@@ -3666,6 +3875,15 @@ impl LibrarySurface {
         start: VideoStart,
         phone: Option<PhonePlay>,
     ) {
+        let film = ChosenVideo {
+            id,
+            version,
+            folder: Vec::new(),
+        };
+        self.open_choice(film, start, phone);
+    }
+
+    fn open_choice(&self, film: ChosenVideo, start: VideoStart, phone: Option<PhonePlay>) {
         let private = self.state.borrow().private_session;
         let choice = crate::playlist_ops::choose(&self.state);
         if self.pending_collection.take().is_some() {
@@ -3673,20 +3891,24 @@ impl LibrarySurface {
         }
         self.incoming
             .replace(Some(IncomingQueue::new(choice, MediaLane::Video)));
-        self.open_chosen_video(id, version, start, phone, private, choice);
+        self.open_chosen_video(film, start, phone, private, choice);
     }
 
     /// `private`: it was chosen in a private session. That may be over when the server answers,
     /// and the film is one of that session all the same.
     fn open_chosen_video(
         &self,
-        id: String,
-        version: Option<String>,
+        film: ChosenVideo,
         start: VideoStart,
         phone: Option<PhonePlay>,
         private: bool,
         choice: Choice,
     ) {
+        let ChosenVideo {
+            id,
+            version,
+            folder,
+        } = film;
         // The later choice wins over a film that is still coming back.
         self.returning.take();
         // One chosen in a private session that is over since opens under its policy.
@@ -3704,6 +3926,9 @@ impl LibrarySurface {
             } // or the core knows it
         } else {
             request["edition"] = "".into();
+        }
+        if !private && folder.len() > 1 {
+            request["folder"] = json!(folder);
         }
         self.show_toast("Opening…");
         let clearings = self.viewing.clearings();
@@ -3731,7 +3956,12 @@ impl LibrarySurface {
             };
             if me.hidings.get() != hidings {
                 // The new policy decides whether it opens, and says so when it does not.
-                me.open_chosen_video(id, version, start, phone, private, choice);
+                let film = ChosenVideo {
+                    id,
+                    version,
+                    folder,
+                };
+                me.open_chosen_video(film, start, phone, private, choice);
                 return;
             }
             let failed = |message: &str| {
@@ -3750,21 +3980,36 @@ impl LibrarySurface {
             if version.is_none()
                 && let Some(first) = reply["versions"][0]["id"].as_str()
             {
-                let version = Some(first.to_owned());
-                me.open_chosen_video(id.clone(), version, start, phone, private, choice);
+                let film = ChosenVideo {
+                    id: id.clone(),
+                    version: Some(first.to_owned()),
+                    folder,
+                };
+                me.open_chosen_video(film, start, phone, private, choice);
                 return;
             }
             let late = private && !me.state.borrow().private_session;
             let private = private || me.state.borrow().private_session;
             let pos = crate::jellyfin_viewing::start_position(start, &reply, private);
-            match reply["stream"].as_str() {
-                Some(stream) => {
-                    let start = || me.start_at(MediaLane::Video, stream, pos);
+            // A private session keeps no queue of the account.
+            let queue = (!private).then_some(&reply).and_then(queue_of_folder);
+            let alone = || Some((vec![reply["stream"].as_str()?], 0));
+            match queue.clone().or_else(alone) {
+                Some((streams, index)) => {
+                    let stream = streams[index];
+                    let start = || me.start_at(MediaLane::Video, &streams, index, pos);
                     if !crate::playlist_ops::opens_late_after(&me.state, late, start) {
                         failed("OK Player could not start this Jellyfin stream.");
                         return;
                     }
                     me.settled(choice);
+                    if queue.is_some() {
+                        let batch = &reply["playlistBatch"];
+                        me.send(
+                            json!({"action":"activateplaylist","batch":batch}),
+                            |_, _| {},
+                        );
+                    }
                     okp_core::jellyfin::film_begins(stream);
                     if private {
                         // Now, and not once it plays: the session may end while it loads.
@@ -4120,16 +4365,25 @@ impl LibrarySurface {
         );
     }
 
-    fn start_at(&self, lane: MediaLane, stream: &str, position: f64) -> bool {
+    fn start_at(&self, lane: MediaLane, streams: &[&str], index: usize, position: f64) -> bool {
         self.set_notice(None);
-        let title = okp_core::jellyfin::direct_play_title(stream);
-        let items = vec![PlaylistItem::Url(stream.to_owned())];
-        if crate::music_lane::start_lane(&self.state, lane, items, 0, position) {
-            if let Some(title) = title {
+        let titles: Vec<_> = streams
+            .iter()
+            .filter_map(|stream| {
+                let title = okp_core::jellyfin::direct_play_title(stream)?;
+                Some(((*stream).to_owned(), title))
+            })
+            .collect();
+        let items = streams
+            .iter()
+            .map(|stream| PlaylistItem::Url((*stream).to_owned()))
+            .collect();
+        if crate::music_lane::start_lane(&self.state, lane, items, index, position) {
+            for (stream, title) in titles {
                 self.state
                     .borrow_mut()
                     .playlist
-                    .set_url_title(stream.to_owned(), title);
+                    .set_url_title(stream, title);
             }
             let handler = self.on_played.borrow().clone();
             if let Some(handler) = handler {
@@ -4198,45 +4452,153 @@ impl LibrarySurface {
                 move |me, reply| {
                     me.model.borrow_mut().fetching_art = false;
                     me.fetch_next_artwork();
-                    let Some(images) = reply["images"].as_object() else {
-                        return;
-                    };
-                    let mut movie_hit = false;
-                    let mut music_hit = false;
-                    for (id, image) in images {
-                        let Some(encoded) = image.as_str() else {
-                            continue;
-                        };
-                        let bytes = glib::base64_decode(encoded);
-                        let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
-                        else {
-                            continue;
-                        };
-                        {
-                            let mut model = me.model.borrow_mut();
-                            model.textures.insert(id.clone(), texture.clone());
-                            if model.home_movies.iter().any(|m| &m.id == id) {
-                                movie_hit = true;
-                            }
-                            if model.music_albums.iter().any(|a| &a.id == id) {
-                                music_hit = true;
-                            }
-                        }
-                        me.apply_texture(id, &texture);
-                    }
-                    if movie_hit {
-                        me.notify_home_movies();
-                    }
-                    if music_hit {
-                        me.notify_music_albums();
-                    }
+                    me.show_images(&reply);
                 },
             );
         }
     }
 
+    /// Put the pictures of a reply wherever their items are shown.
+    fn show_images(&self, reply: &Value) {
+        let Some(images) = reply["images"].as_object() else {
+            return;
+        };
+        let mut movie_hit = false;
+        let mut music_hit = false;
+        for (id, image) in images {
+            let Some(encoded) = image.as_str() else {
+                continue;
+            };
+            let bytes = glib::base64_decode(encoded);
+            let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) else {
+                continue;
+            };
+            {
+                let mut model = self.model.borrow_mut();
+                model.textures.insert(id.clone(), texture.clone());
+                if model
+                    .home_movies
+                    .iter()
+                    .any(|m| m.cover.as_ref().unwrap_or(&m.id) == id)
+                {
+                    movie_hit = true;
+                }
+                if model.music_albums.iter().any(|a| &a.id == id) {
+                    music_hit = true;
+                }
+            }
+            self.apply_texture(id, &texture);
+        }
+        if movie_hit {
+            self.notify_home_movies();
+        }
+        if music_hit {
+            self.notify_music_albums();
+        }
+    }
+
+    /// The server has no picture for these videos: make one from a frame, one after another.
+    fn make_stills(&self, ids: Vec<String>) {
+        {
+            let mut model = self.model.borrow_mut();
+            for id in ids {
+                if !model.textures.contains_key(&id) && model.requested_art.insert(id.clone()) {
+                    model.still_queue.push_back(id);
+                }
+            }
+        }
+        self.make_next_still();
+    }
+
+    /// The page of this video is open: it does not wait for the others.
+    fn make_still_first(&self, id: &str) {
+        {
+            let mut model = self.model.borrow_mut();
+            if let Some(at) = model.still_queue.iter().position(|waits| waits == id) {
+                model.still_queue.remove(at);
+            } else if !model.requested_art.insert(id.to_owned()) {
+                return; // under way, or it came to nothing
+            }
+            model.still_queue.push_front(id.to_owned());
+        }
+        self.make_next_still();
+    }
+
+    /// Another page is shown: only Home still waits for its own.
+    fn forget_waiting_stills(&self) {
+        let mut guard = self.model.borrow_mut();
+        let model = &mut *guard;
+        let home: HashSet<_> = model.home_movies.iter().map(|movie| &movie.id).collect();
+        let requested = &mut model.requested_art;
+        model.still_queue.retain(|id| {
+            let stays = home.contains(id);
+            if !stays {
+                requested.remove(id);
+            }
+            stays
+        });
+    }
+
+    fn make_next_still(&self) {
+        if self.stills_wait.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let id = {
+            let mut model = self.model.borrow_mut();
+            if model.making_still {
+                return;
+            }
+            let Some(id) = model.still_queue.pop_front() else {
+                return;
+            };
+            model.making_still = true;
+            id
+        };
+        self.send(json!({"action":"still","id":id}), move |me, reply| {
+            let Some(stream) = reply["stream"].as_str().map(str::to_owned) else {
+                me.still_done(&reply);
+                return;
+            };
+            let session = me.client.borrow().clone();
+            let weak = Rc::downgrade(me);
+            let stop = Arc::clone(&me.stills_wait);
+            glib::spawn_future_local(async move {
+                let made =
+                    gtk::gio::spawn_blocking(move || crate::video_still::take(&stream, &stop));
+                let jpeg = made.await.ok().flatten();
+                let Some(me) = weak.upgrade() else { return };
+                if !Arc::ptr_eq(&session, &me.client.borrow()) {
+                    return; // another account has a queue of its own
+                }
+                let Some(jpeg) = jpeg else {
+                    if me.stills_wait.load(std::sync::atomic::Ordering::Acquire) {
+                        me.model.borrow_mut().still_queue.push_front(id); // a film has started
+                    }
+                    me.still_done(&Value::Null);
+                    return;
+                };
+                let image = glib::base64_encode(&jpeg);
+                me.send(
+                    json!({"action":"keepstill","id":id,"image":image.as_str()}),
+                    |me, reply| me.still_done(&reply),
+                );
+            });
+        });
+    }
+
+    fn still_done(&self, reply: &Value) {
+        self.model.borrow_mut().making_still = false;
+        self.show_images(reply);
+        self.make_next_still();
+    }
+
     fn apply_texture(&self, id: &str, texture: &gdk::Texture) {
-        let mut child = self.grid.first_child();
+        self.apply_texture_in(self.grid.first_child(), id, texture);
+        self.apply_texture_in(self.details_box.first_child(), id, texture);
+    }
+
+    fn apply_texture_in(&self, first: Option<gtk::Widget>, id: &str, texture: &gdk::Texture) {
+        let mut child = first;
         while let Some(widget) = child {
             if let Some(picture) = find_picture(&widget, id) {
                 picture.set_paintable(Some(texture));
@@ -4851,6 +5213,7 @@ pub(crate) const LIBRARY_CSS: &str = "
         .is-dark .okp-library-cover { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.30); }
         .okp-library-cover-placeholder { border-radius: 0; border: none; }
         .is-light .okp-library-cover-placeholder { background: @okp_light_surface_raised; }
+        .is-light .okp-library-cover > .okp-library-cover-placeholder { background: alpha(@okp_light_text, 0.08); }
         .is-dark .okp-library-cover-placeholder { background: @okp_dark_surface_raised; }
         .is-light .okp-library-cover-glyph { color: alpha(@okp_light_text_muted, 0.72); }
         .is-dark .okp-library-cover-glyph { color: alpha(@okp_dark_text_muted, 0.72); }
@@ -4960,6 +5323,45 @@ mod tests {
         assert_eq!(video_credit(&json!({"title":"Clip"})), None);
     }
 
+    #[test]
+    fn among_films_an_episode_goes_by_the_cover_and_name_of_its_series() {
+        let episode = json!({"id":"e","title":"Arrival","kind":"Episode","series":"Space",
+            "season":2,"episode":1,"year":2022,"duration":5160.0,"position":444.0,
+            "artwork":true,"seriesPoster":{"id":"s","artworkTag":"one"}});
+        let mut bare = episode.clone();
+        bare["id"] = "b".into();
+        bare.as_object_mut().unwrap().remove("seriesPoster");
+        let shelves = Shelves {
+            continuing: vec![episode, bare],
+            ..Shelves::default()
+        };
+
+        let overview = shelves.overview(false);
+        assert_eq!(entry_title(&overview[0]), "Space");
+        assert_eq!(entry_cover(&overview[0]), Some("s"));
+        assert_eq!(library_row_meta(&overview[0]), "S2 E1 · 1 h 26 min");
+        let (width, height, _) = card_cover_size(&overview[0]);
+        assert_eq!((width, height), (COVER_WIDTH, COVER_HEIGHT));
+        // Without a cover of the series its own still is better than nothing, in its own shape.
+        assert_eq!(entry_cover(&overview[1]), Some("b"));
+        let (width, height, _) = card_cover_size(&overview[1]);
+        assert_eq!((width, height), (EPISODE_COVER_WIDTH, EPISODE_COVER_HEIGHT));
+        // It plays the episode, and the filter finds it by either name.
+        assert_eq!(
+            entry_action(&overview[0], false),
+            EntryAction::Video("e".into())
+        );
+        for name in ["space", "arrival"] {
+            let found = arrange_entries(&overview, name, LibrarySort::Default);
+            assert_eq!(found.len(), 2, "{name}");
+        }
+
+        let home = shelves.home(false);
+        let covers: Vec<_> = home.iter().map(|movie| movie.cover.as_deref()).collect();
+        assert_eq!(covers, [Some("s"), Some("b")]);
+        assert_eq!(home[0].id, "e");
+    }
+
     fn film(id: &str, artwork: bool) -> Value {
         json!({"id": id, "name": id, "kind": "Movie", "artwork": artwork})
     }
@@ -5006,6 +5408,20 @@ mod tests {
         let no_year = json!({"id": "b", "duration": 2880.0});
         assert_eq!(library_row_meta(&no_year), "48 min");
         assert_eq!(library_row_meta(&json!({"id": "c"})), "");
+    }
+
+    #[test]
+    fn a_folder_caption_tells_how_much_is_inside() {
+        let folder = |count: u64, videos: bool| {
+            folder_caption(
+                &json!({"kind": "Folder", "folder": true, "itemCount": count, "videosOnly": videos}),
+            )
+        };
+        assert_eq!(folder(17, true), "Folder · 17 videos");
+        assert_eq!(folder(1, true), "Folder · 1 video");
+        assert_eq!(folder(24, false), "Folder · 24 items");
+        assert_eq!(folder(0, true), "Folder · Empty");
+        assert_eq!(folder_caption(&json!({"kind": "Series"})), "Series");
     }
 
     fn rows() -> Vec<Value> {

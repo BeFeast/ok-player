@@ -12,6 +12,28 @@ extension JellyfinTitle {
         if kind == "Episode" { return caption }
         return [year.map { String($0) } ?? "", lengthLabel].filter { !$0.isEmpty }.joined(separator: " · ")
     }
+    /// The picture that stands for this title among films. A still from an episode does not tell
+    /// which series it is, so there an episode has the cover and the name of its series; inside
+    /// the series it keeps its own.
+    var shelfCover: (id: String, tag: String?, artwork: Bool) {
+        if kind == "Episode", let seriesPoster { return (seriesPoster.id, seriesPoster.artworkTag, true) }
+        return (id, artworkTag, artwork)
+    }
+    private var show: String? { kind == "Episode" && series?.isEmpty == false ? series : nil }
+    private var number: String {
+        guard let season, let episode else { return "Episode" }
+        return "S\(season) E\(episode)"
+    }
+    var shelfTitle: String { show ?? title }
+    /// What a card says under the title: which episode, or the year.
+    var shelfLine: String {
+        show == nil ? compactLine : [number, lengthLabel].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+    /// The episode's own name as well, where there is room for it.
+    var shelfCredit: String {
+        show == nil ? creditLine : [number, title, lengthLabel].filter { !$0.isEmpty }.joined(separator: "   ·   ")
+    }
+    var shelfHelp: String { show.map { "\($0) · \(number) · \(title)" } ?? title }
     var creditLine: String {
         let first = kind == "Movie" ? year.map { String($0) } ?? "" : caption
         return [first, lengthLabel, genres?.prefix(2).joined(separator: " / ") ?? ""]
@@ -51,8 +73,9 @@ extension JellyfinView {
                                 HStack(spacing: 13) {
                                     poster(item).frame(width: 60, height: 90)
                                     VStack(alignment: .leading, spacing: 6) {
-                                        Text(item.title).font(.headline).lineLimit(2)
-                                        Text(item.lengthLabel.isEmpty ? item.caption : item.lengthLabel)
+                                        Text(item.shelfTitle).font(.headline).lineLimit(2)
+                                        Text(item.shelfTitle != item.title ? item.shelfLine
+                                             : item.lengthLabel.isEmpty ? item.caption : item.lengthLabel)
                                             .font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI)
                                         if item.localStart > 0 { WatchedBar(fraction: item.progress) }
                                     }
@@ -60,7 +83,7 @@ extension JellyfinView {
                                 }.frame(width: min(318, max(220, width * 0.31)), alignment: .leading)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain).contextMenu { options(item) }
+                            .buttonStyle(.plain).help(item.shelfHelp).contextMenu { options(item) }
                         } else { tile(item).frame(width: min(168, max(124, width * 0.148))) }
                     }
                 }.padding(.vertical, 3)
@@ -75,22 +98,24 @@ extension JellyfinView {
         }
     }
 
-    func poster(_ item: JellyfinTitle) -> some View {
-        Rectangle().fill(PaletteRole.surfaceRaised.swiftUI)
+    /// `own`: the picture of the item itself, on its own page.
+    func poster(_ item: JellyfinTitle, own: Bool = false) -> some View {
+        let cover = own ? (id: item.id, tag: item.artworkTag, artwork: item.artwork) : item.shelfCover
+        return Rectangle().fill(PaletteRole.surfaceRaised.swiftUI)
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
             .overlay {
-                if item.artwork, let image = library.posters[item.id] {
+                if cover.artwork, let image = library.posters[cover.id] {
                     Image(nsImage: image).resizable().scaledToFill()
                 } else {
                     VStack(spacing: 8) {
                         Image(systemName: "film").font(.title2)
-                        Text(item.title).font(.headline).lineLimit(4).multilineTextAlignment(.center)
+                        Text(own ? item.title : item.shelfTitle).font(.headline).lineLimit(4).multilineTextAlignment(.center)
                     }.foregroundStyle(PaletteRole.textMuted.swiftUI).padding(10)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .jellyfinPoster(library, id: item.id, tag: item.artworkTag, artwork: item.artwork) {
-                library.posterAppeared(item)
+            .jellyfinPoster(library, id: cover.id, tag: cover.tag, artwork: cover.artwork) {
+                library.posterAppeared(item, own: own)
             }
             .accessibilityHidden(true)
     }
@@ -119,14 +144,14 @@ extension JellyfinView {
                 VStack(alignment: .center, spacing: 7) {
                     Button { library.selection = item } label: {
                         poster(item).frame(maxWidth: min(188, max(138, width * 0.17)))
-                    }.buttonStyle(.plain).accessibilityLabel(item.title)
-                    Text(item.title).font(.title3.bold()).lineLimit(1)
+                    }.buttonStyle(.plain).accessibilityLabel(item.shelfHelp)
+                    Text(item.shelfTitle).font(.title3.bold()).lineLimit(1)
                     TimelineView(.everyMinute) { clock in
                         let end = clock.date.addingTimeInterval(item.remaining)
                         Text("Ends at \(end.formatted(date: .omitted, time: .shortened))")
                             .font(.headline).foregroundStyle(PaletteRole.link.swiftUI)
                     }
-                    Text(item.creditLine).font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
+                    Text(item.shelfCredit).font(.callout).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
                     HStack(spacing: 12) {
                         Button { start(item) } label: { Label(item.playLabel, systemImage: "play.fill") }
                             .controlSize(.large)
@@ -226,6 +251,7 @@ extension JellyfinView {
         let height: CGFloat = compact ? 220 : min(355, max(244, width * 0.28))
         let dark = Color(nsColor: PaletteRole.canvas.overVideo)
         let wide = library.backdrops[item.id]
+        let cover = detail ? (id: item.id, tag: item.artworkTag, artwork: item.artwork) : item.shelfCover
         return ZStack(alignment: .leading) {
             GeometryReader { area in
                 ZStack(alignment: .trailing) {
@@ -238,12 +264,12 @@ extension JellyfinView {
                                                .init(color: dark.opacity(0.06), location: 0.77)],
                                        startPoint: .leading, endPoint: .trailing)
                     } else {
-                        if item.artwork, let image = library.posters[item.id] {
+                        if cover.artwork, let image = library.posters[cover.id] {
                             Image(nsImage: image).resizable().scaledToFill()
                                 .frame(width: area.size.width, height: area.size.height).clipped()
                                 .blur(radius: 42).opacity(0.38)
                         }
-                        poster(item).frame(width: min((height - 34) * 2 / 3, width * 0.27))
+                        poster(item, own: detail).frame(width: min((height - 34) * 2 / 3, width * 0.27))
                             .shadow(radius: 14, y: 6).padding(.trailing, inset)
                     }
                 }
@@ -254,9 +280,9 @@ extension JellyfinView {
                     Text(detail ? item.kind.uppercased() : (library.continuing.contains(item) ? "PICK UP WHERE YOU LEFT OFF" : "RECENTLY ADDED"))
                         .tracking(1.6)
                 }.font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
-                Text(item.title).font(.system(size: compact ? 25 : min(44, width * 0.04), weight: .bold))
+                Text(detail ? item.title : item.shelfTitle).font(.system(size: compact ? 25 : min(44, width * 0.04), weight: .bold))
                     .lineLimit(2).minimumScaleFactor(0.72)
-                Text(item.creditLine).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                Text(detail ? item.creditLine : item.shelfCredit).font(.system(size: 13, weight: .medium)).lineLimit(1)
                     .foregroundStyle(.white.opacity(0.85))
                 if item.localStart > 0 && item.duration > 0 && (!detail || !library.multipleSources) {
                     WatchedBar(fraction: item.progress).frame(maxWidth: 245)
@@ -336,11 +362,11 @@ private struct JellyfinTile<Cover: View>: View {
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 9))
-                Text(item.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Text(item.shelfTitle).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 HStack(spacing: 4) {
                     if item.favorite == true { Image(systemName: "heart.fill") }
                     if item.played == true { Image(systemName: "checkmark.circle") }
-                    Text(item.compactLine).lineLimit(1)
+                    Text(item.shelfLine).lineLimit(1)
                 }.font(.caption).foregroundStyle(PaletteRole.textMuted.swiftUI)
             }.contentShape(Rectangle())
         }
@@ -354,7 +380,7 @@ private struct JellyfinTile<Cover: View>: View {
             }
         }
         .onHover { hovering = $0 }
-        .help(item.title)
+        .help(item.shelfHelp)
         .accessibilityAction(named: Text(item.playLabel), launch)
     }
 }

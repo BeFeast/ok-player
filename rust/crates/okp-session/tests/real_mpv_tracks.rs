@@ -84,7 +84,7 @@ fn subtitle_files_named_after_the_media_load_with_it_and_an_added_one_is_selecte
         session.snapshot().tracks
     );
     let view = tracks(&session);
-    assert_eq!(view.subtitles[1].label, "Subtitles · SRT · External");
+    assert_eq!(view.subtitles[1].label, "movie.srt · SRT · External");
     assert_eq!(view.subtitles[2].label, "English · SRT · External");
     for row in &view.subtitles[1..] {
         assert!(
@@ -137,6 +137,26 @@ fn subtitle_files_named_after_the_media_load_with_it_and_an_added_one_is_selecte
         tracks(&session).subtitles
     );
 
+    // In the background as well: the name, and a UTF-16 file whose track is loaded twice.
+    let utf_16 = added.path().join("Another.Film.rus.srt");
+    let bytes = [0xff, 0xfe]
+        .into_iter()
+        .chain(CUE.encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(&utf_16, bytes.collect::<Vec<_>>()).expect("the UTF-16 subtitle is written");
+    accepted(session.dispatch(&Command::AddSubtitle {
+        path: utf_16.to_string_lossy().into_owned(),
+    }));
+    assert!(
+        wait_for(|| tracks(&session)
+            .subtitles
+            .iter()
+            .any(|row| row.selected && row.label == "Russian · SRT · External")),
+        "{:?}",
+        tracks(&session).subtitles
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(subtitle_count(&session), 4, "one track of each file");
+
     accepted(session.dispatch(&Command::SelectTrack {
         kind: TrackKind::Subtitle,
         id: None,
@@ -151,7 +171,7 @@ fn subtitle_files_named_after_the_media_load_with_it_and_an_added_one_is_selecte
     }));
     assert!(
         wait_for(|| {
-            subtitle_count(&session) == 3
+            subtitle_count(&session) == 4
                 && tracks(&session)
                     .subtitles
                     .iter()

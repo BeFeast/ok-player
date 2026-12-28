@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+/// Contents read to count what a folder holds. A larger tree gets no numbers.
+const MAX_COUNTED: usize = 1000;
+const MAX_DEPTH: usize = 32;
 const MAX_FOLDERS: usize = 65_536;
 /// Shows one search offers from one library.
 const MAX_SERIES: usize = 20;
@@ -299,6 +302,85 @@ fn entry(row: &Value, is_folder: bool) -> Option<Value> {
     Some(node)
 }
 
+/// How many titles each folder of a listing holds. The server's own number includes titles the
+/// content policy hides, so with a policy in force the contents are read and counted here. A
+/// folder that is not in the answer has no number to show.
+fn folder_counts(
+    server: &Server,
+    visibility: &Visibility,
+    parent: &str,
+    rows: &[Value],
+) -> Result<HashMap<Uuid, u64>, Failure> {
+    let told: HashMap<Uuid, u64> = rows
+        .iter()
+        .filter(|row| row["Type"] == "Folder")
+        .filter_map(|row| Some((id(row)?, row["RecursiveItemCount"].as_u64()?)))
+        .collect();
+    if visibility.restricted() {
+        return Ok(HashMap::new());
+    }
+    if visibility.shows_all() || told.values().all(|count| *count == 0) {
+        return Ok(told);
+    }
+    let limit = MAX_COUNTED.to_string();
+    let reply = match server.get(
+        "/Items",
+        &[
+            ("parentId", parent),
+            ("recursive", "true"),
+            ("collapseBoxSetItems", "false"),
+            ("limit", limit.as_str()),
+            ("enableTotalRecordCount", "true"),
+            ("enableUserData", "false"),
+            ("enableImages", "false"),
+            ("fields", "Genres,Tags,CustomRating,ParentId"),
+        ],
+    ) {
+        Ok(reply) => reply,
+        Err(Failure::Expired) => return Err(Failure::Expired),
+        // The number is an extra. The listing itself is good.
+        Err(_) => return Ok(HashMap::new()),
+    };
+    let Some(inside) = reply["Items"].as_array().filter(|inside| {
+        reply["TotalRecordCount"]
+            .as_u64()
+            .is_some_and(|total| total <= inside.len() as u64)
+    }) else {
+        return Ok(HashMap::new());
+    };
+    let known: HashMap<Uuid, &Value> = inside
+        .iter()
+        .filter_map(|row| Some((id(row)?, row)))
+        .collect();
+    let mut counts = HashMap::new();
+    for title in inside.iter().filter(|row| !folder(row)) {
+        let mut row = title;
+        let mut top = None;
+        for _ in 0..MAX_DEPTH {
+            if !visibility.eligible(row) {
+                break;
+            }
+            let above = row["ParentId"]
+                .as_str()
+                .and_then(|raw| Uuid::parse_str(raw).ok());
+            // Stop at the listed folder: the storage directory of the library is in the
+            // reply as well, above it.
+            top = above.filter(|key| told.contains_key(key));
+            if top.is_some() {
+                break;
+            }
+            let Some(next) = above.and_then(|key| known.get(&key)) else {
+                break;
+            };
+            row = next;
+        }
+        if let Some(top) = top {
+            *counts.entry(top).or_insert(0) += 1;
+        }
+    }
+    Ok(counts)
+}
+
 impl Libraries {
     pub(super) fn load(&mut self, visibility: &Visibility) -> Value {
         self.folders.clear();
@@ -582,7 +664,7 @@ impl Libraries {
                 if music {
                     "Overview,Genres,Tags,CustomRating,ParentId"
                 } else {
-                    "Overview,Genres,MediaSourceCount,Tags,CustomRating,ParentId,ProviderIds"
+                    "Overview,Genres,MediaSourceCount,RecursiveItemCount,Tags,CustomRating,ParentId,ProviderIds"
                 },
             ),
         ];
@@ -694,6 +776,12 @@ impl Libraries {
                     && id(row).is_some_and(|child| child != parent && child != root)
             }),
         )?;
+        let counts = folder_counts(server, visibility, &parent_id, rows)?;
+        // Only a film library is sure to hold nothing but videos.
+        let videos_only = visibility
+            .roots()
+            .iter()
+            .any(|row| id(row) == Some(root) && row["CollectionType"] == "movies");
         let mut entries = Vec::new();
         let mut catalogue_rows = Vec::new();
         let mut page_identities = HashMap::new();
@@ -721,6 +809,10 @@ impl Libraries {
             };
             if is_folder {
                 super::posters::project_artwork(row, &mut node);
+                if let Some(&count) = counts.get(&child) {
+                    node["itemCount"] = count.into();
+                    node["videosOnly"] = videos_only.into();
+                }
                 if !music && node["artwork"] == true {
                     catalogue_rows.push(node.clone());
                 }

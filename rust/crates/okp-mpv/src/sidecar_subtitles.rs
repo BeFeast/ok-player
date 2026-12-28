@@ -118,7 +118,11 @@ fn add(
             language.as_ptr(),
             ptr::null(),
         ];
-        unsafe { ffi::mpv_command(reader.handle().as_ptr(), args.as_ptr()) };
+        let load = || unsafe { ffi::mpv_command(reader.handle().as_ptr(), args.as_ptr()) };
+        match kind {
+            TrackKind::Subtitle => crate::subtitle_charset::adding(reader, &sidecar.path, load),
+            TrackKind::Audio => load(),
+        };
     }
     if kind == TrackKind::Audio && preferred.is_empty() {
         preserve_main_audio(reader, existing);
