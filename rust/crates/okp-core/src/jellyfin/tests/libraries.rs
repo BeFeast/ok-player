@@ -623,6 +623,7 @@ fn a_video_deep_inside_an_open_folder_is_found_from_there() {
         page(vec![child(1, 2, "Channel", "Folder")]),
         page(vec![child(3, 4, "Symphony - Take 04", "Video")]),
         body(&json!([library]).to_string()),
+        (403, Vec::new()),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -640,6 +641,9 @@ fn a_video_deep_inside_an_open_folder_is_found_from_there() {
     let found = find(&mut client, 2);
     assert_eq!(found["items"][0]["title"], "Symphony - Take 04");
     assert!(client.catalogue.title(&format!("{:032x}", 4)).is_ok());
+    // What was found goes with its library when the server closes that.
+    assert_eq!(children(&mut client, 1, 1, 0)["accessDenied"], true);
+    assert!(client.catalogue.title(&format!("{:032x}", 4)).is_err());
     let log = calls.join().unwrap();
     let search = &log[3].line;
     assert!(search.contains(&format!("parentId={:032x}", 2)));
