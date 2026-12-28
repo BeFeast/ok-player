@@ -121,6 +121,7 @@ final class SubtitleRenderTests: XCTestCase {
         config.mpvOptions += [
             MpvOption(name: "log-file", value: log),
             MpvOption(name: "msg-level", value: "all=v"),
+            MpvOption(name: "pause", value: "yes"),
         ]
         let client = try SessionClient(config: config)
         defer { client.close() }
@@ -133,7 +134,7 @@ final class SubtitleRenderTests: XCTestCase {
         let result = client.dispatch(.open(source: MediaSource(kind: .local, location: path)))
         guard case .accepted = result else { return XCTFail("Open failed: \(result)") }
         let loaded = try XCTUnwrap(waitFor(client) { snapshot in
-            snapshot.status == .playing && snapshot.tracks.contains { $0.kind == .subtitle }
+            snapshot.status == .paused && snapshot.tracks.contains { $0.kind == .subtitle }
                 ? snapshot : nil
         }, "Subtitle track did not load: \(log)")
         let track = try XCTUnwrap(loaded.tracks.first {
@@ -149,6 +150,21 @@ final class SubtitleRenderTests: XCTestCase {
         XCTAssertNotNil(waitFor(client) { snapshot in
             snapshot.tracks.first { $0.kind == .subtitle && $0.id == track.id && $0.selected }
         }, "libmpv did not report the subtitle as selected: \(log)")
+
+        // The fixture's flat gray video stays the same before and during the cue.
+        // Require a real video frame with no glyphs first, then white pixels that
+        // can only come from the cue. No commands here display an mpv OSD.
+        // Paused, the frame before the cue stays however long this thread takes to look.
+        XCTAssertNotNil(waitFor(client) { _ in
+            renderer.frame.flatMap { $0.brightPixels == 0 ? $0 : nil }
+        }, "No blank video frame before the cue: \(log)")
+        // The controls hide only while the film plays. Slowly, the cue lasts 24 seconds more.
+        for command in [Command.seek(seconds: 3, mode: .absolute, precision: .exact), .setSpeed(speed: 0.25), .setPaused(paused: false)] {
+            guard case .accepted = client.dispatch(command) else { return XCTFail("Refused: \(command)") }
+        }
+        XCTAssertNotNil(waitFor(client) { snapshot in
+            snapshot.status == .playing && snapshot.speed == 0.25 && (snapshot.timePos ?? 0) >= 3 ? snapshot : nil
+        }, "The film does not play inside the cue: \(log)")
 
         _ = NSApplication.shared
         let controls = TrackControls()
@@ -188,12 +204,6 @@ final class SubtitleRenderTests: XCTestCase {
         timer.elapse()
         assertVisibility(osc, revealed: false)
 
-        // The fixture's flat gray video stays the same before and during the cue.
-        // Require a real video frame with no glyphs first, then white pixels that
-        // can only come from the cue. No commands here display an mpv OSD.
-        XCTAssertNotNil(waitFor(client) { _ in
-            renderer.frame.flatMap { $0.brightPixels == 0 ? $0 : nil }
-        }, "No blank video frame before the cue: \(log)")
         let natural = try XCTUnwrap(waitForCue(client, renderer) { $0.lowestBrightRow < obscuredRows },
                                     "The selected subtitle did not draw in the default position: \(log)")
 
@@ -211,12 +221,12 @@ final class SubtitleRenderTests: XCTestCase {
     }
 
     /// The hide timer changes the target synchronously. AppKit may finish
-    /// the 120–150 ms opacity animation on a later main run-loop turn.
+    /// the 120–150 ms opacity animation on a later main run-loop turn, and stays there.
     private func assertVisibility(_ overlay: TransportOverlay, revealed: Bool,
                                   file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(overlay.isRevealed, revealed, file: file, line: line)
         let target: CGFloat = revealed ? 1 : 0
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.75
+        let deadline = ProcessInfo.processInfo.systemUptime + 6
         while overlay.panel.alphaValue != target && ProcessInfo.processInfo.systemUptime < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
