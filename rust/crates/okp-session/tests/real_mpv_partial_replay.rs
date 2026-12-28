@@ -114,7 +114,8 @@ fn a_partial_copy_shows_the_whole_duration_and_ends_at_the_boundary_of_the_cache
         .engine_end()
         .expect("a partial copy has a boundary");
 
-    let session = play(root.path(), &copy, 3.5, &[("end", end.to_string())]);
+    // Leave most of the downloaded interval available for observing the clock.
+    let session = play(root.path(), &copy, 0.5, &[("end", end.to_string())]);
     let duration = session.snapshot().duration.expect("duration");
     assert!(
         (duration - 12.0).abs() < 0.2,
@@ -131,20 +132,20 @@ fn a_partial_copy_shows_the_whole_duration_and_ends_at_the_boundary_of_the_cache
             {
                 last_position = Some(last_position.map_or(position, |last| last.max(position)));
             }
-            snapshot.status != Status::Playing && last_position.is_some()
+            snapshot.status == Status::Ended && snapshot.end_reason == Some(EndReason::Eof)
         }),
         "playback stops at the boundary"
     );
-    let last_position = last_position.expect("playback ran");
+    let last_position = last_position.expect("playback advanced before EOF");
     assert!(
-        (3.0..=end + 0.1).contains(&last_position),
+        (0.5..=end + 0.1).contains(&last_position),
         "nothing past the boundary was played: {last_position}"
     );
     // The stop is not the end of the video: the open continues from the network there.
     let PartialReplayStep::Reopen { at } = boundary.ended(Some(last_position)) else {
         panic!("a boundary before the end of the video is not its end");
     };
-    assert!((3.0..=end).contains(&at), "{at}");
+    assert!((0.5..=end).contains(&at), "{at}");
 
     drop(session);
     root.close().expect("fixture directory is removed");

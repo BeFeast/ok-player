@@ -4136,7 +4136,7 @@ mod tests {
     use std::fs;
     use std::process::{Command, Stdio};
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -4677,12 +4677,18 @@ mod tests {
     /// swap, unless the test has stopped that. It counts the frames it drew and
     /// keeps the swap count `report_swap` returned last.
     struct RenderThread {
-        frames: Arc<AtomicUsize>,
-        swaps: Arc<AtomicU64>,
+        frames: Arc<Mutex<RenderedFrames>>,
         report_swaps: Arc<std::sync::atomic::AtomicBool>,
         stop: Arc<std::sync::atomic::AtomicBool>,
         wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
         join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[derive(Default)]
+    struct RenderedFrames {
+        with_swaps: Vec<Instant>,
+        without_swaps: Vec<Instant>,
+        swaps: u64,
     }
 
     impl RenderThread {
@@ -4690,13 +4696,11 @@ mod tests {
             mut renderer: OpenGlRenderer,
             wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
         ) -> Self {
-            let frames = Arc::new(AtomicUsize::new(0));
-            let swaps = Arc::new(AtomicU64::new(0));
+            let frames = Arc::new(Mutex::new(RenderedFrames::default()));
             let report_swaps = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (thread_frames, thread_swaps, thread_report, thread_stop, thread_wake) = (
+            let (thread_frames, thread_report, thread_stop, thread_wake) = (
                 Arc::clone(&frames),
-                Arc::clone(&swaps),
                 Arc::clone(&report_swaps),
                 Arc::clone(&stop),
                 Arc::clone(&wake),
@@ -4719,10 +4723,17 @@ mod tests {
                     if fired && renderer.update() {
                         render_software_frame(renderer.context, width, height, stride, &mut pixels)
                             .expect("the due frame should draw");
-                        if thread_report.load(Ordering::SeqCst) {
-                            thread_swaps.store(renderer.report_swap(), Ordering::SeqCst);
+                        let drawn = Instant::now();
+                        let swap = thread_report
+                            .load(Ordering::SeqCst)
+                            .then(|| renderer.report_swap());
+                        let mut frames = thread_frames.lock().unwrap();
+                        if let Some(swap) = swap {
+                            frames.swaps = swap;
+                            frames.with_swaps.push(drawn);
+                        } else {
+                            frames.without_swaps.push(drawn);
                         }
-                        thread_frames.fetch_add(1, Ordering::SeqCst);
                     }
                 }
                 // The context is freed here, on the render thread, before the
@@ -4731,7 +4742,6 @@ mod tests {
             });
             Self {
                 frames,
-                swaps,
                 report_swaps,
                 stop,
                 wake,
@@ -4740,22 +4750,37 @@ mod tests {
         }
 
         fn frames(&self) -> usize {
-            self.frames.load(Ordering::SeqCst)
-        }
-
-        fn swaps(&self) -> u64 {
-            self.swaps.load(Ordering::SeqCst)
+            let frames = self.frames.lock().unwrap();
+            frames.with_swaps.len() + frames.without_swaps.len()
         }
 
         fn stop_reporting_swaps(&self) {
             self.report_swaps.store(false, Ordering::SeqCst);
         }
 
-        /// Frames drawn during `window`.
-        fn frames_during(&self, window: Duration) -> usize {
-            let before = self.frames();
-            std::thread::sleep(window);
-            self.frames() - before
+        fn median_frame_gap(&self, reporting: bool) -> Duration {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let frames = self.frames.lock().unwrap();
+                let times = if reporting {
+                    &frames.with_swaps
+                } else {
+                    &frames.without_swaps
+                };
+                // Omit the first three draws while libmpv settles into this mode.
+                if let Some(samples) = times.get(3..15) {
+                    let mut gaps: Vec<_> =
+                        samples.windows(2).map(|pair| pair[1] - pair[0]).collect();
+                    gaps.sort_unstable();
+                    return gaps[gaps.len() / 2];
+                }
+                drop(frames);
+                assert!(
+                    Instant::now() < deadline,
+                    "missing frames with swap reporting={reporting}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
         fn wait_for_frames(&self, count: usize, timeout: Duration) -> bool {
@@ -4877,31 +4902,35 @@ mod tests {
         ) {
             return;
         }
-        // Eight seconds, so playback outlasts both measurements.
+        // Thirty seconds, so playback outlasts both samples on a slow runner.
         let root = unique_temp_dir("okp-mpv-client-renderer-swaps");
-        let (mpv, render, callbacks) = play_on_client_renderer(root.path(), 240);
+        let (mpv, render, callbacks) = play_on_client_renderer(root.path(), 900);
         assert!(
             render.wait_for_frames(5, Duration::from_secs(5)),
             "frames should arrive while playing; drew {} after {} callbacks",
             render.frames(),
             callbacks.load(Ordering::SeqCst)
         );
-        let reporting = render.frames_during(Duration::from_secs(1));
-        assert_eq!(
-            render.swaps(),
-            render.frames() as u64,
-            "report_swap counts every swap reported through the context"
-        );
+        let reporting = render.median_frame_gap(true);
+        {
+            let frames = render.frames.lock().unwrap();
+            assert_eq!(
+                frames.swaps,
+                frames.with_swaps.len() as u64,
+                "report_swap counts every swap reported through the context"
+            );
+        }
 
         // Once libmpv has seen a swap it waits for one after every frame it
         // presents (up to 0.2 s each), so only swaps that really reached it keep
         // the frame rate up. Stopping them must slow the video right down.
         render.stop_reporting_swaps();
-        std::thread::sleep(Duration::from_millis(400));
-        let silent = render.frames_during(Duration::from_secs(1));
+        let silent = render.median_frame_gap(false);
         assert!(
-            reporting >= 12 && silent * 2 < reporting && silent <= 7,
-            "frames per second: {reporting} while reporting swaps, {silent} after stopping"
+            reporting <= Duration::from_millis(83)
+                && silent > reporting * 2
+                && silent >= Duration::from_millis(142),
+            "median time between frames: {reporting:?} while reporting swaps, {silent:?} after stopping"
         );
 
         render.finish();
@@ -7269,7 +7298,7 @@ mod tests {
         mpv.set_subtitle_scale_async(1.35)
             .expect("async subtitle scale update should queue");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + LOAD_LIMIT;
         while (mpv.observed_subtitle_scale() - 1.35).abs() >= 0.005
             && std::time::Instant::now() < deadline
         {
@@ -7300,7 +7329,7 @@ mod tests {
         mpv.set_subtitle_position_async(65.0)
             .expect("async integer subtitle position update should queue");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + LOAD_LIMIT;
         while mpv
             .subtitle_position()
             .ok()
@@ -7330,7 +7359,7 @@ mod tests {
             mpv.set_subtitle_position_async(82.5)
                 .expect("async subtitle position update should queue");
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = Instant::now() + LOAD_LIMIT;
             while mpv
                 .subtitle_position()
                 .ok()
@@ -7349,7 +7378,7 @@ mod tests {
 
         mpv.set_subtitle_position_async(125.0)
             .expect("async clamped subtitle position update should queue");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + LOAD_LIMIT;
         while mpv
             .subtitle_position()
             .ok()

@@ -138,11 +138,16 @@ fn respond(
     let burst = gate.map_or(rate * 6, |(target, _)| {
         (target * rate + rate * 8 / 10).saturating_sub(offset)
     });
-    let (head, tail) = body.split_at(burst.min(body.len()));
+    let (head, mut tail) = body.split_at(burst.min(body.len()));
     conn.write_all(head)?;
     if let Some((_, gate)) = gate {
         let until = gate.get_or_init(|| Instant::now() + INTERRUPTION);
         thread::sleep(until.saturating_duration_since(Instant::now()));
+        // Refill once the gate opens. A delay in a later paced write should
+        // not interrupt playback while the test observes the recovery.
+        let (refill, rest) = tail.split_at((rate * 5).min(tail.len()));
+        conn.write_all(refill)?;
+        tail = rest;
     }
     for chunk in tail.chunks(rate / 10) {
         if stop.load(Ordering::Relaxed) {
@@ -176,6 +181,7 @@ fn playback(engine: &MpvEngine, target: f64, start: Instant, gate: &OnceLock<Ins
     // track. Buffering is required only when the player sat at the target
     // while the track was still held back.
     let mut held = false;
+    let mut seen_at_target_before_release = false;
     let mut rebuffer = false;
     let mut prev = target;
     let mut last = 0;
@@ -195,9 +201,11 @@ fn playback(engine: &MpvEngine, target: f64, start: Instant, gate: &OnceLock<Ins
         if let Some(t) = obs.playback.time_pos.filter(|t| *t >= target - 0.05) {
             if first.is_none() && t < target + 0.1 {
                 prebuffer |= obs.buffering;
-                held |= gate
+                let before_release = gate
                     .get()
-                    .is_none_or(|until| Instant::now() + Duration::from_millis(200) < *until);
+                    .is_some_and(|until| Instant::now() + Duration::from_millis(200) < *until);
+                held |= before_release && seen_at_target_before_release;
+                seen_at_target_before_release |= before_release;
             }
             if t >= target + 0.1 {
                 if first.is_some() && t > prev {

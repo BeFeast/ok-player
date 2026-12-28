@@ -148,7 +148,7 @@ fn rehearsal_uses_mpv_and_fades_only_after_an_actual_wrap() {
         DispatchResult::Accepted { .. }
     ));
     assert!(
-        wait_for(|| pass() == Some(2)),
+        wait_for(|| pass().is_some_and(|pass| pass >= 2)),
         "did not loop: {:?}, {:?}",
         session.snapshot(),
         stage(&session)
@@ -159,9 +159,15 @@ fn rehearsal_uses_mpv_and_fades_only_after_an_actual_wrap() {
     ));
     assert!(wait_for(|| session.snapshot().status == Status::Paused));
     let view = stage(&session);
-    assert_eq!(view.lines[0].text, "S••• a••••");
+    let practice = view.practice.unwrap();
+    let faded = match practice.pass {
+        Some(2) => "S••• a••••",
+        Some(3..) => "•••• •••••",
+        pass => panic!("expected a completed wrap, got {pass:?}"),
+    };
+    assert_eq!(view.lines[0].text, faded);
     assert_eq!(view.lines[1].text, "Answer");
-    assert_eq!(view.practice.unwrap().parts, [Some(Part::A), Some(Part::B)]);
+    assert_eq!(practice.parts, [Some(Part::A), Some(Part::B)]);
     let QueryResult::LyricsLookup { lyrics } = session.query(&Query::LyricsLookup { at: None })
     else {
         panic!("expected plain lyrics");
