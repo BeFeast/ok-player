@@ -55,6 +55,7 @@ final class SavedPlaylistController {
                 try await self?.refresh(store)
             }
         }
+        model.add = { [weak self] page, playlist in self?.add(page, to: playlist) }
         app.upNext.panel.onSaveToLibrary = chrome.saveQueue
         syncScope()
     }
@@ -181,6 +182,58 @@ final class SavedPlaylistController {
         }
     }
 
+    private func add(_ page: JellyfinDirectory, to playlist: SavedPlaylist?) {
+        guard !page.picked.isEmpty, model?.busy == false else { return }
+        if let playlist { return add(page, name: playlist.label) { try await $0.append(id: playlist.id, entries: $1) } }
+        guard let window = app?.window, window.attachedSheet == nil,
+              app?.client?.store.privateSession == false else { return }
+        let alert = NSAlert()
+        alert.messageText = "New Playlist"
+        alert.informativeText = page.picked.count == 1 ? "Add 1 video. The file stays where it is."
+            : "Add \(page.picked.count) videos. The files stay where they are."
+        let field = Self.nameField(page.node.title)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = field
+        saveSheet = alert.window
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            saveSheet = nil
+            guard response == .alertFirstButtonReturn else { return }
+            let label = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            add(page, name: label) { _ = try await $0.saveSnapshot(label: label, entries: $1) }
+        }
+    }
+
+    private func add(_ page: JellyfinDirectory, name: String,
+                     save: @escaping @MainActor (SavedPlaylistStore, [SavedPlaylistEntry]) async throws -> Void) {
+        let videos = page.pickedVideos
+        run { [weak self] store in
+            guard let self, let app else { return }
+            let reply = try await app.jellyfinLibrary.playlistRequest([
+                "action": "captureplaylist", "streams": [String](), "videos": videos.map(\.id),
+            ])
+            try Task.checkCancellation()
+            guard let entries = reply.playlistEntries else { throw SavedPlaylistQueue.Failure.jellyfin }
+            guard !entries.isEmpty else { throw SavedPlaylistQueue.Failure.severalVersions }
+            try await save(store, entries)
+            page.stopPicking()
+            let left = videos.count - entries.count
+            app.statusLayer.show(toast: "Added \(entries.count == 1 ? "1 video" : "\(entries.count) videos") to “\(name)”"
+                + (left > 0 ? ". \(left) skipped: no single playable file" : ""))
+            try await refresh(store)
+        }
+    }
+
+    private static func nameField(_ name: String) -> NSTextField {
+        let field = NSTextField(string: name)
+        field.frame = NSRect(x: 0, y: 0, width: 340, height: 25)
+        field.placeholderString = "Playlist name"
+        field.setAccessibilityLabel("Playlist name")
+        return field
+    }
+
     private func beginSave() {
         guard let app, app.window?.attachedSheet == nil else { return }
         run { [weak self, weak app] _ in
@@ -199,10 +252,7 @@ final class SavedPlaylistController {
         alert.informativeText = queue.originalURL == nil
             ? "Save the current order of Up Next. Media files stay where they are."
             : "The original link follows changes on YouTube. A copy keeps the current order of Up Next."
-        let field = NSTextField(string: queue.suggestedName)
-        field.frame = NSRect(x: 0, y: 0, width: 340, height: 25)
-        field.placeholderString = "Playlist name"
-        field.setAccessibilityLabel("Playlist name")
+        let field = Self.nameField(queue.suggestedName)
         alert.accessoryView = field
         alert.addButton(withTitle: "Save Queue Copy")
         if queue.originalURL != nil { alert.addButton(withTitle: "Save Original Link") }

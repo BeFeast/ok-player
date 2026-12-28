@@ -198,6 +198,8 @@ enum Action {
     CapturePlaylist {
         streams: Vec<String>,
         album: Option<direct::saved::Album>,
+        /// Videos the viewer picked in a list, in the order to keep.
+        videos: Option<Vec<Uuid>>,
     },
     PreparePlaylist {
         sources: Vec<crate::playlist_library::PlaylistSource>,
@@ -870,8 +872,18 @@ impl Jellyfin {
                             .insert(server, &self.catalogue, id, version, selection);
                     }
                     Action::Unqueue { id } => return Ok(json!({"queued":self.queue.remove(&id)})),
-                    Action::CapturePlaylist { streams, album } => {
-                        return direct::saved::capture(self, server, streams, album);
+                    Action::CapturePlaylist {
+                        streams,
+                        album,
+                        videos,
+                    } => {
+                        return match videos {
+                            Some(videos) if streams.is_empty() && album.is_none() => {
+                                direct::saved::capture_videos(self, server, videos)
+                            }
+                            Some(_) => Err(Failure::InvalidRequest),
+                            None => direct::saved::capture(self, server, streams, album),
+                        };
                     }
                     Action::PreparePlaylist { sources } => {
                         let profile = self

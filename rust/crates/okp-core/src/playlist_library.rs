@@ -336,6 +336,25 @@ impl PlaylistLibrary {
         })
     }
 
+    /// Add to the end of an existing copy. The rows it has stay as they are.
+    pub fn append_snapshot(&self, id: Uuid, entries: &[PlaylistEntry]) -> io::Result<()> {
+        let PlaylistContent::Snapshot { entries: added } = PlaylistContent::snapshot(entries)?
+        else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        self.edit(|playlists| {
+            let playlist = playlists
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or(ErrorKind::NotFound)?;
+            let PlaylistContent::Snapshot { entries } = &mut playlist.content else {
+                return Err(ErrorKind::InvalidInput.into());
+            };
+            entries.extend(added);
+            Ok(())
+        })
+    }
+
     /// Change only the display label. The ID, the position in the library and
     /// the content stay, for a link to an original too.
     pub fn rename(&self, id: Uuid, label: &str) -> io::Result<()> {
