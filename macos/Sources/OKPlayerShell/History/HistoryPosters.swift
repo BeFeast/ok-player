@@ -962,7 +962,8 @@ struct HistoryPoster: View {
         // Remote artwork stays in the active profile's in-memory cache.
         let library = posters.library
         let remote = privateSession ? nil : entry.remoteId.flatMap { library?.remoteViewing($0) }
-        let illustration = remote.flatMap { library?.backdrops[$0.id] ?? library?.posters[$0.id] }
+        let series = spotlight || remote?.kind != "Episode" ? nil : remote?.seriesPoster.flatMap { library?.posters[$0.id] }
+        let illustration = series ?? remote.flatMap { library?.backdrops[$0.id] ?? library?.posters[$0.shelfCover.id] }
         let artwork = Artwork(id: entry.id, revision: entry.updatedAtUnix, available: entry.isAvailable)
         let picture = !privateSession && loaded?.key == artwork ? loaded?.image : nil
         let edgeToEdge = spotlight && themed
@@ -970,7 +971,14 @@ struct HistoryPoster: View {
         Color.clear
             .frame(width: width, height: height)
             .overlay {
-                if let illustration {
+                if let series {
+                    // The whole cover, for its name is what tells the series.
+                    Image(nsImage: series).resizable().scaledToFill()
+                        .frame(width: width, height: height).clipped()
+                        .blur(radius: height / 7, opaque: true).opacity(0.6)
+                    Image(nsImage: series).resizable().scaledToFit()
+                        .historyBounds("poster:\(entry.id)")
+                } else if let illustration {
                     display(Image(nsImage: illustration), size: illustration.size)
                         .historyBounds("poster:\(entry.id)")
                 } else if let picture {

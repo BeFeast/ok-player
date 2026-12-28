@@ -44,7 +44,8 @@ extension View {
     @ViewBuilder
     func jellyfinHistoryPoster(_ library: JellyfinLibrary?, item: JellyfinTitle?) -> some View {
         if let library, let item {
-            jellyfinPoster(library, id: item.id, tag: item.artworkTag, artwork: item.artwork) {
+            let cover = item.shelfCover
+            jellyfinPoster(library, id: cover.id, tag: cover.tag, artwork: cover.artwork) {
                 library.posterAppeared(item)
             }
         } else {
