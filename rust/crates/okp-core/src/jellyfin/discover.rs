@@ -24,6 +24,8 @@ pub(super) enum Shelf {
     Related,
     Movies(u32),
     Children(uuid::Uuid, uuid::Uuid, u32),
+    /// What the last search inside an open folder found, at any depth.
+    Found(uuid::Uuid, uuid::Uuid),
     // Album covers and audio grants must never authorize video commands.
     // Each reader of a library has its albums; songs are always under `Reader::Viewer`.
     Music(uuid::Uuid, uuid::Uuid, Reader, u32),
@@ -494,6 +496,7 @@ impl Catalogue {
                 && !matches!((shelf,key), (Shelf::Music(r,p,who,0),Shelf::Music(a,b,other,_)) if (r,p,who)==(a,b,other))
                 && !matches!((shelf,key), (Shelf::Tracks(r,p,0),Shelf::Tracks(a,b,_)) if (r,p)==(a,b))
                 && !(shelf == Shelf::Movies(0) && matches!(key, Shelf::Movies(_)))
+                && !matches!((shelf, key), (Shelf::Found(..), Shelf::Found(..)))
         };
         // Check before evicting anything. An oversized page must not revoke
         // playback of items that are still on screen.
@@ -645,7 +648,7 @@ impl Catalogue {
     /// The titles that these folders have listed, as far as it is known here.
     pub(super) fn titles_in(&self, closed: &HashSet<(uuid::Uuid, uuid::Uuid)>) -> HashSet<String> {
         let pages = self.pages.iter().filter(
-            |(shelf, _)| matches!(shelf, Shelf::Children(r, p, _) if closed.contains(&(*r, *p))),
+            |(shelf, _)| matches!(shelf, Shelf::Children(r, p, _) | Shelf::Found(r, p) if closed.contains(&(*r, *p))),
         );
         let rows = pages.flat_map(|(_, page)| &page.rows);
         let listed = rows.filter_map(|row| row["id"].as_str());
@@ -1006,7 +1009,9 @@ impl Catalogue {
     /// room for others by then.
     pub(super) fn source(&self, id: &str) -> Source {
         let folders = self.pages.iter().filter_map(|(shelf, page)| match *shelf {
-            Shelf::Children(root, parent, _) if page.rows.iter().any(|row| row["id"] == id) => {
+            Shelf::Children(root, parent, _) | Shelf::Found(root, parent)
+                if page.rows.iter().any(|row| row["id"] == id) =>
+            {
                 Some((root, parent))
             }
             _ => None,
@@ -1025,6 +1030,7 @@ impl Catalogue {
             !matches!(
                 shelf,
                 Shelf::Children(..)
+                    | Shelf::Found(..)
                     | Shelf::Music(..)
                     | Shelf::Tracks(..)
                     | Shelf::Opened
@@ -1044,6 +1050,8 @@ impl Catalogue {
             Shelf::Children(root, parent, _)
             | Shelf::Music(root, parent, _, _)
             | Shelf::Tracks(root, parent, _) => !closed.contains(&(root, parent)),
+            // It names no folder of what it found: any closed one of the library may have it.
+            Shelf::Found(root, _) => !closed.iter().any(|(library, _)| *library == root),
             _ => true,
         });
         // A copy goes with the last folder that listed the title, unless something else lists it
