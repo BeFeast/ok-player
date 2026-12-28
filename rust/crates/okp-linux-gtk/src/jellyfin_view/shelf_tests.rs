@@ -3,6 +3,7 @@
 //! built from real widgets, so these run on the virtual display of
 //! scripts/smoke-linux-toast-behaviour.sh.
 
+mod folder_queue;
 mod resumed_queue;
 
 use super::*;
