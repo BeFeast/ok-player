@@ -405,9 +405,12 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         let film = SavedPlaylistSource.jellyfin(profile: try XCTUnwrap(app.jellyfinLibrary.playlistProfile), item: item,
                                                 edition: "911e248912bd4b6698692c0fc76d6bb8")
         for row in 0..<2 {
+            let before = client.store.snapshot.source
             try await app.playSavedPlaylist(SavedPlaylist(id: UUID(), label: "Evening", content: .snapshot(entries: [.init(label: "Film", source: film)])))
-            try await wait("it opens") { client.store.snapshot.status == .opening }
-            try await wait("its tracks are in the menu") { client.store.snapshot.status == .playing && subtitles.count == 3 }
+            // `opening` passes, and a busy Mac can miss it, so what stays is waited for.
+            try await wait("its tracks are in the menu") {
+                client.store.snapshot.source != before && client.store.snapshot.status == .playing && subtitles.count == 3
+            }
             try await wait("Russian plays, row \(row)") { subtitles.last?.selected == true }
         }
         // The same row again, at the same address.
