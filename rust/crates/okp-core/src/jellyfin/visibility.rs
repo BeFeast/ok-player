@@ -200,6 +200,11 @@ impl Visibility {
         self.closed || !self.forbidden.is_empty()
     }
 
+    /// Nothing the server lists is hidden from the viewer.
+    pub(super) fn shows_all(&self) -> bool {
+        self.show_adult && !self.restricted()
+    }
+
     // Keep posters visible for ordinary cinema (including R-rated and unrated
     // films) while still hiding artwork for explicitly adult-labelled titles.
     pub(super) fn permits_poster(&self, row: &Value) -> bool {
