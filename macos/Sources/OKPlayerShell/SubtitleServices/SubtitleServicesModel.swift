@@ -67,6 +67,8 @@ final class SubtitleServicesModel {
     var confirmation: Confirmation?
     private(set) var tracks: [SubtitleAudio.Choice] = []
     private(set) var serverTracks: [JellyfinSubtitleTrack] = []
+    /// The one chosen on the page of the film.
+    private var pageTrack: JellyfinSubtitleTrack?
     private(set) var serverTracksLoaded = false
     private(set) var serverTracksUnavailable = false
     private var listing: Task<JellyfinSubtitleReply?, Never>?
@@ -167,6 +169,7 @@ final class SubtitleServicesModel {
         listing?.cancel()
         listing = nil
         serverTracks = []
+        pageTrack = nil
         serverTracksLoaded = false
         serverTracksUnavailable = false
     }
@@ -183,6 +186,11 @@ final class SubtitleServicesModel {
         }
         var inMenu: [JellyfinSubtitleTrack] = []
         var onServer: [JellyfinSubtitleTrack] = []
+        // It opened with the film, so the list of the others does not have it.
+        if let pageTrack, loaded[pageTrack.language, default: 0] > 0 {
+            loaded[pageTrack.language, default: 0] -= 1
+            inMenu.append(pageTrack)
+        }
         for track in serverTracks {
             if playbackFiles.file(for: track.index, at: source.location) != nil,
                loaded[track.language, default: 0] > 0 {
@@ -192,7 +200,7 @@ final class SubtitleServicesModel {
                 onServer.append(track)
             }
         }
-        return (inMenu, onServer)
+        return (inMenu.sorted { $0.index < $1.index }, onServer)
     }
 
     /// List the current edition independently of background subtitle downloads.
@@ -207,6 +215,7 @@ final class SubtitleServicesModel {
         listing = nil
         guard active, !privateSession, !Task.isCancelled else { return }
         serverTracks = reply?.tracks ?? []
+        if case .file(_, let index, let language)? = reply?.chosen { pageTrack = JellyfinSubtitleTrack(index: index, language: language) }
         serverTracksLoaded = reply?.tracks != nil
         serverTracksUnavailable = !serverTracksLoaded
     }
@@ -322,7 +331,7 @@ final class SubtitleServicesModel {
         preview = nil
         if isStream, let srt = reply.srt {
             let track = playbackFiles.newTrack(language: reply.language ?? "und")
-            guard let file = await JellyfinSubtitleFile.write(srt, for: track), active, !privateSession,
+            guard let file = await JellyfinSubtitleFile.write(srt, for: track, name: reply.name), active, !privateSession,
                   attach(file.url) else {
                 problem = "Could not load the subtitles. Try another release."
                 return

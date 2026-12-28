@@ -65,6 +65,8 @@ extension PlayerApp {
         }
         jellyfinLibrary.viewingChanged = { [weak self] in
             guard let self, !shuttingDown else { return }
+            // A film can play before its account is known.
+            MainActor.assumeIsolated { self.updateJellyfinSubtitles() }
             MainActor.assumeIsolated { self.browser.playlists.syncScope() }
             prepareScenes()
             if history.showsWelcome { history.refreshWelcome() }

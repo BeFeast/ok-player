@@ -358,6 +358,7 @@ mod tests {
 
     fn cue(start: f64, end: f64, text: &str) -> SubtitleCue {
         SubtitleCue {
+            lines: String::new(),
             start_seconds: start,
             end_seconds: Some(end),
             text: text.into(),
@@ -536,6 +537,7 @@ mod tests {
             cue(f64::NAN, 9.0, "bad start"),
             cue(-1.0, 5.0, "negative"),
             SubtitleCue {
+                lines: String::new(),
                 start_seconds: 5.0,
                 end_seconds: None,
                 text: "open".into(),

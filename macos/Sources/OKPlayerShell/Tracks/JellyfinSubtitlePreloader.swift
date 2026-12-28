@@ -7,6 +7,7 @@ final class JellyfinSubtitlePreloader {
     typealias Read = @MainActor (String, Int32) async -> JellyfinSubtitleReply?
     private(set) var pending: Task<Void, Never>?
     private var location: String?
+    private var opening: UInt64?
     /// Tracks of this playback that could not be loaded.
     private(set) var failed: Set<Int32> = []
     /// A track that somebody may wait for has failed.
@@ -36,9 +37,9 @@ final class JellyfinSubtitlePreloader {
             stop()
             return
         }
-        // A Direct Play locator is unique to this playback.
-        guard location != source.location,
-              case .sceneSelection(_, _, let generation)? = client.query(.sceneSelection) else { return }
+        guard case .sceneSelection(_, _, let generation, _)? = client.query(.sceneSelection) else { return }
+        // A row of a playlist opened again: the player has none of the files any more.
+        if opening != nil, opening != generation { files.clearUnlessPlaying(nil) }
         start(source.location, generation: generation, files: files) { [weak client] command in
             guard let client, !client.store.privateSession,
                   client.store.snapshot.source == source,
@@ -49,9 +50,9 @@ final class JellyfinSubtitlePreloader {
 
     func start(_ source: String, generation: UInt64, files: JellyfinSubtitleFiles,
                submit: @escaping (Command) -> Bool) {
-        guard location != source else { return }
+        guard location != source || opening != generation else { return }
         stop()
-        location = source
+        (location, opening) = (source, generation)
         pending = Task { [weak self, read] in
             guard !Task.isCancelled, let tracks = await read(source, -1)?.tracks else { return }
             // One in-flight sidecar at a time keeps server order stable and

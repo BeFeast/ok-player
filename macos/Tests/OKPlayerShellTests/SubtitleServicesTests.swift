@@ -388,6 +388,29 @@ extension SubtitleServicesTests {
 
 extension SubtitleServicesTests {
     @MainActor
+    func testTheSubtitleOfThePageIsInTheMenuBesideTheOthers() async {
+        let source = MediaSource(kind: .url, location: "okpjellyfin://first/movie.mp4")
+        let store = SessionStore()
+        var snapshot = SessionSnapshot(status: .paused, source: source)
+        store.replace(with: snapshot)
+        let hebrew = JellyfinSubtitleTrack(index: 1, language: "heb")
+        let model = SubtitleServicesModel(
+            source: source, duration: 60, page: .search, current: { source.location },
+            privacy: { false }, attach: { _ in false }, playbackFiles: JellyfinSubtitleFiles(), playbackStore: store,
+            serverRequest: { _, _ in .init(tracks: [hebrew], chosen: .file(path: "/tmp/page.srt", index: 2, language: "rus")) },
+            send: { _ in .init() }
+        )
+        await model.loadServerTracks()
+        XCTAssertEqual(model.serverTrackStatus.inMenu, [], "the player does not have it yet")
+        snapshot.tracks = [Track(id: 1, kind: .subtitle, selected: true, external: true, default: false, title: "Jellyfin", lang: "rus")]
+        store.replace(with: snapshot)
+        XCTAssertEqual(model.serverTrackStatus.inMenu, [.init(index: 2, language: "rus")])
+        XCTAssertEqual(model.serverTrackStatus.onServer, [hebrew])
+        model.clearServerTracks()
+        XCTAssertEqual(model.serverTrackStatus.inMenu, [])
+    }
+
+    @MainActor
     func testJellyfinMenuStatusObservesDownloadAndPlayerAcknowledgementSeparately() async throws {
         let source = MediaSource(kind: .url, location: "okpjellyfin://first/movie.mp4")
         let tracks = [JellyfinSubtitleTrack(index: 1, language: "heb"), .init(index: 2, language: "rus")]

@@ -757,6 +757,8 @@ pub enum QueryResult {
         path: Option<String>,
         track_id: Option<i64>,
         source_generation: u64,
+        /// The subtitle that is on, or Off, was picked by hand in an earlier entry of the queue.
+        subtitle_carried: bool,
     },
     SubtitleSearch {
         search: SubtitleSearchView,

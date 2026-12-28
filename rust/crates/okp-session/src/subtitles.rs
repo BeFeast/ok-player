@@ -59,6 +59,19 @@ pub enum SubtitleAction {
         language: String,
         source_generation: u64,
     },
+    /// The choice that a shell remembers for this film, or makes by the language of Settings: a
+    /// track, Off, or the track from the file at `path`, once the player has it: before that nothing
+    /// happens, and the shell asks again. As `SelectTrack`, but it is no pick of
+    /// the viewer that goes on along the queue, and leaves the one that does. Only what is
+    /// `remembered` for the first film of a queue goes on, as what History has for one does.
+    Restore {
+        #[serde(default)]
+        id: Option<i64>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        remembered: bool,
+    },
     /// Replay a recent line. Temporarily show captions when the primary is Off.
     ReplayDialogue {},
     /// Show the second track only when paused or replaying. Session-only.

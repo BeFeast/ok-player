@@ -40,6 +40,12 @@ pub(super) enum Chosen {
         index: i32,
         language: String,
     },
+    /// A track of the server that could not be read before the film opened. It may
+    /// still come with the others.
+    Missing {
+        index: i32,
+        language: String,
+    },
 }
 
 pub(super) fn tracks(streams: &Value) -> Vec<Track> {
@@ -199,6 +205,28 @@ pub(super) fn open_audio(
         })
 }
 
+const PAGE_FILE: &str = ".okp-jellyfin-";
+
+/// A subtitle chosen on the page of a film opens with the film, and libmpv names it after its
+/// file. So the name of that file says whose it is.
+pub(super) fn page_file(language: &str) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(PAGE_FILE)
+        .suffix(&format!(".{language}.srt"))
+        .tempfile()
+}
+
+/// The language of such a file; None for any other.
+#[must_use]
+pub fn page_subtitle_language(path: &str) -> Option<&str> {
+    let name = std::path::Path::new(path).file_name()?.to_str()?;
+    let (_, language) = name
+        .strip_prefix(PAGE_FILE)?
+        .strip_suffix(".srt")?
+        .rsplit_once('.')?;
+    Some(language)
+}
+
 /// None lists tracks without I/O. Only a viewer-selected Jellyfin stream index
 /// makes a request. A late response cannot outlive its reader or sign-in.
 pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
@@ -236,9 +264,14 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
         if !valid_srt(text) {
             return None;
         }
-        json!({"srt":text})
+        json!({"srt":srt::without_reversed_cues(text)})
     } else {
-        let mut reply = json!({"tracks":source.tracks});
+        // The film and the edition by names of their own, the same however it was opened.
+        let mut reply = json!({
+            "tracks": source.tracks,
+            "item": source.item.simple().to_string(),
+            "edition": super::viewing::digest(&format!("edition\0{}", source.version)),
+        });
         if let Some(chosen) = &source.chosen {
             reply["chosen"] = json!(chosen);
         }
@@ -247,50 +280,27 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
     (!server.stopped() && is_current(location, &source)).then_some(reply)
 }
 
-// The shared parser tolerates arbitrary preambles and skips malformed blocks.
-// Require a SubRip header per cue before passing remote text on to a decoder.
+/// The server's file has to begin like SubRip and to have a cue that can be
+/// shown; a cue that cannot costs only itself. libmpv leaves out an empty one,
+/// and [`srt::without_reversed_cues`] one that ends before it begins.
+/// An error page is no such file.
 pub(super) fn valid_srt(text: &str) -> bool {
-    if text
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
-    {
+    if text.contains('\0') {
         return false;
     }
-    // Match the shared parser's treatment of whitespace-only separators.
-    // Preserve the server text including formatting in the actual reply.
-    let text = text
+    let mut lines = text
         .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let mut normalized = String::with_capacity(text.len());
-    for line in text.lines() {
-        normalized.push_str(line.trim_end_matches([' ', '\t']));
-        normalized.push('\n');
-    }
-    let mut count = 0;
-    for block in normalized
-        .split("\n\n")
+        .split(['\n', '\r'])
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if block.len() > 16_384 {
-            return false;
-        }
-        let mut lines = block.lines();
-        let first = lines.next().unwrap_or_default();
-        let timing = if first.trim().parse::<u32>().is_ok() {
-            lines.next().unwrap_or_default().trim()
-        } else {
-            first
-        };
-        if timing.len() > 128
-            || !timing.starts_with(|c: char| c.is_ascii_digit())
-            || !timing.contains("-->")
-        {
-            return false;
-        }
-        count += 1;
-    }
-    let cues = srt::parse(Some(&normalized));
-    count > 0 && cues.len() == count && cues.iter().all(|cue| cue.end_seconds > cue.start_seconds)
+        .filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let timing = if first.parse::<u32>().is_ok() {
+        lines.next().unwrap_or_default()
+    } else {
+        first
+    };
+    timing.len() <= 128
+        && timing.starts_with(|c: char| c.is_ascii_digit())
+        && timing.contains("-->")
+        && srt::parse(Some(text)).iter().any(srt::SrtCue::has_time)
 }

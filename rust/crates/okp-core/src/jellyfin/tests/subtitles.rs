@@ -38,6 +38,12 @@ fn replies() -> Vec<(u16, Vec<u8>, &'static str)> {
     ]
 }
 
+/// What an open film says of itself beside its tracks.
+fn listed(tracks: &Value) -> Value {
+    let edition = crate::jellyfin::viewing::digest(&format!("edition\0{VERSION}"));
+    json!({"tracks":tracks,"item":ID,"edition":edition})
+}
+
 fn open(address: &str) -> (Jellyfin, String, DirectStream) {
     let mut client = signed_in(address);
     let reply = request(
@@ -69,7 +75,7 @@ fn empty_track_lists_are_distinct_from_invalid_or_closed_sources() {
     let reply = request(&mut client, play);
     let uri = reply["stream"].as_str().unwrap();
     let reader = DirectStream::open(uri).unwrap();
-    assert_eq!(subtitles(uri, None).unwrap(), json!({"tracks":[]}));
+    assert_eq!(subtitles(uri, None).unwrap(), listed(&json!([])));
     assert!(subtitles(uri, Some(0)).is_none());
     drop(reader);
     assert!(subtitles(uri, None).is_none());
@@ -86,11 +92,11 @@ fn lists_only_the_selected_editions_sidecars_and_fetches_by_stream_index() {
     ]);
     let (address, calls) = serve_with_headers(responses);
     let (mut client, uri, _reader) = open(&address);
-    let expected = json!({"tracks":[
+    let expected = listed(&json!([
         {"index":0,"language":"heb"},
         {"index":1,"language":"rus","forced":true},
         {"index":7,"language":"und","hearingImpaired":true}
-    ]});
+    ]));
     assert_eq!(subtitles(&uri, None).unwrap(), expected);
     for i in [-1, 2, 3, 4, 5, 6, 9, i32::MAX] {
         assert!(subtitles(&uri, Some(i)).is_none());
@@ -173,6 +179,9 @@ fn the_choice_on_the_page_reaches_its_own_film_also_as_the_next_one() {
                     assert_eq!(chosen["file"]["index"], 0);
                     assert_eq!(chosen["file"]["language"], "rus");
                     let path = chosen["file"]["path"].as_str().unwrap();
+                    use crate::jellyfin::page_subtitle_language;
+                    assert_eq!(page_subtitle_language(path), Some("rus"));
+                    assert_eq!(page_subtitle_language("/films/Film.rus.srt"), None);
                     assert_eq!(std::fs::read(path).unwrap(), SRT.as_bytes());
                     assert_eq!(listed["tracks"], json!([]), "the player has it already");
                 }
@@ -208,6 +217,82 @@ fn rejects_invalid_and_partial_srt_and_stops_listing_after_revocation() {
     assert!(subtitles(&uri, None).is_none());
     assert!(subtitles(&uri, Some(0)).is_none());
     assert_eq!(calls.join().unwrap().len(), 4 + count);
+}
+
+/// Between two good cues: one without text, one that ends before it begins, one with an empty
+/// line inside, and rubbish.
+const DAMAGED: &str = "1\n00:00:01,000 --> 00:00:02,000\nПервая\n\n2\n00:00:02,100 --> 00:00:02,200\n\n3\n00:00:02,500 --> 00:00:02,300\nНазад\n\n4\n00:00:03,000 --> 00:00:04,000\n- Да.\n\n- Нет.\n\nreklama\n\n5\n00:00:05,000 --> 00:00:06,000\nПоследняя\n";
+
+#[test]
+fn a_damaged_cue_costs_itself_and_not_the_file_nor_the_film() {
+    use crate::jellyfin::subtitles::valid_srt;
+    assert!(valid_srt(DAMAGED));
+    assert!(valid_srt(&DAMAGED.replace('\n', "\r")));
+    assert!(valid_srt(&format!("\u{feff}\n{DAMAGED}")));
+    for refused in [
+        "",
+        "1\n00:00:01,000 --> 00:00:02,000\n",
+        "1\n00:00:04,000 --> 00:00:03,000\nOops",
+        "<html><body>1</body></html>",
+        "Sorry\n\n1\n00:00:01,000 --> 00:00:02,000\nText",
+        "{\"error\":\"00:00:01,000 --> 00:00:02,000\"}",
+    ] {
+        assert!(!valid_srt(refused), "{refused:?}");
+    }
+
+    let mut responses = replies();
+    responses.push((200, DAMAGED.as_bytes().to_vec(), ""));
+    let (address, calls) = serve_with_headers(responses);
+    let (_client, uri, _reader) = open(&address);
+    let shown = DAMAGED.replace("3\n00:00:02,500 --> 00:00:02,300\nНазад\n\n", "");
+    assert_eq!(subtitles(&uri, Some(1)).unwrap(), json!({"srt": shown}));
+    calls.join().unwrap();
+
+    // Chosen on the page: a damaged file plays, and one that cannot be read leaves the film alone.
+    let info = json!({"MediaSources":[{"Id":VERSION,"Container":"mkv","Protocol":"File",
+        "SupportsDirectPlay":true,"MediaStreams":[
+            {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":0,"Language":"rus"}]}]});
+    let info = || (200, info.to_string().into_bytes(), "");
+    // An account that is signed out is another matter.
+    for (answer, readable) in [
+        ((401, vec![], ""), None),
+        ((200, DAMAGED.as_bytes().to_vec(), ""), Some(true)),
+        ((200, b"<html>Error</html>".to_vec(), ""), Some(false)),
+        ((404, vec![], ""), Some(false)),
+    ] {
+        let mut responses = vec![
+            (200, LOGIN.as_bytes().to_vec(), ""),
+            (200, item_page(), ""),
+            info(),
+            focus::page(json!([focus::film()])),
+            info(),
+            answer,
+        ];
+        responses.extend(readable.map(|_| (206, vec![7], PROBE)));
+        let (address, calls) = serve_with_headers(responses);
+        let mut client = signed_in(&address);
+        let details = request(&mut client, json!({"action":"details","id":ID}));
+        let selection = json!({"revision":details["versions"][0]["revision"],"subtitle":0});
+        let ask = json!({"action":"play","id":ID,"version":VERSION,"selection":selection});
+        let reply = request(&mut client, ask);
+        let Some(readable) = readable else {
+            assert_eq!(reply["expired"], true, "{reply}");
+            calls.join().unwrap();
+            continue;
+        };
+        let uri = reply["stream"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{reply}"));
+        let _reader = DirectStream::open(uri).unwrap();
+        let listed = subtitles(uri, None).unwrap();
+        let missing = json!({"missing":{"index":0,"language":"rus"}});
+        assert_eq!(listed["chosen"] == missing, !readable, "{listed}");
+        assert_eq!(
+            listed["tracks"].as_array().unwrap().len(),
+            usize::from(!readable)
+        );
+        calls.join().unwrap();
+    }
 }
 
 #[test]
@@ -272,7 +357,7 @@ fn a_late_subtitle_response_cannot_follow_a_reopened_playlist_row() {
             );
             resume.send(()).unwrap();
             assert!(fetch.join().unwrap().is_none());
-            assert_eq!(subtitles(&uri, None), Some(json!({"tracks":[]})));
+            assert_eq!(subtitles(&uri, None), Some(listed(&json!([]))));
             drop(next);
             assert!(subtitles(&uri, None).is_none());
         });
