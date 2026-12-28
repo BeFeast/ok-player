@@ -85,7 +85,7 @@ fn jpeg(frame: &RawScreenshot) -> Option<Vec<u8>> {
         .chunks(frame.stride.max(1))
         .take(frame.height as usize)
     {
-        for pixel in line.get(..row)?.chunks_exact(4) {
+        for pixel in line.get(..row)?.as_chunks::<4>().0 {
             rgb.extend([pixel[2], pixel[1], pixel[0]]);
         }
     }
