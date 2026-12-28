@@ -10,8 +10,9 @@ enum SubtitleCueStep: String, Codable, CaseIterable, Equatable {
 
 enum SubtitleAction: Codable, Equatable {
     case preloadJellyfin(path: String, language: String, sourceGeneration: UInt64)
-    /// The choice remembered for this film: no pick of the viewer that goes on along the queue.
-    case restore(id: Int64? = nil, path: String? = nil)
+    /// The choice for this film: no pick of the viewer that goes on along the queue. Only what is
+    /// remembered for the first film of a queue goes on.
+    case restore(id: Int64? = nil, path: String? = nil, remembered: Bool = false)
     case driftAnchor(cueIndex: UInt64, context: SubtitleCueContext, first: Bool)
     case replayDialogue
     case secondaryOnPause(enabled: Bool)

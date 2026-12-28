@@ -2520,7 +2520,11 @@ impl Session {
                     },
                 }
             }
-            SubtitleAction::Restore { id, path } => {
+            SubtitleAction::Restore {
+                id,
+                path,
+                remembered,
+            } => {
                 let command = match path {
                     Some(path) => Command::AddSubtitle { path: path.clone() },
                     None => Command::SelectTrack {
@@ -2530,8 +2534,15 @@ impl Session {
                 };
                 let mut state = lock(&self.shared.state);
                 state.refresh(engine, Instant::now());
-                let picked = state.hand_picked.clone();
+                let mut picked = state.hand_picked.clone();
                 let result = state.dispatch_player(engine, &command);
+                if *remembered
+                    && path.is_none()
+                    && matches!(result, DispatchResult::Accepted { .. })
+                {
+                    let private = state.history.is_private() || state.playlist.is_guest();
+                    picked.remembered(*id, private);
+                }
                 state.hand_picked = picked;
                 result
             }

@@ -277,6 +277,7 @@ fn what_a_shell_restores_in_an_entry_goes_no_further_and_leaves_the_wish() {
             action: SubtitleAction::Restore {
                 id,
                 path: path.map(|path| path.to_string_lossy().into_owned()),
+                remembered: true,
             },
         });
     };
@@ -305,6 +306,47 @@ fn what_a_shell_restores_in_an_entry_goes_no_further_and_leaves_the_wish() {
     season.next(&four);
     season.has((own.0, None, None), "still off");
     assert!(season.carried());
+}
+
+#[test]
+fn what_a_shell_remembers_for_the_first_entry_is_the_wish_unless_the_viewer_picked() {
+    let _engine = engine_lock();
+    let season = Season::new();
+    let own = season.own();
+    let first = other_subtitle(own);
+    let restore = |id: Option<i64>, remembered: bool| {
+        season.dispatch(Command::Subtitles {
+            action: SubtitleAction::Restore {
+                id,
+                path: None,
+                remembered,
+            },
+        });
+        season.has((own.0, id, None), "restored");
+    };
+    // `picked` by hand before it, and what the second episode has.
+    for (n, id, remembered, picked, then) in [
+        (0, None, true, false, None),
+        (1, Some(first), true, false, Some(first)),
+        (2, Some(first), false, false, own.1),
+        (3, Some(first), true, true, None),
+    ] {
+        let [one, two, three] =
+            ["one", "two", "three"].map(|name| season.episode(&format!("{name} {n}")));
+        season.queue(&[&one, &two, &three]);
+        if picked {
+            season.pick(TrackKind::Subtitle, None);
+            season.has((own.0, None, None), "off by hand");
+        }
+        restore(id, remembered);
+        season.next(&two);
+        season.has((own.0, then, None), &format!("episode 2 of queue {n}"));
+        assert_eq!(season.carried(), remembered);
+        // Further on it is that episode's own.
+        restore(own.1, true);
+        season.next(&three);
+        season.has((own.0, then, None), &format!("episode 3 of queue {n}"));
+    }
 }
 
 #[test]

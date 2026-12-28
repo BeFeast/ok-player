@@ -52,6 +52,11 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
     }
 
     private func send(_ command: Command) -> Bool {
+        var command = command
+        // What it does to the player.
+        if case .subtitles(.restore(let id, let path, _)) = command {
+            command = path.map { .addSubtitle(path: $0) } ?? .selectTrack(kind: .subtitle, id: id)
+        }
         sent.append(command)
         tell(command)
         return true

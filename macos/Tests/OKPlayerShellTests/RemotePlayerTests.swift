@@ -533,7 +533,9 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         try await play(["5f7f5111-62bd-420a-be5b-f5d3d76b28fb", film, "6f7f5111-62bd-420a-be5b-f5d3d76b28fb"])
         try await wait("Hebrew of Settings") { subtitles[1].selected }
         app.tracks.choose(.select(kind: .subtitle, id: nil))
-        try await wait("Off") { subtitles[0].selected }
+        let row = await JellyfinSubtitleReply.read(try XCTUnwrap(client.store.snapshot.source?.location), -1)
+        let key = try XCTUnwrap(app.jellyfinLibrary.subtitleFilm(row).key)
+        try await wait("Off, which is remembered") { subtitles[0].selected && app.jellyfinSubtitleMemory.choice(for: key)?.pick == .off }
         for (name, track) in [("Russian, its own", 2), ("Off, as in the first row", 0)] {
             let before = client.store.snapshot.source
             client.dispatch(.playlist(action: .next))
@@ -541,6 +543,15 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             try await Task.sleep(nanoseconds: 700_000_000)
             XCTAssertEqual(subtitles.firstIndex(where: \.selected), track, name)
         }
+        // Played again: the Off remembered for the first row is what the viewer wants of the others.
+        try await play(["5f7f5111-62bd-420a-be5b-f5d3d76b28fb", "6f7f5111-62bd-420a-be5b-f5d3d76b28fb"])
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertTrue(subtitles[0].selected)
+        let first = client.store.snapshot.source
+        client.dispatch(.playlist(action: .next))
+        try await opened(after: first)
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertTrue(subtitles[0].selected, "not the language of Settings")
     }
 
     func testTheOfferedEpisodeOpensInTheLanguageOfTheOneBefore() async throws {

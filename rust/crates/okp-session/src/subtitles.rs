@@ -61,12 +61,15 @@ pub enum SubtitleAction {
     },
     /// The choice that a shell remembers for this film, or makes by the language of Settings: a
     /// track, Off, or a file when `path` is there. As the ordinary commands, but it is no pick of
-    /// the viewer that goes on along the queue, and leaves the one that does.
+    /// the viewer that goes on along the queue, and leaves the one that does. Only what is
+    /// `remembered` for the first film of a queue goes on, as what History has for one does.
     Restore {
         #[serde(default)]
         id: Option<i64>,
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        remembered: bool,
     },
     /// Replay a recent line. Temporarily show captions when the primary is Off.
     ReplayDialogue {},

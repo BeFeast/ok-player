@@ -233,7 +233,7 @@ final class JellyfinSubtitleMemory {
         /// The player selects the track it has from this file; it loads none twice.
         func select(_ sidecar: JellyfinSubtitleFile) {
             stopLooking()
-            if now.selectedFile != sidecar.url.path { _ = send(.addSubtitle(path: sidecar.url.path)) }
+            if now.selectedFile != sidecar.url.path { _ = send(.subtitles(action: .restore(path: sidecar.url.path))) }
         }
         /// What was remembered is not there any more: its language, and then those of Settings.
         func lost(_ language: String?, embedded: Bool) {
@@ -258,14 +258,15 @@ final class JellyfinSubtitleMemory {
         switch wanted {
         case .off?:
             stopLooking()
-            if now.selected != nil { _ = send(.selectTrack(kind: .subtitle, id: nil)) }
+            // Also when nothing is on: the session does not know that this is the viewer's.
+            _ = send(.subtitles(action: .restore(id: nil, remembered: true)))
         case .embedded(let id, let language)?:
             let there = now.snapshot.tracks.contains {
                 $0.kind == .subtitle && !$0.external && $0.id == id && $0.lang == language
             }
             guard there else { lost(language, embedded: true); return }
             stopLooking()
-            if now.selected != id { _ = send(.selectTrack(kind: .subtitle, id: id)) }
+            _ = send(.subtitles(action: .restore(id: id, remembered: true)))
         case .sidecar(let index, let language)?:
             if let there = now.sidecars.first(where: { $0.index == index && $0.language == language }) {
                 select(there)
@@ -281,7 +282,7 @@ final class JellyfinSubtitleMemory {
                 let served = Self.best([language], in: now)
                 if let embedded, first || served == nil {
                     stopLooking()
-                    _ = send(.selectTrack(kind: .subtitle, id: embedded.id))
+                    _ = send(.subtitles(action: .restore(id: embedded.id)))
                     return
                 }
                 if let served {
@@ -421,12 +422,7 @@ extension PlayerApp {
         let send: (Command) -> Bool = { [weak self] command in
             self?.restoringSubtitles = true
             defer { self?.restoringSubtitles = false }
-            let own: Command = switch command {
-            case .selectTrack(.subtitle, let id): .subtitles(action: .restore(id: id))
-            case .addSubtitle(let path): .subtitles(action: .restore(path: path))
-            default: command
-            }
-            if case .accepted = client.dispatch(own) { return true }
+            if case .accepted = client.dispatch(command) { return true }
             return false
         }
         if let request {
