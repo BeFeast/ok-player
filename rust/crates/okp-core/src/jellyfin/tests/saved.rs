@@ -1033,3 +1033,42 @@ fn saved_probe_failure(status: u16) {
 fn narrow_1667_account_reason_fits_the_linux_toast() {
     assert!(Failure::AccountClosed.message().chars().count() <= 72);
 }
+
+#[test]
+fn picked_videos_keep_their_order_and_leave_out_what_has_no_single_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = |n: u128| Uuid::from_u128(n);
+    let source = |edition: &str| {
+        let info: Value = serde_json::from_slice(&playback_info(edition)).unwrap();
+        info["MediaSources"][0].clone()
+    };
+    let rows = json!({"Items":[
+        {"Id":id(11),"Name":"First","Type":"Video","MediaSources":[source("one")]},
+        {"Id":id(12),"Name":"Two cuts","Type":"Movie","MediaSources":[source("a"),source("b")]},
+        {"Id":id(13),"Name":"Third","Type":"Video","MediaSources":[source("three")]},
+        {"Id":id(14),"Name":"Song","Type":"Audio","MediaSources":[source("song")]}]});
+    let (address, calls) = serve(vec![(200, account()), body(&rows.to_string())]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let profile = request(&mut client, policy(&dir, false))["playlistProfile"].clone();
+    let ask = |videos: Vec<Uuid>| json!({"action":"captureplaylist","streams":[],"videos":videos});
+    // 15 is not in the answer: the server no longer lists it.
+    let reply = request(
+        &mut client,
+        ask(vec![id(13), id(12), id(15), id(14), id(11)]),
+    );
+    let entry = |label: &str, item: Uuid, edition: &str| {
+        json!({"label":label,"source":
+            {"kind":"jellyfin","profile":profile,"item":item,"edition":edition}})
+    };
+    assert_eq!(
+        reply["playlistEntries"],
+        json!([
+            entry("Third", id(13), "three"),
+            entry("First", id(11), "one")
+        ]),
+        "{reply}"
+    );
+    assert!(request(&mut client, ask(vec![]))["error"].is_string());
+    assert_eq!(calls.join().unwrap().len(), 2);
+}

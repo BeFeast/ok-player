@@ -28,10 +28,12 @@ final class JellyfinDirectoryGridTests: XCTestCase {
 
     private struct Browser: View {
         let library: JellyfinLibrary
+        var playlists: SavedPlaylistsModel? = nil
         var body: some View {
             if let page = library.directory {
                 GeometryReader { geometry in
-                    JellyfinDirectoryView(library: library, page: page, width: geometry.size.width, playingInCorner: false)
+                    JellyfinDirectoryView(library: library, page: page, width: geometry.size.width, playingInCorner: false,
+                                          playlists: playlists)
                 }
                 .id(ObjectIdentifier(page))
             }
@@ -156,5 +158,95 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         let restoredTop = try XCTUnwrap(controls["directory.list"]?.frame).minY
         XCTAssertEqual(restored.minY, restoredTop, accuracy: 2, "clearing the filter does the same")
         XCTAssertEqual(restored.minY, before.minY, accuracy: 2)
+    }
+
+    /// ok-player#1746
+    @MainActor
+    func testVideosArePickedInGridAndListAndFoldersAreNot() throws {
+        _ = NSApplication.shared
+        let root = try decode(#"{"id":"root","kind":"CollectionFolder","title":"Recordings","folder":true}"#)
+        let rows = try (1...8).map { index -> JellyfinNode in
+            if index == 3 { return try decode(#"{"id":"clip3","title":"Nested","kind":"Folder","folder":true}"#) }
+            return try decode("""
+            {"id":"clip\(index)","title":"Shot \(index)","kind":"Video","folder":false,
+             "video":{"id":"clip\(index)","title":"Shot \(index)","kind":"Video","duration":120,
+                      "position":0,"progress":0,"artwork":false}}
+            """)
+        }
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(libraries: [root], viewing: true, playlistProfile: "profile"))
+            case "children": reply(JellyfinReply(entries: rows))
+            default: reply(JellyfinReply(items: []))
+            }
+        }
+        library.username = "Viewer"
+        library.connect(password: "fixture")
+        library.openLibrary(root)
+        XCTAssertNotNil(library.playlistProfile)
+        let page = try XCTUnwrap(library.directory)
+        let playlists = SavedPlaylistsModel()
+        playlists.isPrivate = false
+        var reloads = 0
+        playlists.reload = { reloads += 1 }
+        var controls: [String: HistoryControl] = [:]
+        let view = Browser(library: library, playlists: playlists)
+            .coordinateSpace(name: "history-surface")
+            .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 }
+        let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1280, height: 900),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        host.frame = CGRect(x: 0, y: 0, width: 1280, height: 900)
+        window.contentView = host
+        func render() {
+            let deadline = Date().addingTimeInterval(0.3)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while Date() < deadline
+        }
+        func press(_ id: String) throws {
+            try XCTUnwrap(controls[id]?.activate, id)()
+            render()
+        }
+
+        for list in [false, true] {
+            page.listMode = list
+            render()
+            XCTAssertNil(controls["directory.unpicked:clip1"])
+            try press("directory.pick")
+            XCTAssertNotNil(controls["directory.unpicked:clip1"])
+            try press("entry:clip4")
+            try press("entry:clip1")
+            try press("entry:clip3")
+            XCTAssertTrue(library.directory === page, "a folder stays closed while videos are picked")
+            XCTAssertNil(library.selection, "a picked video does not open")
+            XCTAssertNotNil(controls["directory.picked:clip4"])
+            XCTAssertNotNil(controls["directory.addToPlaylist"])
+            XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1", "clip4"], "in the order of the list")
+            try press("entry:clip4")
+            XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1"])
+            page.pick(rows[4], through: true, in: page.entries)
+            XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1", "clip4", "clip5"], "Shift takes the range")
+            try press("directory.stopPicking")
+            XCTAssertTrue(page.pickedVideos.isEmpty)
+        }
+        XCTAssertEqual(reloads, 2)
+        try press("directory.pick")
+        playlists.isPrivate = true
+        render()
+        XCTAssertNil(controls["directory.pick"])
+        XCTAssertNil(controls["directory.addToPlaylist"])
+        XCTAssertNil(controls["directory.unpicked:clip1"])
+        // A control in the same place counts as unchanged and keeps its old action here.
+        page.listMode = false
+        render()
+        try press("entry:clip1")
+        XCTAssertEqual(library.selection?.id, "clip1")
     }
 }

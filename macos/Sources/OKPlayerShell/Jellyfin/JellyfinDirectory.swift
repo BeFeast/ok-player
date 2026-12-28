@@ -47,6 +47,10 @@ final class JellyfinDirectory {
     var filter = ""
     var listMode = false
     var photo: JellyfinNode?
+    /// Clicks pick videos for a playlist instead of opening them.
+    private(set) var picking = false
+    private(set) var picked: [String: JellyfinNode] = [:]
+    private var pickedLast: String?
     /// The server order of this list. Album tracks have none.
     private(set) var sort: JellyfinSort?
     /// Whether the core applies an order here. Unknown until the first page.
@@ -65,6 +69,41 @@ final class JellyfinDirectory {
     /// order that the reloading pages have not reached yet.
     func holds(_ node: JellyfinNode) -> Bool {
         entries.contains(where: { $0 === node }) || retained[node.id] === node
+    }
+
+    func startPicking(_ node: JellyfinNode? = nil) {
+        picking = true
+        if let node { pick(node, through: false, in: []) }
+    }
+
+    func stopPicking() {
+        picking = false
+        picked = [:]
+        pickedLast = nil
+    }
+
+    /// Add or remove one video. With `through`, add every video of `rows`
+    /// from the last one picked to this one, as Shift does in Finder.
+    func pick(_ node: JellyfinNode, through: Bool, in rows: [JellyfinNode]) {
+        guard node.video != nil else { return }
+        if through, let last = rows.firstIndex(where: { $0.id == pickedLast }),
+           let place = rows.firstIndex(where: { $0 === node }) {
+            for row in rows[min(last, place)...max(last, place)] where row.video != nil { picked[row.id] = row }
+        } else if picked.removeValue(forKey: node.id) == nil {
+            picked[node.id] = node
+        }
+        pickedLast = node.id
+    }
+
+    /// In the order of the list. Rows that a new order has not loaded yet go last.
+    /// A card that stands for several files is left out: the viewer has not said which one.
+    var pickedVideos: [JellyfinTitle] {
+        let shown = entries.filter { picked[$0.id] != nil }
+        let ids = Set(shown.map(\.id))
+        let rest = picked.values.filter { !ids.contains($0.id) }.sorted { $0.title < $1.title }
+        return (shown + rest).compactMap(\.video).filter { video in
+            (video.movieKey.flatMap { files[$0]?.count } ?? 1) == 1
+        }
     }
 
     /// Take out the folders the server refuses. A later page may list them again.

@@ -216,6 +216,43 @@ pub(in crate::jellyfin) fn capture(
     Ok(json!({"playlistEntries":entries}))
 }
 
+/// References to videos picked in a list, whatever plays now. A title without
+/// exactly one playable file is left out: nothing here chooses an edition for
+/// the viewer. The shell compares the counts and says how many are missing.
+pub(in crate::jellyfin) fn capture_videos(
+    client: &Jellyfin,
+    server: &Arc<Server>,
+    videos: Vec<Uuid>,
+) -> Result<Value, Failure> {
+    let policy = server.visibility()?;
+    let profile = &client
+        .viewing
+        .playlist_profile(&policy)
+        .ok_or(Failure::InvalidRequest)?;
+    if !(1..=MAX_ENTRIES).contains(&videos.len()) {
+        return Err(Failure::InvalidRequest);
+    }
+    let rows = visible_rows(server, &videos)?;
+    let mut entries = Vec::new();
+    for item in videos {
+        let Some(row) = rows.get(&item) else { continue };
+        let Ok([original]) = versions(row) else {
+            continue;
+        };
+        let Some(edition) = file_source_id(original) else {
+            continue;
+        };
+        // The same check as when the playlist opens, so that one title which
+        // cannot play never closes the whole playlist.
+        if let Ok(Some(video)) = resolve(Some(row), edition)
+            && !video.music
+        {
+            entries.push(Pin::new(item, edition, video.title).entry(profile)?);
+        }
+    }
+    Ok(json!({"playlistEntries":entries}))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Ready,
