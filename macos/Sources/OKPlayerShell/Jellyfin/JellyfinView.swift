@@ -11,6 +11,7 @@ struct JellyfinView: View {
     var playingInCorner = false
     var catalog: LocalCatalog? = nil
     var inspectLocal: ((LocalCatalogItem) -> Void)? = nil
+    var playlists: SavedPlaylistsModel? = nil
     private var quickConnectCopy: QuickConnectCopy { library.quickConnectCopy }
     @State private var withPassword = false
     @State private var allowLANHTTP = false
@@ -280,7 +281,8 @@ struct JellyfinView: View {
                         JellyfinMusicView(library: library, page: grid, width: width, playingInCorner: playingInCorner)
                             .id(ObjectIdentifier(grid))
                     } else if let page = library.directory {
-                        JellyfinDirectoryView(library: library, page: page, width: width, playingInCorner: playingInCorner)
+                        JellyfinDirectoryView(library: library, page: page, width: width, playingInCorner: playingInCorner,
+                                              playlists: playlists)
                             .id(ObjectIdentifier(page))
                             .opacity(library.selection == nil ? 1 : 0)
                             .allowsHitTesting(library.selection == nil)

@@ -21,6 +21,8 @@ final class SavedPlaylistsModel {
     @ObservationIgnored var play: @MainActor (SavedPlaylist, Int) -> Void = { _, _ in }
     @ObservationIgnored var replace: @MainActor (SavedPlaylist) -> Void = { _ in }
     @ObservationIgnored var remove: @MainActor (SavedPlaylist) -> Void = { _ in }
+    /// Videos picked in a library folder. Without a playlist it asks for the name of a new one.
+    @ObservationIgnored var add: @MainActor (JellyfinDirectory, SavedPlaylist?) -> Void = { _, _ in }
     @ObservationIgnored var details: @MainActor (SavedPlaylist?) -> Void = { _ in }
 
     private var items: [SavedPlaylist] = []
@@ -41,6 +43,11 @@ final class SavedPlaylistsModel {
             }
             if let anchor, !items.contains(where: { $0.id == anchor }) { self.anchor = nil }
         }
+    }
+
+    /// An original link follows YouTube, so only copies take more videos.
+    var copies: [SavedPlaylist] {
+        items.filter { if case .snapshot = $0.content { return true }; return false }
     }
 
     var visible: [SavedPlaylist] {
