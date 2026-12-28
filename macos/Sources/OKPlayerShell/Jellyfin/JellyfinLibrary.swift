@@ -597,6 +597,11 @@ final class JellyfinLibrary {
         return openedEdition.edition
     }
 
+    /// The file of the subtitles chosen for its films.
+    var subtitleChoices: URL? {
+        (viewingDataDirectory ?? viewingDirectory)?.appendingPathComponent("jellyfin-subtitles.json")
+    }
+
     /// What this library opened as `source`, while its account is signed in.
     func playbackTitle(for source: MediaSource?) -> JellyfinTitle? {
         playbackEdition(for: source) == nil ? nil : openedEdition?.title

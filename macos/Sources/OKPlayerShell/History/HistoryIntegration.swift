@@ -450,6 +450,7 @@ extension HistoryIntegration {
         page.onRetentionChanged = { [weak app] days in app?.jellyfinLibrary.setViewingRetention(days) }
         onHistoryCleared = { [weak app] in
             app?.jellyfinLibrary.clearViewingHistory()
+            MainActor.assumeIsolated { app?.jellyfinSubtitleMemory.clear() }
             app?.system.clearRecentDocuments()
             app?.browser.chrome.youTube?.historyCleared()
         }

@@ -35,6 +35,9 @@ final class SubtitleServicesModel {
     let duration: Double
     var page: Page
     var title: String { didSet { if oldValue != title { releases = nil } } }
+    /// The languages of the search, by the codes its providers take.
+    static let languages = [("eng", "English"), ("rus", "Русский"), ("heb", "עברית"), ("spa", "Español"), ("fre", "Français"),
+                            ("ger", "Deutsch"), ("ita", "Italiano"), ("jpn", "日本語"), ("all", "Any")]
     var language = "eng" { didSet { if oldValue != language { releases = nil } } }
     var wyzieKey = "" { didSet { if oldValue != wyzieKey { releases = nil } } }
     private(set) var releases: [SubtitleServicesReply.Release]?
@@ -84,6 +87,12 @@ final class SubtitleServicesModel {
     private let playbackFiles: JellyfinSubtitleFiles
     private let playbackStore: SessionStore?
     private let cancelTranscription: () -> Void
+
+    /// The search language for the subtitle language of Settings, such as `ru,rus`.
+    static func language(preferred: String?) -> String {
+        let codes = preferred?.lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
+        return codes.lazy.compactMap { code in languages.first { $0.0 == code }?.0 }.first ?? "eng"
+    }
 
     init(source: MediaSource, mediaTitle: String? = nil, duration: Double, page: Page, current: @escaping () -> String?,
          privacy: @escaping () -> Bool, attach: @escaping (URL) -> Bool,

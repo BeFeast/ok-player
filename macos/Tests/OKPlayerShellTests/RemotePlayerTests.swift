@@ -265,6 +265,38 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         }
     }
 
+    func testAFilmKeepsItsSubtitlesAndDelayUntilItIsOpenedAgain() async throws {
+        try await signIn(try makeMedia(seconds: 120), seconds: 120)
+        var subtitles: [TrackChoice] {
+            guard case .tracks(let view)? = client.query(.tracks) else { return [] }
+            return view.subtitles
+        }
+        func film() async throws {
+            let before = client.store.snapshot.source
+            app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", position: 0, fromStart: true, wanted: { true },
+                                           failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
+            try await wait("both server tracks are in the menu") {
+                client.store.snapshot.source != before && subtitles.count == 3
+            }
+        }
+        app.tracks.dispatch = { [client] in client!.dispatch($0) }
+        app.tracks.subtitleChosen = { [app] in MainActor.assumeIsolated { app!.updateJellyfinSubtitles(chosenByViewer: true) } }
+        try await film()
+        XCTAssertEqual(subtitles.first(where: \.selected)?.id, nil)
+        let russian = try XCTUnwrap(subtitles.last)
+        XCTAssertTrue(russian.label.contains("Русский"), russian.label)
+        app.tracks.choose(.select(kind: .subtitle, id: russian.id))
+        client.dispatch(.setSubtitleDelay(seconds: -2))
+        try await wait("both are taken") { subtitles.last?.selected == true && client.store.snapshot.subtitleDelay == -2 }
+        try await film()
+        try await wait("both are back") { subtitles.last?.selected == true && client.store.snapshot.subtitleDelay == -2 }
+        app.tracks.choose(.select(kind: .subtitle, id: nil))
+        client.dispatch(.subtitles(action: .updateSettings(defaultLanguage: "ru,rus")))
+        try await film()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(subtitles.first(where: \.selected)?.label, "Off")
+    }
+
     func testAPhoneBrowsesTheLibraryAndItsChoicePlaysAsIfClicked() async throws {
         let media = try makeMedia(seconds: 120)
         try await signIn(media, seconds: 120)

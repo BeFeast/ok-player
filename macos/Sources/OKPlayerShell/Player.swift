@@ -88,6 +88,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     lazy var jellyfinLibrary = JellyfinLibrary()
     @MainActor lazy var jellyfinSubtitleFiles = JellyfinSubtitleFiles()
     @MainActor lazy var jellyfinSubtitlePreloader = JellyfinSubtitlePreloader()
+    @MainActor lazy var jellyfinSubtitleMemory = JellyfinSubtitleMemory()
     @MainActor lazy var focus = FocusOverlay()
     @MainActor var focusLocation: String?
     @MainActor var focusButton: NSButton?
@@ -576,6 +577,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard case .tracks(let view)? = client?.query(.tracks) else { return nil }
             return view
         }
+        tracks.subtitleChosen = { [weak self] in
+            MainActor.assumeIsolated { self?.updateJellyfinSubtitles(chosenByViewer: true) }
+        }
         tracks.querySubtitles = { [weak client] in
             guard case .subtitleSettings(let view)? = client?.query(.subtitleSettings) else { return nil }
             return view
@@ -1006,6 +1010,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if subtitleSnapshotChanged || historyChanged {
             MainActor.assumeIsolated {
                 jellyfinSubtitlePreloader.observe(client, files: jellyfinSubtitleFiles)
+                updateJellyfinSubtitles()
             }
         }
         if subtitleSnapshotChanged {

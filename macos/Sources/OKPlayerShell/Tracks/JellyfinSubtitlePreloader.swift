@@ -7,6 +7,8 @@ final class JellyfinSubtitlePreloader {
     typealias Read = @MainActor (String, Int32) async -> JellyfinSubtitleReply?
     private(set) var pending: Task<Void, Never>?
     private var location: String?
+    /// The tracks handed to the player for this playback, in that order.
+    private(set) var loaded: [JellyfinSubtitleTrack] = []
     private let read: Read
 
     init(read: @escaping Read = JellyfinSubtitleReply.read) {
@@ -17,6 +19,7 @@ final class JellyfinSubtitlePreloader {
         pending?.cancel()
         pending = nil
         location = nil
+        loaded = []
     }
 
     func observe(_ client: SessionClient, files: JellyfinSubtitleFiles) {
@@ -64,6 +67,7 @@ final class JellyfinSubtitlePreloader {
                                                            sourceGeneration: generation)
                 guard submit(.subtitles(action: action)) else { return }
                 files.keep(file, index: track.index, at: source)
+                loaded.append(track)
             }
         }
     }

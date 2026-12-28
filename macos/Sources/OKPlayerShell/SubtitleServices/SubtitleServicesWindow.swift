@@ -52,6 +52,9 @@ final class SubtitleServicesWindow: NSPanel, NSWindowDelegate {
         let directory = URL(fileURLWithPath: SessionConfig.forApp().configDir, isDirectory: true)
         model.trustedRoute = ScribeRoute.load(from: directory)
         model.server = model.trustedRoute?.server ?? ""
+        if case .subtitleSettings(let settings)? = player.client?.query(.subtitleSettings) {
+            model.language = SubtitleServicesModel.language(preferred: settings.defaultLanguage)
+        }
         if let position = player.client?.store.snapshot.timePos, position.isFinite { model.playhead = position }
         let window = SubtitleServicesWindow(model: model)
         window.appearance = player.window?.effectiveAppearance
@@ -224,15 +227,7 @@ private struct SubtitleServicesView: View {
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { Task { await model.search() } }
                 Picker("Language", selection: $model.language) {
-                    Text("English").tag("eng")
-                    Text("Русский").tag("rus")
-                    Text("עברית").tag("heb")
-                    Text("Español").tag("spa")
-                    Text("Français").tag("fre")
-                    Text("Deutsch").tag("ger")
-                    Text("Italiano").tag("ita")
-                    Text("日本語").tag("jpn")
-                    Text("Any").tag("all")
+                    ForEach(SubtitleServicesModel.languages, id: \.0) { Text($0.1).tag($0.0) }
                 }.labelsHidden().frame(width: 112)
                 Button("Find") { Task { await model.search() } }
                     .buttonStyle(.borderedProminent).disabled(model.title.isEmpty)
