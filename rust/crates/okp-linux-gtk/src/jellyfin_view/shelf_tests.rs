@@ -587,6 +587,115 @@ impl Player {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_opens_with_an_empty_filter_and_back_brings_the_text_back() {
+    const OTHER_LIBRARY: &str = "00000000000000000000000000000907";
+    const SHOW: &str = "000000000000000000000000000d0001";
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "A Night at Sea")]);
+        let folder_row = |id: &str, name: &str, kind: &str| json!({"Id":id,"Name":name,"Type":kind,"IsFolder":true});
+        let library_row = |id: &str, name: &str| {
+            let mut row = folder_row(id, name, "CollectionFolder");
+            row["CollectionType"] = "movies".into();
+            row
+        };
+        *server.host.more_views.lock().unwrap() = vec![
+            library_row(MOVIES, "Shows"),
+            library_row(OTHER_LIBRARY, "Others"),
+        ];
+        let shows = vec![
+            folder_row(SHOW, "Banshee", "Series"),
+            folder_row("000000000000000000000000000d0002", "Other show", "Series"),
+        ];
+        let seasons = vec![folder_row(
+            "000000000000000000000000000d0003",
+            "Season 1",
+            "Season",
+        )];
+        *server.host.folders.lock().unwrap() = HashMap::from([
+            (MOVIES.to_owned(), shows.clone()),
+            (SHOW.to_owned(), seasons),
+            (OTHER_LIBRARY.to_owned(), shows),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let library = &player.library;
+        let type_in = |text: &str| {
+            library.toolbar.filter.set_text(text);
+            let filter = &library.toolbar.filter;
+            filter.emit_by_name::<()>("search-changed", &[]);
+        };
+        // Longer than GTK and the search wait after the last letter.
+        let rest = || {
+            let since = Instant::now();
+            player.until("a pause", || since.elapsed() > SEARCH_PAUSE * 2);
+            player.settle();
+        };
+        let cards = || {
+            let mut cards = 0;
+            while library.grid.child_at_index(cards).is_some() {
+                cards += 1;
+            }
+            cards
+        };
+        let text = || {
+            let shown = library.toolbar.filter.text().to_string();
+            assert_eq!(library.model.borrow().filter, shown, "what is applied");
+            shown
+        };
+        let searches = |term: &str, parent: &str| {
+            let lines = server.host.lines.lock().unwrap();
+            let (term, parent) = (format!("searchTerm={term}"), format!("parentId={parent}"));
+            let asked = lines.iter();
+            asked
+                .filter(|line| line.contains(&term) && line.contains(&parent))
+                .count()
+        };
+
+        for narrow in [false, true] {
+            library.set_narrow(narrow);
+            library.open_root(MOVIES);
+            player.settle();
+            assert_eq!((text().as_str(), cards()), ("", 2));
+            type_in("Banshee");
+            rest();
+            assert_eq!(cards(), 1);
+            let before = searches("Banshee", MOVIES);
+            let show = library.model.borrow().path[0].entries[0].clone();
+            library.open_folder(&show);
+            rest();
+            assert_eq!((text().as_str(), cards()), ("", 1), "the season is listed");
+            assert!(!library.status.is_visible(), "{}", library.status.text());
+            assert_eq!(searches("", SHOW), 0, "nothing to look for in the show");
+            assert!(!library.toolbar.filter_toggle.is_active());
+
+            type_in("Season");
+            library.back();
+            assert_eq!((text().as_str(), cards()), ("Banshee", 1));
+            assert_eq!(library.toolbar.filter_toggle.is_active(), narrow);
+            rest();
+            assert_eq!((text().as_str(), cards()), ("Banshee", 1));
+            assert_eq!(searches("Banshee", MOVIES), before + 1);
+
+            for elsewhere in [OTHER_LIBRARY, "", COMPUTER_ID] {
+                library.open_root(MOVIES);
+                player.settle();
+                type_in("Banshee");
+                library.open_root(elsewhere);
+                rest();
+                assert_eq!(text(), "", "in {elsewhere:?}");
+            }
+        }
+
+        library.open_root("");
+        type_in("Banshee");
+        library.leave_account(false);
+        player.settle();
+        assert_eq!(text(), "", "after signing out");
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn only_the_text_that_stays_in_the_filter_is_searched_for() {
     on_gtk_thread(|| {
         let server = Server::start(vec![film(FILM, "A Night at Sea")]);

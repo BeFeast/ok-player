@@ -376,6 +376,9 @@ struct Folder {
     next: Option<u64>,
     /// The page at `next` is on its way.
     loading: bool,
+    /// The text of the filter here, kept while a folder inside covers this page. That of the page
+    /// on screen is `Model::filter`.
+    filter: String,
 }
 
 /// How a collection is laid out: posters in a grid, or 56 px rows.
@@ -895,6 +898,8 @@ pub(crate) struct LibrarySurface {
     /// under a policy that is over.
     hidings: Cell<u64>,
     search_turn: Cell<u64>,
+    /// The filter gets the text of the page that comes, and not from the viewer.
+    turning_page: Cell<bool>,
     /// The libraries that the server lists without adult content.
     plain_roots: RefCell<HashSet<String>>,
     /// The photos that are open, each in a window of its own.
@@ -1170,6 +1175,7 @@ impl LibrarySurface {
             policy_sent: Cell::new(None),
             hidings: Cell::new(0),
             search_turn: Cell::new(0),
+            turning_page: Cell::new(false),
             plain_roots: RefCell::default(),
             photo_windows: RefCell::default(),
             plays_asked: Cell::new(0),
@@ -1326,7 +1332,12 @@ impl LibrarySurface {
         let me = Rc::downgrade(&surface);
         surface.toolbar.filter.connect_search_changed(move |entry| {
             if let Some(me) = me.upgrade() {
-                me.model.borrow_mut().filter = entry.text().to_string();
+                let text = entry.text();
+                // GTK tells a text later than it is set, also one that came with its page.
+                if me.turning_page.get() || me.model.borrow().filter == text {
+                    return;
+                }
+                me.model.borrow_mut().filter = text.to_string();
                 me.render_grid();
             }
         });
@@ -1356,7 +1367,9 @@ impl LibrarySurface {
                         toggle.is_active(),
                         me.model.borrow().path.len() > 1,
                     );
-                    if toggle.is_active() {
+                    if me.turning_page.get() {
+                        // The viewer did not ask for the field.
+                    } else if toggle.is_active() {
                         me.toolbar.filter.grab_focus();
                     } else if !me.toolbar.filter.text().is_empty() {
                         me.toolbar.filter.set_text("");
@@ -2295,13 +2308,18 @@ impl LibrarySurface {
     /// Adult content is hidden from now on, also when the server is away. What it did not say of
     /// the rest yet is not shown either: the answer to the policy lists what is allowed.
     fn hide_catalogue(&self) {
-        {
+        let in_library = {
             let mut model = self.model.borrow_mut();
             let plain = self.plain_roots.borrow();
             let known = |root: &Value| root["id"].as_str().is_some_and(|id| plain.contains(id));
             model.roots.retain(known);
+            let in_library = !model.path.is_empty();
             model.path.clear();
             model.forget_lists();
+            in_library
+        };
+        if in_library {
+            self.show_filter("");
         }
         if self.browse_stack.visible_child_name().as_deref() == Some("details") {
             self.browse_stack.set_visible_child_name("grid");
@@ -2403,15 +2421,20 @@ impl LibrarySurface {
                 });
             me.accept_account(reply["preferenceProfile"].as_str());
             me.policy_applied(reply["playlistProfile"].as_str(), private);
-            {
+            let left_library = {
                 let mut model = me.model.borrow_mut();
                 model.user = Some(user.clone());
                 model.roots = roots;
+                let left_library = !stays && !model.path.is_empty();
                 if !stays {
                     model.path.clear();
                 }
                 // The old shelves may list what this policy hides.
                 model.forget_lists();
+                left_library
+            };
+            if left_library {
+                me.show_filter("");
             }
             me.notify_home_movies();
             me.notify_music_albums();
@@ -2498,6 +2521,7 @@ impl LibrarySurface {
         }
         forget_saved_session();
         *self.model.borrow_mut() = Model::default();
+        self.show_filter("");
         self.queue.sign_out(self.client.take());
         self.pending_collection.borrow_mut().take();
         self.restored.set(false);
@@ -2594,7 +2618,9 @@ impl LibrarySurface {
             entries: Vec::new(),
             next: Some(0),
             loading: false,
+            filter: String::new(),
         }];
+        self.show_filter("");
         self.render_collections();
         self.load_more();
     }
@@ -2608,7 +2634,7 @@ impl LibrarySurface {
     /// The client opens only what it has listed since the policy that it applies now, so the library
     /// on screen is read anew.
     fn read_library_anew(&self) {
-        {
+        let deep = {
             let mut model = self.model.borrow_mut();
             let deep = model.path.len() > 1;
             let Some(library) = model.path.first_mut() else {
@@ -2621,6 +2647,10 @@ impl LibrarySurface {
             library.next = Some(0);
             library.loading = false;
             model.path.truncate(1);
+            deep
+        };
+        if deep {
+            self.uncover_filter();
         }
         self.sync_toolbar();
         self.load_more();
@@ -2638,6 +2668,7 @@ impl LibrarySurface {
                 model.drop_found();
                 model.path.clear();
             }
+            self.show_filter("");
             self.browse_stack.set_visible_child_name("computer");
             self.render_collections();
             return;
@@ -2646,6 +2677,7 @@ impl LibrarySurface {
             self.set_notice(None);
             self.showing_computer.set(false);
             self.browse_stack.set_visible_child_name("grid");
+            self.show_filter("");
             self.show_overview();
             self.render_collections();
             return;
@@ -2888,6 +2920,7 @@ impl LibrarySurface {
             };
             if reply["expired"] == true {
                 me.model.borrow_mut().path.clear();
+                me.show_filter("");
                 me.set_notice(Some(
                     reply["error"]
                         .as_str()
@@ -3000,6 +3033,7 @@ impl LibrarySurface {
             self.set_notice(Some(
                 error.unwrap_or("This library is no longer available."),
             ));
+            self.uncover_filter();
             self.render_collections();
         }
         if left_page || page_changed {
@@ -3028,6 +3062,27 @@ impl LibrarySurface {
         self.more_button.set_sensitive(!loading);
     }
 
+    /// The page that comes has `text` in its filter. The caller draws the page.
+    fn show_filter(&self, text: &str) {
+        self.turning_page.set(true);
+        self.toolbar.filter.set_text(text);
+        if self.narrow.get() {
+            self.toolbar.filter_toggle.set_active(!text.is_empty());
+        }
+        self.turning_page.set(false);
+        self.model.borrow_mut().filter = text.to_owned();
+    }
+
+    /// What covered the last page of the path is gone: its filter is back, or an empty one.
+    fn uncover_filter(&self) {
+        let text = {
+            let mut model = self.model.borrow_mut();
+            let page = model.path.last_mut();
+            page.map(|page| std::mem::take(&mut page.filter))
+        };
+        self.show_filter(&text.unwrap_or_default());
+    }
+
     fn open_folder(&self, entry: &Value) {
         let (Some(id), Some(parent)) = (
             entry["id"].as_str(),
@@ -3047,9 +3102,18 @@ impl LibrarySurface {
             entries: Vec::new(),
             next: Some(0),
             loading: false,
+            filter: String::new(),
         };
         self.epoch.set(self.epoch.get() + 1);
-        self.model.borrow_mut().path.push(folder);
+        let text = self.toolbar.filter.text().to_string();
+        {
+            let mut model = self.model.borrow_mut();
+            if let Some(covered) = model.path.last_mut() {
+                covered.filter = text;
+            }
+            model.path.push(folder);
+        }
+        self.show_filter("");
         self.sync_toolbar();
         self.load_more();
     }
@@ -3065,6 +3129,7 @@ impl LibrarySurface {
         if empty {
             self.open_root("");
         } else {
+            self.uncover_filter();
             self.sync_toolbar();
             self.show_loading();
             self.render_grid();
@@ -5738,6 +5803,7 @@ mod tests {
             entries: Vec::new(),
             next: Some(0),
             loading: true,
+            filter: String::new(),
         });
         assert!(model.wanted_search().is_none());
         model.path[0].next = None;
