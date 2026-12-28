@@ -518,6 +518,33 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertEqual(selected, 1, "nothing is left of the choice before")
     }
 
+    func testADelayStaysWithItsOwnFile() {
+        open()
+        arrive(russian)
+        choose(1)
+        ask(.addSubtitle(path: "/m/mine.srt"))
+        ask(.setSubtitleDelay(seconds: -3))
+        open()
+        arrive(russian)
+        XCTAssertEqual(selected, 1)
+        XCTAssertEqual(snapshot.subtitleDelay, 0, "the time of the added file is not that of the server's")
+        ask(.setSubtitleDelay(seconds: 1.5))
+        ask(.addSubtitle(path: "/m/mine.srt"))
+        ask(.setSubtitleDelay(seconds: -3))
+        open()
+        arrive(russian)
+        XCTAssertEqual(snapshot.subtitleDelay, 1.5)
+        // A file of the server chosen on the page is the server's.
+        film = "page"
+        let chosen = JellyfinSubtitleReply.Chosen.file(path: "/tmp/page.srt", index: 7, language: "rus")
+        open(page: chosen)
+        add("/tmp/page.srt", title: "page", language: "rus")
+        pick(1)
+        look()
+        ask(.setSubtitleDelay(seconds: 2))
+        XCTAssertEqual(memory.choice(for: "page")?.delay, 2)
+    }
+
     func testAChoiceMadeBeforeTheFilmIsKnownStays() {
         open()
         arrive(hebrew)

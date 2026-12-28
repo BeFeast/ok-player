@@ -291,7 +291,8 @@ final class JellyfinSubtitleMemory {
             }
             if let seconds = askedDelay, abs(now.snapshot.subtitleDelay - seconds) < 0.0005 {
                 askedDelay = nil
-                keep(film) { $0.delay = seconds }
+                // The time of a file added by hand is not that of the track which comes back instead.
+                if Self.pick(in: now) != nil { keep(film) { $0.delay = seconds } }
             }
         }
     }
