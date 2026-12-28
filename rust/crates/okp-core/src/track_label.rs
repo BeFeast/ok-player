@@ -94,7 +94,7 @@ pub fn subtitle_track_label(
     external: bool,
     default: bool,
 ) -> String {
-    if title == Some("Jellyfin")
+    if title == Some(crate::jellyfin::SUBTITLE_TITLE)
         && external
         && matches!(
             subtitle_format::preset_format(codec, external_filename),

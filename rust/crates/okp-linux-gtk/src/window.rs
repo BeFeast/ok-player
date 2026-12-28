@@ -769,6 +769,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         &status_toast,
         Arc::clone(&mpris_controller.snapshot),
     );
+    std::thread::spawn(okp_core::jellyfin::remove_left_behind_subtitles);
     let closing =
         connect_progress_persistence(app, &window, Rc::clone(&state), Rc::clone(&launch_delivery));
     // Visual smoke hook: render the Chapters/Up Next side panel with representative

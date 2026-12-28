@@ -29,6 +29,7 @@ mod scout;
 pub use scout::people_on_screen;
 mod server;
 mod subtitle_audio;
+mod subtitle_loader;
 pub(crate) mod subtitle_lookup;
 mod subtitles;
 #[cfg(test)]
@@ -74,6 +75,9 @@ pub use viewing::Places;
 /// What the viewer reads when the place in the open film is not kept any more.
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
 pub use subtitle_audio::subtitle_audio;
+#[cfg(unix)]
+pub use subtitle_loader::remove_left_behind as remove_left_behind_subtitles;
+pub use subtitle_loader::{SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader};
 pub use subtitles::{has_subtitle_audio, page_subtitle_language, subtitles};
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};
 

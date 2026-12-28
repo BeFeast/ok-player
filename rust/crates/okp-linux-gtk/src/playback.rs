@@ -1167,6 +1167,9 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         posters.set_private(enabled);
     }
     crate::playlist_ops::keep_pictures_with_history(state);
+    if !enabled {
+        crate::file_choices::ask_for_the_other_server_subtitles(state);
+    }
 }
 
 /// Switch the private session. Returns whether it is on now.

@@ -2020,7 +2020,21 @@ pub(crate) fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) 
     if let Err(error) = mpv.set_subtitle_style(subtitle_style.options) {
         eprintln!("Failed to restore subtitle style: {error}");
     }
+    let settings = &state.borrow().settings;
+    if let Some(languages) = settings.subtitle_default_language()
+        && !names_subtitle_language(settings)
+        && let Err(error) = mpv.set_subtitle_language_preference(&languages)
+    {
+        eprintln!("Failed to restore the subtitle language: {error}");
+    }
     mpv
+}
+
+/// The viewer's own mpv.conf names the languages, and it is stronger than Settings.
+pub(crate) fn names_subtitle_language(settings: &settings::SettingsStore) -> bool {
+    let options = configured_raw_mpv_options(settings);
+    let mut names = options.iter().map(|(name, _)| name.to_ascii_lowercase());
+    names.any(|name| name == "slang" || name.starts_with("slang-"))
 }
 
 pub(crate) fn apply_launch_args(

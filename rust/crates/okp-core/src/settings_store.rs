@@ -887,6 +887,15 @@ impl SettingsStore {
         }
     }
 
+    /// `None` is Auto: each file has its own choice.
+    pub fn set_subtitle_default_language(&mut self, languages: Option<&str>) {
+        let languages = subtitle_style::normalize_language_preference(languages);
+        if self.subtitle_default_language() != languages {
+            self.data.subtitles.default_language = languages;
+            self.dirty = true;
+        }
+    }
+
     pub fn set_raw_mpv_config(&mut self, text: &str) {
         let updated = raw_mpv_config_setting(text);
         if self.data.advanced.mpv_conf != updated {
@@ -2928,6 +2937,32 @@ mod tests {
 
         root.close()
             .expect("temporary settings directory should be removed");
+    }
+
+    #[test]
+    fn the_subtitle_language_survives_a_restart_and_auto_takes_it_away() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let mut settings = SettingsStore::open_at(path.clone());
+        assert_eq!(settings.subtitle_default_language(), None);
+        settings.set_subtitle_default_language(None);
+        assert!(!settings.dirty);
+
+        settings.set_subtitle_default_language(Some("he,heb"));
+        settings.save().unwrap();
+        let mut settings = SettingsStore::open_at(path.clone());
+        let saved = settings.subtitle_default_language();
+        assert_eq!(saved.as_deref(), Some("he,heb"));
+
+        settings.set_subtitle_default_language(None);
+        settings.save().unwrap();
+        assert_eq!(
+            SettingsStore::open_at(path).subtitle_default_language(),
+            None
+        );
+        marks_dirty_once([("language", |s| {
+            s.set_subtitle_default_language(Some("ru,rus"));
+        })]);
     }
 
     #[test]

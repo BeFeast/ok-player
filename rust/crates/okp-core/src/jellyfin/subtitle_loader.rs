@@ -1,0 +1,418 @@
+//! The subtitle files that lie beside an open film on the server, one after another.
+//!
+//! libmpv reads only the film. A shell calls [`SubtitleLoader::begin`] when the engine has loaded
+//! one, asks for [`SubtitleLoader::next_file`] with each poll and adds that file to the engine, without
+//! choosing it. A file lives as long as its film is open: libmpv and the search in the
+//! text read it again.
+
+use super::subtitles;
+use serde_json::Value;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// How long the engine may take for one file before the next is given to it all the same.
+const ENGINE_WAIT: Duration = Duration::from_secs(2);
+
+/// The title that the track gets in the engine: the labels know it by that.
+pub const SUBTITLE_TITLE: &str = "Jellyfin";
+
+const FILE_PREFIX: &str = ".okp-server-subtitle-";
+
+/// One file of the server, readable for this user only. It is deleted with this.
+#[derive(Debug)]
+pub struct ServerSubtitle {
+    index: i32,
+    language: String,
+    file: tempfile::TempPath,
+    /// Locked for as long as the player has the file: see [`remove_left_behind`].
+    #[cfg(unix)]
+    _lock: std::fs::File,
+}
+
+impl ServerSubtitle {
+    /// The server's own number of the track, the same however often the film opens.
+    #[must_use]
+    pub fn index(&self) -> i32 {
+        self.index
+    }
+
+    /// Two or three small letters, `und` when the server does not know.
+    #[must_use]
+    pub fn language(&self) -> &str {
+        &self.language
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.file
+    }
+
+    fn write(index: i32, language: &str, srt: &str) -> std::io::Result<Self> {
+        // Neither the name of the film nor that of the server gets into the file system.
+        let mut file = tempfile::Builder::new()
+            .prefix(FILE_PREFIX)
+            .suffix(&format!(".{language}.srt"))
+            .tempfile()?;
+        #[cfg(unix)]
+        {
+            // Where the folder knows no locks, nobody can take the file for one left behind.
+            let _ = file.as_file().lock();
+            if !file.path().exists() {
+                // Another player was at its start and came before the lock.
+                return Self::write(index, language, srt);
+            }
+        }
+        file.write_all(srt.as_bytes())?;
+        #[cfg(unix)]
+        let (_lock, file) = file.into_parts();
+        #[cfg(not(unix))]
+        let file = file.into_temp_path();
+        Ok(Self {
+            index,
+            language: language.to_owned(),
+            file,
+            #[cfg(unix)]
+            _lock,
+        })
+    }
+}
+
+/// Delete the files of a player that was killed or crashed. Those of one that still runs are
+/// locked, and the lock ends with its process, however that ends.
+#[cfg(unix)]
+pub fn remove_left_behind() {
+    remove_left_behind_in(&std::env::temp_dir());
+}
+
+#[cfg(unix)]
+fn remove_left_behind_in(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(FILE_PREFIX)
+            && entry.file_type().is_ok_and(|it| it.is_file());
+        if ours
+            && let Ok(file) = std::fs::File::open(entry.path())
+            && file.try_lock().is_ok()
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Job {
+    cancelled: Arc<AtomicBool>,
+    arrivals: mpsc::Receiver<ServerSubtitle>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SubtitleLoader {
+    job: Option<Job>,
+    files: Vec<ServerSubtitle>,
+    /// So many of them were given to the engine, the last one at this time.
+    given: usize,
+    given_at: Option<Instant>,
+    /// The reader came to its end: there is nothing more to ask for.
+    complete: bool,
+}
+
+impl SubtitleLoader {
+    /// The engine has loaded `location`, maybe once more: it has none of the files now, and what
+    /// is still on its way for the film before is dropped.
+    pub fn begin(&mut self, location: &str) {
+        let location = location.to_owned();
+        self.begin_with(move |index| subtitles(&location, index));
+    }
+
+    fn begin_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
+        self.clear();
+        self.read_with(read);
+    }
+
+    /// Ask for what [`Self::stop`] left out of the film at `location`, or for all of it when
+    /// nothing was asked for. What is there stays and does not come again.
+    pub fn resume(&mut self, location: &str) {
+        let location = location.to_owned();
+        self.resume_with(move |index| subtitles(&location, index));
+    }
+
+    fn resume_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
+        if self.job.is_none() && !self.complete {
+            self.read_with(read);
+        }
+    }
+
+    fn read_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
+        let here: Vec<i32> = self.files.iter().map(ServerSubtitle::index).collect();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (sender, arrivals) = mpsc::channel();
+        let stop = Arc::clone(&cancelled);
+        let started = std::thread::Builder::new()
+            .name("okp-server-subtitles".to_owned())
+            .spawn(move || {
+                let Some(listing) = read(None) else { return };
+                // One at a time: the film and its seeks need the connection more.
+                for track in listing["tracks"].as_array().into_iter().flatten() {
+                    let index = track["index"]
+                        .as_i64()
+                        .and_then(|it| i32::try_from(it).ok());
+                    let (Some(index), Some(language)) = (index, track["language"].as_str()) else {
+                        continue;
+                    };
+                    if here.contains(&index) {
+                        continue;
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    // A file that cannot be read costs only itself.
+                    let Some(reply) = read(Some(index)) else {
+                        continue;
+                    };
+                    let srt = reply["srt"].as_str().filter(|srt| !srt.is_empty());
+                    let Some(Ok(file)) = srt.map(|srt| ServerSubtitle::write(index, language, srt))
+                    else {
+                        continue;
+                    };
+                    if sender.send(file).is_err() {
+                        return;
+                    }
+                }
+            });
+        self.job = started.is_ok().then_some(Job {
+            cancelled,
+            arrivals,
+        });
+    }
+
+    /// The next file for the engine, once that `has` the one before. It would add several at once in
+    /// any order, and they are in that of the server.
+    pub fn next_file(&mut self, has: impl FnOnce(&Path) -> bool) -> Option<&ServerSubtitle> {
+        self.take_in();
+        let next = self.files.get(self.given)?;
+        if let (Some(at), Some(last)) = (self.given_at, self.given.checked_sub(1))
+            && at.elapsed() < ENGINE_WAIT
+            && !has(self.files[last].path())
+        {
+            return None;
+        }
+        self.given += 1;
+        self.given_at = Some(Instant::now());
+        Some(next)
+    }
+
+    fn take_in(&mut self) {
+        while let Some(job) = &self.job {
+            match job.arrivals.try_recv() {
+                Ok(file) => self.files.push(file),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.job = None;
+                    self.complete = true;
+                }
+            }
+        }
+    }
+
+    /// Whether the engine may still get a file.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.is_loading() || self.given < self.files.len()
+    }
+
+    fn is_loading(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Ask for no more. What is there stays, for the engine has it.
+    pub fn stop(&mut self) {
+        self.job = None;
+    }
+
+    /// The film is gone, and its files with it.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The file that the engine has under `path`.
+    #[must_use]
+    pub fn index_of(&self, path: &str) -> Option<i32> {
+        let file = self.files.iter().find(|it| it.path() == Path::new(path));
+        file.map(ServerSubtitle::index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    const SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\nשלום\n";
+
+    fn listing() -> Value {
+        json!({"tracks":[
+            {"index":0,"language":"heb"},
+            {"index":1,"language":"rus"},
+            {"index":3,"language":"eng"},
+        ]})
+    }
+
+    /// The numbers that come until the server is done. The engine has each file at once.
+    fn all(loader: &mut SubtitleLoader) -> Vec<i32> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut came = Vec::new();
+        loop {
+            let loading = loader.is_loading();
+            while let Some(file) = loader.next_file(|_| true) {
+                came.push(file.index());
+            }
+            if !loading {
+                return came;
+            }
+            assert!(Instant::now() < deadline, "the reader never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_costs_only_itself_and_all_go_with_the_film() {
+        let mut loader = SubtitleLoader::default();
+        loader.begin_with(|index| match index {
+            None => Some(listing()),
+            Some(1) => None,
+            Some(_) => Some(json!({"srt":SRT})),
+        });
+        assert_eq!(all(&mut loader), [0, 3]);
+        assert!(loader.next_file(|_| true).is_none(), "each comes once");
+        let paths: Vec<PathBuf> = loader.files.iter().map(|it| it.path().into()).collect();
+        for path in &paths {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), SRT);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+        assert_eq!(loader.index_of(paths[1].to_str().unwrap()), Some(3));
+        assert_eq!(loader.index_of("/films/Film.eng.srt"), None);
+        loader.stop();
+        assert!(paths.iter().all(|path| path.exists()));
+        loader.clear();
+        assert!(!paths.iter().any(|path| path.exists()));
+    }
+
+    #[test]
+    fn the_engine_gets_a_file_when_it_has_the_one_before() {
+        let mut loader = SubtitleLoader::default();
+        loader.begin_with(|index| Some(index.map_or_else(listing, |_| json!({"srt":SRT}))));
+        while loader.is_loading() {
+            loader.take_in();
+        }
+        let first = loader.next_file(|_| false).unwrap().path().to_owned();
+        assert!(loader.next_file(|_| false).is_none(), "it is still busy");
+        let next = loader
+            .next_file(|path| path == first)
+            .map(ServerSubtitle::index);
+        assert_eq!(next, Some(1));
+        // One that the engine never takes does not hold up the others for ever.
+        loader.given_at = Instant::now().checked_sub(ENGINE_WAIT);
+        let next = loader.next_file(|_| false).map(ServerSubtitle::index);
+        assert_eq!(next, Some(3));
+    }
+
+    #[test]
+    fn what_a_stop_left_out_comes_later_and_nothing_twice() {
+        let (go, wait) = mpsc::channel::<()>();
+        let mut loader = SubtitleLoader::default();
+        loader.begin_with(move |index| {
+            if index == Some(1) {
+                let _ = wait.recv();
+            }
+            Some(index.map_or_else(listing, |_| json!({"srt":SRT})))
+        });
+        while loader.next_file(|_| true).is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        loader.stop();
+        let _ = go.send(());
+        assert!(!loader.is_busy());
+
+        let (asked, log) = mpsc::channel();
+        let read = move |index: Option<i32>| {
+            let _ = asked.send(index);
+            Some(index.map_or_else(listing, |_| json!({"srt":SRT})))
+        };
+        loader.resume_with(read.clone());
+        assert_eq!(all(&mut loader), [1, 3]);
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), [None, Some(1), Some(3)]);
+        // With all of them here the server is not asked again.
+        loader.stop();
+        loader.resume_with(read);
+        assert!(!loader.is_busy());
+        assert_eq!(log.try_iter().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_removes_what_a_killed_player_left_and_nothing_of_one_that_runs() {
+        let folder = tempfile::tempdir().unwrap();
+        let of_running = ServerSubtitle::write(0, "heb", SRT).unwrap();
+        let running = folder.path().join(format!("{FILE_PREFIX}running.srt"));
+        let left = folder.path().join(format!("{FILE_PREFIX}left.srt"));
+        let other = folder.path().join("Film.srt");
+        for path in [&running, &left, &other] {
+            std::fs::write(path, SRT).unwrap();
+        }
+        let lock = std::fs::File::open(&running).unwrap();
+        lock.lock().unwrap();
+        remove_left_behind_in(folder.path());
+        assert!(running.exists() && other.exists() && !left.exists());
+        // The end of the process ends its lock.
+        drop(lock);
+        remove_left_behind_in(folder.path());
+        assert!(!running.exists() && other.exists());
+
+        remove_left_behind_in(of_running.path().parent().unwrap());
+        assert!(of_running.path().exists());
+    }
+
+    #[test]
+    fn what_comes_after_another_film_was_opened_is_dropped() {
+        for late in [Some(json!({"srt":SRT})), None] {
+            let (go, wait) = mpsc::channel::<()>();
+            let (written, asked) = mpsc::channel();
+            let mut loader = SubtitleLoader::default();
+            loader.begin_with(move |index| match index {
+                None => Some(listing()),
+                Some(index) => {
+                    let _ = written.send(index);
+                    let _ = wait.recv();
+                    late.clone()
+                }
+            });
+            assert_eq!(asked.recv(), Ok(0));
+            loader.begin_with(|index| {
+                Some(match index {
+                    None => json!({"tracks":[{"index":7,"language":"ukr"}]}),
+                    Some(_) => json!({"srt":SRT}),
+                })
+            });
+            go.send(()).unwrap();
+            // The first reader ends without asking for the next file.
+            assert!(asked.recv().is_err());
+            assert_eq!(all(&mut loader), [7]);
+            assert_eq!(loader.files.len(), 1);
+        }
+    }
+}
