@@ -7,16 +7,19 @@ The canonical repository and issue tracker are [Forgejo](https://git.oklabs.uk/B
 check: repository gates, formatting, Clippy and the workspace tests. "Linux smokes" runs
 the packaging policy tests, the virtual display smokes and the longest playback test on
 `main`, and on pull requests that touch what they cover. The repository variable
-`RUST_CHECK_RUNNER` names the runner label of the required job; without it the job runs on
+`RUST_CHECK_RUNNER` names the runner label of the required job for same-repository pull
+requests; without it, and for pushes to `main` or pull requests from forks, the job runs on
 `ubuntu-latest`. The job always stays in its
-container, but Clippy and the tests of a pull request can go to the build queue, which runs
-them side by side. That needs four repository secrets: `OKP_QUEUE_KEY`,
+container, but Clippy and the tests of a same-repository pull request go to the build queue,
+which runs them side by side. That needs four repository secrets: `OKP_QUEUE_KEY`,
 `OKP_QUEUE_KNOWN_HOSTS`, `OKP_QUEUE_HOST` and `OKP_QUEUE_USER`. Only the step "Build queue
 client" gets them. The key can fetch the client and submit a task of this project to a
 machine that is deleted afterwards; the queue enforces that, not the workflow, because a pull
 request can change its workflow file. Forks get no secrets and pushes to `main` write the
-Cargo cache, so both stay in the container. So does a pull request when the queue does not
-answer: the step warns and the job goes on. Deleting `OKP_QUEUE_KEY` is the rollback.
+Cargo cache, so both stay in the container. When the build queue is enabled or
+`RUST_CHECK_RUNNER` is set, queue unavailability or a five-minute wait without a machine
+fails closed with exit 75 (`INFRASTRUCTURE, not a test failure`) instead of falling back to
+a local container build. Removing both `RUST_CHECK_RUNNER` and `OKP_QUEUE_KEY` is the rollback.
 The tasks are sent before the job's own short checks and
 awaited after them. The queue's machine installs what `scripts/ci-rust-requirements.sh workspace` lists. A task
 that finds itself on another machine installs nothing, stops and names what is missing. This

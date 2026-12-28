@@ -385,6 +385,5 @@ class Client(unittest.TestCase):
             self.assertEqual(outputs, "", (ssh, changes))
 
 
-
 if __name__ == "__main__":
     unittest.main()
