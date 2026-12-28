@@ -322,6 +322,21 @@ fn entry_cover(entry: &Value) -> Option<&str> {
     })
 }
 
+/// A video without a picture on the server: the player makes one from a frame of it.
+fn entry_without_picture(entry: &Value) -> Option<&str> {
+    let video = &entry["video"];
+    let may = entry["folder"] != true
+        && entry["posterHidden"] != true
+        && video["posterHidden"] != true
+        && entry_cover(entry).is_none();
+    video["id"].as_str().filter(|_| may)
+}
+
+/// Whose picture an entry shows, sooner or later.
+fn entry_picture(entry: &Value) -> Option<&str> {
+    entry_cover(entry).or_else(|| entry_without_picture(entry))
+}
+
 /// "S1 E3" for an episode.
 fn episode_label(video: &Value) -> Option<String> {
     (video["kind"] == "Episode").then(|| {
@@ -555,6 +570,9 @@ struct Model {
     requested_art: HashSet<String>,
     artwork_queue: std::collections::VecDeque<String>,
     fetching_art: bool,
+    /// Videos that wait for a frame of their own. One is made at a time.
+    still_queue: std::collections::VecDeque<String>,
+    making_still: bool,
     sort: LibrarySort,
     filter: String,
     busy: bool,
@@ -572,6 +590,7 @@ impl Model {
         self.music_albums.clear();
         self.requested_art.clear();
         self.artwork_queue.clear();
+        self.still_queue.clear();
     }
 
     /// Everything that some page lists now.
@@ -699,6 +718,8 @@ pub(crate) struct LibrarySurface {
     grid: gtk::FlowBox,
     status: gtk::Label,
     model: RefCell<Model>,
+    /// A video plays: the disk, the network and the decoder are its own, so no frames are made.
+    stills_wait: Arc<std::sync::atomic::AtomicBool>,
     /// The film or episode this library opened last, for the desktop's media controls.
     playing: RefCell<Option<PlayingVideo>>,
     returning: RefCell<Option<Returning>>,
@@ -982,6 +1003,7 @@ impl LibrarySurface {
             grid,
             status,
             model: RefCell::new(Model::default()),
+            stills_wait: Arc::default(),
             playing: RefCell::new(None),
             returning: RefCell::new(None),
             account: RefCell::new(None),
@@ -1884,6 +1906,16 @@ impl LibrarySurface {
             self.follow_restored(open, playhead);
         }
         self.viewing.follow(open, playhead, private);
+        let plays = open.is_some()
+            && playhead.is_none_or(|at| at.playing)
+            && self.state.borrow().lanes.active() == MediaLane::Video;
+        if self
+            .stills_wait
+            .swap(plays, std::sync::atomic::Ordering::AcqRel)
+            && !plays
+        {
+            self.make_next_still();
+        }
         if self.shelves_private.replace(private) != private {
             self.shelves_changed();
             if !private {
@@ -2517,13 +2549,18 @@ impl LibrarySurface {
     /// Show the shelves as they are now. What did not change is not drawn again.
     fn shelves_changed(&self) {
         let private = self.state.borrow().private_session;
-        let (overview, home, artwork) = {
+        let (overview, home, artwork, bare) = {
             let mut model = self.model.borrow_mut();
             let overview = model.shelves.overview(private);
             let home = model.shelves.home(private);
             let artwork: Vec<String> = home
                 .iter()
                 .filter_map(|movie| movie.cover.clone())
+                .collect();
+            let bare: Vec<String> = home
+                .iter()
+                .filter(|movie| movie.cover.is_none())
+                .map(|movie| movie.id.clone())
                 .collect();
             let overview_changed = model.overview != overview;
             let home_changed = model.home_movies != home;
@@ -2533,6 +2570,7 @@ impl LibrarySurface {
                 overview_changed && model.path.is_empty(),
                 home_changed,
                 artwork,
+                bare,
             )
         };
         if overview {
@@ -2540,6 +2578,7 @@ impl LibrarySurface {
         }
         if home {
             self.fetch_artwork(artwork);
+            self.make_stills(bare);
             self.notify_home_movies();
         }
     }
@@ -2746,7 +2785,12 @@ impl LibrarySurface {
             // again.
             let listed = model.listed();
             model.artwork_queue.retain(|id| listed.contains(id));
-            let waits: HashSet<_> = model.artwork_queue.iter().collect();
+            model.still_queue.retain(|id| listed.contains(id));
+            let waits: HashSet<_> = model
+                .artwork_queue
+                .iter()
+                .chain(&model.still_queue)
+                .collect();
             let textures = &model.textures;
             model
                 .requested_art
@@ -2910,7 +2954,9 @@ impl LibrarySurface {
         } else if !entries.is_empty() && self.status.text() != "Loading…" {
             self.status.set_visible(false);
         }
+        self.forget_waiting_stills();
         let mut wanted = Vec::new();
+        let mut bare = Vec::new();
         for entry in &entries {
             let card = if list {
                 self.entry_row(entry)
@@ -2919,8 +2965,10 @@ impl LibrarySurface {
             };
             self.grid.insert(&card, -1);
             wanted.extend(entry_cover(entry).map(str::to_owned));
+            bare.extend(entry_without_picture(entry).map(str::to_owned));
         }
         self.fetch_artwork(wanted);
+        self.make_stills(bare);
     }
 
     /// Which choice of Grid or List applies here: the open folder, or the overview.
@@ -2969,7 +3017,7 @@ impl LibrarySurface {
         icon.set_halign(gtk::Align::Center);
         icon.set_valign(gtk::Align::Center);
         thumb.set_child(Some(&icon));
-        if let Some(id) = entry_cover(entry) {
+        if let Some(id) = entry_picture(entry) {
             let picture = gtk::Picture::new();
             picture.set_size_request(thumb_w, thumb_h);
             picture.set_content_fit(gtk::ContentFit::Cover);
@@ -3099,7 +3147,7 @@ impl LibrarySurface {
         cover.set_size_request(cover_w, cover_h);
         cover.set_content_fit(gtk::ContentFit::Cover);
         cover.set_can_shrink(true);
-        if let Some(id) = entry_cover(entry) {
+        if let Some(id) = entry_picture(entry) {
             cover.set_widget_name(id);
             if let Some(texture) = self.model.borrow().textures.get(id) {
                 cover.set_paintable(Some(texture));
@@ -3242,13 +3290,19 @@ impl LibrarySurface {
 
         let hero = gtk::Box::new(gtk::Orientation::Horizontal, 24);
         hero.add_css_class("okp-library-details-hero");
+        let bare = entry_without_picture(&entry);
+        // A frame of the video is shown whole; a cover has the shape of the cards.
+        let (cover_w, cover_h) = if bare.is_some() {
+            (400, 225)
+        } else {
+            (180, 270)
+        };
         let poster = gtk::Picture::new();
-        poster.add_css_class("okp-library-cover");
-        poster.set_size_request(180, 270);
+        poster.set_size_request(cover_w, cover_h);
         poster.set_content_fit(gtk::ContentFit::Cover);
         poster.set_can_shrink(true);
-        poster.set_valign(gtk::Align::Start);
         let entry_id = entry_cover(&entry).unwrap_or(&id);
+        poster.set_widget_name(entry_id);
         let poster_tex = {
             let model = self.model.borrow();
             model
@@ -3257,10 +3311,34 @@ impl LibrarySurface {
                 .or_else(|| model.textures.get(&id))
                 .cloned()
         };
-        if let Some(tex) = poster_tex {
-            poster.set_paintable(Some(&tex));
+        poster.set_paintable(poster_tex.as_ref());
+        if poster_tex.is_some() && bare.is_none() {
+            poster.add_css_class("okp-library-cover");
+            poster.set_valign(gtk::Align::Start);
+            hero.append(&poster);
+        } else {
+            // Until the picture is there, or when there is none: the tile and glyph of the cards.
+            let cover = gtk::Overlay::new();
+            cover.add_css_class("okp-library-cover");
+            cover.set_size_request(cover_w, cover_h);
+            cover.set_overflow(gtk::Overflow::Hidden);
+            cover.set_valign(gtk::Align::Start);
+            let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            placeholder.add_css_class("okp-library-cover-placeholder");
+            let glyph = gtk::Image::from_icon_name("okp-video-x-generic-symbolic");
+            glyph.add_css_class("okp-library-cover-glyph");
+            glyph.set_pixel_size(40);
+            glyph.set_vexpand(true);
+            glyph.set_visible(poster_tex.is_none());
+            placeholder.append(&glyph);
+            cover.set_child(Some(&placeholder));
+            cover.add_overlay(&poster);
+            cover.set_measure_overlay(&poster, false);
+            hero.append(&cover);
+            if let Some(id) = bare.filter(|_| poster_tex.is_none()) {
+                self.make_still_first(id);
+            }
         }
-        hero.append(&poster);
 
         let info = gtk::Box::new(gtk::Orientation::Vertical, 10);
         info.set_hexpand(true);
@@ -4245,49 +4323,153 @@ impl LibrarySurface {
                 move |me, reply| {
                     me.model.borrow_mut().fetching_art = false;
                     me.fetch_next_artwork();
-                    let Some(images) = reply["images"].as_object() else {
-                        return;
-                    };
-                    let mut movie_hit = false;
-                    let mut music_hit = false;
-                    for (id, image) in images {
-                        let Some(encoded) = image.as_str() else {
-                            continue;
-                        };
-                        let bytes = glib::base64_decode(encoded);
-                        let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
-                        else {
-                            continue;
-                        };
-                        {
-                            let mut model = me.model.borrow_mut();
-                            model.textures.insert(id.clone(), texture.clone());
-                            if model
-                                .home_movies
-                                .iter()
-                                .any(|m| m.cover.as_ref() == Some(id))
-                            {
-                                movie_hit = true;
-                            }
-                            if model.music_albums.iter().any(|a| &a.id == id) {
-                                music_hit = true;
-                            }
-                        }
-                        me.apply_texture(id, &texture);
-                    }
-                    if movie_hit {
-                        me.notify_home_movies();
-                    }
-                    if music_hit {
-                        me.notify_music_albums();
-                    }
+                    me.show_images(&reply);
                 },
             );
         }
     }
 
+    /// Put the pictures of a reply wherever their items are shown.
+    fn show_images(&self, reply: &Value) {
+        let Some(images) = reply["images"].as_object() else {
+            return;
+        };
+        let mut movie_hit = false;
+        let mut music_hit = false;
+        for (id, image) in images {
+            let Some(encoded) = image.as_str() else {
+                continue;
+            };
+            let bytes = glib::base64_decode(encoded);
+            let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) else {
+                continue;
+            };
+            {
+                let mut model = self.model.borrow_mut();
+                model.textures.insert(id.clone(), texture.clone());
+                if model
+                    .home_movies
+                    .iter()
+                    .any(|m| m.cover.as_ref().unwrap_or(&m.id) == id)
+                {
+                    movie_hit = true;
+                }
+                if model.music_albums.iter().any(|a| &a.id == id) {
+                    music_hit = true;
+                }
+            }
+            self.apply_texture(id, &texture);
+        }
+        if movie_hit {
+            self.notify_home_movies();
+        }
+        if music_hit {
+            self.notify_music_albums();
+        }
+    }
+
+    /// The server has no picture for these videos: make one from a frame, one after another.
+    fn make_stills(&self, ids: Vec<String>) {
+        {
+            let mut model = self.model.borrow_mut();
+            for id in ids {
+                if !model.textures.contains_key(&id) && model.requested_art.insert(id.clone()) {
+                    model.still_queue.push_back(id);
+                }
+            }
+        }
+        self.make_next_still();
+    }
+
+    /// The page of this video is open: it does not wait for the others.
+    fn make_still_first(&self, id: &str) {
+        {
+            let mut model = self.model.borrow_mut();
+            if let Some(at) = model.still_queue.iter().position(|waits| waits == id) {
+                model.still_queue.remove(at);
+            } else if !model.requested_art.insert(id.to_owned()) {
+                return; // under way, or it came to nothing
+            }
+            model.still_queue.push_front(id.to_owned());
+        }
+        self.make_next_still();
+    }
+
+    /// Another page is shown: only Home still waits for its own.
+    fn forget_waiting_stills(&self) {
+        let mut guard = self.model.borrow_mut();
+        let model = &mut *guard;
+        let home: HashSet<_> = model.home_movies.iter().map(|movie| &movie.id).collect();
+        let requested = &mut model.requested_art;
+        model.still_queue.retain(|id| {
+            let stays = home.contains(id);
+            if !stays {
+                requested.remove(id);
+            }
+            stays
+        });
+    }
+
+    fn make_next_still(&self) {
+        if self.stills_wait.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let id = {
+            let mut model = self.model.borrow_mut();
+            if model.making_still {
+                return;
+            }
+            let Some(id) = model.still_queue.pop_front() else {
+                return;
+            };
+            model.making_still = true;
+            id
+        };
+        self.send(json!({"action":"still","id":id}), move |me, reply| {
+            let Some(stream) = reply["stream"].as_str().map(str::to_owned) else {
+                me.still_done(&reply);
+                return;
+            };
+            let session = me.client.borrow().clone();
+            let weak = Rc::downgrade(me);
+            let stop = Arc::clone(&me.stills_wait);
+            glib::spawn_future_local(async move {
+                let made =
+                    gtk::gio::spawn_blocking(move || crate::video_still::take(&stream, &stop));
+                let jpeg = made.await.ok().flatten();
+                let Some(me) = weak.upgrade() else { return };
+                if !Arc::ptr_eq(&session, &me.client.borrow()) {
+                    return; // another account has a queue of its own
+                }
+                let Some(jpeg) = jpeg else {
+                    if me.stills_wait.load(std::sync::atomic::Ordering::Acquire) {
+                        me.model.borrow_mut().still_queue.push_front(id); // a film has started
+                    }
+                    me.still_done(&Value::Null);
+                    return;
+                };
+                let image = glib::base64_encode(&jpeg);
+                me.send(
+                    json!({"action":"keepstill","id":id,"image":image.as_str()}),
+                    |me, reply| me.still_done(&reply),
+                );
+            });
+        });
+    }
+
+    fn still_done(&self, reply: &Value) {
+        self.model.borrow_mut().making_still = false;
+        self.show_images(reply);
+        self.make_next_still();
+    }
+
     fn apply_texture(&self, id: &str, texture: &gdk::Texture) {
-        let mut child = self.grid.first_child();
+        self.apply_texture_in(self.grid.first_child(), id, texture);
+        self.apply_texture_in(self.details_box.first_child(), id, texture);
+    }
+
+    fn apply_texture_in(&self, first: Option<gtk::Widget>, id: &str, texture: &gdk::Texture) {
+        let mut child = first;
         while let Some(widget) = child {
             if let Some(picture) = find_picture(&widget, id) {
                 picture.set_paintable(Some(texture));
@@ -4902,6 +5084,7 @@ pub(crate) const LIBRARY_CSS: &str = "
         .is-dark .okp-library-cover { background: @okp_dark_surface_raised; border: 1px solid @okp_dark_border_subtle; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.30); }
         .okp-library-cover-placeholder { border-radius: 0; border: none; }
         .is-light .okp-library-cover-placeholder { background: @okp_light_surface_raised; }
+        .is-light .okp-library-cover > .okp-library-cover-placeholder { background: alpha(@okp_light_text, 0.08); }
         .is-dark .okp-library-cover-placeholder { background: @okp_dark_surface_raised; }
         .is-light .okp-library-cover-glyph { color: alpha(@okp_light_text_muted, 0.72); }
         .is-dark .okp-library-cover-glyph { color: alpha(@okp_dark_text_muted, 0.72); }

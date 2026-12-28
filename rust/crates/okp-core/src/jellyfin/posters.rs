@@ -127,6 +127,32 @@ pub(super) fn video_thumbnail(
     Ok(None)
 }
 
+/// Where the frame that stands in for a missing picture is kept. The server has no version
+/// for it; another file under the same id has another length.
+fn still_path(cache: Option<&Cache>, id: &str, row: &Value) -> Option<PathBuf> {
+    cache?.path(id, &format!("still:{}", row["duration"])).ok()
+}
+
+pub(super) fn kept_still(cache: Option<&Cache>, id: &str, row: &Value) -> Option<String> {
+    read(&still_path(cache, id, row)?).map(|bytes| STANDARD.encode(bytes))
+}
+
+pub(super) fn keep_still(
+    cache: Option<&Cache>,
+    id: &str,
+    row: &Value,
+    image: &str,
+) -> Result<(), Failure> {
+    let bytes = STANDARD
+        .decode(image)
+        .map_err(|_| Failure::InvalidRequest)?;
+    validate_artwork(&bytes, false)?;
+    if let Some(path) = still_path(cache, id, row) {
+        let _ = save(&path, &bytes);
+    }
+    Ok(())
+}
+
 pub(super) fn get(
     server: &Server,
     id: &str,
