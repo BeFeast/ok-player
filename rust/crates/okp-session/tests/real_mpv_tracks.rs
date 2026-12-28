@@ -7,7 +7,7 @@ mod common;
 
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::{engine_lock, headless_config, wait_for, write_media_fixture, write_tone};
 use okp_session::Session;
@@ -523,9 +523,18 @@ fn subtitle_settings_language_autoload_secondary_and_style_apply_on_real_libmpv(
     root.close().expect("fixture directory is removed");
 }
 
-/// Replay the line from 1.3 s, paused and with subtitles off. Returns whether it was seen to play
-/// with the temporary track, and where it was paused again.
-fn replayed_line(session: &Session) -> (bool, f64) {
+/// One replay of the line at 1.3 s, paused and with subtitles off.
+#[derive(Debug)]
+struct Replayed {
+    /// Seen to play from before `origin`, with the temporary track.
+    played: bool,
+    origin: f64,
+    paused_at: f64,
+    /// The longest time between two looks.
+    unseen: Duration,
+}
+
+fn replayed_line(session: &Session) -> Replayed {
     use okp_session::protocol::{SeekMode, SeekPrecision, SubtitleAction, SubtitleActionResult};
 
     accepted(session.dispatch(&Command::Seek {
@@ -533,17 +542,26 @@ fn replayed_line(session: &Session) -> (bool, f64) {
         mode: SeekMode::Absolute,
         precision: SeekPrecision::Exact,
     }));
+    let mut origin = None;
+    let mut rests = Instant::now();
     assert!(
         wait_for(|| {
             let snapshot = session.snapshot();
             // Once sound has played, libmpv can put the same seek up to 0.2 s earlier.
+            let position = snapshot.time_pos.filter(|p| (p - 1.3).abs() < 0.25);
+            if position != origin {
+                (origin, rests) = (position, Instant::now());
+            }
             snapshot.status == Status::Paused
-                && snapshot.time_pos.is_some_and(|p| (p - 1.3).abs() < 0.25)
+                && origin.is_some()
                 && tracks(session).subtitles[0].selected
+                && rests.elapsed() >= Duration::from_millis(200)
         }),
         "Could not position fixture: {:?}",
         session.snapshot()
     );
+    let origin = origin.unwrap();
+    let mut looked = Instant::now();
     let result = session.dispatch(&Command::Subtitles {
         action: SubtitleAction::ReplayDialogue {},
     });
@@ -552,27 +570,34 @@ fn replayed_line(session: &Session) -> (bool, f64) {
         "{result:?}"
     );
     let mut played = false;
+    let mut unseen = Duration::ZERO;
     let mut rests: Option<Instant> = None;
     let ended = wait_for(|| {
         let snapshot = session.snapshot();
         let off = tracks(session).subtitles[0].selected;
-        played |= snapshot.status == Status::Playing
-            && snapshot.time_pos.is_some_and(|p| p < 1.0)
-            && !off;
-        let paused =
-            snapshot.status == Status::Paused && snapshot.time_pos.is_some_and(|p| p >= 1.0) && off;
+        unseen = unseen.max(looked.elapsed());
+        looked = Instant::now();
+        let position = snapshot.time_pos.unwrap_or_default();
+        played |= snapshot.status == Status::Playing && position < origin - 0.1 && !off;
+        let paused = snapshot.status == Status::Paused && off;
         if !paused {
             rests = None;
         }
         // Before the replay begins it looks the same for a moment.
-        paused && (played || rests.get_or_insert_with(Instant::now).elapsed().as_millis() >= 500)
+        paused && rests.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(500)
     });
     assert!(
         ended,
         "Replay did not restore Off and pause: {:?}",
         session.snapshot()
     );
-    (played, session.snapshot().time_pos.unwrap_or_default())
+    let paused_at = session.snapshot().time_pos.unwrap_or_default();
+    Replayed {
+        played,
+        origin,
+        paused_at,
+        unseen,
+    }
 }
 
 #[test]
@@ -596,15 +621,19 @@ fn real_mpv_replays_a_line_from_off_and_pauses_again_with_subtitles_off() {
         kind: TrackKind::Subtitle,
         id: None,
     }));
-    // The replay takes a second. A busy machine can miss it, or pause it late, now and then; a
-    // player that does not replay, or stops at the wrong place, does so each time.
-    let mut attempts = Vec::new();
+    // The replay takes a second. A test that did not look for a while can have missed it, or have
+    // kept the session from pausing in time, and tries again. Without that the player is wrong.
     let exact = (0..5).any(|_| {
-        let (played, position) = replayed_line(&session);
-        attempts.push((played, position));
-        played && position < 1.75
+        let replay = replayed_line(&session);
+        let place = replay.origin - 0.05..replay.origin + 0.45;
+        let right = replay.played && place.contains(&replay.paused_at);
+        assert!(
+            right || replay.unseen > Duration::from_millis(200),
+            "{replay:?}"
+        );
+        right
     });
-    assert!(exact, "(played, paused at): {attempts:?}");
+    assert!(exact, "no replay was seen in five attempts");
     drop(session);
     root.close().unwrap();
 }
