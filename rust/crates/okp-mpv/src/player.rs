@@ -5753,10 +5753,11 @@ mod tests {
         fs::write(&song, wav).unwrap();
         let text = "1\n00:00:01,000 --> 00:00:02,000\nПервая\n\n\
             2\n00:00:02,100 --> 00:00:02,200\n\n\
-            3\n00:00:02,800 --> 00:00:02,600\nНазад\n\n\
+            3\n00:00:02,300 --> 00:00:02,100\nНазад\n\n\
             4\n00:00:03,000 --> 00:00:04,000\n- Да.\n\n- Нет.\n\n\
             5\n00:00:05,000 --> 00:00:06,000\n- מי שם?\n- אני.\n";
-        fs::write(dir.path().join("Film.srt"), text).unwrap();
+        let text = okp_core::srt::without_reversed_cues(text);
+        fs::write(dir.path().join("Film.srt"), &*text).unwrap();
         let mut mpv = test_mpv();
         mpv.start_event_pump_without_audio_devices();
         mpv.load_file(&song).unwrap();
@@ -5775,7 +5776,10 @@ mod tests {
             seen.push(shown.unwrap_or_default());
         }
         assert_eq!(seen[0], "Первая");
-        assert_eq!(seen[1], "", "neither the empty cue nor the reversed one");
+        assert_eq!(
+            seen[1], "",
+            "neither the empty cue nor the reversed one, which libmpv shows until the next"
+        );
         assert!(seen[2].starts_with("- Да."), "{seen:?}");
         assert_eq!(seen[3], "", "{seen:?}");
         assert_eq!(seen[4], "- מי שם?\n- אני.");

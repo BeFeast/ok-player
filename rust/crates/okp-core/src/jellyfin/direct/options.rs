@@ -247,8 +247,8 @@ pub(super) fn resolve(
                 "/Videos/{}/{version}/Subtitles/{index}/0/Stream.srt",
                 item.simple()
             );
-            let bytes = match server.get_bytes(&path, &[]) {
-                Ok(bytes) if std::str::from_utf8(&bytes).is_ok_and(subtitles::valid_srt) => bytes,
+            let text = match server.get_bytes(&path, &[]).map(String::from_utf8) {
+                Ok(Ok(text)) if subtitles::valid_srt(&text) => text,
                 Err(failure @ (Failure::Expired | Failure::Denied)) => return Err(failure),
                 // The film is worth more than its subtitle.
                 _ => continue,
@@ -259,7 +259,8 @@ pub(super) fn resolve(
                 .map(|track| track.language)
                 .ok_or(Failure::InvalidRequest)?;
             let mut file = subtitles::page_file(&language).map_err(|_| Failure::Unavailable)?;
-            file.write_all(&bytes).map_err(|_| Failure::Unavailable)?;
+            file.write_all(crate::srt::without_reversed_cues(&text).as_bytes())
+                .map_err(|_| Failure::Unavailable)?;
             let path = file.path().to_str().ok_or(Failure::Unavailable)?.to_owned();
             initial.options.push(("sub-file", path.clone()));
             initial.options.push((

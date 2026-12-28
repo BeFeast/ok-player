@@ -375,7 +375,9 @@ impl SubtitleServices {
         }
         self.preview = None;
         let preview = match (media, action) {
-            (media, Action::Local { path, offset }) => Preview::local(media, path, offset)?,
+            (media, Action::Local { path, offset }) => {
+                Preview::local(media, path, offset, private)?
+            }
             (Some(media), Action::Suggest) => return Ok(json!({"title":suggestion(&media)})),
             (
                 media,
@@ -726,18 +728,29 @@ fn plain(text: &str) -> String {
 }
 
 impl Preview {
-    fn local(media: Option<PathBuf>, path: PathBuf, offset: f64) -> Result<Self> {
+    fn local(media: Option<PathBuf>, path: PathBuf, offset: f64, private: bool) -> Result<Self> {
         let extension = path
             .extension()
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase);
         match (extension.as_deref(), media) {
-            (Some("srt"), movie) => Ok(Self {
-                contents: String::from_utf8(read_local(&path)?)
-                    .map_err(|_| "Choose an SRT file encoded as UTF-8.")?,
-                target: movie.map_or(PreviewTarget::ExistingSrt(path), PreviewTarget::SidecarFor),
-                scribe: false,
-            }),
+            (Some("srt"), movie) => {
+                let text = String::from_utf8(read_local(&path)?)
+                    .map_err(|_| "Choose an SRT file encoded as UTF-8.")?;
+                let contents = srt::without_reversed_cues(&text).into_owned();
+                let (contents, target) = match movie {
+                    Some(movie) => (contents, PreviewTarget::SidecarFor(movie)),
+                    // The viewer's own file is played as it is, or as a copy without such cues.
+                    // A private session makes no copies.
+                    None if private || contents == text => (text, PreviewTarget::ExistingSrt(path)),
+                    None => (contents, PreviewTarget::Playback("und".into())),
+                };
+                Ok(Self {
+                    contents,
+                    target,
+                    scribe: false,
+                })
+            }
             (Some("json"), Some(movie)) => Ok(Self {
                 contents: convert(&read_local(&path)?, None, offset)?,
                 target: PreviewTarget::SidecarFor(movie),
@@ -1580,6 +1593,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(call(&mut client, &media, action.clone())["count"], 1);
+        let saved = call(&mut client, &media, json!({"action":"save"}));
+        let saved = fs::read_to_string(saved["path"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            format!("{text}\r\n"),
+            "libmpv would show it for long"
+        );
         fs::write(&file, "<html>sign in</html>").unwrap();
         assert_eq!(call(&mut client, &media, action)["error"], NO_CUES);
         assert!(call(&mut client, &media, json!({"action":"save"}))["error"].is_string());

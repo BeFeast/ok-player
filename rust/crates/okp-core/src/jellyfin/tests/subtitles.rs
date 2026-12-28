@@ -244,7 +244,8 @@ fn a_damaged_cue_costs_itself_and_not_the_file_nor_the_film() {
     responses.push((200, DAMAGED.as_bytes().to_vec(), ""));
     let (address, calls) = serve_with_headers(responses);
     let (_client, uri, _reader) = open(&address);
-    assert_eq!(subtitles(&uri, Some(1)).unwrap(), json!({"srt": DAMAGED}));
+    let shown = DAMAGED.replace("3\n00:00:02,500 --> 00:00:02,300\nНазад\n\n", "");
+    assert_eq!(subtitles(&uri, Some(1)).unwrap(), json!({"srt": shown}));
     calls.join().unwrap();
 
     // Chosen on the page: a damaged file plays, and one that cannot be read leaves the film alone.

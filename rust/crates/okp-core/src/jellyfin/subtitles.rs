@@ -258,7 +258,7 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
         if !valid_srt(text) {
             return None;
         }
-        json!({"srt":text})
+        json!({"srt":srt::without_reversed_cues(text)})
     } else {
         // The film and the edition by names of their own, the same however it was opened.
         let mut reply = json!({
@@ -275,7 +275,8 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
 }
 
 /// The server's file has to begin like SubRip and to have a cue that can be
-/// shown; a cue that cannot costs only itself, and libmpv leaves it out as well.
+/// shown; a cue that cannot costs only itself. libmpv leaves out an empty one,
+/// and [`srt::without_reversed_cues`] one that ends before it begins.
 /// An error page is no such file.
 pub(super) fn valid_srt(text: &str) -> bool {
     if text.contains('\0') {
