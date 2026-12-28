@@ -13,15 +13,22 @@ pub enum TransportStep {
     Item,
 }
 
-/// The step the transport offers: chapters when the media has them, otherwise the items of Up
-/// Next. `None` when there is nothing to step to, so the buttons have no place on the bar.
-pub fn transport_step(chapters: usize, queued_items: usize) -> Option<TransportStep> {
-    if chapters > 0 {
+/// The step of a press of Previous (`-1`) or Next (`1`), `current` being the chapter that plays
+/// of `chapters`: another chapter while there is one that way, then the items of Up Next. At the
+/// first or last chapter of a lone item it stays a chapter, and the press does nothing. `None`
+/// when there is nothing to step to, so the buttons have no place on the bar.
+pub fn transport_step(
+    current: Option<usize>,
+    chapters: usize,
+    direction: i32,
+    queued_items: usize,
+) -> Option<TransportStep> {
+    if jump_target(current, direction, chapters).is_some() {
         Some(TransportStep::Chapter)
     } else if queued_items > 1 {
         Some(TransportStep::Item)
     } else {
-        None
+        (chapters > 0).then_some(TransportStep::Chapter)
     }
 }
 
@@ -193,19 +200,26 @@ mod tests {
 
     #[test]
     fn transport_steps_through_chapters_first_then_the_queue() {
-        // (chapters, queued items) -> what a press steps through.
-        for (chapters, queued, step) in [
-            (3, 1, Some(TransportStep::Chapter)),
-            (3, 12, Some(TransportStep::Chapter)),
-            (0, 12, Some(TransportStep::Item)),
-            (0, 2, Some(TransportStep::Item)),
-            (0, 1, None),
-            (0, 0, None),
+        use TransportStep::{Chapter, Item};
+        // (current, chapters, queued items) -> what Previous and Next step through.
+        for (current, chapters, queued, previous, next) in [
+            (Some(0), 3, 12, Some(Item), Some(Chapter)),
+            (Some(1), 3, 12, Some(Chapter), Some(Chapter)),
+            (Some(2), 3, 12, Some(Chapter), Some(Item)),
+            (None, 3, 12, Some(Item), Some(Chapter)), // before the first chapter
+            (Some(0), 1, 12, Some(Item), Some(Item)),
+            // Nothing else is queued.
+            (Some(0), 3, 1, Some(Chapter), Some(Chapter)),
+            (Some(2), 3, 1, Some(Chapter), Some(Chapter)),
+            (None, 0, 12, Some(Item), Some(Item)),
+            (None, 0, 2, Some(Item), Some(Item)),
+            (None, 0, 1, None, None),
+            (None, 0, 0, None, None),
         ] {
             assert_eq!(
-                transport_step(chapters, queued),
-                step,
-                "{chapters} chapters, {queued} queued"
+                [-1, 1].map(|way| transport_step(current, chapters, way, queued)),
+                [previous, next],
+                "chapter {current:?} of {chapters}, {queued} queued"
             );
         }
     }
