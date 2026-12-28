@@ -1048,6 +1048,12 @@ fn not_there() -> (u16, Vec<u8>, &'static str) {
     (404, Vec::new(), "")
 }
 
+/// What is above a film that a search found: nothing but its library.
+fn above() -> (u16, Vec<u8>, &'static str) {
+    let above = json!([root(1, "Films", "movies")]);
+    (200, above.to_string().into_bytes(), "")
+}
+
 fn folder_node(root: u128, folder: u128) -> String {
     format!(
         "/v1/browse?node=jellyfin.folder.{}.{}",
@@ -1092,6 +1098,7 @@ fn a_refused_library_does_not_stop_a_search_of_the_others() {
             denied(),
             page(vec![row(3, 30, "Space", "Series")], 1),
             page(vec![row(1, 11, "Space film", "Movie")], 1),
+            above(),
             // Once more, and nothing is found.
             denied(),
             page(vec![], 0),
@@ -1413,6 +1420,7 @@ fn a_film_from_a_search_is_asked_for_again_after_a_refusal() {
         vec![root(1, "Films", "movies"), root(4, "Lectures", "movies")],
         vec![
             page(vec![film(11), film(41)], 2),
+            above(),
             denied(),
             not_there(),
             item(film(41)),
@@ -1553,6 +1561,7 @@ fn a_film_that_the_server_denied_stays_closed_though_a_shelf_of_the_window_has_i
         vec![
             page(vec![film()], 1),
             page(vec![film()], 1),
+            above(),
             denied(),
             not_there(),
             not_there(),
@@ -1808,7 +1817,7 @@ fn a_refusal_leaves_a_queued_film_that_is_not_from_there() {
     let (client, calls) = library(
         &[],
         vec![root(1, "Films", "movies")],
-        vec![page(vec![], 0), films(), denied()],
+        vec![page(vec![], 0), films(), above(), denied()],
     );
     opens(&client, 1, 1);
     let (player, token) = Player::with_library(&client);

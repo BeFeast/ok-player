@@ -615,6 +615,144 @@ fn virtual_album_cannot_launder_a_denied_item_through_a_physical_page() {
 }
 
 #[test]
+fn a_video_deep_inside_an_open_folder_is_found_from_there() {
+    let library = root(1, "Published", "homevideos");
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![library.clone()]),
+        page(vec![child(1, 2, "Channel", "Folder")]),
+        page(vec![child(3, 4, "Symphony - Take 04", "Video")]),
+        body(&json!([library]).to_string()),
+        refusal(),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let find = |client: &mut Jellyfin, parent: u128| {
+        request(
+            client,
+            json!({"action":"find","root":format!("{:032x}", 1),
+            "parent":format!("{parent:032x}"),"query":" take "}),
+        )
+    };
+    // The server is not even asked about a folder that nothing has listed.
+    assert!(find(&mut client, 2)["error"].is_string());
+    children(&mut client, 1, 1, 0);
+    let found = find(&mut client, 2);
+    assert_eq!(found["items"][0]["title"], "Symphony - Take 04");
+    assert!(client.catalogue.title(&format!("{:032x}", 4)).is_ok());
+    // What was found goes with its library when the server closes that.
+    assert_eq!(children(&mut client, 1, 1, 0)["accessDenied"], true);
+    assert!(client.catalogue.title(&format!("{:032x}", 4)).is_err());
+    let log = calls.join().unwrap();
+    let search = &log[3].line;
+    assert!(search.contains(&format!("parentId={:032x}", 2)));
+    assert!(search.contains("recursive=true"));
+    assert!(search.contains("searchTerm=take"));
+}
+
+#[test]
+fn a_server_that_ignores_the_text_inside_a_collection_is_not_asked() {
+    let films = || page(vec![node(4, "River", "Movie"), node(5, "Sea", "Movie")]);
+    for kind in ["BoxSet", "Playlist"] {
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Gathered", "boxsets")]),
+            page(vec![child(1, 2, "Water", kind)]),
+            films(),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        request(
+            &mut client,
+            json!({"action":"visibility","libraries":true,"show_adult":false,
+            "private_libraries":[]}),
+        );
+        children(&mut client, 1, 1, 0);
+        let find = json!({"action":"find","root":format!("{:032x}", 1),
+            "parent":format!("{:032x}", 2),"query":"river"});
+        assert_eq!(request(&mut client, find)["items"], json!([]), "{kind}");
+        let inside = children(&mut client, 1, 2, 0);
+        assert_eq!(inside["entries"].as_array().unwrap().len(), 2, "{kind}");
+        let log = calls.join().unwrap();
+        assert!(!log.iter().any(|call| call.line.contains("searchTerm")));
+    }
+}
+
+#[test]
+fn a_search_finds_nothing_in_a_folder_that_browsing_hides() {
+    let library = root(1, "Published", "homevideos");
+    let folders = || {
+        page(vec![
+            child(1, 2, "Open", "Folder"),
+            child(1, 3, "XXX", "Folder"),
+        ])
+    };
+    let videos = || {
+        page(vec![
+            child(2, 4, "Take one", "Video"),
+            child(3, 5, "Take two", "Video"),
+            child(9, 6, "Take three", "Video"),
+        ])
+    };
+    let above =
+        |n: u128, name: &str| body(&json!([child(1, n, name, "Folder"), library]).to_string());
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![library.clone()]),
+        folders(),
+        videos(),
+        above(2, "Open"),
+        above(3, "XXX"),
+        (404, Vec::new()),
+        videos(),
+        (404, Vec::new()), // only what is not known yet is asked for again
+        page(vec![library.clone()]),
+        folders(),
+        videos(),
+        videos(),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let id = |n: u128| format!("{n:032x}");
+    let mut found = |show_adult: bool| {
+        request(
+            &mut client,
+            json!({"action":"visibility","libraries":true,"show_adult":show_adult,
+            "private_libraries":[]}),
+        );
+        let listed = children(&mut client, 1, 1, 0)["entries"]
+            .as_array()
+            .unwrap()
+            .len();
+        let find = json!({"action":"find","root":id(1),"parent":id(1),"query":"take"});
+        let search = json!({"action":"search","browse":true,"query":"take"});
+        let titles = [find, search].map(|asked| {
+            let reply = request(&mut client, asked);
+            let items = reply["items"].as_array().unwrap().iter();
+            items.map(|item| item["title"].clone()).collect::<Vec<_>>()
+        });
+        if !show_adult {
+            assert!(client.catalogue.title(&id(4)).is_ok());
+            for hidden in [5, 6] {
+                let play = json!({"action":"play","id":id(hidden)});
+                assert!(request(&mut client, play)["error"].is_string());
+            }
+        }
+        (listed, titles)
+    };
+    assert_eq!(
+        found(false),
+        (1, [vec![json!("Take one")], vec![json!("Take one")]])
+    );
+    let (listed, titles) = found(true);
+    assert_eq!((listed, titles.map(|all| all.len())), (2, [3, 3]));
+    let log = calls.join().unwrap();
+    assert_eq!(log.len(), 13);
+    assert!(!log.iter().any(|call| call.line.contains("/PlaybackInfo")));
+}
+
+#[test]
 fn missing_parent_needs_proof_and_a_foreign_parent_never_issues_a_grant() {
     let visible = root(1, "Home", "unknown");
     let other = root(2, "New", "trailers");

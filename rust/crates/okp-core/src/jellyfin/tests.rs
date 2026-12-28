@@ -159,6 +159,14 @@ fn serve_with_writer(
                     saved_lookup = false;
                     continue;
                 }
+                // A search asks what is above what it found. A test about something else
+                // does not script that: it is all in a plain library then.
+                if request.line.contains("/Ancestors") && status == 200 && body.starts_with(b"{") {
+                    let library = json!([{"Id":Uuid::from_u128(0xf00d),"Name":"Library",
+                        "Type":"CollectionFolder"}]);
+                    answer(stream, &(200, library.to_string()));
+                    continue;
+                }
                 if questions == 0 || !request.line.contains("/Users/Me ") {
                     break (stream, request);
                 }

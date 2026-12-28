@@ -194,6 +194,37 @@ fn entry_year(entry: &Value) -> Option<u64> {
         .or_else(|| entry["video"]["year"].as_u64())
 }
 
+/// What the filter shows: the rows of the open page that match, then the videos the server
+/// found deeper inside.
+fn filtered_entries(
+    entries: &[Value],
+    filter: &str,
+    found: &[Value],
+    sort: LibrarySort,
+) -> Vec<Value> {
+    let mut shown = arrange_entries(entries, filter, LibrarySort::Default);
+    let listed: HashSet<_> = shown.iter().map(|row| row["id"].clone()).collect();
+    let deeper = found.iter().filter(|row| !listed.contains(&row["id"]));
+    shown.extend(deeper.cloned());
+    arrange_entries(&shown, "", sort)
+}
+
+/// A video that a search listed, as a row of a folder.
+fn found_entry(video: Value) -> Value {
+    let mut entry = json!({
+        "id": video["id"].clone(),
+        "title": video["title"].clone(),
+        "year": video["year"].clone(),
+        "folder": false,
+        "artwork": video["artwork"].clone(),
+    });
+    if let Some(label) = episode_label(&video) {
+        entry["episodeLabel"] = label.into();
+    }
+    entry["video"] = video;
+    entry
+}
+
 /// How a Library entry plays, or opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EntryAction {
@@ -639,10 +670,27 @@ struct Model {
     making_still: bool,
     sort: LibrarySort,
     filter: String,
+    found: Option<Found>,
     busy: bool,
     /// Grid or List as the user chose it, per collection or folder, for this session.
     chosen_views: HashMap<String, LibraryView>,
 }
+
+/// What the server found for the filter inside the page on screen.
+struct Found {
+    /// The open folder, empty on the overview page, and the words looked for.
+    page: String,
+    query: String,
+    turn: u64,
+    rows: Vec<Value>,
+    searching: bool,
+    error: Option<String>,
+}
+
+/// The viewer is still typing until this long after the text changed last.
+const SEARCH_PAUSE: Duration = Duration::from_millis(300);
+const SEARCHING: &str = "Searching…";
+const NO_MATCH: &str = "Nothing here matches the filter.";
 
 impl Model {
     /// Nothing of the library is listed any more. Covers that were asked for may never come: the
@@ -655,6 +703,48 @@ impl Model {
         self.requested_art.clear();
         self.artwork_queue.clear();
         self.still_queue.clear();
+        self.found = None;
+    }
+
+    /// Another search follows, or none. The client forgets what the last one listed, so the covers
+    /// that it still waits for would never come. They are asked for when something lists them again.
+    fn drop_found(&mut self) -> Option<Found> {
+        let found = self.found.take()?;
+        let listed = self.listed();
+        let gone: HashSet<_> = found
+            .rows
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .filter(|id| !listed.contains(*id) && !self.textures.contains_key(*id))
+            .collect();
+        self.artwork_queue.retain(|id| !gone.contains(id.as_str()));
+        self.still_queue.retain(|id| !gone.contains(id.as_str()));
+        self.requested_art.retain(|id| !gone.contains(id.as_str()));
+        Some(found)
+    }
+
+    fn searches(&self, turn: u64) -> bool {
+        self.found.as_ref().is_some_and(|found| found.turn == turn)
+    }
+
+    /// The search that belongs to the filter and the page on screen, when there is something to
+    /// look for. A folder that has not been listed yet cannot be searched, nor can music.
+    fn wanted_search(&self) -> Option<(String, String, Value)> {
+        let query = self.filter.trim();
+        if query.chars().count() < 2 {
+            return None;
+        }
+        let (page, mut request) = match self.path.last() {
+            Some(folder) if folder.music || folder.next == Some(0) => return None,
+            Some(folder) => (
+                folder.id.clone(),
+                json!({"action":"find","root":folder.root,"parent":folder.id}),
+            ),
+            None if self.overview.is_empty() => return None,
+            None => (String::new(), overview_request("search")),
+        };
+        request["query"] = query.into();
+        Some((page, query.to_owned(), request))
     }
 
     /// Everything that some page lists now.
@@ -665,7 +755,8 @@ impl Model {
             &self.shelves.movies,
         ];
         let folders = self.path.iter().map(|folder| &folder.entries);
-        let rows = shelves.into_iter().chain(folders).flatten();
+        let found = self.found.iter().map(|found| &found.rows);
+        let rows = shelves.into_iter().chain(folders).chain(found).flatten();
         let rows = rows
             .flat_map(|row| [&row["id"], &row["seriesPoster"]["id"]])
             .filter_map(Value::as_str);
@@ -803,6 +894,7 @@ pub(crate) struct LibrarySurface {
     /// How often "Show adult content" was turned off. What was asked for before that is answered
     /// under a policy that is over.
     hidings: Cell<u64>,
+    search_turn: Cell<u64>,
     /// The libraries that the server lists without adult content.
     plain_roots: RefCell<HashSet<String>>,
     /// The photos that are open, each in a window of its own.
@@ -1077,6 +1169,7 @@ impl LibrarySurface {
             policy_owed: Cell::new(false),
             policy_sent: Cell::new(None),
             hidings: Cell::new(0),
+            search_turn: Cell::new(0),
             plain_roots: RefCell::default(),
             photo_windows: RefCell::default(),
             plays_asked: Cell::new(0),
@@ -1235,6 +1328,18 @@ impl LibrarySurface {
             if let Some(me) = me.upgrade() {
                 me.model.borrow_mut().filter = entry.text().to_string();
                 me.render_grid();
+            }
+        });
+        // Enter looks again after a search that failed.
+        let me = Rc::downgrade(&surface);
+        surface.toolbar.filter.connect_activate(move |_| {
+            if let Some(me) = me.upgrade() {
+                let failed = |found: &Found| found.error.is_some();
+                if me.model.borrow().found.as_ref().is_some_and(failed) {
+                    me.model.borrow_mut().drop_found();
+                    me.status.set_visible(false);
+                    me.render_grid();
+                }
             }
         });
         // In a narrow window the filter is a field only while it is asked for: the
@@ -1904,13 +2009,20 @@ impl LibrarySurface {
     /// Queue one request; it runs on a worker after the ones before it, and `done` sees the
     /// reply on the main thread.
     fn send(&self, request: Value, done: impl FnOnce(&Rc<Self>, Value) + 'static) {
+        self.send_while(request, || true, done);
+    }
+
+    /// The same for a request that goes unsent when it is not `wanted` any more in its turn.
+    fn send_while(
+        &self,
+        request: Value,
+        wanted: impl Fn() -> bool + 'static,
+        done: impl FnOnce(&Rc<Self>, Value) + 'static,
+    ) {
         let Some(me) = self.me() else { return };
         let session = self.client.borrow().clone();
-        self.queue.push(
-            Arc::clone(&session),
-            &request,
-            || true,
-            move |reply| {
+        self.queue
+            .push(Arc::clone(&session), &request, wanted, move |reply| {
                 // Navigation changes the page epoch, but album and artwork requests
                 // belong to the whole account. A retired client cannot publish replies.
                 if !Arc::ptr_eq(&session, &me.client.borrow()) {
@@ -1931,8 +2043,7 @@ impl LibrarySurface {
                     return;
                 }
                 done(&me, reply);
-            },
-        );
+            });
     }
 
     /// Where the core keeps the places of the signed-in account, unless the session is private.
@@ -2522,7 +2633,11 @@ impl LibrarySurface {
             self.set_notice(None);
             self.epoch.set(self.epoch.get() + 1);
             self.showing_computer.set(true);
-            self.model.borrow_mut().path.clear();
+            {
+                let mut model = self.model.borrow_mut();
+                model.drop_found();
+                model.path.clear();
+            }
             self.browse_stack.set_visible_child_name("computer");
             self.render_collections();
             return;
@@ -2834,6 +2949,7 @@ impl LibrarySurface {
                 entries.retain(|row| !row["id"].as_str().is_some_and(|id| gone(root, id)));
                 page_changed |= entries.len() != before;
             }
+            page_changed |= model.found.take().is_some();
             let mut albums_changed = false;
             model.music_albums.retain_mut(|album| {
                 album.other_roots.retain(|root| !gone(root, &album.id));
@@ -2961,7 +3077,71 @@ impl LibrarySurface {
         }
     }
 
+    /// Look for the filter deeper than the page on screen, once for each page and text.
+    fn search_inside(&self) {
+        let (request, turn) = {
+            let mut model = self.model.borrow_mut();
+            let waits = self.policy_owed.get() || self.showing_computer.get();
+            let wanted = model.wanted_search().filter(|_| !waits);
+            if let (Some(found), Some((page, query, _))) = (&model.found, &wanted)
+                && found.page == *page
+                && found.query == *query
+            {
+                return;
+            }
+            let before = model.drop_found().and_then(|found| found.error);
+            if before.is_some_and(|error| self.status.text() == error) {
+                self.status.set_visible(false); // it was about the search before
+            }
+            let Some((page, query, request)) = wanted else {
+                return;
+            };
+            let turn = self.search_turn.get() + 1;
+            self.search_turn.set(turn);
+            model.found = Some(Found {
+                page,
+                query,
+                turn,
+                rows: Vec::new(),
+                searching: true,
+                error: None,
+            });
+            (request, turn)
+        };
+        let me = self.me.borrow().clone();
+        glib::timeout_add_local_once(SEARCH_PAUSE, move || {
+            if let Some(me) = me.upgrade()
+                && me.model.borrow().searches(turn)
+            {
+                me.send_search(request, turn);
+            }
+        });
+    }
+
+    fn send_search(&self, request: Value, turn: u64) {
+        let me = self.me.borrow().clone();
+        let wanted = move || {
+            me.upgrade()
+                .is_some_and(|me| me.model.borrow().searches(turn))
+        };
+        self.send_while(request, wanted, move |me, reply| {
+            {
+                let mut model = me.model.borrow_mut();
+                // The page, the text or what may be listed has changed since.
+                let Some(found) = model.found.as_mut().filter(|found| found.turn == turn) else {
+                    return;
+                };
+                found.searching = false;
+                found.error = reply["error"].as_str().map(str::to_owned);
+                let rows = reply["items"].as_array().cloned().unwrap_or_default();
+                found.rows = rows.into_iter().map(found_entry).collect();
+            }
+            me.render_grid();
+        });
+    }
+
     fn render_grid(&self) {
+        self.search_inside();
         self.clear_grid();
         let (entries, heading, in_album, in_folder, more, view) = {
             let model = self.model.borrow();
@@ -2980,8 +3160,9 @@ impl LibrarySurface {
                 ),
             };
             let view = library_view_for(source, model.chosen_views.get(&self.view_key()).copied());
+            let found = model.found.as_ref().map_or(&[][..], |found| &found.rows);
             (
-                arrange_entries(source, &model.filter, model.sort),
+                filtered_entries(source, &model.filter, found, model.sort),
                 heading,
                 in_album,
                 !model.path.is_empty(),
@@ -2990,8 +3171,9 @@ impl LibrarySurface {
             )
         };
         let list = !in_album && view == LibraryView::List;
-        self.toolbar
-            .show_view(if in_album { None } else { Some(view) });
+        // The text of the filter can arrive after the viewer went to "This computer".
+        let laid_out = !in_album && !self.showing_computer.get();
+        self.toolbar.show_view(laid_out.then_some(view));
         if list {
             self.grid.add_css_class("is-list");
         } else {
@@ -3010,18 +3192,38 @@ impl LibrarySurface {
             self.grid.set_column_spacing(GRID_COLUMN_SPACING);
             self.grid.set_row_spacing(18);
         }
-        if entries.is_empty() && !self.status.is_visible() {
-            let filtered = !self.model.borrow().filter.trim().is_empty();
-            self.status.set_text(if filtered {
-                "Nothing here matches the filter."
+        let search_error = {
+            let model = self.model.borrow();
+            model.found.as_ref().and_then(|found| found.error.clone())
+        };
+        let about_filter = {
+            let model = self.model.borrow();
+            let found = model.found.as_ref();
+            (!model.filter.trim().is_empty()).then(|| match &search_error {
+                Some(error) => error.clone(),
+                None if found.is_some_and(|found| found.searching) => SEARCHING.to_owned(),
+                None => NO_MATCH.to_owned(),
+            })
+        };
+        // The answer of the server replaces "Searching…"; other news of the page stay.
+        let replaceable = matches!(self.status.text().as_str(), SEARCHING | NO_MATCH);
+        if entries.is_empty() && (replaceable || !self.status.is_visible()) {
+            self.status.set_text(if let Some(text) = &about_filter {
+                text
             } else if in_folder {
                 "Nothing here yet."
             } else {
                 "Nothing to continue or recently added. Pick a library above."
             });
             self.status.set_visible(true);
-        } else if !entries.is_empty() && self.status.text() != "Loading…" {
-            self.status.set_visible(false);
+        } else if !entries.is_empty()
+            && !(self.status.is_visible() && self.status.text() == "Loading…")
+        {
+            // The rows of the page match, and what is deeper inside is not known.
+            if let Some(error) = &search_error {
+                self.status.set_text(error);
+            }
+            self.status.set_visible(search_error.is_some());
         }
         self.forget_waiting_stills();
         let mut wanted = Vec::new();
@@ -4179,6 +4381,7 @@ impl LibrarySurface {
                 .rev()
                 .flat_map(|folder| &folder.entries)
                 .chain(&model.overview)
+                .chain(model.found.iter().flat_map(|found| &found.rows))
                 .find(|entry| entry["video"]["id"] == id || entry["id"] == id);
             match listed {
                 Some(entry) => {
@@ -5474,6 +5677,87 @@ mod tests {
             ["s"]
         );
         assert!(arrange_entries(&rows, "zzz", LibrarySort::Default).is_empty());
+    }
+
+    #[test]
+    fn the_filter_shows_what_was_found_deeper_after_the_rows_of_the_page() {
+        let deep = found_entry(json!({"id":"d","title":"Blade Take 04","kind":"Video"}));
+        let twice = found_entry(json!({"id":"b","title":"Blade Runner","kind":"Movie"}));
+        let found = [twice, deep.clone()];
+        let shown = filtered_entries(&rows(), "blade", &found, LibrarySort::Default);
+        assert_eq!(ids(&shown), ["b", "d"]);
+        assert_eq!(
+            entry_action(&deep, false),
+            EntryAction::Video("d".to_owned())
+        );
+        let sorted = filtered_entries(&rows(), "blade", &found, LibrarySort::NameDescending);
+        assert_eq!(ids(&sorted), ["d", "b"]);
+    }
+
+    #[test]
+    fn a_dropped_search_lets_its_covers_be_asked_for_again() {
+        let entry = |id: &str| found_entry(json!({"id":id,"title":id,"artwork":true}));
+        let ids = || ["found", "both", "page"].map(str::to_owned);
+        let mut model = Model {
+            overview: vec![entry("page")],
+            artwork_queue: ids().into(),
+            still_queue: ["found".to_owned()].into(),
+            requested_art: ids().into(),
+            found: Some(Found {
+                page: "f".to_owned(),
+                query: "ta".to_owned(),
+                turn: 1,
+                rows: vec![entry("found"), entry("both")],
+                searching: false,
+                error: None,
+            }),
+            ..Model::default()
+        };
+        model.shelves.recent = vec![json!({"id":"both"}), json!({"id":"page"})];
+        assert!(model.searches(1) && !model.searches(2));
+        model.drop_found();
+        assert!(!model.searches(1));
+        assert_eq!(model.artwork_queue, ["both", "page"]);
+        assert!(model.still_queue.is_empty());
+        let kept = HashSet::from(["both", "page"].map(str::to_owned));
+        assert_eq!(model.requested_art, kept);
+    }
+
+    #[test]
+    fn a_filter_searches_inside_the_open_folder_once_that_is_listed() {
+        let mut model = Model {
+            filter: " gtr-osmo ".to_owned(),
+            ..Model::default()
+        };
+        assert!(model.wanted_search().is_none());
+        model.path.push(Folder {
+            root: "r".to_owned(),
+            id: "f".to_owned(),
+            title: "Published".to_owned(),
+            music: false,
+            entries: Vec::new(),
+            next: Some(0),
+            loading: true,
+        });
+        assert!(model.wanted_search().is_none());
+        model.path[0].next = None;
+        let (page, query, request) = model.wanted_search().unwrap();
+        assert_eq!((page.as_str(), query.as_str()), ("f", "gtr-osmo"));
+        assert_eq!(
+            request,
+            json!({"action":"find","root":"r","parent":"f","query":"gtr-osmo"})
+        );
+        model.path[0].music = true;
+        assert!(model.wanted_search().is_none());
+        model.path.clear();
+        model.overview = rows();
+        let (_, _, request) = model.wanted_search().unwrap();
+        assert_eq!(
+            request,
+            json!({"action":"search","browse":true,"query":"gtr-osmo"})
+        );
+        model.filter = "g".to_owned();
+        assert!(model.wanted_search().is_none());
     }
 
     #[test]
