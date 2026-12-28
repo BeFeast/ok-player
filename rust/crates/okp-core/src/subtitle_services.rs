@@ -30,6 +30,7 @@ const INVALID: &str = "Check the subtitle request and try again.";
 const MEDIA: &str = "Open a local media file first.";
 const PROTECTED: &str = "Online subtitle services are unavailable in a private session.";
 const TIMING: &str = "Expected Scribe segments.json with timed text in seconds.";
+const CHANGED: &str = "The SRT changed after preview. Choose it again to review the new text.";
 const NO_CUES: &str = "No readable timed subtitles were found.";
 const SERVER: &str = "Enter the HTTPS origin of your Scribe server, without a path or credentials.";
 const BAD_REPLY: &str = "Unexpected Scribe response. Check your server address.";
@@ -185,6 +186,8 @@ enum PreviewTarget {
     SidecarFor(PathBuf),
     OnlineSidecarFor(PathBuf),
     ExistingSrt(PathBuf),
+    /// The viewer's own file, played as a copy that lacks its reversed cues.
+    CopyOf(PathBuf),
     Playback(String),
 }
 
@@ -358,7 +361,9 @@ impl SubtitleServices {
             if private
                 && matches!(
                     preview.target,
-                    PreviewTarget::Playback(_) | PreviewTarget::OnlineSidecarFor(_)
+                    PreviewTarget::Playback(_)
+                        | PreviewTarget::CopyOf(_)
+                        | PreviewTarget::OnlineSidecarFor(_)
                 )
             {
                 self.preview = None;
@@ -368,6 +373,19 @@ impl SubtitleServices {
                 let response = json!({"srt":preview.contents,"language":language});
                 self.preview = None;
                 return Ok(response);
+            }
+            if let (PreviewTarget::CopyOf(path), None) = (&preview.target, media.as_ref()) {
+                let text = read_local(path)?;
+                if std::str::from_utf8(&text)
+                    .is_ok_and(|text| srt::without_reversed_cues(text) == preview.contents)
+                {
+                    // The menus name a file of the viewer by its own name.
+                    let name = path.file_name().and_then(|name| name.to_str());
+                    let response = json!({"srt":preview.contents,"language":"und","name":name});
+                    self.preview = None;
+                    return Ok(response);
+                }
+                return Err(CHANGED);
             }
             let path = preview.save(media.as_deref())?;
             self.preview = None;
@@ -743,7 +761,7 @@ impl Preview {
                     // The viewer's own file is played as it is, or as a copy without such cues.
                     // A private session makes no copies.
                     None if private || contents == text => (text, PreviewTarget::ExistingSrt(path)),
-                    None => (contents, PreviewTarget::Playback("und".into())),
+                    None => (contents, PreviewTarget::CopyOf(path)),
                 };
                 Ok(Self {
                     contents,
@@ -790,9 +808,7 @@ impl Preview {
         let movie = match (&self.target, media) {
             (PreviewTarget::ExistingSrt(path), None) => {
                 if read_local(path)? != self.contents.as_bytes() {
-                    return Err(
-                        "The SRT changed after preview. Choose it again to review the new text.",
-                    );
+                    return Err(CHANGED);
                 }
                 return Ok(path.clone());
             }
@@ -1474,6 +1490,35 @@ mod tests {
         assert!(jellyfin(&mut client, save)["error"].is_string());
         assert_eq!(fs::read_to_string(file).unwrap(), text);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn jellyfin_plays_a_copy_without_reversed_cues_under_the_name_of_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("Episode.rus.srt");
+        let good = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n";
+        let text = format!("{good}2\n00:00:04,000 --> 00:00:03,000\nBack\n");
+        fs::write(&file, &text).unwrap();
+        let mut client = SubtitleServices::default();
+        let local = json!({"action":"local", "path":file});
+        let save = json!({"action":"save"});
+        assert_eq!(jellyfin(&mut client, local.clone())["count"], 1);
+        assert_eq!(
+            jellyfin(&mut client, save.clone()),
+            json!({"srt":good, "language":"und", "name":"Episode.rus.srt"})
+        );
+        assert_eq!(jellyfin(&mut client, local.clone())["count"], 1);
+        fs::write(&file, text.replace("Hello", "Other")).unwrap();
+        assert_eq!(jellyfin(&mut client, save.clone())["error"], CHANGED);
+        fs::write(&file, &text).unwrap();
+        // No copies in a private session.
+        let private = |mut action: Value| {
+            action["private"] = true.into();
+            action
+        };
+        assert_eq!(jellyfin(&mut client, private(local))["count"], 1);
+        assert_eq!(jellyfin(&mut client, private(save)), json!({"path":file}));
+        assert_eq!(fs::read_to_string(file).unwrap(), text);
     }
 
     #[test]

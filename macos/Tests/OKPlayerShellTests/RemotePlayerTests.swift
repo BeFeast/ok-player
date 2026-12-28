@@ -554,6 +554,39 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         XCTAssertTrue(subtitles[0].selected, "not the language of Settings")
     }
 
+    func testAFileOfTheViewerHasItsNameAlsoWhenACueOfItIsLeftOut() async throws {
+        try await signIn(try makeMedia(seconds: 120), seconds: 120)
+        app.tracks.dispatch = { [client] in client!.dispatch($0) }
+        let good = "1\n00:00:01,000 --> 00:00:02,000\nA line\n\n", damaged = good + "2\n00:00:04,000 --> 00:00:03,000\nBack\n"
+        // A name that tells the language, and one that does not.
+        for name in ["Episode.rus.srt", "My lines.srt"] {
+            var labels: [String?] = []
+            for text in [good, damaged] {
+                let before = client.store.snapshot.source
+                app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", position: 0, fromStart: true, wanted: { true },
+                                               failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
+                try await wait("the film opens with its tracks") { client.store.snapshot.source != before && subtitles.count == 3 }
+                let folder = root.appendingPathComponent(UUID().uuidString), file = folder.appendingPathComponent(name)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data(text.utf8).write(to: file)
+                let source = try XCTUnwrap(client.store.snapshot.source)
+                let service = SubtitleServicesClient(stream: source.location)
+                let model = SubtitleServicesModel(source: source, duration: 120, page: .search, current: { source.location }, privacy: { false },
+                                                  attach: { [app] in if case .accepted? = app?.tracks.addSubtitle($0) { true } else { false } },
+                                                  playbackFiles: app.jellyfinSubtitleFiles, playbackStore: client.store,
+                                                  send: { await service.request($0) })
+                await model.local(file)
+                XCTAssertEqual(model.preview?.count, 1, model.problem ?? "")
+                await model.save()
+                XCTAssertNil(model.problem)
+                try await wait("it is on") { subtitles.count == 4 && subtitles[3].selected }
+                labels.append(subtitles[3].label)
+            }
+            XCTAssertEqual(labels[0], labels[1])
+            XCTAssertTrue(labels[1]?.contains(name == "My lines.srt" ? "My lines" : "Russian") == true, "\(labels)")
+        }
+    }
+
     func testTheOfferedEpisodeOpensInTheLanguageOfTheOneBefore() async throws {
         try await signIn(try makeMedia(seconds: 120), seconds: 120)
         app.tracks.dispatch = { [client] in client!.dispatch($0) }

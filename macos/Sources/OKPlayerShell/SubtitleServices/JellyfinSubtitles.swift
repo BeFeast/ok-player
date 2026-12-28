@@ -92,7 +92,7 @@ final class JellyfinSubtitleListing {
     }
 }
 
-/// The original name, server paths and movie identity never enter the filesystem.
+/// The server's own names, its paths and movie identity never enter the filesystem.
 final class JellyfinSubtitleFile: Sendable {
     let url: URL
     /// The server's number of the track; negative for a track that is not the server's.
@@ -105,12 +105,12 @@ final class JellyfinSubtitleFile: Sendable {
         language = track.language
     }
 
-    private static func create(_ srt: String, for track: JellyfinSubtitleTrack) -> JellyfinSubtitleFile? {
+    private static func create(_ srt: String, for track: JellyfinSubtitleTrack, name: String?) -> JellyfinSubtitleFile? {
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         guard (2...3).contains(track.language.utf8.count),
               track.language.allSatisfy({ $0.isASCII && $0.isLowercase }) else { return nil }
-        let url = folder.appendingPathComponent("Jellyfin-\(track.index).\(track.language).srt")
+        let url = folder.appendingPathComponent(name.map { ($0 as NSString).lastPathComponent } ?? "Jellyfin-\(track.index).\(track.language).srt")
         do {
             try files.createDirectory(at: folder, withIntermediateDirectories: false,
                                       attributes: [.posixPermissions: 0o700])
@@ -125,8 +125,9 @@ final class JellyfinSubtitleFile: Sendable {
         return JellyfinSubtitleFile(url: url, track: track)
     }
 
-    static func write(_ srt: String, for track: JellyfinSubtitleTrack) async -> JellyfinSubtitleFile? {
-        await Task.detached(priority: .userInitiated) { Self.create(srt, for: track) }.value
+    /// `name` is that of the viewer's own file, by which the menus know a copy of it.
+    static func write(_ srt: String, for track: JellyfinSubtitleTrack, name: String? = nil) async -> JellyfinSubtitleFile? {
+        await Task.detached(priority: .userInitiated) { Self.create(srt, for: track, name: name) }.value
     }
 
     deinit { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

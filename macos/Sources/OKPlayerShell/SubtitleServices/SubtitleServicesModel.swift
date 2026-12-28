@@ -331,7 +331,7 @@ final class SubtitleServicesModel {
         preview = nil
         if isStream, let srt = reply.srt {
             let track = playbackFiles.newTrack(language: reply.language ?? "und")
-            guard let file = await JellyfinSubtitleFile.write(srt, for: track), active, !privateSession,
+            guard let file = await JellyfinSubtitleFile.write(srt, for: track, name: reply.name), active, !privateSession,
                   attach(file.url) else {
                 problem = "Could not load the subtitles. Try another release."
                 return
