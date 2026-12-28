@@ -139,6 +139,9 @@ final class JellyfinSubtitleMemory {
         guard let source = snapshot.source, source.isJellyfinStream else { location = nil; return }
         guard snapshot.status == .playing || snapshot.status == .paused else { return }
         begin(now, at: source.location)
+        // The session is asked what is on, and the snapshot can be a moment older. Whose track that
+        // is becomes known with the next one.
+        guard now.selected == nil || snapshot.tracks.contains(where: { $0.kind == .subtitle && $0.id == now.selected }) else { return }
         prepare(now, send: send)
         restore(now, send: send)
         confirm(now)

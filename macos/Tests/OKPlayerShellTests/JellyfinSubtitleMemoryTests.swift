@@ -45,7 +45,9 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         return try XCTUnwrap(file)
     }
 
-    private var selected: Int64? { snapshot.tracks.first { $0.kind == .subtitle && $0.selected }?.id }
+    /// What the session says before the snapshot has it.
+    private var early: Int64?
+    private var selected: Int64? { early ?? snapshot.tracks.first { $0.kind == .subtitle && $0.selected }?.id }
     private var now: JellyfinSubtitleMemory.Playing {
         .init(snapshot: snapshot, opening: turn, selected: selected, selectedFile: selected.flatMap { files[$0] }, sidecars: sidecars,
               listing: listing, loads: loads, failed: failed, carried: carried, delay: delay, film: account ? film.map { .film($0) } ?? .nobody : .unknown, preferred: preferred)
@@ -533,6 +535,27 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         choose(1)
         arrive(russian)
         XCTAssertEqual(selected, 1)
+    }
+
+    func testAChoiceOfATrackThatTheSnapshotDoesNotHaveYetIsKept() {
+        open()
+        arrive(russian)
+        let tracks = snapshot.tracks
+        snapshot.tracks = []
+        early = 1
+        snapshot.subtitleDelay = -2
+        delay = -2
+        memory.asked(for: .track(1), now, send: send)
+        memory.asked(for: .delay, now, send: send)
+        look()
+        XCTAssertNil(memory.choice(for: "film"))
+        early = nil
+        snapshot.tracks = tracks
+        pick(1)
+        look()
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .sidecar(index: 7, language: "rus"))
+        XCTAssertEqual(memory.choice(for: "film")?.delay, -2)
+        XCTAssertEqual(sent, [])
     }
 
     func testARowThatOpensAgainAtTheSameAddressBeginsAnew() {
