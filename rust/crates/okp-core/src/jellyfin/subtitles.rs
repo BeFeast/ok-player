@@ -12,7 +12,34 @@ use uuid::Uuid;
 #[derive(Serialize)]
 pub(super) struct Track {
     pub(super) index: i32,
-    language: String,
+    pub(super) language: String,
+    #[serde(skip_serializing_if = "is_false")]
+    forced: bool,
+    #[serde(rename = "hearingImpaired", skip_serializing_if = "is_false")]
+    hearing_impaired: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde asks for a reference
+fn is_false(flag: &bool) -> bool {
+    !flag
+}
+
+/// What the viewer chose on the page of the film, before it was opened. The
+/// player has it from the first moment and needs to know whose choice it is.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Chosen {
+    Off {},
+    /// The number of an embedded track, as libmpv counts them.
+    Track {
+        id: i64,
+    },
+    /// A track of the server, under the name the player has its file by.
+    File {
+        path: String,
+        index: i32,
+        language: String,
+    },
 }
 
 pub(super) fn tracks(streams: &Value) -> Vec<Track> {
@@ -47,7 +74,12 @@ pub(super) fn tracks(streams: &Value) -> Vec<Track> {
                 })
                 .unwrap_or("und")
                 .to_ascii_lowercase();
-            Some(Track { index, language })
+            Some(Track {
+                index,
+                language,
+                forced: row["IsForced"] == true,
+                hearing_impaired: row["IsHearingImpaired"] == true,
+            })
         })
         .take(128)
         .collect()
@@ -59,6 +91,7 @@ struct Source {
     version: String,
     main_length: Option<u64>,
     tracks: Vec<Track>,
+    chosen: Option<Chosen>,
 }
 
 // Saved playlist rows keep their route on repeat. The new decoder can
@@ -91,6 +124,7 @@ impl SubtitleLease {
         version: &str,
         main_length: Option<u64>,
         tracks: Vec<Track>,
+        chosen: Option<Chosen>,
     ) -> Self {
         let source = Arc::new(Source {
             server,
@@ -98,6 +132,7 @@ impl SubtitleLease {
             version: version.to_owned(),
             main_length,
             tracks,
+            chosen,
         });
         sources()
             .entry(location.to_owned())
@@ -203,7 +238,11 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
         }
         json!({"srt":text})
     } else {
-        json!({"tracks":source.tracks})
+        let mut reply = json!({"tracks":source.tracks});
+        if let Some(chosen) = &source.chosen {
+            reply["chosen"] = json!(chosen);
+        }
+        reply
     };
     (!server.stopped() && is_current(location, &source)).then_some(reply)
 }

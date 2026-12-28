@@ -3,13 +3,13 @@ use super::*;
 const ACTOR: &str = "00000000000000000000000000000040";
 const EDITION: &str = "00000000000000000000000000000041";
 
-fn page(items: Value) -> (u16, Vec<u8>, &'static str) {
+pub(super) fn page(items: Value) -> (u16, Vec<u8>, &'static str) {
     let total = items.as_array().unwrap().len();
     let body = json!({"TotalRecordCount":total,"Items":items});
     (200, body.to_string().into_bytes(), "")
 }
 
-fn film() -> Value {
+pub(super) fn film() -> Value {
     json!({
         "Id":ID, "Type":"Movie", "Name":"A Night at Sea", "Path":"private-path",
         "RunTimeTicks":100_000_000, "People":[

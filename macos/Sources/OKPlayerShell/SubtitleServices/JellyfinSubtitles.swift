@@ -5,7 +5,13 @@ import Observation
 struct JellyfinSubtitleTrack: Decodable, Equatable, Identifiable, Sendable {
     let index: Int32
     let language: String
+    var forced: Bool? = nil
+    var hearingImpaired: Bool? = nil
     var id: Int32 { index }
+
+    /// Among tracks of one language: the full text, the one for the hard of hearing, and last the
+    /// one that has only what is foreign in the film.
+    var rank: Int { forced == true ? 2 : hearingImpaired == true ? 1 : 0 }
 
     var label: String {
         switch language {
@@ -18,7 +24,15 @@ struct JellyfinSubtitleTrack: Decodable, Equatable, Identifiable, Sendable {
 }
 
 struct JellyfinSubtitleReply: Decodable, Sendable {
+    /// What the viewer chose on the page of the film. The player has it already.
+    enum Chosen: Decodable, Equatable, Sendable {
+        case off
+        case track(id: Int64)
+        case file(path: String, index: Int32, language: String)
+    }
+
     var tracks: [JellyfinSubtitleTrack]?
+    var chosen: Chosen? = nil
     var srt: String?
 
     static func read(_ location: String, _ index: Int32) async -> Self? {
@@ -30,6 +44,45 @@ struct JellyfinSubtitleReply: Decodable, Sendable {
                 return try? JSONDecoder().decode(Self.self, from: Data(bytes: raw, count: strlen(raw)))
             }
         }.value
+    }
+}
+
+/// What the open film says of its subtitles, kept for each playback and read without the network.
+/// It answers from the moment libmpv has opened the stream, and nobody answers before that.
+@MainActor
+final class JellyfinSubtitleListing {
+    static let attempts = 8
+    private let read: (String) async -> JellyfinSubtitleReply?
+    private let pause: Duration
+    private var location: String?
+    private var reply: JellyfinSubtitleReply?
+    private var asked = 0
+    private var asking = false
+
+    init(pause: Duration = .milliseconds(500), read: @escaping (String) async -> JellyfinSubtitleReply? = { await JellyfinSubtitleReply.read($0, -1) }) {
+        self.pause = pause
+        self.read = read
+    }
+
+    /// Ask for a film that plays. nil until it is known, and `arrived` is called to ask again. A
+    /// film that never answers gets a reply without a list, so that nobody waits for ever.
+    func reply(for source: String, arrived: @escaping @MainActor () -> Void) -> JellyfinSubtitleReply? {
+        if location != source {
+            location = source
+            (reply, asked, asking) = (nil, 0, false)
+        }
+        if let reply { return reply }
+        guard !asking else { return nil }
+        guard asked < Self.attempts else { return JellyfinSubtitleReply() }
+        (asked, asking) = (asked + 1, true)
+        Task { [weak self, read, pause] in
+            let answer = await read(source)
+            if answer == nil { try? await Task.sleep(for: pause) }
+            guard let self, location == source else { return }
+            (reply, asking) = (answer, false)
+            arrived()
+        }
+        return nil
     }
 }
 

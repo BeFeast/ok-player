@@ -7,6 +7,10 @@ final class JellyfinSubtitlePreloader {
     typealias Read = @MainActor (String, Int32) async -> JellyfinSubtitleReply?
     private(set) var pending: Task<Void, Never>?
     private var location: String?
+    /// Tracks of this playback that could not be loaded.
+    private(set) var failed: Set<Int32> = []
+    /// A track that somebody may wait for has failed.
+    var onFailure: (() -> Void)?
     private let read: Read
 
     init(read: @escaping Read = JellyfinSubtitleReply.read) {
@@ -17,6 +21,7 @@ final class JellyfinSubtitlePreloader {
         pending?.cancel()
         pending = nil
         location = nil
+        failed = []
     }
 
     func observe(_ client: SessionClient, files: JellyfinSubtitleFiles) {
@@ -47,17 +52,23 @@ final class JellyfinSubtitlePreloader {
         guard location != source else { return }
         stop()
         location = source
-        pending = Task { [read] in
+        pending = Task { [weak self, read] in
             guard !Task.isCancelled, let tracks = await read(source, -1)?.tracks else { return }
             // One in-flight sidecar at a time keeps server order stable and
             // leaves the video stream and seeks in control of the connection.
             for track in tracks {
                 guard !Task.isCancelled else { return }
-                guard files.file(for: track.index, at: source) == nil,
-                      let srt = await read(source, track.index)?.srt,
-                      !Task.isCancelled, !srt.isEmpty,
-                      let file = await JellyfinSubtitleFile.write(srt, for: track),
-                      !Task.isCancelled else { continue }
+                guard files.file(for: track.index, at: source) == nil else { continue }
+                var file: JellyfinSubtitleFile?
+                if let srt = await read(source, track.index)?.srt, !Task.isCancelled, !srt.isEmpty {
+                    file = await JellyfinSubtitleFile.write(srt, for: track)
+                }
+                guard !Task.isCancelled else { return }
+                guard let file else {
+                    self?.failed.insert(track.index)
+                    self?.onFailure?()
+                    continue
+                }
                 // Get Subtitles can explicitly select this track during either await.
                 guard files.file(for: track.index, at: source) == nil else { continue }
                 let action = SubtitleAction.preloadJellyfin(path: file.url.path, language: track.language,
