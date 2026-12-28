@@ -30,8 +30,6 @@ final class TrackControls: NSObject {
     var searchSubtitles: ((String) -> SubtitleSearchView?)?
     /// Opens Settings → Subtitles.
     var openSubtitleSettings: (() -> Void)?
-    /// The viewer picked a subtitle track, turned subtitles off or added a file.
-    var subtitleChosen: (() -> Void)?
     var openScenes: (() -> Void)?
     var openSubtitleServices: (() -> Void)?
     var openTranscription: (() -> Void)?
@@ -216,7 +214,6 @@ final class TrackControls: NSObject {
             refresh()
         case .select:
             if let command = TrackMenus.command(for: action) { send(command, failure: Self.changeFailed) }
-            if case .select(.subtitle, _) = action { subtitleChosen?() }
         case .selectSecondary(let id):
             let result = dispatch?(.subtitles(action: .selectSecondary(id: id)))
             if let message = Self.subtitleResultMessage(result) { present(message, following: nil) }
@@ -340,7 +337,7 @@ final class TrackControls: NSObject {
     @discardableResult
     func addSubtitle(_ url: URL) -> DispatchResult? {
         let result = send(.addSubtitle(path: url.path), failure: Self.addFailed)
-        if case .rejected? = result { showFailure(Self.addFailed) } else { subtitleChosen?() }
+        if case .rejected? = result { showFailure(Self.addFailed) }
         return result
     }
 

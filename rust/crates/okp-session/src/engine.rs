@@ -332,6 +332,11 @@ pub(crate) trait Engine: Send + Sync {
         Ok(())
     }
 
+    /// Whether `follow_subtitle_text_direction` changes anything. No file is read otherwise.
+    fn offers_subtitle_text_direction(&self) -> bool {
+        false
+    }
+
     /// Lay out each subtitle line in the direction of its own text, or always from the left.
     fn follow_subtitle_text_direction(&self, _follow: bool) -> Result<(), String> {
         Ok(())
@@ -2118,6 +2123,10 @@ impl Engine for MpvEngine {
         self.mpv
             .set_subtitle_style(options)
             .map_err(|error| error.to_string())
+    }
+
+    fn offers_subtitle_text_direction(&self) -> bool {
+        self.mpv.offers_subtitle_text_direction()
     }
 
     fn follow_subtitle_text_direction(&self, follow: bool) -> Result<(), String> {

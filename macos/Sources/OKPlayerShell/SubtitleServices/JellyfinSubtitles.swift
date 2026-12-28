@@ -36,9 +36,14 @@ struct JellyfinSubtitleReply: Decodable, Sendable {
 /// The original name, server paths and movie identity never enter the filesystem.
 final class JellyfinSubtitleFile: Sendable {
     let url: URL
+    /// The server's number of the track; negative for a track that is not the server's.
+    let index: Int32
+    let language: String
 
-    private init(url: URL) {
+    private init(url: URL, track: JellyfinSubtitleTrack) {
         self.url = url
+        index = track.index
+        language = track.language
     }
 
     private static func create(_ srt: String, for track: JellyfinSubtitleTrack) -> JellyfinSubtitleFile? {
@@ -58,7 +63,7 @@ final class JellyfinSubtitleFile: Sendable {
             try? files.removeItem(at: folder)
             return nil
         }
-        return JellyfinSubtitleFile(url: url)
+        return JellyfinSubtitleFile(url: url, track: track)
     }
 
     static func write(_ srt: String, for track: JellyfinSubtitleTrack) async -> JellyfinSubtitleFile? {
@@ -84,6 +89,12 @@ final class JellyfinSubtitleFiles {
 
     func file(for index: Int32, at source: String) -> JellyfinSubtitleFile? {
         location == source ? files[index] : nil
+    }
+
+    /// The server's own tracks among the files, in its order.
+    func sidecars(at source: String) -> [JellyfinSubtitleFile] {
+        guard location == source else { return [] }
+        return files.values.filter { $0.index >= 0 }.sorted { $0.index < $1.index }
     }
 
     func keep(_ file: JellyfinSubtitleFile, index: Int32, at source: String) {

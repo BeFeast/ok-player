@@ -59,6 +59,10 @@ extension PlayerApp {
         jellyfinLibrary.configureHistory(directory: directory,
                                          dataDirectory: URL(fileURLWithPath: config.dataDir, isDirectory: true),
                                          cacheDirectory: cache)
+        MainActor.assumeIsolated {
+            jellyfinSubtitleMemory.file = URL(fileURLWithPath: config.dataDir, isDirectory: true)
+                .appendingPathComponent("jellyfin-subtitles.json")
+        }
         jellyfinLibrary.viewingChanged = { [weak self] in
             guard let self, !shuttingDown else { return }
             MainActor.assumeIsolated { self.browser.playlists.syncScope() }

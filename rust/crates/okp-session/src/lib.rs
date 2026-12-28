@@ -101,6 +101,8 @@ pub mod storyboard_hover;
 #[cfg(feature = "engine")]
 pub mod subtitles;
 #[cfg(feature = "engine")]
+mod text_direction;
+
 mod tracks;
 #[cfg(feature = "engine")]
 pub mod transcription_audio;

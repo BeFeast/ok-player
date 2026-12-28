@@ -2,8 +2,11 @@ import CryptoKit
 import Foundation
 
 /// A Direct Play address is new on every open and never enters History, so the subtitles chosen
-/// for a Jellyfin film are kept here, under a digest of the film. The server's tracks arrive one
-/// by one after the film has begun; a choice the viewer makes meanwhile wins.
+/// for a Jellyfin film are kept here, under a digest of the account and the film. The server's
+/// tracks arrive one by one after the film has begun; a choice the viewer makes meanwhile wins.
+///
+/// Kept is what the viewer asked for, once the player has it. The tracks and the delay of a
+/// snapshot also change when a file ends, closes or loads once more, which is nobody's choice.
 @MainActor
 final class JellyfinSubtitleMemory {
     enum Pick: Codable, Equatable {
@@ -18,134 +21,138 @@ final class JellyfinSubtitleMemory {
         var used = Date()
     }
 
-    /// What plays now, as the session and the preloader report it.
+    /// What the viewer asked the player for.
+    enum Request: Equatable {
+        /// A track, or Off.
+        case track(Int64?)
+        case file(String)
+        case delay
+    }
+
+    /// What plays now, as the session reports it.
     struct Playing {
         var snapshot: SessionSnapshot
-        /// The first subtitle on the screen, not the second one.
+        /// The first subtitle on the screen, not the second one, and its file.
         var selected: Int64?
-        /// The server's tracks handed to the player, in that order.
-        var sidecars: [JellyfinSubtitleTrack]
-        /// The film's digest; nil in a private session.
+        var selectedFile: String?
+        /// The server's tracks that were handed to the player.
+        var sidecars: [JellyfinSubtitleFile]
+        /// The delay asked for, which the snapshot shows a moment later.
+        var delay = 0.0
+        /// The digest of the account and the film; nil in a private session.
         var film: String?
         /// The language list of Settings, such as `ru,rus`.
         var preferred: String?
     }
 
     static let limit = 1000
+    static let largestFile = 1 << 20
     /// Where the choices are kept; nil keeps them until the player quits.
     var file: URL? { didSet { if file != oldValue { choices = nil } } }
     private var choices: [String: Choice]?
 
     private var location: String?
-    private var film: String?
+    /// The history was cleared while this film was open.
+    private var cleared = false
     private var wanted: Pick?
     private var languages: [Substring] = []
-    private var chosen = false
-    private var delay = 0.0
-    private var awaitedDelay: Double?
+    private var asked: (request: Request, film: String)?
+    private var askedDelay: (seconds: Double, film: String)?
 
-    static func digest(item: String, version: String?) -> String {
-        SHA256.hash(data: Data("\(item)\n\(version ?? "")".utf8)).map { String(format: "%02x", $0) }.joined()
+    nonisolated static func digest(account: String, item: String, version: String?) -> String {
+        SHA256.hash(data: Data([account, item, version ?? ""].joined(separator: "\n").utf8))
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     func choice(for film: String) -> Choice? { load()[film] }
 
-    /// The viewer picked a subtitle or Off, which ends the wait for the server's tracks.
-    func viewerChose() {
-        chosen = true
-        wanted = nil
-        languages = []
+    /// The viewer asked for something, and the session took it. Subtitles end the wait for the
+    /// server's tracks.
+    func asked(for request: Request, _ now: Playing, send: (Command) -> Bool) {
+        guard let source = now.snapshot.source, source.isJellyfinStream else { return }
+        if location != source.location { begin(now, at: source.location, send: send) }
+        if request == .delay {
+            askedDelay = now.film.map { (now.delay, $0) }
+        } else {
+            wanted = nil
+            languages = []
+            asked = now.film.map { (request, $0) }
+        }
+        observe(now, send: send)
     }
 
     /// The film that is open goes on as it is and is kept again once it is opened anew.
-    func clear() {
+    /// False when the choices are still on the disk.
+    func clear() -> Bool {
         choices = [:]
-        film = nil
-        if let file { try? FileManager.default.removeItem(at: file) }
+        cleared = true
+        guard let file, FileManager.default.fileExists(atPath: file.path) else { return true }
+        return (try? FileManager.default.removeItem(at: file)) != nil || (try? Data("{}".utf8).write(to: file)) != nil
     }
 
     func observe(_ now: Playing, send: (Command) -> Bool) {
         let snapshot = now.snapshot
         guard let source = snapshot.source, source.isJellyfinStream else { location = nil; return }
         guard snapshot.status == .playing || snapshot.status == .paused else { return }
-        if location != source.location {
-            begin(now, at: source.location, send: send)
-        } else if now.film != film {
-            // What was seen in a private session stays out, also after it has ended.
-            film = nil
-        }
+        if location != source.location { begin(now, at: source.location, send: send) }
         restore(now, send: send)
-        keep(now)
+        confirm(now)
     }
 
     private func begin(_ now: Playing, at source: String, send: (Command) -> Bool) {
         location = source
-        film = now.film
-        chosen = false
-        let known = film.flatMap(choice)
+        cleared = false
+        asked = nil
+        askedDelay = nil
+        let known = now.film.flatMap(choice)
         wanted = known?.pick
         languages = wanted == nil ? now.preferred?.split(separator: ",") ?? [] : []
-        delay = now.snapshot.subtitleDelay
-        awaitedDelay = nil
-        if let known, known.delay != delay, send(.setSubtitleDelay(seconds: known.delay)) {
-            awaitedDelay = known.delay
-        }
+        if let known, known.delay != 0 { _ = send(.setSubtitleDelay(seconds: known.delay)) }
     }
 
     private func restore(_ now: Playing, send: (Command) -> Bool) {
-        func select(_ id: Int64?) {
-            if now.selected != id { _ = send(.selectTrack(kind: .subtitle, id: id)) }
+        /// The player selects the track it has from this file; it loads none twice.
+        func select(_ sidecar: JellyfinSubtitleFile) {
             wanted = nil
             languages = []
+            if now.selectedFile != sidecar.url.path { _ = send(.addSubtitle(path: sidecar.url.path)) }
         }
         switch wanted {
         case .off?:
-            select(nil)
+            wanted = nil
+            if now.selected != nil { _ = send(.selectTrack(kind: .subtitle, id: nil)) }
         case .embedded(let id, let language)?:
+            wanted = nil
             let there = now.snapshot.tracks.contains {
                 $0.kind == .subtitle && !$0.external && $0.id == id && $0.lang == language
             }
-            if there { select(id) } else { wanted = nil }
+            if there, now.selected != id { _ = send(.selectTrack(kind: .subtitle, id: id)) }
         case .sidecar(let index, let language)?:
-            if let track = now.sidecars.first(where: { $0.index == index && $0.language == language }),
-               let id = Self.id(of: track, in: now) { select(id) }
+            if let there = now.sidecars.first(where: { $0.index == index && $0.language == language }) { select(there) }
         case nil:
             guard !languages.isEmpty else { return }
             if now.selected != nil { languages = []; return }
-            let first = now.sidecars.first { languages.contains(Substring($0.language)) }
-            if let first, let id = Self.id(of: first, in: now) { select(id) }
+            if let first = now.sidecars.first(where: { languages.contains(Substring($0.language)) }) { select(first) }
         }
     }
 
-    private func keep(_ now: Playing) {
-        if let awaited = awaitedDelay {
-            guard abs(now.snapshot.subtitleDelay - awaited) < 0.0005 else { return }
-            awaitedDelay = nil
-            delay = now.snapshot.subtitleDelay
+    /// Keep what was asked for when the player has it, once.
+    private func confirm(_ now: Playing) {
+        if let (request, film) = asked {
+            let taken: Bool
+            switch request {
+            case .track(let id): taken = now.selected == id
+            case .file(let path): taken = now.selectedFile == path
+            case .delay: taken = false
+            }
+            if taken || film != now.film { asked = nil }
+            if taken, film == now.film, let pick = Self.pick(in: now) { keep(film) { $0.pick = pick } }
         }
-        guard let film else { return }
-        let known = choice(for: film)
-        var choice = known ?? Choice()
-        if chosen, let pick = Self.pick(in: now) { choice.pick = pick }
-        if now.snapshot.subtitleDelay != delay {
-            delay = now.snapshot.subtitleDelay
-            choice.delay = delay
+        if let (seconds, film) = askedDelay {
+            let taken = abs(now.snapshot.subtitleDelay - seconds) < 0.0005
+            if taken || film != now.film { askedDelay = nil }
+            if taken, film == now.film { keep(film) { $0.delay = seconds } }
         }
-        guard choice.pick != known?.pick || choice.delay != known?.delay ?? 0 else { return }
-        choice.used = Date()
-        save(choice, for: film)
-    }
-
-    private static func sidecars(in now: Playing) -> [Track] {
-        now.snapshot.tracks.filter { $0.kind == .subtitle && $0.external && $0.title == "Jellyfin" }
-    }
-
-    /// The player numbers the server's tracks in the order they were handed to it.
-    private static func id(of track: JellyfinSubtitleTrack, in now: Playing) -> Int64? {
-        let loaded = sidecars(in: now)
-        guard let place = now.sidecars.firstIndex(of: track), loaded.indices.contains(place),
-              loaded[place].lang == track.language else { return nil }
-        return loaded[place].id
     }
 
     /// nil for a file added by hand, which is not there the next time.
@@ -153,20 +160,30 @@ final class JellyfinSubtitleMemory {
         guard let selected = now.selected else { return .off }
         guard let track = now.snapshot.tracks.first(where: { $0.kind == .subtitle && $0.id == selected }) else { return nil }
         guard track.external else { return .embedded(id: selected, language: track.lang) }
-        return now.sidecars.first { id(of: $0, in: now) == selected }
-            .map { .sidecar(index: $0.index, language: $0.language) }
+        return now.sidecars.first { $0.url.path == now.selectedFile }.map { .sidecar(index: $0.index, language: $0.language) }
     }
 
     private func load() -> [String: Choice] {
         if let choices { return choices }
-        let saved = file.flatMap { try? Data(contentsOf: $0) }
-            .flatMap { try? JSONDecoder().decode([String: Choice].self, from: $0) } ?? [:]
+        var saved: [String: Choice] = [:]
+        if let file, let reader = try? FileHandle(forReadingFrom: file) {
+            defer { try? reader.close() }
+            if let data = try? reader.read(upToCount: Self.largestFile + 1), data.count <= Self.largestFile {
+                saved = (try? JSONDecoder().decode([String: Choice].self, from: data)) ?? [:]
+            }
+        }
         choices = saved
         return saved
     }
 
-    private func save(_ choice: Choice, for film: String) {
+    private func keep(_ film: String, _ change: (inout Choice) -> Void) {
+        guard !cleared else { return }
         var all = load()
+        var choice = all[film] ?? Choice()
+        let before = choice
+        change(&choice)
+        guard choice != before else { return }
+        choice.used = Date()
         all[film] = choice
         if all.count > Self.limit, let oldest = all.min(by: { $0.value.used < $1.value.used }) {
             all[oldest.key] = nil
@@ -179,23 +196,60 @@ final class JellyfinSubtitleMemory {
     }
 }
 
+extension Command {
+    /// The subtitles or the delay this command asks for, whoever sends it.
+    var subtitleRequest: JellyfinSubtitleMemory.Request? {
+        switch self {
+        case .selectTrack(.subtitle, let id): return .track(id)
+        case .addSubtitle(let path): return .file(path)
+        case .setSubtitleDelay, .invokeCommand(TrackMenus.delayForward), .invokeCommand(TrackMenus.delayBack),
+             .subtitles(.syncCue), .subtitles(.undoCueSync): return .delay
+        default: return nil
+        }
+    }
+}
+
 extension PlayerApp {
-    /// The session, the preloader or the viewer moved: give the film its subtitles, or keep them.
-    @MainActor func updateJellyfinSubtitles(chosenByViewer: Bool = false) {
-        guard let client, let source = client.store.snapshot.source, source.isJellyfinStream else { return }
-        if chosenByViewer { jellyfinSubtitleMemory.viewerChose() }
-        guard case .tracks(let tracks)? = client.query(.tracks),
-              case .subtitleSettings(let settings)? = client.query(.subtitleSettings) else { return }
-        let edition = client.store.privateSession ? nil : jellyfinLibrary.playbackEdition(for: source)
-        jellyfinSubtitleMemory.file = jellyfinLibrary.subtitleChoices
-        jellyfinSubtitleMemory.observe(.init(
-            snapshot: client.store.snapshot, selected: tracks.subtitles.first(where: \.selected)?.id,
-            sidecars: jellyfinSubtitlePreloader.loaded,
-            film: edition.map { JellyfinSubtitleMemory.digest(item: $0.item, version: $0.version) },
+    /// Every command of this app comes by here: menus, keys, Settings, Get Subtitles and phones.
+    func followSubtitleCommands(of client: SessionClient) {
+        client.onCommand = { [weak self] command, result in
+            guard command.subtitleRequest != nil else { return }
+            MainActor.assumeIsolated { self?.subtitleCommand(command, result) }
+        }
+    }
+
+    @MainActor private func subtitleCommand(_ command: Command, _ result: DispatchResult) {
+        guard !restoringSubtitles, let request = command.subtitleRequest else { return }
+        switch result {
+        case .accepted, .applied, .noOp, .subtitles(.done), .subtitles(.unchanged): updateJellyfinSubtitles(after: request)
+        default: break
+        }
+    }
+
+    /// The session or the preloader moved, or the viewer asked for something: give the film its
+    /// subtitles, or keep them.
+    @MainActor func updateJellyfinSubtitles(after request: JellyfinSubtitleMemory.Request? = nil) {
+        guard let client, let source = client.store.snapshot.source, source.isJellyfinStream,
+              case .tracks(let tracks)? = client.query(.tracks),
+              case .subtitleSettings(let settings)? = client.query(.subtitleSettings),
+              case .sceneSelection(let path, let track, _)? = client.query(.sceneSelection) else { return }
+        let selected = tracks.subtitles.first(where: \.selected)?.id
+        let now = JellyfinSubtitleMemory.Playing(
+            snapshot: client.store.snapshot, selected: selected, selectedFile: track == selected ? path : nil,
+            sidecars: jellyfinSubtitleFiles.sidecars(at: source.location), delay: tracks.subtitleDelay.value,
+            film: client.store.privateSession ? nil : jellyfinLibrary.subtitleKey(for: source),
             preferred: settings.defaultLanguage
-        )) { command in
+        )
+        let send: (Command) -> Bool = { [weak self] command in
+            self?.restoringSubtitles = true
+            defer { self?.restoringSubtitles = false }
             if case .accepted = client.dispatch(command) { return true }
             return false
+        }
+        if let request {
+            jellyfinSubtitleMemory.asked(for: request, now, send: send)
+        } else {
+            jellyfinSubtitleMemory.observe(now, send: send)
         }
     }
 }

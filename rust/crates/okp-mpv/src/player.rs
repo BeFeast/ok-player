@@ -2722,10 +2722,15 @@ impl Mpv {
         self.command(&["set", "sid", &value])
     }
 
+    /// Only the Mac's libmpv has been looked at with this, and the viewer's mpv.conf decides.
+    pub fn offers_subtitle_text_direction(&self) -> bool {
+        cfg!(target_os = "macos") && !self.viewer_chose_direction
+    }
+
     /// Take the direction of each subtitle line from its text, or lay all of them out from the
-    /// left. Only the Mac's libmpv has been looked at with this; elsewhere nothing changes.
+    /// left. Without the offer above nothing changes.
     pub fn follow_subtitle_text_direction(&self, follow: bool) -> Result<(), MpvError> {
-        if !cfg!(target_os = "macos") || self.viewer_chose_direction {
+        if !self.offers_subtitle_text_direction() {
             return Ok(());
         }
         let style = if follow { FOLLOW_TEXT_DIRECTION } else { "" };

@@ -95,7 +95,7 @@ pub struct SubtitleValue {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShownSubtitle {
-    id: i64,
+    pub(crate) id: i64,
     pub(crate) codec: Option<String>,
     pub(crate) file: Option<PathBuf>,
 }

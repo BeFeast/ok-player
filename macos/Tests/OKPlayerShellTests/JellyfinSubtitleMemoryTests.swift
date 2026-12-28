@@ -2,51 +2,94 @@ import Foundation
 import XCTest
 @testable import OKPlayerShell
 
-/// The subtitles of a Jellyfin film from one opening to the next, over scripted snapshots.
+/// The subtitles of a Jellyfin film from one opening to the next, over a player that answers when
+/// the test says so.
 @MainActor
 final class JellyfinSubtitleMemoryTests: XCTestCase {
-    private let hebrew = JellyfinSubtitleTrack(index: 4, language: "heb")
-    private let russian = JellyfinSubtitleTrack(index: 7, language: "rus")
     private var memory = JellyfinSubtitleMemory()
     private var film: String? = "film"
     private var preferred: String?
     private var opened = 0
     private var snapshot = SessionSnapshot()
-    private var sidecars: [JellyfinSubtitleTrack] = []
+    private var sidecars: [JellyfinSubtitleFile] = []
+    /// The files of the player's external tracks.
+    private var files: [Int64: String] = [:]
+    private var delay = 0.0
     private var sent: [Command] = []
+    /// What the player was told and has not done yet.
+    private var waiting: [Command] = []
+    private var answersAtOnce = true
+    private var hebrew: JellyfinSubtitleFile!
+    private var russian: JellyfinSubtitleFile!
+
+    override func setUp() async throws {
+        hebrew = try await server(4, "heb")
+        russian = try await server(7, "rus")
+    }
+
+    private func server(_ index: Int32, _ language: String) async throws -> JellyfinSubtitleFile {
+        let file = await JellyfinSubtitleFile.write("1\n", for: .init(index: index, language: language))
+        return try XCTUnwrap(file)
+    }
 
     private var selected: Int64? { snapshot.tracks.first { $0.kind == .subtitle && $0.selected }?.id }
+    private var now: JellyfinSubtitleMemory.Playing {
+        .init(snapshot: snapshot, selected: selected, selectedFile: selected.flatMap { files[$0] }, sidecars: sidecars,
+              delay: delay, film: film, preferred: preferred)
+    }
 
-    /// The player does what it is told, as the session would.
-    private func look() {
-        for _ in 0..<2 {
-            memory.observe(.init(snapshot: snapshot, selected: selected, sidecars: sidecars, film: film, preferred: preferred)) {
-                sent.append($0)
-                switch $0 {
-                case .selectTrack(.subtitle, let id): pick(id)
-                case .setSubtitleDelay(let seconds): snapshot.subtitleDelay = seconds
-                default: XCTFail("\($0)")
-                }
-                return true
+    private func send(_ command: Command) -> Bool {
+        sent.append(command)
+        tell(command)
+        return true
+    }
+
+    private func tell(_ command: Command) {
+        if case .setSubtitleDelay(let seconds) = command { delay = seconds }
+        waiting.append(command)
+        if answersAtOnce { answer() }
+    }
+
+    /// The player does what it was told.
+    private func answer() {
+        for command in waiting {
+            switch command {
+            case .selectTrack(.subtitle, let id): pick(id)
+            case .setSubtitleDelay(let seconds): snapshot.subtitleDelay = seconds
+            case .addSubtitle(let path):
+                if !files.values.contains(path) { add(path, title: "added", language: nil) }
+                pick(files.first { $0.value == path }?.key)
+            default: XCTFail("\(command)")
             }
         }
+        waiting = []
     }
+
+    private func look() { for _ in 0..<2 { memory.observe(now, send: send) } }
 
     private func pick(_ id: Int64?) {
         for index in snapshot.tracks.indices { snapshot.tracks[index].selected = snapshot.tracks[index].id == id }
     }
 
-    private func choose(_ id: Int64?) {
-        memory.viewerChose()
-        pick(id)
+    private func add(_ path: String, title: String, language: String?) {
+        let id = Int64(snapshot.tracks.count + 1)
+        files[id] = path
+        snapshot.tracks.append(Track(id: id, kind: .subtitle, selected: false, external: true, default: false, title: title, lang: language))
+    }
+
+    /// The viewer sends `command`, and the session takes it.
+    private func ask(_ command: Command) {
+        tell(command)
+        memory.asked(for: command.subtitleRequest!, now, send: send)
         look()
     }
+
+    private func choose(_ id: Int64?) { ask(.selectTrack(kind: .subtitle, id: id)) }
 
     /// A new address every time. `embedded` are the file's own languages, the first one selected.
     private func open(embedded: [String] = []) {
         opened += 1
-        sent = []
-        sidecars = []
+        (sent, waiting, sidecars, files, delay) = ([], [], [], [:], 0)
         snapshot = SessionSnapshot(status: .playing, source: MediaSource(kind: .url, location: "okpjellyfin://\(opened)/Film.mkv"))
         snapshot.tracks = embedded.enumerated().map {
             Track(id: Int64($0.offset + 1), kind: .subtitle, selected: $0.offset == 0, external: false, default: false, title: nil, lang: $0.element)
@@ -54,10 +97,10 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         look()
     }
 
-    private func arrive(_ track: JellyfinSubtitleTrack) {
-        sidecars.append(track)
-        snapshot.tracks.append(Track(id: Int64(snapshot.tracks.count + 1), kind: .subtitle, selected: false, external: true,
-                                     default: false, title: "Jellyfin", lang: track.language))
+    /// The preloader hands the server's track over, and the player loads it.
+    private func arrive(_ file: JellyfinSubtitleFile) {
+        sidecars.append(file)
+        add(file.url.path, title: "Jellyfin", language: file.language)
         look()
     }
 
@@ -72,12 +115,45 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertNil(selected, "the other language does not take its place")
         arrive(russian)
         XCTAssertEqual(selected, 2)
-        XCTAssertEqual(sent, [.selectTrack(kind: .subtitle, id: 2)])
+        XCTAssertEqual(sent, [.addSubtitle(path: russian.url.path)])
         film = "another"
         open()
         arrive(hebrew)
         arrive(russian)
         XCTAssertNil(selected)
+    }
+
+    func testTwoTracksOfALanguageAreToldByTheirFiles() async throws {
+        let first = try await server(1, "rus"), second = try await server(2, "rus")
+        open()
+        sidecars.append(first) // the player could not read this one
+        arrive(second)
+        choose(1)
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .sidecar(index: 2, language: "rus"))
+        open()
+        arrive(first)
+        XCTAssertNil(selected)
+        arrive(second)
+        XCTAssertEqual(selected, 2)
+    }
+
+    func testAServerTrackTakenThroughGetSubtitlesIsKept() {
+        open()
+        ask(.addSubtitle(path: russian.url.path))
+        sidecars.append(russian) // the window hands its file over a moment later
+        look()
+        XCTAssertEqual(memory.choice(for: "film")?.pick, nil)
+        // The player had it before the window did, so nothing more comes from there.
+        ask(.addSubtitle(path: russian.url.path))
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .sidecar(index: 7, language: "rus"))
+        film = "late"
+        answersAtOnce = false
+        open()
+        ask(.addSubtitle(path: russian.url.path))
+        sidecars.append(russian)
+        answer()
+        look()
+        XCTAssertEqual(memory.choice(for: "late")?.pick, .sidecar(index: 7, language: "rus"))
     }
 
     func testOffIsStrongerThanThePreferredLanguageAndTheFilesOwnTrack() {
@@ -86,6 +162,7 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         arrive(hebrew)
         arrive(russian)
         XCTAssertEqual(selected, 2, "as with a local file")
+        XCTAssertNil(memory.choice(for: "film"), "what the player chose is no choice of the viewer")
         choose(nil)
         open(embedded: ["eng"])
         arrive(russian)
@@ -107,13 +184,39 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertEqual(selected, 1)
     }
 
+    func testAChoiceIsKeptWhenThePlayerHasItAndOnlyOnce() {
+        answersAtOnce = false
+        open(embedded: ["eng", "rus"])
+        choose(2)
+        XCTAssertNil(memory.choice(for: "film"), "the old track is still on the screen")
+        answer()
+        look()
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .embedded(id: 2, language: "rus"))
+        pick(1) // the player's own doing
+        look()
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .embedded(id: 2, language: "rus"))
+    }
+
+    func testAChoiceThePlayerNeverTookIsNotKept() {
+        answersAtOnce = false
+        open(embedded: ["eng", "rus"])
+        choose(2)
+        waiting = []
+        look()
+        film = "another"
+        open(embedded: ["eng", "rus"])
+        pick(2)
+        look()
+        XCTAssertNil(memory.choice(for: "film"))
+        XCTAssertNil(memory.choice(for: "another"))
+    }
+
     func testThePreferredLanguageLeavesASubtitleThatIsOn() {
         preferred = "ru,rus"
         open(embedded: ["eng"])
         arrive(russian)
         XCTAssertEqual(selected, 1)
         XCTAssertEqual(sent, [])
-        XCTAssertNil(memory.choice(for: "film"), "what the player chose is no choice of the viewer")
     }
 
     func testAnEmbeddedTrackComesBackOnlyInTheSameFile() {
@@ -127,16 +230,84 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
 
     func testTheDelayComesBackAndCanBeTakenAway() {
         open()
-        snapshot.subtitleDelay = -2.4
-        look()
+        ask(.setSubtitleDelay(seconds: -2.4))
         open()
         XCTAssertEqual(snapshot.subtitleDelay, -2.4)
         XCTAssertNil(selected)
-        snapshot.subtitleDelay = 0
-        look()
+        ask(.setSubtitleDelay(seconds: 0))
         open()
         XCTAssertEqual(snapshot.subtitleDelay, 0)
         XCTAssertEqual(sent, [])
+    }
+
+    func testARestoredDelayThatIsOvertakenDoesNotStopTheKeeping() {
+        open()
+        ask(.setSubtitleDelay(seconds: -2.4))
+        answersAtOnce = false
+        open()
+        waiting = [] // the player never gets to the restored one
+        ask(.setSubtitleDelay(seconds: 1))
+        answer()
+        look()
+        XCTAssertEqual(memory.choice(for: "film")?.delay, 1)
+        ask(.setSubtitleDelay(seconds: 1.5))
+        answer()
+        look()
+        XCTAssertEqual(memory.choice(for: "film")?.delay, 1.5)
+    }
+
+    func testOnlyTheViewerTurnsSubtitlesOffAndMovesTheDelay() {
+        func lose() { // what a snapshot shows for a moment while files change
+            (snapshot.tracks, snapshot.subtitleDelay, delay) = ([], 0, 0)
+            look()
+        }
+        func check(_ moment: String, _ happen: () -> Void) {
+            memory = JellyfinSubtitleMemory()
+            film = "film"
+            open()
+            arrive(hebrew)
+            arrive(russian)
+            choose(2)
+            ask(.setSubtitleDelay(seconds: -2.4))
+            happen()
+            XCTAssertEqual(memory.choice(for: "film")?.pick, .sidecar(index: 7, language: "rus"), moment)
+            XCTAssertEqual(memory.choice(for: "film")?.delay, -2.4, moment)
+        }
+        check("the end of the file") {
+            lose()
+            snapshot.status = .paused
+            look()
+            snapshot.status = .ended
+            look()
+        }
+        check("another film begins") {
+            lose()
+            film = "another"
+            open()
+            lose()
+            XCTAssertNil(memory.choice(for: "another"))
+        }
+        check("the same address loads once more") {
+            let tracks = snapshot.tracks
+            lose()
+            snapshot.status = .opening
+            look()
+            snapshot.status = .playing
+            look()
+            snapshot.tracks = tracks
+            pick(1)
+            look()
+        }
+        check("a private session and back") {
+            film = nil
+            lose()
+            film = "film"
+            look()
+        }
+        check("a file added by hand") {
+            ask(.addSubtitle(path: "/m/mine.srt"))
+            lose()
+        }
     }
 
     func testNothingOfAPrivateSessionIsKept() {
@@ -144,42 +315,35 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         open()
         arrive(russian)
         choose(1)
-        snapshot.subtitleDelay = 1
-        look()
+        ask(.setSubtitleDelay(seconds: 1))
         film = "film" // the private session ends while the film goes on
         look()
         XCTAssertNil(memory.choice(for: "film"))
-        open()
-        arrive(russian)
-        choose(1)
-        film = nil
+        answersAtOnce = false
         choose(nil)
+        film = nil // and one begins before the player has answered
+        answer()
+        look()
         film = "film"
         look()
-        XCTAssertEqual(memory.choice(for: "film")?.pick, .sidecar(index: 7, language: "rus"))
+        XCTAssertNil(memory.choice(for: "film"))
     }
 
-    func testAFileAddedByHandIsNotTakenForAServerTrack() {
+    func testAChoiceMadeBeforeTheFilmWasSeenIsNotTakenBack() {
         open()
         arrive(russian)
         choose(1)
-        snapshot.tracks.append(Track(id: 2, kind: .subtitle, selected: false, external: true, default: false, title: "mine.srt", lang: "rus"))
-        choose(2)
-        XCTAssertEqual(memory.choice(for: "film")?.pick, .sidecar(index: 7, language: "rus"))
-        open()
-        snapshot.tracks.append(Track(id: 1, kind: .subtitle, selected: false, external: true, default: false, title: "mine.srt", lang: "rus"))
-        arrive(russian)
-        XCTAssertEqual(selected, 2, "the server's track, not the file that came first")
-    }
-
-    func testATrackThePlayerCouldNotReadIsNotReplacedByTheNextOne() {
-        open()
-        arrive(hebrew)
-        choose(1)
-        open()
-        sidecars = [hebrew]
-        arrive(russian) // the only one the player has
+        opened += 1
+        snapshot.source = MediaSource(kind: .url, location: "okpjellyfin://\(opened)/Film.mkv")
+        choose(nil)
         XCTAssertNil(selected)
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .off)
+    }
+
+    func testAnotherAccountAndAnotherEditionHaveTheirOwnChoices() {
+        let keys = [("anna", "a1", nil), ("boris", "a1", nil), ("anna", "a1", "4K"), ("anna", "a2", nil)]
+            .map { JellyfinSubtitleMemory.digest(account: $0.0, item: $0.1, version: $0.2) }
+        XCTAssertEqual(Set(keys).count, keys.count)
     }
 
     func testChoicesAreOnDiskWithoutTheFilmAndGoWithTheHistory() throws {
@@ -187,19 +351,19 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appendingPathComponent("data/choices.json")
         memory.file = file
-        film = JellyfinSubtitleMemory.digest(item: "26d0a6ed", version: nil)
-        XCTAssertNotEqual(film, JellyfinSubtitleMemory.digest(item: "26d0a6ed", version: "4K"))
+        film = JellyfinSubtitleMemory.digest(account: "account", item: "26d0a6ed", version: nil)
         open()
         arrive(russian)
         choose(1)
-        XCTAssertFalse(String(decoding: try Data(contentsOf: file), as: UTF8.self).contains("26d0a6ed"))
+        let saved = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        XCTAssertFalse(saved.contains("26d0a6ed") || saved.contains("account"))
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600)
         memory = JellyfinSubtitleMemory()
         memory.file = file
         open()
         arrive(russian)
         XCTAssertEqual(selected, 1, "after a restart")
-        memory.clear()
+        XCTAssertTrue(memory.clear())
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         choose(nil)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "the open film is kept when it is opened anew")
@@ -210,15 +374,70 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
+    func testTheHistoryIsClearedBeforeAnyFilmWasOpenedAndAFailureIsTold() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        // The app as it starts: no film, only its folders.
+        let app = PlayerApp()
+        app.connectViewing(SessionConfig(app: AppIdentity(name: "OK Player", platform: .macos), dataDir: folder.path,
+                                         configDir: folder.path, cacheDir: folder.path))
+        let file = folder.appendingPathComponent("jellyfin-subtitles.json")
+        try Data("{}".utf8).write(to: file)
+        XCTAssertTrue(app.jellyfinSubtitleMemory.clear())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        try Data("{}".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        XCTAssertFalse(app.jellyfinSubtitleMemory.clear())
+    }
+
+    func testAFileThatIsTooLargeIsNotRead() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let one = try JSONEncoder().encode(["film": JellyfinSubtitleMemory.Choice(pick: .off)])
+        for (padding, kept) in [(0, true), (JellyfinSubtitleMemory.largestFile, false)] {
+            try (one + Data(repeating: 0x20, count: padding)).write(to: file)
+            memory = JellyfinSubtitleMemory()
+            memory.file = file
+            XCTAssertEqual(memory.choice(for: "film") != nil, kept)
+        }
+    }
+
+    func testDownloadedFilesAreNoTracksOfTheServer() async throws {
+        let files = JellyfinSubtitleFiles()
+        let downloaded = try await server(files.newTrack(language: "rus").index, "rus")
+        for file in [russian!, downloaded, hebrew!] { files.keep(file, index: file.index, at: "film") }
+        XCTAssertEqual(files.sidecars(at: "film").map(\.index), [4, 7])
+        XCTAssertTrue(files.sidecars(at: "another").isEmpty)
+    }
+
     func testTheOldestChoicesMakeRoom() {
         for number in 0...JellyfinSubtitleMemory.limit {
             film = "\(number)"
-            open()
+            open(embedded: ["eng"])
             choose(nil)
         }
         XCTAssertNil(memory.choice(for: "0"))
         XCTAssertNotNil(memory.choice(for: "1"))
         XCTAssertNotNil(memory.choice(for: "\(JellyfinSubtitleMemory.limit)"))
+    }
+
+    func testEveryCommandForSubtitlesOrTheirDelayIsKnown() {
+        let context = SubtitleCueContext(sourceGeneration: 1, trackId: 1)
+        XCTAssertEqual(Command.selectTrack(kind: .subtitle, id: nil).subtitleRequest, .track(nil))
+        XCTAssertEqual(Command.addSubtitle(path: "/a").subtitleRequest, .file("/a"))
+        for command: Command in [.setSubtitleDelay(seconds: 1), .invokeCommand(id: "subtitle-delay-forward"),
+                                 .invokeCommand(id: "subtitle-delay-back"), .subtitles(action: .syncCue(cueIndex: 1, context: context)),
+                                 .subtitles(action: .undoCueSync(context: context))] {
+            XCTAssertEqual(command.subtitleRequest, .delay, "\(command)")
+        }
+        for command: Command in [.selectTrack(kind: .audio, id: 1), .invokeCommand(id: "subtitle-size-up"), .togglePause] {
+            XCTAssertNil(command.subtitleRequest, "\(command)")
+        }
     }
 
     func testGetSubtitlesBeginsWithThePreferredLanguage() {

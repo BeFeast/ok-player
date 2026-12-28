@@ -502,22 +502,9 @@ pub(crate) fn load_cue_index(path: &Path) -> Result<SubtitleCueIndex, String> {
     load_with_revision(path).map(|(index, _)| index)
 }
 
-/// Whether libmpv should take the direction of each line from its text. Authored ASS/SSA has
-/// its own layout, and a file typed for a left-to-right player is right only in that one.
-pub(crate) fn follows_text_direction(codec: Option<&str>, file: Option<&Path>) -> bool {
-    match codec {
-        None => false,
-        Some(codec)
-            if ["ass", "ssa"]
-                .iter()
-                .any(|own| codec.eq_ignore_ascii_case(own)) =>
-        {
-            false
-        }
-        Some(_) => !file
-            .and_then(|path| load_cue_index(path).ok())
-            .is_some_and(|index| index.is_reordered_for_left_to_right()),
-    }
+/// Whether a subtitle file was typed for a left-to-right player. Reads the file.
+pub(crate) fn is_reordered_file(path: &Path) -> bool {
+    load_cue_index(path).is_ok_and(|index| index.is_reordered_for_left_to_right())
 }
 
 fn load_with_revision(path: &Path) -> Result<(SubtitleCueIndex, u64), String> {

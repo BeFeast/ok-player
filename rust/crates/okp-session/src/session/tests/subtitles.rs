@@ -1329,25 +1329,37 @@ fn lines_follow_their_text_except_in_the_tracks_that_would_come_out_wrong() {
         assert!(wait_for(
             || sub_settings(&session).primary_tracks.len() == count
         ));
-        lock(&fake.text_directions).clone()
+    };
+    let last = |expected: bool| {
+        assert!(wait_for(|| {
+            session.snapshot();
+            lock(&fake.text_directions).last() == Some(&expected)
+        }));
     };
     let srt = |id, file: &str| mpv_sub(id, "he", "subrip", true, Some(file), true);
-    // As the engine begins, so nothing is sent.
-    assert!(seen(vec![srt(1, &natural)]).is_empty());
-    assert_eq!(seen(vec![srt(1, &reordered)]), [false]);
-    assert_eq!(
-        seen(vec![mpv_sub(1, "he", "subrip", false, None, true)]),
-        [false, true]
+    seen(vec![srt(1, &natural)]);
+    assert!(
+        lock(&fake.text_directions).is_empty(),
+        "as the engine begins"
     );
-    assert_eq!(
-        seen(vec![mpv_sub(1, "he", "ass", false, None, true)]),
-        [false, true, false]
-    );
-    assert_eq!(seen(vec![srt(1, &natural)]).last(), Some(&true));
+    seen(vec![srt(1, &reordered)]);
+    last(false);
+    seen(vec![mpv_sub(1, "he", "subrip", false, None, true)]);
+    last(true);
+    seen(vec![mpv_sub(1, "he", "ass", false, None, true)]);
+    last(false);
+    seen(vec![srt(1, &natural)]);
+    last(true);
     // One setting for both: authored styling is not harmed for the other's sake.
-    let ass = mpv_sub(2, "ru", "ass", false, None, true);
-    assert_eq!(seen(vec![srt(1, &natural), ass]).last(), Some(&false));
+    let ass = |selected| mpv_sub(2, "ru", "ass", false, None, selected);
+    seen(vec![srt(1, &natural), ass(true)]);
+    last(false);
     // A track that is only offered does not count.
-    let offered = mpv_sub(2, "ru", "ass", false, None, false);
-    assert_eq!(seen(vec![srt(1, &natural), offered]).last(), Some(&true));
+    seen(vec![srt(1, &natural), ass(false)]);
+    last(true);
+    // Where the engine does not offer it, nothing is read or sent.
+    let sent = lock(&fake.text_directions).len();
+    fake.no_text_direction.store(true, Ordering::SeqCst);
+    seen(vec![mpv_sub(1, "he", "ass", false, None, true)]);
+    assert_eq!(lock(&fake.text_directions).len(), sent);
 }

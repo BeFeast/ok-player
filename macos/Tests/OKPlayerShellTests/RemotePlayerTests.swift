@@ -258,7 +258,11 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         let port = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         app.jellyfinLibrary.server = "http://127.0.0.1:\(port)"
-        app.jellyfinLibrary.username = "Viewer"
+        try await signIn(as: "Viewer")
+    }
+
+    private func signIn(as name: String) async throws {
+        app.jellyfinLibrary.username = name
         app.jellyfinLibrary.connect(password: "fixture", allowLANHTTP: true)
         try await wait("the library signs in: \(app.jellyfinLibrary.problem ?? "")") {
             app.jellyfinLibrary.user != nil && !app.jellyfinLibrary.applyingVisibility
@@ -280,21 +284,47 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             }
         }
         app.tracks.dispatch = { [client] in client!.dispatch($0) }
-        app.tracks.subtitleChosen = { [app] in MainActor.assumeIsolated { app!.updateJellyfinSubtitles(chosenByViewer: true) } }
+        app.followSubtitleCommands(of: client)
         try await film()
         XCTAssertEqual(subtitles.first(where: \.selected)?.id, nil)
         let russian = try XCTUnwrap(subtitles.last)
         XCTAssertTrue(russian.label.contains("Русский"), russian.label)
         app.tracks.choose(.select(kind: .subtitle, id: russian.id))
-        client.dispatch(.setSubtitleDelay(seconds: -2))
-        try await wait("both are taken") { subtitles.last?.selected == true && client.store.snapshot.subtitleDelay == -2 }
+        for _ in 0..<40 { app.tracks.run(TrackMenus.delayBack) }
+        try await wait("both are taken") { subtitles.last?.selected == true && abs(client.store.snapshot.subtitleDelay + 2) < 0.001 }
         try await film()
-        try await wait("both are back") { subtitles.last?.selected == true && client.store.snapshot.subtitleDelay == -2 }
-        app.tracks.choose(.select(kind: .subtitle, id: nil))
+        XCTAssertEqual(subtitles.count, 3, "the file the player has is taken, not loaded again")
+        try await wait("both are back") { subtitles.last?.selected == true && abs(client.store.snapshot.subtitleDelay + 2) < 0.001 }
+        app.jellyfinLibrary.signOut()
+        try await wait("the film leaves with its account") { app.jellyfinLibrary.user == nil }
+        try await signIn(as: "Another")
+        try await film()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(subtitles.first(where: \.selected)?.label, "Off", "another account has its own choices")
+        XCTAssertEqual(client.store.snapshot.subtitleDelay, 0)
+        client.dispatch(.selectTrack(kind: .subtitle, id: russian.id)) // as Settings does
+        try await wait("Russian") { subtitles.last?.selected == true }
+        client.dispatch(.selectTrack(kind: .subtitle, id: nil))
+        try await wait("Off") { subtitles.first?.selected == true }
         client.dispatch(.subtitles(action: .updateSettings(defaultLanguage: "ru,rus")))
         try await film()
         try await Task.sleep(nanoseconds: 500_000_000)
         XCTAssertEqual(subtitles.first(where: \.selected)?.label, "Off")
+        app.jellyfinLibrary.signOut()
+        try await wait("the third account") { app.jellyfinLibrary.user == nil }
+        try await signIn(as: "Third")
+        try await film()
+        try await wait("the preferred language") { subtitles.last?.selected == true }
+        let key = try XCTUnwrap(app.jellyfinLibrary.subtitleKey(for: client.store.snapshot.source))
+        XCTAssertNil(app.jellyfinSubtitleMemory.choice(for: key), "what the player chose is no choice of the viewer")
+        let folder = root.appendingPathComponent("choices")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("film.json")
+        app.jellyfinSubtitleMemory.file = file
+        client.dispatch(.selectTrack(kind: .subtitle, id: russian.id))
+        try await wait("it is on the disk") { FileManager.default.fileExists(atPath: file.path) }
+        let saved = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        XCTAssertTrue(saved.contains("rus"), saved)
     }
 
     func testAPhoneBrowsesTheLibraryAndItsChoicePlaysAsIfClicked() async throws {

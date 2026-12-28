@@ -20,12 +20,25 @@ fn single_byte(bytes: &[u8]) -> &'static encoding_rs::Encoding {
     // Accented letters stand among many plain ones.
     if high < count(u8::is_ascii_alphabetic) {
         encoding_rs::WINDOWS_1252
-    } else if count(|byte| (0xe0..=0xfa).contains(byte)) * 20 >= high * 19 {
-        // Hebrew letters end at 0xFA. Russian has capitals below them and ы, э, ю, я above.
+    } else if russian_signs(bytes) * 20 <= high {
         encoding_rs::WINDOWS_1255
     } else {
         encoding_rs::WINDOWS_1251
     }
+}
+
+/// Letters of Windows-1251 that a Hebrew text does not have at that place: capitals and ь, ы, э,
+/// ю, я lie outside the Hebrew letters, and к, н, п, у, х inside a word would be final letters.
+/// They are a quarter of a Russian text. A file of one short word may still be taken wrongly.
+fn russian_signs(bytes: &[u8]) -> usize {
+    let outside = |byte: u8| (0xc0..=0xdf).contains(&byte) || byte >= 0xfb;
+    let is_final = |byte: u8| matches!(byte, 0xea | 0xed | 0xef | 0xf3 | 0xf5);
+    let next = bytes.iter().copied().skip(1).chain(*b" ");
+    bytes
+        .iter()
+        .zip(next)
+        .filter(|(byte, next)| outside(**byte) || is_final(**byte) && *next >= 0xe0)
+        .count()
 }
 
 /// Whether the right-to-left lines were typed for a player that lays them out from the left:
@@ -48,7 +61,7 @@ pub fn is_reordered_for_left_to_right<'a>(texts: impl IntoIterator<Item = &'a st
         }
         // An unfinished sentence may go on with dots in either kind of file.
         let dots = |text: &str| text.starts_with("..") || text.starts_with('…');
-        let ends_sentence = |c: char| matches!(c, '.' | '?' | '!' | ',');
+        let ends_sentence = |c: char| matches!(c, '.' | '?' | '!' | ',' | '؟' | '،');
         reordered += usize::from(line.starts_with(ends_sentence) && !dots(line));
         reordered += usize::from(line.ends_with(" -"));
         natural += usize::from(line.ends_with(ends_sentence) && !line.ends_with(".."));
@@ -98,6 +111,40 @@ mod tests {
     }
 
     #[test]
+    fn russian_and_hebrew_are_told_apart_in_long_texts_and_in_short_lines() {
+        let russian = "она сказала, что поезд уже ушел, и нам придется ждать до утра. никто не \
+            спорил: все устали. потом дождь кончился, и мы пошли пешком вдоль реки к старому мосту";
+        let hebrew = "היא אמרה שהרכבת כבר יצאה ושנצטרך לחכות עד הבוקר. אף אחד לא התווכח, כולם היו \
+            עייפים. אחר כך הגשם נפסק והלכנו ברגל לאורך הנהר אל הגשר הישן";
+        let share = |encoded: &[u8]| {
+            let letters = encoded.iter().filter(|byte| **byte >= 0xc0).count();
+            russian_signs(encoded) * 100 / letters
+        };
+        // The line between them is at 5%.
+        let both = [
+            encoding_rs::WINDOWS_1251.encode(russian).0,
+            encoding_rs::WINDOWS_1255.encode(hebrew).0,
+        ];
+        assert!(share(&both[0]) >= 15, "{}%", share(&both[0]));
+        assert!(share(&both[1]) <= 1, "{}%", share(&both[1]));
+        for text in [
+            "привет",
+            "нет",
+            "Да.",
+            "что ты?",
+            "спасибо",
+            "иди сюда",
+            "Кто там?",
+        ] {
+            assert_eq!(decode(&encoding_rs::WINDOWS_1251.encode(text).0), text);
+        }
+        for text in ["שלום", "כן", "לא.", "מי שם?", "תודה רבה", "בוא הנה!"]
+        {
+            assert_eq!(decode(&encoding_rs::WINDOWS_1255.encode(text).0), text);
+        }
+    }
+
+    #[test]
     fn punctuation_typed_at_the_wrong_end_is_told_from_reading_order() {
         for natural in [
             "ראית את הכובע שלי?\n- מי שם, David?",
@@ -116,6 +163,7 @@ mod tests {
             "?ראית את הכובע שלי\n?מי שם -",
             ".שלום, עולם",
             "מי שם -",
+            "؟من هناك",
             "\u{202a}!בוא הנה\u{202c}",
         ] {
             assert!(is_reordered_for_left_to_right([reordered]), "{reordered}");
