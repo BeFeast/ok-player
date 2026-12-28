@@ -5904,6 +5904,69 @@ fn load_selected_local_paths_uses_explicit_playlist_for_multiple_media() {
 }
 
 #[test]
+fn load_selected_local_paths_keeps_names_that_are_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let film = |bytes: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+    // As text both names are the same.
+    let films = [film(b"/media/caf\xe9.mkv"), film(b"/media/caf\xe8.mkv")];
+    let state = Rc::new(RefCell::new(PlayerState::default()));
+
+    assert!(load_selected_local_paths(&state, films.to_vec()));
+
+    let state = state.borrow();
+    assert_eq!(state.current_file.as_ref(), Some(&films[0]));
+    assert_eq!(
+        state.playlist.list().items(),
+        films.map(PlaylistItem::Local)
+    );
+}
+
+#[test]
+fn a_selection_without_anything_to_open_leaves_what_plays() {
+    let root = unique_temp_dir("okp-nothing-selected");
+    let document = root.path().join("notes.pdf");
+    fs::write(&document, []).expect("test document should be created");
+    let state = Rc::new(RefCell::new(PlayerState::default()));
+
+    // Subtitles have no media to go onto.
+    let subtitles = PathBuf::from("/media/film.srt");
+    assert!(!load_selected_local_paths(&state, vec![subtitles]));
+    assert!(!load_selected_local_paths(&state, Vec::new()));
+
+    assert!(load_selected_local_paths(
+        &state,
+        vec![PathBuf::from("/media/a.mkv"), PathBuf::from("/media/b.mkv")]
+    ));
+    // The document may be a folder until the playlist has looked.
+    assert!(open_selected_local_paths(&state, vec![document], "nothing"));
+    assert_eq!(settle_playlist(&state), Some("nothing"));
+    let state = state.borrow();
+    assert_eq!(state.current_file, Some(PathBuf::from("/media/a.mkv")));
+    assert_eq!(state.playlist.list().items().len(), 2);
+    drop(state);
+
+    root.close().expect("test folder should be removed");
+}
+
+#[test]
+fn chooser_filters_take_every_session_format_in_both_cases() {
+    let formats = OpenFormats::current();
+    assert_eq!(
+        extension_patterns(&formats.playlist),
+        ["*.m3u", "*.M3U", "*.m3u8", "*.M3U8"]
+    );
+    for (extensions, known) in [
+        (&formats.video, "*.MKV"),
+        (&formats.audio, "*.flac"),
+        (&formats.subtitle, "*.SRT"),
+    ] {
+        let patterns = extension_patterns(extensions);
+        assert_eq!(patterns.len(), 2 * extensions.len());
+        assert!(patterns.iter().any(|pattern| pattern == known), "{known}");
+    }
+}
+
+#[test]
 fn load_selected_local_paths_preserves_folder_playlist_for_single_media() {
     let root = unique_temp_dir("okp-selection");
     let first = root.path().join("Episode 1.mkv");
