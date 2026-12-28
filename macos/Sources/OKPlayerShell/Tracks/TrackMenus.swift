@@ -23,6 +23,8 @@ enum TrackMenuAction: Equatable {
     case stepCue(SubtitleCueStep)
     /// Open the supported subtitle text search panel.
     case openSearch
+    /// The same panel, for a viewer who hears a line that the subtitles show too early or too late.
+    case matchLine
     /// Cycle the subtitle style preset.
     case cycleStyle
     /// Open Settings → Subtitles.
@@ -107,6 +109,8 @@ enum TrackMenus {
     /// dialogue replay, search, subtitle providers, style cycling and Settings.
     static func extendedSubtitleItems(_ view: SubtitleSettingsView, secondaryGuardDisabled: Bool = false) -> [TrackMenuItem] {
         var items = view.primaryTracks.map { choice(.subtitle, $0, enabled: view.hasMedia) }
+        items.append(.separator)
+        items.append(TrackMenuItem(kind: .command, title: "Match a Line to the Film…", enabled: view.search.available, action: .matchLine))
         if view.canOfferSecondary {
             items.append(.separator)
             items.append(TrackMenuItem(kind: .sectionHeader, title: "Secondary"))
@@ -201,7 +205,7 @@ enum TrackMenus {
         case .invoke(let id): return .invokeCommand(id: id)
         case .resetDelay: return .setSubtitleDelay(seconds: 0)
         case .resetSize: return .setSubtitleScale(scale: 1)
-        case .addSubtitle, .openSearch, .openSubtitleSettings, .openScenes, .openSubtitleServices, .openTranscription:
+        case .addSubtitle, .openSearch, .matchLine, .openSubtitleSettings, .openScenes, .openSubtitleServices, .openTranscription:
             return nil
         }
     }

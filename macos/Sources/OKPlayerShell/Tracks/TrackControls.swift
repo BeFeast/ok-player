@@ -220,7 +220,7 @@ final class TrackControls: NSObject {
             refresh()
         case .stepCue(let direction):
             stepSubtitleCue(direction)
-        case .openSearch:
+        case .openSearch, .matchLine:
             dismissPopover()
             openSubtitleSearch()
         case .cycleStyle:
