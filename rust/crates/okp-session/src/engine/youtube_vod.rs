@@ -439,38 +439,38 @@ fn respond_cdn_physics(
     Ok(())
 }
 
-fn await_motion(engine: &MpvEngine, target: f64) -> (u128, u128) {
-    let start = Instant::now();
-    let mut landed = false;
+/// Wait for playback at `target`, asked for at `since`. Returns when it began, and for how long
+/// the clock was seen to stand still after that.
+fn await_motion(engine: &MpvEngine, target: f64, since: Instant) -> (u128, u128) {
     let mut first_ms = None;
     let mut prev = target;
-    let mut last_step = 0u128;
+    let mut still_since = None;
     let mut max_gap = 0u128;
     loop {
         let obs = engine.observe();
-        let elapsed = start.elapsed().as_millis();
+        let elapsed = since.elapsed().as_millis();
         assert!(elapsed < 10_000, "timeout awaiting motion near {target}");
-        if let Some(t) = obs.playback.time_pos
-            && t >= target - 0.35
-            && t <= target + 2.0
-        {
-            landed = true;
-            if first_ms.is_none() && t >= target + 0.04 && !obs.buffering {
-                first_ms = Some(elapsed);
-                last_step = elapsed;
+        // This thread can come back late and find the player further on, but never further than
+        // it can have played.
+        let furthest = target + 2.0 + since.elapsed().as_secs_f64();
+        let position = obs
+            .playback
+            .time_pos
+            .filter(|t| (target - 0.35..=furthest).contains(t));
+        if let Some(first) = first_ms {
+            if let Some(t) = position.filter(|t| *t > prev) {
                 prev = t;
-            } else if first_ms.is_some() {
-                if t > prev {
-                    max_gap = max_gap.max(elapsed - last_step);
-                    last_step = elapsed;
-                    prev = t;
-                }
-                if t >= target + 0.45 && !obs.buffering {
-                    return (first_ms.unwrap(), max_gap);
-                }
+                still_since = None;
+            } else {
+                // Only what is seen counts: between two looks the player may have gone on.
+                max_gap = max_gap.max(elapsed - *still_since.get_or_insert(elapsed));
             }
-        } else if landed && first_ms.is_some() {
-            max_gap = max_gap.max(elapsed - last_step);
+            if position.is_some_and(|t| t >= target + 0.45) && !obs.buffering {
+                return (first, max_gap);
+            }
+        } else if let Some(t) = position.filter(|t| *t >= target + 0.04 && !obs.buffering) {
+            first_ms = Some(elapsed);
+            prev = t;
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -546,12 +546,14 @@ fn split_vod_bounded_ranges_eliminate_cdn_throttle_and_keep_seeks_fast() {
             stop.store(true, Ordering::Release);
         });
 
+        let since = Instant::now();
         engine.forward_resolved_url(&page, None, false).unwrap();
-        let (start_ms, start_gap) = await_motion(&engine, 0.0);
+        let (start_ms, start_gap) = await_motion(&engine, 0.0, since);
         let mut seek_times = Vec::new();
         for target in [28.0, 39.0, 12.0] {
+            let since = Instant::now();
             seek(&engine, target);
-            let (ms, gap) = await_motion(&engine, target);
+            let (ms, gap) = await_motion(&engine, target, since);
             eprintln!("cdn_physics target={target} resume_ms={ms} max_gap_ms={gap}");
             assert!(
                 gap < MOTION_GAP_BUDGET_MS,
@@ -1082,12 +1084,15 @@ fn split_vod_recovers_from_truncated_and_empty_range_responses_during_seek() {
         });
 
         let _ = engine.take_events();
+        let since = Instant::now();
         engine.forward_resolved_url(&page, None, false).unwrap();
-        let (start_ms, _) = await_motion(&engine, 0.0);
+        let (start_ms, _) = await_motion(&engine, 0.0, since);
+        let since = Instant::now();
         seek(&engine, 28.0);
-        let (seek_fwd_ms, seek_fwd_gap) = await_motion(&engine, 28.0);
+        let (seek_fwd_ms, seek_fwd_gap) = await_motion(&engine, 28.0, since);
+        let since = Instant::now();
         seek(&engine, 14.0);
-        let (seek_back_ms, seek_back_gap) = await_motion(&engine, 14.0);
+        let (seek_back_ms, seek_back_gap) = await_motion(&engine, 14.0, since);
         let events = engine.take_events();
         assert!(
             !events.iter().any(|ev| matches!(
@@ -1191,6 +1196,7 @@ fn split_vod_hung_server_aborts_quickly_on_close_and_switch() {
             .unwrap();
         thread::sleep(Duration::from_millis(120));
         let t_switch = Instant::now();
+        let since = Instant::now();
         engine
             .forward_resolved_url(&healthy_page, None, false)
             .unwrap();
@@ -1199,7 +1205,7 @@ fn split_vod_hung_server_aborts_quickly_on_close_and_switch() {
             switch_ms < HUNG_ABORT_BUDGET_MS,
             "switching away from hung stream blocked too long: {switch_ms}ms"
         );
-        let (healthy_start_ms, _) = await_motion(&engine, 0.0);
+        let (healthy_start_ms, _) = await_motion(&engine, 0.0, since);
 
         // 2. Closing a hung stream directly must also abort immediately.
         engine
@@ -1300,10 +1306,12 @@ fn split_vod_warm_reopen_resumes_without_stall() {
             stop.store(true, Ordering::Release);
         });
 
+        let since = Instant::now();
         engine.forward_resolved_url(&page, None, false).unwrap();
-        let _ = await_motion(&engine, 0.0);
+        let _ = await_motion(&engine, 0.0, since);
+        let since = Instant::now();
         seek(&engine, 28.0);
-        let _ = await_motion(&engine, 28.0);
+        let _ = await_motion(&engine, 28.0, since);
 
         engine.forward(&Command::Close {}, 10).unwrap();
         let close_deadline = Instant::now() + Duration::from_secs(2);
@@ -1314,10 +1322,11 @@ fn split_vod_warm_reopen_resumes_without_stall() {
 
         slow_reopen.store(true, Ordering::Release);
         reopen_at.get_or_init(Instant::now);
+        let since = Instant::now();
         engine
             .forward_resolved_url(&page, Some(28.0), false)
             .unwrap();
-        let (warm_ms, warm_gap) = await_motion(&engine, 28.0);
+        let (warm_ms, warm_gap) = await_motion(&engine, 28.0, since);
         let cold = cold_requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1470,10 +1479,11 @@ fn split_vod_probed_initial_range_plays_edl_without_re_requesting_offset_zero() 
         let probed = probed.expect("probe must return open handoffs");
         assert!(probed.video.is_some() && probed.audio.is_some());
 
+        let since = Instant::now();
         let (pub_entry, _) = engine
             .forward_resolved_url_with_probe(&page, None, false, Some(probed))
             .unwrap();
-        let (start_ms, gap_ms) = await_motion(&engine, 0.0);
+        let (start_ms, gap_ms) = await_motion(&engine, 0.0, since);
         assert_eq!(
             v_zero.load(Ordering::Acquire),
             1,
@@ -1490,10 +1500,11 @@ fn split_vod_probed_initial_range_plays_edl_without_re_requesting_offset_zero() 
         // 2. Private open bypasses any probed handoff and performs its own isolated fetch.
         let (check_p, probed_p) = probe_loopback_vod_fixture(&page, &control);
         assert_eq!(check_p, StreamCheck::Served);
+        let since = Instant::now();
         let (priv_entry, _) = engine
             .forward_resolved_url_with_probe(&page, None, true, probed_p)
             .unwrap();
-        let _ = await_motion(&engine, 0.0);
+        let _ = await_motion(&engine, 0.0, since);
         assert!(
             v_zero.load(Ordering::Acquire) >= 3 && a_zero.load(Ordering::Acquire) >= 3,
             "Private open must bypass probed handoff and perform its own isolated fetch"
@@ -1625,10 +1636,11 @@ fn isolated_signed_in_probe_handoff_avoids_duplicate_byte_zero_without_sharing_p
         assert_eq!(check_iso, StreamCheck::Served);
         let probed_iso = probed_iso.expect("isolated probe must capture handoffs");
         assert!(probed_iso.is_isolated());
+        let since = Instant::now();
         let (iso_entry, _) = engine
             .forward_resolved_url_with_probe(&page, None, true, Some(probed_iso))
             .unwrap();
-        let _ = await_motion(&engine, 0.0);
+        let _ = await_motion(&engine, 0.0, since);
         assert_eq!(
             v_zero.load(Ordering::Acquire),
             1,
@@ -1644,10 +1656,11 @@ fn isolated_signed_in_probe_handoff_avoids_duplicate_byte_zero_without_sharing_p
         // 2. Shared-pool public probe passed with private=true is still rejected and re-fetches.
         let (check_pub, probed_pub) = probe_loopback_vod_fixture(&page, &control);
         assert_eq!(check_pub, StreamCheck::Served);
+        let since = Instant::now();
         let (priv_entry, _) = engine
             .forward_resolved_url_with_probe(&page, None, true, probed_pub)
             .unwrap();
-        let _ = await_motion(&engine, 0.0);
+        let _ = await_motion(&engine, 0.0, since);
         assert!(
             v_zero.load(Ordering::Acquire) >= 3 && a_zero.load(Ordering::Acquire) >= 3,
             "shared public probe must still be rejected when private=true"
