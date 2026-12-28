@@ -155,8 +155,11 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
                 .is_some_and(|(expected, name)| expected.eq_ignore_ascii_case(name));
             let (title, language) = if is_generated {
                 ("Scribe".to_owned(), None)
-            } else if let Some(metadata) = metadata(tags) {
-                metadata
+            } else if let Some((title, language)) = metadata(tags) {
+                // Without a language the file's own name says more than any word for it.
+                let own = path.file_name().filter(|_| language.is_none());
+                let title = own.map_or(title, |name| name.to_string_lossy().into_owned());
+                (title, language)
             } else {
                 continue;
             };
@@ -254,6 +257,40 @@ fn stem_suffix<'a>(stem: &str, candidate: &'a str) -> Option<&'a str> {
     }
 }
 
+const UNNAMED: &str = "Subtitles";
+
+/// The name in the menus of a file the viewer added to `media`, when the file's own name tells its
+/// language: the tags after the film's name, the whole name (`rus.srt`), or its last tag. There a
+/// short word can belong to a title, so only common languages by three letters or by name count.
+#[must_use]
+pub fn named(media: Option<&Path>, path: &Path) -> Option<(String, Language)> {
+    let stem = path.file_stem()?.to_str()?;
+    let film = media.and_then(|media| media.file_stem()?.to_str());
+    let after_film = film
+        .and_then(|film| stem_suffix(film, stem))
+        .filter(|tags| !tags.is_empty());
+    // A film can be called `It`.
+    let whole = film
+        .is_none_or(|film| !film.eq_ignore_ascii_case(stem))
+        .then_some(stem);
+    let last = || {
+        let (_, tag) = stem.rsplit_once(['.', '_', ' ', '-'])?;
+        let language = Language::from_tag(&tag.to_lowercase())?;
+        let common = crate::subtitle_style::LANGUAGE_OPTIONS
+            .iter()
+            .filter_map(|option| option.value)
+            .any(|codes| codes.split(',').any(|code| language.matches_code(code)));
+        (common && tag.len() > 2).then_some(tag)
+    };
+    [after_film, whole, last()]
+        .into_iter()
+        .flatten()
+        .find_map(|tags| match metadata(tags)? {
+            (title, Some(language)) => Some((title, language)),
+            _ => None,
+        })
+}
+
 fn metadata(tags: &str) -> Option<(String, Option<Language>)> {
     let mut language = None;
     let mut flags = [false; 4];
@@ -279,7 +316,7 @@ fn metadata(tags: &str) -> Option<(String, Option<Language>)> {
     }
     flags[0] |= hi_count > 0;
     let mut title = language
-        .map_or("Subtitles", |language| language.name)
+        .map_or(UNNAMED, |language| language.name)
         .to_owned();
     let labels: Vec<_> = flags
         .into_iter()
@@ -417,8 +454,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let stem = "Film.v2 (2026) [edition] {id-42}";
         let media = root.path().join(format!("{stem}.mp4"));
+        let own_name = format!("{stem}.srt");
+        let forced = format!("{stem}.forced.srt");
         let cases = [
-            (".srt", "Subtitles", None),
+            (".srt", own_name.as_str(), None),
+            (".forced.srt", forced.as_str(), None),
             (
                 ".FORCED.ENG.sdh.DEFAULT.full.Ass",
                 "English (SDH, Forced, Default, Full)",
@@ -463,6 +503,57 @@ mod tests {
             );
         }
         assert!(discover(Path::new("https://example.invalid/Film.mp4")).is_empty());
+    }
+
+    #[test]
+    fn a_file_added_by_hand_is_named_by_its_language_only_when_its_name_is_clear() {
+        let name = |media: &str, path: &str| {
+            named(Some(Path::new(media)), Path::new(path))
+                .map(|(title, language)| (title, language.code("").to_owned()))
+        };
+        for (media, path, title, code) in [
+            ("/m/Film.mkv", "/s/Film.ru.srt", "Russian", "ru"),
+            (
+                "/m/Film.mkv",
+                "/s/film.he.forced.srt",
+                "Hebrew (Forced)",
+                "he",
+            ),
+            ("/m/Film.mkv", "/s/ru.srt", "Russian", "ru"),
+            (
+                "/m/Film.mkv",
+                "/s/Another.Release.2024.RUS.srt",
+                "Russian",
+                "ru",
+            ),
+            (
+                "/m/Film.mkv",
+                "/s/another_release_hebrew.srt",
+                "Hebrew",
+                "he",
+            ),
+            (
+                "https://host/film",
+                "/s/Jellyfin-7.rus.srt",
+                "Russian",
+                "ru",
+            ),
+        ] {
+            let expected = Some((title.to_owned(), code.to_owned()));
+            assert_eq!(name(media, path), expected, "{path}");
+        }
+        for path in [
+            "/s/What.Is.It.srt",
+            "/s/The.Last.Man.srt",
+            "/s/Au.Revoir.De.srt",
+            "/s/Film.srt",
+            "/s/Commentary.srt",
+            "/s/Another.Film.2024.srt",
+        ] {
+            assert_eq!(name("/m/Film.mkv", path), None, "{path}");
+        }
+        assert_eq!(name("/m/It.mkv", "/s/It.srt"), None);
+        assert!(named(None, Path::new("/s/eng.srt")).is_some());
     }
 
     #[test]

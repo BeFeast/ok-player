@@ -234,6 +234,16 @@ enum Action {
     Artworks {
         ids: Vec<String>,
     },
+    /// A picture for a video that the server has none for: the one made before,
+    /// or an address from which the shell decodes a frame.
+    Still {
+        id: String,
+    },
+    /// The frame the shell has made, a JPEG in Base64.
+    KeepStill {
+        id: String,
+        image: String,
+    },
     Details {
         id: String,
     },
@@ -265,6 +275,11 @@ enum Action {
         /// edition its place was kept in opens. An empty `edition` asks for none.
         #[serde(default)]
         lookup: bool,
+        /// The videos of the folder it was opened from, in their order. The reply then also has
+        /// `playlistStreams` for them, `playlistIndex` of this one and the `playlistBatch` to
+        /// activate. Without these the title opens alone.
+        #[serde(default)]
+        folder: Vec<Uuid>,
     },
     Logout,
 }
@@ -1110,6 +1125,31 @@ impl Jellyfin {
                             self.viewing.posters.as_ref(),
                         );
                     }
+                    Action::Still { id } => {
+                        let row = self.catalogue.row(&id)?;
+                        if row["artwork"] == true
+                            || !matches!(self.scope, Scope::Legacy)
+                                && !self.catalogue.allows_artwork(&id)
+                        {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        let kept = posters::kept_still(self.viewing.posters.as_ref(), &id, row);
+                        return Ok(match kept {
+                            Some(image) => json!({"images":{(id):image}}),
+                            None => json!({"stream":direct::still(server, &id)?}),
+                        });
+                    }
+                    Action::KeepStill { id, image } => {
+                        // The access may have ended while the frame was decoded.
+                        let row = self.catalogue.row(&id)?;
+                        if !matches!(self.scope, Scope::Legacy)
+                            && !self.catalogue.allows_artwork(&id)
+                        {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        posters::keep_still(self.viewing.posters.as_ref(), &id, row, &image)?;
+                        return Ok(json!({"images":{(id):image}}));
+                    }
                     Action::Details { id } => {
                         self.catalogue.title(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
@@ -1167,6 +1207,7 @@ impl Jellyfin {
                         selection,
                         allow_copy,
                         lookup,
+                        folder,
                     } => {
                         let found;
                         let mut edition = edition;
@@ -1199,7 +1240,7 @@ impl Jellyfin {
                             (None, Some(edition)) => direct::Wanted::Kept(edition),
                             (None, None) => direct::Wanted::Any,
                         };
-                        let result = direct::prepare(
+                        let mut result = direct::prepare(
                             server,
                             &id,
                             row,
@@ -1214,6 +1255,21 @@ impl Jellyfin {
                             && let Some(copy) = self.viewing.copy_fallback(row)
                         {
                             return Ok(copy);
+                        }
+                        if let Ok(reply) = &mut result
+                            && let Some(opened) = reply["stream"].as_str().and_then(resume_pin)
+                            && let Some(profile) = self.viewing.playlist_profile(visibility)
+                        {
+                            let account = self.viewing.account().unwrap_or_default().to_owned();
+                            // The title that was chosen opens also when its folder does not.
+                            if let Ok(queue) = self
+                                .saved
+                                .prepare_folder(server, &account, &profile, &folder, opened)
+                            {
+                                for key in ["playlistBatch", "playlistStreams", "playlistIndex"] {
+                                    reply[key] = queue[key].clone();
+                                }
+                            }
                         }
                         return result;
                     }

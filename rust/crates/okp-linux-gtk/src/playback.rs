@@ -629,18 +629,26 @@ pub(crate) fn jump_chapter(state: &Rc<RefCell<PlayerState>>, delta: i32) {
     }
 }
 
-/// What the transport's Previous and Next buttons step through for the open media.
-pub(crate) fn transport_step(state: &PlayerState) -> Option<chapter_math::TransportStep> {
-    let chapters = state
-        .mpv
-        .as_ref()
-        .map_or(0, |mpv| mpv.observed_chapters().len());
-    chapter_math::transport_step(chapters, state.playlist.list().len())
+/// What the transport's Previous (`-1`) or Next (`1`) button steps through where the open media
+/// is now.
+pub(crate) fn transport_step(
+    state: &PlayerState,
+    direction: i32,
+) -> Option<chapter_math::TransportStep> {
+    let (current, chapters) = state.mpv.as_ref().map_or((None, 0), |mpv| {
+        let times: Vec<_> = mpv.observed_chapters().iter().map(|it| it.time).collect();
+        let position = mpv.observed_playback_state().time_pos;
+        let current = position.and_then(|position| {
+            chapter_math::current_index(&times, position, chapter_math::DEFAULT_EPSILON)
+        });
+        (current, times.len())
+    });
+    chapter_math::transport_step(current, chapters, direction, state.playlist.list().len())
 }
 
 /// Run a press of the transport's Previous (`-1`) or Next (`1`) button.
 pub(crate) fn step_transport(state: &Rc<RefCell<PlayerState>>, direction: i32) {
-    let step = transport_step(&state.borrow());
+    let step = transport_step(&state.borrow(), direction);
     match step {
         Some(chapter_math::TransportStep::Chapter) => jump_chapter(state, direction),
         Some(chapter_math::TransportStep::Item) => {

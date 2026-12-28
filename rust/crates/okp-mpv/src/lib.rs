@@ -4,6 +4,7 @@ mod guard;
 mod player;
 mod pump;
 mod sidecar_subtitles;
+mod subtitle_charset;
 
 pub use player::{
     AbLoopState, AlbumPlayer, AlbumState, AudioDevice, AudioMetadata, AudioOutput, Chapter,

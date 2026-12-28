@@ -2359,16 +2359,21 @@ impl Mpv {
     }
 
     pub fn add_subtitle_file(&self, path: &Path) -> Result<(), MpvError> {
-        let command = CString::new("sub-add")?;
-        let path = path_to_cstring(path)?;
-        let args = [
-            command.as_ptr(),
-            path.as_ptr(),
-            c"cached".as_ptr(),
-            ptr::null(),
-        ];
+        check(crate::subtitle_charset::add(&self.reader(), path)?)
+    }
 
-        check(unsafe { ffi::mpv_command(self.handle.as_ptr(), args.as_ptr()) })
+    /// Like [`Self::add_subtitle_file`], without waiting for the file: the reply to `request_id`
+    /// tells how it went.
+    pub fn add_subtitle_file_async(&self, path: &str, request_id: u64) -> Result<(), MpvError> {
+        let (title, language) = crate::subtitle_charset::names(&self.reader(), Path::new(path));
+        let mut args = vec!["sub-add", path, "cached"];
+        if !title.is_empty() {
+            args.extend([title.as_str(), language.as_str()]);
+        }
+        if let Some(pump) = &self.pump {
+            pump.note_subtitle(request_id, PathBuf::from(path));
+        }
+        self.command_async_with_userdata(&args, request_id)
     }
 
     /// Change the hardware decoder of a running engine.
@@ -5532,6 +5537,184 @@ mod tests {
         assert_eq!(style(&mpv), "");
         mpv.follow_subtitle_text_direction(true).unwrap();
         assert_eq!(style(&mpv), "Encoding=-1");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_utf_16_file_keeps_the_first_letter_of_every_line() {
+        if !enter_real_mpv_case(
+            "utf-16-subtitles",
+            "player::tests::a_utf_16_file_keeps_the_first_letter_of_every_line",
+        ) {
+            return;
+        }
+        let dir = unique_temp_dir("okp-mpv-utf-16");
+        let song = dir.path().join("Film.wav");
+        write_silent_wav(&song);
+        let text = "Вы не видели?\nОна здесь.\nראית? 🙂";
+        let cue = format!("1\n00:00:00,000 --> 00:00:04,000\n{text}\n");
+        let write = |name: &str, mark: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+            let path = dir.path().join(name);
+            let units = cue.encode_utf16().flat_map(unit);
+            fs::write(&path, mark.into_iter().chain(units).collect::<Vec<_>>()).unwrap();
+            path
+        };
+        // One comes with the film, and the others are added by hand.
+        write("Film.srt", [0xff, 0xfe], u16::to_le_bytes);
+        let big = write("big.srt", [0xfe, 0xff], u16::to_be_bytes);
+        let plain = dir.path().join("plain.srt");
+        fs::write(&plain, &cue).unwrap();
+        let mut mpv = test_mpv();
+        // As in the app: the files beside a film are then found and added by okp-mpv.
+        mpv.start_event_pump_without_audio_devices();
+        let shown = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let shown = mpv.reader().get_string("sub-text").ok().flatten();
+                if shown.as_deref().is_some_and(|shown| !shown.is_empty())
+                    || Instant::now() > deadline
+                {
+                    return shown.unwrap_or_default();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        mpv.load_file(&song).unwrap();
+        assert_eq!(shown(), text, "beside the film");
+        for path in [&big, &plain] {
+            mpv.select_subtitle(None).unwrap();
+            mpv.add_subtitle_file(path).unwrap();
+            assert_eq!(shown(), text, "{path:?}");
+        }
+        // The way of the app: libmpv answers when it has the file, and the first look is spoiled.
+        let again = write("again.srt", [0xff, 0xfe], u16::to_le_bytes);
+        mpv.select_subtitle(None).unwrap();
+        mpv.add_subtitle_file_async(again.to_str().unwrap(), 41)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shown() != text && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(shown(), text, "in the background");
+        let of_file = || {
+            let tracks = mpv.reader().tracks().unwrap().into_iter();
+            tracks
+                .filter(|track| track.external_filename.as_deref() == again.to_str())
+                .count()
+        };
+        while of_file() > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(of_file(), 1, "the spoiled one is gone");
+        let usual = mpv.reader().get_string("options/sub-codepage").unwrap();
+        assert_eq!(
+            usual.as_deref(),
+            Some("auto"),
+            "the next file is looked at as before"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_volume_that_stops_responding_holds_no_events_and_loses_no_subtitle() {
+        if !enter_real_mpv_case(
+            "utf-16-stuck",
+            "player::tests::a_volume_that_stops_responding_holds_no_events_and_loses_no_subtitle",
+        ) {
+            return;
+        }
+        fn gone(path: &Path) -> bool {
+            fs::remove_file(path).unwrap();
+            true
+        }
+        fn stuck(_: &Path) -> bool {
+            loop {
+                std::thread::park();
+            }
+        }
+        let dir = unique_temp_dir("okp-mpv-utf-16-stuck");
+        let song = dir.path().join("Film.wav");
+        write_silent_wav(&song);
+        let mut mpv = test_mpv();
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&song).unwrap();
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // Until the film is open, libmpv may refuse a subtitle file.
+        until("the film", &|| {
+            mpv.take_lifecycle_events()
+                .iter()
+                .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+        });
+        let add = |name: &str, request: u64, read: fn(&Path) -> bool| {
+            let path = dir.path().join(name);
+            let cue = "1\n00:00:00,000 --> 00:00:04,000\nHello\n";
+            fs::write(&path, cue).unwrap();
+            mpv.pump.as_ref().unwrap().read_subtitles_with(read);
+            mpv.add_subtitle_file_async(path.to_str().unwrap(), request)
+                .unwrap();
+            until("the reply", &|| {
+                mpv.take_lifecycle_events().iter().any(|event| match event {
+                    MpvEvent::CommandReply { request_id, error } if *request_id == request => {
+                        assert_eq!(*error, 0, "{name} is added");
+                        true
+                    }
+                    _ => false,
+                })
+            });
+        };
+        let selected = || {
+            let tracks = mpv.reader().tracks().unwrap();
+            let subtitles: Vec<_> = tracks
+                .into_iter()
+                .filter(|track| track.kind == TrackKind::Subtitle)
+                .collect();
+            let selected = subtitles.iter().find(|track| track.selected);
+            (
+                subtitles.len(),
+                selected.and_then(|track| track.title.clone()),
+            )
+        };
+        // The second loading fails: the track the viewer has stays.
+        add("first.srt", 51, gone);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(selected(), (1, Some("first.srt".to_owned())));
+        // The viewer turns to Off while the file is read: the new track does not turn it on again.
+        static TURNED: AtomicBool = AtomicBool::new(false);
+        fn after_the_turn(_: &Path) -> bool {
+            while !TURNED.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        }
+        add("turned.srt", 53, after_the_turn);
+        let before = mpv.reader().tracks().unwrap();
+        mpv.select_subtitle(None).unwrap();
+        TURNED.store(true, Ordering::SeqCst);
+        until("the second track", &|| {
+            let tracks = mpv.reader().tracks().unwrap();
+            tracks.len() == before.len()
+                && tracks
+                    .iter()
+                    .map(|track| track.id)
+                    .ne(before.iter().map(|track| track.id))
+        });
+        assert_eq!(selected(), (2, None));
+        // The volume is silent: events go on, and so does the way out.
+        add("second.srt", 52, stuck);
+        assert_eq!(selected(), (3, Some("second.srt".to_owned())));
+        mpv.set_speed(1.5).unwrap();
+        until("events go on", &|| {
+            (mpv.pump.as_ref().unwrap().speed() - 1.5).abs() < 1e-6
+        });
+        let started = Instant::now();
+        drop(mpv);
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

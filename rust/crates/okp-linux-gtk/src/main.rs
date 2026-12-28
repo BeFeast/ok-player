@@ -157,6 +157,7 @@ mod up_next_view;
 mod updates;
 mod vaapi_probe;
 mod video_redraw;
+mod video_still;
 mod window;
 mod window_frame;
 mod wrap_row;

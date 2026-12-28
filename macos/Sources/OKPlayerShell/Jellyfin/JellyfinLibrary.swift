@@ -15,6 +15,8 @@ struct JellyfinTitle: Decodable, Identifiable, Equatable {
     let duration, position, progress: Double
     let artwork: Bool
     var artworkTag: String?
+    /// The cover of the series an episode belongs to; `artwork` is a still of the episode.
+    var seriesPoster: SeriesPoster? = nil
     var thumbTag: String?
     var genres: [String]? = nil
     var played: Bool? = nil
@@ -33,6 +35,8 @@ struct JellyfinTitle: Decodable, Identifiable, Equatable {
     var copies: [JellyfinTitle]?
     var dismissalKey: String?
     var dismissalDate: Int64?
+
+    struct SeriesPoster: Decodable, Equatable { let id, artworkTag: String }
 
     var caption: String {
         if let series, let season, let episode { return "\(series) · S\(season) E\(episode)" }
@@ -2049,9 +2053,12 @@ final class JellyfinLibrary {
         }
     }
 
-    func posterAppeared(_ item: JellyfinTitle) {
+    func posterAppeared(_ item: JellyfinTitle, own: Bool = false) {
         guard canLoadArtwork(item) else { return }
-        prefetch([item][...])
+        guard own else { prefetch([item][...]); return }
+        guard !previewing, !applyingVisibility else { return }
+        queueImage(item.id, artwork: item.artwork, tag: item.artworkTag)
+        drainImages()
     }
 
     func directoryArtworkAppeared(_ node: JellyfinNode) {
@@ -2059,7 +2066,7 @@ final class JellyfinLibrary {
         guard !previewing, !applyingVisibility, user != nil,
               directory?.entries.contains(where: { $0 === node }) == true else { return }
         if let video = node.video {
-            posterAppeared(video)
+            posterAppeared(video, own: true) // inside its series an episode is its still
         } else if node.folder || node.kind == "Photo" {
             if node.kind == "Photo", !node.folder, node.artwork == true, homeAvailable, libraryVisible(),
                let root = folders.first?.node, let type = root.collection?.lowercased(),
@@ -2075,7 +2082,8 @@ final class JellyfinLibrary {
     private func prefetch(_ titles: ArraySlice<JellyfinTitle>) {
         guard !previewing, !applyingVisibility else { return }
         for title in titles {
-            queueImage(title.id, artwork: title.artwork, tag: title.artworkTag)
+            let cover = title.shelfCover
+            queueImage(cover.id, artwork: cover.artwork, tag: cover.tag)
         }
         drainImages()
     }

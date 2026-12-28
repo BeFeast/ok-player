@@ -91,7 +91,12 @@ impl HomeRail {
         let mut old = self.cards.take();
         let mut cards: Vec<Card> = Vec::with_capacity(movies.len());
         for movie in movies {
-            let texture = textures.get(&movie.id).cloned();
+            let texture = movie
+                .cover
+                .as_ref()
+                .and_then(|cover| textures.get(cover))
+                .or_else(|| textures.get(&movie.id)) // a frame made here
+                .cloned();
             let card = match old.iter().position(|card| card.movie.id == movie.id) {
                 Some(at) => {
                     let mut card = old.remove(at);

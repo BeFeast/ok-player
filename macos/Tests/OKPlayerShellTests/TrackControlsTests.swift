@@ -361,6 +361,11 @@ final class TrackControlsTests: XCTestCase {
         controls.sessionChanged(SessionSnapshot(status: .paused))
         controls.subtitleButton.performClick(nil)
         XCTAssertTrue(controls.isPopoverShown)
+        // The steps of Delay and Size come between the tracks and the second subtitle.
+        for _ in 0..<6 {
+            try send("\u{f701}", keyCode: 125)
+            XCTAssertTrue(rig.window.firstResponder is TrackStepButton)
+        }
         try send("\u{f701}", keyCode: 125)
         XCTAssertTrue(rig.window.firstResponder is TrackRowButton)
         XCTAssertTrue(dispatched.isEmpty)
@@ -530,5 +535,70 @@ final class TrackSessionTests: XCTestCase {
         guard case .rejected(.noActiveMedia, _) = client.dispatch(.invokeCommand(id: "subtitle-size-up")) else {
             return XCTFail("the session runs the size keys and refuses them without media")
         }
+    }
+}
+
+extension TrackControlsTests {
+    private func settings(tracks: Int, searchable: Bool = true) -> SubtitleSettingsView {
+        var view = SubtitleSettingsView.default
+        view.hasMedia = true
+        view.primaryTracks = [TrackChoice(id: nil, label: "Off", selected: false)] + (1...tracks).map { TrackChoice(id: Int64($0), label: "Track \($0) · SRT", selected: $0 == 1) }
+        view.canOfferSecondary = tracks > 1
+        view.search = .init(available: searchable, reason: "", message: "Search is not there")
+        return view
+    }
+
+    func testLateSubtitlesArePutRightNextToTheTracksWithoutScrolling() throws {
+        let window = offscreenWindow()
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 640, height: 540))
+        let root = try XCTUnwrap(window.contentView)
+        let panel = controls.panel
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(panel)
+        NSLayoutConstraint.activate([panel.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+                                     panel.topAnchor.constraint(equalTo: root.topAnchor)])
+        for tracks in [1, 5] {
+            panel.update(kind: .subtitle, tracks: view, subtitles: settings(tracks: tracks))
+            panel.isHidden = false
+            root.layoutSubtreeIfNeeded()
+            func top(_ view: NSView) -> CGFloat { -view.convert(view.bounds, to: root).maxY }
+            func row(_ action: TrackMenuAction) throws -> TrackRowButton {
+                try XCTUnwrap(panel.choiceButtons.first { $0.trackAction == action })
+            }
+            let steps = panel.adjustmentButtons
+            let order = try [row(.select(kind: .subtitle, id: Int64(tracks))), steps[0], steps[3], row(.matchLine), row(.openSubtitleServices)]
+            XCTAssertEqual(order.map(top), order.map(top).sorted(), "\(tracks) tracks")
+            let list = try XCTUnwrap(steps[0].enclosingScrollView)
+            for step in steps {
+                XCTAssertTrue(list.documentVisibleRect.contains(step.convert(step.bounds, to: list.documentView)), "\(tracks) tracks")
+            }
+        }
+    }
+
+    func testTheKeysVisitTheRowsFromTopToBottom() throws {
+        let window = offscreenWindow()
+        defer { window.close() }
+        let root = try XCTUnwrap(window.contentView)
+        root.addSubview(controls.panel)
+        controls.panel.update(kind: .subtitle, tracks: view, subtitles: settings(tracks: 1))
+        var visited: [TrackMenuAction] = []
+        for _ in 0..<9 {
+            XCTAssertTrue(controls.panel.handleKey(KeyPress(key: "Down", modifiers: ShortcutModifiers(), isRepeat: false)))
+            visited.append(try XCTUnwrap(window.firstResponder as? TrackPanelButton).trackAction)
+        }
+        XCTAssertEqual(visited, [.invoke(id: TrackMenus.delayBack), .resetDelay, .invoke(id: TrackMenus.delayForward),
+                                 .invoke(id: TrackMenus.sizeDown), .resetSize, .invoke(id: TrackMenus.sizeUp),
+                                 .matchLine, .openSubtitleServices, .replayDialogue])
+    }
+
+    func testMatchingALineIsOfferedWhereItsLinesCanBeRead() {
+        for searchable in [true, false] {
+            let items = TrackMenus.extendedSubtitleItems(settings(tracks: 1, searchable: searchable))
+            XCTAssertEqual(items.first { $0.action == .matchLine }?.enabled, searchable)
+        }
+        controls.querySubtitles = { self.settings(tracks: 1, searchable: false) }
+        controls.choose(.matchLine)
+        XCTAssertEqual(controls.readout.text, "Search is not there", "it goes where the search goes")
     }
 }

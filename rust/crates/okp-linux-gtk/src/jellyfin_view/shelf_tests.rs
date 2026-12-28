@@ -3,6 +3,7 @@
 //! built from real widgets, so these run on the virtual display of
 //! scripts/smoke-linux-toast-behaviour.sh.
 
+mod folder_queue;
 mod resumed_queue;
 
 use super::*;
@@ -50,8 +51,10 @@ fn wav(seconds: u32) -> Vec<u8> {
     out
 }
 
+/// It has a cover: for one without, the player asks for a frame whenever it has time.
 fn film(id: &str, name: &str) -> Value {
     json!({"Id":id,"Name":name,"Type":"Movie","ProductionYear":1999,
+        "ImageTags":{"Primary":"one"},
         "RunTimeTicks":(LENGTH * TICKS) as u64,
         "UserData":{"PlaybackPositionTicks":0,"Played":false}})
 }
@@ -865,6 +868,38 @@ fn a_film_left_in_the_middle_here_is_listed_with_its_place_also_after_a_restart(
     });
 }
 
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_episode_to_continue_is_drawn_with_the_cover_of_its_series() {
+    on_gtk_thread(|| {
+        let series = "51d0a6ed629f4ef78fbe19b4c45195ff";
+        let mut episode = reported(film(EPISODE, "The Lighthouse"), 30.0);
+        episode["Type"] = "Episode".into();
+        episode["SeriesName"] = "Tides".into();
+        episode["SeriesId"] = series.into();
+        episode["ImageTags"] = json!({"Primary":"still"});
+        episode["SeriesPrimaryImageTag"] = "cover".into();
+        let server = Server::start(vec![episode]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        player.library.show_overview();
+        player.settle();
+        for view in [LibraryView::Grid, LibraryView::List] {
+            player.library.choose_view(view);
+            let grid = player.library.grid.upcast_ref::<gtk::Widget>();
+            assert!(find_picture(grid, series).is_some(), "{view:?}");
+            assert!(find_picture(grid, EPISODE).is_none(), "{view:?}");
+        }
+        let lines = server.host.lines.lock().unwrap();
+        let asked = |id: &str| {
+            let path = format!("/Items/{id}/Images/Primary");
+            lines.iter().any(|line| line.contains(&path))
+        };
+        assert!(asked(series));
+        assert!(!asked(EPISODE));
+    });
+}
+
 /// A long history takes several requests: what is new must not wait for them.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
@@ -1131,4 +1166,37 @@ fn scroll_of(surface: &EmptySurface) -> gtk::Adjustment {
 fn scroll_to(surface: &EmptySurface, place: f64) {
     scroll_of(surface).set_value(place);
     settle_main_loop(10);
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_video_without_a_picture_gives_no_frame_while_any_video_plays() {
+    on_gtk_thread(|| {
+        let mut bare = film(FILM, "A Night at Sea");
+        bare["ImageTags"] = json!({});
+        let server = Server::start(vec![bare]);
+        let folder = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState::default()));
+        let library = LibrarySurface::new(Rc::clone(&state));
+        let player = Player::signed_out(folder.path(), state, library);
+        let asked = || {
+            let lines = server.host.lines.lock().unwrap();
+            lines.iter().any(|line| line.contains("/PlaybackInfo"))
+        };
+        // Not from Jellyfin: the library does not follow it.
+        player.state.borrow_mut().current_url = Some("https://example.com/clip.mp4".to_owned());
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+        player.poll();
+        player.sign_in(&server);
+        player.poll();
+        let model = player.library.model.borrow();
+        assert_eq!(model.still_queue, [FILM], "it waits for its frame");
+        drop(model);
+        assert!(!asked(), "the video that plays has the machine for itself");
+
+        player.state.borrow_mut().current_url = None;
+        player.poll();
+        player.until("the frame is asked for", asked);
+        player.settle();
+    });
 }

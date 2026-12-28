@@ -12,6 +12,8 @@ final class TrackPanel: PalettePanel {
     private var preferredHeight: NSLayoutConstraint!
     private var projectedItems: [TrackMenuItem] = []
     private var choiceRows: [NSView] = []
+    /// The rows of the list, from top to bottom.
+    private var order: [NSView] = []
     private let header = NSView()
     private let symbol = NSImageView()
     private let headerHeight: CGFloat = 40
@@ -106,8 +108,14 @@ final class TrackPanel: PalettePanel {
             }
             var rows = zip(choiceRows, rowHeights).filter { $0.0 !== addFile }
             if rows.last?.0 is PaletteSurface { rows.removeLast() }
-            if !adjustmentRows.isEmpty { rows.append((adjustmentDivider, 1)) }
-            rows += adjustmentRows.map { ($0, 38) }
+            // Late subtitles are put right here, next to the tracks and without scrolling.
+            let steps = adjustmentRows.map { ($0 as NSView, CGFloat(38)) }
+            if let place = rows.firstIndex(where: { ($0.0 as? TrackRowButton)?.trackAction == .matchLine }) {
+                rows.insert(contentsOf: steps, at: place)
+            } else if !steps.isEmpty {
+                rows += [(adjustmentDivider, 1)] + steps
+            }
+            order = rows.map(\.0)
             contents.replaceRows(rows)
             preferredHeight.constant = min(contents.frame.height + headerHeight + 16, 460)
         }
@@ -127,8 +135,12 @@ final class TrackPanel: PalettePanel {
     }
 
     private var buttons: [TrackPanelButton] {
-        let rows: [TrackPanelButton] = choiceButtons
-        return (rows + adjustmentButtons).filter(\.isEnabled)
+        // From top to bottom, with the button of the header at the end.
+        let rows = order.flatMap { row -> [TrackPanelButton] in
+            if let steps = row as? TrackAdjustmentRow { return steps.buttons }
+            return [row as? TrackRowButton].compactMap { $0 }
+        }
+        return (rows + [addFile].compactMap { $0 }).filter(\.isEnabled)
     }
 
     private func focus(_ button: TrackPanelButton?) {

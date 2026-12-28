@@ -314,20 +314,20 @@ fn the_stylesheet_names_only_properties_gtk_knows() {
 fn the_transport_arrows_name_what_they_step_through() {
     on_gtk_thread(|| {
         let (previous, next) = (gtk::Button::new(), gtk::Button::new());
-        for (step, enabled, tips) in [
+        let item = Some(chapter_math::TransportStep::Item);
+        let chapter = Some(chapter_math::TransportStep::Chapter);
+        for (steps, enabled, tips) in [
+            ([item, item], true, ("Previous item", "Next item")),
             (
-                Some(chapter_math::TransportStep::Item),
-                true,
-                ("Previous item", "Next item"),
-            ),
-            (
-                Some(chapter_math::TransportStep::Chapter),
+                [chapter, chapter],
                 true,
                 ("Previous chapter", "Next chapter"),
             ),
-            (None, false, ("Previous chapter", "Next chapter")),
+            ([item, chapter], true, ("Previous item", "Next chapter")),
+            ([chapter, item], true, ("Previous chapter", "Next item")),
+            ([None, None], false, ("Previous chapter", "Next chapter")),
         ] {
-            sync_transport_buttons(&previous, &next, step);
+            sync_transport_buttons(&previous, &next, steps);
             assert_eq!(
                 (previous.is_sensitive(), next.is_sensitive()),
                 (enabled, enabled)
@@ -341,12 +341,12 @@ fn the_transport_arrows_name_what_they_step_through() {
 #[test]
 fn the_transport_steps_through_a_season_that_has_no_chapters() {
     let state = Rc::new(RefCell::new(PlayerState::default()));
-    assert_eq!(transport_step(&state.borrow()), None);
+    assert_eq!(transport_step(&state.borrow(), 1), None);
     let episodes = ["/show/e01.mkv", "/show/e02.mkv", "/show/e03.mkv"]
         .map(|path| PlaylistItem::Local(PathBuf::from(path)));
     assert!(play_list(&state, episodes.to_vec()));
     assert_eq!(
-        transport_step(&state.borrow()),
+        transport_step(&state.borrow(), 1),
         Some(chapter_math::TransportStep::Item)
     );
 
@@ -360,6 +360,92 @@ fn the_transport_steps_through_a_season_that_has_no_chapters() {
     assert_eq!(
         state.borrow().current_file.as_deref(),
         Some(Path::new("/show/e01.mkv"))
+    );
+}
+
+/// #1724: a video with chapters in the middle of a folder does not hold the queue up.
+#[test]
+fn the_transport_leaves_a_video_at_its_first_and_last_chapter() {
+    use chapter_math::TransportStep::{Chapter, Item};
+    use std::process::Command;
+    let root = tempfile::tempdir().unwrap();
+    let marks = root.path().join("marks.txt");
+    let chapter = |from: u32, to: u32| {
+        format!("[CHAPTER]\nTIMEBASE=1/1\nSTART={from}\nEND={to}\ntitle=From {from}\n")
+    };
+    let marked = [chapter(0, 20), chapter(20, 40), chapter(40, 60)].concat();
+    std::fs::write(&marks, format!(";FFMETADATA1\n{marked}")).unwrap();
+    let clips = ["1.mka", "2.mka", "3.mka"].map(|name| root.path().join(name));
+    for (index, clip) in clips.iter().enumerate() {
+        let mut ffmpeg = Command::new("ffmpeg");
+        ffmpeg.args(["-v", "error", "-f", "lavfi", "-i"]);
+        ffmpeg.arg("anullsrc=r=8000:cl=mono:d=60");
+        if index == 1 {
+            ffmpeg.args(["-f", "ffmetadata", "-i"]).arg(&marks);
+            ffmpeg.args(["-map", "0", "-map_metadata", "1", "-map_chapters", "1"]);
+        }
+        let done = ffmpeg.args(["-c:a", "pcm_s16le"]).arg(clip).status();
+        assert!(done.expect("ffmpeg is required").success());
+    }
+
+    let state = player(root.path());
+    let silent = [("ao".to_owned(), "null".to_owned())];
+    let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+    mpv.start_event_pump();
+    state.borrow_mut().mpv = Some(mpv);
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let position = || {
+        let state = state.borrow();
+        let playback = state.mpv.as_ref().unwrap().observed_playback_state();
+        playback.time_pos.unwrap_or(-1.0)
+    };
+    let chapters = || {
+        let state = state.borrow();
+        state.mpv.as_ref().unwrap().observed_chapters().len()
+    };
+    let offers = || [-1, 1].map(|way| transport_step(&state.borrow(), way));
+    let open = |index: usize| state.borrow().current_file.as_ref() == Some(&clips[index]);
+    let items = clips.clone().map(PlaylistItem::Local).to_vec();
+    assert!(play_list(&state, items));
+    until("the first plays", &|| position() > 0.1 && chapters() == 0);
+
+    step_transport(&state, 1);
+    assert!(open(1));
+    until("the second plays", &|| chapters() == 3 && position() > 0.1);
+    for from in [20.0, 40.0] {
+        assert_eq!(offers()[1], Some(Chapter));
+        step_transport(&state, 1);
+        until("the next chapter plays", &|| position() >= from);
+        assert!(open(1));
+    }
+    assert_eq!(offers(), [Some(Chapter), Some(Item)]);
+    step_transport(&state, 1);
+    assert!(open(2), "Next leaves the last chapter for the next video");
+
+    until("the third plays", &|| {
+        chapters() == 0 && (0.1..30.0).contains(&position())
+    });
+    step_transport(&state, -1);
+    assert!(open(1));
+    until("the second plays again", &|| {
+        chapters() == 3 && position() > 0.1
+    });
+    // It may go on where it was left: back to its first chapter.
+    seek_absolute(&state, 1.0);
+    until("the first chapter plays", &|| {
+        (0.5..19.0).contains(&position())
+    });
+    assert_eq!(offers(), [Some(Item), Some(Chapter)]);
+    step_transport(&state, -1);
+    assert!(
+        open(0),
+        "Previous leaves the first chapter for the video before"
     );
 }
 
