@@ -337,3 +337,52 @@ fn the_scene_switch_holds_for_the_workers_of_a_later_sign_in() {
     drop(client);
     calls.join().unwrap();
 }
+
+#[test]
+fn an_episode_brings_the_cover_of_its_series_only_while_it_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let series = Uuid::from_u128(57);
+    let cover = series.simple().to_string();
+    let page = |item: Value| body(&json!({"Items":[item],"TotalRecordCount":1}).to_string());
+    let mut episode = movie();
+    episode["Type"] = json!("Episode");
+    episode["ImageTags"] = json!({"Primary":"still"});
+    episode["SeriesId"] = json!(series);
+    episode["SeriesPrimaryImageTag"] = json!("cover");
+    let mut bare = episode.clone();
+    bare["SeriesPrimaryImageTag"] = Value::Null;
+    let (url, calls) = serve(vec![
+        (200, account(1)),
+        page(episode),
+        poster(10),
+        poster(20),
+        page(bare),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, config(&dir, false));
+    let recent = |client: &mut Jellyfin| {
+        request(client, json!({"action":"recent","browse":true}))["items"][0].clone()
+    };
+    let image = |client: &mut Jellyfin, id: &str| {
+        request(client, json!({"action":"artworks","ids":[id]}))["images"][id].clone()
+    };
+    assert_eq!(image(&mut client, &cover), Value::Null, "nothing is listed");
+    assert_eq!(recent(&mut client)["seriesPoster"]["id"], cover.as_str());
+    assert_eq!(image(&mut client, &cover), STANDARD.encode(poster(10).1));
+    assert_eq!(image(&mut client, &cover), STANDARD.encode(poster(10).1));
+    // The episode keeps its own still.
+    assert_eq!(image(&mut client, ID), STANDARD.encode(poster(20).1));
+    // The server has no cover of the series any more.
+    assert!(recent(&mut client).get("seriesPoster").is_none());
+    assert_eq!(image(&mut client, &cover), Value::Null);
+    let calls = calls.join().unwrap();
+    for (index, id) in [(2, cover.as_str()), (3, ID)] {
+        let path = format!("GET /jf/Items/{id}/Images/Primary?");
+        assert!(
+            calls[index].line.starts_with(&path),
+            "{}",
+            calls[index].line
+        );
+    }
+}
