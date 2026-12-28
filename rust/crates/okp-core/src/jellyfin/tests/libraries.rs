@@ -623,7 +623,7 @@ fn a_video_deep_inside_an_open_folder_is_found_from_there() {
         page(vec![child(1, 2, "Channel", "Folder")]),
         page(vec![child(3, 4, "Symphony - Take 04", "Video")]),
         body(&json!([library]).to_string()),
-        (403, Vec::new()),
+        refusal(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
