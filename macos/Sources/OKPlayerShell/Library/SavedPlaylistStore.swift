@@ -134,6 +134,11 @@ actor SavedPlaylistStore {
         guard replaced else { throw Failure.unavailable }
     }
 
+    func append(id: UUID, entries: [SavedPlaylistEntry]) throws {
+        let added: Bool = try execute(Request(op: "appendSnapshot", id: id, entries: entries))
+        guard added else { throw Failure.unavailable }
+    }
+
     func remove(id: UUID) throws {
         let removed: Bool = try execute(Request(op: "remove", id: id))
         guard removed else { throw Failure.unavailable }

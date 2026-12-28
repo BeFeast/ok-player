@@ -486,3 +486,43 @@ fn a_dangling_symlink_is_not_a_missing_library() {
     assert_eq!(fs::read_link(&library.file).unwrap(), target);
     assert!(!target.exists());
 }
+
+#[test]
+fn videos_are_added_after_the_rows_a_copy_already_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = PlaylistLibrary::new(dir.path()).unwrap();
+    let link = library.save_original("Link", MUSIC_LINK).unwrap();
+    let copy = library.save_snapshot("Copy", &[local()]).unwrap();
+    library
+        .append_snapshot(copy, &[video(1), video(2)])
+        .unwrap();
+    let saved = library.list().unwrap();
+    assert_eq!(
+        saved[1].content,
+        PlaylistContent::Snapshot {
+            entries: vec![local(), video(1), video(2)]
+        }
+    );
+    assert!(library.append_snapshot(link, &[video(3)]).is_err());
+    assert!(
+        library
+            .append_snapshot(Uuid::new_v4(), &[video(3)])
+            .is_err()
+    );
+    assert!(library.append_snapshot(copy, &[]).is_err());
+    assert_eq!(library.list().unwrap(), saved);
+
+    let film = |profile: &str| PlaylistEntry {
+        label: "Film".into(),
+        source: PlaylistSource::Jellyfin {
+            profile: profile.repeat(64),
+            item: Uuid::from_u128(1),
+            edition: "cut".into(),
+        },
+    };
+    library.append_snapshot(copy, &[film("a")]).unwrap();
+    let saved = library.list().unwrap();
+    assert!(library.append_snapshot(copy, &[film("b")]).is_err());
+    assert_eq!(library.list().unwrap(), saved);
+    library.append_snapshot(copy, &[film("a")]).unwrap();
+}

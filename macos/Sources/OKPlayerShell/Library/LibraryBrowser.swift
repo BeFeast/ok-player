@@ -17,7 +17,7 @@ struct LibraryBrowser: View {
                          playingInCorner: chrome.playing && library.musicTrack == nil, catalog: catalog, inspectLocal: { file in
                              catalog.select(file)
                              if catalog.selection == file { chrome.local = true }
-                         })
+                         }, playlists: chrome.saved)
                 .id(chrome.isPrivate)
                 .opacity(server ? 1 : 0).disabled(!server).accessibilityHidden(!server)
                 .allowsHitTesting(server)
