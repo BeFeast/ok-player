@@ -4,7 +4,7 @@
 //! not a Latin one: «Вы» comes out as «Ðы». Under this name of the encoding libmpv converts the
 //! file itself. It reads the option when it opens a file, which `sub-add` does before it returns.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::Read;
 use std::path::Path;
 use std::ptr;
@@ -16,6 +16,8 @@ use crate::ffi;
 use crate::player::{MpvError, RawReader, TrackKind, path_to_cstring};
 
 const OPTION: &str = "options/sub-codepage";
+/// More than any subtitle file has.
+const LARGEST: u64 = 64 << 20;
 
 /// Run `add`, which opens the subtitle file at `path` before it returns.
 pub(crate) fn adding<T>(reader: &RawReader, path: &Path, add: impl FnOnce() -> T) -> T {
@@ -49,13 +51,17 @@ pub(crate) fn names(reader: &RawReader, path: &Path) -> (String, String) {
 
 /// Add a file and select it, or select the track that is there from it.
 pub(crate) fn add(reader: &RawReader, path: &Path) -> Result<c_int, MpvError> {
+    adding_as(reader, path, c"cached")
+}
+
+fn adding_as(reader: &RawReader, path: &Path, flag: &CStr) -> Result<c_int, MpvError> {
     let file = path_to_cstring(path)?;
     let (title, language) = names(reader, path);
     let (title, language) = (CString::new(title)?, CString::new(language)?);
     let mut args = [
         c"sub-add".as_ptr(),
         file.as_ptr(),
-        c"cached".as_ptr(),
+        flag.as_ptr(),
         title.as_ptr(),
         language.as_ptr(),
         ptr::null(),
@@ -69,24 +75,41 @@ pub(crate) fn add(reader: &RawReader, path: &Path) -> Result<c_int, MpvError> {
 }
 
 /// libmpv has loaded a file it was asked for in the background, where the encoding cannot be named
-/// for one file. A UTF-16 one is loaded once more.
-pub(crate) fn loaded(reader: &RawReader, path: &Path) {
-    if charset(path).is_none() {
+/// for one file. A UTF-16 one is loaded once more, and only then the spoiled track goes. `cached`
+/// would give that same track again.
+///
+/// The volume of the file can stop responding at any time, so this runs on a thread of its own.
+pub(crate) fn load_again(reader: &RawReader, path: &Path, read: fn(&Path) -> bool) {
+    if !read(path) {
         return;
     }
-    let track = reader.tracks().ok().and_then(|tracks| {
-        tracks.into_iter().find(|track| {
+    let of_file = || {
+        let tracks = reader.tracks().unwrap_or_default();
+        tracks.into_iter().filter(|track| {
             track.kind == TrackKind::Subtitle
                 && track.external_filename.as_deref().map(Path::new) == Some(path)
         })
-    });
-    let Some(track) = track else { return };
-    let again = reader
-        .command(&["sub-remove", &track.id.to_string()])
-        .and_then(|()| add(reader, path));
-    if !matches!(again, Ok(0..)) {
+    };
+    // Another film may play by now, or the viewer may have turned to another track.
+    let Some(spoiled) = of_file().next() else {
+        return;
+    };
+    let flag = if spoiled.selected { c"select" } else { c"auto" };
+    let added = adding_as(reader, path, flag);
+    if matches!(added, Ok(0..)) && of_file().count() > 1 {
+        let _ = reader.command(&["sub-remove", &spoiled.id.to_string()]);
+    } else {
         eprintln!("[okp-mpv] could not load a UTF-16 subtitle file again");
     }
+}
+
+/// Whether the file is in UTF-16. It is read to its end, so a volume that does not respond holds
+/// this read and not the one of libmpv, during which the encoding is named for every file.
+pub(crate) fn is_utf_16(path: &Path) -> bool {
+    charset(path).is_some()
+        && std::fs::File::open(path)
+            .and_then(|file| std::io::copy(&mut file.take(LARGEST), &mut std::io::sink()))
+            .is_ok()
 }
 
 /// `+` tells libmpv not to look at the byte order mark again.
@@ -94,6 +117,8 @@ fn charset(path: &Path) -> Option<&'static str> {
     if !cfg!(target_os = "macos") {
         return None;
     }
+    // Opening a pipe would wait for its writer.
+    std::fs::metadata(path).ok().filter(|file| file.is_file())?;
     let mut mark = [0; 2];
     std::fs::File::open(path).ok()?.read_exact(&mut mark).ok()?;
     match mark {

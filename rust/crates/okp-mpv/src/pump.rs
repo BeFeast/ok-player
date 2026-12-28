@@ -194,6 +194,9 @@ struct PumpShared {
     entry_floor: AtomicI64,
     /// Subtitle files that libmpv was asked for in the background, by the request.
     subtitles_asked: Mutex<Vec<(u64, PathBuf)>>,
+    /// The threads that look at those files once more. They use the handle.
+    subtitle_loaders: Mutex<Vec<JoinHandle<()>>>,
+    is_utf_16: Mutex<fn(&Path) -> bool>,
     /// A-B loop writes this client has finished. See [`EventPump::note_ab_loop_write`].
     ab_loop_writes: AtomicU64,
     /// Opt-in open trace only: when picture and sound start moving after the
@@ -263,6 +266,8 @@ impl EventPump {
             software_rotation,
             entry_floor: AtomicI64::new(0),
             subtitles_asked: Mutex::new(Vec::new()),
+            subtitle_loaders: Mutex::new(Vec::new()),
+            is_utf_16: Mutex::new(crate::subtitle_charset::is_utf_16),
             ab_loop_writes: AtomicU64::new(0),
             onset: Mutex::new(OnsetTrace::default()),
         });
@@ -416,6 +421,11 @@ impl EventPump {
         snapshot.media_info_entry.zip(snapshot.media_info.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_subtitles_with(&self, is_utf_16: fn(&Path) -> bool) {
+        *lock(&self.shared.is_utf_16) = is_utf_16;
+    }
+
     /// `path` is being added by the command `request_id`.
     pub(crate) fn note_subtitle(&self, request_id: u64, path: PathBuf) {
         lock(&self.shared.subtitles_asked).push((request_id, path));
@@ -512,8 +522,43 @@ impl EventPump {
         if blocked.is_some() {
             eprintln!("[okp-mpv] event pump exceeded the shutdown deadline; deferring teardown");
         }
-        blocked
+        let loaders = std::mem::take(&mut *lock(&self.shared.subtitle_loaders));
+        with_loaders(blocked, loaders)
     }
+}
+
+/// The handle stays until the last loader is done with it.
+fn with_loaders(
+    pump: Option<JoinHandle<()>>,
+    loaders: Vec<JoinHandle<()>>,
+) -> Option<JoinHandle<()>> {
+    let busy: Vec<_> = loaders
+        .into_iter()
+        .filter(|loader| !loader.is_finished())
+        .collect();
+    if busy.is_empty() {
+        return pump;
+    }
+    let all = thread::spawn(move || {
+        for worker in pump.into_iter().chain(busy) {
+            let _ = worker.join();
+        }
+    });
+    Some(all)
+}
+
+fn load_again(shared: &Arc<PumpShared>, path: PathBuf) {
+    // After a shutdown nobody would wait for the thread any more.
+    if !shared.running.load(Ordering::Acquire) {
+        return;
+    }
+    let (reader, is_utf_16) = (shared.reader, *lock(&shared.is_utf_16));
+    let mut loaders = lock(&shared.subtitle_loaders);
+    loaders.retain(|loader| !loader.is_finished());
+    let loader = thread::Builder::new()
+        .name("okp-mpv-subtitle".to_owned())
+        .spawn(move || crate::subtitle_charset::load_again(&reader, &path, is_utf_16));
+    loaders.extend(loader.ok());
 }
 
 fn join_with_timeout(join: JoinHandle<()>, timeout: Duration) -> Result<(), JoinHandle<()>> {
@@ -903,7 +948,7 @@ fn drain_events(
                         .map(|place| asked.swap_remove(place).1)
                 };
                 if let Some(path) = asked.filter(|_| event.error >= 0) {
-                    crate::subtitle_charset::loaded(&shared.reader, &path);
+                    load_again(shared, path);
                 }
                 if event.error >= 0
                     && let Some(frame) = unsafe { extract_raw_screenshot(event) }
@@ -1641,6 +1686,22 @@ mod tests {
             unsafe { property_string(&current_property) }.as_deref(),
             Some("pulse/speakers")
         );
+    }
+
+    #[test]
+    fn the_handle_waits_for_a_loader_that_is_still_busy() {
+        let (release, released) = mpsc::channel::<()>();
+        let busy = thread::spawn(move || {
+            let _ = released.recv();
+        });
+        let done = thread::spawn(|| ());
+        while !done.is_finished() {
+            thread::yield_now();
+        }
+        assert!(with_loaders(None, vec![done]).is_none());
+        let all = with_loaders(None, vec![busy]).expect("somebody has to wait");
+        assert!(join_with_timeout(all, Duration::from_millis(50)).is_err());
+        drop(release);
     }
 
     #[test]

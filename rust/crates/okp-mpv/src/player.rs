@@ -5596,12 +5596,115 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(shown(), text, "in the background");
+        let of_file = || {
+            let tracks = mpv.reader().tracks().unwrap().into_iter();
+            tracks
+                .filter(|track| track.external_filename.as_deref() == again.to_str())
+                .count()
+        };
+        while of_file() > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(of_file(), 1, "the spoiled one is gone");
         let usual = mpv.reader().get_string("options/sub-codepage").unwrap();
         assert_eq!(
             usual.as_deref(),
             Some("auto"),
             "the next file is looked at as before"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_volume_that_stops_responding_holds_no_events_and_loses_no_subtitle() {
+        if !enter_real_mpv_case(
+            "utf-16-stuck",
+            "player::tests::a_volume_that_stops_responding_holds_no_events_and_loses_no_subtitle",
+        ) {
+            return;
+        }
+        fn gone(path: &Path) -> bool {
+            fs::remove_file(path).unwrap();
+            true
+        }
+        fn stuck(_: &Path) -> bool {
+            loop {
+                std::thread::park();
+            }
+        }
+        let dir = unique_temp_dir("okp-mpv-utf-16-stuck");
+        let song = dir.path().join("Film.wav");
+        write_silent_wav(&song);
+        let mut mpv = test_mpv();
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&song).unwrap();
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let add = |name: &str, request: u64, read: fn(&Path) -> bool| {
+            let path = dir.path().join(name);
+            let cue = "1\n00:00:00,000 --> 00:00:04,000\nHello\n";
+            fs::write(&path, cue).unwrap();
+            mpv.pump.as_ref().unwrap().read_subtitles_with(read);
+            mpv.add_subtitle_file_async(path.to_str().unwrap(), request)
+                .unwrap();
+            until("the reply", &|| {
+                mpv.take_lifecycle_events().iter().any(|event| {
+                    matches!(event, MpvEvent::CommandReply { request_id, .. } if *request_id == request)
+                })
+            });
+        };
+        let selected = || {
+            let tracks = mpv.reader().tracks().unwrap();
+            let subtitles: Vec<_> = tracks
+                .into_iter()
+                .filter(|track| track.kind == TrackKind::Subtitle)
+                .collect();
+            let selected = subtitles.iter().find(|track| track.selected);
+            (
+                subtitles.len(),
+                selected.and_then(|track| track.title.clone()),
+            )
+        };
+        // The second loading fails: the track the viewer has stays.
+        add("first.srt", 51, gone);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(selected(), (1, Some("first.srt".to_owned())));
+        // The viewer turns to Off while the file is read: the new track does not turn it on again.
+        static TURNED: AtomicBool = AtomicBool::new(false);
+        fn after_the_turn(_: &Path) -> bool {
+            while !TURNED.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        }
+        add("turned.srt", 53, after_the_turn);
+        let before = mpv.reader().tracks().unwrap();
+        mpv.select_subtitle(None).unwrap();
+        TURNED.store(true, Ordering::SeqCst);
+        until("the second track", &|| {
+            let tracks = mpv.reader().tracks().unwrap();
+            tracks.len() == before.len()
+                && tracks
+                    .iter()
+                    .map(|track| track.id)
+                    .ne(before.iter().map(|track| track.id))
+        });
+        assert_eq!(selected(), (2, None));
+        // The volume is silent: events go on, and so does the way out.
+        add("second.srt", 52, stuck);
+        assert_eq!(selected(), (3, Some("second.srt".to_owned())));
+        mpv.set_speed(1.5).unwrap();
+        until("events go on", &|| {
+            (mpv.pump.as_ref().unwrap().speed() - 1.5).abs() < 1e-6
+        });
+        let started = Instant::now();
+        drop(mpv);
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
