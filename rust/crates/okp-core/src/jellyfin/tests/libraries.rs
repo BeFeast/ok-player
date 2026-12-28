@@ -615,6 +615,39 @@ fn virtual_album_cannot_launder_a_denied_item_through_a_physical_page() {
 }
 
 #[test]
+fn a_video_deep_inside_an_open_folder_is_found_from_there() {
+    let library = root(1, "Published", "homevideos");
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![library.clone()]),
+        page(vec![child(1, 2, "Channel", "Folder")]),
+        page(vec![child(3, 4, "Symphony - Take 04", "Video")]),
+        body(&json!([library]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let find = |client: &mut Jellyfin, parent: u128| {
+        request(
+            client,
+            json!({"action":"find","root":format!("{:032x}", 1),
+            "parent":format!("{parent:032x}"),"query":" take "}),
+        )
+    };
+    // The server is not even asked about a folder that nothing has listed.
+    assert!(find(&mut client, 2)["error"].is_string());
+    children(&mut client, 1, 1, 0);
+    let found = find(&mut client, 2);
+    assert_eq!(found["items"][0]["title"], "Symphony - Take 04");
+    assert!(client.catalogue.title(&format!("{:032x}", 4)).is_ok());
+    let log = calls.join().unwrap();
+    let search = &log[3].line;
+    assert!(search.contains(&format!("parentId={:032x}", 2)));
+    assert!(search.contains("recursive=true"));
+    assert!(search.contains("searchTerm=take"));
+}
+
+#[test]
 fn missing_parent_needs_proof_and_a_foreign_parent_never_issues_a_grant() {
     let visible = root(1, "Home", "unknown");
     let other = root(2, "New", "trailers");

@@ -128,6 +128,12 @@ enum Action {
         #[serde(default)]
         browse: bool,
     },
+    /// Videos with that name at any depth inside a folder that is open.
+    Find {
+        root: Uuid,
+        parent: Uuid,
+        query: String,
+    },
     Visibility {
         show_adult: bool,
         private_libraries: Vec<String>,
@@ -1066,6 +1072,27 @@ impl Jellyfin {
                         )?;
                         (Shelf::Search, browse, page, identities)
                     }
+                    Action::Find {
+                        root,
+                        parent,
+                        query,
+                    } => {
+                        if !self.libraries.is_open(&(root, parent))
+                            || !visibility.not_denied(parent)
+                        {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        let (page, identities) = catalogue(
+                            server,
+                            visibility,
+                            Some(parent),
+                            false,
+                            Some(query.trim()),
+                            true,
+                            &self.viewing,
+                        )?;
+                        (Shelf::Found(root, parent), true, page, identities)
+                    }
                     Action::Discover(options) => return Ok(self.catalogue.discover(options)),
                     Action::VideoThumbnail { id } => {
                         if self.viewing.private {
@@ -1498,7 +1525,7 @@ fn allowed(
     discover::project(row, true, visibility).ok_or(Failure::NotListed)
 }
 
-/// `within` limits the search to the contents of one library.
+/// `within` limits the search to the contents of one library or folder.
 fn catalogue(
     server: &Server,
     visibility: &Visibility,
