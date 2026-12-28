@@ -421,7 +421,7 @@ impl EventPump {
         snapshot.media_info_entry.zip(snapshot.media_info.clone())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn read_subtitles_with(&self, is_utf_16: fn(&Path) -> bool) {
         *lock(&self.shared.is_utf_16) = is_utf_16;
     }
