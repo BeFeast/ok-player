@@ -249,4 +249,116 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         try press("entry:clip1")
         XCTAssertEqual(library.selection?.id, "clip1")
     }
+
+    private func recordings() throws -> (root: JellyfinNode, clips: [JellyfinNode]) {
+        let clips = try (1...8).map { index in
+            try decode("""
+            {"id":"clip\(index)","title":"\(index == 2 ? "Rehearsal" : "Shot \(index)")","kind":"Video","folder":false,
+             "video":{"id":"clip\(index)","title":"Clip","kind":"Video","duration":120,
+                      "position":0,"progress":0,"artwork":false}}
+            """)
+        }
+        return (try decode(#"{"id":"root","kind":"CollectionFolder","title":"Recordings","folder":true}"#), clips)
+    }
+
+    private func signedIn(_ root: JellyfinNode, _ rows: [JellyfinNode]) -> JellyfinLibrary {
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(libraries: [root], viewing: true, playlistProfile: "profile"))
+            case "children": reply(JellyfinReply(entries: rows))
+            default: reply(JellyfinReply(items: []))
+            }
+        }
+        library.username = "Viewer"
+        library.connect(password: "fixture")
+        library.openLibrary(root)
+        return library
+    }
+
+    /// ok-player#1746
+    @MainActor
+    func testTheFilterStaysInANarrowWindowWhileVideosArePicked() throws {
+        _ = NSApplication.shared
+        let (root, clips) = try recordings()
+        let library = signedIn(root, clips)
+        let page = try XCTUnwrap(library.directory)
+        let playlists = SavedPlaylistsModel()
+        playlists.isPrivate = false
+        var controls: [String: HistoryControl] = [:]
+        let host = NSHostingView(rootView: Browser(library: library, playlists: playlists)
+            .coordinateSpace(name: "history-surface")
+            .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 })
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 720),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        func render() {
+            let deadline = Date().addingTimeInterval(0.3)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while Date() < deadline
+        }
+        for width in [600, 900] {
+            window.setContentSize(CGSize(width: width, height: 720))
+            page.filter = "Shot"
+            render()
+            try XCTUnwrap(controls["directory.pick"]?.activate)()
+            page.pick(clips[0], through: false, in: clips)
+            render()
+            for text in ["Rehearsal", "", "Shot"] {
+                let field = try XCTUnwrap(controls["directory.filter"]?.frame, "\(width), before “\(text)”")
+                XCTAssertGreaterThan(field.width, 100)
+                XCTAssertGreaterThanOrEqual(field.minX, 0)
+                XCTAssertLessThanOrEqual(field.maxX, CGFloat(width))
+                page.filter = text
+                render()
+                XCTAssertNotNil(controls["directory.filter"], "\(width), “\(text)”")
+                XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1"], "another filter keeps the choice")
+            }
+            page.stopPicking()
+        }
+    }
+
+    /// ok-player#1746
+    @MainActor
+    func testEscapeEndsTheChoiceBeforeItLeavesTheFolder() throws {
+        _ = NSApplication.shared
+        let (root, clips) = try recordings()
+        let nested = try decode(#"{"id":"nested","title":"Nested","kind":"Folder","folder":true}"#)
+        let app = PlayerApp()
+        let library = signedIn(root, clips + [nested])
+        app.jellyfinLibrary = library
+        let controller = PlayerWindowController(contentRect: NSRect(x: 0, y: 0, width: 980, height: 640))
+        let window = controller.window
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        app.window = window
+        app.windowBehaviour = controller
+        app.connectBrowser()
+        controller.setLibraryVisible(true)
+        app.browser.chrome.selected = .library
+        XCTAssertEqual(app.browser.chrome.destination, .jellyfin)
+        library.openFolder(nested)
+        let page = try XCTUnwrap(library.directory)
+        XCTAssertEqual(page.node.id, "nested")
+        func escape() throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false,
+                keyCode: WindowKeys.escapeKeyCode)))
+        }
+        page.startPicking(clips[0])
+        try escape()
+        XCTAssertTrue(library.directory === page, "the folder stays open")
+        XCTAssertFalse(page.picking)
+        XCTAssertTrue(page.picked.isEmpty)
+        try escape()
+        XCTAssertEqual(library.directory?.node.id, "root", "the next Escape leaves, as before")
+        XCTAssertFalse(window.isVisible)
+    }
 }

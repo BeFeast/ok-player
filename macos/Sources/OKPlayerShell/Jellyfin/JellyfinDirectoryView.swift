@@ -311,7 +311,7 @@ struct JellyfinDirectoryView: View {
             let picking = page.picking && canPick
             if canPick { pickControls }
             if !picking { JellyfinLibrarySortPicker(library: library, page: page, compact: width < 665) }
-            if !picking || width >= 980, page.entries.count > 6 || !page.filter.isEmpty {
+            if !picking || width >= 980 || page.filtersPicking, page.entries.count > 6 || !page.filter.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease").foregroundStyle(PaletteRole.textMuted.swiftUI)
                     TextField("Filter this folder", text: $page.filter).textFieldStyle(.plain)
@@ -321,7 +321,7 @@ struct JellyfinDirectoryView: View {
                             .buttonStyle(.plain).accessibilityLabel("Clear folder filter")
                     }
                 }
-                .padding(.horizontal, 10).frame(width: min(width * 0.4, 216), height: 31)
+                .padding(.horizontal, 10).frame(width: min(width * (picking ? 0.25 : 0.4), 216), height: 31)
                 .background(PaletteRole.surfaceRaised.swiftUI, in: RoundedRectangle(cornerRadius: 9))
                 .historyBounds("directory.filter")
             }
