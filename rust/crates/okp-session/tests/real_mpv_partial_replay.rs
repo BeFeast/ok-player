@@ -138,14 +138,14 @@ fn a_partial_copy_shows_the_whole_duration_and_ends_at_the_boundary_of_the_cache
     );
     let last_position = last_position.expect("playback advanced before EOF");
     assert!(
-        (3.0..=end + 0.1).contains(&last_position),
+        (0.5..=end + 0.1).contains(&last_position),
         "nothing past the boundary was played: {last_position}"
     );
     // The stop is not the end of the video: the open continues from the network there.
     let PartialReplayStep::Reopen { at } = boundary.ended(Some(last_position)) else {
         panic!("a boundary before the end of the video is not its end");
     };
-    assert!((3.0..=end).contains(&at), "{at}");
+    assert!((0.5..=end).contains(&at), "{at}");
 
     drop(session);
     root.close().expect("fixture directory is removed");

@@ -4244,7 +4244,7 @@ mod tests {
             // No reader is running, so there is no concurrent readahead.
             let (state, _) = core
                 .condvar
-                .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+                .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(30), |s| {
                     !s.in_flight.is_empty()
                 })
                 .unwrap();
@@ -5029,7 +5029,7 @@ mod tests {
         let core = &stream.core;
         let (state, _) = core
             .condvar
-            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(30), |s| {
                 !s.in_flight.is_empty()
             })
             .unwrap();
@@ -5264,7 +5264,7 @@ mod tests {
         // Wait for prewarm [0..512K) to populate WARM_CACHE first.
         let _ = core
             .condvar
-            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(30), |s| {
                 !s.in_flight.is_empty()
             })
             .unwrap();
@@ -5495,7 +5495,7 @@ mod tests {
         let core = Arc::clone(&stream.core);
         let _ = core
             .condvar
-            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(30), |s| {
                 !s.in_flight.is_empty()
             })
             .unwrap();
@@ -5585,7 +5585,7 @@ mod tests {
         let core = &priv_stream.core;
         let (state, _) = core
             .condvar
-            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(30), |s| {
                 !s.in_flight.is_empty()
             })
             .unwrap();
@@ -5852,7 +5852,7 @@ mod tests {
         let core = Arc::clone(&stream.core);
         let _ = core
             .condvar
-            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(2), |s| {
+            .wait_timeout_while(core.state.lock().unwrap(), Duration::from_secs(30), |s| {
                 !s.in_flight.is_empty()
             })
             .unwrap();

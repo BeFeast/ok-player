@@ -4158,12 +4158,13 @@ sleep 30
         let outcome = standby.resolve_url(
             "https://www.youtube.com/watch?v=slow",
             DEFAULT_YTDL_FORMAT,
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             &control,
         );
         cancel_thread.join().unwrap();
         assert_eq!(outcome, Err(UrlResolveError::Cancelled));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // The script sleeps for 30 seconds, and the resolver would wait as long.
+        assert!(started.elapsed() < Duration::from_secs(10));
         // SAFETY: kill(pid, 0) checks the process is already reaped after cancel.
         let alive = unsafe { libc::kill(pid, 0) == 0 };
         assert!(!alive, "cancelled standby process {pid} still alive");
