@@ -289,6 +289,9 @@ fn with_live_y4m(test: impl FnOnce(String)) {
                     let _ = stopped.recv_timeout(Duration::from_millis(10));
                     continue;
                 };
+                // Darwin inherits O_NONBLOCK from the listener. Without this a request that is a
+                // moment late, or a full send buffer, drops the connection.
+                stream.set_nonblocking(false).expect("set blocking");
                 let timeout = Some(Duration::from_secs(5));
                 stream.set_read_timeout(timeout).expect("set read timeout");
                 stream.set_write_timeout(timeout).expect("set write timeout");
