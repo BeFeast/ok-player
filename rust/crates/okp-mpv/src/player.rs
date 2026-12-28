@@ -5767,14 +5767,34 @@ mod tests {
         {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let mut seen = Vec::new();
-        for time in [1.5, 2.4, 3.5, 4.5, 5.5] {
+        // Paused, so what is right after a seek stays. A wrong text is still there at the end.
+        let shown = |time: f64, right: &dyn Fn(&str) -> bool| {
             mpv.command(&["seek", &time.to_string(), "absolute+exact"])
                 .unwrap();
-            std::thread::sleep(Duration::from_millis(150));
-            let shown = mpv.reader().get_string("sub-text").ok().flatten();
-            seen.push(shown.unwrap_or_default());
-        }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let reader = mpv.reader();
+                let there = reader.get_flag("seeking").ok().flatten() == Some(false)
+                    && reader
+                        .get_double("time-pos")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|at| (at - time).abs() < 0.1);
+                let text = reader.get_string("sub-text").ok().flatten();
+                let text = text.unwrap_or_default();
+                if there && right(&text) || Instant::now() >= deadline {
+                    return text;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let seen = [
+            shown(1.5, &|text| text == "Первая"),
+            shown(2.4, &str::is_empty),
+            shown(3.5, &|text| text.starts_with("- Да.")),
+            shown(4.5, &str::is_empty),
+            shown(5.5, &|text| text == "- מי שם?\n- אני."),
+        ];
         assert_eq!(seen[0], "Первая");
         assert_eq!(
             seen[1], "",
