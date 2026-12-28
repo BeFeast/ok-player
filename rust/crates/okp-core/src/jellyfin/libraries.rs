@@ -22,7 +22,7 @@ struct Folder {
     next: [Option<Cursor>; READERS],
     /// How far the songs of an album were read without a gap. They are one list for both readers.
     songs: u32,
-    /// A collection or a playlist: see [`gathered_folder`].
+    /// A search in it would find everything: see [`gathered_folder`].
     gathered: bool,
 }
 
@@ -196,10 +196,16 @@ fn virtual_folder(row: &Value) -> bool {
         )
 }
 
-/// It holds links to titles of other folders. Servers before 12 put its contents together
-/// themselves and leave the text of a search out: they answer with everything in it.
+/// The server puts the contents of such a folder together without its database, and leaves the text
+/// of a search out: it answers with everything inside. A box set and a playlist are like that before
+/// version 12, a season in every version (its `GetItemsInternal`), and of the views all but the
+/// grouped films and shows.
 fn gathered_folder(row: &Value) -> bool {
-    matches!(row["Type"].as_str(), Some("BoxSet" | "Playlist"))
+    match row["Type"].as_str() {
+        Some("BoxSet" | "Playlist" | "Season") => true,
+        Some("UserView") => !matches!(row["CollectionType"].as_str(), Some("movies" | "tvshows")),
+        _ => false,
+    }
 }
 
 fn ordered_folder(row: &Value) -> bool {
@@ -406,7 +412,7 @@ impl Libraries {
                 key,
                 Folder {
                     virtual_parent: !visibility.physical_root(row),
-                    gathered: false,
+                    gathered: gathered_folder(row),
                     music: row["CollectionType"]
                         .as_str()
                         .is_some_and(|s| s.eq_ignore_ascii_case("music")),

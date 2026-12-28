@@ -680,6 +680,86 @@ fn a_server_that_ignores_the_text_inside_a_collection_is_not_asked() {
 }
 
 #[test]
+fn a_season_is_not_searched_whichever_way_its_show_was_found() {
+    let policy = json!({"action":"visibility","libraries":true,"show_adult":false,
+        "private_libraries":[]});
+    let find = |parent: u128| {
+        json!({"action":"find","root":format!("{:032x}", 1),
+        "parent":format!("{parent:032x}"),"query":"river"})
+    };
+    for by_phone in [false, true] {
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Shows", "tvshows")]),
+            page(vec![child(1, 2, "Water", "Series")]),
+            // The show itself is searched.
+            page(vec![child(3, 5, "River", "Episode")]),
+            page(vec![child(2, 3, "Season 1", "Season")]),
+            page(vec![
+                child(3, 5, "River", "Episode"),
+                child(3, 6, "Sea", "Episode"),
+            ]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        request(&mut client, policy.clone());
+        if by_phone {
+            assert!(client.remote_search_shows("water").is_ok());
+        } else {
+            children(&mut client, 1, 1, 0);
+        }
+        assert_eq!(request(&mut client, find(2))["items"][0]["title"], "River");
+        children(&mut client, 1, 2, 0);
+        assert_eq!(request(&mut client, find(3))["items"], json!([]));
+        let season = children(&mut client, 1, 3, 0);
+        assert_eq!(season["entries"].as_array().unwrap().len(), 2);
+        let log = calls.join().unwrap();
+        let in_season = format!("parentId={:032x}", 3);
+        let searches = log
+            .iter()
+            .filter(|call| call.line.contains("searchTerm=river"));
+        assert_eq!(searches.count(), 1);
+        assert!(
+            !log.iter()
+                .any(|call| call.line.contains(&in_season) && call.line.contains("searchTerm"))
+        );
+    }
+}
+
+#[test]
+fn a_view_that_the_server_lists_from_memory_is_not_searched() {
+    let view = |n: u128, collection: &str| {
+        let mut view = node(n, collection, "UserView");
+        view["CollectionType"] = collection.into();
+        view
+    };
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            view(1, "folders"),
+            view(2, "livetv"),
+            view(3, "movies"),
+        ]),
+        page(vec![node(5, "River", "Movie")]),
+        page(vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    let found = [1, 2, 3].map(|n: u128| {
+        let id = format!("{n:032x}");
+        let find = json!({"action":"find","root":id,"parent":id,"query":"river"});
+        request(&mut client, find)["items"].as_array().map(Vec::len)
+    });
+    assert_eq!(found, [Some(0), Some(0), Some(1)]);
+    children(&mut client, 1, 1, 0);
+    assert_eq!(calls.join().unwrap().len(), 4);
+}
+
+#[test]
 fn a_search_finds_nothing_in_a_folder_that_browsing_hides() {
     let library = root(1, "Published", "homevideos");
     let folders = || {

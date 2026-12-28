@@ -1082,7 +1082,7 @@ impl Jellyfin {
                         {
                             return Err(Failure::InvalidRequest);
                         }
-                        // The page of a collection lists its titles itself.
+                        // Some folders the server cannot search. Their page lists the titles itself.
                         let searched = self.libraries.is_searched(&(root, parent));
                         let query = if searched { query.trim() } else { "" };
                         let (page, identities) = catalogue(
