@@ -29,10 +29,15 @@ struct JellyfinSubtitleReply: Decodable, Sendable {
         case off
         case track(id: Int64)
         case file(path: String, index: Int32, language: String)
+        /// It could not be read before the film opened, and may still come with the others.
+        case missing(index: Int32, language: String)
     }
 
     var tracks: [JellyfinSubtitleTrack]?
     var chosen: Chosen? = nil
+    /// The film and its edition, by the same names however it was opened.
+    var item: String? = nil
+    var edition: String? = nil
     var srt: String?
 
     static func read(_ location: String, _ index: Int32) async -> Self? {
@@ -55,6 +60,7 @@ final class JellyfinSubtitleListing {
     private let read: (String) async -> JellyfinSubtitleReply?
     private let pause: Duration
     private var location: String?
+    private var opening: UInt64 = 0
     private var reply: JellyfinSubtitleReply?
     private var asked = 0
     private var asking = false
@@ -66,9 +72,9 @@ final class JellyfinSubtitleListing {
 
     /// Ask for a film that plays. nil until it is known, and `arrived` is called to ask again. A
     /// film that never answers gets a reply without a list, so that nobody waits for ever.
-    func reply(for source: String, arrived: @escaping @MainActor () -> Void) -> JellyfinSubtitleReply? {
-        if location != source {
-            location = source
+    func reply(for source: String, opening: UInt64 = 0, arrived: @escaping @MainActor () -> Void) -> JellyfinSubtitleReply? {
+        if location != source || self.opening != opening {
+            (location, self.opening) = (source, opening)
             (reply, asked, asking) = (nil, 0, false)
         }
         if let reply { return reply }
@@ -78,7 +84,7 @@ final class JellyfinSubtitleListing {
         Task { [weak self, read, pause] in
             let answer = await read(source)
             if answer == nil { try? await Task.sleep(for: pause) }
-            guard let self, location == source else { return }
+            guard let self, location == source, self.opening == opening else { return }
             (reply, asking) = (answer, false)
             arrived()
         }
@@ -86,7 +92,7 @@ final class JellyfinSubtitleListing {
     }
 }
 
-/// The original name, server paths and movie identity never enter the filesystem.
+/// The server's own names, its paths and movie identity never enter the filesystem.
 final class JellyfinSubtitleFile: Sendable {
     let url: URL
     /// The server's number of the track; negative for a track that is not the server's.
@@ -99,12 +105,12 @@ final class JellyfinSubtitleFile: Sendable {
         language = track.language
     }
 
-    private static func create(_ srt: String, for track: JellyfinSubtitleTrack) -> JellyfinSubtitleFile? {
+    private static func create(_ srt: String, for track: JellyfinSubtitleTrack, name: String?) -> JellyfinSubtitleFile? {
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         guard (2...3).contains(track.language.utf8.count),
               track.language.allSatisfy({ $0.isASCII && $0.isLowercase }) else { return nil }
-        let url = folder.appendingPathComponent("Jellyfin-\(track.index).\(track.language).srt")
+        let url = folder.appendingPathComponent(name.map { ($0 as NSString).lastPathComponent } ?? "Jellyfin-\(track.index).\(track.language).srt")
         do {
             try files.createDirectory(at: folder, withIntermediateDirectories: false,
                                       attributes: [.posixPermissions: 0o700])
@@ -119,8 +125,9 @@ final class JellyfinSubtitleFile: Sendable {
         return JellyfinSubtitleFile(url: url, track: track)
     }
 
-    static func write(_ srt: String, for track: JellyfinSubtitleTrack) async -> JellyfinSubtitleFile? {
-        await Task.detached(priority: .userInitiated) { Self.create(srt, for: track) }.value
+    /// `name` is that of the viewer's own file, by which the menus know a copy of it.
+    static func write(_ srt: String, for track: JellyfinSubtitleTrack, name: String? = nil) async -> JellyfinSubtitleFile? {
+        await Task.detached(priority: .userInitiated) { Self.create(srt, for: track, name: name) }.value
     }
 
     deinit { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

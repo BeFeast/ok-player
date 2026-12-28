@@ -705,11 +705,6 @@ fn direct_play_is_local_one_shot_seekable_and_stops_at_logout() {
     let mut client = signed_in(&address);
     let result = request(&mut client, json!({"action":"play","id":ID}));
     assert_eq!(result["canResume"], true);
-    assert_eq!(
-        result["opened"],
-        crate::jellyfin::viewing::digest("edition\0edition1"),
-        "also when nobody chose"
-    );
     let uri = result["stream"].as_str().unwrap();
     assert!(uri.starts_with("okpjellyfin://"));
     for private in [
@@ -800,13 +795,6 @@ fn editions_require_a_choice_and_never_inherit_another_editions_position() {
     assert!(stale["error"].is_string());
     let result = request(&mut client, json!({"action":"play","id":ID,"version":"B"}));
     assert_eq!(result["canResume"], false);
-    let opened = |edition: &str| {
-        json!(crate::jellyfin::viewing::digest(&format!(
-            "edition\0{edition}"
-        )))
-    };
-    assert_eq!(result["opened"], opened("B"), "whichever way it was opened");
-    assert_ne!(opened("A"), opened("B"));
     drop(client);
     assert!(DirectStream::open(result["stream"].as_str().unwrap()).is_none());
     assert!(

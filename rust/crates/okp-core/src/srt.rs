@@ -2,14 +2,71 @@
 //! millisecond separators, 1–2 digit hours, an optional missing index line, and multi-line cues;
 //! skips malformed or empty blocks rather than failing.
 
-/// One SubRip cue: 1-based index, start/end in seconds, and the display text (tags stripped,
-/// lines joined with a space).
+use std::borrow::Cow;
+
+/// One SubRip cue: 1-based index, start/end in seconds, and the text without tags: joined with
+/// spaces for a search, and in the lines of the file for the screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SrtCue {
     pub index: i32,
     pub start_seconds: f64,
     pub end_seconds: f64,
     pub text: String,
+    pub lines: String,
+}
+
+impl SrtCue {
+    /// It ends after it begins, within the 99 hours a file can name.
+    #[must_use]
+    pub fn has_time(&self) -> bool {
+        is_time(self.start_seconds, self.end_seconds)
+    }
+}
+
+/// The file for the player, without the cues that end before they begin: libmpv shows such a cue
+/// until the next one. Everything else stays as it is, byte for byte.
+#[must_use]
+pub fn without_reversed_cues(text: &str) -> Cow<'_, str> {
+    // With the ends of the lines, whichever the file has.
+    let mut lines: Vec<&str> = Vec::new();
+    let mut rest = text;
+    while let Some(end) = rest.find(['\n', '\r']) {
+        let end = end
+            + if rest[end..].starts_with("\r\n") {
+                2
+            } else {
+                1
+            };
+        lines.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    lines.push(rest);
+    let bare = |line: &str| line.trim_start_matches('\u{feff}').trim().to_owned();
+    // Where each cue begins, at its number when it has one, and whether it can be shown.
+    let mut cues = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let chars: Vec<_> = bare(line).chars().take(128).collect();
+        let Some((start, end)) = match_time_pair(&chars, 0) else {
+            continue;
+        };
+        let numbered = index > 0 && bare(lines[index - 1]).parse::<u32>().is_ok();
+        cues.push((index - usize::from(numbered), is_time(start, end)));
+    }
+    if cues.iter().all(|(_, good)| *good) {
+        return Cow::Borrowed(text);
+    }
+    let mut kept = lines[..cues[0].0].concat();
+    for (n, (begin, good)) in cues.iter().enumerate() {
+        if *good {
+            let end = cues.get(n + 1).map_or(lines.len(), |next| next.0);
+            kept.push_str(&lines[*begin..end].concat());
+        }
+    }
+    Cow::Owned(kept)
+}
+
+fn is_time(start_seconds: f64, end_seconds: f64) -> bool {
+    end_seconds > start_seconds && end_seconds < 360_000.0
 }
 
 pub fn parse(text: Option<&str>) -> Vec<SrtCue> {
@@ -41,8 +98,14 @@ pub fn parse(text: Option<&str>) -> Vec<SrtCue> {
             continue;
         };
 
-        let joined = lines[time_line_idx + 1..].join(" ");
-        let text = normalize_spaces(&strip_markup(&joined));
+        // A tag may span two lines.
+        let shown = strip_markup(&lines[time_line_idx + 1..].join("\n"));
+        let shown: Vec<_> = shown
+            .lines()
+            .map(normalize_spaces)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let text = shown.join(" ");
         if text.is_empty() {
             continue;
         }
@@ -59,6 +122,7 @@ pub fn parse(text: Option<&str>) -> Vec<SrtCue> {
             start_seconds,
             end_seconds,
             text,
+            lines: shown.join("\n"),
         });
     }
     cues
@@ -249,6 +313,7 @@ mod tests {
         assert_seconds(cues[1].start_seconds, 5.5);
         assert_seconds(cues[1].end_seconds, 8.25);
         assert_eq!(cues[1].text, "jumps over the lazy dog"); // multi-line joined
+        assert_eq!(cues[1].lines, "jumps over\nthe lazy dog");
     }
 
     #[test]
@@ -258,6 +323,37 @@ mod tests {
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "Hello world");
         assert_seconds(cues[0].start_seconds, 2.0);
+    }
+
+    #[test]
+    fn only_the_cues_that_end_before_they_begin_are_left_out() {
+        let one = "\u{feff}1\n00:00:01,000 --> 00:00:02,000\n<i>One</i> \n\n";
+        let back = "2\n00:00:02,800 --> 00:00:02,600 X1:0\nBack\n\nand on\n\n";
+        let two = "3\n00:00:05,000 --> 00:00:06,000\n00:00:09,000 --> away\n\n";
+        let last = "00:00:07,000 --> 00:00:07,000\nNo number, no length";
+        assert!(matches!(
+            without_reversed_cues(&format!("{one}{two}")),
+            Cow::Borrowed(_)
+        ));
+        let damaged = format!("{one}{back}{two}{last}");
+        assert_eq!(without_reversed_cues(&damaged), format!("{one}{two}"));
+        for ending in ["\r", "\r\n"] {
+            let with = |text: &str| text.replace('\n', ending);
+            assert_eq!(
+                without_reversed_cues(&with(&damaged)),
+                with(&format!("{one}{two}"))
+            );
+        }
+        assert_eq!(without_reversed_cues(back), "");
+        assert_eq!(without_reversed_cues(""), "");
+    }
+
+    #[test]
+    fn lines_stay_apart_without_their_tags() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\n<i>- Ты  где?</i>\n<font\ncolor=red>{\\an8}\n- Дома. </font>";
+        let cue = &parse(Some(srt))[0];
+        assert_eq!(cue.lines, "- Ты где?\n- Дома.");
+        assert_eq!(cue.text, "- Ты где? - Дома.");
     }
 
     #[test]

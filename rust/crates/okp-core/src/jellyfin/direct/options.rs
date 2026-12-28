@@ -242,22 +242,28 @@ pub(super) fn resolve(
                 (1 + tracks.iter().filter(|t| t["external"] == false).count()).to_string(),
             ));
         } else {
+            let language = subtitles::tracks(&source["MediaStreams"])
+                .into_iter()
+                .find(|track| track.index == index)
+                .map(|track| track.language)
+                .ok_or(Failure::InvalidRequest)?;
             let version = source["Id"].as_str().ok_or(Failure::InvalidRequest)?;
-            let bytes = server.get_bytes(
-                &format!(
-                    "/Videos/{}/{version}/Subtitles/{index}/0/Stream.srt",
-                    item.simple()
-                ),
-                &[],
-            )?;
-            if !std::str::from_utf8(&bytes).is_ok_and(subtitles::valid_srt) {
-                return Err(Failure::InvalidReply);
-            }
-            let mut file = tempfile::Builder::new()
-                .suffix(".srt")
-                .tempfile()
+            let path = format!(
+                "/Videos/{}/{version}/Subtitles/{index}/0/Stream.srt",
+                item.simple()
+            );
+            let text = match server.get_bytes(&path, &[]).map(String::from_utf8) {
+                Ok(Ok(text)) if subtitles::valid_srt(&text) => text,
+                Err(failure @ (Failure::Expired | Failure::Denied)) => return Err(failure),
+                // The film is worth more than its subtitle.
+                _ => {
+                    initial.chosen = Some(subtitles::Chosen::Missing { index, language });
+                    continue;
+                }
+            };
+            let mut file = subtitles::page_file(&language).map_err(|_| Failure::Unavailable)?;
+            file.write_all(crate::srt::without_reversed_cues(&text).as_bytes())
                 .map_err(|_| Failure::Unavailable)?;
-            file.write_all(&bytes).map_err(|_| Failure::Unavailable)?;
             let path = file.path().to_str().ok_or(Failure::Unavailable)?.to_owned();
             initial.options.push(("sub-file", path.clone()));
             initial.options.push((
@@ -266,11 +272,6 @@ pub(super) fn resolve(
             ));
             initial.file = Some(file);
             initial.subtitle = Some(index);
-            let language = subtitles::tracks(&source["MediaStreams"])
-                .into_iter()
-                .find(|track| track.index == index)
-                .map(|track| track.language)
-                .ok_or(Failure::InvalidRequest)?;
             initial.chosen = Some(subtitles::Chosen::File {
                 path,
                 index,

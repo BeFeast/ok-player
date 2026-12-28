@@ -674,10 +674,6 @@ fn queued_pins_outlive_search_but_a_changed_edit_cannot_autoplay() {
         request(&mut client, json!({"action":"lookup","query":"missing"}));
         assert!(client.catalogue.title(ID).is_err());
         let play = request(&mut client, json!({"action":"playqueued","id":ID}));
-        assert!(
-            play["opened"].is_string() || play["error"].is_string(),
-            "{play}"
-        );
         if changed {
             assert!(play["error"].is_string());
             assert!(client.queue.next(ID).is_ok());

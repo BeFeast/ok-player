@@ -1140,6 +1140,7 @@ fn scene_selection_follows_the_primary_external_subtitle_and_generation() {
         path: Some(located),
         track_id: Some(9),
         source_generation,
+        subtitle_carried: false,
     } = query()
     else {
         panic!("missing external track");
@@ -1156,7 +1157,8 @@ fn scene_selection_follows_the_primary_external_subtitle_and_generation() {
         QueryResult::SceneSelection {
             path: None,
             track_id: None,
-            source_generation: generation
+            source_generation: generation,
+            subtitle_carried: false,
         } if generation != source_generation
     ));
 }

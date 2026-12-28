@@ -493,6 +493,13 @@ it again after `subtitles_changed`. Send advanced actions through
   When enabled, it appears during pause and dialogue replay. Both tracks
   stay selected. This session-only flag is omitted in the settings view
   when false.
+- `restore {id, path, remembered}` gives the film the choice that a shell remembers for
+  it, or makes by the language of Settings: a track, Off (null ID), or the
+  track from the file at `path`. While the player does not have that file yet
+  the answer is `no_op`: ask again when the tracks change. It works like
+  `select_track`, but neither starts nor ends a pick that goes on along the queue. The exception
+  is a track or Off sent with `remembered: true` for the first film of a queue,
+  which goes on unless the viewer has picked a subtitle there.
 - `replay_dialogue {}` replays the current or recent SRT/LRC line with
   350 ms of lead-in, accounting for the live delay. When no nearby line
   can be indexed, playback backs up by up to six seconds. With subtitles
@@ -521,7 +528,9 @@ it again after `subtitles_changed`. Send advanced actions through
 - `scene_selection {}` is a separate metadata query. The result carries
   `source_generation`, `path` and `track_id` for the searchable primary
   external SRT/LRC track. The last two fields are null without a supported
-  absolute UTF-8 path. This query never reads subtitle contents. Check the
+  absolute UTF-8 path. `subtitle_carried` is true when the session gave this
+  source a subtitle, or Off, picked by hand in an earlier entry of the queue.
+  This query never reads subtitle contents. Check the
   generation and track again before applying an asynchronous result.
 - `cycle_style` steps through the curated text presets. ASS/SSA keeps its
   authored style and image subtitles retain their bitmap appearance.

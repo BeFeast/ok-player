@@ -10,6 +10,8 @@ use crate::{lrc, srt, subtitle_tracks};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleCue {
+    /// The text as it stands on the screen. Empty when it has one line only.
+    pub lines: String,
     pub start_seconds: f64,
     pub end_seconds: Option<f64>,
     pub text: String,
@@ -96,12 +98,18 @@ pub fn retime_srt(
             return Err("Corrected timestamps exceed 99 hours.");
         }
         number += 1;
+        let shown = if cue.lines.is_empty() {
+            &cue.text
+        } else {
+            &cue.lines
+        };
         writeln!(
             &mut output,
             "{number}\n{} --> {}\n{}\n",
             timestamp(start),
             timestamp(end),
-            cue.text
+            // Nothing in a line may be read as the time of another cue.
+            shown.replace("-->", "--›")
         )
         .expect("writing into a String is infallible");
     }
@@ -176,6 +184,7 @@ impl SubtitleCueIndex {
             srt::parse(text)
                 .into_iter()
                 .map(|cue| SubtitleCue {
+                    lines: cue.lines,
                     start_seconds: cue.start_seconds,
                     end_seconds: Some(cue.end_seconds),
                     text: cue.text,
@@ -196,6 +205,7 @@ impl SubtitleCueIndex {
                 .into_iter()
                 .filter(|line| !line.text.trim().is_empty())
                 .map(|line| SubtitleCue {
+                    lines: String::new(),
                     start_seconds: line.time_seconds,
                     end_seconds: None,
                     text: line.text,
@@ -586,6 +596,23 @@ mod tests {
     }
 
     #[test]
+    fn a_corrected_copy_keeps_the_lines_and_a_search_still_reads_across_them() {
+        let srt = "1\n00:00:10,000 --> 00:00:12,000\n<i>- Ты где?</i>\n- Дома --> тут.\n\n\
+                   2\n00:00:30,000 --> 00:00:32,000\nОдна строка\n";
+        let index = SubtitleCueIndex::from_srt_text(Some(srt));
+        assert_eq!(index.search("где? - дома", 5).len(), 1);
+        let anchor = |cue: f64| DialogueAnchor {
+            cue,
+            movie: cue + 1.0,
+        };
+        assert_eq!(
+            retime_srt(&index, anchor(10.0), anchor(30.0)).unwrap(),
+            "1\n00:00:11,000 --> 00:00:13,000\n- Ты где?\n- Дома --› тут.\n\n\
+             2\n00:00:31,000 --> 00:00:33,000\nОдна строка\n\n"
+        );
+    }
+
+    #[test]
     fn lrc_replay_caps_inferred_end_at_the_next_line_or_a_short_timeout() {
         let index = SubtitleCueIndex::from_lrc_text(Some(
             "[00:01.00] One\n[00:03.00] Two\n[00:17.00] Three",
@@ -601,16 +628,19 @@ mod tests {
     fn adjacent_start_selects_previous_and_next_cue_starts() {
         let index = SubtitleCueIndex::new(vec![
             SubtitleCue {
+                lines: String::new(),
                 start_seconds: 9.0,
                 end_seconds: Some(10.0),
                 text: "three".to_owned(),
             },
             SubtitleCue {
+                lines: String::new(),
                 start_seconds: 1.0,
                 end_seconds: Some(2.0),
                 text: "one".to_owned(),
             },
             SubtitleCue {
+                lines: String::new(),
                 start_seconds: 4.0,
                 end_seconds: Some(5.0),
                 text: "two".to_owned(),
@@ -635,6 +665,7 @@ mod tests {
     #[test]
     fn the_lines_around_a_moment_stay_in_order_and_fill_the_list_at_both_ends() {
         let cue = |start: f64| SubtitleCue {
+            lines: String::new(),
             start_seconds: start,
             end_seconds: Some(start + 1.0),
             text: start.to_string(),

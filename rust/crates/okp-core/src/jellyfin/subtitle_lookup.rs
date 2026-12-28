@@ -95,7 +95,7 @@ pub(crate) fn fetch(location: &str, id: &str) -> Result<String, &'static str> {
     if !valid_srt(&s) || subtitle_source(location).is_none() {
         return Err(failed);
     }
-    Ok(s)
+    Ok(crate::srt::without_reversed_cues(&s).into_owned())
 }
 
 #[cfg(test)]

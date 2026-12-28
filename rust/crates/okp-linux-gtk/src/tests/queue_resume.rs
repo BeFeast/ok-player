@@ -582,6 +582,29 @@ fn subtitles_for_a_file_that_is_still_loading_wait_for_it() {
 }
 
 #[test]
+fn selected_subtitles_go_onto_the_file_that_is_there_once_each() {
+    let folder = Folder::new();
+    let run = folder.start();
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    run.until_loaded();
+    let first = folder.root.path().join("film.en.srt");
+    let second = folder.root.path().join("film.de.srt");
+    for path in [&first, &second] {
+        fs::write(path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+    }
+    let current = run.state.borrow().current_file.clone();
+
+    // While the file loads, what the selection adds can be read off the wait list.
+    run.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+    let selection = vec![first.clone(), second.clone(), first.clone()];
+    assert!(load_selected_local_paths(&run.state, selection));
+
+    let state = run.state.borrow();
+    assert_eq!(state.pending_subtitles, [first, second]);
+    assert_eq!(state.current_file, current);
+}
+
+#[test]
 fn nothing_waits_for_a_file_that_failed_to_load() {
     let folder = Folder::new();
     let run = folder.start();

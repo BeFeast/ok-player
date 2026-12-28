@@ -74,7 +74,7 @@ pub use viewing::Places;
 /// What the viewer reads when the place in the open film is not kept any more.
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
 pub use subtitle_audio::subtitle_audio;
-pub use subtitles::{has_subtitle_audio, subtitles};
+pub use subtitles::{has_subtitle_audio, page_subtitle_language, subtitles};
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};
 
 const PAGE_SIZE: usize = 36;

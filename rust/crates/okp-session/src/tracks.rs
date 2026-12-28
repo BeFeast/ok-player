@@ -179,6 +179,17 @@ impl TrackState {
         self.asked_scale = Some(normalized(scale));
     }
 
+    /// The subtitle that the player has from this file.
+    pub(crate) fn subtitle_from(&self, path: &str) -> Option<i64> {
+        self.details
+            .iter()
+            .find(|track| {
+                track.kind == okp_mpv::TrackKind::Subtitle
+                    && track.external_filename.as_deref() == Some(path)
+            })
+            .map(|track| track.id)
+    }
+
     pub(crate) fn external_filename(&self, track_id: i64) -> Option<&str> {
         self.details
             .iter()

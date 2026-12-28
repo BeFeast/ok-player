@@ -506,8 +506,6 @@ pub(super) fn prepare(
         selected.container
     );
     let mut reply = json!({"stream":location, "canResume":!multiple && (choice.is_none() || selection.is_some())});
-    // An opaque name of the edition that plays, also when nobody chose one of several.
-    reply["opened"] = super::viewing::digest(&format!("edition\0{}", selected.id)).into();
     if let Some(id) = kept {
         reply["version"] = id.into();
     }
