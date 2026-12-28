@@ -46,6 +46,10 @@ pub(super) fn silence(path: &Path, seconds: u32) {
 impl Player {
     /// Three episodes, each with two audio tracks and two files of subtitles, and a song.
     fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(set: impl FnOnce(&mut settings::SettingsStore)) -> Self {
         let root = tempfile::tempdir().unwrap();
         let song = root.path().join("song.wav");
         silence(&song, 60);
@@ -63,12 +67,16 @@ impl Player {
             PlaylistItem::Local(film)
         });
         let films = films.collect();
+        let mut settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+        set(&mut settings);
+        let own_options = crate::mpv_bridge::configured_raw_mpv_options(&settings);
         let state = Rc::new(RefCell::new(PlayerState {
-            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            settings,
             history: history::HistoryStore::open_test(root.path().join("history.json")),
             ..PlayerState::default()
         }));
-        let silent = [("ao".to_owned(), "null".to_owned())];
+        let mut silent = vec![("ao".to_owned(), "null".to_owned())];
+        silent.extend(own_options);
         let mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
         let mut mpv = crate::mpv_bridge::finish_configured_mpv(&state, mpv);
         mpv.start_event_pump();
@@ -252,6 +260,99 @@ impl Player {
             it.audio_delay,
         )
     }
+}
+
+/// The language of the subtitles that are on.
+fn language_on(player: &Player) -> Option<String> {
+    let on = player.shown().first?;
+    let tracks = player.mpv(Mpv::observed_tracks);
+    let mut subtitles = tracks.iter().filter(|it| it.kind == TrackKind::Subtitle);
+    subtitles.find(|track| track.id == on)?.lang.clone()
+}
+
+#[test]
+fn the_subtitle_language_of_settings_is_that_of_the_next_file() {
+    use crate::settings_pages::set_subtitle_language;
+    for (saved, other) in [("de,ger,deu", "en,eng"), ("en,eng", "de,ger,deu")] {
+        let is = |languages: &str| Some(languages[..2].to_owned());
+        // It was saved before the start.
+        let player = Player::with(|it| it.set_subtitle_default_language(Some(saved)));
+        player.queue(&[0, 1]);
+        assert_eq!(language_on(&player), is(saved));
+        // The film that is open keeps what it has, and the next one follows.
+        assert!(set_subtitle_language(&player.state, Some(other)));
+        player.engine_has_answered();
+        assert_eq!(language_on(&player), is(saved));
+        player.next(1);
+        assert_eq!(language_on(&player), is(other));
+        let reopened = settings::SettingsStore::open_at(player.root.path().join("settings.json"));
+        assert_eq!(reopened.subtitle_default_language().as_deref(), Some(other));
+
+        // Auto is what it was without a language.
+        let own = Player::new().own();
+        assert!(set_subtitle_language(&player.state, None));
+        player.queue(&[2]);
+        assert_eq!(player.shown(), own);
+
+        // The viewer's choice for a film is stronger, also when the film opens again.
+        assert!(set_subtitle_language(&player.state, Some(saved)));
+        player.queue(&[2]);
+        assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+        player.queue(&[1]);
+        player.queue(&[2]);
+        let off = Shown { first: None, ..own };
+        player.has(off, "the film that was turned off");
+    }
+}
+
+#[test]
+fn the_language_in_mpv_conf_is_stronger_than_that_of_settings() {
+    use crate::settings_pages::set_subtitle_language;
+    let player = Player::with(|settings| {
+        settings.set_raw_mpv_config("slang=de\n");
+        settings.set_subtitle_default_language(Some("en,eng"));
+    });
+    player.queue(&[0]);
+    assert_eq!(language_on(&player).as_deref(), Some("de"));
+    assert!(set_subtitle_language(&player.state, Some("en,eng")));
+    player.queue(&[1]);
+    assert_eq!(language_on(&player).as_deref(), Some("de"));
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_row_for_the_subtitle_language_shows_and_saves_the_choice() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let row = |saved: Option<&str>| {
+            let mut settings = settings::SettingsStore::open_at(path.clone());
+            settings.set_subtitle_default_language(saved);
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings,
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let page = crate::settings_pages::settings_subtitle_language_section(state, toast);
+            find_descendant::<gtk::DropDown>(page.upcast_ref()).unwrap()
+        };
+        let shown = |row: &gtk::DropDown| {
+            let item = row.selected_item().and_downcast::<gtk::StringObject>();
+            item.unwrap().string().to_string()
+        };
+        let on_disk = || settings::SettingsStore::open_at(path.clone()).subtitle_default_language();
+        let list = row(None);
+        assert_eq!(shown(&list), "Auto (file default)");
+        list.set_selected(3);
+        assert_eq!(shown(&list), "Hebrew");
+        assert_eq!(on_disk().as_deref(), Some("he,heb"));
+        let list = row(Some("he,heb"));
+        assert_eq!(shown(&list), "Hebrew");
+        list.set_selected(0);
+        assert_eq!(on_disk(), None);
+        // A language of the settings file that has no row stays what it is.
+        assert_eq!(shown(&row(Some("ar,ara"))), "ar,ara");
+    });
 }
 
 #[test]

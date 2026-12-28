@@ -15,6 +15,10 @@ pub(crate) fn settings_subtitles_page(
         Rc::clone(&state),
         Rc::clone(&status_toast),
     ));
+    page.append(&settings_subtitle_language_section(
+        Rc::clone(&state),
+        Rc::clone(&status_toast),
+    ));
 
     let summary = settings_section("Current Media");
     summary.append(&settings_value_row("Primary", &snapshot.primary));
@@ -236,6 +240,87 @@ pub(crate) fn settings_subtitle_presentation_section(
     section.append(&hint);
 
     section
+}
+
+pub(crate) fn settings_subtitle_language_section(
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Box {
+    let section = settings_section("Language");
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    row.add_css_class("okp-settings-row");
+    let label = gtk::Label::new(Some("Preferred language"));
+    label.add_css_class("okp-info-label");
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    row.append(&label);
+
+    let saved = state.borrow().settings.subtitle_default_language();
+    let mut options: Vec<(Option<String>, String)> = okp_core::subtitle_style::LANGUAGE_OPTIONS
+        .iter()
+        .map(|option| (option.value.map(str::to_owned), option.label.to_owned()))
+        .collect();
+    let selected = options.iter().position(|(value, _)| *value == saved);
+    let selected = selected.unwrap_or_else(|| {
+        // A list from the settings file, which none of the rows is.
+        options.push((saved.clone(), saved.unwrap_or_default()));
+        options.len() - 1
+    });
+    let labels: Vec<_> = options.iter().map(|(_, label)| label.as_str()).collect();
+    let dropdown = gtk::DropDown::from_strings(&labels);
+    dropdown.add_css_class("okp-settings-dropdown");
+    dropdown.update_property(&[gtk::accessible::Property::Label(
+        "Preferred subtitle language",
+    )]);
+    dropdown.set_selected(selected as u32);
+    let by_mpv_conf = crate::mpv_bridge::names_subtitle_language(&state.borrow().settings);
+    dropdown.connect_selected_notify(move |dropdown| {
+        let Some((languages, _)) = options.get(dropdown.selected() as usize) else {
+            return;
+        };
+        status_toast.show(if set_subtitle_language(&state, languages.as_deref()) {
+            "Subtitle language updated"
+        } else {
+            "Could not save settings"
+        });
+    });
+    row.append(&dropdown);
+    section.append(&row);
+
+    let hint = gtk::Label::new(Some(if by_mpv_conf {
+        "Your mpv.conf sets slang, and that is used instead."
+    } else {
+        "Used from the next video you open."
+    }));
+    hint.add_css_class("okp-settings-hint");
+    hint.set_xalign(0.0);
+    hint.set_wrap(true);
+    hint.set_max_width_chars(52);
+    section.append(&hint);
+    section
+}
+
+/// Save the language and tell the engine, which uses it when it opens a file. False when it could
+/// not be saved.
+pub(crate) fn set_subtitle_language(
+    state: &Rc<RefCell<PlayerState>>,
+    languages: Option<&str>,
+) -> bool {
+    let by_mpv_conf = {
+        let settings = &mut state.borrow_mut().settings;
+        settings.set_subtitle_default_language(languages);
+        if let Err(error) = settings.save() {
+            eprintln!("Failed to save settings: {error}");
+            return false;
+        }
+        crate::mpv_bridge::names_subtitle_language(settings)
+    };
+    if !by_mpv_conf {
+        with_mpv(state, |mpv| {
+            mpv.set_subtitle_language_preference(languages.unwrap_or_default())
+        });
+    }
+    true
 }
 
 pub(crate) fn settings_subtitle_preset_hint(
