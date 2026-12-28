@@ -290,7 +290,8 @@ struct JellyfinDirectoryView: View {
     private var filters: Bool { page.entries.count > 6 || !page.filter.isEmpty }
 
     private var filterField: some View {
-        HStack(spacing: 6) {
+        let size = min(width * 0.4, 216)
+        return HStack(spacing: 6) {
             Image(systemName: "line.3.horizontal.decrease").foregroundStyle(PaletteRole.textMuted.swiftUI)
             TextField("Filter this folder", text: $page.filter).textFieldStyle(.plain)
                 .browserFindTarget(.jellyfin)
@@ -299,7 +300,7 @@ struct JellyfinDirectoryView: View {
                     .buttonStyle(.plain).accessibilityLabel("Clear folder filter")
             }
         }
-        .padding(.horizontal, 10).frame(minWidth: 80, maxWidth: min(width * 0.4, 216)).frame(height: 31)
+        .padding(.horizontal, 10).frame(minWidth: picksBelow ? 80 : size, maxWidth: size).frame(height: 31)
         .background(PaletteRole.surfaceRaised.swiftUI, in: RoundedRectangle(cornerRadius: 9))
         .historyBounds("directory.filter")
     }
