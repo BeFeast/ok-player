@@ -8,7 +8,7 @@
 //!
 //! A queue that begins with a file History knows goes on where the viewer stopped, so what the
 //! file has there is the wish too. An entry further on that History knows keeps its tracks to
-//! itself.
+//! itself. So does one whose choice a shell remembers.
 //!
 //! What was picked in a private session goes no further than the queue of that session.
 
@@ -146,7 +146,7 @@ pub enum Opens {
     Again,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct HandPickedTracks {
     /// A file of this queue has loaded.
     begun: bool,

@@ -396,7 +396,12 @@ extension PlayerApp {
         let send: (Command) -> Bool = { [weak self] command in
             self?.restoringSubtitles = true
             defer { self?.restoringSubtitles = false }
-            if case .accepted = client.dispatch(command) { return true }
+            let own: Command = switch command {
+            case .selectTrack(.subtitle, let id): .subtitles(action: .restore(id: id))
+            case .addSubtitle(let path): .subtitles(action: .restore(path: path))
+            default: command
+            }
+            if case .accepted = client.dispatch(own) { return true }
             return false
         }
         if let request {

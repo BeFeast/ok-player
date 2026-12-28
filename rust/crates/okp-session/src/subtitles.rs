@@ -59,6 +59,15 @@ pub enum SubtitleAction {
         language: String,
         source_generation: u64,
     },
+    /// The choice that a shell remembers for this film, or makes by the language of Settings: a
+    /// track, Off, or a file when `path` is there. As the ordinary commands, but it is no pick of
+    /// the viewer that goes on along the queue, and leaves the one that does.
+    Restore {
+        #[serde(default)]
+        id: Option<i64>,
+        #[serde(default)]
+        path: Option<String>,
+    },
     /// Replay a recent line. Temporarily show captions when the primary is Off.
     ReplayDialogue {},
     /// Show the second track only when paused or replaying. Session-only.

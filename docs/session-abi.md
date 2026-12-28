@@ -493,6 +493,10 @@ it again after `subtitles_changed`. Send advanced actions through
   When enabled, it appears during pause and dialogue replay. Both tracks
   stay selected. This session-only flag is omitted in the settings view
   when false.
+- `restore {id, path}` gives the film the choice that a shell remembers for
+  it, or makes by the language of Settings: a track, Off (null ID), or a file
+  when `path` is there. It works like `select_track` and `add_subtitle`, but
+  neither starts nor ends a pick that goes on along the queue.
 - `replay_dialogue {}` replays the current or recent SRT/LRC line with
   350 ms of lead-in, accounting for the live delay. When no nearby line
   can be indexed, playback backs up by up to six seconds. With subtitles

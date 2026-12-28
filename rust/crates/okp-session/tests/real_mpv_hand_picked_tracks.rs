@@ -265,6 +265,48 @@ fn an_entry_that_history_knows_has_its_own_tracks_and_leaves_them_to_nobody() {
     season.has(picked, "what was picked in episode 1");
 }
 
+/// The memory of a shell keeps to the same rule as History.
+#[test]
+fn what_a_shell_restores_in_an_entry_goes_no_further_and_leaves_the_wish() {
+    let _engine = engine_lock();
+    let season = Season::new();
+    let own = season.own();
+    let first = other_subtitle(own);
+    let restore = |id: Option<i64>, path: Option<&Path>| {
+        season.dispatch(Command::Subtitles {
+            action: SubtitleAction::Restore {
+                id,
+                path: path.map(|path| path.to_string_lossy().into_owned()),
+            },
+        });
+    };
+    let [one, two, three] = ["one", "two", "three"].map(|name| season.episode(name));
+    season.queue(&[&one, &two, &three]);
+    season.next(&two);
+    restore(None, None);
+    season.has((own.0, None, None), "Off is remembered for episode 2");
+    season.next(&three);
+    assert_eq!(season.selected(), own, "nothing was picked");
+    assert!(!season.carried());
+
+    let [one, two, three, four] = ["a", "b", "c", "d"].map(|name| season.episode(name));
+    season.queue(&[&one, &two, &three, &four]);
+    season.pick(TrackKind::Subtitle, None);
+    season.has((own.0, None, None), "episode 1, off by hand");
+    season.next(&two);
+    restore(Some(first), None);
+    season.has((own.0, Some(first), None), "episode 2 has its own");
+    season.next(&three);
+    season.has((own.0, None, None), "off, as in episode 1");
+    let added = season.root.path().join("added.srt");
+    fs::write(&added, CUE).unwrap();
+    restore(None, Some(&added));
+    season.has((own.0, Some(3), None), "a file in episode 3");
+    season.next(&four);
+    season.has((own.0, None, None), "still off");
+    assert!(season.carried());
+}
+
 #[test]
 fn an_entry_with_other_tracks_plays_with_its_own() {
     let _engine = engine_lock();

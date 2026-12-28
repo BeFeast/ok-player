@@ -56,13 +56,16 @@ class Fixture(hover.Fixture):
                       {"Name": "Shows", "Id": SHOWS, "Type": "CollectionFolder", "CollectionType": "tvshows"})
         elif uri.path == "/Items" and parent == SHOW:
             self.rows({"Id": SEASON, "ParentId": SHOW, "Name": "Season 1", "Type": "Season"})
+        elif uri.path == "/Items" and "ids" in params and "MediaSources" in params.get("fields", ""):
+            # A saved playlist asks which files a film has before it opens one of them.
+            film = self.server.fixture[0]
+            known = {hover.MOVIE: film, EPISODE: episode(film), NEXT: following(film)}
+            self.rows(*[dict(known[item], MediaSources=[
+                {"Id": hover.EDITION, "Protocol": "File", "Type": "Default", "Container": "mp4", "SupportsDirectPlay": True,
+                 "MediaStreams": [{"Type": "Video", "Codec": "h264", "Height": 720, "Index": 0}]}])
+                for item in params["ids"].replace("-", "").split(",") if item in known])
         elif uri.path == "/Items" and (parent == SEASON or params.get("ids", "").replace("-", "") == EPISODE):
             self.rows(episode(self.server.fixture[0]))
-        elif uri.path == "/Items" and params.get("ids") == hover.MOVIE and "MediaSources" in params.get("fields", ""):
-            # A saved playlist asks which files the film has before it opens one of them.
-            self.rows(dict(self.server.fixture[0], MediaSources=[
-                {"Id": hover.EDITION, "Protocol": "File", "Type": "Default", "Container": "mp4", "SupportsDirectPlay": True,
-                 "MediaStreams": [{"Type": "Video", "Codec": "h264", "Height": 720, "Index": 0}]}]))
         elif uri.path == f"/Items/{EPISODE}":
             self.reply(episode(self.server.fixture[0]))
         elif uri.path == f"/UserItems/{EPISODE}/UserData":

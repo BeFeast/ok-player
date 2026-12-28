@@ -2520,6 +2520,21 @@ impl Session {
                     },
                 }
             }
+            SubtitleAction::Restore { id, path } => {
+                let command = match path {
+                    Some(path) => Command::AddSubtitle { path: path.clone() },
+                    None => Command::SelectTrack {
+                        kind: TrackKind::Subtitle,
+                        id: *id,
+                    },
+                };
+                let mut state = lock(&self.shared.state);
+                state.refresh(engine, Instant::now());
+                let picked = state.hand_picked.clone();
+                let result = state.dispatch_player(engine, &command);
+                state.hand_picked = picked;
+                result
+            }
             SubtitleAction::ReplayDialogue {}
             | SubtitleAction::SecondaryOnPause { .. }
             | SubtitleAction::DriftAnchor { .. } => DispatchResult::Subtitles {

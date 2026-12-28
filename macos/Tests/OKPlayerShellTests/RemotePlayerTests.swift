@@ -508,6 +508,41 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         }
     }
 
+    func testTheRememberedChoiceOfOneRowLeavesWhatTheViewerPickedForTheOthers() async throws {
+        try await signIn(try makeMedia(seconds: 120), seconds: 120)
+        app.tracks.dispatch = { [client] in client!.dispatch($0) }
+        app.followSubtitleCommands(of: client)
+        let profile = try XCTUnwrap(app.jellyfinLibrary.playlistProfile)
+        func play(_ films: [String]) async throws {
+            let before = client.store.snapshot.source
+            let rows = try films.map {
+                SavedPlaylistEntry(label: "Film", source: .jellyfin(profile: profile, item: try XCTUnwrap(UUID(uuidString: $0)),
+                                                                    edition: "911e248912bd4b6698692c0fc76d6bb8"))
+            }
+            try await app.playSavedPlaylist(SavedPlaylist(id: UUID(), label: "Evening", content: .snapshot(entries: rows)))
+            try await opened(after: before)
+        }
+        func opened(after before: MediaSource?) async throws {
+            try await wait("the row opens with its tracks") { client.store.snapshot.source != before && subtitles.count == 3 }
+        }
+        let film = "c30fc5b6-3d8e-4a96-a5a9-30e70298a452"
+        try await play([film])
+        app.tracks.choose(.select(kind: .subtitle, id: subtitles[2].id))
+        try await wait("Russian is remembered") { subtitles[2].selected }
+        client.dispatch(.subtitles(action: .updateSettings(defaultLanguage: "he,heb")))
+        try await play(["5f7f5111-62bd-420a-be5b-f5d3d76b28fb", film, "6f7f5111-62bd-420a-be5b-f5d3d76b28fb"])
+        try await wait("Hebrew of Settings") { subtitles[1].selected }
+        app.tracks.choose(.select(kind: .subtitle, id: nil))
+        try await wait("Off") { subtitles[0].selected }
+        for (name, track) in [("Russian, its own", 2), ("Off, as in the first row", 0)] {
+            let before = client.store.snapshot.source
+            client.dispatch(.playlist(action: .next))
+            try await opened(after: before)
+            try await Task.sleep(nanoseconds: 700_000_000)
+            XCTAssertEqual(subtitles.firstIndex(where: \.selected), track, name)
+        }
+    }
+
     func testTheOfferedEpisodeOpensInTheLanguageOfTheOneBefore() async throws {
         try await signIn(try makeMedia(seconds: 120), seconds: 120)
         app.tracks.dispatch = { [client] in client!.dispatch($0) }
