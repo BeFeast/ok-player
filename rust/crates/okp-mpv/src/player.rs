@@ -5239,7 +5239,7 @@ mod tests {
         // so both switching to bilinear and restoring are observable.
         let reader = mpv.reader();
         for (name, value) in &mut mpv.usual_scaling {
-            if matches!(*name, "scale" | "dscale") {
+            if *name == "scale" {
                 *value = "spline36".to_owned();
                 reader.command(&["set", name, value]).unwrap();
             }
@@ -5328,14 +5328,17 @@ mod tests {
         write_tagged_song(&song);
 
         let mut mpv = scaling_player();
+        // mpv 0.36 leaves dscale empty to inherit scale, so it can be absent
+        // from usual_scaling. Give the failing write its own explicit baseline.
+        mpv.usual_scaling.retain(|(name, _)| *name != "dscale");
+        let dscale = mpv.usual_scaling.len();
+        mpv.reader()
+            .command(&["set", "dscale", "spline36"])
+            .unwrap();
+        mpv.usual_scaling.push(("dscale", "spline36".to_owned()));
         wait_for_scaling("light scaling", || mpv.set_light_scaling(true));
         wait_for_scaling("light dscale", || scaler(&mpv, "dscale") == "bilinear");
 
-        let dscale = mpv
-            .usual_scaling
-            .iter()
-            .position(|(name, _)| *name == "dscale")
-            .unwrap();
         mpv.usual_scaling[dscale].1 = "invalid-scaling-algorithm".to_owned();
         mpv.set_light_scaling(false);
         wait_for_scaling("scale restored before dscale fails", || {
