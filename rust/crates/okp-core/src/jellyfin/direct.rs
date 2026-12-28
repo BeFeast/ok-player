@@ -14,8 +14,10 @@ mod audio;
 mod music;
 pub(super) mod options;
 pub(super) mod saved;
+mod still;
 pub use audio::{AudioChoice, audio_choices, is_sidecar_choice};
 pub(super) use music::Music;
+pub(super) use still::still;
 mod clip;
 use super::focus::FocusLease;
 use super::server::{Failure, MediaRoute, RangeBudget, Server};
@@ -730,6 +732,9 @@ impl DirectStream {
     pub fn open(location: &str) -> Option<Self> {
         if location.ends_with("/audio.m4a") {
             return Some(Self::audio_only(audio::open(location)?));
+        }
+        if let Some(source) = still::take(location) {
+            return Some(Self::audio_only(source));
         }
         // Resolve a saved edition only when the decoder reaches that row.
         // Never hold the registry or handoff locks during network access.
