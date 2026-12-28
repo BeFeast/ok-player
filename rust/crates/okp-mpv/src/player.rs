@@ -5645,6 +5645,12 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
+        // Until the film is open, libmpv may refuse a subtitle file.
+        until("the film", &|| {
+            mpv.take_lifecycle_events()
+                .iter()
+                .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+        });
         let add = |name: &str, request: u64, read: fn(&Path) -> bool| {
             let path = dir.path().join(name);
             let cue = "1\n00:00:00,000 --> 00:00:04,000\nHello\n";
@@ -5653,8 +5659,12 @@ mod tests {
             mpv.add_subtitle_file_async(path.to_str().unwrap(), request)
                 .unwrap();
             until("the reply", &|| {
-                mpv.take_lifecycle_events().iter().any(|event| {
-                    matches!(event, MpvEvent::CommandReply { request_id, .. } if *request_id == request)
+                mpv.take_lifecycle_events().iter().any(|event| match event {
+                    MpvEvent::CommandReply { request_id, error } if *request_id == request => {
+                        assert_eq!(*error, 0, "{name} is added");
+                        true
+                    }
+                    _ => false,
                 })
             });
         };
