@@ -242,6 +242,10 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         render()
         XCTAssertNil(controls["directory.pick"])
         XCTAssertNil(controls["directory.addToPlaylist"])
+        XCTAssertNil(controls["directory.unpicked:clip1"])
+        // A control in the same place counts as unchanged and keeps its old action here.
+        page.listMode = false
+        render()
         try press("entry:clip1")
         XCTAssertEqual(library.selection?.id, "clip1")
     }
