@@ -124,15 +124,19 @@ def tone(seconds=2.0, frequency=1000, amplitude=4096):
             for n in range(round(seconds * RATE))]
 
 
+def write_stereo_capture(path, left, right, skip=b""):
+    samples = array.array("h", [v for pair in zip(left, right) for v in pair])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    path.write_bytes(skip + samples.tobytes())
+
+
 class AudioTests(Judged):
-    def audio(self, left, right=None, skip=b""):
+    def audio(self, left, right=None, skip=b"", seconds=2):
         right = left if right is None else right
-        samples = array.array("h", [v for pair in zip(left, right) for v in pair])
-        if sys.byteorder == "big":
-            samples.byteswap()
         capture = self.work / "capture.raw"
-        capture.write_bytes(skip + samples.tobytes())
-        return self.judge("audio", capture, "--seconds", 2, "--skip-bytes", len(skip))
+        write_stereo_capture(capture, left, right, skip)
+        return self.judge("audio", capture, "--seconds", seconds, "--skip-bytes", len(skip))
 
     def test_clean_tone_passes(self):
         self.assertEqual(self.audio(tone()), "")
@@ -160,6 +164,20 @@ class AudioTests(Judged):
         sound = tone()
         sound[48000:48240] = [0] * 240  # 5 ms
         self.assertIn("not a clean 1000 Hz tone at 1.00-1.02 s", self.audio(sound))
+
+    def test_repeating_submillisecond_dropouts_fail(self):
+        clean = tone(8)
+        sound = clean.copy()
+        for start in range(10, len(sound), 960):
+            sound[start:start + 12] = [0] * 12  # 0.25 ms per block, 100 ms in total
+        defects = self.audio(clean, sound, seconds=8)
+        self.assertIn("right channel zero-sample dropout", defects)
+        self.assertNotIn("left channel", defects)
+
+    def test_short_dropout_crossing_block_boundary_fails(self):
+        sound = tone()
+        sound[954:966] = [0] * 12
+        self.assertIn("left channel zero-sample dropout", self.audio(sound))
 
     def test_lost_samples_fail(self):
         sound = tone(2.1)
@@ -364,10 +382,10 @@ exit 1
 """
 
 
-class GateTests(unittest.TestCase):
+class GateTests(Judged):
     silent = ("audio: left channel silent at 0.00-8.00 s\n"
               "audio: right channel silent at 0.00-8.00 s")
-    refused = {"OUTCOME_control_muted": silent,
+    refused = {"OUTCOME_control_muted": f"left_peak=0\nright_peak=2\n{silent}",
                "OUTCOME_control_stalled": "video: no new frame for 1010 ms, limit 300 ms"}
 
     def gate(self, gpu="off", release=False, **outcomes):
@@ -405,6 +423,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(calls, ["software software none", "control-muted software muted",
                                  "control-stalled software stalled"])
         self.assertIn("software PASS | presented_fps=57.0", summary)
+        self.assertIn("control-muted PASS", summary)
         self.assertIn("hardware SKIP", summary)
 
     def test_bad_player_fails(self):
@@ -426,6 +445,22 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn(f"the gate passed a {control} player", summary)
 
+    def test_muted_control_rejects_a_minus_42_dbfs_tone(self):
+        quiet = tone(8, amplitude=round(32768 * math.sqrt(2) * 10 ** (-42 / 20)))
+        silence = [0] * len(quiet)
+        capture = self.work / "capture.raw"
+        for left, right in ((quiet, quiet), (quiet, silence), (silence, quiet)):
+            with self.subTest(left_peak=max(left), right_peak=max(right)):
+                write_stereo_capture(capture, left, right)
+                judged = subprocess.run([sys.executable, "-B", JUDGE, "audio", capture,
+                                         "--seconds", "8"], capture_output=True, text=True)
+                self.assertEqual(judged.returncode, 1, judged.stderr)
+                for diagnostic in self.silent.splitlines():
+                    self.assertIn(diagnostic, judged.stdout.splitlines())
+                code, summary, _ = self.gate(OUTCOME_control_muted=judged.stdout)
+                self.assertEqual(code, 1, summary)
+                self.assertIn("control-muted FAIL", summary)
+
     def test_a_control_that_fails_for_another_reason_fails_the_gate(self):
         half = self.silent.splitlines()[0]
         for control, outcomes in {
@@ -437,6 +472,8 @@ class GateTests(unittest.TestCase):
                             "audio: left channel silent at 3.10-4.10 s")}.items():
             for outcome in outcomes:
                 with self.subTest(control=control, outcome=outcome):
+                    if control == "muted":
+                        outcome = f"left_peak=0\nright_peak=0\n{outcome}"
                     code, summary, _ = self.gate(**{f"OUTCOME_control_{control}": outcome})
                     self.assertEqual(code, 1)
                     self.assertIn(f"control-{control} FAIL | refused for another reason", summary)

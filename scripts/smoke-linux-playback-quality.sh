@@ -11,7 +11,7 @@
 #                    loaded builder. The sound has no such room: 8 s of the tone, on both
 #                    channels, at its level, without silence, clipping, lost or repeated samples.
 #   control-muted    the same with the sound muted: both channels must be found silent for the
-#                    whole 8 s, which takes a complete recording;
+#                    whole 8 s and stay within 2 s16 counts of zero;
 #   control-stalled  the same with the player stopped for 1 s: a gap of about that length must be
 #                    found. A low frame rate alone does not count.
 #   hardware         3840x2160 HEVC Main10 on a GPU: >= 57 fps, no gap over 100 ms, VA-API
@@ -86,8 +86,11 @@ expect_pass() { # part mode clip
 
 # The defect that each control has to cause, and no other one in its place.
 found_muted() {
+  # The block-RMS silence diagnostic alone also matches a quiet, continuous tone.
   grep -qx 'audio: left channel silent at 0.00-8.00 s' "$1" &&
-    grep -qx 'audio: right channel silent at 0.00-8.00 s' "$1"
+    grep -qx 'audio: right channel silent at 0.00-8.00 s' "$1" &&
+    grep -qx 'left_peak=[0-2]' "$1" &&
+    grep -qx 'right_peak=[0-2]' "$1"
 }
 found_stalled() {
   local gap

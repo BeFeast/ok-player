@@ -278,6 +278,10 @@ jobs:
         if: steps.source-evidence.outputs.reused != 'true'
         run: python3 -B scripts/tests/macos-beta-publisher.Tests.py
 
+      - name: Release publisher policy tests
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: /usr/bin/python3 -B scripts/tests/r2-publisher.Tests.py
+
       - name: macOS update-capable bundle check tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: python3 -B scripts/tests/macos-update-bundle.Tests.py
