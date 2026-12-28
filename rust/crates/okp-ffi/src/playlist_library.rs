@@ -42,6 +42,11 @@ fn perform(library: &PlaylistLibrary, bytes: &[u8]) -> io::Result<Vec<u8>> {
             library.replace_snapshot(id(&request["id"])?, &items)?;
             Ok(b"true".to_vec())
         }
+        Some("appendSnapshot") if fields == 3 => {
+            let items = entries(&mut request["entries"])?;
+            library.append_snapshot(id(&request["id"])?, &items)?;
+            Ok(b"true".to_vec())
+        }
         Some("rename") if fields == 3 => {
             let label = request["label"].as_str().ok_or(invalid)?;
             library.rename(id(&request["id"])?, label)?;
@@ -60,7 +65,7 @@ fn perform(library: &PlaylistLibrary, bytes: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// Execute one explicit playlist operation on a background worker. Load returns
-/// an array, each save a UUID, replace, rename and remove true, refusedEntries
+/// an array, each save a UUID, replace, append, rename and remove true, refusedEntries
 /// the positions of the entries a save would be rejected for. Errors return a JSON
 /// object with a stable code. Never log the request or response. Release any
 /// non-null response with `okp_string_free`.
