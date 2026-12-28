@@ -228,6 +228,11 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (503, String::new(), Vec::new())
     } else if host.expired.load(Ordering::SeqCst) && !route.contains("/AuthenticateByName") {
         (401, String::new(), Vec::new())
+    } else if let Some((_, file)) = route.split_once("/Subtitles/") {
+        let text = "1\n00:00:00,000 --> 00:01:40,000\nA line\n";
+        let damaged = file.starts_with("2/");
+        let text = if damaged { "<html>no</html>" } else { text };
+        (200, String::new(), text.into())
     } else if route.contains("/Videos/") || route.contains("/Audio/") {
         let (from, to): (usize, usize) = range.unwrap_or((0, host.media.len() - 1));
         let to = to.min(host.media.len() - 1);
@@ -318,7 +323,8 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             .map(|n| {
                 json!({"Id":format!("edit{n}"),"Protocol":"File","SupportsDirectPlay":true,
                     "Container":"wav","RunTimeTicks":(LENGTH * TICKS) as u64,
-                    "Size":host.media.len()})
+                    "Size":host.media.len(),
+                    "MediaStreams":item.map_or(Value::Null, |item| item["MediaStreams"].clone())})
             })
             .collect();
         if item.is_some_and(|item| item["Unplayable"] == true) {
@@ -650,6 +656,156 @@ fn only_the_text_that_stays_in_the_filter_is_searched_for() {
         assert_eq!(searched().len(), failed + 1);
         let toolbar = &player.library.toolbar;
         assert!(!toolbar.view_tabs.is_visible() && !toolbar.view_toggle.is_visible());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_subtitles_beside_a_film_are_in_the_menu_and_the_chosen_one_stays() {
+    on_gtk_thread(|| {
+        let subtitle = |index: i32, language: &str| {
+            json!({"Type":"Subtitle","IsExternal":true,"IsTextSubtitleStream":true,
+                "Codec":"subrip","Index":index,"Language":language})
+        };
+        let mut sea = film(FILM, "A Night at Sea");
+        sea["MediaStreams"] = json!([
+            subtitle(0, "heb"),
+            subtitle(1, "rus"),
+            subtitle(2, "ukr"), // damaged on the server
+            subtitle(3, "eng"),
+        ]);
+        let server = Server::start(vec![sea]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let silent = [("ao".to_owned(), "null".to_owned())];
+        let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+        mpv.start_event_pump();
+        player.state.borrow_mut().mpv = Some(mpv);
+        // The name of each subtitle in the menu, and which one is on.
+        let menu = || -> Vec<(String, bool)> {
+            let tracks = crate::track_popovers::read_tracks(&player.state).into_iter();
+            let subtitles = tracks.filter(|track| track.kind == TrackKind::Subtitle);
+            subtitles
+                .map(|track| (crate::track_popovers::track_label(&track), track.selected))
+                .collect()
+        };
+        let playing = || {
+            let state = player.state.borrow();
+            let playback = state.mpv.as_ref().unwrap().observed_playback_state();
+            playback.time_pos.is_some_and(|at| at > 0.0)
+        };
+        // What the window does when the engine tells that the film has loaded.
+        let has_loaded = || {
+            player.until("the film plays", playing);
+            player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+            crate::playlist_ops::history_media_loaded(&player.state);
+        };
+        let shows = |expected: &[(&str, bool)]| {
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(name, on)| ((*name).to_owned(), *on))
+                .collect();
+            player.until(&format!("the menu has {expected:?}"), || {
+                crate::playlist_ops::refresh_history(&player.state);
+                menu() == expected
+            });
+        };
+        let asked = || {
+            let lines = server.host.lines.lock().unwrap();
+            lines
+                .iter()
+                .filter(|line| line.contains("/Subtitles/"))
+                .count()
+        };
+
+        player.open(FILM);
+        has_loaded();
+        let (hebrew, russian, english) = (
+            "עברית · Jellyfin",
+            "Русский · Jellyfin",
+            "English · Jellyfin",
+        );
+        shows(&[(hebrew, false), (russian, false), (english, false)]);
+        assert_eq!(asked(), 4);
+        let id = {
+            let tracks = crate::track_popovers::read_tracks(&player.state);
+            let track = tracks.iter().find(|it| it.lang.as_deref() == Some("rus"));
+            track.unwrap().id
+        };
+        let slot = okp_core::hand_picked_tracks::TrackSlot::Subtitle;
+        assert!(crate::file_choices::pick_track(
+            &player.state,
+            slot,
+            Some(id)
+        ));
+        shows(&[(hebrew, false), (russian, true), (english, false)]);
+
+        // The film loads again, and the server has one file less: the engine counts anew.
+        server.change(FILM, |item| {
+            item["MediaStreams"].as_array_mut().unwrap().remove(0);
+        });
+        player.play_song("song.wav");
+        has_loaded();
+        shows(&[]);
+        player.return_to_film();
+        player.settle();
+        has_loaded();
+        shows(&[(russian, true), (english, false)]);
+
+        // Turned off, it stays off.
+        assert!(crate::file_choices::pick_track(&player.state, slot, None));
+        shows(&[(russian, false), (english, false)]);
+        player.play_song("song.wav");
+        has_loaded();
+        player.return_to_film();
+        player.settle();
+        has_loaded();
+        shows(&[(russian, false), (english, false)]);
+
+        // A short private session stops them on their way. They come when it is over.
+        player.play_song("song.wav");
+        has_loaded();
+        player.return_to_film();
+        player.settle();
+        has_loaded();
+        crate::playback::switch_private_session(&player.state);
+        shows(&[]);
+        assert!(!player.state.borrow().server_subtitles.is_busy());
+        crate::playback::switch_private_session(&player.state);
+        shows(&[(russian, false), (english, false)]);
+
+        // Nothing is asked for in a private session.
+        let before = asked();
+        crate::playback::switch_private_session(&player.state);
+        player.open(FILM);
+        has_loaded();
+        let since = Instant::now();
+        player.until("a while", || {
+            crate::playlist_ops::refresh_history(&player.state);
+            since.elapsed() > Duration::from_secs(1)
+        });
+        assert_eq!((asked(), menu()), (before, Vec::new()));
+        server.never_heard_of_playback();
+
+        // Closing the player leaves none of the files.
+        crate::playback::switch_private_session(&player.state);
+        player.open(FILM);
+        has_loaded();
+        shows(&[(russian, false), (english, false)]);
+        let files: Vec<_> = crate::track_popovers::read_tracks(&player.state)
+            .into_iter()
+            .filter_map(|track| track.external_filename)
+            .collect();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|file| Path::new(file).exists()));
+        let app = crate::tests::test_application();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        window.present();
+        let state = Rc::clone(&player.state);
+        crate::keyboard::connect_progress_persistence(&app, &window, state, Rc::default());
+        window.close();
+        assert!(!files.iter().any(|file| Path::new(file).exists()));
+        settle_main_loop(20); // the shutdown ends
     });
 }
 

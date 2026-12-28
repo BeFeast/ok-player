@@ -2392,6 +2392,13 @@ impl Mpv {
         self.command_async_with_userdata(&args, request_id)
     }
 
+    /// Add a subtitle file of the server that the film is from. Unlike a file the viewer adds, it
+    /// neither turns subtitles on nor replaces the one that is on.
+    pub fn add_server_subtitle(&self, path: &str, language: &str) -> Result<(), MpvError> {
+        let title = okp_core::jellyfin::SUBTITLE_TITLE;
+        self.command_async_with_userdata(&["sub-add", path, "auto", title, language], 0)
+    }
+
     /// Change the hardware decoder of a running engine.
     ///
     /// This goes through the property interface, not `mpv_set_option_string`:

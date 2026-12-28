@@ -651,6 +651,8 @@ pub(crate) fn connect_progress_persistence(
         // cannot block this handler inside destroy_render_context / join.
         // Candidate headless-launch-smoke then saw an unmapped shell + live process.
         let (engine, render_loop) = detach_engine_for_close(&close_state, &launch_delivery);
+        // The state outlives the main loop, so nothing else deletes these files.
+        close_state.borrow_mut().server_subtitles.clear();
         // It lives until the wait below is over, and nobody is to hear a player without a window.
         // The place, the queue and the viewer's own pause are saved by now.
         if let Some(engine) = &engine
