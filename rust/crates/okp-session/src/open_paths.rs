@@ -7,14 +7,18 @@
 //! which paths are folders is the shell's to say (it has the file URLs), and a
 //! folder goes to the playlist, which reads it on a scan thread
 //! (`playlist::scan`), so a sleeping network mount never holds a query.
+//!
+//! A shell that drives its own engine (Linux GTK, #993) asks [`plan_local`] with
+//! exact paths; the session's `open_paths` query is the same plan as JSON.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use okp_core::media_formats;
 use serde::{Deserialize, Serialize};
 
 use crate::playlist::scan::{PLAYLIST_EXTENSIONS, is_playlist_file};
-use crate::protocol::{MediaSource, SourceKind, Status};
+use crate::protocol::{MediaSource, Status};
 
 /// The file types an open panel offers, by kind: lowercase extensions without
 /// the leading dot, in okp-core's order.
@@ -67,50 +71,106 @@ pub enum OpenPlan {
     Nothing {},
 }
 
-/// The plan for `paths` while the session is in `status` (the GTK shell's
-/// `load_selected_local_paths`). A path opens when okp-core's rules name it a
-/// media file, when it is an M3U file, or when the shell knows it is a folder
-/// (`folders`, which the playlist lists). Anything else, such as a document or
-/// an archive, is left out, so a drop of only such files opens nothing and the
-/// media that plays goes on. Subtitle files alone are loaded onto media that is
-/// playing or paused. Repeated paths count once.
+/// What a shell knows about folders among the paths it opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Folders<'a> {
+    /// These paths are folders, whatever their names look like, and no other is.
+    Known(&'a [PathBuf]),
+    /// Nobody has looked: asking the disk could hold the shell's window on a
+    /// sleeping network mount (#1031). A path whose name says nothing stays a
+    /// source, because it may be a folder;
+    /// [`SessionPlaylist::open`](crate::playlist::SessionPlaylist::open) reads it
+    /// off the shell's thread and leaves it out when it is not one.
+    Unread,
+}
+
+/// [`OpenPlan`] in exact local paths, which need not be UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalOpenPlan {
+    /// Replace the playlist with these sources and load the subtitles once the
+    /// first opened media has loaded.
+    Open {
+        sources: Vec<PathBuf>,
+        subtitles: Vec<PathBuf>,
+    },
+    /// Load these subtitle files onto the loaded media.
+    AddSubtitles { paths: Vec<PathBuf> },
+    /// Nothing to open.
+    Nothing,
+}
+
+/// What opening `paths` does. A path opens when okp-core's rules name it a media
+/// file, when it is an M3U file, or when it is, or may be, a folder (`folders`).
+/// Anything else, such as a document or an archive, is left out, so a drop of
+/// only such files opens nothing and the media that plays goes on. Subtitle files
+/// alone are loaded when media is there to take them (`media_loaded`). The given
+/// order is kept and repeated paths count once.
 #[must_use]
-pub fn plan(paths: &[String], folders: &[String], status: Status) -> OpenPlan {
-    let mut sources: Vec<MediaSource> = Vec::new();
-    let mut subtitles: Vec<String> = Vec::new();
-    for path in paths.iter().filter(|path| !path.is_empty()) {
-        let file = Path::new(path);
-        let folder = folders.contains(path);
-        if !folder && media_formats::is_subtitle(file) {
-            if !subtitles.contains(path) {
-                subtitles.push(path.clone());
-            }
+pub fn plan_local(paths: &[PathBuf], folders: Folders<'_>, media_loaded: bool) -> LocalOpenPlan {
+    // Sets, because a selection can hold thousands of files.
+    let known: HashSet<&Path> = match folders {
+        Folders::Known(folders) => folders.iter().map(PathBuf::as_path).collect(),
+        Folders::Unread => HashSet::new(),
+    };
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut sources = Vec::new();
+    let mut subtitles = Vec::new();
+    for path in paths {
+        if path.as_os_str().is_empty() || !seen.insert(path.as_path()) {
             continue;
         }
-        if !folder && !media_formats::is_media(file) && !is_playlist_file(file) {
-            continue;
-        }
-        let source = MediaSource {
-            kind: SourceKind::Local,
-            location: path.clone(),
-            path_bytes: None,
-        };
-        if !sources.contains(&source) {
-            sources.push(source);
+        if known.contains(path.as_path()) {
+            sources.push(path.clone());
+        } else if media_formats::is_subtitle(path) {
+            subtitles.push(path.clone());
+        } else if media_formats::is_media(path)
+            || is_playlist_file(path)
+            || folders == Folders::Unread
+        {
+            sources.push(path.clone());
         }
     }
     if !sources.is_empty() {
-        return OpenPlan::Open { sources, subtitles };
+        LocalOpenPlan::Open { sources, subtitles }
+    } else if !subtitles.is_empty() && media_loaded {
+        LocalOpenPlan::AddSubtitles { paths: subtitles }
+    } else {
+        LocalOpenPlan::Nothing
     }
-    if !subtitles.is_empty() && matches!(status, Status::Playing | Status::Paused) {
-        return OpenPlan::AddSubtitles { paths: subtitles };
+}
+
+/// [`plan_local`] for the `open_paths` query, while the session is in `status`:
+/// media takes subtitles while it is playing or paused.
+#[must_use]
+pub fn plan(paths: &[String], folders: &[String], status: Status) -> OpenPlan {
+    fn exact(paths: &[String]) -> Vec<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
     }
-    OpenPlan::Nothing {}
+    // The paths came in as strings, so nothing is lost on the way back.
+    fn text(paths: Vec<PathBuf>) -> Vec<String> {
+        paths
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    }
+    let media_loaded = matches!(status, Status::Playing | Status::Paused);
+    match plan_local(&exact(paths), Folders::Known(&exact(folders)), media_loaded) {
+        LocalOpenPlan::Open { sources, subtitles } => OpenPlan::Open {
+            sources: sources
+                .iter()
+                .map(|path| MediaSource::local(path))
+                .collect(),
+            subtitles: text(subtitles),
+        },
+        LocalOpenPlan::AddSubtitles { paths } => OpenPlan::AddSubtitles { paths: text(paths) },
+        LocalOpenPlan::Nothing => OpenPlan::Nothing {},
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::SourceKind;
 
     fn paths(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -256,6 +316,76 @@ mod tests {
         assert_eq!(
             plan(&paths(&[""]), &paths(&[""]), Status::Playing),
             OpenPlan::Nothing {}
+        );
+    }
+
+    fn exact(items: &[&str]) -> Vec<PathBuf> {
+        items.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_name_that_says_nothing_may_be_a_folder_nobody_has_read() {
+        let picked = exact(&["/m/Show", "/m/film.srt", "/m/doc.pdf", "/m/Show"]);
+        for media_loaded in [false, true] {
+            assert_eq!(
+                plan_local(&picked, Folders::Unread, media_loaded),
+                LocalOpenPlan::Open {
+                    sources: exact(&["/m/Show", "/m/doc.pdf"]),
+                    subtitles: exact(&["/m/film.srt"]),
+                }
+            );
+        }
+        // Once the shell knows its folders, neither name is one.
+        assert_eq!(
+            plan_local(&picked, Folders::Known(&[]), true),
+            LocalOpenPlan::AddSubtitles {
+                paths: exact(&["/m/film.srt"])
+            }
+        );
+        assert_eq!(
+            plan_local(&picked, Folders::Known(&[]), false),
+            LocalOpenPlan::Nothing
+        );
+    }
+
+    #[test]
+    fn subtitles_alone_need_loaded_media_in_a_shell_with_unread_folders() {
+        let subtitles = exact(&["/m/film.srt"]);
+        assert_eq!(
+            plan_local(&subtitles, Folders::Unread, true),
+            LocalOpenPlan::AddSubtitles {
+                paths: subtitles.clone()
+            }
+        );
+        assert_eq!(
+            plan_local(&subtitles, Folders::Unread, false),
+            LocalOpenPlan::Nothing
+        );
+        for nothing in [exact(&[]), exact(&[""])] {
+            assert_eq!(
+                plan_local(&nothing, Folders::Unread, true),
+                LocalOpenPlan::Nothing
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_that_are_not_utf8_stay_exact_and_apart() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let path = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
+        // Both films read the same once their names are made text.
+        let films = vec![path(b"/m/caf\xe9.mkv"), path(b"/m/caf\xe8.mkv")];
+        let subtitle = path(b"/m/caf\xe9.srt");
+        let mut picked = films.clone();
+        picked.push(subtitle.clone());
+        assert_eq!(
+            plan_local(&picked, Folders::Unread, false),
+            LocalOpenPlan::Open {
+                sources: films,
+                subtitles: vec![subtitle],
+            }
         );
     }
 

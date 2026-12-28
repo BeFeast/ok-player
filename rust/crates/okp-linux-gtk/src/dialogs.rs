@@ -631,33 +631,39 @@ pub(crate) fn file_chooser_paths(dialog: &gtk::FileChooserDialog) -> Vec<PathBuf
 }
 
 pub(crate) fn playlist_file_filter() -> gtk::FileFilter {
-    let filter = gtk::FileFilter::new();
-    filter.set_name(Some("M3U playlists"));
-    filter.add_pattern("*.m3u");
-    filter.add_pattern("*.m3u8");
-    filter
+    extension_filter("M3U playlists", &OpenFormats::current().playlist)
 }
 
 pub(crate) fn media_file_filter() -> gtk::FileFilter {
+    let formats = OpenFormats::current();
+    extension_filter("Media files", &[formats.video, formats.audio].concat())
+}
+
+pub(crate) fn subtitle_file_filter() -> gtk::FileFilter {
+    extension_filter("Subtitle files", &OpenFormats::current().subtitle)
+}
+
+fn extension_filter(name: &str, extensions: &[String]) -> gtk::FileFilter {
     let filter = gtk::FileFilter::new();
-    filter.set_name(Some("Media files"));
-    for extension in media_formats::extensions() {
-        let pattern = format!("*{extension}");
+    filter.set_name(Some(name));
+    for pattern in extension_patterns(extensions) {
         filter.add_pattern(&pattern);
-        filter.add_pattern(&pattern.to_ascii_uppercase());
     }
     filter
 }
 
-pub(crate) fn subtitle_file_filter() -> gtk::FileFilter {
-    let filter = gtk::FileFilter::new();
-    filter.set_name(Some("Subtitle files"));
-    for extension in media_formats::SUBTITLE_EXTENSIONS {
-        let pattern = format!("*{extension}");
-        filter.add_pattern(&pattern);
-        filter.add_pattern(&pattern.to_ascii_uppercase());
-    }
-    filter
+/// The patterns of a chooser filter: they are case-sensitive, so each extension of
+/// [`OpenFormats`] is there in both cases.
+pub(crate) fn extension_patterns(extensions: &[String]) -> Vec<String> {
+    extensions
+        .iter()
+        .flat_map(|extension| {
+            [
+                format!("*.{extension}"),
+                format!("*.{}", extension.to_ascii_uppercase()),
+            ]
+        })
+        .collect()
 }
 
 pub(crate) fn all_files_filter() -> gtk::FileFilter {
@@ -713,7 +719,8 @@ pub(crate) fn load_selected_local_paths(
 /// Open a file chooser selection or a drop: media in the given order, folders expanded to their
 /// media in natural order, an M3U file when nothing else plays, subtitles on top.
 ///
-/// The session playlist decides. A selection of media files is settled by name and plays at
+/// The session decides: [`plan_local`] sorts the selection by name, as for the other shells, and
+/// the playlist opens its sources. A selection of media files is settled by name and plays at
 /// once. Anything that may be a folder has to be read first, and a folder on a sleeping network
 /// mount or with thousands of entries must not freeze the window, so the playlist reads it on a
 /// thread of its own (#1031) and [`poll_playlist`] plays it from the shell's poll. Until then the
@@ -726,11 +733,16 @@ pub(crate) fn open_selected_local_paths(
     paths: Vec<PathBuf>,
     nothing_message: &'static str,
 ) -> bool {
-    let subtitles = selected_subtitle_paths(&paths);
-    let sources = paths
+    let (sources, subtitles) = match plan_local(&paths, Folders::Unread, has_loaded_media(state)) {
+        LocalOpenPlan::Open { sources, subtitles } => (sources, subtitles),
+        LocalOpenPlan::AddSubtitles { paths } => (Vec::new(), paths),
+        LocalOpenPlan::Nothing => (Vec::new(), Vec::new()),
+    };
+    let sources = sources
         .into_iter()
         .map(PlaylistItem::Local)
         .collect::<Vec<_>>();
+    // Without sources too: a selection of subtitles still supersedes a folder being read.
     let opening = state
         .borrow_mut()
         .playlist
@@ -796,6 +808,8 @@ pub(crate) fn selected_media_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     unique_media_paths(media_paths)
 }
 
+/// The subtitles of a selection as the shell itself picked them (test oracle for #993).
+#[cfg(test)]
 pub(crate) fn selected_subtitle_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut subtitles = Vec::new();
     for path in paths {
