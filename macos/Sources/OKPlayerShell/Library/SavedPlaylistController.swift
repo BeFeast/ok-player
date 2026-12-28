@@ -209,8 +209,10 @@ final class SavedPlaylistController {
     private func add(_ page: JellyfinDirectory, name: String,
                      save: @escaping @MainActor (SavedPlaylistStore, [SavedPlaylistEntry]) async throws -> Void) {
         let videos = page.pickedVideos
+        let picked = Set(page.picked.keys)
         run { [weak self] store in
             guard let self, let app else { return }
+            guard !videos.isEmpty else { throw SavedPlaylistQueue.Failure.severalVersions }
             let reply = try await app.jellyfinLibrary.playlistRequest([
                 "action": "captureplaylist", "streams": [String](), "videos": videos.map(\.id),
             ])
@@ -218,8 +220,11 @@ final class SavedPlaylistController {
             guard let entries = reply.playlistEntries else { throw SavedPlaylistQueue.Failure.jellyfin }
             guard !entries.isEmpty else { throw SavedPlaylistQueue.Failure.severalVersions }
             try await save(store, entries)
-            page.stopPicking()
-            let left = videos.count - entries.count
+            // The account or Private Session may have changed during the write.
+            try Task.checkCancellation()
+            // A choice made meanwhile is the viewer's next one.
+            if Set(page.picked.keys) == picked { page.stopPicking() }
+            let left = picked.count - entries.count
             app.statusLayer.show(toast: "Added \(entries.count == 1 ? "1 video" : "\(entries.count) videos") to “\(name)”"
                 + (left > 0 ? ". \(left) skipped: no single playable file" : ""))
             try await refresh(store)

@@ -507,4 +507,18 @@ fn videos_are_added_after_the_rows_a_copy_already_has() {
     assert!(library.append_snapshot(Uuid::new_v4(), &[video(3)]).is_err());
     assert!(library.append_snapshot(copy, &[]).is_err());
     assert_eq!(library.list().unwrap(), saved);
+
+    let film = |profile: &str| PlaylistEntry {
+        label: "Film".into(),
+        source: PlaylistSource::Jellyfin {
+            profile: profile.repeat(64),
+            item: Uuid::from_u128(1),
+            edition: "cut".into(),
+        },
+    };
+    library.append_snapshot(copy, &[film("a")]).unwrap();
+    let saved = library.list().unwrap();
+    assert!(library.append_snapshot(copy, &[film("b")]).is_err());
+    assert_eq!(library.list().unwrap(), saved);
+    library.append_snapshot(copy, &[film("a")]).unwrap();
 }

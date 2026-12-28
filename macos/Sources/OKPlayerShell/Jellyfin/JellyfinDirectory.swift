@@ -96,11 +96,14 @@ final class JellyfinDirectory {
     }
 
     /// In the order of the list. Rows that a new order has not loaded yet go last.
+    /// A card that stands for several files is left out: the viewer has not said which one.
     var pickedVideos: [JellyfinTitle] {
         let shown = entries.filter { picked[$0.id] != nil }
         let ids = Set(shown.map(\.id))
         let rest = picked.values.filter { !ids.contains($0.id) }.sorted { $0.title < $1.title }
-        return (shown + rest).compactMap(\.video)
+        return (shown + rest).compactMap(\.video).filter { video in
+            (video.movieKey.flatMap { files[$0]?.count } ?? 1) == 1
+        }
     }
 
     /// Take out the folders the server refuses. A later page may list them again.

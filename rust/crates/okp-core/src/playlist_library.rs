@@ -337,6 +337,8 @@ impl PlaylistLibrary {
     }
 
     /// Add to the end of an existing copy. The rows it has stay as they are.
+    /// Titles of two Jellyfin profiles never share a copy: neither viewer
+    /// would see it again. Another window may have added its own meanwhile.
     pub fn append_snapshot(&self, id: Uuid, entries: &[PlaylistEntry]) -> io::Result<()> {
         let PlaylistContent::Snapshot { entries: added } = PlaylistContent::snapshot(entries)?
         else {
@@ -351,6 +353,16 @@ impl PlaylistLibrary {
                 return Err(ErrorKind::InvalidInput.into());
             };
             entries.extend(added);
+            let profiles: HashSet<_> = entries
+                .iter()
+                .filter_map(|entry| match &entry.source {
+                    PlaylistSource::Jellyfin { profile, .. } => Some(profile),
+                    _ => None,
+                })
+                .collect();
+            if profiles.len() > 1 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
             Ok(())
         })
     }

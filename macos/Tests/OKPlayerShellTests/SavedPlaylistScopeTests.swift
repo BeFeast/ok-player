@@ -248,6 +248,35 @@ final class SavedPlaylistScopeTests: XCTestCase {
         XCTAssertEqual(saved.first?.content, .snapshot(entries: [clip, take]))
         XCTAssertEqual(model.copies.first?.content, .snapshot(entries: [clip, take]))
         XCTAssertTrue(fixture.commands.allSatisfy { $0 != .close }, "what plays goes on")
+
+        // A choice made while the server answers stays.
+        page.startPicking(rows[0])
+        fixture.beforeReply = {
+            page.stopPicking()
+            page.startPicking(rows[1])
+        }
+        model.add(page, try XCTUnwrap(model.copies.first))
+        for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(page.pickedVideos.map(\.id), [ids[1].uuidString])
+    }
+
+    /// Two files of one film are one card, and only the viewer chooses between them.
+    @MainActor
+    func testACardOfSeveralFilesIsNotAddedByItself() throws {
+        let rows = try ["one", "two", "other"].map { id in
+            try JSONDecoder().decode(JellyfinNode.self, from: Data("""
+            {"id":"\(id)","title":"Film","kind":"Movie","folder":false,
+             "video":{"id":"\(id)","title":"Film","kind":"Movie","duration":5,"position":0,"progress":0,
+                      "artwork":false,"movieKey":"\(id == "other" ? "b" : "a")"}}
+            """.utf8))
+        }
+        let page = JellyfinDirectory(rows[0])
+        page.append(rows)
+        XCTAssertEqual(page.entries.count, 2)
+        page.startPicking(rows[0])
+        page.pick(rows[2], through: false, in: page.entries)
+        XCTAssertEqual(page.picked.count, 2)
+        XCTAssertEqual(page.pickedVideos.map(\.id), ["other"])
     }
 }
 
@@ -274,6 +303,7 @@ private final class Fixture {
     var answers = true
     var captured: [SavedPlaylistEntry] = []
     var asked: [String] = []
+    var beforeReply: (() -> Void)?
     static let adult = String(repeating: "ab", count: 32)
 
     init(current: Int = 1) throws {
@@ -301,6 +331,7 @@ private final class Fixture {
                 reply(JellyfinReply(viewing: true, playlistProfile: profile))
             case "captureplaylist":
                 self?.asked = request["videos"] as? [String] ?? []
+                self?.beforeReply?()
                 reply(JellyfinReply(playlistEntries: self?.captured))
             default: reply(JellyfinReply(items: []))
             }
