@@ -5774,12 +5774,11 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 let reader = mpv.reader();
-                let there = reader.get_flag("seeking").ok().flatten() == Some(false)
-                    && reader
-                        .get_double("time-pos")
-                        .ok()
-                        .flatten()
-                        .is_some_and(|at| (at - time).abs() < 0.1);
+                // In this order: at its target the seek has begun, and is over when it is not
+                // `seeking` after that. During it there is no text.
+                let at = reader.get_double("time-pos").ok().flatten();
+                let there = at.is_some_and(|at| (at - time).abs() < 0.1)
+                    && reader.get_flag("seeking").ok().flatten() == Some(false);
                 let text = reader.get_string("sub-text").ok().flatten();
                 let text = text.unwrap_or_default();
                 if there && right(&text) || Instant::now() >= deadline {
