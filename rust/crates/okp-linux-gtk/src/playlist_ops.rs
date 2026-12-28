@@ -329,6 +329,7 @@ pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     }
     state.current_file = None;
     state.current_url = None;
+    state.server_subtitles.clear();
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
@@ -2438,6 +2439,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.replay_cache.source_changed();
     state.url_history_load_confirmed = false;
     state.source_generation = state.source_generation.wrapping_add(1);
+    state.server_subtitles.clear();
     state.current_engine_entry = None;
     state.current_video_dimensions = None;
     state
@@ -2652,6 +2654,7 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     keep_pictures_with_history(&mut state.borrow_mut());
     look_at_waiting_choices(&mut state.borrow_mut());
     crate::playback::keep_waiting_after_play_was_taken_back(&mut state.borrow_mut());
+    crate::file_choices::add_server_subtitles(&mut state.borrow_mut());
     let (report, jellyfin) = {
         let state = state.borrow();
         let source = current_history_source(&state);
@@ -2875,6 +2878,7 @@ pub(crate) fn history_media_loaded(state: &Rc<RefCell<PlayerState>>) {
     }
     let remembered = state.history.refresh(report).apply;
     crate::file_choices::loaded(&mut state, source, remembered);
+    crate::file_choices::ask_for_server_subtitles(&mut state);
 }
 
 /// Capture only after the engine has presented the loaded source. FileLoaded can

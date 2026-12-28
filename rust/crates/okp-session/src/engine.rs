@@ -2104,10 +2104,8 @@ impl Engine for MpvEngine {
     }
 
     fn preload_jellyfin_subtitle(&self, path: &str, language: &str) -> Result<(), String> {
-        // Unlike an explicit Add Subtitle, this must not turn captions on
-        // or replace a subtitle already selected by the viewer.
         self.mpv
-            .command_async_with_userdata(&["sub-add", path, "auto", "Jellyfin", language], 0)
+            .add_server_subtitle(path, language)
             .map_err(|error| error.to_string())
     }
 
