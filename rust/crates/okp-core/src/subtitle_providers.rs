@@ -391,15 +391,15 @@ fn sanitize(text: &str) -> Result<String> {
         .into_iter()
         .filter(|cue| cue.has_time() && cue.text.len() <= 32768);
     for (index, cue) in cues.enumerate() {
-        let line = cue
-            .text
+        let lines = cue
+            .lines
             .replace('{', "｛")
             .replace('}', "｝")
             .replace('<', "‹")
             .replace('>', "›");
         let _ = writeln!(
             output,
-            "{}\n{} --> {}\n{line}\n",
+            "{}\n{} --> {}\n{lines}\n",
             index + 1,
             stamp(cue.start_seconds),
             stamp(cue.end_seconds)

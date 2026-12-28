@@ -2,14 +2,15 @@
 //! millisecond separators, 1–2 digit hours, an optional missing index line, and multi-line cues;
 //! skips malformed or empty blocks rather than failing.
 
-/// One SubRip cue: 1-based index, start/end in seconds, and the display text (tags stripped,
-/// lines joined with a space).
+/// One SubRip cue: 1-based index, start/end in seconds, and the text without tags: joined with
+/// spaces for a search, and in the lines of the file for the screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SrtCue {
     pub index: i32,
     pub start_seconds: f64,
     pub end_seconds: f64,
     pub text: String,
+    pub lines: String,
 }
 
 impl SrtCue {
@@ -49,8 +50,14 @@ pub fn parse(text: Option<&str>) -> Vec<SrtCue> {
             continue;
         };
 
-        let joined = lines[time_line_idx + 1..].join(" ");
-        let text = normalize_spaces(&strip_markup(&joined));
+        // A tag may span two lines.
+        let shown = strip_markup(&lines[time_line_idx + 1..].join("\n"));
+        let shown: Vec<_> = shown
+            .lines()
+            .map(normalize_spaces)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let text = shown.join(" ");
         if text.is_empty() {
             continue;
         }
@@ -67,6 +74,7 @@ pub fn parse(text: Option<&str>) -> Vec<SrtCue> {
             start_seconds,
             end_seconds,
             text,
+            lines: shown.join("\n"),
         });
     }
     cues
@@ -257,6 +265,7 @@ mod tests {
         assert_seconds(cues[1].start_seconds, 5.5);
         assert_seconds(cues[1].end_seconds, 8.25);
         assert_eq!(cues[1].text, "jumps over the lazy dog"); // multi-line joined
+        assert_eq!(cues[1].lines, "jumps over\nthe lazy dog");
     }
 
     #[test]
@@ -266,6 +275,14 @@ mod tests {
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "Hello world");
         assert_seconds(cues[0].start_seconds, 2.0);
+    }
+
+    #[test]
+    fn lines_stay_apart_without_their_tags() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\n<i>- Ты  где?</i>\n<font\ncolor=red>{\\an8}\n- Дома. </font>";
+        let cue = &parse(Some(srt))[0];
+        assert_eq!(cue.lines, "- Ты где?\n- Дома.");
+        assert_eq!(cue.text, "- Ты где? - Дома.");
     }
 
     #[test]
