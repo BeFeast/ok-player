@@ -174,6 +174,13 @@ fn browsing_preserves_playback_across_shelves_and_refresh_replaces_only_one_shel
     assert_eq!(calls.join().unwrap().len(), 15);
 }
 
+/// What is above a title that a search found: nothing but its library.
+fn above() -> (u16, Vec<u8>) {
+    body(
+        &json!([{"Id":Uuid::from_u128(800),"Name":"Cinema","Type":"CollectionFolder"}]).to_string(),
+    )
+}
+
 #[test]
 fn movie_copies_on_home_and_search_keep_scopes_distinct_and_resume_first() {
     let film = |id, key: &str, position: u64| {
@@ -193,6 +200,9 @@ fn movie_copies_on_home_and_search_keep_scopes_distinct_and_resume_first() {
             episode.clone(),
         ]),
         page(vec![film(2, "42", 400), episode, film(3, "42", 0)]),
+        above(),
+        above(),
+        above(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -232,7 +242,7 @@ fn movie_copies_on_home_and_search_keep_scopes_distinct_and_resume_first() {
     assert!(search["items"][1].get("movieKey").is_none());
     let calls = calls.join().unwrap();
     assert!(
-        calls[1..]
+        calls[1..4]
             .iter()
             .all(|call| call.line.contains("ProviderIds"))
     );
@@ -776,6 +786,9 @@ fn lookup_groups_duplicate_movie_copies_and_keeps_all_playback_ids_authorized() 
     let (address, calls) = serve(vec![
         body(LOGIN),
         body(&json!({"Items":[full, partial, distinct]}).to_string()),
+        above(),
+        above(),
+        above(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);

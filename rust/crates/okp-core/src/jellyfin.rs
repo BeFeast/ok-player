@@ -1543,13 +1543,18 @@ fn catalogue(
 > {
     visibility.retry_absent();
     let limit = PAGE_SIZE.to_string();
+    let fields = if query.is_some() {
+        format!("{},ParentId", fields(browse))
+    } else {
+        fields(browse).to_owned()
+    };
     let mut params = vec![
         ("limit", limit.as_str()),
         (
             "enableUserData",
             if viewing.private { "false" } else { "true" },
         ),
-        ("fields", fields(browse)),
+        ("fields", fields.as_str()),
     ];
     let within = within.map(|root| root.simple().to_string());
     if let Some(root) = &within {
@@ -1583,12 +1588,17 @@ fn catalogue(
         }
         let reply = server.get(path, &page_params)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-        visibility.prepare(server, &rows[..rows.len().min(PAGE_SIZE)])?;
-        for row in rows
-            .iter()
-            .take(PAGE_SIZE)
-            .filter(|row| visibility.permits(row))
-        {
+        let listed = &rows[..rows.len().min(PAGE_SIZE)];
+        if query.is_some() {
+            visibility.prepare_found(server, listed)?;
+        } else {
+            visibility.prepare(server, listed)?;
+        }
+        let permitted = |row: &&Value| match query {
+            Some(_) => visibility.permits_found(row),
+            None => visibility.permits(row),
+        };
+        for row in listed.iter().filter(permitted) {
             if items.len() == PAGE_SIZE {
                 break;
             }

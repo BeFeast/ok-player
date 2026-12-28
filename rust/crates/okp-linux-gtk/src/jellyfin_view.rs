@@ -687,6 +687,8 @@ struct Found {
     error: Option<String>,
 }
 
+/// The viewer is still typing until this long after the text changed last.
+const SEARCH_PAUSE: Duration = Duration::from_millis(300);
 const SEARCHING: &str = "Searching…";
 const NO_MATCH: &str = "Nothing here matches the filter.";
 
@@ -702,6 +704,27 @@ impl Model {
         self.artwork_queue.clear();
         self.still_queue.clear();
         self.found = None;
+    }
+
+    /// Another search follows, or none. The client forgets what the last one listed, so the covers
+    /// that it still waits for would never come. They are asked for when something lists them again.
+    fn drop_found(&mut self) -> Option<Found> {
+        let found = self.found.take()?;
+        let listed = self.listed();
+        let gone: HashSet<_> = found
+            .rows
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .filter(|id| !listed.contains(*id) && !self.textures.contains_key(*id))
+            .collect();
+        self.artwork_queue.retain(|id| !gone.contains(id.as_str()));
+        self.still_queue.retain(|id| !gone.contains(id.as_str()));
+        self.requested_art.retain(|id| !gone.contains(id.as_str()));
+        Some(found)
+    }
+
+    fn searches(&self, turn: u64) -> bool {
+        self.found.as_ref().is_some_and(|found| found.turn == turn)
     }
 
     /// The search that belongs to the filter and the page on screen, when there is something to
@@ -1305,6 +1328,18 @@ impl LibrarySurface {
             if let Some(me) = me.upgrade() {
                 me.model.borrow_mut().filter = entry.text().to_string();
                 me.render_grid();
+            }
+        });
+        // Enter looks again after a search that failed.
+        let me = Rc::downgrade(&surface);
+        surface.toolbar.filter.connect_activate(move |_| {
+            if let Some(me) = me.upgrade() {
+                let failed = |found: &Found| found.error.is_some();
+                if me.model.borrow().found.as_ref().is_some_and(failed) {
+                    me.model.borrow_mut().drop_found();
+                    me.status.set_visible(false);
+                    me.render_grid();
+                }
             }
         });
         // In a narrow window the filter is a field only while it is asked for: the
@@ -1974,13 +2009,20 @@ impl LibrarySurface {
     /// Queue one request; it runs on a worker after the ones before it, and `done` sees the
     /// reply on the main thread.
     fn send(&self, request: Value, done: impl FnOnce(&Rc<Self>, Value) + 'static) {
+        self.send_while(request, || true, done);
+    }
+
+    /// The same for a request that goes unsent when it is not `wanted` any more in its turn.
+    fn send_while(
+        &self,
+        request: Value,
+        wanted: impl Fn() -> bool + 'static,
+        done: impl FnOnce(&Rc<Self>, Value) + 'static,
+    ) {
         let Some(me) = self.me() else { return };
         let session = self.client.borrow().clone();
-        self.queue.push(
-            Arc::clone(&session),
-            &request,
-            || true,
-            move |reply| {
+        self.queue
+            .push(Arc::clone(&session), &request, wanted, move |reply| {
                 // Navigation changes the page epoch, but album and artwork requests
                 // belong to the whole account. A retired client cannot publish replies.
                 if !Arc::ptr_eq(&session, &me.client.borrow()) {
@@ -2001,8 +2043,7 @@ impl LibrarySurface {
                     return;
                 }
                 done(&me, reply);
-            },
-        );
+            });
     }
 
     /// Where the core keeps the places of the signed-in account, unless the session is private.
@@ -3043,7 +3084,7 @@ impl LibrarySurface {
             {
                 return;
             }
-            let before = model.found.take().and_then(|found| found.error);
+            let before = model.drop_found().and_then(|found| found.error);
             if before.is_some_and(|error| self.status.text() == error) {
                 self.status.set_visible(false); // it was about the search before
             }
@@ -3062,7 +3103,23 @@ impl LibrarySurface {
             });
             (request, turn)
         };
-        self.send(request, move |me, reply| {
+        let me = self.me.borrow().clone();
+        glib::timeout_add_local_once(SEARCH_PAUSE, move || {
+            if let Some(me) = me.upgrade()
+                && me.model.borrow().searches(turn)
+            {
+                me.send_search(request, turn);
+            }
+        });
+    }
+
+    fn send_search(&self, request: Value, turn: u64) {
+        let me = self.me.borrow().clone();
+        let wanted = move || {
+            me.upgrade()
+                .is_some_and(|me| me.model.borrow().searches(turn))
+        };
+        self.send_while(request, wanted, move |me, reply| {
             {
                 let mut model = me.model.borrow_mut();
                 // The page, the text or what may be listed has changed since.
@@ -3129,12 +3186,15 @@ impl LibrarySurface {
             self.grid.set_column_spacing(GRID_COLUMN_SPACING);
             self.grid.set_row_spacing(18);
         }
+        let search_error = {
+            let model = self.model.borrow();
+            model.found.as_ref().and_then(|found| found.error.clone())
+        };
         let about_filter = {
             let model = self.model.borrow();
             let found = model.found.as_ref();
-            let error = found.and_then(|found| found.error.clone());
-            (!model.filter.trim().is_empty()).then(|| match error {
-                Some(error) => error,
+            (!model.filter.trim().is_empty()).then(|| match &search_error {
+                Some(error) => error.clone(),
                 None if found.is_some_and(|found| found.searching) => SEARCHING.to_owned(),
                 None => NO_MATCH.to_owned(),
             })
@@ -3151,7 +3211,11 @@ impl LibrarySurface {
             });
             self.status.set_visible(true);
         } else if !entries.is_empty() && self.status.text() != "Loading…" {
-            self.status.set_visible(false);
+            // The rows of the page match, and what is deeper inside is not known.
+            if let Some(error) = &search_error {
+                self.status.set_text(error);
+            }
+            self.status.set_visible(search_error.is_some());
         }
         self.forget_waiting_stills();
         let mut wanted = Vec::new();
@@ -5620,6 +5684,35 @@ mod tests {
         );
         let sorted = filtered_entries(&rows(), "blade", &found, LibrarySort::NameDescending);
         assert_eq!(ids(&sorted), ["d", "b"]);
+    }
+
+    #[test]
+    fn a_dropped_search_lets_its_covers_be_asked_for_again() {
+        let entry = |id: &str| found_entry(json!({"id":id,"title":id,"artwork":true}));
+        let ids = || ["found", "both", "page"].map(str::to_owned);
+        let mut model = Model {
+            overview: vec![entry("page")],
+            artwork_queue: ids().into(),
+            still_queue: ["found".to_owned()].into(),
+            requested_art: ids().into(),
+            found: Some(Found {
+                page: "f".to_owned(),
+                query: "ta".to_owned(),
+                turn: 1,
+                rows: vec![entry("found"), entry("both")],
+                searching: false,
+                error: None,
+            }),
+            ..Model::default()
+        };
+        model.shelves.recent = vec![json!({"id":"both"}), json!({"id":"page"})];
+        assert!(model.searches(1) && !model.searches(2));
+        model.drop_found();
+        assert!(!model.searches(1));
+        assert_eq!(model.artwork_queue, ["both", "page"]);
+        assert!(model.still_queue.is_empty());
+        let kept = HashSet::from(["both", "page"].map(str::to_owned));
+        assert_eq!(model.requested_art, kept);
     }
 
     #[test]
