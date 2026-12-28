@@ -88,6 +88,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     lazy var jellyfinLibrary = JellyfinLibrary()
     @MainActor lazy var jellyfinSubtitleFiles = JellyfinSubtitleFiles()
     @MainActor lazy var jellyfinSubtitlePreloader = JellyfinSubtitlePreloader()
+    @MainActor lazy var jellyfinSubtitleListing = JellyfinSubtitleListing()
     @MainActor lazy var jellyfinSubtitleMemory = JellyfinSubtitleMemory()
     /// The commands now sent are the memory's own, not the viewer's.
     var restoringSubtitles = false

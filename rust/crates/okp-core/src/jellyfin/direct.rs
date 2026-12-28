@@ -783,6 +783,7 @@ impl DirectStream {
             &entry.source.version,
             entry.source.item_chapters.then_some(entry.source.length),
             entry.subtitles,
+            entry.initial.chosen,
         );
         Some(Self {
             _initial_subtitle: entry.initial.file,
