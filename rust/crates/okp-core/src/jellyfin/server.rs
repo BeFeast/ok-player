@@ -650,7 +650,7 @@ impl Server {
         let format = super::tv_format::choose(source, tv, safe);
         // Media3 has a menu of its own to build first, so only AVPlayer is offered them.
         let subtitles = if tv.is_avplayer() {
-            Subtitles::of(source, &id, format.clock())
+            Subtitles::of(source, id, format.clock())
         } else {
             Subtitles::default()
         };
