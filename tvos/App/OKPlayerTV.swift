@@ -40,8 +40,10 @@ struct OKPlayerTV: App {
                 }
                 if showingRemote {
                     TVRemoteScreen(model: remote) { showingRemote = false }
-                } else if showingReplayLibrary {
-                    TVReplayLibrary { showingReplayLibrary = false }
+                } else if showingReplayLibrary, let user = session.user {
+                    TVReplayLibrary(account: "\(session.address)|\(user)") {
+                        showingReplayLibrary = false
+                    }
                 } else if session.user != nil {
                     LibraryScreen(session: session)
                 } else {

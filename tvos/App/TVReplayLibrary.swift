@@ -12,15 +12,17 @@ private struct ReplayConnectionSettings: Codable {
         case deviceToken = "device_token"
     }
 
-    private static let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "com.befeast.okplayer.tv.replay-library",
-        kSecAttrAccount as String: "device",
-        kSecAttrSynchronizable as String: false,
-    ]
+    private static func query(for account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.befeast.okplayer.tv.replay-library",
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: false,
+        ]
+    }
 
-    static func load() -> Self? {
-        var query = Self.query
+    static func load(for account: String) -> Self? {
+        var query = Self.query(for: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var value: CFTypeRef?
@@ -29,12 +31,13 @@ private struct ReplayConnectionSettings: Codable {
         return try? JSONDecoder().decode(Self.self, from: data)
     }
 
-    func save() -> Bool {
+    func save(for account: String) -> Bool {
         guard let data = try? JSONEncoder().encode(self) else { return false }
         let change: [String: Any] = [kSecValueData as String: data]
-        let status = SecItemUpdate(Self.query as CFDictionary, change as CFDictionary)
+        let query = Self.query(for: account)
+        let status = SecItemUpdate(query as CFDictionary, change as CFDictionary)
         if status == errSecItemNotFound {
-            let item = Self.query.merging(change) { _, new in new }
+            let item = query.merging(change) { _, new in new }
             return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
         }
         return status == errSecSuccess
@@ -124,6 +127,7 @@ private final class ReplayConnection: @unchecked Sendable {
 
 @MainActor
 struct TVReplayLibrary: View {
+    let account: String
     let close: () -> Void
 
     @State private var connection = ReplayConnection()
@@ -194,7 +198,7 @@ struct TVReplayLibrary: View {
             }
         }
         .task {
-            if let settings = ReplayConnectionSettings.load(), await connection.configure(settings) {
+            if let settings = ReplayConnectionSettings.load(for: account), await connection.configure(settings) {
                 address = settings.address
                 await refresh()
             } else {
@@ -231,7 +235,7 @@ struct TVReplayLibrary: View {
     private func connect() async {
         let settings = ReplayConnectionSettings(address: address.trimmingCharacters(in: .whitespacesAndNewlines),
                                                 deviceToken: token)
-        guard await connection.configure(settings), await refresh(), settings.save() else {
+        guard await connection.configure(settings), await refresh(), settings.save(for: account) else {
             problem = "Could not connect. Check the address and device token."
             return
         }
