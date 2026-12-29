@@ -818,6 +818,13 @@ mod tests {
         let next = film(&[("eng", "Commentary by the cast"), ("eng", ""), ("", "")]);
         assert_eq!(then_in(&one, Some(2), &next), Some(Some(1)));
         assert_eq!(then_in(&one, Some(2), &film(&[("eng", "")])), None);
+        // Neither takes the place of the other.
+        let dubbed = film(&[("eng", "Original"), ("rus", "Дубляж")]);
+        for title in ["Аудиокомментарий", "Аудиодескрипция"] {
+            let told = film(&[("eng", "Original"), ("rus", title)]);
+            assert_eq!(then_in(&dubbed, Some(2), &told), None, "{title}");
+            assert_eq!(then_in(&told, Some(2), &dubbed), None, "{title}");
+        }
         // Nothing tells which one it is, unless all the tracks are the same.
         assert_eq!(then_in(&one, Some(3), &next), None);
         assert_eq!(then_in(&one, Some(3), &one), Some(Some(3)));

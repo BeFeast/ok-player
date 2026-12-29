@@ -23,21 +23,33 @@ pub fn kind_of(visual_impaired: bool, title: Option<&str>) -> SoundKind {
         let mut pairs = words.windows(2);
         pairs.any(|pair| pair[0].starts_with(first) && pair[1].starts_with(second))
     };
+    // The Russian word for a description can be made with that for a commentary.
+    let russian_description = begins(&["тифло"]);
+    let commentary = [
+        "comment",
+        "coment",
+        "komment",
+        "koment",
+        "коммент",
+        "комент",
+    ];
+    // Many languages write "audio commentary" as one word.
+    let of_audio = |word: &&str| {
+        let mut audio = ["audio", "аудио", "аудіо"].iter();
+        let rest = audio.find_map(|audio| word.strip_prefix(audio));
+        rest.is_some_and(|rest| commentary.iter().any(|with| rest.starts_with(with)))
+    };
     SoundKind {
-        commentary: begins(&[
-            "comment",
-            "kommentar",
-            "audiokommentar",
-            "audiocomment",
-            "comentari",
-            "comentár",
-            "коммент",
-            "коментар",
-        ]),
+        commentary: !russian_description && (begins(&commentary) || words.iter().any(of_audio)),
         description: visual_impaired
+            || russian_description
             || words.contains(&"ad")
-            || begins(&["audiodes", "descripti", "described", "hörfilm", "тифло"])
+            || begins(&["audiodes", "descripti", "described", "hörfilm"])
+            || begins(&["аудиодескр", "аудиоопис", "аудіодескр", "аудіоопис"])
             || pair("audio", "descri")
+            || pair("audio", "deskr")
+            || pair("аудио", "дескр")
+            || pair("аудио", "опис")
             || pair("visual", "impaired"),
     }
 }
@@ -57,14 +69,28 @@ mod tests {
             ("Commentaires du réalisateur", true, false),
             ("Audiokommentar", true, false),
             ("Комментарий режиссёра", true, false),
+            ("Аудиокомментарий", true, false),
+            ("Аудиокомментарии создателей", true, false),
+            ("Русский (с комментариями)", true, false),
+            ("Аудіокоментар", true, false),
+            ("Komentarz reżysera", true, false),
+            ("Komentář režiséra", true, false),
             ("English AD", false, true),
             ("Audio Description", false, true),
             ("English [Descriptive]", false, true),
             ("Audiodescripción", false, true),
+            ("Audio deskrypcja", false, true),
             ("Тифлокомментарий", false, true),
+            ("Тифло-комментарий", false, true),
+            ("Аудиодескрипция", false, true),
+            ("Аудио дескрипция", false, true),
+            ("Аудиоописание", false, true),
+            ("Аудио описание", false, true),
+            ("Аудіоопис", false, true),
             ("For the visually impaired", false, true),
             ("Adventure", false, false),
             ("Recommended", false, false),
+            ("Аудио 5.1", false, false),
         ] {
             let kind = SoundKind {
                 commentary,
