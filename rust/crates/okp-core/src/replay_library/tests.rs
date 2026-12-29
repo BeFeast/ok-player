@@ -132,11 +132,11 @@ fn interrupted_transfer_can_be_replayed_with_the_same_id_and_checksum() {
             .upload(&id(), "video/mp4", 7, &hash, &body[..])
             .unwrap();
         assert_eq!(record.position_ms, 70321);
-        let (url, _) = client.playback(&record).unwrap();
+        let url = client.playback_url(&record).unwrap();
         assert!(url.ends_with("/v1/videos/abcdefghijk/file"));
         let mut malicious = record;
         malicious.file_url = Some("//another.example/file".to_owned());
-        assert!(client.playback(&malicious).is_none());
+        assert!(client.playback_url(&malicious).is_none());
     }
     worker.join().unwrap();
 }

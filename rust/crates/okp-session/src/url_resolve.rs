@@ -98,6 +98,12 @@ pub struct ResolveCompletion {
     pub(crate) probed_tracks: Option<okp_core::youtube_stream::ProbedVodTracks>,
 }
 
+impl ResolveCompletion {
+    pub fn is_authenticated(&self) -> bool {
+        self.signed_in
+    }
+}
+
 struct ActiveResolution {
     generation: u64,
     executable: PathBuf,

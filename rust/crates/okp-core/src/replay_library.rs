@@ -198,16 +198,6 @@ pub enum Error {
     File,
 }
 
-impl Error {
-    /// An interrupted upload can be retried after asking the service for its current status.
-    pub fn retryable(self) -> bool {
-        matches!(
-            self,
-            Self::Unavailable | Self::Status(409 | 429 | 500..=599)
-        )
-    }
-}
-
 #[derive(Clone)]
 pub struct Client {
     base: String,
@@ -361,16 +351,13 @@ impl Client {
 
     /// Project only playable records and only the expected same-origin file route.
     /// Keep the authorization out of the URL and out of persistent playback history.
-    pub fn playback(&self, video: &Video) -> Option<(String, HeaderValue)> {
+    fn playback_url(&self, video: &Video) -> Option<String> {
         self.check_allowed().ok()?;
         let expected = video.id.file_path();
         if !video.state.playable() || video.file_url.as_deref() != Some(expected.as_str()) {
             return None;
         }
-        Some((
-            format!("{}{expected}", self.base),
-            self.authorization.clone(),
-        ))
+        Some(format!("{}{expected}", self.base))
     }
 
     pub fn upload_cached(

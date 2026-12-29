@@ -21,7 +21,7 @@ struct Route {
 
 impl PlaybackStream {
     pub fn open(client: &Client, video: &Video) -> Result<Self, Error> {
-        let (remote, _) = client.playback(video).ok_or(Error::Unavailable)?;
+        let remote = client.playback_url(video).ok_or(Error::Unavailable)?;
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| Error::Unavailable)?;
         socket
             .set_nonblocking(true)

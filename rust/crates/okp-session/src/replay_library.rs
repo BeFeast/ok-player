@@ -29,7 +29,15 @@ pub struct ReplayLibrary {
     pending: VecDeque<Watching>,
     private_generation: Option<u64>,
     action: Option<(VideoId, Action)>,
-    resolved: Option<(u64, VideoId, Metadata, Option<u64>, Option<String>)>,
+    resolved: Option<ResolvedMetadata>,
+}
+
+struct ResolvedMetadata {
+    generation: u64,
+    id: VideoId,
+    metadata: Metadata,
+    height: Option<u64>,
+    format: Option<String>,
 }
 
 #[derive(Clone)]
@@ -168,13 +176,13 @@ impl ReplayLibrary {
             && stream.is_youtube_vod()
             && let Some(id) = VideoId::from_url(&stream.original_url)
         {
-            self.resolved = Some((
+            self.resolved = Some(ResolvedMetadata {
                 generation,
                 id,
-                Metadata::from_stream(stream),
-                stream.video_height,
-                format.map(str::to_owned),
-            ));
+                metadata: Metadata::from_stream(stream),
+                height: stream.video_height,
+                format: format.map(str::to_owned),
+            });
         }
     }
 
@@ -306,13 +314,13 @@ impl ReplayLibrary {
                 height: None,
                 format: None,
             });
-            if let Some((generation, id, metadata, height, format)) = self.resolved.take()
-                && generation == active.generation
-                && id == active.id
+            if let Some(resolved) = self.resolved.take()
+                && resolved.generation == active.generation
+                && resolved.id == active.id
             {
-                active.metadata = metadata;
-                active.height = height;
-                active.format = format;
+                active.metadata = resolved.metadata;
+                active.height = resolved.height;
+                active.format = resolved.format;
             }
             let playing =
                 sample.playing && sample.duration.is_some_and(|d| d.is_finite() && d > 0.0);

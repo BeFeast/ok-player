@@ -679,7 +679,7 @@ pub(crate) fn append_library_actions(
     use okp_session::replay_library::Action;
 
     let (url, saved) = {
-        let mut state = state.borrow_mut();
+        let state = state.borrow();
         if crate::playlist_ops::names_nothing(&state) || !state.settings.replay_cache_enabled() {
             return;
         }

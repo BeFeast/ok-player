@@ -1586,12 +1586,13 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                 Ok(())
             });
             state.resolved_playback = playback;
+            let authenticated = completion.is_authenticated();
             if matches!(result, Some(Ok(())))
                 && let Ok(resolved) = completion.outcome
             {
                 state.current_engine_entry = state.resolved_playback.active_entry();
                 state.resolved_engine_url = target;
-                if !completion.signed_in && !names_nothing(&state) {
+                if !authenticated && !names_nothing(&state) {
                     let generation = state.source_generation;
                     let format = configured_url_load_options(&state.settings, &url)
                         .ytdl_format()
