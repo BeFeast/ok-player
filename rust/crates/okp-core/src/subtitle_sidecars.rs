@@ -171,7 +171,7 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
                 .is_some_and(|(expected, name)| expected.eq_ignore_ascii_case(name));
             let (title, language) = if is_generated {
                 ("Scribe".to_owned(), None)
-            } else if let Some((title, language)) = metadata(tags) {
+            } else if let Some((title, language)) = numbered_metadata(tags) {
                 // Without a language the file's own name says more than any word for it.
                 let own = path.file_name().filter(|_| language.is_none());
                 let title = own.map_or(title, |name| name.to_string_lossy().into_owned());
@@ -183,7 +183,7 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
                 index_stems.insert(candidate_stem.to_owned());
             }
             candidates.push((
-                (is_generated, !tags.is_empty()),
+                (is_generated, false, !tags.is_empty()),
                 candidate_stem.to_owned(),
                 Sidecar {
                     path,
@@ -212,6 +212,15 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
         !has_vobsub_index && belongs_to_movie(candidate)
     });
     audio_tracks.retain(|(_, candidate, _)| belongs_to_movie(candidate));
+    if subtitles && video {
+        let alone = media_stems.iter().all(|other| other == stem);
+        candidates.extend(in_subtitle_folders(
+            directory,
+            stem,
+            alone,
+            belongs_to_movie,
+        ));
+    }
     // Keep the untagged track first for libmpv's default tie-break. Append
     // generated subtitles last so existing sidecars keep their track IDs.
     candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.path.cmp(&b.2.path)));
@@ -226,6 +235,134 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
             .map(|(_, _, sidecar)| sidecar)
             .collect(),
     }
+}
+
+/// Order in the menu, stem and file of one found subtitle.
+type Candidate = ((bool, bool, bool), String, Sidecar);
+
+/// Folders beside a film that hold its subtitles.
+const FOLDERS: [&str; 4] = ["subs", "subtitles", "sub", "subtitle"];
+/// Far more than any film has; a folder is not read further.
+const MAX_ENTRIES: usize = 2000;
+
+/// Subtitles in `Subs` and the like beside the film. A file there belongs to the
+/// film when it bears its name, or lies in a folder of that name (`Subs/Film/2_English.srt`).
+/// A name that only says a language counts when the film is the only one here (`alone`).
+fn in_subtitle_folders(
+    directory: &Path,
+    stem: &str,
+    alone: bool,
+    belongs_to_movie: impl Fn(&str) -> bool,
+) -> Vec<Candidate> {
+    let mut found = Vec::new();
+    for folder in directories(directory) {
+        let name = folder.file_name().unwrap_or_default().to_string_lossy();
+        if !FOLDERS.iter().any(|known| name.eq_ignore_ascii_case(known)) {
+            continue;
+        }
+        let own = directories(&folder).into_iter().find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(stem))
+        });
+        for (folder, all) in [(Some(folder), alone), (own, true)] {
+            let Some(folder) = folder else { continue };
+            let files = subtitle_files(&folder);
+            let has_index = |stem: &str| {
+                files.iter().any(|path| {
+                    extension_is(path, "idx") && path.file_stem().is_some_and(|it| it == stem)
+                })
+            };
+            for path in &files {
+                let Some(file_stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                    continue;
+                };
+                if extension_is(path, "sub") && has_index(file_stem) {
+                    continue;
+                }
+                let tagged = stem_suffix(stem, file_stem)
+                    .filter(|_| belongs_to_movie(file_stem))
+                    .and_then(numbered_metadata);
+                let Some((title, language)) =
+                    tagged.or_else(|| all.then(|| loose_metadata(file_stem)).flatten())
+                else {
+                    continue;
+                };
+                let title = match language {
+                    Some(_) => title,
+                    None => path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into(),
+                };
+                let sidecar = Sidecar {
+                    path: path.clone(),
+                    title,
+                    language,
+                };
+                found.push((
+                    (false, true, language.is_some()),
+                    file_stem.to_owned(),
+                    sidecar,
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// A name without the film in it: `English`, `2_English`, `eng.forced`, `3_Hebrew SDH`.
+fn loose_metadata(stem: &str) -> Option<(String, Option<Language>)> {
+    let name = stem
+        .split_once(['_', '-', '.', ' '])
+        .filter(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(stem, |(_, name)| name);
+    // `Brazilian Portuguese` is one name; `English SDH` is a language and a flag.
+    [
+        name.to_owned(),
+        name.replace([' ', '_', '-', '(', ')', '[', ']'], "."),
+    ]
+    .iter()
+    .map(|name| {
+        name.split('.')
+            .filter(|tag| !tag.is_empty())
+            .collect::<Vec<_>>()
+            .join(".")
+    })
+    .find_map(|tags| numbered_metadata(&tags).filter(|(_, language)| language.is_some()))
+}
+
+fn directories(directory: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<_> = entries(directory)
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()))
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+fn subtitle_files(directory: &Path) -> Vec<PathBuf> {
+    entries(directory)
+        .filter(|entry| {
+            is_subtitle(&entry.path())
+                && entry.file_type().is_ok_and(|kind| {
+                    kind.is_file() || (kind.is_symlink() && entry.path().is_file())
+                })
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn entries(directory: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(MAX_ENTRIES)
 }
 
 fn audio_metadata(tags: &str) -> Option<(String, Option<Language>)> {
@@ -305,6 +442,18 @@ pub fn named(media: Option<&Path>, path: &Path) -> Option<(String, Language)> {
             (title, Some(language)) => Some((title, language)),
             _ => None,
         })
+}
+
+/// Like [`metadata`], for a file that may be a further copy: a second download
+/// is saved as `Film.2.srt`, and a server can send `Film.en.2.srt`.
+fn numbered_metadata(tags: &str) -> Option<(String, Option<Language>)> {
+    if let Some(found) = metadata(tags) {
+        return Some(found);
+    }
+    let (rest, number) = tags.rsplit_once('.').unwrap_or(("", tags));
+    let copy = number.parse::<u8>().is_ok_and(|n| (2..=100).contains(&n));
+    let (title, language) = metadata(rest).filter(|_| copy && !number.starts_with('0'))?;
+    Some((format!("{title} {number}"), language))
 }
 
 fn metadata(tags: &str) -> Option<(String, Option<Language>)> {
@@ -391,6 +540,111 @@ mod tests {
         assert_eq!(dubbed.audio.len(), 1);
         assert_eq!(dubbed.audio[0].path, media.with_extension("he.mp3"));
         assert!(dubbed.subtitles.is_empty());
+    }
+
+    fn library(names: &[&str]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for name in names {
+            let path = root.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        root
+    }
+
+    fn found(root: &tempfile::TempDir, media: &str) -> Vec<String> {
+        discover(&root.path().join(media))
+            .iter()
+            .map(|sidecar| {
+                let path = sidecar.path.strip_prefix(root.path()).unwrap();
+                format!(
+                    "{} = {}",
+                    path.to_string_lossy().replace('\\', "/"),
+                    sidecar.title
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_second_download_is_found_like_the_first() {
+        let root = library(&[
+            "Film.mkv",
+            "Film.srt",
+            "Film.2.srt",
+            "Film.en.srt",
+            "Film.en.3.srt",
+            "Film.0.srt",
+            "Film.02.srt",
+            "Film.1999.srt",
+            "Film.scribe.srt",
+            "Film.scribe.2.srt",
+        ]);
+        assert_eq!(
+            found(&root, "Film.mkv"),
+            [
+                "Film.srt = Film.srt",
+                "Film.2.srt = Film.2.srt",
+                "Film.en.3.srt = English 3",
+                "Film.en.srt = English",
+                "Film.scribe.srt = Scribe",
+            ]
+        );
+        // `Film.2.mkv` is a film of its own, with its own subtitles.
+        let root = library(&["Film.mkv", "Film.2.mkv", "Film.2.srt"]);
+        assert!(found(&root, "Film.mkv").is_empty());
+        assert_eq!(found(&root, "Film.2.mkv"), ["Film.2.srt = Film.2.srt"]);
+    }
+
+    #[test]
+    fn the_only_film_of_a_folder_owns_the_languages_in_subs() {
+        let root = library(&[
+            "Film.mkv",
+            "Film.en.srt",
+            "Subs/2_English.srt",
+            "Subs/3_English SDH.srt",
+            "Subs/heb.srt",
+            "Subs/Film.ru.srt",
+            "Subs/Portuguese.idx",
+            "Subs/Portuguese.sub",
+            "Subs/commentary.srt",
+            "Subs/readme.txt",
+            "Extras/French.srt",
+        ]);
+        assert_eq!(
+            found(&root, "Film.mkv"),
+            [
+                "Film.en.srt = English",
+                "Subs/2_English.srt = English",
+                "Subs/3_English SDH.srt = English (SDH)",
+                "Subs/Film.ru.srt = Russian",
+                "Subs/Portuguese.idx = Portuguese",
+                "Subs/heb.srt = Hebrew",
+            ]
+        );
+    }
+
+    #[test]
+    fn episodes_of_one_folder_do_not_take_each_others_subtitles() {
+        let root = library(&[
+            "Show.S01E01.mkv",
+            "Show.S01E02.mkv",
+            "Subs/Show.S01E01/2_English.srt",
+            "Subs/Show.S01E02/2_English.srt",
+            "subtitles/Show.S01E02.he.srt",
+            "Subs/Russian.srt",
+        ]);
+        assert_eq!(
+            found(&root, "Show.S01E01.mkv"),
+            ["Subs/Show.S01E01/2_English.srt = English"]
+        );
+        assert_eq!(
+            found(&root, "Show.S01E02.mkv"),
+            [
+                "Subs/Show.S01E02/2_English.srt = English",
+                "subtitles/Show.S01E02.he.srt = Hebrew",
+            ]
+        );
     }
 
     #[test]
