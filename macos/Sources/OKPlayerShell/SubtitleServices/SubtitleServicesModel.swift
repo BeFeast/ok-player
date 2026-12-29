@@ -468,7 +468,10 @@ final class SubtitleServicesModel {
             problem = "\(state). Check the job in Scribe."
         } else {
             page = .scribe
-            note = "\(state). Closing this window does not cancel the job."
+            // The player does not remember the job yet, and it may have cost money.
+            note = isYouTube
+                ? "\(state). Keep this video and this window open: the text arrives here. Otherwise find job \(id) in Scribe."
+                : "\(state). Closing this window does not cancel the job."
         }
     }
 

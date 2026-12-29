@@ -202,7 +202,8 @@ private struct SubtitleServicesView: View {
             Button("Cancel", role: .cancel) {}
             Button("Send & Archive", role: .destructive) { Task { await model.generate(plan) } }
         } message: { plan in
-            Text("\(plan.label) · \(plan.start.formatted())–\(plan.end.formatted()) s\n\(plan.origin)\n\nScribe adds this audio to Library and archives it in R2. External transcription providers may process it and charge your account. Closing the player will not delete it or cancel the job.")
+            Text("\(plan.label) · \(plan.start.formatted())–\(plan.end.formatted()) s\n\(plan.origin)\n\nScribe adds this audio to Library and archives it in R2. External transcription providers may process it and charge your account. Closing the player will not delete it or cancel the job."
+                 + (plan.youtube ? " The text arrives here only while this video and window stay open." : ""))
         }
     }
 
