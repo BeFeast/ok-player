@@ -137,6 +137,21 @@ final class TransportIslandTests: XCTestCase {
         }
     }
 
+    func testExactVolumeOwnsTheClickAcrossFieldEditorInstallation() throws {
+        let field = osc.volumeReadout
+        for target in [field, field.unit] as [NSView] {
+            _ = try consumed(.mouseMoved, at: center(osc.volumeSlider))
+            let point = center(target)
+            XCTAssertTrue(hit(point) === target)
+            XCTAssertTrue(try consumed(.leftMouseDown, at: point))
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: (editor.string as NSString).length))
+            XCTAssertTrue(try consumed(.leftMouseUp, at: point))
+            XCTAssertTrue(window.makeFirstResponder(nil))
+            XCTAssertTrue(commands.isEmpty)
+        }
+    }
+
     func testVideoCornersAndControlsKeepTheirOwnClicks() throws {
         let bounds = osc.panel.bounds
         for point in [NSPoint(x: 1, y: 1), NSPoint(x: bounds.maxX - 1, y: bounds.maxY - 1),

@@ -75,17 +75,21 @@ struct JellyfinSidebar: View {
             }
             .accessibilityAddTraits(overview ? .isSelected : [])
             ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if !model.pinned.isEmpty { group("Favorites", model.pinned) }
-                        if !model.others.isEmpty {
-                            group(model.pinned.isEmpty ? "Libraries" : "More libraries", model.others)
+                GeometryReader { viewport in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            if !model.pinned.isEmpty { group("Favorites", model.pinned) }
+                            if !model.others.isEmpty {
+                                group(model.pinned.isEmpty ? "Libraries" : "More libraries", model.others)
+                            }
+                            if model.firstMatch == nil {
+                                Text("No matching libraries").foregroundStyle(PaletteRole.textMuted.swiftUI)
+                                    .padding(.vertical, 16).padding(.horizontal, 9)
+                            }
                         }
-                        if model.firstMatch == nil {
-                            Text("No matching libraries").foregroundStyle(PaletteRole.textMuted.swiftUI)
-                                .padding(.vertical, 16).padding(.horizontal, 9)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: viewport.size.height, alignment: .topLeading)
+                        .background(WindowDragBackground())
+                    }
                 }
                 .onChange(of: active?.id, initial: true) { _, id in
                     if let id { proxy.scrollTo(id) }
