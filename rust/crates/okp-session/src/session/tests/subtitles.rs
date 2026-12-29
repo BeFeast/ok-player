@@ -141,6 +141,8 @@ fn mpv_sub(
         external,
         external_filename: filename.map(str::to_owned),
         default: id == 1,
+        forced: false,
+        hearing_impaired: false,
         title: None,
         lang: Some(lang.to_owned()),
         codec: Some(codec.to_owned()),

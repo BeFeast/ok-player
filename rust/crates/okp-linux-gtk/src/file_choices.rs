@@ -18,6 +18,7 @@ use okp_core::jellyfin::{
     SubtitleRequest,
 };
 use okp_core::media_lanes::MediaLane;
+use okp_core::subtitle_kind::SubtitleKind;
 
 #[derive(Debug, Default)]
 pub(crate) struct ViewerChoices {
@@ -443,6 +444,11 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
             .into_iter()
             .map(|track| OpenTrack {
                 id: track.id,
+                rank: SubtitleKind {
+                    forced: track.forced,
+                    hearing_impaired: track.hearing_impaired,
+                }
+                .rank(),
                 language: track.lang,
                 file: track.external_filename.filter(|_| track.external),
             })

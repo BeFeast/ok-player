@@ -16,6 +16,7 @@
 //! what it gets back.
 
 use super::subtitle_choices::{LockToClear, Pick, SubtitleChoices, now as time};
+use crate::subtitle_kind::SubtitleKind;
 use crate::subtitle_sidecars::Language;
 use serde_json::Value;
 
@@ -64,6 +65,15 @@ pub enum Chosen {
     },
 }
 
+/// The rank of a forced track.
+const FORCED: u8 = 2;
+
+/// Of the tracks of one language the lowest goes first: the kind that the viewer had, and then the
+/// full text, the one for the hard of hearing and the forced one.
+fn order(rank: u8, like: u8) -> u8 {
+    if rank == like { 0 } else { rank + 1 }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed {
     pub index: i32,
@@ -93,11 +103,11 @@ impl Listing {
                 Some(Listed {
                     index: index(track)?,
                     language: text(&track["language"])?,
-                    rank: if track["forced"] == true {
-                        2
-                    } else {
-                        u8::from(track["hearingImpaired"] == true)
-                    },
+                    rank: SubtitleKind {
+                        forced: track["forced"] == true,
+                        hearing_impaired: track["hearingImpaired"] == true,
+                    }
+                    .rank(),
                 })
             };
             tracks.iter().filter_map(listed).collect()
@@ -153,6 +163,8 @@ pub enum Action {
 pub struct OpenTrack {
     pub id: i64,
     pub language: Option<String>,
+    /// As in [`Listed`].
+    pub rank: u8,
     /// Of a track that is not inside the film.
     pub file: Option<String>,
 }
@@ -220,8 +232,9 @@ impl Playing {
     }
 
     /// The best of the server's files in one of these languages. They arrive one by one, so it is
-    /// known before it is there. Without a list it is the best of those that are there.
-    fn best(&self, languages: &[String]) -> Option<i32> {
+    /// known before it is there. Without a list, or when nothing loads them, it is the best of those
+    /// that are there.
+    fn best(&self, languages: &[String], like: u8) -> Option<Listed> {
         let listed = self.listing.as_ref().and_then(|it| it.tracks.clone());
         let tracks = listed.unwrap_or_else(|| {
             let served = self.served.iter().map(|(index, _)| Listed {
@@ -231,17 +244,61 @@ impl Playing {
             });
             served.collect()
         });
-        // A forced one has no dialogue, so it does not replace a track that is on.
-        let last = if self.selected.is_none() { 2 } else { 1 };
         let fits = |track: &&Listed| {
             name_of(Some(&track.language)).is_some_and(|it| languages.contains(&it))
                 && !self.failed.contains(&track.index)
-                && track.rank <= last
+                && (self.loads || self.file_of(track.index).is_some())
+                && self.suits(track.rank, like)
         };
         let fitting = tracks.iter().filter(fits);
         fitting
-            .min_by_key(|track| (track.rank, track.index))
-            .map(|track| track.index)
+            .min_by_key(|track| (order(track.rank, like), track.index))
+            .cloned()
+    }
+
+    /// The best of the film's own tracks in this language, the first of its kind.
+    fn best_inside(&self, language: &str, like: u8) -> Option<&OpenTrack> {
+        let fitting = self.tracks.iter().filter(|track| {
+            track.file.is_none()
+                && self.suits(track.rank, like)
+                && name_of(track.language.as_deref()).as_deref() == Some(language)
+        });
+        fitting.min_by_key(|track| order(track.rank, like))
+    }
+
+    /// A forced one has no dialogue, so it does not replace a track that is on. Who chose a forced
+    /// one gets no other.
+    fn suits(&self, rank: u8, like: u8) -> bool {
+        if like == FORCED {
+            rank == FORCED
+        } else {
+            rank < FORCED || self.selected.is_none()
+        }
+    }
+
+    /// The kind of the track that is on.
+    fn rank(&self) -> u8 {
+        self.rank_of(self.selected)
+    }
+
+    /// The server knows it of its own files.
+    fn rank_of(&self, track: Option<i64>) -> u8 {
+        let Some(track) = self.track(track) else {
+            return 0;
+        };
+        let chosen = self.listing.as_ref().and_then(|it| it.chosen.as_ref());
+        let index = match (track.file.as_deref(), chosen) {
+            (None, _) => None,
+            (Some(file), Some(Chosen::File { path, index, .. })) if path == file => Some(*index),
+            (Some(file), _) => {
+                let mut served = self.served.iter();
+                served.find(|(_, it)| it == file).map(|(index, _)| *index)
+            }
+        };
+        let listed = self.listing.as_ref().and_then(|it| it.tracks.as_ref());
+        let mut listed = listed.into_iter().flatten();
+        let listed = listed.find(|it| Some(it.index) == index);
+        listed.map_or(track.rank, |it| it.rank)
     }
 
     /// What is on, as it is kept. None for a file added by hand, which is not there the next time.
@@ -297,12 +354,20 @@ fn name_of(tag: Option<&str>) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Habit {
     Off,
-    Language { name: String, embedded: bool },
+    Language {
+        name: String,
+        embedded: bool,
+        rank: u8,
+    },
 }
 
 impl Habit {
-    fn language(tag: Option<&str>, embedded: bool) -> Option<Self> {
-        name_of(tag).map(|name| Self::Language { name, embedded })
+    fn language(tag: Option<&str>, embedded: bool, rank: u8) -> Option<Self> {
+        name_of(tag).map(|name| Self::Language {
+            name,
+            embedded,
+            rank,
+        })
     }
 }
 
@@ -314,6 +379,8 @@ struct Wish {
     pick: Option<Pick>,
     /// The language of the episode before, which goes before those of Settings.
     inherited: Option<(String, bool)>,
+    /// The rank of the track that is looked for, or that the viewer had in the episode before.
+    like: u8,
     languages: Vec<String>,
 }
 
@@ -339,6 +406,7 @@ struct Playback {
     habit: Option<Habit>,
     /// What the viewer chose for the film that is open, also in a private session.
     own: Option<Pick>,
+    own_rank: u8,
     /// The film loaded again before the engine had it, so it is still to be kept.
     owed: bool,
 }
@@ -453,15 +521,17 @@ impl SubtitleMemory {
             playback.decided = true;
             playback.wish = Wish::default();
             // It holds for this film at once: that can load again before the engine has answered.
-            playback.own = match &request {
-                Request::Track(id) => now.pick_of(*id),
+            let track = match &request {
+                Request::Track(id) => Some(*id),
                 Request::File(file) => {
                     let mut tracks = now.tracks.iter();
                     let track = tracks.find(|track| track.file.as_deref() == Some(file));
-                    track.and_then(|track| now.pick_of(Some(track.id)))
+                    track.map(|track| Some(track.id))
                 }
                 Request::Delay => None,
             };
+            playback.own = track.and_then(|track| now.pick_of(track));
+            playback.own_rank = track.map_or(0, |track| now.rank_of(track));
             playback.asked = Some(request);
             playback.asked_in_private = false;
         }
@@ -499,6 +569,7 @@ impl SubtitleMemory {
             let delay = delay.filter(|_| now.again && !playback.delay_of_added);
             let waits = playback.owed || playback.asked.is_some() && !playback.asked_in_private;
             let own = playback.own.filter(|_| now.again);
+            let own_rank = playback.own_rank;
             let habit = playback.habit.filter(|_| now.again);
             self.playback = Some(Playback {
                 cleared: playback.cleared && now.again,
@@ -506,6 +577,7 @@ impl SubtitleMemory {
                 asked_delay: delay,
                 owed: waits && own.is_some(),
                 own,
+                own_rank,
                 habit,
                 ..Playback::default()
             });
@@ -565,25 +637,27 @@ impl SubtitleMemory {
         };
         let saved = || {
             let choice = self.choices.choice(now.film.key()?)?;
-            choice.pick
+            Some((choice.pick?, choice.rank))
         };
-        let known = playback.own.clone().or_else(saved);
+        let own = playback.own.clone().map(|pick| (pick, playback.own_rank));
+        let known = own.or_else(saved);
         let preferred = now.preferred.as_deref().unwrap_or_default().split(',');
         let languages = preferred.filter_map(|it| name_of(Some(it))).collect();
         playback.wish = Wish {
             languages,
             ..Wish::default()
         };
-        if let Some(pick) = known {
+        if let Some((pick, rank)) = known {
             playback.habit = match &pick {
                 Pick::Off => Some(Habit::Off),
-                Pick::Sidecar { language, .. } => Habit::language(Some(language), false),
-                Pick::Embedded { language, .. } => Habit::language(language.as_deref(), true),
+                Pick::Sidecar { language, .. } => Habit::language(Some(language), false, rank),
+                Pick::Embedded { language, .. } => Habit::language(language.as_deref(), true, rank),
             };
             if now.film == Film::Nobody {
                 playback.habit = None;
             }
             playback.wish.pick = Some(pick);
+            playback.wish.like = rank;
             return;
         }
         if now.carried {
@@ -592,8 +666,13 @@ impl SubtitleMemory {
         }
         match playback.habit.clone() {
             Some(Habit::Off) => playback.wish.pick = Some(Pick::Off),
-            Some(Habit::Language { name, embedded }) => {
+            Some(Habit::Language {
+                name,
+                embedded,
+                rank,
+            }) => {
                 playback.wish.inherited = Some((name, embedded));
+                playback.wish.like = rank;
             }
             None => {}
         }
@@ -680,9 +759,12 @@ impl SubtitleMemory {
             playback.owed = false;
             let pick = now.pick();
             playback.own.clone_from(&pick);
+            playback.own_rank = now.rank();
             playback.habit = match now.track(now.selected) {
                 None => Some(Habit::Off),
-                Some(track) => Habit::language(track.language.as_deref(), track.file.is_none()),
+                Some(track) => {
+                    Habit::language(track.language.as_deref(), track.file.is_none(), now.rank())
+                }
             };
             if playback.asked_in_private && !playback.cleared {
                 playback.habit = None;
@@ -690,7 +772,7 @@ impl SubtitleMemory {
             if let (Some(film), Some(pick)) = (film, pick)
                 && !playback.asked_in_private
             {
-                self.choices.keep_pick(film, pick);
+                self.choices.keep_pick(film, pick, playback.own_rank);
             }
         }
         if playback.owed
@@ -700,7 +782,7 @@ impl SubtitleMemory {
             && now.pick().as_ref() == Some(&own)
         {
             playback.owed = false;
-            self.choices.keep_pick(film, own);
+            self.choices.keep_pick(film, own, playback.own_rank);
         }
         if let Some((delay, at)) = playback.asked_delay
             && (now.delay - delay).abs() < 0.0005
@@ -762,27 +844,45 @@ impl Wish {
             .track(now.selected)
             .map(|track| name_of(track.language.as_deref()));
         if let Some((name, first)) = self.inherited.clone() {
+            let like = self.like;
+            let served = now.best(std::slice::from_ref(&name), like);
+            let embedded = now.best_inside(&name, like);
             if own.as_ref().is_some_and(|own| own.as_ref() == Some(&name)) {
-                *self = Self::default();
-                return;
+                // The engine can have begun with one of another kind.
+                let on = order(now.rank(), like);
+                let ranks = [
+                    served.as_ref().map(|it| it.rank),
+                    embedded.map(|it| it.rank),
+                ];
+                if ranks.into_iter().flatten().all(|it| order(it, like) >= on) {
+                    if like == FORCED && now.rank() != FORCED {
+                        actions.push(Action::Select(None));
+                    }
+                    *self = Self::default();
+                    return;
+                }
             }
-            let served = now.best(std::slice::from_ref(&name));
-            let embedded = now.tracks.iter().find(|track| {
-                track.file.is_none() && name_of(track.language.as_deref()).as_ref() == Some(&name)
-            });
             if let Some(track) = embedded
-                && (first || served.is_none())
+                && served.as_ref().is_none_or(|served| {
+                    let (inside, served) = (order(track.rank, like), order(served.rank, like));
+                    inside < served || first && inside == served
+                })
             {
                 self.select(track.id, now, actions);
                 return;
             }
-            if let Some(index) = served {
-                if let Some(file) = now.file_of(index) {
+            if let Some(served) = served {
+                if let Some(file) = now.file_of(served.index) {
                     self.select_file(file, now, actions);
                 }
                 return;
             }
             self.inherited = None; // this episode does not have it
+            if like == FORCED {
+                // The full text of Settings is not what the viewer reads.
+                *self = Self::default();
+                return;
+            }
         }
         if self.languages.is_empty() {
             return;
@@ -792,8 +892,8 @@ impl Wish {
             self.languages.clear();
             return;
         }
-        if let Some(index) = now.best(&self.languages)
-            && let Some(file) = now.file_of(index)
+        if let Some(best) = now.best(&self.languages, 0)
+            && let Some(file) = now.file_of(best.index)
         {
             self.select_file(file, now, actions);
         }

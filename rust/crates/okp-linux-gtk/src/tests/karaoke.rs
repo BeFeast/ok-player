@@ -303,6 +303,8 @@ fn audio_track(id: i64, external: bool, title: Option<&str>, selected: bool) -> 
         lang: None,
         codec: Some("mp3".to_owned()),
         default: !external,
+        forced: false,
+        hearing_impaired: false,
         external,
         external_filename: None,
         audio_channels: None,

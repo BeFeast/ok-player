@@ -1039,6 +1039,10 @@ pub struct Track {
     pub selected: bool,
     pub external: bool,
     pub default: bool,
+    /// Only what is foreign in the film: by its flag, or by its title.
+    pub forced: bool,
+    /// By its flag, or by its title.
+    pub hearing_impaired: bool,
     pub title: Option<String>,
     pub lang: Option<String>,
 }
@@ -1265,6 +1269,8 @@ impl From<&core::TrackInfo> for Track {
             selected: track.selected,
             external: track.external,
             default: track.default,
+            forced: track.forced,
+            hearing_impaired: track.hearing_impaired,
             title: track.title.clone(),
             lang: track.lang.clone(),
         }

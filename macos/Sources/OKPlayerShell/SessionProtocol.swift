@@ -463,6 +463,12 @@ struct Track: Codable, Equatable {
     var `default`: Bool
     var title: String?
     var lang: String?
+    /// Only what is foreign in the film.
+    var forced = false
+    var hearingImpaired = false
+
+    /// Of the tracks of one language the lowest goes first, as with `JellyfinSubtitleTrack`.
+    var rank: Int { forced ? 2 : hearingImpaired ? 1 : 0 }
 }
 
 struct Chapter: Codable, Equatable {

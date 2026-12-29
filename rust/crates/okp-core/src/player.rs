@@ -74,6 +74,10 @@ pub struct EngineTrack {
     pub external: bool,
     pub external_filename: Option<String>,
     pub default: bool,
+    /// Only what is foreign in the film: by its flag, or by its title.
+    pub forced: bool,
+    /// By its flag, or by its title.
+    pub hearing_impaired: bool,
     pub title: Option<String>,
     pub lang: Option<String>,
     pub codec: Option<String>,
@@ -199,6 +203,10 @@ pub struct TrackInfo {
     pub selected: bool,
     pub external: bool,
     pub default: bool,
+    /// Only what is foreign in the film: by its flag, or by its title.
+    pub forced: bool,
+    /// By its flag, or by its title.
+    pub hearing_impaired: bool,
     pub title: Option<String>,
     pub lang: Option<String>,
 }
@@ -1064,6 +1072,8 @@ mod tests {
             selected: true,
             external: false,
             default: true,
+            forced: false,
+            hearing_impaired: false,
             title: Some("English".to_owned()),
             lang: Some("eng".to_owned()),
         }]));

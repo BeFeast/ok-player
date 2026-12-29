@@ -48,6 +48,9 @@ struct Track {
     /// another one for each episode.
     title: Option<String>,
     external: bool,
+    /// With no titles it is all that tells the full text from the forced one.
+    forced: bool,
+    hearing_impaired: bool,
 }
 
 fn same_text(text: Option<&str>) -> Option<String> {
@@ -64,10 +67,22 @@ fn layout(tracks: &[TrackInfo]) -> Vec<Track> {
             lang: same_text(track.lang.as_deref()),
             title: same_text(track.title.as_deref()).filter(|_| !track.external),
             external: track.external,
+            forced: track.forced,
+            hearing_impaired: track.hearing_impaired,
         })
         .collect();
     layout.sort_by_key(|track| (track.kind == TrackKind::Subtitle, track.id));
     layout
+}
+
+/// Whether the sound of one is that of the other: the kinds of the subtitles do not matter to it.
+fn same_sound(one: &[Track], other: &[Track]) -> bool {
+    let plain = |track: &Track| Track {
+        forced: false,
+        hearing_impaired: false,
+        ..track.clone()
+    };
+    one.iter().map(plain).eq(other.iter().map(plain))
 }
 
 impl From<PickedTracks> for Preferences {
@@ -208,11 +223,22 @@ impl HandPickedTracks {
             }
             None if open.is_empty() => PickedTracks::default(),
             None if open == self.picked_in => self.picks,
-            None if open.iter().any(|track| track.kind == TrackKind::Subtitle) => self.picks.off(),
+            None if open.iter().any(|track| track.kind == TrackKind::Subtitle) => {
+                self.picks_in_another(&open)
+            }
             None => PickedTracks::default(),
         };
         self.open = Some(open);
         gets
+    }
+
+    /// What stays of the picks in a file with other tracks.
+    fn picks_in_another(&self, open: &[Track]) -> PickedTracks {
+        let audio = self.picks.audio;
+        PickedTracks {
+            audio: audio.filter(|_| same_sound(open, &self.picked_in)),
+            ..self.picks.off()
+        }
     }
 
     /// The viewer turned the subtitles off, and that holds for the open file: also when it had none
@@ -261,8 +287,8 @@ impl HandPickedTracks {
         };
         let pick = pick(open);
         if *open != self.picked_in {
+            self.picks = self.picks_in_another(open);
             self.picked_in.clone_from(open);
-            self.picks = self.picks.off();
             self.private &= self.picks != PickedTracks::default();
         }
         match slot {
@@ -299,6 +325,8 @@ mod tests {
             selected: id == 1,
             external: false,
             default: id == 1,
+            forced: false,
+            hearing_impaired: false,
             title: Some(title.to_owned()),
             lang: Some(lang.to_owned()),
         }
@@ -556,5 +584,56 @@ mod tests {
         assert_eq!(picked.loaded(&episode(3), None), PickedTracks::default());
         picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(4), None), all);
+    }
+
+    /// #1769: with no titles the numbers alone would turn the full text into the forced one.
+    #[test]
+    fn tracks_in_another_order_of_their_kinds_are_not_the_same_ones() {
+        let subtitles = |forced: i64| {
+            let track = |id| TrackInfo {
+                title: None,
+                forced: id == forced,
+                ..track(TrackKind::Subtitle, id, "ru", "")
+            };
+            vec![track(1), track(2)]
+        };
+        let mut picked = HandPickedTracks::default();
+        picked.opening(Opens::NewQueue, false);
+        let _ = picked.loaded(&subtitles(1), None);
+        picked.picked(TrackSlot::Subtitle, Some(2), false);
+        picked.opening(Opens::InQueue, false);
+        assert_eq!(
+            picked.loaded(&subtitles(2), None),
+            PickedTracks::default(),
+            "the second one is the forced one here"
+        );
+        picked.opening(Opens::InQueue, false);
+        let same = PickedTracks::only(TrackSlot::Subtitle, Some(2));
+        assert_eq!(picked.loaded(&subtitles(1), None), same);
+    }
+
+    #[test]
+    fn a_kind_of_subtitles_says_nothing_of_the_sound() {
+        let film = |forced| {
+            let mut tracks = episode(1);
+            tracks[2].forced = forced;
+            tracks
+        };
+        let mut picked = HandPickedTracks::default();
+        picked.opening(Opens::NewQueue, false);
+        let _ = picked.loaded(&film(false), None);
+        picked.picked(TrackSlot::Audio, Some(2), false);
+        picked.picked(TrackSlot::Subtitle, Some(1), false);
+        picked.opening(Opens::InQueue, false);
+        let sound = PickedTracks::only(TrackSlot::Audio, Some(2));
+        assert_eq!(picked.loaded(&film(true), None), sound);
+        // Nor does it when the viewer picks subtitles in there.
+        picked.picked(TrackSlot::Subtitle, None, false);
+        picked.opening(Opens::InQueue, false);
+        let both = PickedTracks {
+            subtitle: Some(None),
+            ..sound
+        };
+        assert_eq!(picked.loaded(&film(true), None), both);
     }
 }
