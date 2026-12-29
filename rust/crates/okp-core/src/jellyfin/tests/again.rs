@@ -67,7 +67,8 @@ impl Host {
                     } else if path.starts_with("/Videos/") {
                         let range = request.range.strip_prefix("bytes=").unwrap();
                         let (from, to) = range.split_once('-').unwrap();
-                        let (from, to): (usize, usize) = (from.parse().unwrap(), to.parse().unwrap());
+                        let (from, to): (usize, usize) =
+                            (from.parse().unwrap(), to.parse().unwrap());
                         headers =
                             format!("Content-Range: bytes {from}-{to}/{FILM}\r\nETag: \"one\"\r\n");
                         status = 206;
