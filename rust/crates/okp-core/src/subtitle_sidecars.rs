@@ -225,7 +225,7 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
         !has_vobsub_index && belongs_to_movie(candidate)
     });
     audio_tracks.retain(|(_, candidate, _)| belongs_to_movie(candidate));
-    if subtitles && video {
+    if subtitles && !media_formats::is_audio(media_path) {
         let alone = media_stems.iter().all(|other| other == stem);
         candidates.extend(in_subtitle_folders(
             directory,
