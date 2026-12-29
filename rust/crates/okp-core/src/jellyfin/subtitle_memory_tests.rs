@@ -791,6 +791,22 @@ fn a_choice_right_before_the_film_loads_again_is_kept_too() {
         player.arrive(HEBREW);
         assert_eq!((player.on(), player.kept("film")), (choice, kept));
     }
+    // With its own kind, and not that of the track before.
+    player.server.clear();
+    let film = ["eng", "rus", "rus!"];
+    player.open(&film);
+    for (choice, rank) in [(2, 0), (3, 2), (2, 0)] {
+        player.at_once = false;
+        player.choose(Some(choice));
+        player.at_once = true;
+        player.now.opening += 1;
+        player.now.again = true;
+        let listing = Some(player.listing());
+        player.load(&film, listing);
+        assert_eq!(player.on(), Some(choice));
+        let kept = player.memory.choices.choice("film").unwrap();
+        assert_eq!((kept.pick, kept.rank), (embedded(choice, "rus"), rank));
+    }
 }
 
 /// The next film, the end of the player and a private session do not wait for a poll.
@@ -1321,6 +1337,20 @@ fn a_full_track_of_the_server_goes_before_a_forced_one_inside_the_film() {
     player.next("three", &["rus!", "eng"]);
     player.fail(&[RUSSIAN.0]);
     assert_eq!(player.on(), Some(1));
+}
+
+/// The automatic loading of external subtitles is off, and the server still names its files.
+#[test]
+fn nothing_waits_for_a_file_that_nothing_loads() {
+    let mut player = viewer_of(&["eng", "rus"], 2);
+    player.now.loads = false;
+    player.server = vec![listed(RUSSIAN, 0), listed((9, "rus"), 2)];
+    player.next("two", &["eng", "rus~"]);
+    assert_eq!(player.on(), Some(2));
+    player.open(&["eng", "rus!"]);
+    player.choose(Some(2));
+    player.next("three", &["rus"]);
+    assert_eq!(player.on(), None, "there is no forced one");
 }
 
 #[test]

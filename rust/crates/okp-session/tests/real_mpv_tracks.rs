@@ -651,15 +651,15 @@ fn a_film_says_which_of_its_subtitles_are_forced() {
     let mut ffmpeg = std::process::Command::new("ffmpeg");
     ffmpeg.args(["-v", "error", "-y", "-i"]).arg(&tone);
     ffmpeg.arg("-i").arg(&cues).args(["-map", "0:a"]);
-    // Flagged; full; told by the title only; for the hard of hearing.
-    for (at, title) in ["Russian", "Full", "Signs & Songs", "SDH"]
+    // Flagged; full; told by the title only; for the hard of hearing; flagged, and yet full.
+    for (at, title) in ["Russian", "Full", "Signs & Songs", "SDH", "Полные"]
         .iter()
         .enumerate()
     {
         ffmpeg.args(["-map", "1:s"]);
         ffmpeg.args([format!("-metadata:s:s:{at}"), format!("title={title}")]);
         ffmpeg.args([format!("-metadata:s:s:{at}"), "language=rus".to_owned()]);
-        let flag = if at == 0 { "forced" } else { "0" };
+        let flag = if [0, 4].contains(&at) { "forced" } else { "0" };
         ffmpeg.args([format!("-disposition:s:{at}"), flag.to_owned()]);
     }
     let made = ffmpeg.args(["-c:s", "srt"]).arg(&film).output();
@@ -667,7 +667,7 @@ fn a_film_says_which_of_its_subtitles_are_forced() {
     assert!(made.status.success(), "{made:?}");
     let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
     open(&session, &film);
-    assert!(wait_for(|| subtitle_count(&session) == 4));
+    assert!(wait_for(|| subtitle_count(&session) == 5));
     let snapshot = session.snapshot();
     let tracks = snapshot.tracks.iter();
     let subtitles = tracks.filter(|track| track.kind == TrackKind::Subtitle);
@@ -675,7 +675,7 @@ fn a_film_says_which_of_its_subtitles_are_forced() {
         .map(|track| (track.forced, track.hearing_impaired))
         .collect();
     let (forced, full, deaf) = ((true, false), (false, false), (false, true));
-    assert_eq!(kinds, [forced, full, forced, deaf]);
+    assert_eq!(kinds, [forced, full, forced, deaf, full]);
     drop(session);
     root.close().expect("fixture directory is removed");
 }

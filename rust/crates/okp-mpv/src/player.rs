@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use std::os::unix::ffi::OsStrExt;
 
 use libc::{c_char, c_int, c_void};
-use okp_core::subtitle_kind;
+use okp_core::subtitle_kind::{self, SubtitleKind};
 use thiserror::Error;
 
 use crate::ffi;
@@ -656,8 +656,13 @@ impl RawReader {
             };
             let external = flag("external")?;
             // The title of a file of its own is the name of that file.
-            let told = title.as_deref().filter(|_| !external);
-            let told = told.map(subtitle_kind::told_by_title).unwrap_or_default();
+            let told = title.as_deref();
+            let told = told.filter(|_| !external && kind == TrackKind::Subtitle);
+            let flags = SubtitleKind {
+                forced: flag("forced")?,
+                hearing_impaired: flag("hearing-impaired")?,
+            };
+            let marks = subtitle_kind::kind_of(flags, told);
             tracks.push(Track {
                 id: self.get_i64(&format!("{prefix}/id"))?.unwrap_or(0),
                 kind,
@@ -669,9 +674,8 @@ impl RawReader {
                 default: self
                     .get_flag(&format!("{prefix}/default"))?
                     .unwrap_or(false),
-                forced: flag("forced")? || kind == TrackKind::Subtitle && told.forced,
-                hearing_impaired: flag("hearing-impaired")?
-                    || kind == TrackKind::Subtitle && told.hearing_impaired,
+                forced: marks.forced,
+                hearing_impaired: marks.hearing_impaired,
                 title,
                 lang,
                 codec: self.get_string(&format!("{prefix}/codec"))?,

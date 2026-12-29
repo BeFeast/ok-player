@@ -246,10 +246,13 @@ final class JellyfinSubtitleMemory {
     }
 
     /// The best of the server's tracks in one of these languages. They arrive one by one, so it is
-    /// known before it is there. Without a list it is the best of those that are there.
+    /// known before it is there. Without a list, or when nothing loads them, it is the best of those
+    /// that are there.
     private static func best(_ languages: [String], like: Int, in now: Playing) -> JellyfinSubtitleTrack? {
         let tracks = now.listing?.tracks ?? now.sidecars.map { JellyfinSubtitleTrack(index: $0.index, language: $0.language) }
-        return tracks.filter { language($0.language).map(languages.contains) == true && !now.failed.contains($0.index) && suits($0.rank, like: like, now) }
+        let there = Set(now.sidecars.map(\.index))
+        return tracks.filter { language($0.language).map(languages.contains) == true && !now.failed.contains($0.index) }
+            .filter { (now.loads || there.contains($0.index)) && suits($0.rank, like: like, now) }
             .min { (order($0.rank, like: like), $0.index) < (order($1.rank, like: like), $1.index) }
     }
 

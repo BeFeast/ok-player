@@ -232,7 +232,8 @@ impl Playing {
     }
 
     /// The best of the server's files in one of these languages. They arrive one by one, so it is
-    /// known before it is there. Without a list it is the best of those that are there.
+    /// known before it is there. Without a list, or when nothing loads them, it is the best of those
+    /// that are there.
     fn best(&self, languages: &[String], like: u8) -> Option<Listed> {
         let listed = self.listing.as_ref().and_then(|it| it.tracks.clone());
         let tracks = listed.unwrap_or_else(|| {
@@ -246,6 +247,7 @@ impl Playing {
         let fits = |track: &&Listed| {
             name_of(Some(&track.language)).is_some_and(|it| languages.contains(&it))
                 && !self.failed.contains(&track.index)
+                && (self.loads || self.file_of(track.index).is_some())
                 && self.suits(track.rank, like)
         };
         let fitting = tracks.iter().filter(fits);
@@ -274,9 +276,14 @@ impl Playing {
         }
     }
 
-    /// The kind of the track that is on. The server knows it of its own files.
+    /// The kind of the track that is on.
     fn rank(&self) -> u8 {
-        let Some(track) = self.track(self.selected) else {
+        self.rank_of(self.selected)
+    }
+
+    /// The server knows it of its own files.
+    fn rank_of(&self, track: Option<i64>) -> u8 {
+        let Some(track) = self.track(track) else {
             return 0;
         };
         let chosen = self.listing.as_ref().and_then(|it| it.chosen.as_ref());
@@ -514,15 +521,17 @@ impl SubtitleMemory {
             playback.decided = true;
             playback.wish = Wish::default();
             // It holds for this film at once: that can load again before the engine has answered.
-            playback.own = match &request {
-                Request::Track(id) => now.pick_of(*id),
+            let track = match &request {
+                Request::Track(id) => Some(*id),
                 Request::File(file) => {
                     let mut tracks = now.tracks.iter();
                     let track = tracks.find(|track| track.file.as_deref() == Some(file));
-                    track.and_then(|track| now.pick_of(Some(track.id)))
+                    track.map(|track| Some(track.id))
                 }
                 Request::Delay => None,
             };
+            playback.own = track.and_then(|track| now.pick_of(track));
+            playback.own_rank = track.map_or(0, |track| now.rank_of(track));
             playback.asked = Some(request);
             playback.asked_in_private = false;
         }

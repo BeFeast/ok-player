@@ -25,9 +25,15 @@ impl SubtitleKind {
     }
 }
 
-/// What the title of a track inside a film says, by whole words.
+/// What a track is by its flags, and by whole words of its title when it is inside a film.
+///
+/// A title that says `Full` goes before the flag: some files flag the full text as forced, so that
+/// players turn it on.
 #[must_use]
-pub fn told_by_title(title: &str) -> SubtitleKind {
+pub fn kind_of(flags: SubtitleKind, title: Option<&str>) -> SubtitleKind {
+    let Some(title) = title else {
+        return flags;
+    };
     let title = title.to_lowercase();
     let words = title.split(|c: char| !c.is_alphanumeric());
     let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
@@ -42,10 +48,12 @@ pub fn told_by_title(title: &str) -> SubtitleKind {
     };
     let full = |word: &&str| *word == "full" || word.starts_with("полны");
     SubtitleKind {
-        forced: words.iter().any(|word| forced(word))
-            && !words.iter().any(full)
-            && !pair(&["non", "not", "no", "не"], forced),
-        hearing_impaired: words.iter().any(|word| matches!(*word, "sdh" | "cc"))
+        forced: !words.iter().any(full)
+            && (flags.forced
+                || words.iter().any(|word| forced(word))
+                    && !pair(&["non", "not", "no", "не"], forced)),
+        hearing_impaired: flags.hearing_impaired
+            || words.iter().any(|word| matches!(*word, "sdh" | "cc"))
             || pair(&["hearing"], |word| word == "impaired"),
     }
 }
@@ -79,7 +87,30 @@ mod tests {
             ("Accent", 0),
             ("Forced SDH", 2),
         ] {
-            assert_eq!(told_by_title(title).rank(), rank, "{title}");
+            let kind = kind_of(SubtitleKind::default(), Some(title));
+            assert_eq!(kind.rank(), rank, "{title}");
         }
+    }
+
+    #[test]
+    fn a_flag_holds_unless_the_title_says_that_the_text_is_full() {
+        let forced = SubtitleKind {
+            forced: true,
+            hearing_impaired: false,
+        };
+        for (title, rank) in [
+            (None, 2),
+            (Some("Russian"), 2),
+            (Some("Full"), 0),
+            (Some("Полные"), 0),
+            (Some("Full SDH"), 1),
+        ] {
+            assert_eq!(kind_of(forced, title).rank(), rank, "{title:?}");
+        }
+        let deaf = SubtitleKind {
+            forced: false,
+            hearing_impaired: true,
+        };
+        assert_eq!(kind_of(deaf, Some("Full")).rank(), 1);
     }
 }

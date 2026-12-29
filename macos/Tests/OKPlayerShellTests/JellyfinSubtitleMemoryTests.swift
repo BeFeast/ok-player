@@ -559,6 +559,22 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         }
     }
 
+    /// The automatic loading of external subtitles is off, and the server still names its files.
+    func testNothingWaitsForAFileThatNothingLoads() {
+        loads = false
+        let named = [JellyfinSubtitleTrack(index: 7, language: "rus"), JellyfinSubtitleTrack(index: 9, language: "rus", forced: true)]
+        eachWay(["eng", "rus"], choose: 2) { go in
+            server = named
+            go("two", ["eng", "rus~"])
+            XCTAssertEqual(selected, 2)
+        }
+        eachWay(["eng", "rus!"], choose: 2) { go in
+            server = named
+            go("two", ["rus"])
+            XCTAssertNil(selected, "there is no forced one")
+        }
+    }
+
     func testAForcedTrackThatTheViewerChoseGoesOnAsAForcedOne() async throws {
         let forced = try await server(9, "rus")
         preferred = "ru,rus"
