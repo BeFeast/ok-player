@@ -932,6 +932,9 @@ pub struct SessionSnapshot {
     pub buffering: bool,
     /// Seconds of media cached ahead of the playhead.
     pub cache_ahead: Option<f64>,
+    /// `time_pos` is where the player is going, and it has not arrived: a server can still refuse
+    /// it. Nobody may keep that as the place.
+    pub seeking: bool,
 }
 
 impl Default for SessionSnapshot {
@@ -952,6 +955,7 @@ impl Default for SessionSnapshot {
             video: None,
             buffering: false,
             cache_ahead: None,
+            seeking: false,
         }
     }
 }
@@ -977,6 +981,7 @@ impl SessionSnapshot {
             SnapshotChange::Video { value } => self.video.clone_from(value),
             SnapshotChange::Buffering { value } => self.buffering = *value,
             SnapshotChange::CacheAhead { value } => self.cache_ahead = *value,
+            SnapshotChange::Seeking { value } => self.seeking = *value,
         }
     }
 }
@@ -1000,6 +1005,7 @@ pub enum SnapshotChange {
     Video { value: Option<VideoGeometry> },
     Buffering { value: bool },
     CacheAhead { value: Option<f64> },
+    Seeking { value: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -125,7 +125,9 @@ A position before the start of the media (a negative `resume_from` or absolute
 
 The snapshot carries `status`, `source`, `time_pos`, `duration`, `volume`,
 `mute`, `speed`, `subtitle_delay`, `tracks`, `chapters`, `end_reason`, `title`,
-`video` (`width`, `height`, `display_aspect`), `buffering` and `cache_ahead`.
+`video` (`width`, `height`, `display_aspect`), `buffering`, `cache_ahead` and
+`seeking`. While `seeking` is true, `time_pos` is where the player is going and
+not yet a place: a server can still refuse it, so a shell does not keep it.
 
 The golden documents in `rust/crates/okp-session/fixtures/` (the playlist's
 are the `playlist-*.json` ones) pin every shape and every enum value. Change

@@ -499,6 +499,8 @@ struct SessionSnapshot: Codable, Equatable {
     var video: VideoGeometry?
     var buffering = false
     var cacheAhead: Double?
+    /// `timePos` is where the player is going. It has not arrived, so that is no place to keep.
+    var seeking = false
 
     /// Apply one change of a `snapshot_changed` event, as the Rust
     /// `SessionSnapshot::apply` does.
@@ -519,6 +521,7 @@ struct SessionSnapshot: Codable, Equatable {
         case .video(let value): video = value
         case .buffering(let value): buffering = value
         case .cacheAhead(let value): cacheAhead = value
+        case .seeking(let value): seeking = value
         }
     }
 }
@@ -540,6 +543,7 @@ enum SnapshotChange: Codable, Equatable {
     case video(value: VideoGeometry?)
     case buffering(value: Bool)
     case cacheAhead(value: Double?)
+    case seeking(value: Bool)
 }
 
 /// One entry of a drained batch: at most one `snapshotChanged`, first; then at

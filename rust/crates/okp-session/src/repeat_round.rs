@@ -202,7 +202,8 @@ impl RepeatRound {
             .filter(|_| self.on)
             .map(|sought| sought + SETTLED)
             .filter(|at| *at > now);
-        [self.starting, settled].into_iter().flatten().min()
+        let starting = self.starting.filter(|_| self.on);
+        [starting, settled].into_iter().flatten().min()
     }
 }
 
@@ -356,6 +357,20 @@ mod tests {
         film.plays(99.0);
         film.seeking = false;
         assert_eq!(film.stands(LENGTH), Step::Again { watched: false });
+    }
+
+    #[test]
+    fn a_round_that_is_let_go_on_its_way_wakes_nobody() {
+        let mut film = Film::at(99.0);
+        film.stands(LENGTH);
+        film.end = None;
+        film.paused = true;
+        film.look(0.0);
+        assert!(film.round.next_wake(film.now).is_some());
+        film.round.hold(false);
+        film.now += 2 * START_LIMIT;
+        film.look(0.0);
+        assert_eq!(film.round.next_wake(film.now), None, "a time that is over");
     }
 
     #[test]
