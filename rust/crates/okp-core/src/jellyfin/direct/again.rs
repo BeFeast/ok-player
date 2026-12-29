@@ -7,19 +7,48 @@
 //! address alone opens nothing. This is no saved row. It is not in a queue on the disk, and nobody
 //! who asks about saved rows hears of it.
 use super::*;
+use crate::jellyfin::subtitle_loader::SubtitleFile;
 use crate::player::{EngineTrack, TrackKind};
+use std::path::Path;
 
 /// The oldest is forgotten first. Its card then asks for the library.
 const MAX_FILMS: usize = 64;
 
+/// One sign-in under one content policy. With it goes all that is remembered of its films.
+pub(in crate::jellyfin) struct Term(Option<Arc<()>>);
+
+impl Default for Term {
+    fn default() -> Self {
+        Self(Some(Arc::default()))
+    }
+}
+
+impl Term {
+    pub(in crate::jellyfin) fn leave(&self, private: bool, multiple: bool) -> Leave {
+        Leave {
+            scope: self.0.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            private,
+            multiple,
+        }
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        // First, so that a film that opens just now does not come in after this.
+        self.0 = None;
+        films().retain(|film| film.leave.scope.strong_count() > 0);
+    }
+}
+
 /// Under what a film was given out.
 #[derive(Clone)]
 pub(in crate::jellyfin) struct Leave {
-    /// Ends with the sign-in, with the content policy and with the private session.
-    pub(in crate::jellyfin) scope: Weak<()>,
-    pub(in crate::jellyfin) private: bool,
+    scope: Weak<()>,
+    /// Chosen in a private session, and only for as long as that lasts.
+    private: bool,
     /// Whether the list had more than one edition: the server is not told of such a film.
-    pub(in crate::jellyfin) multiple: bool,
+    multiple: bool,
 }
 
 #[derive(Clone)]
@@ -31,9 +60,17 @@ struct Film {
     edition: String,
     title: String,
     length: u64,
-    /// What was chosen on the page of the film. The addresses in it stay the same ones.
-    initial: options::Initial,
+    /// What was chosen on the page of the film.
+    options: Vec<(&'static str, String)>,
+    chosen: Option<subtitles::Chosen>,
+    /// The text, and not the file: nothing in here is dropped when the player quits.
+    page: Option<options::PageSubtitle>,
+    /// Where the engine looks for it at the next opening. That stream writes it.
+    page_file: Option<String>,
+    /// The addresses of the sounds stay the same ones.
     audio: Vec<AudioChoice>,
+    /// What was on when it was last played, whatever was open since.
+    tracks: Option<Tracks>,
     opened: u32,
     refusal: Option<&'static str>,
 }
@@ -63,6 +100,9 @@ pub(in crate::jellyfin) fn allow(location: &str, leave: Leave) {
 
 /// The first opening has begun.
 pub(super) fn opened(location: &str, entry: &Pending) {
+    if let Some(last) = playhead().as_mut().filter(|it| it.location == location) {
+        last.open = true;
+    }
     let mut films = films();
     if let Some(film) = films.iter_mut().find(|it| it.location == location) {
         film.opened += 1;
@@ -73,6 +113,9 @@ pub(super) fn opened(location: &str, entry: &Pending) {
         return;
     };
     films.retain(Film::is_live);
+    if leave.scope.strong_count() == 0 {
+        return;
+    }
     if films.len() == MAX_FILMS {
         films.pop_front();
     }
@@ -84,8 +127,12 @@ pub(super) fn opened(location: &str, entry: &Pending) {
         edition: entry.source.version.clone(),
         title: entry.title.clone(),
         length: entry.source.length,
-        initial: entry.initial.clone(),
+        options: entry.initial.options.clone(),
+        chosen: entry.initial.chosen.clone(),
+        page: entry.initial.page.clone(),
+        page_file: None,
         audio: entry.audio.clone(),
+        tracks: None,
         opened: 1,
         refusal: None,
     });
@@ -96,9 +143,28 @@ pub fn opens_again(location: &str) -> bool {
     is_direct_play(location) && film(location).is_some()
 }
 
-/// The private session is over, and `location` is still on the card or on the screen.
-pub(in crate::jellyfin) fn leaves_private(location: &str) {
-    films().retain(|film| !(film.leave.private && film.location == location));
+/// `location` was asked for before the private session in which it opens now.
+pub fn chosen_in_private(location: &str) {
+    if let Some(leave) = pending().get_mut(location).and_then(|it| it.leave.as_mut()) {
+        leave.private = true;
+    }
+    if let Some(film) = films().iter_mut().find(|it| it.location == location) {
+        film.leave.private = true;
+    }
+}
+
+/// Whether anything of it is still in the memory, open or not.
+#[cfg(test)]
+pub(in crate::jellyfin) fn remembers(location: &str) -> bool {
+    films().iter().any(|film| film.location == location)
+}
+
+/// No private session is on: what was chosen in one opens no more, on the screen or not.
+pub fn private_session_over() {
+    for entry in pending().values_mut() {
+        entry.leave.take_if(|leave| leave.private);
+    }
+    films().retain(|film| !film.leave.private);
 }
 
 /// Why the server or the content policy refused it the last time.
@@ -163,66 +229,75 @@ impl Film {
             // The menus and the engine know them by these addresses.
             entry.audio.clone_from(&self.audio);
         }
-        if self.subtitle_stands() {
-            entry.initial.clone_from(&self.initial);
-            let page = self.initial.subtitle;
-            entry.subtitles.retain(|it| Some(it.index) != page);
+        let Some(page) = &self.page else {
+            if self.subtitle_stands() {
+                entry.initial.chosen.clone_from(&self.chosen);
+            }
+            return;
+        };
+        // Without the file the film opens all the same, and has it as one of the others.
+        if let Some(path) = &self.page_file
+            && let Ok(file) = SubtitleFile::write(Path::new(path), &page.srt)
+        {
+            entry.initial.file = Some(file);
+            entry.initial.chosen = Some(page.at(path.clone()));
+            entry.subtitles.retain(|it| it.index != page.index);
         }
     }
 
-    fn page(&self, option: &str) -> Option<&str> {
-        let mut options = self.initial.options.iter();
+    fn of_page(&self, option: &str) -> Option<&str> {
+        let mut options = self.options.iter();
         let (_, value) = options.find(|(name, _)| *name == option)?;
         Some(value)
     }
 
     fn subtitle_stands(&self) -> bool {
-        let last = playhead();
-        let last = last.as_ref().filter(|it| it.location == self.location);
-        let Some(page) = self.page("sid") else {
+        let Some(sid) = self.of_page("sid") else {
             return false; // nothing was chosen there
         };
-        let Some(tracks) = last.and_then(|it| it.tracks.as_ref()) else {
+        let Some(tracks) = &self.tracks else {
             return true; // it never came to play
         };
-        match (&tracks.subtitle, self.page("sub-file")) {
-            (Selected::Nothing, None) => page == "no",
-            (Selected::Inside(id), None) => page == id.to_string(),
-            (Selected::File { name, .. }, Some(file)) => name == file,
-            _ => false,
+        match &tracks.subtitle {
+            Selected::OfPage => self.page.is_some(),
+            Selected::Nothing => sid == "no",
+            Selected::Inside(id) => self.page.is_none() && sid == id.to_string(),
+            Selected::File { .. } => false,
         }
     }
 }
 
 /// What the engine opens `location` with, when it has been open before.
 pub(super) fn options(location: &str) -> Vec<(&'static str, String)> {
-    let Some(film) = film(location) else {
+    let mut films = films();
+    let film = films.iter_mut().find(|it| it.location == location);
+    let Some(film) = film.filter(|it| it.is_live()) else {
         return Vec::new();
     };
-    let mut options = vec![("force-media-title", film.title.clone())];
-    let of_page = |names: &[&str]| {
-        let options = film.initial.options.iter();
-        let options = options.filter(|(name, _)| names.contains(name));
-        options.cloned().collect::<Vec<_>>()
-    };
     let stands = film.subtitle_stands();
-    let tracks = {
-        let last = playhead();
-        let last = last.as_ref().filter(|it| it.location == location);
-        last.and_then(|it| it.tracks.clone())
-    };
-    let sound = tracks.as_ref().map(|it| it.audio.clone());
-    match sound {
+    // Every opening has a file of its own: the stream before this one still has the last.
+    let page = film.page.as_ref().filter(|_| stands);
+    film.page_file = page.and_then(|page| subtitles::page_file(&page.language));
+
+    let mut options = vec![("force-media-title", film.title.clone())];
+    let of_page = |name: &'static str| film.of_page(name).map(|value| (name, value.to_owned()));
+    match film.tracks.as_ref().map(|it| &it.audio) {
         Some(Selected::Inside(id)) => options.push(("aid", id.to_string())),
-        Some(Selected::File { name, id }) if film.audio.iter().any(|it| it.uri == name) => {
-            options.extend([("audio-file", name), ("aid", id.to_string())]);
+        Some(Selected::File { name, id }) if film.audio.iter().any(|it| it.uri == *name) => {
+            options.extend([("audio-file", name.clone()), ("aid", id.to_string())]);
         }
-        _ => options.extend(of_page(&["audio-file", "aid"])),
+        _ => options.extend(["audio-file", "aid"].into_iter().filter_map(of_page)),
     }
     if stands {
-        options.extend(of_page(&["sub-file", "sid"]));
-    } else if let Some(Selected::Inside(id)) = tracks.map(|it| it.subtitle) {
-        options.push(("sid", id.to_string()));
+        options.extend(film.page_file.clone().map(|path| ("sub-file", path)));
+        options.extend(of_page("sid"));
+        return options;
+    }
+    match film.tracks.as_ref().map(|it| &it.subtitle) {
+        Some(Selected::Inside(id)) => options.push(("sid", id.to_string())),
+        // Or the engine puts on the one that the film has by default.
+        Some(Selected::Nothing) => options.push(("sid", "no".to_owned())),
+        _ => {}
     }
     options
 }
@@ -232,6 +307,8 @@ pub(super) fn options(location: &str) -> Vec<(&'static str, String)> {
 enum Selected {
     Nothing,
     Inside(i64),
+    /// The file that was chosen on the page, whatever it is called this time.
+    OfPage,
     /// `id`: the one that it gets when no other file of its kind is there.
     File {
         name: String,
@@ -247,10 +324,14 @@ impl Selected {
         match on {
             None => Self::Nothing,
             Some(track) if !track.external => Self::Inside(track.id),
-            Some(track) => Self::File {
-                name: track.external_filename.clone().unwrap_or_default(),
-                id: inside + 1,
-            },
+            Some(track) => {
+                let name = track.external_filename.clone().unwrap_or_default();
+                if subtitles::page_subtitle_language(&name).is_some() {
+                    return Self::OfPage;
+                }
+                let id = inside + 1;
+                Self::File { name, id }
+            }
         }
     }
 }
@@ -261,12 +342,13 @@ struct Tracks {
     subtitle: Selected,
 }
 
-/// Where the film that the player opened last is played, and with what. One is enough: the next
-/// film that opens takes its place, and this one begins anew after that.
+/// Where the film that the player opened last is played. One is enough: the next film that opens
+/// takes its place, and this one begins anew after that.
 struct Playhead {
     location: String,
     at: f64,
-    tracks: Option<Tracks>,
+    /// Not while the engine still shows the end of the opening before this one.
+    open: bool,
 }
 
 fn playhead() -> MutexGuard<'static, Option<Playhead>> {
@@ -278,17 +360,27 @@ fn playhead() -> MutexGuard<'static, Option<Playhead>> {
 /// session. Only the film that was opened with [`load_options`] is heard: another engine of the
 /// player takes pictures of other films meanwhile.
 pub fn played(location: &str, at: f64, tracks: &[EngineTrack], second_subtitle: Option<i64>) {
-    let mut last = playhead();
-    let Some(last) = last.as_mut().filter(|it| it.location == location) else {
-        return;
-    };
-    last.at = at;
+    match playhead().as_mut() {
+        Some(last) if last.open && last.location == location => last.at = at,
+        _ => return,
+    }
     // Between two files, and while one loads, nothing is selected and nothing is known.
-    if tracks.iter().any(|track| track.selected) {
-        last.tracks = Some(Tracks {
+    if !tracks.iter().any(|track| track.selected) {
+        return;
+    }
+    if let Some(film) = films().iter_mut().find(|it| it.location == location) {
+        film.tracks = Some(Tracks {
             audio: Selected::of(tracks, TrackKind::Audio, None),
             subtitle: Selected::of(tracks, TrackKind::Subtitle, second_subtitle),
         });
+    }
+}
+
+/// The engine sends the open film back to its beginning. If it breaks off on the way, it begins
+/// there.
+pub fn starts_over(location: &str) {
+    if let Some(last) = playhead().as_mut().filter(|it| it.location == location) {
+        last.at = 0.0;
     }
 }
 
@@ -297,16 +389,15 @@ pub fn played(location: &str, at: f64, tracks: &[EngineTrack], second_subtitle: 
 pub(super) fn start(location: &str, start: Option<f64>) -> Option<f64> {
     let mut last = playhead();
     let before = last.take().filter(|it| it.location == location);
-    let last = last.insert(before.unwrap_or_else(|| Playhead {
+    let goes_on = before
+        .map(|it| it.at)
+        .filter(|at| start.is_none() && *at > 0.0 && broke_off(location));
+    *last = Some(Playhead {
         location: location.to_owned(),
-        at: 0.0,
-        tracks: None,
-    }));
-    if let Some(at) = start {
-        last.at = at;
-        return None;
-    }
-    (last.at > 0.0 && broke_off(location)).then_some(last.at)
+        at: start.or(goes_on).unwrap_or(0.0),
+        open: false,
+    });
+    goes_on
 }
 
 /// Whether the places of `stream` are to be followed anew: it is open for the second time at least.

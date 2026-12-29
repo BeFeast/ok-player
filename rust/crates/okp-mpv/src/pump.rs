@@ -428,6 +428,13 @@ impl EventPump {
         lock(&self.shared.snapshot).place
     }
 
+    /// The open film goes back to its beginning.
+    pub(crate) fn starts_over(&self) {
+        if let Some(location) = &lock(&self.shared.snapshot).location {
+            okp_core::jellyfin::starts_over(location);
+        }
+    }
+
     pub(crate) fn playback_state(&self) -> PlaybackState {
         lock(&self.shared.snapshot).told()
     }

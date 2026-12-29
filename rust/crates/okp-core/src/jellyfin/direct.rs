@@ -17,7 +17,7 @@ mod music;
 pub(super) mod options;
 pub(super) mod saved;
 mod still;
-pub use again::{opens_again, played};
+pub use again::{chosen_in_private, opens_again, played, private_session_over, starts_over};
 pub use audio::{AudioChoice, audio_choices, is_sidecar_choice};
 pub(super) use music::Music;
 pub(super) use still::still;
@@ -495,7 +495,8 @@ pub(super) fn prepare(
     } else {
         options::Initial::default()
     };
-    subs.retain(|s| Some(s.index) != initial.subtitle);
+    let page = initial.page.as_ref().map(|page| page.index);
+    subs.retain(|s| Some(s.index) != page);
     let probe = server.video(item, selected.id, 0, 0, None)?;
     let length = content_length(&probe, 0, 0)?;
     let validator = probe.headers().get("ETag").cloned();
@@ -869,7 +870,7 @@ pub fn goes_on(location: &str, sought: Option<Instant>, plays: Option<(Instant, 
 pub struct DirectStream {
     /// None for a sidecar or a still: nobody asks how it ended.
     opening: Option<Opening>,
-    _initial_subtitle: Option<Arc<tempfile::NamedTempFile>>,
+    _initial_subtitle: Option<super::subtitle_loader::SubtitleFile>,
     source: Original,
     offset: u64,
     cache: BlockCache,

@@ -1,6 +1,6 @@
 //! #1760: a film of the library opens again from its row.
 use super::*;
-use crate::jellyfin::direct::options::revision;
+use crate::jellyfin::direct::{again::remembers, options::revision};
 use crate::player::{EngineTrack, TrackKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -159,8 +159,9 @@ fn option(options: &[(&'static str, String)], name: &str) -> Option<String> {
     found
 }
 
-/// There is one player in a process, and one place of its film.
-fn only_player() -> std::sync::MutexGuard<'static, ()> {
+/// There is one player in a process, with one place of its film, one private session and so many
+/// films to remember.
+pub(in crate::jellyfin) fn only_player() -> std::sync::MutexGuard<'static, ()> {
     static PLAYER: Mutex<()> = Mutex::new(());
     PLAYER.lock().unwrap_or_else(|held| held.into_inner())
 }
@@ -205,6 +206,7 @@ fn a_film_opens_again_with_new_access_and_is_no_saved_row() {
 
 #[test]
 fn an_address_that_was_never_opened_does_not_open_later() {
+    let _player = only_player();
     let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
     let mut client = host.client(&dir, false);
     let first = play(&mut client, None);
@@ -215,6 +217,7 @@ fn an_address_that_was_never_opened_does_not_open_later() {
 
 #[test]
 fn it_opens_no_more_once_the_sign_in_the_policy_or_the_private_session_is_over() {
+    let _player = only_player();
     let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
     type End = fn(&mut Jellyfin, &tempfile::TempDir, &str);
     let ends: [(bool, &str, End); 6] = [
@@ -245,6 +248,7 @@ fn it_opens_no_more_once_the_sign_in_the_policy_or_the_private_session_is_over()
         end(&mut client, &dir, &stream);
         host.asked();
         assert!(!opens_again(&stream), "{what}");
+        assert!(!remembers(&stream), "{what}: nothing of it is kept");
         assert!(DirectStream::open(&stream).is_none(), "{what}");
         assert!(host.asked().is_empty(), "{what}: nothing is asked");
     }
@@ -258,6 +262,7 @@ fn it_opens_no_more_once_the_sign_in_the_policy_or_the_private_session_is_over()
 
 #[test]
 fn a_film_that_was_taken_away_says_so_and_a_server_that_is_away_can_be_asked_again() {
+    let _player = only_player();
     let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
     let mut client = host.client(&dir, false);
     let stream = play(&mut client, None);
@@ -278,6 +283,7 @@ fn a_film_that_was_taken_away_says_so_and_a_server_that_is_away_can_be_asked_aga
 
 #[test]
 fn the_old_stream_takes_nothing_from_the_new_one() {
+    let _player = only_player();
     let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
     let mut client = host.client(&dir, false);
     let stream = play(&mut client, None);
@@ -313,6 +319,7 @@ fn the_old_stream_takes_nothing_from_the_new_one() {
 
 #[test]
 fn only_so_many_are_remembered() {
+    let _player = only_player();
     let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
     let mut client = host.client(&dir, false);
     let first = play(&mut client, None);
@@ -334,9 +341,12 @@ fn it_goes_on_where_it_broke_off_and_else_begins_anew() {
     let start = |stream: &str| option(&load_options(stream, None), "start");
     assert_eq!(start(&stream), None);
     drop(DirectStream::open(&stream).unwrap());
+    let breaks = || stream_read(&stream, Instant::now(), 5, None);
     played(&stream, 40.0, &[], None);
-    assert_eq!(start(&stream), None, "it had come to its end");
-    stream_read(&stream, Instant::now(), 5, None);
+    breaks();
+    assert_eq!(start(&stream).as_deref(), Some("40.000"));
+    // The engine still shows the opening before this one.
+    played(&stream, 90.0, &[], None);
     assert_eq!(start(&stream).as_deref(), Some("40.000"));
     // Its first picture never came.
     assert_eq!(option(&load_options(&stream, Some(75.5)), "start"), None);
@@ -347,6 +357,18 @@ fn it_goes_on_where_it_broke_off_and_else_begins_anew() {
     assert_eq!(start(&stream).as_deref(), Some("75.500"));
     let _ = load_options(another, None);
     assert_eq!(start(&stream), None, "another film was open since");
+    drop(DirectStream::open(&stream).unwrap());
+    played(&stream, 7199.0, &[], None);
+    assert_eq!(start(&stream), None, "it had come to its end");
+    drop(DirectStream::open(&stream).unwrap());
+    breaks();
+    assert_eq!(start(&stream), None, "and broke before its first picture");
+    // Repeat One, and the server is away.
+    drop(DirectStream::open(&stream).unwrap());
+    played(&stream, 7199.0, &[], None);
+    starts_over(&stream);
+    breaks();
+    assert_eq!(start(&stream), None, "it was on its way to the beginning");
 }
 
 #[test]
@@ -362,21 +384,19 @@ fn what_was_chosen_on_the_page_holds_until_the_viewer_changes_it() {
     drop(DirectStream::open(&stream).unwrap());
     let listing = || subtitles(&stream, None).unwrap();
     let again = |audio: i64, subtitle: i64| {
-        played(
-            &stream,
-            3.0,
-            &tracks(audio, subtitle, [Some(&sound), Some(&text)]),
-            None,
-        );
+        let files = [Some(sound.as_str()), Some(text.as_str())];
+        played(&stream, 3.0, &tracks(audio, subtitle, files), None);
         load_options(&stream, None)
     };
     let of_page = again(3, 2);
-    for name in ["audio-file", "aid", "sub-file", "sid"] {
+    for name in ["audio-file", "aid", "sid"] {
         assert_eq!(option(&of_page, name), option(&first, name), "{name}");
     }
-    assert!(std::path::Path::new(&text).exists(), "its file is kept");
+    let file = option(&of_page, "sub-file").unwrap();
+    assert_ne!(file, text, "every opening has its own");
     let open = DirectStream::open(&stream).unwrap();
     assert_eq!(listing()["chosen"]["file"]["index"], 4);
+    assert_eq!(listing()["chosen"]["file"]["path"], file);
     assert_eq!(listing()["tracks"], json!([]));
     drop(open);
     // The viewer has changed both.
@@ -397,6 +417,19 @@ fn what_was_chosen_on_the_page_holds_until_the_viewer_changes_it() {
         "and its file is one of the others"
     );
     drop(open);
+    // Another film was open since, and what the viewer chose is not forgotten.
+    let _ = load_options("okpjellyfin://another/Jellyfin.mkv", None);
+    let back = load_options(&stream, None);
+    assert_eq!(option(&back, "sid").as_deref(), Some("1"));
+    assert_eq!(option(&back, "aid").as_deref(), Some("2"));
+    assert_eq!(option(&back, "sub-file"), None);
+    let open = DirectStream::open(&stream).unwrap();
+    assert_eq!(listing()["chosen"], Value::Null);
+    // Turned off by hand, and the page had chosen some.
+    let off = again(2, 0);
+    assert_eq!(option(&off, "sid").as_deref(), Some("no"));
+    assert_eq!(option(&off, "sub-file"), None);
+    drop(open);
     // Subtitles off on the page.
     let stream = play(&mut client, Some(json!({"subtitle":-1})));
     let _ = load_options(&stream, None);
@@ -410,6 +443,7 @@ fn what_was_chosen_on_the_page_holds_until_the_viewer_changes_it() {
 
 #[test]
 fn a_second_opening_is_a_viewing_of_its_own() {
+    let _player = only_player();
     let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
     let mut client = host.client(&dir, false);
     let stream = play(&mut client, None);
@@ -450,4 +484,83 @@ fn a_second_opening_is_a_viewing_of_its_own() {
     assert!(mark(), "three minutes have to be watched first");
     let told = |path: &String| path.contains("/Sessions/Playing");
     assert!(!host.asked().iter().any(told), "nobody agreed to that");
+}
+
+#[test]
+fn the_subtitle_file_of_the_page_goes_with_its_stream() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    for private in [false, true] {
+        let mut client = host.client(&dir, private);
+        let stream = play(&mut client, Some(json!({"subtitle":4})));
+        let mut before: Option<DirectStream> = None;
+        let mut files = Vec::new();
+        for _ in 0..3 {
+            let file = option(&load_options(&stream, None), "sub-file").unwrap();
+            let open = DirectStream::open(&stream).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains("Harbour"), "{text}");
+            // The one before it closes later, and takes only its own.
+            drop(before.replace(open));
+            assert!(std::path::Path::new(&file).exists());
+            files.push(file);
+        }
+        let gone = |files: &[String]| files.iter().all(|it| !std::path::Path::new(it).exists());
+        assert!(gone(&files[..2]) && !gone(&files));
+        drop(before);
+        assert!(gone(&files), "the film is closed");
+        // It is asked for, and the server does not answer.
+        files.push(option(&load_options(&stream, None), "sub-file").unwrap());
+        host.away.store(true, Ordering::SeqCst);
+        assert!(DirectStream::open(&stream).is_none());
+        host.away.store(false, Ordering::SeqCst);
+        assert!(gone(&files));
+        assert!(remembers(&stream));
+        drop(client);
+        assert!(!remembers(&stream), "the player quits");
+        assert!(gone(&files));
+    }
+}
+
+/// The policy knows of no private session, as on Linux: the window says it with each film.
+#[test]
+fn a_film_of_a_private_session_ends_with_it_under_a_public_policy() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let opens = |stream: &str| DirectStream::open(stream).is_some();
+    let public = play(&mut client, None);
+    assert!(opens(&public));
+    request(&mut client, json!({"action":"resume"}));
+    let pin = revision(&sources()[0], false);
+    let mut ask = json!({"action":"enqueue","id":ID,"version":CUT,"selection":{"revision":pin}});
+    let queued = request(&mut client, ask.clone());
+    assert!(queued["error"].is_null(), "{queued}");
+    ask = json!({"action":"playqueued","id":ID,"private":true});
+    let queued = request(&mut client, ask)["stream"].clone();
+    let queued = queued.as_str().unwrap().to_owned();
+    assert!(opens(&queued));
+    let ask = json!({"action":"play","id":ID,"version":CUT,"lookup":true,"private":true});
+    let played = request(&mut client, ask)["stream"].clone();
+    let played = played.as_str().unwrap().to_owned();
+    assert!(opens(&played));
+    // The session began while the server answered.
+    let late = play(&mut client, None);
+    chosen_in_private(&late);
+    assert!(opens(&late));
+    for stream in [&public, &queued, &played, &late] {
+        assert!(opens(stream), "as long as the session is on");
+    }
+    // It ends while one is only on its way.
+    let waits = play(&mut client, None);
+    chosen_in_private(&waits);
+    host.asked();
+    film_in_public(&public);
+    for stream in [&queued, &played, &late] {
+        assert!(!opens_again(stream) && !remembers(stream) && !opens(stream));
+    }
+    assert!(host.asked().is_empty(), "nothing is asked");
+    assert!(opens(&public), "it was only on the screen");
+    assert!(opens(&waits), "it opens once");
+    assert!(!opens_again(&waits) && !opens(&waits));
 }
