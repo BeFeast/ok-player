@@ -358,9 +358,12 @@ impl Viewing {
         Ok(json!({"items":result}))
     }
 
-    /// The stream behind this address is over. No later sample of it is written.
-    pub(super) fn forget_stream(&self, stream: &str) {
-        self.places.with(|kept| kept.forget_stream(stream));
+    /// The shell gave this stream back or opens another one. A player that is late with its last
+    /// word finds nothing to write to: the same film may be open again by then.
+    pub(super) fn forget_streams(&self, stream: Option<String>) {
+        if let Some(stream) = stream {
+            self.places.with(|kept| kept.forget_stream(&stream));
+        }
     }
 
     /// Show the places kept here in rows of a catalogue, for a device that lists its own.

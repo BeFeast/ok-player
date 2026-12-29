@@ -175,12 +175,14 @@ impl Phone {
     }
 
     fn shows(&self, folder: &Path, chosen: &[u128], private: bool) -> Value {
+        self.ask(Self::policy(folder, chosen, private))
+    }
+
+    fn policy(folder: &Path, chosen: &[u128], private: bool) -> Value {
         let chosen: Vec<_> = chosen.iter().copied().map(hex).collect();
-        self.ask(
-            json!({"action":"visibility","libraries":true,"show_adult":false,
+        json!({"action":"visibility","libraries":true,"show_adult":false,
             "private_libraries":[],"allowed_libraries":chosen,"private_session":private,
-            "viewing":{"directory":folder}}),
-        )
+            "viewing":{"directory":folder}})
     }
 
     fn ask(&self, request: Value) -> Value {
@@ -545,25 +547,162 @@ fn the_last_word_of_a_closed_player_does_not_move_the_place() {
     assert_eq!(phone.plays(FILM)["start"], 3000.0);
 }
 
-/// Another content policy came between the two questions of a search.
+/// This device, whose viewer hides the shows between two questions of a search.
+struct Meanwhile {
+    client: Arc<Mutex<Jellyfin>>,
+    hides: Value,
+    /// Before which questions, counted from one.
+    before: Vec<u64>,
+    questions: AtomicU64,
+}
+
+impl RemoteHost for Meanwhile {
+    fn player(&self) -> PlayerInfo {
+        PlayerInfo::default()
+    }
+    fn addresses(&self) -> Vec<Ipv4Addr> {
+        Vec::new()
+    }
+    fn private_session(&self) -> bool {
+        false
+    }
+    fn state(&self) -> HostState {
+        HostState::default()
+    }
+    fn command(&self, _: Command) {}
+    fn play(&self, _: PlayRequest) {}
+    fn show_pairing(&self, _: PairingPrompt) {}
+    fn hide_pairing(&self, _: &str) {}
+    fn jellyfin(&self) -> Option<Arc<Mutex<Jellyfin>>> {
+        let question = self.questions.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.before.contains(&question) {
+            window(&mut self.client.lock().unwrap(), self.hides.clone());
+        }
+        Some(Arc::clone(&self.client))
+    }
+    fn youtube_account(&self) -> YoutubeAccount {
+        YoutubeAccount::SignedOut
+    }
+    fn features(&self) -> HostFeatures {
+        HostFeatures::default()
+    }
+    fn is_this_device(&self) -> bool {
+        true
+    }
+}
+
 #[test]
 fn a_show_of_a_library_that_was_just_hidden_is_not_found() {
     let folder = tempfile::tempdir().unwrap();
+    let film = row(1, FILM, "Low Tide", "Movie");
     let show = row(3, 30, "Tide Pools", "Series");
-    let server = Server::start(films(), vec![show]);
+    let server = Server::start(films(), vec![film, show]);
+    let search = |before: &[u64]| {
+        let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+        let host = Meanwhile {
+            client: Arc::clone(&phone.client),
+            hides: Phone::policy(folder.path(), &[1], false),
+            before: before.to_vec(),
+            questions: AtomicU64::new(0),
+        };
+        let catalogue = catalogue::RemoteCatalogue::new(YoutubeBrowseClient::default());
+        catalogue
+            .search(&host, "jellyfin", "tide", None)
+            .unwrap_or_else(|error| error.document())
+    };
+    assert!(titles(&search(&[])).contains(&"Tide Pools"));
+    // One search asks for the shows and then for the films.
+    assert_eq!(titles(&search(&[2])), ["Low Tide"]);
+    let changing = search(&[2, 4]);
+    assert_eq!(changing["error"]["code"], "unavailable", "{changing}");
+}
+
+/// The player is closed because the libraries change, or while they do.
+#[test]
+fn the_last_place_counts_when_the_libraries_change_over_a_film() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
     let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
-    let mut shows = phone
-        .client
-        .lock()
-        .unwrap()
-        .remote_search_shows("tide")
-        .unwrap();
-    assert_eq!(shows.found.len(), 1);
-    phone.library.keep_open(&mut shows);
-    assert_eq!(shows.found.len(), 1);
-    phone.shows(folder.path(), &[1], false);
-    phone.library.keep_open(&mut shows);
-    assert!(shows.found.is_empty());
+    let places = phone.client.lock().unwrap().places();
+    let stops = |place: &Value, position: f64| {
+        json!({"action":"observe","stream":place,"position":position,"duration":6000.0,
+            "playing":false,"stopped":true,"finished":false})
+    };
+    let queued = |mut request: Value| {
+        let reply = places.ahead(request.to_string().as_bytes()).unwrap();
+        assert!(reply["ask"].is_u64(), "{reply}");
+        request["ask"] = reply["ask"].clone();
+        request
+    };
+    let goes_on_at = || {
+        phone.browse("jellyfin.movies");
+        phone.plays(FILM)
+    };
+
+    let film = goes_on_at();
+    phone.watches(&film["place"], 3000.0, false, false);
+    phone.shows(folder.path(), &[1, 3], false);
+    let last = phone.ask(stops(&film["place"], 3100.0));
+    assert_eq!(last["saved"], true, "{last}");
+
+    // The sample waits behind the choice.
+    let film = goes_on_at();
+    assert_eq!(film["start"], 3100.0);
+    phone.watches(&film["place"], 3200.0, false, false);
+    let choice = queued(Phone::policy(folder.path(), &[1, 3], false));
+    let last = queued(stops(&film["place"], 3300.0));
+    phone.ask(choice);
+    let last = phone.ask(last);
+    assert_eq!(last["saved"], true, "{last}");
+
+    // Its library is hidden now, so nothing more is kept of it.
+    let film = goes_on_at();
+    assert_eq!(film["start"], 3300.0);
+    phone.watches(&film["place"], 3400.0, false, false);
+    phone.shows(folder.path(), &[3], false);
+    let last = phone.ask(stops(&film["place"], 3500.0));
+    assert!(last["error"].is_string(), "{last}");
+    phone.shows(folder.path(), &[1, 3], false);
+    assert_eq!(goes_on_at()["start"], 3400.0);
+}
+
+#[test]
+fn a_file_keeps_its_place_when_another_one_comes_or_goes() {
+    let alone = || vec![file("theatrical")];
+    let both = || vec![file("extended"), file("theatrical")];
+    let title = |files: &[Value]| {
+        let mut film = row(1, FILM, "Low Tide", "Movie");
+        film["MediaSourceCount"] = files.len().into();
+        film
+    };
+    for (before, after) in [
+        (alone(), both()),
+        (vec![file("theatrical"), file("extended")], alone()),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let server = Server::start(films(), vec![title(&before)]);
+        *server.files.lock().unwrap() = before;
+        let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+        phone.browse("jellyfin.movies");
+        let film = phone.plays(FILM);
+        phone.watches(&film["place"], 1800.0, true, false);
+
+        let now = title(&after);
+        *server.titles.lock().unwrap() = vec![now.clone()];
+        let only = after.len() == 1;
+        *server.files.lock().unwrap() = after;
+        phone.browse("jellyfin.movies");
+        let film = phone.plays(FILM);
+        assert_eq!(film["start"], 1800.0);
+        phone.watches(&film["place"], 2400.0, true, false);
+        assert_eq!(phone.plays(FILM)["start"], 2400.0);
+
+        // A place of the server is one of the title. It counts only where there is one file.
+        *server.titles.lock().unwrap() = vec![begun(now, 4200, "2100-01-01T00:00:00Z")];
+        phone.browse("jellyfin.movies");
+        let start = if only { 4200.0 } else { 2400.0 };
+        assert_eq!(phone.plays(FILM)["start"], start);
+    }
 }
 
 /// The server still has the place of long ago, because nobody told it of the end.

@@ -2,7 +2,7 @@
 //! YouTube manager's read-only client. Ids are opaque to the phone.
 use super::http::ApiError;
 use super::{PlayMedia, RemoteHost, YoutubeAccount};
-use crate::jellyfin::remote::{RemoteFailure, RemotePage, RemoteShows};
+use crate::jellyfin::remote::{RemoteFailure, RemotePage};
 use crate::jellyfin::{Jellyfin, in_turn, turn_is_over};
 use crate::youtube_access::WebCookie;
 use crate::youtube_browse::{
@@ -217,12 +217,18 @@ impl RemoteCatalogue {
         match source {
             "jellyfin" => {
                 let (shows, films) = in_turn(TURN, || {
-                    let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
-                    let films = self.films(host, query)?;
-                    Ok::<_, ApiError>((shows, films))
+                    // The client is free between the two questions and after them. When another
+                    // content policy came meanwhile, both answers may name what is hidden now.
+                    for _ in 0..2 {
+                        let shows =
+                            self.jellyfin(host, |client| client.remote_search_shows(query))?;
+                        let films = self.films(host, query)?;
+                        if shows.may_be_shown() {
+                            return Ok((shows, films));
+                        }
+                    }
+                    Err(unavailable("The libraries have changed. Search again."))
                 })?;
-                let mut shows = shows;
-                self.keep_open(host, &mut shows)?;
                 let mut missing = shows.missing;
                 let films = films.unwrap_or_else(|why| {
                     missing = Some(why);
@@ -348,25 +354,6 @@ impl RemoteCatalogue {
             Err(RemoteFailure::Refused(why) | RemoteFailure::Unavailable(why)) => Ok(Err(why)),
             answer => answer.map(|page| Ok(page.rows)),
         })
-    }
-
-    /// The client was free between the two questions of a search, and another content policy may
-    /// have come meanwhile. It takes the shows of a library that is hidden now.
-    pub(super) fn keep_open(
-        &self,
-        host: &dyn RemoteHost,
-        shows: &mut RemoteShows,
-    ) -> Result<(), ApiError> {
-        if shows.found.is_empty() || turn_is_over() {
-            return Ok(());
-        }
-        let open = self.jellyfin(host, |client| client.remote_roots("tvshows"))?;
-        let open: Vec<_> = open
-            .iter()
-            .filter_map(|root| Uuid::try_parse(root["id"].as_str()?).ok())
-            .collect();
-        shows.found.retain(|(root, _)| open.contains(root));
-        Ok(())
     }
 
     /// Whether a request has its turn. Its time runs by then.

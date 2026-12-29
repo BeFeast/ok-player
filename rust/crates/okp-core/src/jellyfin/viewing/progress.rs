@@ -111,6 +111,17 @@ impl Viewing {
         original: Original<'_>,
         reply: &mut Value,
     ) -> Result<(), Failure> {
+        self.open_edition(server, original, None, reply)
+    }
+
+    /// `edition` is what the file was called when its place was kept, if somebody has compared it.
+    pub(in crate::jellyfin) fn open_edition(
+        &mut self,
+        server: &Server,
+        original: Original<'_>,
+        edition: Option<String>,
+        reply: &mut Value,
+    ) -> Result<(), Failure> {
         // Also in a private session: what is reached in it is not kept after it.
         if let (Some(account), Some(stream)) = (&self.identity, reply["stream"].as_str()) {
             crate::jellyfin::films::given_out(stream, account, original.item);
@@ -133,7 +144,7 @@ impl Viewing {
             multiple,
             length,
         } = original;
-        let revision = revision(source, multiple);
+        let revision = edition.unwrap_or_else(|| revision(source, multiple));
         let report_generation = self.places.reports.generation();
         let ticks = source["RunTimeTicks"].as_u64().filter(|n| *n > 0);
         let baseline = if shares

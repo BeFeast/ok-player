@@ -14,7 +14,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
 /// Rows a phone can still play or show a picture for, newest list first.
@@ -33,6 +33,8 @@ pub(super) struct Remote {
     pub(super) refused: bool,
     /// It is this device that lists, not a phone somewhere else: the places kept here are its own.
     pub(super) own: bool,
+    /// Ends with the content policy, because a new one puts another [`Remote`] in this place.
+    policy: Arc<()>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +52,14 @@ pub(crate) enum RemoteFailure {
 pub(crate) struct RemoteShows {
     pub(crate) found: Vec<(Uuid, Value)>,
     pub(crate) missing: Option<&'static str>,
+    policy: Weak<()>,
+}
+
+impl RemoteShows {
+    /// Whether the content policy they were found under is still in force. Never waits.
+    pub(crate) fn may_be_shown(&self) -> bool {
+        self.policy.strong_count() > 0
+    }
 }
 
 pub(crate) struct RemotePage {
@@ -177,7 +187,11 @@ impl Jellyfin {
                     .map(|(root, show)| (show.clone(), Some((*root, *root))))
                     .collect(),
             )?;
-            Ok(RemoteShows { found, missing })
+            Ok(RemoteShows {
+                found,
+                missing,
+                policy: Arc::downgrade(&me.remote.policy),
+            })
         })
     }
 
