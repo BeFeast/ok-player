@@ -295,7 +295,12 @@ fn the_old_stream_takes_nothing_from_the_new_one() {
     let mut old = DirectStream::open(&stream).unwrap();
     assert!(reads(&mut old));
     let sound = audio_choices(&stream)[0].uri.clone();
-    let mut new = DirectStream::open(&stream).unwrap();
+    host.asked();
+    let since = Instant::now();
+    let Some(mut new) = DirectStream::open(&stream) else {
+        let asked = host.asked();
+        panic!("not open after {:?}, asked: {asked:?}", since.elapsed());
+    };
     // A read of the old one that fails late.
     host.away.store(true, Ordering::SeqCst);
     assert!(old.seek_to(2 * 1024 * 1024) && old.read_chunk(10).is_err());
