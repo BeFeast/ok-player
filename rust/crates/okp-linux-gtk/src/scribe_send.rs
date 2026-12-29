@@ -23,7 +23,9 @@ const PRIVATE_POLL: Duration = Duration::from_millis(500);
 /// Three hours: a long video is transcribed well within it.
 const JOB_POLLS: usize = 2160;
 mod button;
+mod jobs;
 pub(crate) use button::connect_scribe_button;
+pub(crate) use jobs::connect_scribe_jobs;
 
 const INTERRUPTED: &str = "The request was interrupted. Try again.";
 const PRIVACY: &str = "OK Player fetches the audio and sends it to your Scribe server with the video \
@@ -36,6 +38,7 @@ const PRIVACY: &str = "OK Player fetches the audio and sends it to your Scribe s
 pub(crate) struct ScribeSendRuntime {
     dialogs: Vec<Rc<ScribeSendDialog>>,
     subtitles: Vec<tempfile::TempPath>,
+    jobs: jobs::Jobs,
 }
 
 impl ScribeSendRuntime {
@@ -462,10 +465,13 @@ pub(crate) fn send_video_to_scribe(
     let audio = Box::new(move |page: &str, staging: &Path, cancel: &AtomicBool| {
         tools.fetch(page, staging, cancel)
     });
-    let Some(services) = SubtitleServices::for_youtube(&page, &title, audio) else {
+    let Some(mut services) = SubtitleServices::for_youtube(&page, &title, audio) else {
         status_toast.show("Only a public YouTube video can be sent to Scribe");
         return;
     };
+    if let Some(directory) = &config_dir {
+        services.remember_in(directory);
+    }
 
     // Without a token only a remembered private address lets the player in.
     let ready = config_dir
@@ -832,6 +838,22 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
         .await?;
     // Preparing clears the core's cancel flag, so a Cancel up to here counts only now.
     dialog.check_canceled()?;
+    if let Some(id) = ready["known"].as_u64() {
+        // Sent before, perhaps by an earlier run. It is not paid for a second time.
+        dialog.sending.set(false);
+        dialog.watching.set(true);
+        let origin = access.server.clone();
+        dialog.origin.replace(origin.clone());
+        dialog.link.replace(Some(format!("{origin}/#/jobs/{id}")));
+        dialog.open.set_label(&format!("Open Job #{id}"));
+        dialog.notice(
+            "accent",
+            "Scribe already has this video",
+            "Nothing is sent again. The transcript joins the video when it is ready.",
+        );
+        let job = json!({"job": id, "status": "queued"});
+        return follow(dialog, state, &access, origin, id, job).await;
+    }
     let origin = ready["origin"].as_str().unwrap_or_default().to_owned();
 
     dialog.step("Fetching the audio of this video…");
@@ -847,6 +869,15 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
         )
         .await?;
     access.remember(dialog.config_dir.as_deref());
+    let remembered = job["remembered"] == true;
+    if remembered {
+        let jobs = &mut state.borrow_mut().scribe_send.jobs;
+        jobs.waiting = true;
+        if !access.token.is_empty() {
+            jobs.tokens
+                .insert(access.server.clone(), access.token.clone());
+        }
+    }
 
     // From here Scribe owns the audio: closing the player does not stop the job.
     dialog.sending.set(false);
@@ -864,7 +895,11 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
         } else {
             "Sent to Scribe"
         },
-        "You can close this window. Scribe keeps working and the transcript appears in its library.",
+        if remembered {
+            "You can close this window and the player. The transcript joins this video by itself."
+        } else {
+            "You can close this window. Scribe keeps working and the transcript appears in its library."
+        },
     );
     follow(dialog, state, &access, origin, id, job).await
 }
@@ -928,6 +963,9 @@ async fn load_subtitles(
     let current = || current_youtube_page(&state.borrow()).as_ref() == Some(&dialog.page);
     if !current() {
         return Err(CHANGED.to_owned());
+    }
+    if state.borrow().scribe_send.jobs.added {
+        return Ok(());
     }
     let transcript = dialog.transcript.get().ok_or(INTERRUPTED)?;
     let access = dialog.access().await;

@@ -560,6 +560,15 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     }
     let scribe_popover =
         connect_scribe_button(&window_chrome.scribe_button, &window, &state, &status_toast);
+    let settings = state
+        .borrow()
+        .settings
+        .path()
+        .parent()
+        .map(Path::to_path_buf);
+    if let Some(directory) = settings.filter(|directory| !directory.as_os_str().is_empty()) {
+        connect_scribe_jobs(&state, directory);
+    }
     connect_popover_chrome_pin(&scribe_popover, Rc::clone(&chrome));
     {
         let fb_win = window.clone();
