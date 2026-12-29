@@ -14,7 +14,7 @@ const MAX_SECONDS: f64 = 7.0;
 const TARGET_CHARS: f64 = 50.0;
 /// Words can sit this close and still belong to one breath.
 const PAUSE_SECONDS: f64 = 0.45;
-const LONG_PAUSE_SECONDS: f64 = 1.2;
+const LONG_PAUSE_SECONDS: f64 = 1.0;
 /// A silence this long is never bridged by a cue.
 const SILENCE_SECONDS: f64 = 2.0;
 /// A cue shorter than this may stay up into the silence after it.
@@ -245,14 +245,14 @@ fn break_cost(before: &Unit, after: &Unit) -> f64 {
     let gap = after.start - before.end;
     let mut cost = 0.0;
     match last_mark(&before.text) {
-        Some('.' | '!' | '?' | '…' | '。' | '！' | '？' | '؟' | '׃') => cost -= 2.4,
+        Some('.' | '!' | '?' | '…' | '。' | '！' | '？' | '؟' | '׃') => cost -= 3.6,
         Some(',' | ';' | ':' | '،' | '؛' | '、' | '，' | '—' | '–') => cost -= 0.9,
         _ => {}
     }
     if gap >= LONG_PAUSE_SECONDS {
-        cost -= 2.2;
+        cost -= 3.6;
     } else if gap >= PAUSE_SECONDS {
-        cost -= 1.2;
+        cost -= 2.0;
     }
     if after.event_before {
         cost -= 1.5;

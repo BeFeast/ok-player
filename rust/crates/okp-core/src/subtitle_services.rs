@@ -1667,7 +1667,7 @@ mod tests {
         let export = json!({"transcript_id":7, "segments":[with_words(json!(words), &text)]});
         let track = convert(export.to_string().as_bytes(), Some(7), 100.0).unwrap();
         let cues = srt::parse(Some(&track));
-        assert!(cues.len() >= 3, "{track}");
+        assert_eq!(cues.len(), 2, "{track}");
         assert!((cues[0].start_seconds - 101.2).abs() < 0.001, "{track}");
         assert!(
             cues.iter()
