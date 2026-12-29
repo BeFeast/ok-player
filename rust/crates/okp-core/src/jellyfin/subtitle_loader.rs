@@ -105,7 +105,8 @@ fn remove_left_behind_in(folder: &Path) {
 #[derive(Debug)]
 struct Job {
     cancelled: Arc<AtomicBool>,
-    arrivals: mpsc::Receiver<ServerSubtitle>,
+    /// An error is the number of a file that could not be read.
+    arrivals: mpsc::Receiver<Result<ServerSubtitle, i32>>,
 }
 
 impl Drop for Job {
@@ -118,6 +119,7 @@ impl Drop for Job {
 pub struct SubtitleLoader {
     job: Option<Job>,
     files: Vec<ServerSubtitle>,
+    failed: Vec<i32>,
     /// So many of them were given to the engine, the last one at this time.
     given: usize,
     given_at: Option<Instant>,
@@ -152,6 +154,7 @@ impl SubtitleLoader {
     }
 
     fn read_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
+        self.failed.clear();
         let here: Vec<i32> = self.files.iter().map(ServerSubtitle::index).collect();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (sender, arrivals) = mpsc::channel();
@@ -175,15 +178,10 @@ impl SubtitleLoader {
                         return;
                     }
                     // A file that cannot be read costs only itself.
-                    let Some(reply) = read(Some(index)) else {
-                        continue;
-                    };
+                    let reply = read(Some(index)).unwrap_or_default();
                     let srt = reply["srt"].as_str().filter(|srt| !srt.is_empty());
-                    let Some(Ok(file)) = srt.map(|srt| ServerSubtitle::write(index, language, srt))
-                    else {
-                        continue;
-                    };
-                    if sender.send(file).is_err() {
+                    let file = srt.map(|srt| ServerSubtitle::write(index, language, srt));
+                    if sender.send(file.and_then(Result::ok).ok_or(index)).is_err() {
                         return;
                     }
                 }
@@ -213,7 +211,8 @@ impl SubtitleLoader {
     fn take_in(&mut self) {
         while let Some(job) = &self.job {
             match job.arrivals.try_recv() {
-                Ok(file) => self.files.push(file),
+                Ok(Ok(file)) => self.files.push(file),
+                Ok(Err(index)) => self.failed.push(index),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.job = None;
@@ -241,6 +240,17 @@ impl SubtitleLoader {
     /// The film is gone, and its files with it.
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// The files that the engine was given, by the numbers of the server.
+    pub fn given(&self) -> impl Iterator<Item = &ServerSubtitle> {
+        self.files.iter().take(self.given)
+    }
+
+    /// Those that could not be read.
+    #[must_use]
+    pub fn failed(&self) -> &[i32] {
+        &self.failed
     }
 
     /// The file that the engine has under `path`.
@@ -293,6 +303,8 @@ mod tests {
             Some(_) => Some(json!({"srt":SRT})),
         });
         assert_eq!(all(&mut loader), [0, 3]);
+        assert_eq!(loader.failed(), [1]);
+        assert_eq!(loader.given().count(), 2);
         assert!(loader.next_file(|_| true).is_none(), "each comes once");
         let paths: Vec<PathBuf> = loader.files.iter().map(|it| it.path().into()).collect();
         for path in &paths {

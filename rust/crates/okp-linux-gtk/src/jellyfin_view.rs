@@ -9,7 +9,7 @@
 use self::up_next::IncomingQueue;
 use super::*;
 use crate::jellyfin_viewing::{Playhead, RequestQueue, Viewing, ViewingPlace};
-use okp_core::jellyfin::Jellyfin;
+use okp_core::jellyfin::{Jellyfin, SubtitleFilm, SubtitleListing};
 use okp_core::media_lanes::MediaLane;
 use serde_json::{Value, json};
 use std::rc::Weak;
@@ -4476,6 +4476,19 @@ impl LibrarySurface {
         let parked = self.parked_account.take();
         if parked.is_some() && parked.as_deref() != account {
             crate::music_lane::retire_jellyfin(&self.state);
+        }
+    }
+
+    /// Whose subtitle choices those for the open film are.
+    pub(crate) fn subtitle_film(&self, open: &SubtitleListing) -> SubtitleFilm {
+        let (Some(item), Some(edition)) = (&open.item, &open.edition) else {
+            return SubtitleFilm::Nobody;
+        };
+        match self.account.borrow().as_deref() {
+            Some(account) => SubtitleFilm::of(account, item, edition),
+            // Its server does not name accounts.
+            None if self.is_signed_in() => SubtitleFilm::Nobody,
+            None => SubtitleFilm::Unknown,
         }
     }
 

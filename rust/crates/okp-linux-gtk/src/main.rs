@@ -451,6 +451,7 @@ struct PlayerState {
     parked_choices: file_choices::ViewerChoices,
     /// The subtitle files beside the open film on its server.
     server_subtitles: okp_core::jellyfin::SubtitleLoader,
+    server_film: file_choices::ServerFilm,
     /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
     kept_pictures: Option<PathBuf>,
     pending_subtitles: Vec<PathBuf>,
