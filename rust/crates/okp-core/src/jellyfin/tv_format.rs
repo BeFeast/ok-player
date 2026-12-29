@@ -24,6 +24,9 @@ pub(super) struct Tv {
     /// first segment a time below zero, which Media3 refuses, so others get MPEG-TS.
     #[serde(skip)]
     fmp4: bool,
+    /// The most pictures in a second, whatever their size.
+    #[serde(skip)]
+    fps: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -60,6 +63,19 @@ impl Tv {
             hdr10: hdr,
             hlg: hdr,
             fmp4: true,
+            fps: None,
+        }
+    }
+
+    /// An iPhone. Apple's HLS authoring specification sets the limits: H.264 up to High 5.2
+    /// (rule 1.3b), HEVC up to Main 10 level 5.1 in fragmented MP4 (1.5 and 1.6b), at most 60
+    /// pictures in a second (1.19), and AAC, AC-3 and E-AC-3 with more than two channels (2.5).
+    /// `hdr` is what `AVPlayer` says about the screen. Of Dolby Vision 7 and 8 the base layer
+    /// is played, as on an Apple TV; profile 5 has none, so the server encodes it.
+    pub(super) fn iphone(hdr: bool) -> Self {
+        Self {
+            fps: Some(60.0),
+            ..Self::apple(hdr)
         }
     }
 
@@ -141,6 +157,12 @@ fn plays(video: &Value, tv: &Tv) -> bool {
     if video["IsInterlaced"] == true || video["IsAnamorphic"] == true {
         return false;
     }
+    if tv
+        .fps
+        .is_some_and(|most| rate(video).is_some_and(|rate| rate > most))
+    {
+        return false;
+    }
     let fits = |decoder: Option<Decoder>| {
         decoder.is_some_and(|most| {
             within("Width", most.width)
@@ -188,11 +210,18 @@ fn plays(video: &Value, tv: &Tv) -> bool {
     }
 }
 
+fn number(video: &Value, key: &str) -> Option<f64> {
+    video[key].as_f64().filter(|n| *n > 0.0)
+}
+
+fn rate(video: &Value) -> Option<f64> {
+    number(video, "RealFrameRate").or_else(|| number(video, "AverageFrameRate"))
+}
+
 /// In a second, at the rate the film has or else at the highest usual one.
 fn pixels(video: &Value) -> f64 {
-    let number = |key: &str| video[key].as_f64().filter(|n| *n > 0.0);
-    let rate = number("RealFrameRate").or_else(|| number("AverageFrameRate"));
-    number("Width").unwrap_or(0.0) * number("Height").unwrap_or(0.0) * rate.unwrap_or(60.0)
+    let size = |key| number(video, key).unwrap_or(0.0);
+    size("Width") * size("Height") * rate(video).unwrap_or(60.0)
 }
 
 #[cfg(test)]
@@ -326,6 +355,40 @@ mod tests {
         assert!(ask(hevc("SDR"), audio("aac", 2), false).copies_video);
         let failed = choose(&json!({"MediaStreams":[h264()]}), &Tv::apple(true), true);
         assert_eq!(failed.query, today);
+    }
+
+    #[test]
+    fn an_iphone_gets_copies_of_what_it_plays_and_nothing_faster_than_60_pictures() {
+        let phone = |video: Value, hdr: bool| on(&Tv::iphone(hdr), video, audio("eac3", 6));
+        for video in [
+            h264(),
+            hevc("SDR"),
+            hevc("HDR10"),
+            hevc("HLG"),
+            hevc("DOVIWithHDR10"),
+        ] {
+            let format = phone(video.clone(), true);
+            assert!(format.copies_video, "{video}");
+            assert!(format.query.contains("SegmentContainer=mp4"));
+            assert!(format.query.contains("AudioCodec=eac3&MaxAudioChannels=8"));
+            // It is not named before it has been seen to work on a phone.
+            assert!(!format.query.contains("av1"), "{}", format.query);
+        }
+        for video in [
+            hevc("DOVI"),
+            with(h264(), json!({"Codec":"av1","Profile":"Main"})),
+            with(h264(), json!({"RealFrameRate":119.88})),
+            with(h264(), json!({"AverageFrameRate":120.0})),
+        ] {
+            assert!(!phone(video.clone(), true).copies_video, "{video}");
+        }
+        assert!(!phone(hevc("HDR10"), false).copies_video);
+        for rate in [23.976, 59.94, 60.0] {
+            assert!(phone(with(h264(), json!({"RealFrameRate":rate})), true).copies_video);
+        }
+        // An Apple TV is asked nothing new.
+        let fast = with(h264(), json!({"RealFrameRate":119.88}));
+        assert!(ask(fast, audio("aac", 2), true).copies_video);
     }
 
     #[test]

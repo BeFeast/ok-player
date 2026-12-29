@@ -174,6 +174,19 @@ pub(super) struct Server {
     visibility: RwLock<Arc<Visibility>>,
 }
 
+/// The file of a title that the server can turn into a stream, and whether the title has others.
+pub(super) fn tv_source(info: &Value) -> Result<(&Value, bool), Failure> {
+    let sources = info["MediaSources"]
+        .as_array()
+        .ok_or(Failure::InvalidReply)?;
+    let source = sources
+        .iter()
+        .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
+        .find(|s| super::direct::file_source_id(s).is_some())
+        .ok_or(Failure::NoDirectPlay)?;
+    Ok((source, sources.len() > 1))
+}
+
 impl Server {
     pub(super) fn new(address: &str) -> Result<Self, Failure> {
         Self::for_pairing(address, false)
@@ -286,6 +299,8 @@ impl Server {
     fn client_header(device_id: Uuid) -> Result<HeaderValue, Failure> {
         let device = if cfg!(target_os = "tvos") {
             "Apple TV"
+        } else if cfg!(target_os = "ios") {
+            "iPhone"
         } else if cfg!(target_os = "android") {
             "Android TV"
         } else {
@@ -612,24 +627,17 @@ impl Server {
 
     /// Request a finite HLS presentation, and tell whether the picture should
     /// come as it is. The server has the last word and encodes if it must.
+    /// `source` is one that [`tv_source`] found.
     pub(super) fn tv_stream(
         self: &Arc<Self>,
         item: Uuid,
+        source: &Value,
         start: f64,
-        hdr: bool,
-        tv: Option<super::tv_format::Tv>,
+        tv: &super::tv_format::Tv,
         safe: bool,
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
-        let info = self.playback_info(item)?;
-        let (source, id) = info["MediaSources"]
-            .as_array()
-            .ok_or(Failure::InvalidReply)?
-            .iter()
-            .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
-            .find_map(|s| super::direct::file_source_id(s).map(|id| (s, id)))
-            .ok_or(Failure::NoDirectPlay)?;
-        let tv = tv.unwrap_or_else(|| super::tv_format::Tv::apple(hdr));
-        let format = super::tv_format::choose(source, &tv, safe);
+        let id = super::direct::file_source_id(source).ok_or(Failure::NoDirectPlay)?;
+        let format = super::tv_format::choose(source, tv, safe);
         let session = Uuid::new_v4().simple();
         let device = self.device_id;
         let master = format!(

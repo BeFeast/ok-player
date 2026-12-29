@@ -364,7 +364,10 @@ impl RemoteCatalogue {
         let result = in_turn(TURN, || {
             let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
             let result = match client.lock() {
-                Ok(mut client) => work(&mut client),
+                Ok(mut client) => {
+                    client.lists_own_places(host.is_this_device());
+                    work(&mut client)
+                }
                 Err(_) => return Err(unavailable("Jellyfin is unavailable.")),
             };
             // The lock is not fair. Give a waiting window the time to take it.
