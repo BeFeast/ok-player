@@ -1301,7 +1301,11 @@ fn connect_gtk_mpv(
                 *realize_after_paint.borrow_mut() = Some((clock, handler));
             }
         }
-        realize_state.borrow_mut().mpv = Some(mpv);
+        {
+            let mut state = realize_state.borrow_mut();
+            state.mpv = Some(mpv);
+            state.text_direction = None; // the new engine follows the text
+        }
         schedule_audio_device_restore(&realize_state);
         try_pending_audio_device_restore(&realize_state);
         mark_startup_player_ready(&launch_delivery, &realize_state);
@@ -1484,7 +1488,11 @@ fn connect_software_mpv(
             );
         }
         start_event_pump_for_session(&mut mpv);
-        realize_state.borrow_mut().mpv = Some(mpv);
+        {
+            let mut state = realize_state.borrow_mut();
+            state.mpv = Some(mpv);
+            state.text_direction = None; // the new engine follows the text
+        }
         schedule_audio_device_restore(&realize_state);
         try_pending_audio_device_restore(&realize_state);
         mark_startup_player_ready(&launch_delivery, &realize_state);
