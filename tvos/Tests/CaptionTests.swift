@@ -6,22 +6,30 @@ final class CaptionTests: XCTestCase {
         var watch = TVCaptionWatch()
         let start = ContinuousClock.now
         let loading = TVCaptions(tracks: 2, loading: true)
-        XCTAssertNil(watch.look(loading, chosen: false, at: start).note)
-        XCTAssertEqual(watch.look(loading, chosen: true, at: start).note, TVCaptionWatch.loading)
+        XCTAssertNil(watch.look(loading, chosen: false, shown: true, at: start).note)
+        XCTAssertEqual(watch.look(loading, chosen: true, shown: true, at: start).note, TVCaptionWatch.loading)
         let failed = TVCaptions(tracks: 2, failed: true)
-        XCTAssertEqual(watch.look(failed, chosen: true, at: start).note, TVCaptionWatch.failed)
-        XCTAssertEqual(watch.look(failed, chosen: true, at: start + .seconds(7)).note, TVCaptionWatch.failed)
-        XCTAssertNil(watch.look(failed, chosen: true, at: start + .seconds(9)).note)
+        XCTAssertEqual(watch.look(failed, chosen: true, shown: true, at: start).note, TVCaptionWatch.failed)
+        XCTAssertEqual(watch.look(failed, chosen: true, shown: true, at: start + .seconds(7)).note, TVCaptionWatch.failed)
+        XCTAssertNil(watch.look(failed, chosen: true, shown: true, at: start + .seconds(9)).note)
         // Off and on again: a second failure is told again.
-        XCTAssertNil(watch.look(failed, chosen: false, at: start + .seconds(20)).note)
-        XCTAssertEqual(watch.look(failed, chosen: true, at: start + .seconds(21)).note, TVCaptionWatch.failed)
+        XCTAssertNil(watch.look(failed, chosen: false, shown: true, at: start + .seconds(20)).note)
+        XCTAssertEqual(watch.look(failed, chosen: true, shown: true, at: start + .seconds(21)).note, TVCaptionWatch.failed)
     }
 
     func testATextThatWasNeverSeenLoadingIsStillReadAgainOnce() {
         var watch = TVCaptionWatch()
-        XCTAssertFalse(watch.look(TVCaptions(tracks: 1), chosen: true).again)
-        XCTAssertTrue(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true).again)
-        XCTAssertFalse(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true).again)
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1), chosen: true, shown: true).again)
+        XCTAssertTrue(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: true).again)
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: true).again)
+    }
+
+    func testATextThatComesBeforeThePictureWaitsForIt() {
+        var watch = TVCaptionWatch()
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: false).again)
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: false).again)
+        XCTAssertTrue(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: true).again)
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: true).again)
     }
 
     func testAVideoWithoutSubtitlesSaysWhy() {

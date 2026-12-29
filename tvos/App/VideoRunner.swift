@@ -211,7 +211,7 @@ final class VideoRunner {
                 let option = item.currentMediaSelection.selectedMediaOption(in: group)
                 let chosen = option.map { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) } ?? false
                 track = chosen ? option?.displayName : nil
-                let (note, again) = watch.look(captions, chosen: chosen)
+                let (note, again) = watch.look(captions, chosen: chosen, shown: session.opening.picture != nil)
                 if again, let option {
                     item.select(nil, in: group)
                     item.select(option, in: group)

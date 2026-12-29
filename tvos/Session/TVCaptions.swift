@@ -25,14 +25,18 @@ struct TVCaptionWatch {
     static let failed = "The subtitles did not load. Turn them off and on again to retry."
 
     private var late = 0
+    private var waits = false
     private var failedSince: ContinuousClock.Instant?
 
     /// `chosen`: the viewer has a track on, not one that the system shows by itself for the few
-    /// foreign lines of a film.
-    mutating func look(_ captions: TVCaptions, chosen: Bool,
+    /// foreign lines of a film. `shown`: the film has its first picture. Choosing a track again
+    /// before that makes the player go back, and a slow encoder starts over: 25 s instead of 11.
+    mutating func look(_ captions: TVCaptions, chosen: Bool, shown: Bool,
                        at now: ContinuousClock.Instant = .now) -> (note: String?, again: Bool) {
-        let again = captions.late != late
+        if captions.late != late { waits = true }
         late = captions.late
+        let again = waits && shown
+        if again { waits = false }
         guard chosen, captions.failed else {
             failedSince = nil
             return (chosen && captions.loading ? Self.loading : nil, again)
