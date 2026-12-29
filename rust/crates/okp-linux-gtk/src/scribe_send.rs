@@ -443,6 +443,7 @@ pub(crate) fn send_video_to_scribe(
     let (tools, config_dir) = {
         let player = state.borrow();
         let tools = TranscriptionAudioTools {
+            direct: TranscriptionAudioTools::guest(),
             yt_dlp: player
                 .url_resolver
                 .discover()

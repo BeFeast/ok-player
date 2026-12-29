@@ -1742,6 +1742,7 @@ impl Session {
     pub fn transcription_audio_tools(&self) -> crate::transcription_audio::TranscriptionAudioTools {
         let state = lock(&self.shared.state);
         crate::transcription_audio::TranscriptionAudioTools {
+            direct: crate::transcription_audio::TranscriptionAudioTools::guest(),
             yt_dlp: state.url_resolver.discover(),
             js_runtime: state.url_resolver.js_runtime_args(),
             youtube_cookies: None,

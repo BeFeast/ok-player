@@ -125,6 +125,40 @@ impl GuestPlayer {
         )
     }
 
+    /// The page of a video as a guest sees it. It comes too when the video itself is refused.
+    pub(crate) fn watch_page(&self, id: &str) -> Option<String> {
+        self.inner.watch_page(id, Duration::from_secs(15))
+    }
+
+    /// The sound that playback would take, for the page that [`Self::watch_page`] gave.
+    pub(crate) fn sound(
+        &self,
+        id: &str,
+        url: &str,
+        page: &str,
+    ) -> Option<crate::youtube_audio::Sound> {
+        let control = ResolveControl::new();
+        let of_page = visitor_data(page).and_then(|visitor| {
+            match self.inner.probe_player(id, &visitor, url, &control) {
+                ProbeOutcome::Stream(stream) => Some(*stream),
+                ProbeOutcome::LoginRequired | ProbeOutcome::Terminal | ProbeOutcome::Transient => {
+                    None
+                }
+            }
+        });
+        // YouTube may take the identity of the small bootstrap when it refuses that of the page.
+        let stream = of_page.or_else(|| {
+            let refused = std::sync::atomic::AtomicBool::new(false);
+            self.resolve_ephemeral(url, &control, &refused)
+        })?;
+        Some(crate::youtube_audio::Sound {
+            url: stream.audio_url?,
+            length: stream.audio_content_length?,
+            extension: stream.audio_ext?,
+            agent: stream.user_agent?,
+        })
+    }
+
     /// Pre-fetch one guest identity and keep-alive HTTPS session ahead of the
     /// first open, so that open costs one player request instead of two.
     pub fn warm(&self) {
@@ -251,6 +285,10 @@ impl GuestInner {
     }
 
     fn watch_page_visitor(&self, id: &str) -> Option<String> {
+        visitor_data(&self.watch_page(id, Duration::from_millis(1_200))?)
+    }
+
+    fn watch_page(&self, id: &str, limit: Duration) -> Option<String> {
         if !is_plain_id(id) {
             return None;
         }
@@ -263,10 +301,12 @@ impl GuestInner {
             .header("User-Agent", WEB_AGENT)
             .header("Accept-Language", "en-us,en;q=0.5")
             .header("Cookie", "PREF=hl=en&tz=UTC; SOCS=CAI")
+            .config()
+            .timeout_global(Some(limit))
+            .build()
             .call()
             .ok()?;
-        let page = read_body(response.into_body())?;
-        visitor_data(std::str::from_utf8(&page).ok()?)
+        String::from_utf8(read_body(response.into_body())?).ok()
     }
 }
 
