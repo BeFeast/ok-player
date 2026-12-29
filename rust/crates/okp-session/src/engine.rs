@@ -32,6 +32,10 @@ pub(crate) type ChangeListener = Arc<dyn Fn() + Send + Sync>;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Observation {
     pub(crate) playback: PlaybackState,
+    /// Where the engine itself is when `playback` already shows the start of the next round.
+    pub(crate) engine_position: Option<f64>,
+    /// Since when the file stands still at its end.
+    pub(crate) end: Option<Instant>,
     pub(crate) subtitle_delay: f64,
     /// `sub-scale`, which holds across files; `None` before the engine reports it.
     pub(crate) subtitle_scale: Option<f64>,
@@ -159,6 +163,27 @@ pub(crate) trait Engine: Send + Sync {
 
     /// Stop any previously loaded engine media while `yt-dlp` resolves a new URL.
     fn stop_for_resolution(&self) {}
+
+    /// Keep the file open at its end, or let it end. See [`crate::repeat_round`].
+    fn hold_at_end(&self, _hold: bool) {}
+
+    /// Whether the last read of `source` failed.
+    fn broke_off(&self, source: &PlaylistItem) -> bool {
+        crate::repeat_round::broke_off(source)
+    }
+
+    /// Where the open file, or the one that has just ended, was last played.
+    fn last_place(&self) -> Option<f64> {
+        None
+    }
+
+    /// From the end that is held to the start.
+    fn start_again(&self) -> Result<(), String> {
+        Err("this engine cannot start a file again".to_owned())
+    }
+
+    /// The next round plays.
+    fn started_again(&self) {}
 
     fn apply_resolved_chapters(&self, _chapters: &[ResolvedChapter]) {}
 
@@ -1976,6 +2001,24 @@ impl Engine for MpvEngine {
             .map_err(|error| error.to_string())
     }
 
+    fn hold_at_end(&self, hold: bool) {
+        if let Err(error) = self.mpv.hold_at_end(hold) {
+            eprintln!("[okp-session] the end of the file could not be held: {error}");
+        }
+    }
+
+    fn last_place(&self) -> Option<f64> {
+        self.mpv.last_place()
+    }
+
+    fn start_again(&self) -> Result<(), String> {
+        self.mpv.start_again().map_err(|error| error.to_string())
+    }
+
+    fn started_again(&self) {
+        self.mpv.started_again();
+    }
+
     fn stop_for_resolution(&self) {
         self.cancel_active_youtube_streams(true);
         let _ = self.mpv.stop_sync();
@@ -2220,6 +2263,8 @@ impl Engine for MpvEngine {
             .map(|row| row.value.clone());
         Observation {
             playback,
+            engine_position: engine.observed_engine_position(),
+            end: engine.observed_end(),
             subtitle_delay: engine.observed_subtitle_delay(),
             subtitle_scale: Some(engine.observed_subtitle_scale()),
             secondary_subtitle_id,

@@ -6,7 +6,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -1467,6 +1467,10 @@ pub struct Mpv {
     native_subtitle_autoload: String,
     auto_load_external_subtitles: Arc<AtomicBool>,
     software_rotation: Arc<SoftwareRotation>,
+    /// `keep-open` and `keep-open-pause` as the viewer's mpv.conf has them.
+    usual_end: Option<[String; 2]>,
+    /// The file goes back from its end to its start and is shown there already.
+    back_to_start: AtomicBool,
     #[cfg(debug_assertions)]
     blocking_read_guard: crate::guard::BlockingReadGuard,
 }
@@ -1646,6 +1650,8 @@ impl Mpv {
             native_subtitle_autoload: "exact".to_owned(),
             auto_load_external_subtitles: Arc::new(AtomicBool::new(true)),
             software_rotation: Arc::default(),
+            usual_end: None,
+            back_to_start: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             blocking_read_guard: Default::default(),
         };
@@ -1721,6 +1727,12 @@ impl Mpv {
         // runtime's default value when the app selects Auto.
         if let Some(value) = reader.get_string("option-info/video-aspect-override/default-value")? {
             self.default_video_aspect = value;
+        }
+        if let (Some(open), Some(pause)) = (
+            reader.get_string("options/keep-open")?,
+            reader.get_string("options/keep-open-pause")?,
+        ) {
+            self.usual_end = Some([open, pause]);
         }
         if !self.viewer_chose_scaling {
             for (name, _) in okp_core::render_load::LIGHT_SCALING {
@@ -1856,7 +1868,60 @@ impl Mpv {
         self.pump
             .as_ref()
             .map(EventPump::playback_state)
+            .map(|playback| self.shown(playback))
             .unwrap_or_default()
+    }
+
+    /// Where the engine itself is, also while [`Self::start_again`] shows the start.
+    pub fn observed_engine_position(&self) -> Option<f64> {
+        self.pump.as_ref()?.engine_position()
+    }
+
+    /// Where the open file, or the one that has just ended, was last played or put by a seek that
+    /// arrived.
+    pub fn last_place(&self) -> Option<f64> {
+        self.pump.as_ref()?.place()
+    }
+
+    fn shown(&self, mut playback: PlaybackState) -> PlaybackState {
+        if self.back_to_start.load(Ordering::Acquire) {
+            playback.time_pos = playback.time_pos.map(|_| 0.0);
+        }
+        playback
+    }
+
+    /// Keep the file open at its end, which [`Self::observed_end`] tells, or let it end.
+    /// One that stands at its end then ends at once.
+    pub fn hold_at_end(&self, hold: bool) -> Result<(), MpvError> {
+        let Some([open, pause]) = &self.usual_end else {
+            return Ok(());
+        };
+        // The engine must never hold the end with a pause of its own in between.
+        if hold {
+            self.command_async(&["set", "keep-open-pause", "no"])?;
+            self.command_async(&["set", "keep-open", "always"])
+        } else {
+            self.command_async(&["set", "keep-open", open])?;
+            self.command_async(&["set", "keep-open-pause", pause])
+        }
+    }
+
+    /// Since when the file stands still at its end. None while it plays, and without a file.
+    pub fn observed_end(&self) -> Option<Instant> {
+        self.pump.as_ref().and_then(EventPump::end)
+    }
+
+    /// Go from the end that is held to the start. The start is what is reported until
+    /// [`Self::started_again`].
+    pub fn start_again(&self) -> Result<(), MpvError> {
+        self.back_to_start.store(true, Ordering::Release);
+        self.seek_absolute(0.0)
+            .inspect_err(|_| self.started_again())
+    }
+
+    /// The engine is where it says it is again.
+    pub fn started_again(&self) {
+        self.back_to_start.store(false, Ordering::Release);
     }
 
     pub fn observed_avsync(&self) -> Option<f64> {
@@ -1876,6 +1941,7 @@ impl Mpv {
         self.pump
             .as_ref()
             .map(EventPump::playback_with_diagnostics)
+            .map(|(playback, diagnostics)| (self.shown(playback), diagnostics))
             .unwrap_or_default()
     }
 
@@ -6267,6 +6333,42 @@ mod tests {
             "a cover must not size the window: {dimensions:?}"
         );
         assert_eq!(mpv.observed_video_dimensions(), None);
+    }
+
+    #[test]
+    fn a_file_that_goes_back_from_its_end_is_shown_at_its_start() {
+        if !enter_real_mpv_case(
+            "back-to-start",
+            "player::tests::a_file_that_goes_back_from_its_end_is_shown_at_its_start",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-back-to-start");
+        let song = root.path().join("song.wav");
+        write_silent_wav(&song);
+        let mut mpv =
+            Mpv::new_with_options("no", &[("ao".to_owned(), "null".to_owned())]).expect("libmpv");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.hold_at_end(true).unwrap();
+        mpv.load_file(&song).expect("fixture should load");
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until("it comes to its end", &|| {
+            mpv.observed_end().is_some()
+                && mpv.observed_engine_position().is_some_and(|at| at > 0.0)
+        });
+        // Paused, so that the engine cannot come to the end again before it is asked.
+        mpv.set_paused(true).unwrap();
+        mpv.start_again().unwrap();
+        assert_eq!(mpv.observed_playback_state().time_pos, Some(0.0));
+        mpv.started_again();
+        drop(mpv);
+        root.close().unwrap();
     }
 
     /// The reason libmpv ends `media` for when no audio output can be opened.

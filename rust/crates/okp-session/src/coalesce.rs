@@ -35,10 +35,11 @@ enum Field {
     Video,
     Buffering,
     CacheAhead,
+    Seeking,
 }
 
 impl Field {
-    const ALL: [Field; 15] = [
+    const ALL: [Field; 16] = [
         Field::Status,
         Field::Source,
         Field::TimePos,
@@ -54,6 +55,7 @@ impl Field {
         Field::Video,
         Field::Buffering,
         Field::CacheAhead,
+        Field::Seeking,
     ];
 
     fn is_timeline(self) -> bool {
@@ -77,6 +79,7 @@ impl Field {
             Field::Video => a.video != b.video,
             Field::Buffering => a.buffering != b.buffering,
             Field::CacheAhead => a.cache_ahead != b.cache_ahead,
+            Field::Seeking => a.seeking != b.seeking,
         }
     }
 
@@ -97,6 +100,7 @@ impl Field {
             Field::Video => to.video.clone_from(&from.video),
             Field::Buffering => to.buffering = from.buffering,
             Field::CacheAhead => to.cache_ahead = from.cache_ahead,
+            Field::Seeking => to.seeking = from.seeking,
         }
     }
 
@@ -146,6 +150,9 @@ impl Field {
             },
             Field::CacheAhead => SnapshotChange::CacheAhead {
                 value: snapshot.cache_ahead,
+            },
+            Field::Seeking => SnapshotChange::Seeking {
+                value: snapshot.seeking,
             },
         }
     }
@@ -315,6 +322,28 @@ mod tests {
             "expected about 10 playhead updates in one second, got {published}"
         );
         assert!(held_until.is_some(), "a held update names when it is due");
+    }
+
+    /// The place and whether it is one go together, or the target of a refused seek would be kept.
+    #[test]
+    fn the_playhead_is_told_with_the_end_of_a_seek() {
+        let mut queue = Coalescer::new();
+        let start = Instant::now();
+        let target = SessionSnapshot {
+            seeking: true,
+            ..playing_at(50.0)
+        };
+        queue.observe(&target, start);
+        queue.drain();
+        let soon = start + Duration::from_millis(5);
+        assert_eq!(queue.observe(&playing_at(40.0), soon), None);
+        assert_eq!(
+            changes(&queue.drain()),
+            vec![
+                SnapshotChange::TimePos { value: Some(40.0) },
+                SnapshotChange::Seeking { value: false },
+            ]
+        );
     }
 
     #[test]

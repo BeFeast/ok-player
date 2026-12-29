@@ -76,6 +76,8 @@ struct Host {
     account: AtomicU8,
     /// Every answer is an error, or that the sign-in is no longer good.
     away: AtomicBool,
+    /// The film does not come: it hangs, and is refused after a while.
+    hangs: AtomicBool,
     expired: AtomicBool,
     /// The answer to "how can this be played" waits.
     slow: AtomicBool,
@@ -133,6 +135,7 @@ impl Server {
             other_media: Mutex::default(),
             account: AtomicU8::new(1),
             away: AtomicBool::new(false),
+            hangs: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             playback_status: AtomicUsize::new(0),
@@ -248,6 +251,9 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         let damaged = file.starts_with("2/");
         let text = if damaged { "<html>no</html>" } else { text };
         (200, String::new(), text.into())
+    } else if route.contains("/Videos/") && host.hangs.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_secs(3));
+        (503, String::new(), Vec::new())
     } else if route.contains("/Videos/") || route.contains("/Audio/") {
         let other = host.other_media.lock().unwrap();
         let other = other.as_ref().filter(|(id, _)| route.contains(id));
@@ -478,7 +484,23 @@ impl Player {
         let deadline = Instant::now() + WAIT;
         let context = glib::MainContext::default();
         while !done() {
-            assert!(Instant::now() < deadline, "never happened: {what}");
+            if Instant::now() >= deadline {
+                let state = self.state.borrow();
+                let engine = state.mpv.as_ref().map(|mpv| {
+                    let place = (mpv.observed_engine_position(), mpv.last_place());
+                    (
+                        place,
+                        mpv.observed_end().is_some(),
+                        mpv.observed_playback_state(),
+                        mpv.observed_playback_diagnostics(),
+                    )
+                });
+                let failure = state.last_load_diagnostic.as_ref();
+                panic!(
+                    "never happened: {what}; {engine:?}, {failure:?}, {:?}",
+                    state.round
+                );
+            }
             if !context.iteration(false) {
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -2319,5 +2341,319 @@ fn a_video_without_a_picture_gives_no_frame_while_any_video_plays() {
         player.poll();
         player.until("the frame is asked for", asked);
         player.settle();
+    });
+}
+
+/// Whether the one film with a place in the documents of `folder` was finished, and its place.
+fn kept(folder: &Path) -> (bool, f64) {
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("jellyfin-viewing-v1-"))
+            {
+                let document: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                let mark = &document["marks"][0];
+                return (mark["finished"] == true, mark["position"].as_f64().unwrap());
+            }
+        }
+    }
+    panic!("no place was kept");
+}
+
+/// #1760: with a real engine. The address of a film opens once, so a repeat stays in it.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_film_that_repeats_goes_on_in_its_open_stream_and_was_watched() {
+    use okp_core::playlist::RepeatMode;
+    on_gtk_thread(|| {
+        let media = matroska(LENGTH as u32, "eng");
+        let server = Server::start_with(vec![film(FILM, "One")], media);
+        for mode in [RepeatMode::One, RepeatMode::All] {
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            player.state.borrow_mut().playlist.set_repeat(mode);
+            let stream = player.stream();
+            let toast = crate::StatusToast::new();
+            let place = || {
+                let state = player.state.borrow();
+                state
+                    .mpv
+                    .as_ref()
+                    .unwrap()
+                    .observed_playback_state()
+                    .time_pos
+            };
+            // As the window does, five times a second.
+            let look = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                crate::playlist_ops::poll_playlist(&player.state);
+                crate::playlist_ops::sync_round(&player.state, Instant::now());
+            };
+            let slot = okp_core::hand_picked_tracks::TrackSlot::Subtitle;
+            assert!(crate::file_choices::pick_track(
+                &player.state,
+                slot,
+                Some(2)
+            ));
+            player.until("the full text is on", || subtitle_on(&player) == Some(2));
+            look();
+            for _ in 0..2 {
+                player.poll_at(LENGTH - 0.5);
+                crate::playback::seek_absolute(&player.state, LENGTH - 1.5);
+                player.until("the end comes near", || {
+                    look();
+                    place().is_some_and(|at| at > LENGTH - 2.0)
+                });
+                player.until("it begins again", || {
+                    look();
+                    place().is_some_and(|at| at > 0.1 && at < 60.0)
+                });
+                player.settle();
+                assert_eq!(player.library.viewing.followed(), Some(stream.clone()));
+                assert_eq!(kept(folder.path()), (true, 0.0), "{mode:?}");
+                assert_eq!(subtitle_on(&player), Some(2), "the choice stays");
+            }
+            // The next round has only begun: what was seen stays seen, also after the film closes.
+            player.poll_at(5.0);
+            assert_eq!(kept(folder.path()), (true, 0.0), "{mode:?}");
+            player.library.follow_playback(None, None, false);
+            player.settle();
+            assert_eq!(kept(folder.path()), (true, 0.0), "{mode:?}");
+            let state = player.state.borrow();
+            assert_eq!(
+                state.media_load_state,
+                network_media::MediaLoadState::Playing
+            );
+            assert_eq!(state.current_url.as_deref(), Some(stream.as_str()));
+        }
+    });
+}
+
+/// With a real engine and the polls of the window: a seek to the end ends the file before it has
+/// arrived, and the film was watched all the same.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_film_that_is_moved_to_its_end_was_watched() {
+    on_gtk_thread(|| {
+        let media = matroska(LENGTH as u32, "eng");
+        let server = Server::start_with(vec![film(FILM, "One")], media);
+        for beyond in [0.0, 5.0] {
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            let toast = crate::StatusToast::new();
+            let polled = Cell::new(Instant::now());
+            // Five times a second.
+            let look = || {
+                if polled.get().elapsed() < Duration::from_millis(200) {
+                    return;
+                }
+                polled.set(Instant::now());
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                crate::playlist_ops::refresh_history(&player.state);
+                crate::playlist_ops::poll_playlist(&player.state);
+                crate::playlist_ops::sync_round(&player.state, Instant::now());
+            };
+            let since = Instant::now();
+            player.until("it plays", || {
+                look();
+                since.elapsed() > Duration::from_secs(1)
+            });
+            assert!(player.library.viewing.followed().is_some());
+            assert!(crate::playback::seek_absolute(
+                &player.state,
+                LENGTH + beyond
+            ));
+            player.until("it ends", || {
+                look();
+                player.library.viewing.followed().is_none()
+            });
+            player.settle();
+            assert_eq!(kept(folder.path()), (true, 0.0), "{beyond} s beyond");
+        }
+    });
+}
+
+/// #1760: a private session sends nothing of a round and keeps nothing.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_film_that_repeats_in_a_private_session_leaves_no_trace() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "One")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        crate::playback::switch_private_session(&player.state);
+        player.poll_at(0.0);
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        let mode = okp_core::playlist::RepeatMode::One;
+        player.state.borrow_mut().playlist.set_repeat(mode);
+        let toast = crate::StatusToast::new();
+        let place = || {
+            let state = player.state.borrow();
+            state
+                .mpv
+                .as_ref()
+                .unwrap()
+                .observed_playback_state()
+                .time_pos
+        };
+        let look = || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
+            crate::playlist_ops::sync_round(&player.state, Instant::now());
+        };
+        look();
+        player.poll_at(LENGTH - 0.5);
+        crate::playback::seek_absolute(&player.state, LENGTH - 1.5);
+        player.until("the end comes near", || {
+            look();
+            place().is_some_and(|at| at > LENGTH - 2.0)
+        });
+        player.until("it begins again", || {
+            look();
+            place().is_some_and(|at| at > 0.1 && at < 60.0)
+        });
+        player.settle();
+        assert_eq!(player.library.viewing.followed(), None);
+        server.never_heard_of_playback();
+        assert!(
+            player
+                .state
+                .borrow()
+                .history
+                .repeat_choices(&PlaylistItem::Url(player.stream()))
+                .is_none()
+        );
+    });
+}
+
+/// #1762: with a real engine and the polls in the order of the window. The server goes away and
+/// the viewer seeks: the place that was played is kept, not the target and not the end.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_film_that_is_cut_short_says_so_and_stays_in_front() {
+    use okp_core::playlist::RepeatMode;
+    on_gtk_thread(|| {
+        // More than the engine and the system hold on the way.
+        let media = matroska(1800, "eng");
+        for (mode, paused, hangs) in [
+            (RepeatMode::Off, false, false),
+            (RepeatMode::Off, false, true),
+            (RepeatMode::One, false, false),
+            (RepeatMode::One, true, false),
+        ] {
+            let what = format!("{mode:?}, paused {paused}, hangs {hangs}");
+            let films = vec![film(FILM, "One"), film(OTHER, "Two")];
+            let server = Server::start_with(films, media.clone());
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            let small = [
+                ("demuxer-max-bytes".to_owned(), "65536".to_owned()),
+                ("demuxer-max-back-bytes".to_owned(), "0".to_owned()),
+            ];
+            let state = player.state.borrow();
+            state.mpv.as_ref().unwrap().apply_options(&small).unwrap();
+            drop(state);
+            open_on_page(&player, &[FILM, OTHER]);
+            film_has_loaded(&player);
+            player.state.borrow_mut().playlist.set_repeat(mode);
+            let stream = player.stream();
+            let toast = crate::StatusToast::new();
+            let poll = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                crate::playlist_ops::refresh_history(&player.state);
+                crate::playlist_ops::poll_playlist(&player.state);
+                crate::playlist_ops::sync_round(&player.state, Instant::now());
+            };
+            let polls_for = |time: Duration| {
+                let since = Instant::now();
+                player.until("a while", || {
+                    poll();
+                    since.elapsed() > time
+                });
+            };
+            let pause = |paused: bool| {
+                let state = player.state.borrow();
+                state.mpv.as_ref().unwrap().set_paused(paused).unwrap();
+            };
+            // Long enough for the place of a look at the start to be another one.
+            polls_for(Duration::from_millis(1500));
+            if paused {
+                pause(true);
+                polls_for(Duration::from_millis(300));
+            }
+            if hangs {
+                server.host.hangs.store(true, Ordering::SeqCst);
+            } else {
+                server.host.away.store(true, Ordering::SeqCst);
+            }
+            assert!(crate::playback::seek_absolute(&player.state, 1500.0));
+            if hangs {
+                // A pause is saved at once, and the server has not refused the seek yet.
+                for paused in [true, false] {
+                    polls_for(Duration::from_millis(500));
+                    assert_ne!(
+                        player.state.borrow().media_load_state,
+                        network_media::MediaLoadState::Failed
+                    );
+                    pause(paused);
+                }
+            }
+            if paused {
+                let keeps_its_place = || {
+                    polls_for(Duration::from_secs(2));
+                    let state = player.state.borrow();
+                    let mpv = state.mpv.as_ref().unwrap();
+                    let places = [mpv.observed_playback_state().time_pos, mpv.last_place()];
+                    assert!(
+                        places.iter().all(|at| at.is_some_and(|at| at < 60.0)),
+                        "{what}: {places:?}"
+                    );
+                };
+                keeps_its_place();
+                pause(false);
+                keeps_its_place();
+                // libmpv itself stands still here for ever, because this file has no picture. With
+                // one there is a card: see `a_refused_seek_never_tells_the_end_as_the_place`.
+                continue;
+            }
+            player.until("the card", || {
+                poll();
+                player.state.borrow().media_load_state == network_media::MediaLoadState::Failed
+            });
+            polls_for(Duration::from_millis(300));
+            // The end of another entry is not about this film.
+            let current = player.state.borrow().current_engine_entry;
+            assert!(current.is_some_and(|entry| entry > 0));
+            assert!(!crate::playlist_ops::film_broke_off(
+                &player.state,
+                Some(0),
+                None
+            ));
+            let state = player.state.borrow();
+            let card = state.last_load_diagnostic.as_ref().unwrap();
+            assert_eq!(card.message, okp_session::repeat_round::BROKE_OFF, "{what}");
+            assert_eq!(state.current_url.as_deref(), Some(stream.as_str()));
+            assert_eq!(state.playlist.list().current_index(), Some(0));
+            let played = state.mpv.as_ref().and_then(okp_mpv::Mpv::last_place);
+            let played = played.expect("the place");
+            assert!(played > 0.6 && played < 60.0, "{what}: {played}");
+            drop(state);
+            // At once: the film can stay on its card, and the next open reads the place.
+            player.settle();
+            let (finished, place) = kept(folder.path());
+            assert!(
+                !finished && (place - played).abs() < 0.2,
+                "{what}: {place}, not {played}"
+            );
+        }
     });
 }

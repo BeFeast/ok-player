@@ -16,4 +16,5 @@ thiserror.workspace = true
 pkg-config.workspace = true
 
 [dev-dependencies]
+okp-core = { path = "../okp-core", features = ["loopback-fixtures"] }
 okp-test-fixtures = { path = "../okp-test-fixtures" }

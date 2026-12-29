@@ -710,7 +710,8 @@ final class JellyfinLibrary {
     @ObservationIgnored private var armed: String?
     /// What was followed when a new content policy was sent, and where it is since. It is followed again once the
     /// policy got through, also when it is paused by then.
-    @ObservationIgnored private var followed: (sample: ViewingSample, moved: Bool)?
+    /// `rounds`: how often it played to its end meanwhile.
+    @ObservationIgnored private var followed: (sample: ViewingSample, moved: Bool, rounds: Int)?
     /// What was open when the viewer cleared the places or switched the private session, or what the
     /// core refused: it is not followed again until it is opened anew.
     @ObservationIgnored private var clearedStream: String?
@@ -1041,6 +1042,7 @@ final class JellyfinLibrary {
         guard film.moved else { return }
         lastSample = film.sample
         lastSent = ProcessInfo.processInfo.systemUptime
+        sendRounds(film.rounds, of: film.sample)
         sendSample(film.sample, stopped: false, finished: false)
     }
 
@@ -1163,7 +1165,7 @@ final class JellyfinLibrary {
         let closed = stop || hides ? lastPlace(besides: copy?.token) : nil
         var goesOn = followed
         if goesOn == nil, let stream = lastSample?.stream ?? armed {
-            goesOn = (lastSample ?? ViewingSample(stream: stream, position: 0, duration: 0, playing: false), false)
+            goesOn = (lastSample ?? ViewingSample(stream: stream, position: 0, duration: 0, playing: false), false, 0)
         }
         clearCatalogue()
         let ends = privateSession || ((stop || hides) && goesOn?.sample.stream != copy?.token)
@@ -2639,7 +2641,11 @@ extension JellyfinLibrary {
                 reset()
             }
         }
-        if let film = followed { followed = guest ? nil : moved(film, to: snapshot) }
+        var rounds = batch?.events.filter { $0 == .filmRepeated }.count ?? 0
+        if var film = followed {
+            if followedStream(of: snapshot) == film.sample.stream { film.rounds += rounds }
+            followed = guest ? nil : moved(film, to: snapshot)
+        }
         guard !guest, viewingWritable, user != nil, !applyingVisibility else { return }
         if let source = snapshot.source, let episodeSource, episodeSource.stream != source.location,
            snapshot.status == .opening || snapshot.status == .playing {
@@ -2654,10 +2660,19 @@ extension JellyfinLibrary {
             return false
         } == true
         let finished = snapshot.endReason == .eof && !failedEnd
+        // Before the next film, which can be in the same batch. Not where the player was last seen: that can be the target of a seek that never arrived.
+        for case .filmCutShort(let place) in batch?.events ?? [] {
+            guard let last = lastSample, place.isFinite, place >= 0 else { continue }
+            lastSample = ViewingSample(stream: last.stream, position: min(place, last.duration),
+                                       duration: last.duration, playing: last.playing)
+        }
         if let previous = lastSample, previous.stream != stream {
             if verifiedFile?.token == previous.stream { verifiedFile = nil }
             if armed == previous.stream { armed = nil }
             lastSample = nil
+            // They were its rounds: the next film has only opened.
+            sendRounds(rounds, of: previous)
+            rounds = 0
             sendSample(previous, stopped: true, finished: finished)
         }
         // A film of a saved playlist or of the last launch's queue has no library play to arm it. The core
@@ -2668,6 +2683,11 @@ extension JellyfinLibrary {
             armed = stream
         }
         guard let stream, armed == stream || lastSample?.stream == stream else { return }
+        // Before a failure in the same batch: those rounds were over by then.
+        if let last = lastSample, rounds > 0 {
+            lastSent = ProcessInfo.processInfo.systemUptime
+            sendRounds(rounds, of: last)
+        }
         let ended = snapshot.status == .ended || snapshot.status == .idle
         if ended && failedEnd {
             if verifiedFile?.token == stream { verifiedFile = nil }
@@ -2678,8 +2698,10 @@ extension JellyfinLibrary {
             }
             return
         }
+        // Nothing is said while a seek is under way: the server can hang, and then refuse it.
+        if snapshot.seeking && !ended { return }
         let playing = snapshot.status == .playing && !snapshot.buffering
-        guard let position = snapshot.timePos ?? lastSample?.position,
+        guard let position = (snapshot.seeking ? nil : snapshot.timePos) ?? lastSample?.position,
               let duration = snapshot.duration ?? lastSample?.duration, duration > 0,
               position.isFinite, duration.isFinite, position >= 0 else { return }
         let sample = ViewingSample(stream: stream, position: position, duration: duration, playing: playing)
@@ -2707,14 +2729,15 @@ extension JellyfinLibrary {
     }
 
     /// Where a film is that goes on while its policy is on its way or owed. `nil` once it is over.
-    private func moved(_ film: (sample: ViewingSample, moved: Bool),
-                       to snapshot: SessionSnapshot) -> (sample: ViewingSample, moved: Bool)? {
+    private func moved(_ film: (sample: ViewingSample, moved: Bool, rounds: Int),
+                       to snapshot: SessionSnapshot) -> (sample: ViewingSample, moved: Bool, rounds: Int)? {
         guard followedStream(of: snapshot) == film.sample.stream,
               snapshot.status == .playing || snapshot.status == .paused else { return nil }
-        guard let position = snapshot.timePos, let duration = snapshot.duration, duration > 0,
+        guard !snapshot.seeking, let position = snapshot.timePos, let duration = snapshot.duration, duration > 0,
               position.isFinite, duration.isFinite, position >= 0 else { return film }
         let playing = snapshot.status == .playing && !snapshot.buffering
-        return (ViewingSample(stream: film.sample.stream, position: position, duration: duration, playing: playing), true)
+        return (ViewingSample(stream: film.sample.stream, position: position, duration: duration, playing: playing), true,
+                film.rounds)
     }
 
     /// A new source was opened by the viewer or came up in the queue, also when the player stays paused over it.
@@ -2732,7 +2755,7 @@ extension JellyfinLibrary {
             openFilmSettles = false
             _ = filmEvent(["event": "begins", "stream": open])
         }
-        if guest, let position = snapshot.timePos, position.isFinite, position >= 0 {
+        if guest, !snapshot.seeking, let position = snapshot.timePos, position.isFinite, position >= 0 {
             _ = filmEvent(["event": "private", "stream": open, "position": position,
                            "playing": snapshot.status == .playing])
         } else if !guest, privateSession {
@@ -2776,6 +2799,14 @@ extension JellyfinLibrary {
         DispatchQueue.main.async { callbacks.forEach { $0() } }
     }
 
+    /// The film was watched to its end `count` times, and is followed on from its start.
+    private func sendRounds(_ count: Int, of sample: ViewingSample) {
+        for _ in 0..<count {
+            sendSample(ViewingSample(stream: sample.stream, position: sample.duration, duration: sample.duration,
+                                     playing: true), stopped: false, finished: true)
+        }
+    }
+
     private func sendSample(_ sample: ViewingSample, stopped: Bool, finished: Bool) {
         let request: [String: Any] = [
             "action": "observe", "stream": sample.stream, "position": sample.position, "duration": sample.duration,
@@ -2799,7 +2830,8 @@ extension JellyfinLibrary {
                 if lastSample?.stream == sample.stream { lastSample = nil }
             }
             if reply.reported == false { problem = "The Jellyfin edition or progress changed. Your local position is saved." }
-            if stopped && quitCallbacks.isEmpty && (reply.saved == true || reply.error != nil) {
+            // Also when nothing was written: the rounds before it have been told meanwhile.
+            if stopped && quitCallbacks.isEmpty {
                 refreshViewingHistory()
             } else if !stopped, reply.saved == true, lastSample?.stream == sample.stream,
                       selection == nil, libraryVisible() {

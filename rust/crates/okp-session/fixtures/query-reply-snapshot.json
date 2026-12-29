@@ -39,7 +39,8 @@
         "title": "film.mkv",
         "video": { "width": 1920, "height": 800, "display_aspect": 2.4 },
         "buffering": false,
-        "cache_ahead": 20.0
+        "cache_ahead": 20.0,
+        "seeking": true
       }
     }
   }

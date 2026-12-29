@@ -25,8 +25,6 @@ pub(crate) type Notice = Rc<dyn Fn(&str)>;
 /// How often a playing film tells the core where it is. The core itself writes far less
 /// often: on the first sample, every 15 s, at a pause and at the stop.
 const CHECKPOINT: Duration = Duration::from_secs(1);
-/// A film that stops this close to its end was watched to the end.
-const END_TOLERANCE: f64 = 1.0;
 
 fn unavailable() -> Value {
     json!({"error":"Jellyfin is unavailable."})
@@ -373,19 +371,60 @@ impl Viewing {
         }
     }
 
-    /// The engine reached the end of `stream`. It counts as watched only when the playhead
-    /// was there: a dropped connection ends a stream too.
+    /// The engine reached the end of `stream`, and the film was watched. Where it was last seen says
+    /// nothing: a seek to the end ends the file before it has arrived. A connection that broke does
+    /// not come here, see `film_broke_off`.
     pub(crate) fn reached_end(&self, stream: &str) {
-        let finished = {
+        let ends_here = {
+            let tracking = self.tracking.borrow();
+            tracking.as_ref().is_some_and(|t| t.stream == stream)
+        };
+        if ends_here {
+            self.stop(true);
+        }
+    }
+
+    /// `stream` played to its end and begins again: the film was watched, and it is followed on.
+    pub(crate) fn repeated(&self, stream: &str) {
+        let (client, last) = {
             let tracking = self.tracking.borrow();
             let Some(tracking) = tracking.as_ref().filter(|t| t.stream == stream) else {
                 return;
             };
-            tracking
-                .last
-                .is_some_and(|last| last.position >= last.duration - END_TOLERANCE)
+            // Also while a new policy is on its way: the request waits for it, as at any end.
+            let Some(last) = tracking.last else {
+                return;
+            };
+            (Arc::clone(&tracking.client), last)
         };
-        self.stop(finished);
+        let me = self.me.clone();
+        self.send(client, &observe(stream, last, false, true), move |reply| {
+            if let Some(me) = me.upgrade()
+                && let Some(error) = reply["error"].as_str()
+                && reply["unknown"] != true
+            {
+                me.say(error);
+            }
+        });
+    }
+
+    /// The connection broke when `stream` was at `place`, whatever was seen of it last. The place
+    /// is saved now: the film can stay on its card, and the next open reads it.
+    pub(crate) fn cut_short(&self, stream: &str, place: f64) {
+        let last = {
+            let mut tracking = self.tracking.borrow_mut();
+            let Some(last) = tracking
+                .as_mut()
+                .filter(|tracking| tracking.stream == stream)
+                .and_then(|tracking| tracking.last.as_mut())
+            else {
+                return;
+            };
+            last.position = place.clamp(0.0, last.duration);
+            last.playing = false;
+            *last
+        };
+        self.checkpoint(last);
     }
 
     /// Stop following the film and save its last place.

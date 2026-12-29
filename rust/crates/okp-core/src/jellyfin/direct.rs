@@ -1,7 +1,7 @@
 //! One-shot, in-process handoff to libmpv's read-only stream API. No local
 //! listener, cookies, persistent URL or globally configured HTTP headers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -675,6 +675,11 @@ pub(super) struct BlockCache {
 }
 
 impl BlockCache {
+    /// The block that was read last.
+    fn newest(&self) -> &[u8] {
+        self.blocks.first().map_or(&[], |(_, data)| data)
+    }
+
     pub(super) fn read(
         &mut self,
         offset: u64,
@@ -698,9 +703,47 @@ impl BlockCache {
     }
 }
 
+/// Films whose last read failed, by location. The engine takes that for an end of the file, and
+/// asks nobody why. The stream can be closed before a shell looks.
+static BROKEN: LazyLock<Mutex<VecDeque<String>>> = LazyLock::new(Mutex::default);
+const MAX_BROKEN: usize = 32;
+
+fn broken() -> MutexGuard<'static, VecDeque<String>> {
+    BROKEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn remember(location: &str, well: bool) {
+    if location.is_empty() {
+        return; // a sidecar or a still: nobody asks about it
+    }
+    let mut broken = broken();
+    broken.retain(|broken| broken != location);
+    if !well {
+        if broken.len() == MAX_BROKEN {
+            broken.pop_front();
+        }
+        broken.push_back(location.to_owned());
+    }
+}
+
+/// For the tests of the engine, which have no server.
+#[cfg(feature = "loopback-fixtures")]
+#[doc(hidden)]
+pub fn set_broke_off(location: &str, broke: bool) {
+    remember(location, !broke);
+}
+
+/// Whether the stream at `location` stopped because the server or the account went away, and not
+/// because everything was read.
+#[must_use]
+pub fn broke_off(location: &str) -> bool {
+    broken().iter().any(|broken| broken == location)
+}
+
 /// Absolute seek with a per-original RAM cache. The reader never keeps a
 /// session alive. Signing out also prevents further reads of buffered bytes.
 pub struct DirectStream {
+    location: String,
     _initial_subtitle: Option<tempfile::NamedTempFile>,
     source: Original,
     offset: u64,
@@ -716,6 +759,7 @@ pub struct DirectStream {
 impl DirectStream {
     fn audio_only(source: Original) -> Self {
         Self {
+            location: String::new(),
             source,
             _initial_subtitle: None,
             offset: 0,
@@ -736,6 +780,7 @@ impl DirectStream {
         if let Some(source) = still::take(location) {
             return Some(Self::audio_only(source));
         }
+        remember(location, true);
         // Resolve a saved edition only when the decoder reaches that row.
         // Never hold the registry or handoff locks during network access.
         let saved = music::open(location).or_else(|| saved::open(location));
@@ -784,6 +829,7 @@ impl DirectStream {
             entry.initial.chosen,
         );
         Some(Self {
+            location: location.to_owned(),
             _initial_subtitle: entry.initial.file,
             _audio: audio::Lease::register(location, &entry.source, entry.audio),
             _clip: clip::ClipLease::register(location, &entry.source),
@@ -795,6 +841,11 @@ impl DirectStream {
             _focus: Some(focus),
             _subtitles: Some(subtitles),
         })
+    }
+
+    /// Remember how the last read of the stream went. See [`broke_off`].
+    fn went(&self, well: bool) {
+        remember(&self.location, well);
     }
 
     pub fn size(&self) -> i64 {
@@ -811,6 +862,17 @@ impl DirectStream {
 
     /// Return a bounded window for the decoder to copy to its own buffer.
     pub fn read_chunk(&mut self, limit: usize) -> io::Result<&[u8]> {
+        let read = self.read_next(limit);
+        // An empty one, at the end or for nothing, says nothing about the server.
+        if !matches!(read, Ok((_, 0))) {
+            self.went(read.is_ok());
+        }
+        let (start, count) = read?;
+        Ok(&self.cache.newest()[start..start + count])
+    }
+
+    /// Where the window is in the newest block of the cache, and how long it is.
+    fn read_next(&mut self, limit: usize) -> io::Result<(usize, usize)> {
         let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
         let server = self
             .source
@@ -822,7 +884,7 @@ impl DirectStream {
             return Err(denied());
         }
         if limit == 0 || self.offset == self.source.length {
-            return Ok(&[]);
+            return Ok((0, 0));
         }
         let data = self
             .cache
@@ -833,8 +895,9 @@ impl DirectStream {
         if server.stopped() || !self.source.grant.active() {
             return Err(denied());
         }
-        let count = limit.min(data.len());
+        let left = data.len();
+        let count = limit.min(left);
         self.offset += count as u64;
-        Ok(&data[..count])
+        Ok((self.cache.newest().len() - left, count))
     }
 }

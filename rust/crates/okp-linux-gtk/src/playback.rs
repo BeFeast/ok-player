@@ -867,6 +867,10 @@ pub(crate) fn step_frame(state: &Rc<RefCell<PlayerState>>, forward: bool) -> boo
 fn advance_seek_generation(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
     state.seek_generation = state.seek_generation.wrapping_add(1);
+    state.round.sought(Instant::now());
+    if let Some(mpv) = state.mpv.as_ref() {
+        mpv.started_again();
+    }
     state.resolved_playback.seeked();
 }
 

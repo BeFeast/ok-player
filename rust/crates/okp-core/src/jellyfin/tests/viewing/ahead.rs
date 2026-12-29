@@ -813,3 +813,116 @@ fn a_decision_behind_another_sign_in_is_about_that_account() {
     request(&mut client, no);
     assert!(shares(dir.path()));
 }
+
+/// The film played to its end and goes on from its start.
+fn round(stream: &Value) -> Value {
+    let mut sample = observe(stream, 7200.0, false);
+    sample["finished"] = true.into();
+    sample
+}
+
+/// The film is open and the server hears of it. What it says of the film comes from `answers`.
+fn told_to_the_server(
+    dir: &Path,
+    answers: Answers,
+) -> (Jellyfin, Places, Value, thread::JoinHandle<Vec<Request>>) {
+    let mut all = vec![
+        (200, account(1), ""),
+        (200, page(), ""),
+        edit(),
+        (206, vec![0], PROBE),
+        stamp(),
+    ];
+    all.extend(answers);
+    let (url, calls) = serve_with_headers(all);
+    let mut client = Jellyfin::default();
+    let places = client.places();
+    login(&mut client, &url);
+    request(&mut client, scope_of(dir));
+    request(&mut client, json!({"action":"history"}));
+    request(&mut client, json!({"action":"consent","enabled":true}));
+    let stream = play(&mut client);
+    (client, places, stream, calls)
+}
+
+fn scope_of(dir: &Path) -> Value {
+    policy(dir, true, false)
+}
+
+/// What the server says of the film after `count` viewings.
+fn seen(count: u64) -> (u16, Vec<u8>, &'static str) {
+    let mut data = progress(0);
+    data["Played"] = true.into();
+    data["PlayCount"] = count.into();
+    data["LastPlayedDate"] = format!("2099-01-0{count}T00:00:00Z").into();
+    (200, serde_json::to_vec(&data).unwrap(), "")
+}
+
+fn posts(calls: thread::JoinHandle<Vec<Request>>) -> Vec<Value> {
+    let calls = calls.join().unwrap();
+    let posts = calls.iter().filter(|call| call.line.contains("Playing/"));
+    posts
+        .map(|call| call.body["PositionTicks"].clone())
+        .collect()
+}
+
+/// #1760: a server that fails at the end of a round loses that report, and not the film.
+#[test]
+fn a_report_that_fails_between_two_rounds_does_not_end_the_following() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok = (204, vec![], "");
+    let (mut client, _, stream, calls) = told_to_the_server(
+        dir.path(),
+        vec![
+            edit(),
+            stamp(),
+            (500, vec![], ""),
+            edit(),
+            stamp(),
+            ok,
+            seen(2),
+        ],
+    );
+    request(&mut client, observe(&stream, 7190.0, false));
+    let failed = request(&mut client, round(&stream));
+    assert!(failed["error"].is_string(), "{failed}");
+    assert_eq!(failed["watching"], true, "{failed}");
+    let next = request(&mut client, observe(&stream, 20.0, false));
+    assert!(next["error"].is_null(), "{next}");
+    let told = request(&mut client, round(&stream));
+    assert_eq!(told["reported"], true, "{told}");
+    assert_eq!(posts(calls), [72_000_000_000u64; 2]);
+}
+
+/// Two rounds of a short film can wait for one slow server.
+#[test]
+fn a_round_that_waited_is_compared_with_what_the_one_before_it_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok = (204, vec![], "");
+    let (mut client, places, stream, calls) = told_to_the_server(
+        dir.path(),
+        vec![
+            edit(),
+            stamp(),
+            ok.clone(),
+            seen(2),
+            edit(),
+            seen(2),
+            ok,
+            seen(3),
+        ],
+    );
+    request(&mut client, observe(&stream, 7190.0, false));
+    // Both are on disk, and both reports still wait.
+    let waiting = [(); 2].map(|()| {
+        let mut sample = round(&stream);
+        sample["ask"] = ahead(&places, &sample).unwrap()["ask"].clone();
+        assert!(sample["ask"].is_u64());
+        sample
+    });
+    for sample in waiting {
+        let told = request(&mut client, sample);
+        assert_eq!(told["reported"], true, "{told}");
+    }
+    assert_eq!(posts(calls), [72_000_000_000u64; 2]);
+}

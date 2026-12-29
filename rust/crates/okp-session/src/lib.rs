@@ -82,6 +82,8 @@ pub mod queue_prefetch;
 #[cfg(feature = "engine")]
 pub mod reconcile;
 #[cfg(feature = "engine")]
+pub mod repeat_round;
+#[cfg(feature = "engine")]
 pub mod replay_cache;
 #[cfg_attr(not(feature = "engine"), allow(dead_code))]
 pub mod replay_share;

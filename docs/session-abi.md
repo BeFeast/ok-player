@@ -125,7 +125,9 @@ A position before the start of the media (a negative `resume_from` or absolute
 
 The snapshot carries `status`, `source`, `time_pos`, `duration`, `volume`,
 `mute`, `speed`, `subtitle_delay`, `tracks`, `chapters`, `end_reason`, `title`,
-`video` (`width`, `height`, `display_aspect`), `buffering` and `cache_ahead`.
+`video` (`width`, `height`, `display_aspect`), `buffering`, `cache_ahead` and
+`seeking`. While `seeking` is true, `time_pos` is where the player is going and
+not yet a place: a server can still refuse it, so a shell does not keep it.
 
 The golden documents in `rust/crates/okp-session/fixtures/` (the playlist's
 are the `playlist-*.json` ones) pin every shape and every enum value. Change
@@ -670,6 +672,13 @@ the latest value of every snapshot field that changed since the previous batch,
 in snapshot order, each as `{"<field>":{"value":...}}`. A field that changed
 several times between drains appears once. Applying the changes in order to the
 snapshot from a query gives the session's state as of the drain.
+
+`film_repeated {}` says that a film of a server played to its end and begins
+again in the same open stream: the source stays and `status` never says `ended`.
+A shell that keeps the place in the film marks it as watched and follows it on.
+`film_cut_short {place}` says that the connection to the server broke, with the
+place that was last played: `time_pos` can have been the target of a seek that
+never arrived.
 
 `error` events (`kind`, `message`, `request_id` when the error answers a
 command), `history` events and `notice` events (see Status surface and

@@ -499,6 +499,8 @@ struct SessionSnapshot: Codable, Equatable {
     var video: VideoGeometry?
     var buffering = false
     var cacheAhead: Double?
+    /// `timePos` is where the player is going. It has not arrived, so that is no place to keep.
+    var seeking = false
 
     /// Apply one change of a `snapshot_changed` event, as the Rust
     /// `SessionSnapshot::apply` does.
@@ -519,6 +521,7 @@ struct SessionSnapshot: Codable, Equatable {
         case .video(let value): video = value
         case .buffering(let value): buffering = value
         case .cacheAhead(let value): cacheAhead = value
+        case .seeking(let value): seeking = value
         }
     }
 }
@@ -540,6 +543,7 @@ enum SnapshotChange: Codable, Equatable {
     case video(value: VideoGeometry?)
     case buffering(value: Bool)
     case cacheAhead(value: Double?)
+    case seeking(value: Bool)
 }
 
 /// One entry of a drained batch: at most one `snapshotChanged`, first; then at
@@ -554,6 +558,10 @@ enum Event: Codable, Equatable {
     case history(event: HistoryEvent)
     /// A one-line message for the toast (Status/StatusRules.swift).
     case notice(text: String)
+    /// The film played to its end and begins again in the same open stream.
+    case filmRepeated
+    /// The connection broke in the middle of a film, which was last played at `place`.
+    case filmCutShort(place: Double)
     /// Local sidecar lyrics state changed; query `lyrics` again.
     case lyricsChanged
     /// Karaoke state changed; query `karaoke` again.

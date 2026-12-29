@@ -735,6 +735,52 @@ fn next_episode_is_an_explicit_choice_after_local_eof_without_remote_writes() {
     assert!(log[5].line.contains("limit=2"));
 }
 
+/// #1760: a film that repeats in the open player was watched at the end of every round.
+#[test]
+fn a_film_that_repeats_is_watched_each_round_and_followed_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(9), ""),
+        (200, page(), ""),
+        (200, original(&["cut"]), ""),
+        (206, vec![0], PROBE),
+        (200, page(), ""),
+        (200, page(), ""),
+        (200, page(), ""),
+        (200, page(), ""),
+        (200, page(), ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    let stream = &play["stream"];
+    let shown = |client: &mut Jellyfin| {
+        let row = request(client, json!({"action":"history"}))["items"][0].clone();
+        (row["played"].clone(), row["position"].clone())
+    };
+    for _ in 0..2 {
+        request(&mut client, observe(stream, 7190.0, false));
+        let mut end = observe(stream, 7200.0, false);
+        end["finished"] = true.into();
+        assert_eq!(request(&mut client, end)["saved"], true);
+        assert_eq!(shown(&mut client), (json!(true), json!(0.0)));
+        // Nothing at the start of the next round takes that back: no place, no pause.
+        let mut pause = observe(stream, 61.0, false);
+        pause["playing"] = false.into();
+        for sample in [observe(stream, 60.0, false), pause] {
+            assert!(request(&mut client, sample)["error"].is_null());
+        }
+        assert_eq!(shown(&mut client), (json!(true), json!(0.0)));
+    }
+    // Nor does the end of it, as after a start that failed.
+    assert!(request(&mut client, observe(stream, 0.0, true))["error"].is_null());
+    assert_eq!(shown(&mut client), (json!(true), json!(0.0)));
+    drop(client);
+    drop(calls);
+}
+
 #[test]
 fn home_links_only_the_confirmed_previous_address_and_keeps_newer_local_progress() {
     let dir = tempfile::tempdir().unwrap();

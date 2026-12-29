@@ -2508,6 +2508,14 @@ pub(crate) fn drain_mpv_events(
                 );
                 if failed && fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
+                } else if !failed
+                    && crate::playlist_ops::film_broke_off(
+                        state,
+                        playlist_entry_id,
+                        path.as_deref(),
+                    )
+                {
+                    // Its card is in front.
                 } else if !failed && !handle_interrupted_eof(state, path.as_deref(), last_duration)
                 {
                     let advanced = current_item_ended(

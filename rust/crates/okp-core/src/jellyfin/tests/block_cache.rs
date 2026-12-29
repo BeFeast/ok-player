@@ -1,4 +1,5 @@
 use super::*;
+use crate::jellyfin::broke_off;
 use crate::jellyfin::direct::BlockCache;
 use std::sync::{Arc, Mutex};
 
@@ -436,4 +437,67 @@ fn changed_original_invalidates_already_buffered_ranges() {
     let requests = calls.join().unwrap();
     assert_eq!(requests[6].range, "bytes=2097154-2097154");
     assert_eq!(requests[6].validator, "\"one\"");
+}
+
+/// #1762: the engine cannot tell a film that was cut short from one that has ended.
+#[test]
+fn a_stream_knows_whether_it_ended_or_broke_off() {
+    const MIB: usize = 1024 * 1024;
+    const TAIL: &str = "Content-Range: bytes 1048576-2097151/2097152\r\nETag: \"one\"\r\n";
+    let mut answers = 0;
+    let (address, calls) = serve_with_writer(
+        vec![
+            (200, LOGIN.as_bytes().to_vec(), ""),
+            (200, item_page(), ""),
+            (200, playback_info("edition"), ""),
+            (
+                206,
+                vec![7],
+                "Content-Range: bytes 0-0/2097152\r\nETag: \"one\"\r\n",
+            ),
+            (
+                206,
+                vec![7; MIB],
+                "Content-Range: bytes 0-1048575/2097152\r\nETag: \"one\"\r\n",
+            ),
+            // Closed in good order, and too early.
+            (206, vec![8; MIB], TAIL),
+            (206, vec![8; MIB], TAIL),
+        ],
+        |_| {},
+        move |stream, bytes| {
+            answers += 1;
+            let short = answers == 6;
+            let bytes = if short { &bytes[..1000] } else { bytes };
+            stream.write_all(bytes).unwrap();
+        },
+    );
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"play","id":ID}));
+    let location = reply["stream"].as_str().unwrap();
+    let mut reader = DirectStream::open(location).unwrap();
+    let read_to = |reader: &mut DirectStream, mut from: usize, to: usize| {
+        while from < to {
+            from += reader.read_chunk(MIB / 8).unwrap().len();
+        }
+    };
+    read_to(&mut reader, 0, MIB);
+    assert!(!broke_off(location));
+    assert!(reader.read_chunk(MIB / 8).is_err());
+    assert!(broke_off(location));
+    assert!(reader.read_chunk(0).unwrap().is_empty());
+    assert!(broke_off(location), "nothing was read");
+    // The server is back: what failed before is over.
+    read_to(&mut reader, MIB, 2 * MIB);
+    assert!(!broke_off(location));
+    assert!(reader.read_chunk(1).unwrap().is_empty());
+    assert!(!broke_off(location), "a whole film");
+    // The account leaves, and the shell looks when the stream is closed already.
+    drop(client);
+    assert!(reader.read_chunk(1).is_err());
+    drop(reader);
+    assert!(broke_off(location));
+    let _ = DirectStream::open(location);
+    assert!(!broke_off(location), "an open starts anew");
+    drop(calls);
 }

@@ -1373,6 +1373,183 @@ extension JellyfinViewingTests {
         XCTAssertNotNil(library.viewingProblem)
     }
 
+    /// #1760: the film goes on in the same stream, and each round was watched. Not in a private session.
+    func testAFilmThatRepeatsIsWatchedEachRoundAndFollowedOn() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var samples: [[String: Any]] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe": samples.append(request); reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        let again = EventBatch(schemaVersion: 1, events: [.filmRepeated])
+        func show(_ place: Double, guest: Bool = false, batch: EventBatch? = nil) {
+            library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: place, duration: 7200),
+                                    privateSession: guest, batch: batch)
+        }
+        library.resumeViewing(title) { _, _ in }
+        show(7199)
+        for _ in 0..<2 { show(0, batch: again) }
+        let ends = samples.filter { $0["finished"] as? Bool == true }
+        XCTAssertEqual(ends.count, 2)
+        XCTAssertTrue(ends.allSatisfy { $0["stopped"] as? Bool == false && $0["position"] as? Double == 7200 })
+        XCTAssertFalse(samples.contains { $0["stopped"] as? Bool == true })
+        show(0, guest: true, batch: again)
+        XCTAssertEqual(samples.filter { $0["finished"] as? Bool == true }.count, 2)
+    }
+
+    /// Two rounds and a start that failed can come in one batch: each round was watched, and then it stopped.
+    func testRoundsAreToldInOrderBeforeTheFailureOfTheNext() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var samples: [[String: Any]] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe": samples.append(request); reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        library.resumeViewing(title) { _, _ in }
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 7199, duration: 7200),
+                                privateSession: false)
+        samples = []
+        let batch = EventBatch(schemaVersion: 1, events: [
+            .filmRepeated, .filmRepeated, .error(kind: .loadFailed, message: "Gone", requestId: nil),
+        ])
+        library.observePlayback(SessionSnapshot(status: .ended, source: source, timePos: 0, duration: 7200,
+                                                endReason: .error), privateSession: false, batch: batch)
+        XCTAssertEqual(samples.map { $0["finished"] as? Bool }, [true, true, false])
+        XCTAssertEqual(samples.map { $0["stopped"] as? Bool }, [false, false, true])
+    }
+
+    /// #1762: the player was last seen at the target of a seek that never arrived.
+    func testAFilmThatIsCutShortKeepsThePlaceThatWasPlayed() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var stops: [[String: Any]] = []
+        var lists = 0
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": lists += 1; reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe":
+                if request["stopped"] as? Bool == true { stops.append(request) }
+                reply(JellyfinReply())
+            default: break
+            }
+        }
+        library.resumeViewing(title) { _, _ in }
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 5000, duration: 7200),
+                                privateSession: false)
+        lists = 0
+        let batch = EventBatch(schemaVersion: 1, events: [
+            .filmCutShort(place: 3150), .error(kind: .loadFailed, message: "Lost", requestId: nil),
+        ])
+        library.observePlayback(SessionSnapshot(status: .ended, source: source, timePos: 7200, duration: 7200,
+                                                endReason: .error), privateSession: false, batch: batch)
+        XCTAssertEqual(stops.map { $0["position"] as? Double }, [3150])
+        XCTAssertEqual(stops.map { $0["finished"] as? Bool }, [false])
+        XCTAssertEqual(lists, 1, "the shelves are read again, also when nothing new was written")
+    }
+
+    /// The server hangs while the viewer seeks. Buffering looks like a pause then, which is told at once.
+    func testNothingIsToldOfAPlaceThatASeekHasNotReached() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        let next = MediaSource(kind: .url, location: "okpjellyfin://two/Jellyfin.mkv")
+        var places: [Double?] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe": places.append(request["position"] as? Double); reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        func shows(_ position: Double, seeking: Bool = false, buffering: Bool = false, of source: MediaSource? = nil, _ events: [Event] = []) {
+            var snapshot = SessionSnapshot(status: .playing, source: source, timePos: position, duration: 7200)
+            (snapshot.seeking, snapshot.buffering) = (seeking, buffering)
+            library.observePlayback(snapshot, privateSession: false, batch: EventBatch(schemaVersion: 1, events: events))
+        }
+        library.resumeViewing(title) { _, _ in }
+        shows(3150, of: source)
+        shows(5000, seeking: true, of: source)
+        shows(5000, seeking: true, buffering: true, of: source)
+        XCTAssertEqual(places, [3150])
+        // It broke, and the viewer has opened another film by the time that is told.
+        shows(1, of: next, [.filmCutShort(place: 3151)])
+        XCTAssertEqual(places.prefix(2), [3150, 3151])
+    }
+
+    /// A round and the step to the next film can come in one batch.
+    func testTheLastRoundOfAFilmIsNotGivenToTheNext() {
+        let title = movie()
+        let first = MediaSource(kind: .url, location: "okpjellyfin://one/Jellyfin.mkv")
+        let next = MediaSource(kind: .url, location: "okpjellyfin://two/Jellyfin.mkv")
+        var ends: [String?] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: first.location))
+            case "observe":
+                if request["finished"] as? Bool == true { ends.append(request["stream"] as? String) }
+                reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        library.resumeViewing(title) { _, _ in }
+        library.observePlayback(SessionSnapshot(status: .playing, source: first, timePos: 7199, duration: 7200),
+                                privateSession: false)
+        library.observePlayback(SessionSnapshot(status: .playing, source: next, timePos: 1, duration: 5400),
+                                privateSession: false, batch: EventBatch(schemaVersion: 1, events: [.filmRepeated]))
+        XCTAssertEqual(ends, [first.location])
+    }
+
+    /// #1760: a round that ends while a new content policy is on its way is told once the policy is there.
+    func testARoundThatEndsUnderANewPolicyIsNotLost() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var samples: [[String: Any]] = []
+        var policies: [(JellyfinReply) -> Void] = []
+        var holds = false
+        let library = JellyfinLibrary { [profile] request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility":
+                XCTAssertNotNil(profile)
+                if holds { policies.append(reply) } else { reply(JellyfinReply(viewing: true, writable: true)) }
+            case "resume", "recent": reply(JellyfinReply(items: []))
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe": samples.append(request); reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        library.configureHistory(directory: profile)
+        library.connect(password: "fixture")
+        func show(_ place: Double, batch: EventBatch? = nil) {
+            library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: place, duration: 7200),
+                                    privateSession: false, batch: batch)
+        }
+        library.resumeViewing(title) { _, _ in }
+        show(7199)
+        holds = true
+        library.setShowAdult(true)
+        XCTAssertEqual(policies.count, 1)
+        samples = []
+        show(0, batch: EventBatch(schemaVersion: 1, events: [.filmRepeated]))
+        show(3)
+        XCTAssertTrue(samples.isEmpty)
+        policies.first?(JellyfinReply(viewing: true, writable: true))
+        XCTAssertEqual(samples.map { $0["finished"] as? Bool }, [true, false])
+    }
+
     func testDecoderFailureReportedAtEOFStopsAtTheLastActualSample() {
         let title = movie()
         let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")

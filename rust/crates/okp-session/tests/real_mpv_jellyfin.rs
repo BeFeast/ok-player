@@ -189,6 +189,448 @@ fn movie_page_starts_with_selected_external_audio_and_subtitles() {
     exercise_playback(true);
 }
 
+/// A server that answers any number of requests until it goes away. While it hangs, the middle of
+/// the film does not come, and after a while the connection closes.
+fn serve_film(data: Vec<u8>, container: &'static str) -> (String, Flag, Flag) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let data = std::sync::Arc::new(data);
+    let away = std::sync::Arc::new(AtomicBool::new(false));
+    let gone = std::sync::Arc::clone(&away);
+    let hangs = std::sync::Arc::new(AtomicBool::new(false));
+    let hanging = std::sync::Arc::clone(&hangs);
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            if gone.load(Ordering::SeqCst) {
+                continue;
+            }
+            let gone = std::sync::Arc::clone(&gone);
+            let hangs = std::sync::Arc::clone(&hanging);
+            let data = std::sync::Arc::clone(&data);
+            std::thread::spawn(move || {
+                let mut input = BufReader::new(client.try_clone().unwrap());
+                let mut line = String::new();
+                input.read_line(&mut line).unwrap();
+                let (mut length, mut range) = (0, (0, data.len() - 1));
+                for header in input.by_ref().lines() {
+                    let header = header.unwrap().to_ascii_lowercase();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if let Some((from, to)) = header
+                        .strip_prefix("range: bytes=")
+                        .and_then(|value| value.split_once('-'))
+                    {
+                        let last = data.len() - 1;
+                        range = (from.parse().unwrap(), to.parse().unwrap_or(last).min(last));
+                    }
+                }
+                input.read_exact(&mut vec![0; length]).unwrap();
+                let of_film = line.contains("/stream?");
+                let (status, extra, body) = if of_film {
+                    let (from, to) = range;
+                    let extra = format!("Content-Range: bytes {from}-{to}/{}\r\n", data.len());
+                    (206, extra, data[from..=to].to_vec())
+                } else {
+                    let reply = if line.contains("Authenticate") {
+                        json!({"User":{"Name":"Harbour"},"AccessToken":"synthetic-secret"})
+                    } else if line.contains("PlaybackInfo") {
+                        json!({"MediaSources":[{"Id":EDITION,"Protocol":"File",
+                            "SupportsDirectPlay":true,"Container":container,"MediaStreams":[]}]})
+                    } else {
+                        json!({"Items":[{"Id":MOVIE,"Name":"By the Sea","Type":"Movie"}]})
+                    };
+                    (200, String::new(), reply.to_string().into_bytes())
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n{extra}\r\n",
+                    body.len()
+                );
+                // The player can go away in the middle of an answer.
+                if client.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                let middle = data.len() * 3 / 10..data.len() * 9 / 10;
+                for (index, part) in body.chunks(65536).enumerate() {
+                    let at = range.0 + index * 65536;
+                    if of_film && middle.contains(&at) && hangs.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1500));
+                        return;
+                    }
+                    // Closed in good order, before everything that was promised.
+                    if gone.load(Ordering::SeqCst) || client.write_all(part).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (address, away, hangs)
+}
+
+type Flag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// Six seconds of picture and sound with a subtitle until 9.5 s: the file says it is longer than
+/// what plays. Some megabytes, so that the engine needs the server again and again.
+fn long_subtitle(root: &Path) -> Option<Vec<u8>> {
+    let ffmpeg = discover_ffmpeg(&ClipExporterConfig::default())?;
+    let text = root.join("long.srt");
+    std::fs::write(&text, "1\n00:00:00,100 --> 00:00:09,500\nHarbour\n").unwrap();
+    let path = root.join("film.mkv");
+    let made = std::process::Command::new(ffmpeg)
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc2=s=640x360:r=24:d=6", "-f", "lavfi", "-i"])
+        .args(["sine=440:d=6", "-i"])
+        .arg(&text)
+        .args(["-map", "0", "-map", "1", "-map", "2", "-c:a", "aac"])
+        .args(["-c:s", "srt", "-c:v", "mpeg4", "-g", "12", "-b:v", "24M"])
+        .args(["-minrate", "24M", "-maxrate", "24M", "-bufsize", "24M"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let film = std::fs::read(path).unwrap();
+    assert!(film.len() > 12 << 20, "{} bytes", film.len());
+    Some(film)
+}
+
+/// A library film that plays from `place`, and what the session told since.
+struct LibraryFilm {
+    session: Session,
+    library: Jellyfin,
+    away: Flag,
+    hangs: Flag,
+    rounds: usize,
+    ends: usize,
+    failures: Vec<String>,
+}
+
+impl LibraryFilm {
+    fn plays(root: &Path, repeats: bool, place: f64) -> Option<Self> {
+        Self::opens(root, repeats, place, false)
+    }
+
+    fn opens(root: &Path, repeats: bool, place: f64, hanging: bool) -> Option<Self> {
+        use okp_session::playlist::{PlaylistAction, RepeatMode};
+        use okp_session::protocol::MpvOption;
+        let film = long_subtitle(root)?;
+        let mut library = Jellyfin::default();
+        let mut send = |payload: Value| library.request(payload.to_string().as_bytes());
+        let (server, away, hangs) = serve_film(film, "mkv");
+        hangs.store(hanging, std::sync::atomic::Ordering::SeqCst);
+        send(json!({"action":"login","server":server,"username":"Harbour","password":"demo"}));
+        send(json!({"action":"recent"}));
+        let prepared = send(json!({"action":"play","id":MOVIE}));
+        let mut config = headless_config(root);
+        // Little stays in memory, as with a film of an ordinary length.
+        for (name, value) in [
+            ("demuxer-max-bytes", "65536"),
+            ("demuxer-max-back-bytes", "0"),
+        ] {
+            config.mpv_options.push(MpvOption {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+        let session = Session::new(&config).expect("libmpv starts");
+        session.dispatch(&Command::Open {
+            source: MediaSource::url(prepared["stream"].as_str().unwrap()),
+            resume_from: Some(place),
+            audio_track: None,
+            subtitle_track: None,
+        });
+        if repeats {
+            let mode = RepeatMode::One;
+            let action = PlaylistAction::SetRepeat { mode };
+            session.dispatch(&Command::Playlist { action });
+        }
+        assert!(wait_for(|| session.snapshot().duration.is_some()));
+        assert!(session.snapshot().duration.unwrap() > 9.0);
+        session.dispatch(&Command::SetPaused { paused: false });
+        Some(Self {
+            session,
+            library,
+            away,
+            hangs,
+            rounds: 0,
+            ends: 0,
+            failures: Vec::new(),
+        })
+    }
+
+    fn look(&mut self) {
+        use okp_session::protocol::SnapshotChange;
+        for event in self.session.drain_events() {
+            match event {
+                Event::FilmRepeated {} => self.rounds += 1,
+                Event::Error { message, .. } => self.failures.push(message),
+                Event::SnapshotChanged { changes } => {
+                    let ended = |change: &&SnapshotChange| {
+                        matches!(
+                            change,
+                            SnapshotChange::Status {
+                                value: Status::Ended | Status::Paused
+                            }
+                        )
+                    };
+                    self.ends += changes.iter().filter(ended).count();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let there = wait_for(|| {
+            self.look();
+            done(self)
+        });
+        let Self {
+            rounds, failures, ..
+        } = self;
+        let snapshot = self.session.snapshot();
+        assert!(there, "{what}: {rounds} rounds, {failures:?}, {snapshot:?}");
+    }
+}
+
+/// #1760: the address of a library film opens once, so a repeat stays in the open stream, with
+/// everything the viewer chose. The account that goes away ends it with one failure.
+#[test]
+fn a_library_film_repeats_in_its_open_stream_until_its_account_leaves() {
+    use okp_session::protocol::{EndReason, TrackKind};
+    let _lock = engine_lock();
+    let root = unique_temp_dir("okp-jellyfin-repeat");
+    let Some(mut film) = LibraryFilm::plays(root.path(), true, 4.0) else {
+        return;
+    };
+    let text = |film: &LibraryFilm| {
+        let tracks = film.session.snapshot().tracks;
+        let text = tracks.iter().find(|it| it.kind == TrackKind::Subtitle);
+        text.map(|text| (text.id, text.selected))
+    };
+    film.until("the tracks are there", |film| text(film).is_some());
+    let (id, on) = text(&film).unwrap();
+    let id = (!on).then_some(id);
+    film.session.dispatch(&Command::SelectTrack {
+        kind: TrackKind::Subtitle,
+        id,
+    });
+    film.until("the choice is there", |film| {
+        text(film).is_some_and(|(_, now)| now != on)
+    });
+    film.look();
+    film.ends = 0;
+    film.until("two rounds", |film| film.rounds == 2);
+    assert_eq!((film.ends, film.failures.len()), (0, 0));
+    assert_eq!(text(&film).unwrap().1, !on, "the choice stays");
+    film.library = Jellyfin::default();
+    film.until("it ends", |film| film.ends > 0);
+    film.look();
+    assert_eq!(film.failures.len(), 1, "one card: {:?}", film.failures);
+    assert_eq!(film.rounds, 2);
+    assert_eq!(film.session.snapshot().end_reason, Some(EndReason::Error));
+    drop(film);
+    root.close().unwrap();
+}
+
+/// #1762: a server that goes away in the middle is not the end of the film.
+#[test]
+fn a_library_film_that_is_cut_short_says_so() {
+    use okp_session::protocol::EndReason;
+    let _lock = engine_lock();
+    for repeats in [false, true] {
+        let root = unique_temp_dir("okp-jellyfin-cut");
+        let Some(mut film) = LibraryFilm::plays(root.path(), repeats, 0.0) else {
+            return;
+        };
+        film.until("it plays", |film| {
+            film.session.snapshot().time_pos.is_some_and(|at| at > 0.3)
+        });
+        film.away.store(true, std::sync::atomic::Ordering::SeqCst);
+        film.until("a card", |film| !film.failures.is_empty());
+        assert_eq!(film.rounds, 0);
+        assert_eq!(
+            film.failures,
+            [okp_session::repeat_round::BROKE_OFF],
+            "repeats: {repeats}"
+        );
+        assert_eq!(film.session.snapshot().end_reason, Some(EndReason::Error));
+        drop(film);
+        root.close().unwrap();
+    }
+}
+
+/// The server hangs before it refuses: until then the clock shows the target of the seek, and the
+/// session says that this is no place yet.
+#[test]
+fn a_seek_that_waits_for_the_server_is_told_as_under_way() {
+    use okp_session::protocol::SessionSnapshot;
+    let _lock = engine_lock();
+    let root = unique_temp_dir("okp-jellyfin-hangs");
+    let Some(film) = LibraryFilm::plays(root.path(), false, 0.0) else {
+        return;
+    };
+    assert!(wait_for(|| {
+        film.session.snapshot().time_pos.is_some_and(|at| at > 0.3)
+    }));
+    film.hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut shown: SessionSnapshot = film.session.snapshot();
+    film.session.drain_events();
+    film.session.dispatch(&Command::Seek {
+        mode: SeekMode::Absolute,
+        precision: SeekPrecision::Exact,
+        seconds: 5.0,
+    });
+    let (mut waited, mut places, mut cut) = (false, Vec::new(), None);
+    assert!(wait_for(|| {
+        let mut failed = false;
+        for event in film.session.drain_events() {
+            match event {
+                Event::SnapshotChanged { changes } => {
+                    for change in &changes {
+                        shown.apply(change);
+                    }
+                    let there = shown.time_pos.unwrap_or(0.0);
+                    waited |= shown.seeking && there > 4.0;
+                    if !shown.seeking {
+                        places.push(there);
+                    }
+                }
+                Event::FilmCutShort { place } => cut = Some(place),
+                Event::Error { .. } => failed = true,
+                _ => {}
+            }
+        }
+        failed
+    }));
+    assert!(waited, "the server did not hang: {places:?}");
+    assert!(places.iter().all(|at| *at < 2.5), "{places:?}");
+    assert!(cut.is_some_and(|at| at > 0.2 && at < 2.5), "{cut:?}");
+    drop(film);
+    root.close().unwrap();
+}
+
+/// The film goes on from a kept place, and the connection breaks before its first picture. The
+/// engine, which holds the end, then stands at the full length, and that is no place.
+#[test]
+fn a_film_that_breaks_before_its_first_picture_tells_no_place() {
+    use okp_session::protocol::SnapshotChange;
+    let _lock = engine_lock();
+    for paused in [false, true] {
+        let root = unique_temp_dir("okp-jellyfin-first");
+        let Some(film) = LibraryFilm::opens(root.path(), true, 4.0, true) else {
+            return;
+        };
+        film.session.dispatch(&Command::SetPaused { paused });
+        let (mut told, mut cut) = (Vec::new(), None);
+        let mut look = || {
+            let mut failed = false;
+            for event in film.session.drain_events() {
+                match event {
+                    Event::SnapshotChanged { changes } => {
+                        told.extend(changes.into_iter().filter_map(|change| match change {
+                            SnapshotChange::TimePos { value } => value,
+                            _ => None,
+                        }));
+                    }
+                    Event::FilmCutShort { place } => cut = Some(place),
+                    Event::Error { .. } => failed = true,
+                    _ => {}
+                }
+            }
+            failed
+        };
+        if paused {
+            let since = std::time::Instant::now();
+            assert!(wait_for(|| {
+                assert!(!look(), "it waits for Play");
+                since.elapsed() > Duration::from_secs(4)
+            }));
+            film.session.dispatch(&Command::SetPaused { paused: false });
+        }
+        assert!(wait_for(&mut look), "a card");
+        assert!(told.iter().all(|at| *at < 4.5), "paused {paused}: {told:?}");
+        assert!(
+            cut.is_none_or(|at| at > 3.5 && at < 4.5),
+            "paused {paused}: {cut:?}"
+        );
+        drop(film);
+        root.close().unwrap();
+    }
+}
+
+/// The server is gone when the viewer seeks. libmpv puts itself at the end of the film then, and
+/// that is not where the viewer was: nobody may be told it, not while paused either.
+#[test]
+fn a_refused_seek_never_tells_the_end_as_the_place() {
+    use okp_session::protocol::SnapshotChange;
+    let _lock = engine_lock();
+    for (repeats, paused) in [(true, false), (true, true), (false, false)] {
+        let root = unique_temp_dir("okp-jellyfin-refused");
+        let Some(mut film) = LibraryFilm::plays(root.path(), repeats, 0.0) else {
+            return;
+        };
+        film.until("it plays", |film| {
+            film.session.snapshot().time_pos.is_some_and(|at| at > 0.3)
+        });
+        film.session.dispatch(&Command::SetPaused { paused });
+        film.away.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        let before = film.session.snapshot().time_pos.unwrap();
+        film.session.drain_events();
+        film.session.dispatch(&Command::Seek {
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact,
+            seconds: 5.0,
+        });
+        let mut told = Vec::new();
+        let mut failed = false;
+        let mut cut = None;
+        let mut look = |film: &LibraryFilm| {
+            for event in film.session.drain_events() {
+                match event {
+                    Event::SnapshotChanged { changes } => {
+                        told.extend(changes.into_iter().filter_map(|change| match change {
+                            SnapshotChange::TimePos { value } => value,
+                            _ => None,
+                        }));
+                    }
+                    Event::FilmCutShort { place } => cut = Some(place),
+                    Event::Error { .. } => failed = true,
+                    _ => {}
+                }
+            }
+            (told.last().copied(), failed, cut)
+        };
+        if paused {
+            // The engine comes to stand at the end, and the viewer still sees the old place.
+            std::thread::sleep(Duration::from_secs(2));
+            let (last, failed, _) = look(&film);
+            assert!(!failed, "it waits for Play");
+            assert!(
+                last.is_none_or(|at| (at - before).abs() < 0.2),
+                "{last:?}, {before}"
+            );
+            film.session.dispatch(&Command::SetPaused { paused: false });
+        }
+        assert!(wait_for(|| look(&film).1));
+        let (_, _, cut) = look(&film);
+        let cut = cut.expect("the place");
+        assert!((cut - before).abs() < 1.0, "{cut}, not {before}");
+        assert!(
+            told.iter().all(|at| *at <= 5.1),
+            "the end was told: {told:?}"
+        );
+        drop(film);
+        root.close().unwrap();
+    }
+}
+
 fn exercise_playback(preselect: bool) {
     let _lock = engine_lock();
     let root = unique_temp_dir("okp-jellyfin");
