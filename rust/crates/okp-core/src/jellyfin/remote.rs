@@ -31,6 +31,8 @@ pub(super) struct Remote {
     /// Something was refused since the content policy came. A title that the phone has no copy of
     /// may have gone with it, also when the window still lists it on a shelf.
     pub(super) refused: bool,
+    /// It is this device that lists, not a phone somewhere else: the places kept here are its own.
+    pub(super) own: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,6 +58,11 @@ pub(crate) struct RemotePage {
 }
 
 impl Jellyfin {
+    /// To be said before each question, because a new content policy forgets it.
+    pub(crate) fn lists_own_places(&mut self, own: bool) {
+        self.remote.own = own;
+    }
+
     pub(crate) fn remote_continue(&mut self) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
             if me.viewing.private {
@@ -87,10 +94,23 @@ impl Jellyfin {
             }
             let hides = me.viewing.home_dismissals().unwrap_or_default();
             rows.retain(|(row, _)| !discover::dismissed(&hides, row));
+            if me.remote.own {
+                me.viewing.show_places(rows.iter_mut().map(|(row, _)| row));
+                // One that was seen to its end here has no place to go on from, and the server does
+                // not know that.
+                rows.retain(|(row, _)| row["played"] != true || row["position"] != 0.0);
+                let id = |row: &Value| Uuid::try_parse(row["id"].as_str()?).ok();
+                let listed = rows.iter().filter_map(|(row, _)| id(row)).collect();
+                let begun = me.viewing.begun_here(server, policy, &listed)?;
+                rows.extend(begun.into_iter().map(|row| {
+                    let root = id(&row).and_then(|item| policy.proven_root(item));
+                    (row, root.map(|root| (root, root)))
+                }));
+            }
             if let Some(why) = missing.filter(|_| rows.is_empty()) {
                 return Err(why);
             }
-            if within.len() > 1 {
+            if within.len() > 1 || me.remote.own {
                 rows.sort_by_key(|(row, _)| Reverse(row["lastPlayed"].as_u64()));
             }
             me.offer(rows, None)
@@ -217,7 +237,13 @@ impl Jellyfin {
             }
             // The offered rows below replace the per-folder shelves.
             me.remote.catalogue.forget_children();
-            let entries = reply["entries"].as_array().cloned().unwrap_or_default();
+            let mut entries = reply["entries"].as_array().cloned().unwrap_or_default();
+            if me.remote.own {
+                let videos = entries
+                    .iter_mut()
+                    .filter_map(|entry| entry.get_mut("video"));
+                me.viewing.show_places(videos);
+            }
             let rows = entries
                 .iter()
                 .filter_map(|entry| match (&entry["video"], entry["folder"] == true) {
@@ -297,6 +323,10 @@ impl Jellyfin {
         let open = listed.into_iter();
         let open = open.filter(|(row, _)| !self.remote.catalogue.is_hidden(row));
         let (rows, folders): (Vec<_>, Vec<_>) = open.unzip();
+        let mut rows = rows;
+        if self.remote.own {
+            self.viewing.show_places(&mut rows);
+        }
         let mut page = json!({"items":rows});
         self.viewing.redact(&mut page);
         let rows = page["items"].as_array().cloned().unwrap_or_default();

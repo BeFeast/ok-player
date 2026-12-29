@@ -331,6 +331,12 @@ impl Kept {
         self.stop_sharing_owed();
     }
 
+    pub(super) fn forget_stream(&mut self, stream: &str) {
+        self.active.retain(|open| open.stream != stream);
+        self.waiting.retain(|sample| sample.stream != stream);
+        self.unseen.remove(stream);
+    }
+
     /// Their places stay. The entries do too: they say that nothing is left to write.
     pub(super) fn stop_sharing_owed(&mut self) {
         for (_, playback) in &mut self.owed {

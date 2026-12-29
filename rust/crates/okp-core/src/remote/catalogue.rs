@@ -2,7 +2,7 @@
 //! YouTube manager's read-only client. Ids are opaque to the phone.
 use super::http::ApiError;
 use super::{PlayMedia, RemoteHost, YoutubeAccount};
-use crate::jellyfin::remote::{RemoteFailure, RemotePage};
+use crate::jellyfin::remote::{RemoteFailure, RemotePage, RemoteShows};
 use crate::jellyfin::{Jellyfin, in_turn, turn_is_over};
 use crate::youtube_access::WebCookie;
 use crate::youtube_browse::{
@@ -221,6 +221,8 @@ impl RemoteCatalogue {
                     let films = self.films(host, query)?;
                     Ok::<_, ApiError>((shows, films))
                 })?;
+                let mut shows = shows;
+                self.keep_open(host, &mut shows)?;
                 let mut missing = shows.missing;
                 let films = films.unwrap_or_else(|why| {
                     missing = Some(why);
@@ -348,6 +350,25 @@ impl RemoteCatalogue {
         })
     }
 
+    /// The client was free between the two questions of a search, and another content policy may
+    /// have come meanwhile. It takes the shows of a library that is hidden now.
+    pub(super) fn keep_open(
+        &self,
+        host: &dyn RemoteHost,
+        shows: &mut RemoteShows,
+    ) -> Result<(), ApiError> {
+        if shows.found.is_empty() || turn_is_over() {
+            return Ok(());
+        }
+        let open = self.jellyfin(host, |client| client.remote_roots("tvshows"))?;
+        let open: Vec<_> = open
+            .iter()
+            .filter_map(|root| Uuid::try_parse(root["id"].as_str()?).ok())
+            .collect();
+        shows.found.retain(|(root, _)| open.contains(root));
+        Ok(())
+    }
+
     /// Whether a request has its turn. Its time runs by then.
     #[cfg(test)]
     pub(super) fn is_in_turn(&self) -> bool {
@@ -364,7 +385,10 @@ impl RemoteCatalogue {
         let result = in_turn(TURN, || {
             let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
             let result = match client.lock() {
-                Ok(mut client) => work(&mut client),
+                Ok(mut client) => {
+                    client.lists_own_places(host.is_this_device());
+                    work(&mut client)
+                }
                 Err(_) => return Err(unavailable("Jellyfin is unavailable.")),
             };
             // The lock is not fair. Give a waiting window the time to take it.
