@@ -1,0 +1,45 @@
+import Foundation
+
+/// The subtitles of the open video, as the core tells about them. AVKit has the menu.
+struct TVCaptions: Decodable, Equatable {
+    /// Tracks in the menu.
+    var tracks = 0
+    /// Tracks that are pictures. AVPlayer cannot show them.
+    var pictures = 0
+    var loading = false
+    var failed = false
+    /// Goes up when a text came after the player had been answered without it. The player keeps
+    /// the empty parts until the track is chosen again.
+    var late = 0
+
+    /// What the menu says when there is nothing to choose.
+    var absence: String? {
+        guard tracks == 0 else { return nil }
+        return pictures > 0 ? "Only as pictures, which cannot be shown here" : "None for this video"
+    }
+}
+
+/// Decides, a few times in a second, what to tell the viewer and when to choose the track again.
+struct TVCaptionWatch {
+    static let loading = "Loading subtitles…"
+    static let failed = "The subtitles did not load. Turn them off and on again to retry."
+
+    private var late = 0
+    private var failedSince: ContinuousClock.Instant?
+
+    /// `chosen`: the viewer has a track on, not one that the system shows by itself for the few
+    /// foreign lines of a film.
+    mutating func look(_ captions: TVCaptions, chosen: Bool,
+                       at now: ContinuousClock.Instant = .now) -> (note: String?, again: Bool) {
+        let again = captions.late != late
+        late = captions.late
+        guard chosen, captions.failed else {
+            failedSince = nil
+            return (chosen && captions.loading ? Self.loading : nil, again)
+        }
+        let since = failedSince ?? now
+        failedSince = since
+        // Long enough to read. The film goes on under it.
+        return (since.duration(to: now) < .seconds(8) ? Self.failed : nil, again)
+    }
+}

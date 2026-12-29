@@ -63,6 +63,10 @@ final class VideoRunner {
     private(set) var failure: String?
     private(set) var loading = true
     private(set) var attempt = 0
+    /// What to tell about the subtitles. The film goes on under it.
+    private(set) var note: String?
+    /// The track that the viewer had when the stream was given back. The next one goes on with it.
+    @ObservationIgnored private var track: String?
     @ObservationIgnored private var audioActive = false
     /// Copying this video has failed. The server encodes it instead.
     @ObservationIgnored private var safe = false
@@ -132,6 +136,8 @@ final class VideoRunner {
         let transport = PlayerTransport(player, from: session.place)
         controller.player = player
         session.attach(transport, for: request)
+        let captions = Task { await watchCaptions(of: player) }
+        defer { captions.cancel() }
         var shown = false
         var progress = TVVideoProgress()
         var waited = TVWaiting()
@@ -186,6 +192,47 @@ final class VideoRunner {
         }
     }
 
+    /// The text of a track can come long after the track was chosen. AVPlayer holds the film for a
+    /// part that is late, so the core answers without the text, and the track is chosen again here
+    /// when it has come.
+    private func watchCaptions(of player: AVPlayer) async {
+        guard let item = player.currentItem,
+              let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else {
+            if let captions = await session.captions(request), !Task.isCancelled { tellAbsence(captions) }
+            return
+        }
+        if let track, let option = group.options.first(where: { $0.displayName == track }) {
+            item.select(option, in: group)
+        }
+        var watch = TVCaptionWatch()
+        while !Task.isCancelled, controller.player === player {
+            if let captions = await session.captions(request), !Task.isCancelled {
+                tellAbsence(captions)
+                let option = item.currentMediaSelection.selectedMediaOption(in: group)
+                let chosen = option.map { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) } ?? false
+                track = chosen ? option?.displayName : nil
+                let (note, again) = watch.look(captions, chosen: chosen)
+                if again, let option {
+                    item.select(nil, in: group)
+                    item.select(option, in: group)
+                }
+                if self.note != note { self.note = note }
+            }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
+        }
+    }
+
+    /// AVKit has no menu for a video without subtitles. The viewer who looks for it finds why.
+    private func tellAbsence(_ captions: TVCaptions) {
+        #if os(tvOS)
+        guard let absence = captions.absence else { return }
+        guard controller.transportBarCustomMenuItems.isEmpty else { return }
+        let line = UIAction(title: absence, attributes: .disabled) { _ in }
+        let image = UIImage(systemName: "captions.bubble")
+        controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, children: [line])]
+        #endif
+    }
+
     /// The core's server is gone, because the app was suspended. The core starts another one.
     private func reopen() {
         session.lostStream(request)
@@ -198,6 +245,7 @@ final class VideoRunner {
         controller.player?.pause()
         controller.player?.replaceCurrentItem(with: nil)
         controller.player = nil
+        note = nil
         session.attach(nil, for: request)
         // The next video already needs the audio when this one was replaced.
         if audioActive, session.presentation == nil || session.presentation?.id == request.id {

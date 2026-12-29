@@ -56,6 +56,7 @@ struct TVReply: Decodable {
     var place: String?
     var start: Double?
     var subtitles: Int?
+    var captions: TVCaptions?
     var sounds: Int?
 }
 
@@ -582,6 +583,13 @@ extension TVSession {
             }
         }
         playback.opening = opening
+    }
+
+    /// What the core knows about the subtitles of the video that plays.
+    func captions(_ request: TVPresentation) async -> TVCaptions? {
+        guard presentation?.id == request.id else { return nil }
+        let captions = await send(["action": "tvtimes"]).captions
+        return presentation?.id == request.id ? captions : nil
     }
 
     /// Called while the video plays. A player that has failed no longer knows its position,

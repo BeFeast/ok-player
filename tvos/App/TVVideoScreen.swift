@@ -48,6 +48,16 @@ struct TVVideoScreen: View {
                     .padding(44)
                     .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 24))
                     .allowsHitTesting(false)
+                } else if let note = runner.note {
+                    VStack {
+                        Text(note)
+                            .font(.callout)
+                            .padding(.horizontal, 34).padding(.vertical, 18)
+                            .background(.black.opacity(0.72), in: Capsule())
+                        Spacer()
+                    }
+                    .padding(.top, 60)
+                    .allowsHitTesting(false)
                 }
             }
         }

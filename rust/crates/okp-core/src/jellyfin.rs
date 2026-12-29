@@ -883,7 +883,7 @@ impl Jellyfin {
                     Action::TvTimes => {
                         return Ok(json!({
                             "times":self.tv_stream.as_ref().map(|s| s.proxy.times()),
-                            "subtitles":self.tv_stream.as_ref().map(|s| s.proxy.subtitles()),
+                            "captions":self.tv_stream.as_ref().map(|s| s.proxy.subtitles()),
                         }));
                     }
                     Action::TvStop => {

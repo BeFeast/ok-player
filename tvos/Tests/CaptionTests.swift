@@ -1,0 +1,39 @@
+import XCTest
+@testable import TVSession
+
+final class CaptionTests: XCTestCase {
+    func testTheNoteFollowsTheTrackOfTheViewerAndDoesNotStay() {
+        var watch = TVCaptionWatch()
+        let start = ContinuousClock.now
+        let loading = TVCaptions(tracks: 2, loading: true)
+        XCTAssertNil(watch.look(loading, chosen: false, at: start).note)
+        XCTAssertEqual(watch.look(loading, chosen: true, at: start).note, TVCaptionWatch.loading)
+        let failed = TVCaptions(tracks: 2, failed: true)
+        XCTAssertEqual(watch.look(failed, chosen: true, at: start).note, TVCaptionWatch.failed)
+        XCTAssertEqual(watch.look(failed, chosen: true, at: start + .seconds(7)).note, TVCaptionWatch.failed)
+        XCTAssertNil(watch.look(failed, chosen: true, at: start + .seconds(9)).note)
+        // Off and on again: a second failure is told again.
+        XCTAssertNil(watch.look(failed, chosen: false, at: start + .seconds(20)).note)
+        XCTAssertEqual(watch.look(failed, chosen: true, at: start + .seconds(21)).note, TVCaptionWatch.failed)
+    }
+
+    func testATextThatWasNeverSeenLoadingIsStillReadAgainOnce() {
+        var watch = TVCaptionWatch()
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1), chosen: true).again)
+        XCTAssertTrue(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true).again)
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true).again)
+    }
+
+    func testAVideoWithoutSubtitlesSaysWhy() {
+        XCTAssertNil(TVCaptions(tracks: 1, pictures: 3).absence)
+        XCTAssertEqual(TVCaptions().absence, "None for this video")
+        XCTAssertEqual(TVCaptions(pictures: 2).absence, "Only as pictures, which cannot be shown here")
+    }
+
+    func testTheReplyOfTheCoreIsRead() throws {
+        let reply = #"{"times":{"master":3},"captions":{"tracks":2,"pictures":1,"loading":true,"failed":false,"late":4}}"#
+        let read = try JSONDecoder().decode(TVReply.self, from: Data(reply.utf8))
+        XCTAssertEqual(read.captions, TVCaptions(tracks: 2, pictures: 1, loading: true, late: 4))
+        XCTAssertNil(try JSONDecoder().decode(TVReply.self, from: Data(#"{"captions":null}"#.utf8)).captions)
+    }
+}
