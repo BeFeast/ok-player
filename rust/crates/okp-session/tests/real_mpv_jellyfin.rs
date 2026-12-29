@@ -189,14 +189,24 @@ fn movie_page_starts_with_selected_external_audio_and_subtitles() {
     exercise_playback(true);
 }
 
-/// A server that answers any number of requests and forgets nothing.
-fn serve_film(data: Vec<u8>, container: &'static str) -> String {
+/// A server that answers any number of requests until it goes away.
+fn serve_film(
+    data: Vec<u8>,
+    container: &'static str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let data = std::sync::Arc::new(data);
+    let away = std::sync::Arc::new(AtomicBool::new(false));
+    let gone = std::sync::Arc::clone(&away);
     std::thread::spawn(move || {
         for client in listener.incoming() {
             let mut client = client.unwrap();
+            if gone.load(Ordering::SeqCst) {
+                continue;
+            }
+            let gone = std::sync::Arc::clone(&gone);
             let data = std::sync::Arc::clone(&data);
             std::thread::spawn(move || {
                 let mut input = BufReader::new(client.try_clone().unwrap());
@@ -240,107 +250,202 @@ fn serve_film(data: Vec<u8>, container: &'static str) -> String {
                     body.len()
                 );
                 // The player can go away in the middle of an answer.
-                let _ = client
-                    .write_all(head.as_bytes())
-                    .and_then(|()| client.write_all(&body));
+                if client.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                for part in body.chunks(65536) {
+                    // Closed in good order, before everything that was promised.
+                    if gone.load(Ordering::SeqCst) || client.write_all(part).is_err() {
+                        return;
+                    }
+                }
             });
         }
     });
-    address
+    (address, away)
 }
 
-/// #1760: the address of a library film opens once, so a repeat stays in the open stream. The
-/// account that goes away ends it with one failure and without false rounds.
-#[test]
-fn a_library_film_repeats_in_its_open_stream_until_its_account_leaves() {
-    use okp_session::playlist::{PlaylistAction, RepeatMode};
-    use okp_session::protocol::{EndReason, MpvOption, SnapshotChange};
-    let _lock = engine_lock();
-    let root = unique_temp_dir("okp-jellyfin-repeat");
-    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
-        return;
-    };
-    // Some megabytes: the engine must need the server again for every round.
-    let path = root.path().join("film.mp4");
+/// Six seconds of picture and sound with a subtitle until 9.5 s: the file says it is longer than
+/// what plays. Some megabytes, so that the engine needs the server again and again.
+fn long_subtitle(root: &Path) -> Option<Vec<u8>> {
+    let ffmpeg = discover_ffmpeg(&ClipExporterConfig::default())?;
+    let text = root.join("long.srt");
+    std::fs::write(&text, "1\n00:00:00,100 --> 00:00:09,500\nHarbour\n").unwrap();
+    let path = root.join("film.mkv");
     let made = std::process::Command::new(ffmpeg)
         .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .args(["testsrc2=s=640x360:r=24:d=2", "-c:v", "mpeg4", "-g", "12"])
-        .args(["-b:v", "24M", "-minrate", "24M", "-maxrate", "24M"])
-        .args(["-bufsize", "24M", "-movflags", "+faststart"])
+        .args(["testsrc2=s=640x360:r=24:d=6", "-f", "lavfi", "-i"])
+        .args(["sine=440:d=6", "-i"])
+        .arg(&text)
+        .args(["-map", "0", "-map", "1", "-map", "2", "-c:a", "aac"])
+        .args(["-c:s", "srt", "-c:v", "mpeg4", "-g", "12", "-b:v", "24M"])
+        .args(["-minrate", "24M", "-maxrate", "24M", "-bufsize", "24M"])
         .arg(&path)
         .status()
         .unwrap();
     assert!(made.success());
-    let data = std::fs::read(path).unwrap();
-    assert!(data.len() > 2 << 20, "{} bytes", data.len());
-    let mut library = Jellyfin::default();
-    let mut send = |payload: Value| library.request(payload.to_string().as_bytes());
-    let server = serve_film(data, "mov,mp4,m4a,3gp,3g2,mj2");
-    send(json!({"action":"login","server":server,"username":"Harbour","password":"demo"}));
-    send(json!({"action":"recent"}));
-    let prepared = send(json!({"action":"play","id":MOVIE}));
-    let mut config = headless_config(root.path());
-    // Nothing of what has played stays in memory, as with a film of an ordinary length.
-    for (name, value) in [
-        ("demuxer-max-bytes", "65536"),
-        ("demuxer-max-back-bytes", "0"),
-    ] {
-        config.mpv_options.push(MpvOption {
-            name: name.to_owned(),
-            value: value.to_owned(),
+    let film = std::fs::read(path).unwrap();
+    assert!(film.len() > 12 << 20, "{} bytes", film.len());
+    Some(film)
+}
+
+/// A library film that plays from `place`, and what the session told since.
+struct LibraryFilm {
+    session: Session,
+    library: Jellyfin,
+    away: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rounds: usize,
+    ends: usize,
+    failures: Vec<String>,
+}
+
+impl LibraryFilm {
+    fn plays(root: &Path, repeats: bool, place: f64) -> Option<Self> {
+        use okp_session::playlist::{PlaylistAction, RepeatMode};
+        use okp_session::protocol::MpvOption;
+        let film = long_subtitle(root)?;
+        let mut library = Jellyfin::default();
+        let mut send = |payload: Value| library.request(payload.to_string().as_bytes());
+        let (server, away) = serve_film(film, "mkv");
+        send(json!({"action":"login","server":server,"username":"Harbour","password":"demo"}));
+        send(json!({"action":"recent"}));
+        let prepared = send(json!({"action":"play","id":MOVIE}));
+        let mut config = headless_config(root);
+        // Little stays in memory, as with a film of an ordinary length.
+        for (name, value) in [
+            ("demuxer-max-bytes", "65536"),
+            ("demuxer-max-back-bytes", "0"),
+        ] {
+            config.mpv_options.push(MpvOption {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+        let session = Session::new(&config).expect("libmpv starts");
+        session.dispatch(&Command::Open {
+            source: MediaSource::url(prepared["stream"].as_str().unwrap()),
+            resume_from: Some(place),
+            audio_track: None,
+            subtitle_track: None,
         });
+        if repeats {
+            let mode = RepeatMode::One;
+            let action = PlaylistAction::SetRepeat { mode };
+            session.dispatch(&Command::Playlist { action });
+        }
+        assert!(wait_for(|| session.snapshot().duration.is_some()));
+        assert!(session.snapshot().duration.unwrap() > 9.0);
+        session.dispatch(&Command::SetPaused { paused: false });
+        Some(Self {
+            session,
+            library,
+            away,
+            rounds: 0,
+            ends: 0,
+            failures: Vec::new(),
+        })
     }
-    let session = Session::new(&config).expect("libmpv starts");
-    session.dispatch(&Command::Open {
-        source: MediaSource::url(prepared["stream"].as_str().unwrap()),
-        resume_from: None,
-        audio_track: None,
-        subtitle_track: None,
-    });
-    let action = PlaylistAction::SetRepeat {
-        mode: RepeatMode::One,
-    };
-    session.dispatch(&Command::Playlist { action });
-    assert!(wait_for(|| session.snapshot().duration.is_some()));
-    session.dispatch(&Command::SetPaused { paused: false });
-    let (mut rounds, mut ends, mut failures) = (0, Vec::new(), Vec::new());
-    let mut look = |rounds: &mut usize| {
-        for event in session.drain_events() {
+
+    fn look(&mut self) {
+        use okp_session::protocol::SnapshotChange;
+        for event in self.session.drain_events() {
             match event {
-                Event::FilmRepeated {} => *rounds += 1,
-                Event::Error { message, .. } => failures.push(message),
+                Event::FilmRepeated {} => self.rounds += 1,
+                Event::Error { message, .. } => self.failures.push(message),
                 Event::SnapshotChanged { changes } => {
-                    ends.extend(changes.into_iter().filter_map(|change| match change {
-                        SnapshotChange::Status {
-                            value: Status::Ended,
-                        } => Some(()),
-                        _ => None,
-                    }));
+                    let ended = |change: &&SnapshotChange| {
+                        matches!(
+                            change,
+                            SnapshotChange::Status {
+                                value: Status::Ended | Status::Paused
+                            }
+                        )
+                    };
+                    self.ends += changes.iter().filter(ended).count();
                 }
                 _ => {}
             }
         }
-        (ends.len(), failures.clone())
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let there = wait_for(|| {
+            self.look();
+            done(self)
+        });
+        let Self {
+            rounds, failures, ..
+        } = self;
+        let snapshot = self.session.snapshot();
+        assert!(there, "{what}: {rounds} rounds, {failures:?}, {snapshot:?}");
+    }
+}
+
+/// #1760: the address of a library film opens once, so a repeat stays in the open stream, with
+/// everything the viewer chose. The account that goes away ends it with one failure.
+#[test]
+fn a_library_film_repeats_in_its_open_stream_until_its_account_leaves() {
+    use okp_session::protocol::{EndReason, TrackKind};
+    let _lock = engine_lock();
+    let root = unique_temp_dir("okp-jellyfin-repeat");
+    let Some(mut film) = LibraryFilm::plays(root.path(), true, 4.0) else {
+        return;
     };
-    assert!(wait_for(|| {
-        look(&mut rounds);
-        rounds == 2
-    }));
-    assert_eq!(
-        look(&mut rounds),
-        (0, Vec::new()),
-        "{:?}",
-        session.snapshot()
-    );
-    drop(library);
-    let ended = wait_for(|| look(&mut rounds).0 == 1);
-    assert!(ended, "{rounds} rounds, {:?}", session.snapshot());
-    let (_, failures) = look(&mut rounds);
-    assert_eq!(failures.len(), 1, "one card: {failures:?}");
-    assert!(rounds <= 3, "{rounds} rounds");
-    assert_eq!(session.snapshot().end_reason, Some(EndReason::Error));
-    drop(session);
+    let text = |film: &LibraryFilm| {
+        let tracks = film.session.snapshot().tracks;
+        let text = tracks.iter().find(|it| it.kind == TrackKind::Subtitle);
+        text.map(|text| (text.id, text.selected))
+    };
+    film.until("the tracks are there", |film| text(film).is_some());
+    let (id, on) = text(&film).unwrap();
+    let id = (!on).then_some(id);
+    film.session.dispatch(&Command::SelectTrack {
+        kind: TrackKind::Subtitle,
+        id,
+    });
+    film.until("the choice is there", |film| {
+        text(film).is_some_and(|(_, now)| now != on)
+    });
+    film.look();
+    film.ends = 0;
+    film.until("two rounds", |film| film.rounds == 2);
+    assert_eq!((film.ends, film.failures.len()), (0, 0));
+    assert_eq!(text(&film).unwrap().1, !on, "the choice stays");
+    film.library = Jellyfin::default();
+    film.until("it ends", |film| film.ends > 0);
+    film.look();
+    assert_eq!(film.failures.len(), 1, "one card: {:?}", film.failures);
+    assert_eq!(film.rounds, 2);
+    assert_eq!(film.session.snapshot().end_reason, Some(EndReason::Error));
+    drop(film);
     root.close().unwrap();
+}
+
+/// #1762: a server that goes away in the middle is not the end of the film.
+#[test]
+fn a_library_film_that_is_cut_short_says_so() {
+    use okp_session::protocol::EndReason;
+    let _lock = engine_lock();
+    for repeats in [false, true] {
+        let root = unique_temp_dir("okp-jellyfin-cut");
+        let Some(mut film) = LibraryFilm::plays(root.path(), repeats, 0.0) else {
+            return;
+        };
+        film.until("it plays", |film| {
+            film.session.snapshot().time_pos.is_some_and(|at| at > 0.3)
+        });
+        film.away.store(true, std::sync::atomic::Ordering::SeqCst);
+        film.until("a card", |film| !film.failures.is_empty());
+        assert_eq!(film.rounds, 0);
+        assert_eq!(
+            film.failures,
+            [okp_session::repeat_round::BROKE_OFF],
+            "repeats: {repeats}"
+        );
+        assert_eq!(film.session.snapshot().end_reason, Some(EndReason::Error));
+        drop(film);
+        root.close().unwrap();
+    }
 }
 
 fn exercise_playback(preselect: bool) {

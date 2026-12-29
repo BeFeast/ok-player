@@ -2494,9 +2494,6 @@ pub(crate) fn drain_mpv_events(
                 // last frame (#1277).
                 crate::mpv_bridge::request_video_redraw(&state.borrow());
             }
-            MpvEvent::HeldAtEnd { position, duration } => {
-                crate::playlist_ops::held_at_end(state, position, duration, Instant::now());
-            }
             MpvEvent::EndFile {
                 reason,
                 path,
@@ -2511,6 +2508,8 @@ pub(crate) fn drain_mpv_events(
                 );
                 if failed && fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
+                } else if !failed && crate::playlist_ops::film_broke_off(state) {
+                    // Its card is in front.
                 } else if !failed && !handle_interrupted_eof(state, path.as_deref(), last_duration)
                 {
                     let advanced = current_item_ended(

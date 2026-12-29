@@ -412,6 +412,13 @@ impl Kept {
         }
     }
 
+    /// The film at `stream`: as it is followed, and as its reports to the server wait.
+    pub(super) fn followed_at(&mut self, stream: &str) -> impl Iterator<Item = &mut Playback> {
+        let owed = self.owed.iter_mut().map(|(_, playback)| playback);
+        let all = self.active.iter_mut().chain(owed);
+        all.filter(move |playback| playback.stream == stream)
+    }
+
     /// The film of a sample whose place is on disk already.
     pub(super) fn take_owed(&mut self, ask: Option<u64>) -> Option<Playback> {
         let index = self.owed.iter().position(|(n, _)| Some(*n) == ask)?;
@@ -470,6 +477,8 @@ impl Kept {
                     .last_save
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(15)));
         let mut reply = json!({});
+        // Until the next round is really watched, the film stays the one that was seen to its end.
+        let save = save && (sample.finished || !playback.guard.keeps_the_end());
         if save {
             let protected = !sample.finished && playback.guard.protects(sample.position);
             let position = if sample.finished {
@@ -483,7 +492,11 @@ impl Kept {
                 return self.missed(playback, sample, Failure::InvalidRequest);
             }
             if !protected {
-                playback.guard = PreviewGuard::new((!again).then_some(position));
+                playback.guard = if again {
+                    PreviewGuard::after_the_end()
+                } else {
+                    PreviewGuard::new(Some(position))
+                };
             }
             playback.main = position;
             playback.last_save = Some(now);

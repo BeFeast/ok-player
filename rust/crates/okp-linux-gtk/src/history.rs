@@ -156,11 +156,6 @@ impl HistoryStore {
         self.0.keeps_pictures_of(source)
     }
 
-    /// The open media played to its end and begins again in the open file.
-    pub fn repeated(&mut self) {
-        self.0.repeated();
-    }
-
     /// Get the remembered choices for a repeat from the start.
     pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<PlaybackPreferences> {
         self.0.repeat_choices(source)

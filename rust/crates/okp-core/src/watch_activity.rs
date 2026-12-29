@@ -25,6 +25,20 @@ impl PreviewGuard {
         }
     }
 
+    /// The media was watched to its end and goes on from its start by itself. What was kept of it
+    /// stays, wherever the playhead is, until it is really watched again.
+    pub fn after_the_end() -> Self {
+        Self {
+            main: Some(f64::INFINITY),
+            ..Self::default()
+        }
+    }
+
+    /// Nothing at all may be written about the media, not even a short replay.
+    pub fn keeps_the_end(&self) -> bool {
+        self.main == Some(f64::INFINITY) && self.watched < Duration::from_secs(180)
+    }
+
     fn behind(&self, position: f64) -> bool {
         position >= 0.0 && self.main.is_some_and(|main| position + 120.0 < main)
     }
@@ -79,6 +93,22 @@ mod tests {
         assert!(!preview.protects(355.0));
         assert!(!preview.protects(3000.0));
         assert!(!PreviewGuard::default().protects(180.0));
+    }
+
+    #[test]
+    fn the_end_stays_until_the_media_is_really_watched_again() {
+        let now = Instant::now();
+        let mut guard = PreviewGuard::after_the_end();
+        for second in 0..180 {
+            guard.observe(now + Duration::from_secs(second), second as f64, true);
+        }
+        assert!(guard.keeps_the_end() && guard.protects(179.0));
+        // A jump to the end is not watching.
+        guard.observe(now + Duration::from_secs(180), 7199.0, true);
+        assert!(guard.keeps_the_end());
+        guard.observe(now + Duration::from_secs(182), 7201.0, true);
+        assert!(!guard.keeps_the_end() && !guard.protects(7201.0));
+        assert!(!PreviewGuard::new(Some(3120.0)).keeps_the_end());
     }
 
     #[test]

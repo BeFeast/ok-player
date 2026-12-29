@@ -34,6 +34,8 @@ pub(crate) struct Observation {
     pub(crate) playback: PlaybackState,
     /// Where the engine itself is when `playback` already shows the start of the next round.
     pub(crate) engine_position: Option<f64>,
+    /// Since when the file stands still at its end.
+    pub(crate) end: Option<Instant>,
     pub(crate) subtitle_delay: f64,
     /// `sub-scale`, which holds across files; `None` before the engine reports it.
     pub(crate) subtitle_scale: Option<f64>,
@@ -164,6 +166,11 @@ pub(crate) trait Engine: Send + Sync {
 
     /// Keep the file open at its end, or let it end. See [`crate::repeat_round`].
     fn hold_at_end(&self, _hold: bool) {}
+
+    /// Whether the last read of `source` failed.
+    fn broke_off(&self, source: &PlaylistItem) -> bool {
+        crate::repeat_round::broke_off(source)
+    }
 
     /// From the end that is held to the start.
     fn start_again(&self) -> Result<(), String> {
@@ -2248,6 +2255,7 @@ impl Engine for MpvEngine {
         Observation {
             playback,
             engine_position: engine.observed_engine_position(),
+            end: engine.observed_end(),
             subtitle_delay: engine.observed_subtitle_delay(),
             subtitle_scale: Some(engine.observed_subtitle_scale()),
             secondary_subtitle_id,

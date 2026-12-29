@@ -1090,30 +1090,6 @@ impl SessionHistory {
         followed
     }
 
-    /// The current media played to its end and begins again without being opened anew.
-    pub(crate) fn repeated(&mut self, queue: &mut Coalescer) {
-        let private_session = self.private_session;
-        let Some(current) = self.current.as_mut() else {
-            return;
-        };
-        if !current.loaded || current.awaiting_play || current.ended {
-            return;
-        }
-        // As at any end: a short video may not have been saved before.
-        if let Some(sample) = current.sample.take() {
-            self.store.record_sample(
-                &current.source,
-                Some(sample),
-                private_session,
-                current.title.clone(),
-            );
-        }
-        self.store
-            .mark_source_finished(&current.source, private_session);
-        current.preview = PreviewGuard::new(None);
-        self.flush(queue);
-    }
-
     /// Save the current media's progress and everything else unsaved because
     /// the session is closing, and wait until the file is written.
     pub(crate) fn quit(&mut self, queue: &mut Coalescer) {

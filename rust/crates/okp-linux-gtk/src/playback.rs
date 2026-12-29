@@ -835,13 +835,6 @@ pub(crate) fn frame_step_with_readout(
 }
 
 pub(crate) fn seek_absolute(state: &Rc<RefCell<PlayerState>>, seconds: f64) -> bool {
-    if state.borrow().round.is_starting() {
-        let mut state = state.borrow_mut();
-        state.round.sought();
-        if let Some(mpv) = state.mpv.as_ref() {
-            mpv.started_again();
-        }
-    }
     let sent = with_mpv(state, |mpv| mpv.seek_absolute(seconds));
     if sent {
         advance_seek_generation(state);
@@ -874,6 +867,10 @@ pub(crate) fn step_frame(state: &Rc<RefCell<PlayerState>>, forward: bool) -> boo
 fn advance_seek_generation(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
     state.seek_generation = state.seek_generation.wrapping_add(1);
+    state.round.sought(Instant::now());
+    if let Some(mpv) = state.mpv.as_ref() {
+        mpv.started_again();
+    }
     state.resolved_playback.seeked();
 }
 

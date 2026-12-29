@@ -86,7 +86,7 @@ use crate::protocol::{
 };
 use crate::queue_prefetch;
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
-use crate::repeat_round::{self, AtEnd, RepeatRound};
+use crate::repeat_round::{self, Look, RepeatRound, Step as RoundStep};
 use crate::replay_cache::{PartialReplay, PartialReplayStep, SessionReplayCache};
 use crate::save_video::{
     PrepareInput, SaveVideoAction, SaveVideoActionResult, SaveVideoView, SessionSaveVideo,
@@ -2917,6 +2917,8 @@ impl Session {
                     SubtitleCueStep::Previous => -1,
                     SubtitleCueStep::Next => 1,
                 };
+                state.round.sought(Instant::now());
+                engine.started_again();
                 if let Err(message) = engine.seek_subtitle_cue(step, 0) {
                     return DispatchResult::Subtitles {
                         result: SubtitleActionResult::Failed { message },
@@ -3396,19 +3398,7 @@ impl State {
         if let Some(url) = self.pending_stream_retry.take() {
             self.reopen_with_fresh_stream(engine, url);
         }
-        let starting = self.round.is_starting();
-        if self.round.observe(
-            observation
-                .engine_position
-                .or(observation.playback.time_pos),
-            observation.playback.duration,
-            observation.playback.paused,
-            now,
-        ) {
-            self.fail_round(engine, repeat_round::NOT_STARTED, 0.0);
-        } else if starting && !self.round.is_starting() {
-            engine.started_again();
-        }
+        self.follow_round(engine, &observation, now);
         self.reconcile_observation(engine, &observation);
         self.poll_open_replay_verify(engine);
         self.poll_url_resolver(engine);
@@ -3706,7 +3696,7 @@ impl State {
             self.history.next_missing_report(),
             self.karaoke_badges.next_report(),
             self.dialogue.deadline(),
-            self.round.next_wake(),
+            self.round.next_wake(now),
             match self.guest_start {
                 Some(GuestStart::Checking(at) | GuestStart::Releasing(at)) => Some(at),
                 _ => None,
@@ -8195,8 +8185,8 @@ impl State {
                 return result;
             }
         }
-        if matches!(command, Command::Seek { .. }) && self.round.is_starting() {
-            self.round.sought();
+        if matches!(command, Command::Seek { .. }) {
+            self.round.sought(Instant::now());
             engine.started_again();
         }
         let paused = load_options.paused;
@@ -9836,7 +9826,11 @@ impl State {
                 last_duration,
             } => {
                 let mut error = endfile_error(reason, &diagnostic_messages)
-                    .or_else(|| self.end_failure.map(|(message, _)| message.to_owned()));
+                    .or_else(|| self.end_failure.map(|(message, _)| message.to_owned()))
+                    .or_else(|| {
+                        let broke = reason == EndFileReason::Eof && self.stream_broke_off(engine);
+                        broke.then(|| repeat_round::BROKE_OFF.to_owned())
+                    });
                 let current =
                     self.ends_current_media(entry, reason, error.is_some(), path.as_deref());
                 okp_core::open_trace::mark(&format!(
@@ -9884,6 +9878,8 @@ impl State {
                     return false;
                 }
                 self.guest_start = None;
+                // A film of the server whose connection broke has the same end as a whole one (#1762).
+                let broke = error.as_deref() == Some(repeat_round::BROKE_OFF);
                 let end_failure = self.end_failure.take();
                 engine.started_again();
                 self.round.opened();
@@ -9969,7 +9965,8 @@ impl State {
                             message.clone_from(&refusal.message);
                             refusal
                         } else {
-                            status::diagnose_end(reason, &diagnostic_messages)
+                            repeat_round::failure(&message)
+                                .or_else(|| status::diagnose_end(reason, &diagnostic_messages))
                                 .unwrap_or_else(|| okp_core::playback_failure::PlaybackFailureDiagnostic::application(message.clone()))
                         };
                         self.status.failed(&source, &diagnostic);
@@ -9985,7 +9982,7 @@ impl State {
                     });
                 }
                 self.machine.apply_event(PlayerEvent::Ended(
-                    if interrupted || end_failure.is_some() {
+                    if interrupted || broke || end_failure.is_some() {
                         CoreEndReason::Error
                     } else if skipped {
                         CoreEndReason::Eof
@@ -9993,12 +9990,6 @@ impl State {
                         core_end_reason(reason)
                     },
                 ));
-            }
-            MpvEvent::HeldAtEnd { position, duration } => {
-                if self.is_current_load(entry) && is_loaded(self.machine.machine().status()) {
-                    self.held_at_end(engine, position, duration);
-                }
-                return false;
             }
             MpvEvent::ScreenshotRawReply { request_id, frame } => {
                 let Some(frame) = self.url_posters.take_frame(request_id, frame) else {
@@ -10128,23 +10119,43 @@ impl State {
         false
     }
 
-    /// The engine stands still at the end of the open film, as [`Self::sync_round`] asked.
-    fn held_at_end(&mut self, engine: &dyn Engine, position: Option<f64>, duration: Option<f64>) {
-        let again = self.repeats_in_place();
-        let now = Instant::now();
-        match self.round.at_end(position, duration, again, now) {
-            AtEnd::Nothing => {}
-            AtEnd::LetGo => self.hold_round(engine, false),
-            AtEnd::Failed(message) => {
+    fn stream_broke_off(&self, engine: &dyn Engine) -> bool {
+        let source = self.machine.machine().snapshot().source.as_ref();
+        source.is_some_and(|source| engine.broke_off(source))
+    }
+
+    /// Follow a film that repeats to its end and back to its start.
+    fn follow_round(&mut self, engine: &dyn Engine, observation: &Observation, now: Instant) {
+        if !is_loaded(self.machine.machine().status()) || self.end_failure.is_some() {
+            return;
+        }
+        let position = observation
+            .engine_position
+            .or(observation.playback.time_pos);
+        let look = Look {
+            position,
+            end: observation.end,
+            paused: observation.playback.paused,
+            broke: observation.end.is_some() && self.stream_broke_off(engine),
+            again: self.repeats_in_place(),
+        };
+        let starting = self.round.is_starting();
+        match self.round.look(look, now) {
+            RoundStep::Nothing => {
+                if starting && !self.round.is_starting() {
+                    engine.started_again();
+                }
+            }
+            RoundStep::LetGo => self.hold_round(engine, false),
+            RoundStep::Failed(message) => {
                 let place = match message {
                     repeat_round::NOT_STARTED => 0.0,
                     _ => position.unwrap_or(0.0),
                 };
                 self.fail_round(engine, message, place);
             }
-            AtEnd::Again { watched } => {
+            RoundStep::Again { watched } => {
                 if watched && !self.history.awaiting_play() {
-                    self.history.repeated(&mut self.queue);
                     self.queue.push(Event::FilmRepeated {});
                 }
                 if let Err(error) = engine.start_again() {
@@ -10768,6 +10779,8 @@ mod tests {
         /// What the session said about holding the end of the file, and its seeks to the start.
         end_holds: Mutex<Vec<bool>>,
         restarts: AtomicUsize,
+        /// The last read of the stream failed.
+        broke: AtomicBool,
     }
 
     impl FakeState {
@@ -10916,6 +10929,10 @@ mod tests {
 
         fn hold_at_end(&self, hold: bool) {
             lock(&self.0.end_holds).push(hold);
+        }
+
+        fn broke_off(&self, _source: &PlaylistItem) -> bool {
+            self.0.broke.load(Ordering::SeqCst)
         }
 
         fn start_again(&self) -> Result<(), String> {

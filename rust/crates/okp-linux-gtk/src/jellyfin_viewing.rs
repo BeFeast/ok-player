@@ -395,7 +395,8 @@ impl Viewing {
             let Some(tracking) = tracking.as_ref().filter(|t| t.stream == stream) else {
                 return;
             };
-            let Some(last) = tracking.last.filter(|_| !tracking.held) else {
+            // Also while a new policy is on its way: the request waits for it, as at any end.
+            let Some(last) = tracking.last else {
                 return;
             };
             (Arc::clone(&tracking.client), last)

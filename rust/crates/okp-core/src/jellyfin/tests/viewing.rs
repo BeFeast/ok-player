@@ -748,6 +748,7 @@ fn a_film_that_repeats_is_watched_each_round_and_followed_on() {
         (200, page(), ""),
         (200, page(), ""),
         (200, page(), ""),
+        (200, page(), ""),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &url);
@@ -765,14 +766,17 @@ fn a_film_that_repeats_is_watched_each_round_and_followed_on() {
         end["finished"] = true.into();
         assert_eq!(request(&mut client, end)["saved"], true);
         assert_eq!(shown(&mut client), (json!(true), json!(0.0)));
-        // The next round is an ordinary viewing with a place of its own.
-        assert!(request(&mut client, observe(stream, 60.0, false))["error"].is_null());
+        // Nothing at the start of the next round takes that back: no place, no pause.
+        let mut pause = observe(stream, 61.0, false);
+        pause["playing"] = false.into();
+        for sample in [observe(stream, 60.0, false), pause] {
+            assert!(request(&mut client, sample)["error"].is_null());
+        }
+        assert_eq!(shown(&mut client), (json!(true), json!(0.0)));
     }
-    assert_eq!(
-        request(&mut client, observe(stream, 90.0, true))["saved"],
-        true
-    );
-    assert_eq!(shown(&mut client), (json!(false), json!(90.0)));
+    // Nor does the end of it, as after a start that failed.
+    assert!(request(&mut client, observe(stream, 0.0, true))["error"].is_null());
+    assert_eq!(shown(&mut client), (json!(true), json!(0.0)));
     drop(client);
     drop(calls);
 }

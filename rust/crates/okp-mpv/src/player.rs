@@ -6,7 +6,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -349,11 +349,6 @@ pub enum MpvEvent {
         /// end of file be reported as a completion even for a source that never
         /// got a history row (#768).
         last_duration: Option<f64>,
-    },
-    /// The file has nothing more to play and stays open, as [`Mpv::hold_at_end`] asked.
-    HeldAtEnd {
-        position: Option<f64>,
-        duration: Option<f64>,
     },
     CommandReply {
         request_id: u64,
@@ -1889,19 +1884,25 @@ impl Mpv {
         playback
     }
 
-    /// Keep the file open at its end and say so with [`MpvEvent::HeldAtEnd`], or let it end.
+    /// Keep the file open at its end, which [`Self::observed_end`] tells, or let it end.
     /// One that stands at its end then ends at once.
     pub fn hold_at_end(&self, hold: bool) -> Result<(), MpvError> {
         let Some([open, pause]) = &self.usual_end else {
             return Ok(());
         };
-        let (open, pause) = if hold {
-            ("always", "no")
+        // The engine must never hold the end with a pause of its own in between.
+        if hold {
+            self.command_async(&["set", "keep-open-pause", "no"])?;
+            self.command_async(&["set", "keep-open", "always"])
         } else {
-            (open.as_str(), pause.as_str())
-        };
-        self.command_async(&["set", "keep-open-pause", pause])?;
-        self.command_async(&["set", "keep-open", open])
+            self.command_async(&["set", "keep-open", open])?;
+            self.command_async(&["set", "keep-open-pause", pause])
+        }
+    }
+
+    /// Since when the file stands still at its end. None while it plays, and without a file.
+    pub fn observed_end(&self) -> Option<Instant> {
+        self.pump.as_ref().and_then(EventPump::end)
     }
 
     /// Go from the end that is held to the start. The start is what is reported until

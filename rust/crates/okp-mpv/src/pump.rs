@@ -68,7 +68,6 @@ const OBSERVED_PROPERTIES: &[(&str, libc::c_int)] = &[
     // Audio sync offset surfaced in the audio popover / saved preferences.
     ("audio-delay", ffi::MPV_FORMAT_NONE),
     // A-B loop endpoints surfaced on the timeline.
-    // The file stands still at its end: see `Mpv::hold_at_end`.
     ("eof-reached", ffi::MPV_FORMAT_FLAG),
     ("ab-loop-a", ffi::MPV_FORMAT_NONE),
     ("ab-loop-b", ffi::MPV_FORMAT_NONE),
@@ -115,6 +114,8 @@ pub(crate) struct Snapshot {
     pub(crate) media_info: Option<MediaInfo>,
     media_info_entry: Option<i64>,
     audio_metadata: Option<AudioMetadata>,
+    /// Since when the file stands still at its end: see `Mpv::hold_at_end`.
+    end: Option<Instant>,
 }
 
 impl Default for Snapshot {
@@ -139,6 +140,7 @@ impl Default for Snapshot {
             media_info: None,
             media_info_entry: None,
             audio_metadata: None,
+            end: None,
         }
     }
 }
@@ -317,6 +319,10 @@ impl EventPump {
             shared,
             join: Some(join),
         }
+    }
+
+    pub(crate) fn end(&self) -> Option<Instant> {
+        lock(&self.shared.snapshot).end
     }
 
     pub(crate) fn playback_state(&self) -> PlaybackState {
@@ -940,15 +946,8 @@ fn drain_events(
                             flags.media_info = true;
                         }
                         b"eof-reached" => {
-                            // Read now: a seek away from the end is already possible.
-                            if unsafe { property_flag(property) } == Some(true)
-                                && let Ok(playback) = shared.reader.playback_state()
-                            {
-                                lifecycle.push(MpvEvent::HeldAtEnd {
-                                    position: playback.time_pos,
-                                    duration: playback.duration,
-                                });
-                            }
+                            let end = unsafe { property_flag(property) } == Some(true);
+                            lock(&shared.snapshot).end = end.then(Instant::now);
                         }
                         b"audio-device-list" => {
                             if let Some(entries) = unsafe { audio_device_entries(property) } {

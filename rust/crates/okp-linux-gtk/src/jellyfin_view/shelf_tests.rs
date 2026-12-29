@@ -2349,7 +2349,8 @@ fn kept(folder: &Path) -> (bool, f64) {
 fn a_film_that_repeats_goes_on_in_its_open_stream_and_was_watched() {
     use okp_core::playlist::RepeatMode;
     on_gtk_thread(|| {
-        let server = Server::start(vec![film(FILM, "One")]);
+        let media = matroska(LENGTH as u32, "eng");
+        let server = Server::start_with(vec![film(FILM, "One")], media);
         for mode in [RepeatMode::One, RepeatMode::All] {
             let folder = tempfile::tempdir().unwrap();
             let player = start_player(&server, folder.path());
@@ -2373,6 +2374,13 @@ fn a_film_that_repeats_goes_on_in_its_open_stream_and_was_watched() {
                 crate::playlist_ops::poll_playlist(&player.state);
                 crate::playlist_ops::sync_round(&player.state, Instant::now());
             };
+            let slot = okp_core::hand_picked_tracks::TrackSlot::Subtitle;
+            assert!(crate::file_choices::pick_track(
+                &player.state,
+                slot,
+                Some(2)
+            ));
+            player.until("the full text is on", || subtitle_on(&player) == Some(2));
             look();
             for _ in 0..2 {
                 player.poll_at(LENGTH - 0.5);
@@ -2388,7 +2396,14 @@ fn a_film_that_repeats_goes_on_in_its_open_stream_and_was_watched() {
                 player.settle();
                 assert_eq!(player.library.viewing.followed(), Some(stream.clone()));
                 assert_eq!(kept(folder.path()), (true, 0.0), "{mode:?}");
+                assert_eq!(subtitle_on(&player), Some(2), "the choice stays");
             }
+            // The next round has only begun: what was seen stays seen, also after the film closes.
+            player.poll_at(5.0);
+            assert_eq!(kept(folder.path()), (true, 0.0), "{mode:?}");
+            player.library.follow_playback(None, None, false);
+            player.settle();
+            assert_eq!(kept(folder.path()), (true, 0.0), "{mode:?}");
             let state = player.state.borrow();
             assert_eq!(
                 state.media_load_state,
@@ -2396,5 +2411,99 @@ fn a_film_that_repeats_goes_on_in_its_open_stream_and_was_watched() {
             );
             assert_eq!(state.current_url.as_deref(), Some(stream.as_str()));
         }
+    });
+}
+
+/// #1760: a private session sends nothing of a round and keeps nothing.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_film_that_repeats_in_a_private_session_leaves_no_trace() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "One")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        crate::playback::switch_private_session(&player.state);
+        player.poll_at(0.0);
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        let mode = okp_core::playlist::RepeatMode::One;
+        player.state.borrow_mut().playlist.set_repeat(mode);
+        let toast = crate::StatusToast::new();
+        let place = || {
+            let state = player.state.borrow();
+            state
+                .mpv
+                .as_ref()
+                .unwrap()
+                .observed_playback_state()
+                .time_pos
+        };
+        let look = || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
+            crate::playlist_ops::sync_round(&player.state, Instant::now());
+        };
+        look();
+        player.poll_at(LENGTH - 0.5);
+        crate::playback::seek_absolute(&player.state, LENGTH - 1.5);
+        player.until("the end comes near", || {
+            look();
+            place().is_some_and(|at| at > LENGTH - 2.0)
+        });
+        player.until("it begins again", || {
+            look();
+            place().is_some_and(|at| at > 0.1 && at < 60.0)
+        });
+        player.settle();
+        assert_eq!(player.library.viewing.followed(), None);
+        server.never_heard_of_playback();
+        assert!(
+            player
+                .state
+                .borrow()
+                .history
+                .repeat_choices(&PlaylistItem::Url(player.stream()))
+                .is_none()
+        );
+    });
+}
+
+/// #1762: with a real engine. The server goes away in the middle of the film.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_film_that_is_cut_short_says_so_and_stays_in_front() {
+    on_gtk_thread(|| {
+        let films = vec![film(FILM, "One"), film(OTHER, "Two")];
+        // More than the engine and the system hold on the way.
+        let server = Server::start_with(films, matroska(1800, "eng"));
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        let small = [
+            ("demuxer-max-bytes".to_owned(), "65536".to_owned()),
+            ("demuxer-max-back-bytes".to_owned(), "0".to_owned()),
+        ];
+        let state = player.state.borrow();
+        state.mpv.as_ref().unwrap().apply_options(&small).unwrap();
+        drop(state);
+        open_on_page(&player, &[FILM, OTHER]);
+        film_has_loaded(&player);
+        let stream = player.stream();
+        player.poll_at(30.0);
+        server.host.away.store(true, Ordering::SeqCst);
+        assert!(crate::playback::seek_absolute(&player.state, 1500.0));
+        let toast = crate::StatusToast::new();
+        player.until("the card", || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
+            crate::playlist_ops::poll_playlist(&player.state);
+            crate::playlist_ops::sync_round(&player.state, Instant::now());
+            player.state.borrow().media_load_state == network_media::MediaLoadState::Failed
+        });
+        let state = player.state.borrow();
+        let card = state.last_load_diagnostic.as_ref().unwrap();
+        assert_eq!(card.message, okp_session::repeat_round::BROKE_OFF);
+        assert_eq!(state.current_url.as_deref(), Some(stream.as_str()));
+        assert_eq!(state.playlist.list().current_index(), Some(0));
+        drop(state);
+        let (finished, place) = kept(folder.path());
+        assert_eq!((finished, place), (false, 30.0));
     });
 }

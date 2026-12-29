@@ -3,7 +3,9 @@ use super::*;
 use crate::playlist::{PlaylistAction, RepeatMode};
 use crate::repeat_round::{BROKE_OFF, NOT_STARTED, START_LIMIT};
 
-const FILM: &str = "https://example.org/film.mp4";
+const FILM: &str = "okpjellyfin://session/Jellyfin.mkv";
+
+const OTHER: &str = "https://example.org/second.mp4";
 
 fn repeat(session: &Session, mode: RepeatMode) {
     let action = PlaylistAction::SetRepeat { mode };
@@ -19,8 +21,8 @@ fn plays(session: &Session, engine: &FakeState, source: MediaSource) {
     });
     loaded(engine, 100.0);
     assert!(wait_for(|| session.snapshot().status == Status::Playing));
-    for at in [98.0, 99.0] {
-        publish_and_settle(engine, |report| report.playback.time_pos = Some(at));
+    for at in [99.0, 99.2, 99.4] {
+        plays_at(session, engine, at);
     }
 }
 
@@ -33,20 +35,29 @@ fn film(mode: RepeatMode) -> (Session, Arc<FakeState>) {
     (session, engine)
 }
 
-/// The engine stands still at `place`.
-fn stands(engine: &FakeState, place: f64) {
-    let seen = engine.observations.load(Ordering::SeqCst);
+fn plays_at(session: &Session, engine: &FakeState, at: f64) {
     engine.publish(
-        |report| report.playback.time_pos = Some(place),
-        vec![MpvEvent::HeldAtEnd {
-            position: Some(place),
-            duration: Some(100.0),
-        }],
+        |report| {
+            report.playback.time_pos = Some(at);
+            report.end = None;
+        },
+        vec![],
     );
-    assert!(wait_for(
-        || engine.observations.load(Ordering::SeqCst) > seen
-    ));
-    thread::sleep(Duration::from_millis(30));
+    // Every look counts here, so none may be left to the event thread and its timing.
+    session.next_wake();
+}
+
+/// The engine stands still at `place`.
+fn stands(session: &Session, engine: &FakeState, place: f64) {
+    engine.publish(
+        |report| {
+            report.playback.time_pos = Some(place);
+            report.end = Some(Instant::now());
+        },
+        vec![],
+    );
+    // Every look counts here, so none may be left to the event thread and its timing.
+    session.next_wake();
 }
 
 fn opens(engine: &FakeState) -> usize {
@@ -80,10 +91,10 @@ fn each_round_counts_once_and_nothing_is_opened_or_shown_as_ended() {
         let (session, engine) = film(mode);
         let mut events = Vec::new();
         for round in 1..=3 {
-            stands(&engine, 100.0);
+            stands(&session, &engine, 100.0);
             assert_eq!(restarts(&engine), round);
-            for at in [0.0, 0.5, 99.0] {
-                publish_and_settle(&engine, |report| report.playback.time_pos = Some(at));
+            for at in [0.0, 0.2, 0.4, 99.0, 99.2] {
+                plays_at(&session, &engine, at);
             }
             events.extend(session.drain_events());
         }
@@ -117,7 +128,8 @@ fn fails_with(session: &Session, engine: &FakeState, message: &str) {
 #[test]
 fn a_connection_that_breaks_off_is_no_round() {
     let (session, engine) = film(RepeatMode::One);
-    stands(&engine, 40.0);
+    engine.broke.store(true, Ordering::SeqCst);
+    stands(&session, &engine, 40.0);
     assert_eq!(restarts(&engine), 0);
     fails_with(&session, &engine, BROKE_OFF);
 }
@@ -125,10 +137,10 @@ fn a_connection_that_breaks_off_is_no_round() {
 #[test]
 fn a_film_that_does_not_start_again_ends_after_one_try() {
     let (session, engine) = film(RepeatMode::One);
-    stands(&engine, 100.0);
+    stands(&session, &engine, 100.0);
     assert_eq!(rounds(&session.drain_events()), 1);
     // The server refused: the engine stands at the end again and nothing has played.
-    stands(&engine, 100.0);
+    stands(&session, &engine, 100.0);
     assert_eq!(restarts(&engine), 1);
     fails_with(&session, &engine, NOT_STARTED);
 }
@@ -136,7 +148,7 @@ fn a_film_that_does_not_start_again_ends_after_one_try() {
 #[test]
 fn a_start_that_never_comes_is_given_up() {
     let (session, engine) = film(RepeatMode::One);
-    stands(&engine, 100.0);
+    stands(&session, &engine, 100.0);
     session.drain_events();
     let late = Instant::now() + START_LIMIT + Duration::from_secs(1);
     lock(&session.shared.state).refresh(&*session.shared.engine, late);
@@ -147,7 +159,7 @@ fn a_start_that_never_comes_is_given_up() {
 fn an_end_is_let_go_as_soon_as_something_else_follows() {
     let (session, engine) = film(RepeatMode::All);
     let action = PlaylistAction::Queue {
-        sources: vec![MediaSource::url("https://example.org/second.mp4")],
+        sources: vec![MediaSource::url(OTHER)],
         mode: crate::playlist::QueueMode::Append,
     };
     let _ = session.dispatch(&Command::Playlist { action });
@@ -176,4 +188,81 @@ fn a_file_on_this_computer_is_opened_again_as_ever() {
     engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
     assert!(wait_for(|| opens(&engine) == 2));
     assert!(lock(&engine.end_holds).is_empty());
+}
+
+#[test]
+fn a_seek_of_the_viewer_that_the_server_refuses_is_no_round() {
+    let (session, engine) = film(RepeatMode::One);
+    plays_at(&session, &engine, 40.0);
+    plays_at(&session, &engine, 40.2);
+    let _ = session.dispatch(&Command::Seek {
+        mode: SeekMode::Relative,
+        precision: SeekPrecision::Exact,
+        seconds: 10.0,
+    });
+    engine.broke.store(true, Ordering::SeqCst);
+    stands(&session, &engine, 100.0);
+    assert_eq!(rounds(&session.drain_events()), 0);
+    assert_eq!(restarts(&engine), 0);
+}
+
+#[test]
+fn next_and_close_work_while_the_end_is_held() {
+    for close in [false, true] {
+        let (session, engine) = fake_session();
+        let action = PlaylistAction::Queue {
+            sources: vec![MediaSource::url(OTHER)],
+            mode: crate::playlist::QueueMode::Append,
+        };
+        plays(&session, &engine, MediaSource::url(FILM));
+        let _ = session.dispatch(&Command::Playlist { action });
+        repeat(&session, RepeatMode::One);
+        stands(&session, &engine, 100.0);
+        assert_eq!(restarts(&engine), 1);
+        if close {
+            let _ = session.dispatch(&Command::Close {});
+            assert_eq!(session.snapshot().status, Status::Idle);
+        } else {
+            let action = PlaylistAction::Next {};
+            let _ = session.dispatch(&Command::Playlist { action });
+            assert_eq!(opens(&engine), 2);
+            assert_eq!(session.snapshot().status, Status::Opening);
+        }
+        // The old end is still what the engine tells.
+        publish_and_settle(&engine, |_| {});
+        assert_eq!(restarts(&engine), 1);
+        let events = session.drain_events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Error { .. }))
+        );
+    }
+}
+
+/// #1762: without Repeat the engine ends the file, and says nothing of the connection.
+#[test]
+fn a_connection_that_breaks_off_does_not_lead_to_the_next_row() {
+    let (session, engine) = fake_session();
+    plays(&session, &engine, MediaSource::url(FILM));
+    let action = PlaylistAction::Queue {
+        sources: vec![MediaSource::url(OTHER)],
+        mode: crate::playlist::QueueMode::Append,
+    };
+    let _ = session.dispatch(&Command::Playlist { action });
+    plays_at(&session, &engine, 40.0);
+    session.drain_events();
+    engine.broke.store(true, Ordering::SeqCst);
+    engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    assert_eq!(session.snapshot().end_reason, Some(EndReason::Error));
+    let QueryResult::StatusSurface { surface } = session.query(&Query::StatusSurface {}) else {
+        panic!("no surface");
+    };
+    assert!(format!("{surface:?}").contains(BROKE_OFF), "{surface:?}");
+    let events = session.drain_events();
+    let card =
+        |event: &&Event| matches!(event, Event::Error { message, .. } if message == BROKE_OFF);
+    assert_eq!(events.iter().filter(card).count(), 1);
+    assert_eq!(opens(&engine), 1);
 }

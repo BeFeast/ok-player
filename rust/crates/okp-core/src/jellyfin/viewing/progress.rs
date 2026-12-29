@@ -287,7 +287,7 @@ impl Viewing {
             .places
             .with(|kept| kept.observe(sample, arrival, same_file))?;
         if let Some(playback) = due {
-            self.tell(server, &playback, sample, &mut reply)?;
+            self.tell_and_go_on(server, &playback, sample, &mut reply)?;
         }
         Ok(reply)
     }
@@ -304,12 +304,32 @@ impl Viewing {
         if !playback.sync {
             return Some(Ok(reply));
         }
-        let told = self.tell(server, &playback, sample, &mut reply);
+        let told = self.tell_and_go_on(server, &playback, sample, &mut reply);
         Some(told.map(|()| reply))
     }
 
     pub(in crate::jellyfin) fn arrival(&self, ask: Option<u64>) -> Arrival {
         self.places.with(|kept| kept.arrival(ask))
+    }
+
+    /// [`Self::tell`]. A film that goes on is followed further when the server did not take the
+    /// report: its place is on disk, and the next round is told anew.
+    fn tell_and_go_on(
+        &self,
+        server: &Server,
+        playback: &Playback,
+        sample: &Sample,
+        reply: &mut Value,
+    ) -> Result<(), Failure> {
+        match self.tell(server, playback, sample, reply) {
+            Err(error) if !sample.stopped && !matches!(error, Failure::Expired) => {
+                *reply = crate::jellyfin::refusal(&error);
+                reply["saved"] = true.into();
+                reply["watching"] = true.into();
+                Ok(())
+            }
+            told => told,
+        }
     }
 
     fn tell(
@@ -325,12 +345,13 @@ impl Viewing {
         {
             reply["reported"] = reported.into();
             if reported && !sample.stopped {
-                // The film goes on, and the next report is compared with what this one left.
+                // The film goes on, and the next report is compared with what this one left. That
+                // can be waiting already.
                 let left = stamp(server, playback.item).ok();
                 self.places.with(|kept| {
-                    if let Some(open) = kept.active.iter_mut().find(|p| p.stream == sample.stream) {
+                    for open in kept.followed_at(&sample.stream) {
                         open.sync &= left.is_some();
-                        open.baseline = left;
+                        open.baseline.clone_from(&left);
                     }
                 });
             }

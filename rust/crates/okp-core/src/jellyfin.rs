@@ -59,7 +59,7 @@ pub use direct::saved::{
     saved_open_failure,
 };
 pub use direct::{
-    AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening,
+    AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening, broke_off,
     direct_play_title, discard_music_stream, initial_tracks, is_direct_play, is_resume_placeholder,
     is_sidecar_choice, is_withdrawn_song, outlives_policy, queued_music_album, queued_music_track,
     resume_pin,

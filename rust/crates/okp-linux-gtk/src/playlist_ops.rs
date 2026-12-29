@@ -823,7 +823,8 @@ pub(crate) fn in_queue<T>(state: &Rc<RefCell<PlayerState>>, open: impl FnOnce() 
 /// source, then tell the playlist how it went so that the cursor moves only when it loaded.
 pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) -> bool {
     let new_media = open.opens_new_queue();
-    let replays = open.replays_current();
+    // A plain web address is opened again as any other row (#1760).
+    let replays = open.replays_current() && !is_plain_address(open.item());
     let source_before = state.borrow().source_generation;
     // What waits in the player's own pause gives way. After the viewer's step the pause ends, and what
     // follows by itself goes on waiting in it.
@@ -2232,7 +2233,9 @@ pub(crate) fn current_item_ended(
     path: Option<&str>,
     duration: Option<f64>,
 ) -> bool {
-    if state.borrow().playlist.list().repeat() != RepeatMode::One {
+    let opens_again =
+        current_history_source(&state.borrow()).is_some_and(|source| is_plain_address(&source));
+    if opens_again || state.borrow().playlist.list().repeat() != RepeatMode::One {
         // Play and the end of a restored item can both come between two polls, and only a poll
         // tells the history that it plays. One that ended while still paused, a song moved to
         // its end, leaves the history alone.
@@ -2242,6 +2245,13 @@ pub(crate) fn current_item_ended(
         finish_current_progress(state, entry, path, duration);
     }
     advance_playlist_on_eof(state)
+}
+
+/// A web address that is no page of YouTube and no film of the library.
+fn is_plain_address(item: &PlaylistItem) -> bool {
+    matches!(item, PlaylistItem::Url(url)
+        if !okp_core::jellyfin::is_direct_play(url)
+            && !okp_core::youtube_open::is_youtube_url(url))
 }
 
 /// Whether the open film follows itself in its open stream (#1760).
@@ -2260,70 +2270,68 @@ fn repeats_in_place(state: &PlayerState) -> bool {
 }
 
 /// One engine poll: the engine stands still at the end of a film that repeats, and nowhere else.
-/// An end that is held when something else follows by now is let go, and the file ends as any other.
+/// From there the film goes back to its start. An end that is held when something else follows by
+/// now is let go, and the file ends as any other.
 pub(crate) fn sync_round(state: &Rc<RefCell<PlayerState>>, now: Instant) {
-    let late = {
+    use okp_session::repeat_round::{Look, NOT_STARTED, Step, broke_off};
+    let (step, awaiting) = {
         let mut state = state.borrow_mut();
         let state = &mut *state;
-        let wanted = repeats_in_place(state);
+        let again = repeats_in_place(state);
+        let source = current_history_source(state);
         let Some(mpv) = state.mpv.as_ref() else {
             return;
         };
-        if let Some(hold) = state.round.hold(wanted)
+        let end = mpv.observed_end();
+        let look = Look {
+            position: mpv.observed_engine_position(),
+            end,
+            paused: mpv.observed_playback_state().paused,
+            broke: end.is_some() && source.as_ref().is_some_and(broke_off),
+            again,
+        };
+        let starting = state.round.is_starting();
+        let step = state.round.look(look, now);
+        if starting && !state.round.is_starting() && step == Step::Nothing {
+            mpv.started_again();
+        }
+        if let Some(hold) = state.round.hold(again)
             && let Err(error) = mpv.hold_at_end(hold)
         {
             eprintln!("The end of the film could not be held: {error}");
         }
-        let playback = mpv.observed_playback_state();
-        let starting = state.round.is_starting();
-        let place = mpv.observed_engine_position();
-        let late = state
-            .round
-            .observe(place, playback.duration, playback.paused, now);
-        if starting && !state.round.is_starting() {
-            mpv.started_again();
-        }
-        late
-    };
-    if late {
-        fail_round(state, okp_session::repeat_round::NOT_STARTED);
-    }
-}
-
-/// The engine stands still at the end of the open film, as [`sync_round`] asked.
-pub(crate) fn held_at_end(
-    state: &Rc<RefCell<PlayerState>>,
-    position: Option<f64>,
-    duration: Option<f64>,
-    now: Instant,
-) {
-    use okp_session::repeat_round::{AtEnd, NOT_STARTED};
-    let step = {
-        let mut state = state.borrow_mut();
-        let again = repeats_in_place(&state);
-        state.round.at_end(position, duration, again, now)
+        (step, state.history.awaiting_play())
     };
     match step {
-        AtEnd::Nothing => {}
-        AtEnd::LetGo => sync_round(state, now),
-        AtEnd::Failed(message) => fail_round(state, message),
-        AtEnd::Again { watched } => {
-            if watched && !state.borrow().history.awaiting_play() {
+        Step::Nothing | Step::LetGo => {}
+        Step::Failed(message) => fail_round(state, message),
+        Step::Again { watched } => {
+            if watched && !awaiting {
                 film_repeats(state);
             }
-            let started = with_mpv(state, Mpv::start_again);
-            if !started {
+            if !with_mpv(state, Mpv::start_again) {
                 fail_round(state, NOT_STARTED);
             }
         }
     }
 }
 
-/// The open film was watched to its end and begins again.
+/// The connection to the server broke, and the engine took that for the end of the film (#1762).
+/// Returns whether it was so: a card says it, and the queue stays where it is.
+pub(crate) fn film_broke_off(state: &Rc<RefCell<PlayerState>>) -> bool {
+    use okp_session::repeat_round::{BROKE_OFF, broke_off};
+    let broke = current_history_source(&state.borrow()).is_some_and(|source| broke_off(&source));
+    let card = broke
+        .then(|| okp_session::repeat_round::failure(BROKE_OFF))
+        .flatten();
+    card.is_some_and(|card| apply_endfile_diagnostic(state, None, None, card))
+}
+
+/// The open film was watched to its end and begins again. The player's own History has no films
+/// of a library, so only the library is told.
 fn film_repeats(state: &Rc<RefCell<PlayerState>>) {
     let (url, library) = {
-        let mut state = state.borrow_mut();
-        state.history.repeated();
+        let state = state.borrow();
         (state.current_url.clone(), state.library.upgrade())
     };
     if let (Some(url), Some(library)) = (url, library) {
@@ -2340,10 +2348,17 @@ fn fail_round(state: &Rc<RefCell<PlayerState>>, message: &str) {
         }
         mpv.started_again();
     }
-    let diagnostic =
-        okp_core::playback_failure::PlaybackFailureDiagnostic::application(message.to_owned());
-    apply_endfile_diagnostic(state, None, None, diagnostic);
-    sync_round(state, Instant::now());
+    if let Some(card) = okp_session::repeat_round::failure(message) {
+        apply_endfile_diagnostic(state, None, None, card);
+    }
+    let mut state = state.borrow_mut();
+    let state = &mut *state;
+    if let Some(hold) = state.round.hold(false)
+        && let Some(mpv) = state.mpv.as_ref()
+        && let Err(error) = mpv.hold_at_end(hold)
+    {
+        eprintln!("The end of the film could not be let go: {error}");
+    }
 }
 
 pub(crate) fn move_playlist_item(state: &Rc<RefCell<PlayerState>>, from: usize, to: usize) -> bool {

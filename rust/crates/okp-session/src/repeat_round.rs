@@ -4,21 +4,23 @@
 //! told to stand still at the end instead of unloading the file, and the shell seeks to 0. No
 //! new address is needed, and the tracks, the delays and the subtitles stay as they are.
 //!
-//! Two things look like the end of a film and are not. A stream that breaks off stands still
-//! where it broke. And a seek that the server refuses, as after a sign-out, leaves the engine
-//! at the end again. So a round counts only at the end of the film, and only when the film had
-//! really played since the last one. Both shells ask here.
+//! Two things look like the end of a film and are not. A connection that breaks leaves the engine
+//! where the data ran out. And a seek that the server refuses, as after a sign-out, leaves it at
+//! the end again. The length of the film settles neither: a subtitle can be longer than the
+//! picture, and the length of some files is a guess. So the stream says how its last read went
+//! ([`okp_core::jellyfin::broke_off`]), and a round counts only when the film had really played
+//! since the last one, or since the last seek of the viewer. Both shells ask here.
 
 use std::time::{Duration, Instant};
 
+use okp_core::playback_failure::PlaybackFailureDiagnostic;
 use okp_core::playlist::PlaylistItem;
 
-/// How far from its end a film may stand still and still count as played to the end.
-const END_TOLERANCE: f64 = 1.0;
-/// The playhead has to move this far before the film counts as playing again.
-const MOVED: f64 = 0.05;
 /// How long the start of the next round may take while the film is not paused.
 pub const START_LIMIT: Duration = Duration::from_secs(20);
+/// An end that was there before a seek is not the end after it. The engine says when it came to
+/// the end, but not when it came there twice in a moment, so an end that stays counts too.
+const SETTLED: Duration = Duration::from_secs(2);
 
 /// The connection ended before the film did.
 pub const BROKE_OFF: &str = "The connection was lost before the end of the film.";
@@ -26,49 +28,72 @@ pub const BROKE_OFF: &str = "The connection was lost before the end of the film.
 pub const NOT_STARTED: &str =
     "The film could not start again. Open it again from where you found it.";
 
-/// Whether `source` repeats in its open stream: a film of a Jellyfin library, or a plain web
-/// address. Local files, songs and YouTube pages repeat as they always did.
+/// What the card says of [`BROKE_OFF`] and [`NOT_STARTED`]: the reason itself, and not that the
+/// film could not be opened. None for any other text.
 #[must_use]
-pub fn repeats_in_place(source: &PlaylistItem) -> bool {
-    let PlaylistItem::Url(url) = source else {
-        return false;
-    };
-    if okp_core::jellyfin::is_direct_play(url) {
-        return !url.contains("/Music.");
-    }
-    (url.starts_with("http://") || url.starts_with("https://"))
-        && !okp_core::youtube_open::is_youtube_url(url)
+pub fn failure(message: &str) -> Option<PlaybackFailureDiagnostic> {
+    [BROKE_OFF, NOT_STARTED]
+        .contains(&message)
+        .then(|| PlaybackFailureDiagnostic {
+            message: message.to_owned(),
+            ..PlaybackFailureDiagnostic::application(message)
+        })
 }
 
-/// What to do about an engine that stands still at the end of its file.
+/// Whether `source` repeats in its open stream: a film of a Jellyfin library. Everything else can
+/// be opened again and is.
+#[must_use]
+pub fn repeats_in_place(source: &PlaylistItem) -> bool {
+    matches!(source, PlaylistItem::Url(url)
+        if okp_core::jellyfin::is_direct_play(url) && !url.contains("/Music."))
+}
+
+/// Whether the stream of `source` ended because the server or the account went away.
+#[must_use]
+pub fn broke_off(source: &PlaylistItem) -> bool {
+    matches!(source, PlaylistItem::Url(url) if okp_core::jellyfin::broke_off(url))
+}
+
+/// One look at the engine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Look {
+    /// Where the engine itself is, not what is shown.
+    pub position: Option<f64>,
+    /// Since when it stands still at the end.
+    pub end: Option<Instant>,
+    pub paused: bool,
+    /// The last read of the stream failed.
+    pub broke: bool,
+    /// The same film follows itself.
+    pub again: bool,
+}
+
+/// What to do now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AtEnd {
-    /// It is not held here.
+pub enum Step {
     Nothing,
-    /// Seek to the start. `watched`: the film played to its end in this round.
-    Again { watched: bool },
+    /// Seek to the start. `watched`: the film played to its end.
+    Again {
+        watched: bool,
+    },
     /// Something else follows by now: let the file end as any other.
     LetGo,
     /// Let the file end, as a failure with this text.
     Failed(&'static str),
 }
 
-/// The round of the film that is open. `on` is what the engine was told last.
+/// The round of the film that is open.
 #[derive(Debug, Default)]
 pub struct RepeatRound {
+    /// What the engine was told last: to hold the end or not.
     on: bool,
-    /// The film goes back to its start since then.
-    starting: Option<Starting>,
-    /// The playhead moved in this round.
+    /// The film goes back to its start, and is given up then.
+    starting: Option<Instant>,
+    /// The last seek, of the viewer or to the start.
+    sought: Option<Instant>,
+    /// The film played by itself in this round, since the last seek.
     played: bool,
-    last: Option<f64>,
-}
-
-#[derive(Debug)]
-struct Starting {
-    give_up: Instant,
-    /// The first place the engine reported after the end.
-    landed: Option<f64>,
+    last: Option<(Instant, f64)>,
 }
 
 impl RepeatRound {
@@ -91,188 +116,257 @@ impl RepeatRound {
         self.starting.is_some()
     }
 
-    /// The viewer moved the playhead: where it lands says nothing about the next round.
-    pub fn sought(&mut self) {
+    /// The viewer moved the playhead. What played before says nothing about where it lands.
+    pub fn sought(&mut self, now: Instant) {
         self.starting = None;
+        self.sought = Some(now);
+        self.played = false;
+        self.last = None;
     }
 
-    /// The engine stands still at `position`. `again`: the same film follows itself.
-    pub fn at_end(
-        &mut self,
-        position: Option<f64>,
-        duration: Option<f64>,
-        again: bool,
-        now: Instant,
-    ) -> AtEnd {
+    pub fn look(&mut self, look: Look, now: Instant) -> Step {
+        self.follow(look, now);
         if !self.on {
-            return AtEnd::Nothing;
+            return Step::Nothing;
+        }
+        if look.paused {
+            // An end that a seek reached waits for Play, and so does a start.
+            if let Some(give_up) = &mut self.starting {
+                *give_up = now + START_LIMIT;
+            }
+            return Step::Nothing;
+        }
+        let ended = look.end.is_some_and(|since| {
+            self.sought
+                .is_none_or(|sought| since > sought || now >= sought + SETTLED)
+        });
+        if !ended {
+            if self.starting.is_some_and(|give_up| now >= give_up) {
+                self.starting = None;
+                return Step::Failed(NOT_STARTED);
+            }
+            return Step::Nothing;
         }
         if self.starting.take().is_some() {
-            return AtEnd::Failed(NOT_STARTED);
+            return Step::Failed(NOT_STARTED);
         }
-        if !near_end(position, duration) {
-            return AtEnd::Failed(BROKE_OFF);
+        if look.broke {
+            return Step::Failed(BROKE_OFF);
         }
-        if !again {
-            return AtEnd::LetGo;
+        if !look.again {
+            return Step::LetGo;
         }
-        self.starting = Some(Starting {
-            give_up: now + START_LIMIT,
-            landed: None,
-        });
-        self.last = None;
-        AtEnd::Again {
-            watched: std::mem::take(&mut self.played),
-        }
+        let watched = self.played;
+        self.sought(now);
+        self.starting = Some(now + START_LIMIT);
+        Step::Again { watched }
     }
 
-    /// One look at the engine. `position` is its own, not the one that is shown. Returns true
-    /// when the film did not start again in time.
-    pub fn observe(
-        &mut self,
-        position: Option<f64>,
-        duration: Option<f64>,
-        paused: bool,
-        now: Instant,
-    ) -> bool {
-        let position = position.filter(|at| at.is_finite());
-        let Some(starting) = &mut self.starting else {
-            if let Some(at) = position
-                && self.last.replace(at).is_some_and(|last| last != at)
-            {
-                self.played = true;
-            }
-            return false;
+    /// Only small steps forward are the film playing: anything else is a seek or a wait.
+    fn follow(&mut self, look: Look, now: Instant) {
+        let Some(at) = look.position.filter(|at| at.is_finite()) else {
+            return;
         };
-        if let Some(at) = position.filter(|at| !near_end(Some(*at), duration)) {
-            let landed = *starting.landed.get_or_insert(at);
-            if at > landed + MOVED {
-                self.played = true;
-            }
-            if paused || self.played {
-                self.starting = None;
-                return false;
-            }
+        let before = self.last.replace((now, at));
+        if look.paused {
+            return;
         }
-        if paused {
-            starting.give_up = now + START_LIMIT;
+        let Some((then, last)) = before else {
+            return;
+        };
+        let most = now.saturating_duration_since(then).as_secs_f64().min(1.0) * 4.0 + 0.5;
+        if at > last && at - last <= most {
+            self.played = true;
+            self.starting = None;
         }
-        if now < starting.give_up {
-            return false;
-        }
-        self.starting = None;
-        true
     }
 
-    /// When [`Self::observe`] has to run again although the engine says nothing.
+    /// When [`Self::look`] has to run again although the engine says nothing.
     #[must_use]
-    pub fn next_wake(&self) -> Option<Instant> {
-        self.starting.as_ref().map(|starting| starting.give_up)
+    pub fn next_wake(&self, now: Instant) -> Option<Instant> {
+        let settled = self
+            .sought
+            .filter(|_| self.on)
+            .map(|sought| sought + SETTLED)
+            .filter(|at| *at > now);
+        [self.starting, settled].into_iter().flatten().min()
     }
-}
-
-fn near_end(position: Option<f64>, duration: Option<f64>) -> bool {
-    position
-        .zip(duration)
-        .is_some_and(|(at, duration)| at >= duration - END_TOLERANCE.min(duration / 4.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const LENGTH: Option<f64> = Some(100.0);
+    const LENGTH: f64 = 100.0;
 
-    fn playing(now: Instant) -> RepeatRound {
-        let mut round = RepeatRound::default();
-        assert_eq!(round.hold(true), Some(true));
-        assert_eq!(round.hold(true), None, "said once");
-        for at in [10.0, 11.0] {
-            assert!(!round.observe(Some(at), LENGTH, false, now));
+    /// The engine, a tenth of a second between two looks.
+    struct Film {
+        round: RepeatRound,
+        now: Instant,
+        end: Option<Instant>,
+        paused: bool,
+        broke: bool,
+        again: bool,
+    }
+
+    impl Film {
+        fn at(place: f64) -> Self {
+            let mut film = Self {
+                round: RepeatRound::default(),
+                now: Instant::now(),
+                end: None,
+                paused: false,
+                broke: false,
+                again: true,
+            };
+            assert_eq!(film.round.hold(true), Some(true));
+            assert_eq!(film.round.hold(true), None, "said once");
+            film.plays(place);
+            film
         }
-        round
+
+        fn look(&mut self, position: f64) -> Step {
+            self.now += Duration::from_millis(100);
+            let look = Look {
+                position: Some(position),
+                end: self.end,
+                paused: self.paused,
+                broke: self.broke,
+                again: self.again,
+            };
+            self.round.look(look, self.now)
+        }
+
+        fn plays(&mut self, from: f64) {
+            self.end = None;
+            for step in 0..3 {
+                assert_eq!(self.look(from + f64::from(step) * 0.1), Step::Nothing);
+            }
+        }
+
+        /// The engine comes to stand at `place`.
+        fn stands(&mut self, place: f64) -> Step {
+            self.end = Some(self.now + Duration::from_millis(50));
+            self.look(place)
+        }
+
+        fn seeks(&mut self) {
+            self.now += Duration::from_millis(100);
+            self.round.sought(self.now);
+        }
     }
 
     #[test]
     fn every_round_that_played_counts_once() {
-        let now = Instant::now();
-        let mut round = playing(now);
+        let mut film = Film::at(99.0);
         for _ in 0..3 {
-            let end = round.at_end(LENGTH, LENGTH, true, now);
-            assert_eq!(end, AtEnd::Again { watched: true });
-            // The old place can still be reported.
-            assert!(!round.observe(LENGTH, LENGTH, false, now));
-            assert!(round.is_starting());
-            for at in [0.0, 0.2] {
-                assert!(!round.observe(Some(at), LENGTH, false, now));
-            }
-            assert!(!round.is_starting());
+            assert_eq!(film.stands(LENGTH), Step::Again { watched: true });
+            assert_eq!(film.look(LENGTH), Step::Nothing, "the old end still shows");
+            assert!(film.round.is_starting());
+            film.plays(0.0);
+            assert!(!film.round.is_starting());
+            film.plays(99.0);
         }
     }
 
     #[test]
-    fn a_stream_that_stands_still_before_its_end_broke_off() {
-        let now = Instant::now();
-        let mut round = playing(now);
-        let end = round.at_end(Some(40.0), LENGTH, true, now);
-        assert_eq!(end, AtEnd::Failed(BROKE_OFF));
-        let end = playing(now).at_end(Some(40.0), None, true, now);
-        assert_eq!(end, AtEnd::Failed(BROKE_OFF), "nobody knows the end");
+    fn the_length_of_the_film_does_not_matter_and_a_failed_read_does() {
+        // A subtitle that is longer than the picture.
+        assert_eq!(Film::at(3.0).stands(3.96), Step::Again { watched: true });
+        let mut film = Film::at(3.0);
+        film.broke = true;
+        assert_eq!(film.stands(3.96), Step::Failed(BROKE_OFF));
+    }
+
+    #[test]
+    fn a_refused_seek_of_the_viewer_is_no_viewing() {
+        let mut film = Film::at(40.0);
+        film.seeks();
+        // The engine puts itself at the end when nothing comes.
+        assert_eq!(film.look(40.4), Step::Nothing);
+        assert_eq!(film.stands(LENGTH), Step::Again { watched: false });
+        let mut film = Film::at(40.0);
+        film.seeks();
+        film.broke = true;
+        assert_eq!(film.stands(LENGTH), Step::Failed(BROKE_OFF));
+    }
+
+    #[test]
+    fn an_end_from_before_a_seek_is_not_the_end_after_it_unless_it_stays() {
+        let mut film = Film::at(99.0);
+        film.end = Some(film.now + Duration::from_millis(10));
+        film.seeks();
+        assert_eq!(film.look(LENGTH), Step::Nothing);
+        assert!(film.round.next_wake(film.now).is_some());
+        film.now += SETTLED;
+        assert_eq!(film.look(LENGTH), Step::Again { watched: false });
     }
 
     #[test]
     fn an_end_right_after_the_end_is_no_round() {
-        let now = Instant::now();
-        let mut round = playing(now);
-        round.at_end(LENGTH, LENGTH, true, now);
+        let mut film = Film::at(99.0);
+        film.stands(LENGTH);
         // A refused seek reports the start for a moment and stands at the end again.
-        assert!(!round.observe(Some(0.0), LENGTH, false, now));
-        assert!(!round.observe(LENGTH, LENGTH, false, now));
-        let end = round.at_end(LENGTH, LENGTH, true, now);
-        assert_eq!(end, AtEnd::Failed(NOT_STARTED));
+        film.end = None;
+        assert_eq!(film.look(0.0), Step::Nothing);
+        assert_eq!(film.stands(LENGTH), Step::Failed(NOT_STARTED));
     }
 
     #[test]
-    fn a_start_that_takes_too_long_is_given_up_but_not_while_paused() {
-        let now = Instant::now();
-        let mut round = playing(now);
-        round.at_end(LENGTH, LENGTH, true, now);
-        assert_eq!(round.next_wake(), Some(now + START_LIMIT));
-        let later = now + START_LIMIT * 2;
-        assert!(!round.observe(LENGTH, LENGTH, true, later), "paused");
-        assert!(!round.observe(LENGTH, LENGTH, false, later));
-        assert!(round.observe(LENGTH, LENGTH, false, later + START_LIMIT));
-        assert_eq!(round.next_wake(), None);
+    fn a_pause_at_the_start_stops_the_clock_and_proves_nothing() {
+        let mut film = Film::at(99.0);
+        film.stands(LENGTH);
+        film.end = None;
+        film.paused = true;
+        for _ in 0..3 {
+            film.now += START_LIMIT;
+            assert_eq!(film.look(0.0), Step::Nothing);
+        }
+        assert!(film.round.is_starting(), "nothing has played");
+        film.paused = false;
+        assert_eq!(film.look(0.0), Step::Nothing);
+        film.now += START_LIMIT;
+        assert_eq!(film.look(0.0), Step::Failed(NOT_STARTED));
     }
 
     #[test]
-    fn a_film_that_is_paused_on_its_way_back_is_there_and_has_not_played() {
-        let now = Instant::now();
-        let mut round = playing(now);
-        round.at_end(LENGTH, LENGTH, true, now);
-        assert!(!round.observe(Some(0.0), LENGTH, true, now));
-        assert!(!round.is_starting());
-        let end = round.at_end(LENGTH, LENGTH, true, now);
-        assert_eq!(end, AtEnd::Again { watched: false });
+    fn an_end_reached_while_paused_waits_for_play_and_is_forgotten_on_the_way_back() {
+        let mut film = Film::at(40.0);
+        film.paused = true;
+        film.seeks();
+        for _ in 0..30 {
+            assert_eq!(film.stands(LENGTH), Step::Nothing);
+        }
+        let end = film.end;
+        film.paused = false;
+        film.end = end;
+        assert_eq!(film.look(LENGTH), Step::Again { watched: false });
+
+        let mut film = Film::at(40.0);
+        film.paused = true;
+        film.seeks();
+        assert_eq!(film.stands(LENGTH), Step::Nothing);
+        film.seeks();
+        film.paused = false;
+        film.plays(50.0);
+        assert_eq!(film.stands(LENGTH), Step::Again { watched: true });
     }
 
     #[test]
     fn another_row_that_follows_by_now_lets_the_file_end() {
-        let now = Instant::now();
-        assert_eq!(
-            playing(now).at_end(LENGTH, LENGTH, false, now),
-            AtEnd::LetGo
-        );
-        let mut round = RepeatRound::default();
-        assert_eq!(round.at_end(LENGTH, LENGTH, true, now), AtEnd::Nothing);
+        let mut film = Film::at(99.0);
+        film.again = false;
+        assert_eq!(film.stands(LENGTH), Step::LetGo);
+        film.round.hold(false);
+        assert_eq!(film.stands(LENGTH), Step::Nothing);
     }
 
     #[test]
-    fn only_films_of_a_server_and_plain_addresses_repeat_in_place() {
+    fn only_films_of_a_library_repeat_in_place() {
         let url = |url: &str| repeats_in_place(&PlaylistItem::Url(url.to_owned()));
         assert!(url("okpjellyfin://session/Jellyfin.mkv"));
-        assert!(url("https://example.org/film.mp4"));
         assert!(!url("okpjellyfin://session/Music.flac"));
+        assert!(!url("https://example.org/film.mp4"));
         assert!(!url("https://www.youtube.com/watch?v=0O91lY-CoeE"));
         assert!(!repeats_in_place(&PlaylistItem::Local(
             "/films/film.mkv".into()
