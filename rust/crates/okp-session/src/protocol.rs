@@ -773,6 +773,9 @@ pub enum QueryResult {
         source_generation: u64,
         /// The subtitle that is on, or Off, was picked by hand in an earlier entry of the queue.
         subtitle_carried: bool,
+        /// The subtitle language, or Off, goes on from one opening to the next while this stays the
+        /// same: along the rows of one queue, and never into or out of a private session.
+        subtitle_run: u64,
     },
     SubtitleNow {
         /// None when the engine is busy, or something else has opened meanwhile.

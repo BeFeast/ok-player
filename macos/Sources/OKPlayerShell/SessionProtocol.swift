@@ -342,7 +342,8 @@ enum QueryResult: Codable, Equatable {
     case screenshotSettings(settings: ScreenshotSettingsView)
     case subtitleSettings(settings: SubtitleSettingsView)
     /// `subtitleCarried`: the subtitle that is on, or Off, was picked in an earlier row of the queue.
-    case sceneSelection(path: String?, trackId: Int64?, sourceGeneration: UInt64, subtitleCarried: Bool)
+    /// `subtitleRun`: the same as long as the language may go on from one opening to the next.
+    case sceneSelection(path: String?, trackId: Int64?, sourceGeneration: UInt64, subtitleCarried: Bool, subtitleRun: UInt64)
     /// nil when the engine is busy, or something else has opened meanwhile.
     case subtitleNow(answer: SubtitleNow?)
     case subtitleSearch(search: SubtitleSearchView)

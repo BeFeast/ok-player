@@ -15,6 +15,8 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
     private var turn: UInt64 = 0
     /// The session brought the track on from the row before.
     private var carried = false
+    /// The number of the queue, as the session counts them.
+    private var run: UInt64 = 0
     private var preferred: String?
     private var opened = 0
     private var snapshot = SessionSnapshot()
@@ -50,7 +52,7 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
     private var selected: Int64? { early ?? snapshot.tracks.first { $0.kind == .subtitle && $0.selected }?.id }
     private var now: JellyfinSubtitleMemory.Playing {
         .init(snapshot: snapshot, opening: turn, selected: selected, selectedFile: selected.flatMap { files[$0] }, sidecars: sidecars,
-              listing: listing, loads: loads, failed: failed, carried: carried, delay: delay, film: account ? film.map { .film($0) } ?? .nobody : .unknown, preferred: preferred)
+              listing: listing, loads: loads, failed: failed, carried: carried, run: run, delay: delay, film: account ? film.map { .film($0) } ?? .nobody : .unknown, preferred: preferred)
     }
 
     private func send(_ command: Command) -> Bool {
@@ -108,8 +110,10 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
     private func choose(_ id: Int64?) { ask(.selectTrack(kind: .subtitle, id: id)) }
 
     /// A new address every time. `embedded` are the file's own languages, the first one selected.
-    private func open(embedded: [String] = [], page chosen: JellyfinSubtitleReply.Chosen? = nil, listed: Bool = true) {
+    /// `step`: as the next row of the same queue.
+    private func open(embedded: [String] = [], page chosen: JellyfinSubtitleReply.Chosen? = nil, listed: Bool = true, step: Bool = false) {
         opened += 1
+        if !step { run += 1 }
         failed = []
         listing = listed ? JellyfinSubtitleReply(tracks: server, chosen: chosen) : nil
         (sent, waiting, sidecars, files, delay) = ([], [], [], [:], 0)
@@ -457,6 +461,62 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         server = []
         next("five", embedded: ["rus", "he-IL"])
         XCTAssertEqual(selected, 2, "a track in the file, by another name of the language, when the server has none")
+    }
+
+    /// #1765: Next, Previous, a click on a row and the end of a row, with nothing said by an offer.
+    func testAStepAlongTheQueueTakesOverTheLanguageOrOffAndNeverTheDelay() {
+        func step(to name: String, embedded: [String] = []) {
+            film = name
+            open(embedded: embedded, step: true)
+        }
+        open()
+        arrive(hebrew)
+        arrive(russian)
+        choose(1)
+        ask(.setSubtitleDelay(seconds: -2))
+        preferred = "ru,rus"
+        for episode in ["two", "three"] {
+            step(to: episode, embedded: ["eng"])
+            arrive(russian)
+            arrive(hebrew)
+            XCTAssertEqual(selected, 3, episode)
+            XCTAssertEqual(snapshot.subtitleDelay, 0)
+            XCTAssertNil(memory.choice(for: episode), "it is not chosen for this one")
+        }
+        choose(nil)
+        step(to: "four", embedded: ["eng"])
+        arrive(russian)
+        XCTAssertNil(selected)
+        // Its own choice goes first, and is what the next one takes over.
+        step(to: "film")
+        arrive(hebrew)
+        arrive(russian)
+        XCTAssertEqual(selected, 1)
+        step(to: "five", embedded: ["eng"])
+        arrive(russian)
+        arrive(hebrew)
+        XCTAssertEqual(selected, 3)
+        // Opened by hand, it takes nothing over.
+        film = "six"
+        open(embedded: ["eng"])
+        arrive(hebrew)
+        arrive(russian)
+        XCTAssertEqual(selected, 3, "the language of Settings")
+    }
+
+    func testAStepTakesNothingFromAPrivateSessionOrFromBeforeSomethingElseThatPlayed() {
+        film = nil
+        open(embedded: ["eng", "heb"])
+        choose(2)
+        film = "two"
+        open(embedded: ["eng", "heb"], step: true)
+        XCTAssertEqual(selected, 1, "a private session")
+        choose(2)
+        snapshot.source = MediaSource(kind: .local, location: "/films/film.mkv")
+        look()
+        film = "three"
+        open(embedded: ["eng", "heb"], step: true)
+        XCTAssertEqual(selected, 1, "a file of the disk was between them")
     }
 
     func testAnEpisodeWithoutTheLanguageGoesBackToThatOfSettingsAndAnotherFilmTakesNothingOver() {
