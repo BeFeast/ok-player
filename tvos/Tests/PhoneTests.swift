@@ -22,6 +22,8 @@ private final class MemoryStore: TVStore {
 final class PhoneTests: XCTestCase {
     private var asked: [[String: Any]] = []
     private var keepsPlaces = true
+    /// What reached the core, and when it was done with a place. It takes its time for one.
+    private var order: [String] = []
     private let store = MemoryStore()
 
     private func actions(_ name: String) -> [[String: Any]] { asked.filter { $0["action"] as? String == name } }
@@ -30,7 +32,12 @@ final class PhoneTests: XCTestCase {
         let device = own ? TVDevice(name: "iPhone", own: .init(places: URL(fileURLWithPath: "/places"))) : TVDevice()
         return TVSession(store: store, address: "https://example.org", device: device, waitForPoll: {}) { [self] request in
             asked.append(request)
+            order.append(request["action"] as? String ?? "")
             switch request["action"] as? String {
+            case "observe":
+                for _ in 0..<20 { await Task.yield() }
+                order.append("kept")
+                return TVReply()
             case "connect", "restore": return TVReply(user: "Ada")
             case "credential": return TVReply(server: "https://example.org", credential: "opaque")
             case "visibility":
@@ -126,6 +133,39 @@ final class PhoneTests: XCTestCase {
         XCTAssertEqual(Set(samples.map { $0["stream"] as? String }), ["key1"])
         XCTAssertEqual(asked.suffix(2).map { $0["action"] as? String }, ["observe", "tvstop"])
         XCTAssertFalse(session.lacks.subtitles)
+    }
+
+    /// The core forgets a stream with `tvstop` and refuses a place that comes after it.
+    func testTheLastPlaceIsKeptBeforeTheStreamIsGivenBackHoweverAFilmEnds() async throws {
+        let ends: [(String, @MainActor (TVSession, TVPresentation) async -> Void)] = [
+            ("closed", { session, _ in XCTAssertTrue(session.stop()) }),
+            ("seen to its end", { session, request in session.closeVideo(request, phase: .ended) }),
+            ("asleep", { session, _ in session.setAsleep(true) }),
+            ("its address is gone", { session, request in session.lostStream(request) }),
+            ("another film", { session, _ in
+                await session.playChosen("film", from: 0, resumes: true, wanted: { true }) { XCTFail($0) }
+            }),
+        ]
+        for (name, end) in ends {
+            asked = []
+            let (session, request, player) = try await playing()
+            player.position = 2000
+            session.rememberPlace(request)
+            session.keepPlace(playing: true)
+            order = []
+            await end(session, request)
+            // The next stream is asked for at once, and has to wait for both.
+            if let next = session.presentation, !session.asleep {
+                let url = await session.stream(next)
+                XCTAssertNotNil(url, name)
+            }
+            await settled("tvstop", 1)
+            let steps = order.filter { ["observe", "kept", "tvstop", "tvplay"].contains($0) }
+            XCTAssertEqual(Array(steps.prefix(5)), ["observe", "kept", "observe", "kept", "tvstop"], name)
+            XCTAssertTrue(steps.dropFirst(5).allSatisfy { $0 == "tvplay" }, name)
+            XCTAssertEqual(actions("observe").last?["stopped"] as? Bool, true, name)
+            XCTAssertEqual(actions("observe").last?["stream"] as? String, "key1", name)
+        }
     }
 
     func testAFilmThatEndedIsSaidToBeFinished() async throws {
