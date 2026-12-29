@@ -873,6 +873,11 @@ fn the_name_of_the_directory_of_a_library_hides_nothing() {
 #[test]
 fn a_folder_that_is_no_longer_hidden_gives_its_videos_back() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    // Nobody began this one, so only Recently Added has it.
+    let mut fresh = film(0x103, DEEP);
+    fresh["UserData"] = json!({"PlaybackPositionTicks":0,"Played":false});
+    fake.world.films.lock().unwrap().push(fresh);
+    let everything = [OPEN_FILM, HIDDEN_FILM, LETTER_FILM, 0x103];
     let mut client = fake.client(&dir);
     let first = settled(&mut client)["hiddenSet"].clone();
     assert_eq!(on_home(&shelves(&mut client)), THE_REST);
@@ -882,10 +887,10 @@ fn a_folder_that_is_no_longer_hidden_gives_its_videos_back() {
     fake.world.log.lock().unwrap().clear();
     let reply = settled(&mut client);
     assert_ne!(reply["hiddenSet"], first);
-    assert_eq!(on_home(&reply["home"]), EVERYTHING);
+    assert_eq!(on_home(&reply["home"]), everything);
     assert!(reply["refill"].is_null(), "it has no gaps");
     let movies = request(&mut client, json!({"action":"discover"}));
-    assert_eq!(ids(&movies["items"]), EVERYTHING);
+    assert_eq!(ids(&movies["items"]), everything);
     assert_eq!(fake.world.log.lock().unwrap().len(), 1, "only the folders");
     assert!(plays(&mut client, HIDDEN_FILM));
 }
