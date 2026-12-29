@@ -458,6 +458,11 @@ fn open_url_with_intent(
     let arm_replay = arm_replay && page.is_none();
     if let Some(page) = page {
         url.url = page.into_url();
+    } else if !private
+        && intent == okp_core::history::HistoryOpenIntent::Explicit
+        && load_library_copy(state, &url)
+    {
+        return;
     }
     if load_media_url_source(state, &url, intent, None, private) {
         follow_open(state, PlaylistItem::Url(url.url.clone()));
@@ -484,7 +489,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     }
     choose(state);
 
-    if !load_library_copy(state, &split, false) && !load_saved_copy(state, &split, false) {
+    if !load_library_copy(state, &split) && !load_saved_copy(state, &split, false) {
         let private = state.borrow().private_session;
         open_url_with_intent(
             state,
@@ -497,11 +502,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     true
 }
 
-fn load_library_copy(
-    state: &Rc<RefCell<PlayerState>>,
-    split: &UrlStart,
-    keeps_queue: bool,
-) -> bool {
+fn load_library_copy(state: &Rc<RefCell<PlayerState>>, split: &UrlStart) -> bool {
     let (video, stream) = {
         let mut state = state.borrow_mut();
         if names_nothing(&state)
@@ -523,8 +524,8 @@ fn load_library_copy(
         playback
     };
     let source = PlaylistItem::Url(split.url.clone());
-    let start = prepare_history_open_at(state, &source, split.start)
-        .or(Some(video.position_ms as f64 / 1000.0));
+    let shared_position = split.start.or(Some(video.position_ms as f64 / 1000.0));
+    let start = prepare_history_open_at(state, &source, shared_position);
     let title = video.metadata.title.unwrap_or_else(|| "YouTube".to_owned());
     let options = [
         ("ytdl", "no".to_owned()),
@@ -537,11 +538,7 @@ fn load_library_copy(
         return false;
     };
     let intent = okp_core::history::HistoryOpenIntent::Explicit;
-    if keeps_queue {
-        remember_opened_url_source(state, split.url.clone(), start, split.start, intent, false);
-    } else {
-        remember_opened_url(state, split.url.clone(), start, split.start, intent);
-    }
+    remember_opened_url(state, split.url.clone(), start, split.start, intent);
     let mut state = state.borrow_mut();
     state.current_engine_entry = entry;
     state.resolved_engine_url = Some(stream.url().to_owned());
@@ -1689,6 +1686,15 @@ fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
     if let Some(metadata) = guest_metadata {
         let mut player = state.borrow_mut();
         if player.current_url.as_deref() == Some(metadata.original_url.as_str()) {
+            if !names_nothing(&player) {
+                let generation = player.source_generation;
+                let options = configured_url_load_options(&player.settings, &metadata.original_url);
+                player
+                    .replay_cache
+                    .session_cache()
+                    .replay_library
+                    .remember_metadata(generation, &metadata, options.ytdl_format());
+            }
             if !metadata.chapters.is_empty()
                 && let Some(mpv) = player.mpv.as_ref()
             {

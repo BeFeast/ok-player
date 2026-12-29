@@ -318,6 +318,96 @@ pub(crate) fn shutdown_replay_cache(state: &Rc<RefCell<PlayerState>>) {
     state.borrow_mut().replay_cache.shutdown();
 }
 
+pub(crate) fn append_library_actions(
+    rows: &gtk::Box,
+    focus_rows: &Rc<RefCell<Vec<gtk::Button>>>,
+    popover: &gtk::Popover,
+    parent: &gtk::ApplicationWindow,
+    state: &Rc<RefCell<PlayerState>>,
+) {
+    use okp_core::replay_library::State;
+    use okp_session::replay_library::Action;
+
+    let (url, saved) = {
+        let state = state.borrow();
+        if crate::playlist_ops::names_nothing(&state) || !state.settings.replay_cache_enabled() {
+            return;
+        }
+        let Some(url) = state.current_url.clone() else {
+            return;
+        };
+        match state
+            .replay_cache
+            .cache
+            .replay_library
+            .video(&url)
+            .map(|video| video.state)
+        {
+            Some(State::Ready) => (url, false),
+            Some(State::Saved) => (url, true),
+            _ => return,
+        }
+    };
+    let label = gtk::Label::new(Some(if saved {
+        "Saved in YouTube Library"
+    } else {
+        "On Replay Server"
+    }));
+    label.set_xalign(0.0);
+    rows.append(&label);
+    for (title, action) in [
+        ("Save to YouTube Library", Action::Save),
+        ("Delete from Replay Server…", Action::Delete),
+    ] {
+        if saved && matches!(action, Action::Save) {
+            continue;
+        }
+        let row = gtk::Button::with_label(title);
+        let state = Rc::clone(state);
+        let url = url.clone();
+        let popover = popover.clone();
+        let parent = parent.clone();
+        row.connect_clicked(move |_| {
+            popover.popdown();
+            let state = Rc::clone(&state);
+            let url = url.clone();
+            let submit = move || {
+                let mut state = state.borrow_mut();
+                if !crate::playlist_ops::names_nothing(&state) {
+                    state
+                        .replay_cache
+                        .cache
+                        .replay_library
+                        .manage_copy(&url, action);
+                }
+            };
+            if matches!(action, Action::Delete) {
+                gtk::AlertDialog::builder()
+                    .modal(true)
+                    .message("Delete this video from the replay server?")
+                    .detail("The shared copy will be removed for every device.")
+                    .buttons(["Cancel", "Delete"])
+                    .cancel_button(0)
+                    .default_button(0)
+                    .build()
+                    .choose(
+                        Some(&parent),
+                        None::<&gtk::gio::Cancellable>,
+                        move |choice| {
+                            if choice == Ok(1) {
+                                submit();
+                            }
+                        },
+                    );
+            } else {
+                submit();
+            }
+        });
+        rows.append(&row);
+        focus_rows.borrow_mut().push(row);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,95 +755,5 @@ mod tests {
             nfo_title::current_media_title(&state),
             "Persistent History Title"
         );
-    }
-}
-
-pub(crate) fn append_library_actions(
-    rows: &gtk::Box,
-    focus_rows: &Rc<RefCell<Vec<gtk::Button>>>,
-    popover: &gtk::Popover,
-    parent: &gtk::ApplicationWindow,
-    state: &Rc<RefCell<PlayerState>>,
-) {
-    use okp_core::replay_library::State;
-    use okp_session::replay_library::Action;
-
-    let (url, saved) = {
-        let state = state.borrow();
-        if crate::playlist_ops::names_nothing(&state) || !state.settings.replay_cache_enabled() {
-            return;
-        }
-        let Some(url) = state.current_url.clone() else {
-            return;
-        };
-        match state
-            .replay_cache
-            .cache
-            .replay_library
-            .video(&url)
-            .map(|video| video.state)
-        {
-            Some(State::Ready) => (url, false),
-            Some(State::Saved) => (url, true),
-            _ => return,
-        }
-    };
-    let label = gtk::Label::new(Some(if saved {
-        "Saved in YouTube Library"
-    } else {
-        "On Replay Server"
-    }));
-    label.set_xalign(0.0);
-    rows.append(&label);
-    for (title, action) in [
-        ("Save to YouTube Library", Action::Save),
-        ("Delete from Replay Server…", Action::Delete),
-    ] {
-        if saved && matches!(action, Action::Save) {
-            continue;
-        }
-        let row = gtk::Button::with_label(title);
-        let state = Rc::clone(state);
-        let url = url.clone();
-        let popover = popover.clone();
-        let parent = parent.clone();
-        row.connect_clicked(move |_| {
-            popover.popdown();
-            let state = Rc::clone(&state);
-            let url = url.clone();
-            let submit = move || {
-                let mut state = state.borrow_mut();
-                if !crate::playlist_ops::names_nothing(&state) {
-                    state
-                        .replay_cache
-                        .cache
-                        .replay_library
-                        .manage_copy(&url, action);
-                }
-            };
-            if matches!(action, Action::Delete) {
-                gtk::AlertDialog::builder()
-                    .modal(true)
-                    .message("Delete this video from the replay server?")
-                    .detail("The shared copy will be removed for every device.")
-                    .buttons(["Cancel", "Delete"])
-                    .cancel_button(0)
-                    .default_button(0)
-                    .build()
-                    .choose(
-                        Some(&parent),
-                        None::<&gtk::gio::Cancellable>,
-                        move |choice| {
-                            if choice == Ok(1) {
-                                submit();
-                            }
-                        },
-                    );
-            } else {
-                submit();
-            }
-        });
-        rows.append(&row);
-        focus_rows.borrow_mut().push(row);
     }
 }

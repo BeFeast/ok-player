@@ -5051,6 +5051,13 @@ impl State {
                 current.update_details(full);
             }
             if !self.is_replay_policy_isolated(Some(&metadata.original_url)) {
+                self.replay_cache.replay_library.remember_metadata(
+                    self.source_generation,
+                    &metadata,
+                    self.url_resolver
+                        .replay_format_for(&metadata.original_url)
+                        .as_deref(),
+                );
                 self.page_details.record(&metadata.original_url, &metadata);
             }
             if !self.history.is_private() && !self.playlist.is_guest() {
