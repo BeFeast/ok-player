@@ -268,17 +268,23 @@ fn a_connection_that_breaks_off_does_not_lead_to_the_next_row() {
     assert_eq!(opens(&engine), 1);
 }
 
-/// A seek that the server refuses puts the engine at the end of the film. Nobody may keep that.
+/// A seek that the server refuses puts the engine at the end of the film. Nobody may keep that. A
+/// film that never came to play has no place, and the last report is none either.
 #[test]
 fn the_place_of_a_broken_film_is_where_it_was_played() {
-    for repeats in [true, false] {
+    for (repeats, played) in [
+        (true, Some(40.0)),
+        (false, Some(40.0)),
+        (true, None),
+        (false, None),
+    ] {
         let (session, engine) = film(if repeats {
             RepeatMode::One
         } else {
             RepeatMode::Off
         });
         plays_at(&session, &engine, 50.0); // the target of a seek
-        *lock(&engine.last_place) = Some(40.0);
+        *lock(&engine.last_place) = played;
         engine.broke.store(true, Ordering::SeqCst);
         if repeats {
             engine.publish(
@@ -295,9 +301,10 @@ fn the_place_of_a_broken_film_is_where_it_was_played() {
         }
         engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
         assert!(wait_for(|| session.snapshot().status == Status::Ended));
-        assert_eq!(lock(&session.shared.state).failed_at, Some(40.0));
+        assert_eq!(lock(&session.shared.state).failed_at, played);
         let events = session.drain_events();
         let cut = |event: &&Event| matches!(event, Event::FilmCutShort { place } if *place == 40.0);
-        assert_eq!(events.iter().filter(cut).count(), 1, "{events:?}");
+        let cuts = events.iter().filter(cut).count();
+        assert_eq!(cuts, usize::from(played.is_some()), "{events:?}");
     }
 }

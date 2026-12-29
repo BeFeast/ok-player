@@ -703,41 +703,86 @@ impl BlockCache {
     }
 }
 
-/// Films whose last read failed, by location. The engine takes that for an end of the file, and
-/// asks nobody why. The stream can be closed before a shell looks.
-static BROKEN: LazyLock<Mutex<VecDeque<String>>> = LazyLock::new(Mutex::default);
-const MAX_BROKEN: usize = 32;
+/// A film with a read that failed, and what was read since.
+struct Broken {
+    location: String,
+    /// Where in the file, and when.
+    offset: u64,
+    failed: Instant,
+    /// The last read that went well after it.
+    well: Option<Instant>,
+    /// The first one that brought what had failed.
+    resumed: Option<Instant>,
+}
 
-fn broken() -> MutexGuard<'static, VecDeque<String>> {
+/// The engine takes a failed read for an end of the file, and asks nobody why. The stream can be
+/// closed before a shell looks.
+static BROKEN: LazyLock<Mutex<VecDeque<Broken>>> = LazyLock::new(Mutex::default);
+const MAX_BROKEN: usize = 32;
+/// So long a film has to play on from what had failed before the break is over.
+const PLAYS_ON: Duration = Duration::from_millis(500);
+
+fn broken() -> MutexGuard<'static, VecDeque<Broken>> {
     BROKEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn remember(location: &str, well: bool) {
+/// A read of the stream at `location` from `offset` on brought `count` bytes, or failed.
+fn remember(location: &str, offset: u64, count: Option<usize>) {
     if location.is_empty() {
         return; // a sidecar or a still: nobody asks about it
     }
+    let now = Instant::now();
     let mut broken = broken();
-    broken.retain(|broken| broken != location);
-    if !well {
+    let Some(count) = count else {
+        broken.retain(|it| it.location != location);
         if broken.len() == MAX_BROKEN {
             broken.pop_front();
         }
-        broken.push_back(location.to_owned());
+        broken.push_back(Broken {
+            location: location.to_owned(),
+            offset,
+            failed: now,
+            well: None,
+            resumed: None,
+        });
+        return;
+    };
+    if let Some(it) = broken.iter_mut().find(|it| it.location == location) {
+        it.well = Some(now);
+        if (offset..offset + count as u64).contains(&it.offset) {
+            it.resumed.get_or_insert(now);
+        }
     }
 }
 
-/// For the tests of the engine, which have no server.
-#[cfg(feature = "loopback-fixtures")]
+/// For the tests of the engine, which have no server: see [`remember`].
+#[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
-pub fn set_broke_off(location: &str, broke: bool) {
-    remember(location, !broke);
+pub fn stream_read(location: &str, offset: u64, count: Option<usize>) {
+    remember(location, offset, count);
 }
 
 /// Whether the stream at `location` stopped because the server or the account went away, and not
-/// because everything was read.
+/// because everything was read. A read that goes well does not end that: at the false end libmpv
+/// reads the tail of the file for a last picture, and before it plays what it had. See
+/// [`goes_on`].
 #[must_use]
 pub fn broke_off(location: &str) -> bool {
-    broken().iter().any(|broken| broken == location)
+    broken().iter().any(|it| it.location == location)
+}
+
+/// The film at `location` has its playhead at a real place now. `sought`: the last seek of the
+/// viewer. `plays_since`: since when it has been going forward by itself. A break is over when the
+/// server answered to a later seek of the viewer, or when the film plays on from what had failed.
+pub fn goes_on(location: &str, sought: Option<Instant>, plays_since: Option<Instant>) {
+    let over = |it: &Broken| {
+        let answered = sought.is_some_and(|at| at > it.failed && it.well > Some(at));
+        let plays = plays_since
+            .zip(it.resumed)
+            .is_some_and(|(since, resumed)| since.max(resumed).elapsed() >= PLAYS_ON);
+        answered || plays
+    };
+    broken().retain(|it| it.location != location || !over(it));
 }
 
 /// Absolute seek with a per-original RAM cache. The reader never keeps a
@@ -780,7 +825,7 @@ impl DirectStream {
         if let Some(source) = still::take(location) {
             return Some(Self::audio_only(source));
         }
-        remember(location, true);
+        broken().retain(|it| it.location != location);
         // Resolve a saved edition only when the decoder reaches that row.
         // Never hold the registry or handoff locks during network access.
         let saved = music::open(location).or_else(|| saved::open(location));
@@ -843,11 +888,6 @@ impl DirectStream {
         })
     }
 
-    /// Remember how the last read of the stream went. See [`broke_off`].
-    fn went(&self, well: bool) {
-        remember(&self.location, well);
-    }
-
     pub fn size(&self) -> i64 {
         self.source.length as i64
     }
@@ -862,10 +902,12 @@ impl DirectStream {
 
     /// Return a bounded window for the decoder to copy to its own buffer.
     pub fn read_chunk(&mut self, limit: usize) -> io::Result<&[u8]> {
+        let from = self.offset;
         let read = self.read_next(limit);
         // An empty one, at the end or for nothing, says nothing about the server.
-        if !matches!(read, Ok((_, 0))) {
-            self.went(read.is_ok());
+        let count = read.as_ref().ok().map(|(_, count)| *count);
+        if count != Some(0) {
+            remember(&self.location, from, count);
         }
         let (start, count) = read?;
         Ok(&self.cache.newest()[start..start + count])

@@ -3132,6 +3132,11 @@ impl Mpv {
         request_id: u64,
     ) -> Result<(), MpvError> {
         let (_c_args, ptrs) = command_args(args)?;
+        if matches!(args.first(), Some(&"seek" | &"sub-seek"))
+            && let Some(pump) = &self.pump
+        {
+            pump.seeks();
+        }
         check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), request_id, ptrs.as_ptr()) })
     }
 

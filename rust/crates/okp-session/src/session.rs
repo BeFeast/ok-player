@@ -9949,7 +9949,8 @@ impl State {
                 self.end_failed = error.is_some();
                 self.failed_at = match end_failure {
                     Some((_, place)) => place,
-                    None if broke => engine.last_place().or_else(|| self.place_of_failure()),
+                    // Nothing else says where it was: the last report can be the target of a seek.
+                    None if broke => engine.last_place(),
                     None => self.end_failed.then(|| self.place_of_failure()).flatten(),
                 };
                 if (reason == EndFileReason::Eof || skipped)
@@ -10156,7 +10157,7 @@ impl State {
                 let place = match message {
                     repeat_round::NOT_STARTED => Some(0.0),
                     // The engine itself can stand at the end of the film by now.
-                    _ => engine.last_place().or_else(|| self.place_of_failure()),
+                    _ => engine.last_place(),
                 };
                 self.fail_round(engine, message, place);
             }

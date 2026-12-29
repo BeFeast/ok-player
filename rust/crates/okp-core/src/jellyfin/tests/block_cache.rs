@@ -1,6 +1,6 @@
 use super::*;
-use crate::jellyfin::broke_off;
 use crate::jellyfin::direct::BlockCache;
+use crate::jellyfin::{broke_off, goes_on, stream_read};
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -439,6 +439,64 @@ fn changed_original_invalidates_already_buffered_ranges() {
     assert_eq!(requests[6].validator, "\"one\"");
 }
 
+/// What ends a break, and what only looks like it. The film plays the whole time.
+#[test]
+fn a_break_ends_with_a_later_seek_or_with_what_had_failed() {
+    let location = "okpjellyfin://break-test/Jellyfin.mkv";
+    let played = Instant::now();
+    let later = || {
+        std::thread::sleep(Duration::from_millis(5));
+        Instant::now()
+    };
+    let longer = || std::thread::sleep(Duration::from_millis(520));
+    let read = |offset, count| stream_read(location, offset, count);
+    let goes = |sought| goes_on(location, sought, Some(played));
+
+    let early = later();
+    read(1000, None);
+    longer();
+    goes(Some(early));
+    assert!(broke_off(location), "it plays what it had");
+    read(9000, Some(100));
+    longer();
+    goes(Some(early));
+    assert!(broke_off(location), "the tail of the file");
+    goes(Some(later()));
+    assert!(broke_off(location), "a seek that nothing has answered");
+
+    read(950, Some(100));
+    goes(None);
+    assert!(broke_off(location), "it has only been read");
+    longer();
+    goes_on(location, None, None);
+    assert!(broke_off(location), "it stands still");
+    goes_on(location, None, Some(later()));
+    assert!(broke_off(location), "it has just begun to play");
+    goes(None);
+    assert!(!broke_off(location), "it plays on");
+
+    read(1000, None);
+    let sought = later();
+    later();
+    read(5000, Some(100));
+    goes_on(location, Some(sought), None);
+    assert!(
+        !broke_off(location),
+        "the viewer went elsewhere, paused too"
+    );
+
+    read(1000, None);
+    read(1000, Some(100));
+    read(2000, None);
+    longer();
+    goes(None);
+    assert!(broke_off(location), "it broke again");
+    read(2000, Some(100));
+    longer();
+    goes(None);
+    assert!(!broke_off(location));
+}
+
 /// #1762: the engine cannot tell a film that was cut short from one that has ended.
 #[test]
 fn a_stream_knows_whether_it_ended_or_broke_off() {
@@ -487,8 +545,11 @@ fn a_stream_knows_whether_it_ended_or_broke_off() {
     assert!(broke_off(location));
     assert!(reader.read_chunk(0).unwrap().is_empty());
     assert!(broke_off(location), "nothing was read");
-    // The server is back: what failed before is over.
+    // The server is back, and that alone does not say that the film goes on.
+    let sought = Instant::now();
     read_to(&mut reader, MIB, 2 * MIB);
+    assert!(broke_off(location));
+    goes_on(location, Some(sought), None);
     assert!(!broke_off(location));
     assert!(reader.read_chunk(1).unwrap().is_empty());
     assert!(!broke_off(location), "a whole film");
