@@ -176,7 +176,7 @@ final class JellyfinSubtitleMemory {
         let before = following
         following = nil
         // A step along the queue takes over the language, or Off, as the offer of an episode does.
-        if before?.location == source { habit = before?.habit } else if location == nil || run != now.run { habit = nil }
+        if before?.location == source { habit = before?.habit } else if run != now.run { habit = nil }
         run = now.run
         location = source
         cleared = false

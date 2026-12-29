@@ -529,19 +529,15 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertEqual(selected, 3)
     }
 
-    func testAStepTakesNothingFromAPrivateSessionOrFromBeforeSomethingElseThatPlayed() {
+    func testAStepTakesNothingFromAPrivateSessionAndTheFirstFilmBeginsWithNothing() {
+        open(embedded: ["eng", "heb"], step: true)
+        XCTAssertEqual(selected, 1, "the first film after the start")
         film = nil
         open(embedded: ["eng", "heb"])
         choose(2)
         film = "two"
         open(embedded: ["eng", "heb"], step: true)
         XCTAssertEqual(selected, 1, "a private session")
-        choose(2)
-        snapshot.source = MediaSource(kind: .local, location: "/films/film.mkv")
-        look()
-        film = "three"
-        open(embedded: ["eng", "heb"], step: true)
-        XCTAssertEqual(selected, 1, "a file of the disk was between them")
     }
 
     func testAnEpisodeWithoutTheLanguageGoesBackToThatOfSettingsAndAnotherFilmTakesNothingOver() {
