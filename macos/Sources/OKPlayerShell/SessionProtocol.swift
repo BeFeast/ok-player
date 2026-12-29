@@ -282,6 +282,8 @@ enum Query: Codable, Equatable {
     /// Scoped subtitle defaults, live primary/secondary tracks, delay/size, style, and capabilities.
     case subtitleSettings
     case sceneSelection
+    /// The primary subtitle and the delay, asked of the engine itself, which waits a moment at most.
+    case subtitleNow
     /// Search cues in the active supported external text subtitle track.
     case subtitleSearch(query: String, limit: UInt32? = nil)
     /// Current Save Video phase, progress, and remembered saved path.
@@ -341,6 +343,8 @@ enum QueryResult: Codable, Equatable {
     case subtitleSettings(settings: SubtitleSettingsView)
     /// `subtitleCarried`: the subtitle that is on, or Off, was picked in an earlier row of the queue.
     case sceneSelection(path: String?, trackId: Int64?, sourceGeneration: UInt64, subtitleCarried: Bool)
+    /// nil when the engine is busy, or something else has opened meanwhile.
+    case subtitleNow(answer: SubtitleNow?)
     case subtitleSearch(search: SubtitleSearchView)
     case saveVideo(state: SaveVideoView)
     case rejected(reason: RejectReason, message: String)

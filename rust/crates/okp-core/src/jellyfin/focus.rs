@@ -116,8 +116,9 @@ struct Actor {
     role: Option<String>,
     #[serde(skip)]
     id: Option<Uuid>,
+    /// Where each one is, and what is told of it. The hidden folders can be known later.
     #[serde(skip)]
-    movies: OnceLock<Vec<Value>>,
+    movies: OnceLock<Vec<(Value, Value)>>,
     #[serde(skip)]
     portrait: OnceLock<String>,
 }
@@ -214,7 +215,7 @@ pub fn focus(location: &str, actor: Option<usize>) -> Option<Value> {
         return None;
     }
     with_movie(location, true, |source, server, policy, details| {
-        let mut movies: &[Value] = &[];
+        let mut movies = Vec::new();
         if let Some(index) = actor {
             let entry = details.cast.get(index).ok_or(Failure::InvalidRequest)?;
             if let Some(person) = entry.id {
@@ -222,7 +223,9 @@ pub fn focus(location: &str, actor: Option<usize>) -> Option<Value> {
                     let matches = source.movies(server, policy, person)?;
                     let _ = entry.movies.set(matches);
                 }
-                movies = entry.movies.get().ok_or(Failure::InvalidReply)?.as_slice();
+                let found = entry.movies.get().ok_or(Failure::InvalidReply)?.iter();
+                let open = found.filter(|(place, _)| !policy.folders().hides_row(place));
+                movies = open.map(|(_, movie)| movie).collect();
             }
         }
         let mut result = json!({
@@ -361,7 +364,7 @@ impl Source {
         server: &Server,
         policy: &Visibility,
         person: Uuid,
-    ) -> Result<Vec<Value>, Failure> {
+    ) -> Result<Vec<(Value, Value)>, Failure> {
         let reply = server.get(
             "/Items",
             &[
@@ -370,7 +373,7 @@ impl Source {
                 ("includeItemTypes", "Movie"),
                 ("recursive", "true"),
                 ("collapseBoxSetItems", "false"),
-                ("fields", "Tags,Genres,CustomRating"),
+                ("fields", "Tags,Genres,CustomRating,ParentId"),
                 ("enableImages", "false"),
                 ("enableUserData", "false"),
                 ("limit", &MAX_MOVIES.to_string()),
@@ -390,8 +393,9 @@ impl Source {
             .filter(|row| row["Type"] == "Movie" && row["IsFolder"] != true && policy.permits(row))
             .filter_map(|row| {
                 let title = label(row, "Name")?;
-                seen.insert(id(row)?)
-                    .then(|| json!({"title":title, "year":row["ProductionYear"].as_i64()}))
+                let place = json!({"Id":row["Id"], "ParentId":row["ParentId"]});
+                let movie = json!({"title":title, "year":row["ProductionYear"].as_i64()});
+                seen.insert(id(row)?).then_some((place, movie))
             })
             .collect())
     }

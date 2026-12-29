@@ -49,7 +49,11 @@ class Fixture(hover.Fixture):
         params = {key: values[0] for key, values in parse_qs(uri.query).items()}
         parent = params.get("parentId", "").replace("-", "")
         term = params.get("searchTerm")
-        if uri.path == f"/UserItems/{hover.MOVIE}/UserData":
+        if hover.asks_for_folders(uri):
+            self.reply_folders(uri, hover.folder_row(hover.STORAGE, "shows", hover.DISKS),
+                               hover.folder_row(SHOW, "Midnight Line", hover.STORAGE, "Series"),
+                               hover.folder_row(SEASON, "Season 1", SHOW, "Season"))
+        elif uri.path == f"/UserItems/{hover.MOVIE}/UserData":
             self.reply(self.server.fixture[0]["UserData"])
         elif uri.path == "/UserViews":
             self.rows({"Name": "Movies", "Id": hover.FOLDER, "Type": "CollectionFolder", "CollectionType": "movies"},

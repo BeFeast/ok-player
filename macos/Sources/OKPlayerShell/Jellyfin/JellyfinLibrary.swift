@@ -106,6 +106,12 @@ struct JellyfinReply: Decodable {
     var closed: [JellyfinClosedFolder]?
     var items: [JellyfinTitle]?
     var home: JellyfinHome?
+    /// How far the list of hidden folders is: `loading`, `ready`, or `later` with the seconds until then.
+    var folders: String?
+    var again: Double?
+    /// The number of the set of hidden folders. With another one, all that is shown is asked for again.
+    var hiddenSet: Int?
+    var refill: Bool?
     var searchItems: [JellyfinTitle]?
     var images: [String: Data]?
     var details: MovieDetails?
@@ -301,7 +307,12 @@ final class JellyfinLibrary {
     private var selectedTitle: JellyfinTitle? {
         didSet {
             guard selectedTitle?.id != oldValue?.id else { return }
+            if let opened = selectedTitle, asksForFolders, !previewing, !applyingVisibility, !policyOwed {
+                // Its page goes on to open it, also when a folder hides it later.
+                send(["action": "opened", "id": opened.id]) { _ in }
+            }
             versions = []
+            followingEpisode = nil
             failedPlay = nil
             details = nil
             similar = []
@@ -750,6 +761,14 @@ final class JellyfinLibrary {
     }
     private(set) var continueRemoval: ContinueRemoval?
     @ObservationIgnored private var homeEdit = 0
+    /// The player asks its core for the hidden folders. A test does that only when it is about them.
+    @ObservationIgnored var asksForFolders = false
+    @ObservationIgnored private var folderTurn = 0
+    @ObservationIgnored private var askingFolders = false
+    /// The set of hidden folders that is applied to what is shown. An open search follows it.
+    private(set) var hiddenSet = 0
+    /// The one Recently Added was filled up for.
+    @ObservationIgnored private var filledSet = 0
     private(set) var comparisonProblem: String?
     private(set) var comparisonProgress: Double?
     @ObservationIgnored private var comparisonRequest = 0
@@ -757,12 +776,17 @@ final class JellyfinLibrary {
     @ObservationIgnored private var approvedPaths: Set<String> = []
     @ObservationIgnored private var episodeSource: (stream: String, item: JellyfinTitle)?
     @ObservationIgnored private var episodeRequest = 0
+    /// The offered episode while its page is open: it can ask for a version before it plays.
+    @ObservationIgnored private var followingEpisode: String?
     @ObservationIgnored var episodePromptChanged: (Bool) -> Void = { _ in }
     private(set) var nextEpisode: JellyfinTitle? {
         didSet { episodePromptChanged(nextEpisode != nil) }
     }
 
-    convenience init() { self.init(connection: JellyfinConnection(), defaults: .standard) }
+    convenience init() {
+        self.init(connection: JellyfinConnection(), defaults: .standard)
+        asksForFolders = true
+    }
 
     /// The whole wiring to the core and to what this Mac remembers.
     convenience init(connection: some JellyfinClient, defaults: UserDefaults) {
@@ -1087,6 +1111,7 @@ final class JellyfinLibrary {
             afterPolicy = []
             for (request, reply) in waiting { send(request, reply: reply) }
             // The page asks for itself, or shows what it did before.
+            followFolders()
             if !waiting.contains(where: { $0.request["browse"] as? Bool == true }) { search() }
             refreshViewingHistory()
         }
@@ -1204,6 +1229,7 @@ final class JellyfinLibrary {
                 viewingChanged?()
                 signInSettled?()
             }
+            followFolders()
             search()
             refreshViewingHistory()
         }
@@ -1657,6 +1683,8 @@ final class JellyfinLibrary {
             let start = library.startPosition(reply, item: item, asked: asked, fromStart: fromStart, preview: preview,
                                               explicitVersion: version != nil)
             library.arm(source, item: item, version: picked?.id ?? reply.version)
+            if library.followingEpisode == item.id { library.nextEpisodeOpens?(source) }
+            library.followingEpisode = nil
             ready(source, chapter ?? start)
         }
     }
@@ -1801,6 +1829,7 @@ final class JellyfinLibrary {
         payPolicy()
         guard homeReady, shelf == .home, searchTerm.isEmpty, directory == nil, user != nil,
               !applyingVisibility, !previewing, !privateSession else { return }
+        followFolders()
         if viewingAvailable {
             refreshViewingHistory()
         } else if !loading {
@@ -1864,6 +1893,56 @@ final class JellyfinLibrary {
             guard let self, current == homeEdit, account == edit.account, !privateSession else { return }
             if let home = reply.home { applyHome(home) }
             else { viewingProblem = reply.error ?? "Couldn’t update Continue Watching." }
+        }
+    }
+
+    /// Ask the core which folders are hidden, for as long as it does not know. It answers at once and
+    /// reads them on a thread of its own. This goes on whatever is shown, until another policy applies.
+    private func followFolders() {
+        guard asksForFolders, !askingFolders, !previewing, user != nil, !applyingVisibility else { return }
+        askingFolders = true
+        folderTurn += 1
+        send(["action": "folders"]) { [weak self, epoch = account, turn = folderTurn] reply in
+            guard let self, epoch == account else { return }
+            askingFolders = false
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard reply.error == nil else { return }
+            if let set = reply.hiddenSet { applyHidden(set, reply) }
+            let wait = reply.folders == "loading" ? 0.25 : reply.folders == "later" ? reply.again : nil
+            guard let wait else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self, epoch == account, turn == folderTurn else { return }
+                followFolders()
+            }
+        }
+    }
+
+    /// Show everything again without what this set of folders hides.
+    private func applyHidden(_ set: Int, _ reply: JellyfinReply) {
+        if set != hiddenSet {
+            hiddenSet = set
+            if let home = reply.home { applyHome(home) }
+            refreshViewingHistory()
+            cachedFilter = nil // the movies as they were
+            if searchTerm.isEmpty { project() } else { searchAgain() }
+        }
+        guard reply.refill == true, filledSet != set else { return }
+        filledSet = set
+        send(["action": "recent", "browse": true]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            if let home = reply.home { applyHome(home) } else if filledSet == set { filledSet = 0 }
+        }
+    }
+
+    /// The same search once more. What is listed stays until the answer is there, or when it fails.
+    private func searchAgain() {
+        send(["action": "search", "query": searchTerm, "browse": true]) {
+            [weak self, current = browsing, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard current == browsing, !loading, let items = reply.items else { return }
+            results = items
         }
     }
 
@@ -2253,6 +2332,9 @@ final class JellyfinLibrary {
         policyOwed = false
         policyProblem = nil
         payingPolicy = false
+        askingFolders = false
+        hiddenSet = 0
+        filledSet = 0
         answerWaiting(JellyfinReply(error: "Open the library again."))
         invalidateViewing()
         browsing += 1
@@ -2639,6 +2721,8 @@ extension JellyfinLibrary {
     /// The session brings a film back only after a launch, when nothing is kept out yet. A Retry keeps the source.
     private func noteOpenFilm(_ snapshot: SessionSnapshot, privateSession guest: Bool) {
         let open = snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
+        // Something else has opened. A film that only closes leaves the offer.
+        if let source = snapshot.source, source.location != openFilm { followingEpisode = nil }
         if open != openFilm {
             openFilm = open
             openFilmSettles = open != nil
@@ -2747,11 +2831,10 @@ extension JellyfinLibrary {
     }
 
     func queueNext(_ item: JellyfinTitle) {
-        // A later page may group a second file under an already open
-        // selection. Keep the original file's ID and its edition pin.
-        let selectedCopy = selection == item && copies(for: item).contains { $0.id == item.id }
+        // The page of a title queues it, whatever the shelves list by now: a folder can hide it, or
+        // a later page group a second file under it. The original file keeps its ID and edition pin.
         guard user != nil, !applyingVisibility, !previewing,
-              selectedCopy || containsResult(item) || offered.contains(item) || viewingHistory.contains(item) ||
+              selection == item || containsResult(item) || offered.contains(item) || viewingHistory.contains(item) ||
               containsLookup(item) || containsVideo(item) else { return }
         var request: [String: Any] = ["action": "enqueue", "id": item.id]
         if selection == item, let chosen, let pin = chosen.revision {
@@ -2924,9 +3007,7 @@ extension JellyfinLibrary {
     func playNextEpisode(ready: @escaping (MediaSource, Double) -> Void) {
         guard let nextEpisode, !privateSession, !busy else { return }
         selectViewing(nextEpisode)
-        play(nextEpisode) { [weak self] source, start in
-            self?.nextEpisodeOpens?(source)
-            ready(source, start)
-        }
+        followingEpisode = nextEpisode.id
+        play(nextEpisode, ready: ready)
     }
 }

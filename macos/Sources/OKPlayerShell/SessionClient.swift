@@ -100,6 +100,8 @@ final class SessionClient {
     var onBatch: ((EventBatch) -> Void)?
     /// Called with what is about to be opened, and with `nil` if the session refuses it.
     var onChoice: ((MediaSource?) -> Void)?
+    /// Called with every command before the session has it.
+    var beforeCommand: ((Command) -> Void)?
     /// Called with every command and what the session answered.
     var onCommand: ((Command, DispatchResult) -> Void)?
     /// The session handle, for the render layer's `okp_session_render_*` calls.
@@ -133,6 +135,7 @@ final class SessionClient {
         guard let handle else {
             return .rejected(reason: .invalidArgument, message: "the session is closed")
         }
+        beforeCommand?(command)
         let chosen = command.chosen
         if let chosen { onChoice?(chosen) }
         do {

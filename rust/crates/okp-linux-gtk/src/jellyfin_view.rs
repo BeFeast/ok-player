@@ -9,13 +9,15 @@
 use self::up_next::IncomingQueue;
 use super::*;
 use crate::jellyfin_viewing::{Playhead, RequestQueue, Viewing, ViewingPlace};
-use okp_core::jellyfin::Jellyfin;
+use okp_core::jellyfin::{Jellyfin, SubtitleFilm, SubtitleListing};
 use okp_core::media_lanes::MediaLane;
 use serde_json::{Value, json};
 use std::rc::Weak;
 
 /// Covers fetched per `artworks` request; the core rejects larger batches.
 const ARTWORK_BATCH: usize = 6;
+/// How often the client is asked whether it knows the hidden folders. It asks nobody for that.
+const FOLDERS_POLL: Duration = Duration::from_millis(250);
 /// Quick Connect status reads, the same cadence the macOS shell uses.
 const QUICK_CONNECT_POLL: Duration = Duration::from_secs(5);
 const COVER_WIDTH: i32 = 154;
@@ -674,6 +676,8 @@ struct Model {
     sort: LibrarySort,
     filter: String,
     found: Option<Found>,
+    /// The set of hidden folders that the client told of last.
+    hidden_set: u64,
     busy: bool,
     /// Grid or List as the user chose it, per collection or folder, for this session.
     chosen_views: HashMap<String, LibraryView>,
@@ -688,6 +692,13 @@ struct Found {
     rows: Vec<Value>,
     searching: bool,
     error: Option<String>,
+}
+
+impl Found {
+    fn ids(&self) -> HashSet<String> {
+        let ids = self.rows.iter().filter_map(|row| row["id"].as_str());
+        ids.map(str::to_owned).collect()
+    }
 }
 
 /// The viewer is still typing until this long after the text changed last.
@@ -707,23 +718,31 @@ impl Model {
         self.artwork_queue.clear();
         self.still_queue.clear();
         self.found = None;
+        self.hidden_set = 0;
     }
 
     /// Another search follows, or none. The client forgets what the last one listed, so the covers
     /// that it still waits for would never come. They are asked for when something lists them again.
     fn drop_found(&mut self) -> Option<Found> {
         let found = self.found.take()?;
-        let listed = self.listed();
-        let gone: HashSet<_> = found
-            .rows
-            .iter()
-            .filter_map(|row| row["id"].as_str())
-            .filter(|id| !listed.contains(*id) && !self.textures.contains_key(*id))
-            .collect();
-        self.artwork_queue.retain(|id| !gone.contains(id.as_str()));
-        self.still_queue.retain(|id| !gone.contains(id.as_str()));
-        self.requested_art.retain(|id| !gone.contains(id.as_str()));
+        self.forget_covers(found.ids());
         Some(found)
+    }
+
+    /// These titles were listed. A picture that did not come for one that nothing lists any more is
+    /// asked for again when the title is back.
+    fn forget_covers(&mut self, listed_before: HashSet<String>) {
+        let listed = self.listed();
+        let textures = &self.textures;
+        let gone: HashSet<_> = listed_before
+            .into_iter()
+            .filter(|id| !listed.contains(id))
+            .flat_map(|id| [backdrop_key(&id), id])
+            .filter(|key| !textures.contains_key(key))
+            .collect();
+        self.artwork_queue.retain(|id| !gone.contains(id));
+        self.still_queue.retain(|id| !gone.contains(id));
+        self.requested_art.retain(|id| !gone.contains(id));
     }
 
     fn searches(&self, turn: u64) -> bool {
@@ -2141,6 +2160,8 @@ impl LibrarySurface {
                 }
                 me.take_shelf(turn, &reply);
             });
+            // The turn before this one may still have waited for the hidden folders.
+            self.follow_folders(turn);
         }
         cleared
     }
@@ -2716,6 +2737,9 @@ impl LibrarySurface {
             (false, false) => &[ShelfReply::Resume, ShelfReply::Recent],
             (false, true) => &[ShelfReply::Resume, ShelfReply::Recent, ShelfReply::History],
         };
+        // The client reads the folders beside the shelves, so it mostly knows the hidden ones
+        // before the second shelf is there. The answer comes at once and says nothing yet.
+        self.send(json!({"action":"folders"}), |_, _| {});
         for &shelf in shelves {
             self.send(shelf.request(), move |me, reply| {
                 if me.shelf_turn.get() != turn {
@@ -2729,7 +2753,46 @@ impl LibrarySurface {
                 }
                 me.take_shelf(turn, &reply);
             });
+            if shelf == ShelfReply::Recent {
+                self.follow_folders(turn);
+            }
         }
+    }
+
+    /// Take the titles of hidden folders off the shelves once the client knows these folders. It
+    /// does not wait for them itself. Each answer has all of Home, so one that comes too late loses
+    /// nothing. An open search is sent again when other folders hide than before.
+    fn follow_folders(&self, turn: u64) {
+        self.send(json!({"action":"folders"}), move |me, reply| {
+            if me.shelf_turn.get() != turn || !reply["error"].is_null() {
+                return;
+            }
+            if reply["home"].is_object() {
+                me.take_shelf(turn, &reply);
+            }
+            let set = reply["hiddenSet"].as_u64().unwrap_or(0);
+            if std::mem::replace(&mut me.model.borrow_mut().hidden_set, set) != set {
+                me.search_again();
+            }
+            if reply["refill"] == true {
+                me.send(ShelfReply::Recent.request(), move |me, reply| {
+                    if reply["error"].is_null() {
+                        me.take_shelf(turn, &reply);
+                    }
+                });
+            }
+            let wait = match reply["folders"].as_str() {
+                Some("loading") => FOLDERS_POLL,
+                Some("later") => Duration::from_secs(reply["again"].as_u64().unwrap_or(600)),
+                _ => return,
+            };
+            let me = Rc::downgrade(me);
+            glib::timeout_add_local_once(wait, move || {
+                if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
+                    me.follow_folders(turn);
+                }
+            });
+        });
     }
 
     /// A place was saved or forgotten: list what can be continued now. The shelves stay as
@@ -2753,7 +2816,12 @@ impl LibrarySurface {
         if self.shelf_turn.get() != turn {
             return;
         }
-        self.model.borrow_mut().shelves.take_reply(reply);
+        {
+            let mut model = self.model.borrow_mut();
+            let before = model.listed();
+            model.shelves.take_reply(reply);
+            model.forget_covers(before);
+        }
         self.shelves_changed();
     }
 
@@ -3183,6 +3251,25 @@ impl LibrarySurface {
         });
     }
 
+    /// Other folders hide now. What was found stays on screen until the answer is there.
+    fn search_again(&self) {
+        let turn = self.search_turn.get() + 1;
+        let request = {
+            let mut model = self.model.borrow_mut();
+            let Some((page, query, request)) = model.wanted_search() else {
+                return;
+            };
+            let same = |found: &&mut Found| found.page == page && found.query == query;
+            let Some(found) = model.found.as_mut().filter(same) else {
+                return; // the grid starts it
+            };
+            found.turn = turn;
+            request
+        };
+        self.search_turn.set(turn);
+        self.send_search(request, turn);
+    }
+
     fn send_search(&self, request: Value, turn: u64) {
         let me = self.me.borrow().clone();
         let wanted = move || {
@@ -3196,10 +3283,16 @@ impl LibrarySurface {
                 let Some(found) = model.found.as_mut().filter(|found| found.turn == turn) else {
                     return;
                 };
+                let error = reply["error"].as_str().map(str::to_owned);
+                if error.is_some() && !found.searching {
+                    return; // it was sent again, and what is listed stays
+                }
+                let before = found.ids();
                 found.searching = false;
-                found.error = reply["error"].as_str().map(str::to_owned);
+                found.error = error;
                 let rows = reply["items"].as_array().cloned().unwrap_or_default();
                 found.rows = rows.into_iter().map(found_entry).collect();
+                model.forget_covers(before);
             }
             me.render_grid();
         });
@@ -4434,6 +4527,19 @@ impl LibrarySurface {
         let parked = self.parked_account.take();
         if parked.is_some() && parked.as_deref() != account {
             crate::music_lane::retire_jellyfin(&self.state);
+        }
+    }
+
+    /// Whose subtitle choices those for the open film are.
+    pub(crate) fn subtitle_film(&self, open: &SubtitleListing) -> SubtitleFilm {
+        let (Some(item), Some(edition)) = (&open.item, &open.edition) else {
+            return SubtitleFilm::Nobody;
+        };
+        match self.account.borrow().as_deref() {
+            Some(account) => SubtitleFilm::of(account, item, edition),
+            // Its server does not name accounts.
+            None if self.is_signed_in() => SubtitleFilm::Nobody,
+            None => SubtitleFilm::Unknown,
         }
     }
 

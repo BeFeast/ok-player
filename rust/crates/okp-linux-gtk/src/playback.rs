@@ -1125,6 +1125,9 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 
 /// Turn the private session on or off, for the shell and its session history together.
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
+    if enabled && !state.private_session {
+        crate::file_choices::settle_server_film(state);
+    }
     if state.private_session != enabled {
         state
             .remote
@@ -1228,10 +1231,12 @@ pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Sta
     }
 }
 
-/// Clear the watch history and return how many entries went. The playing source
+/// Clear the watch history and return how many entries went, or nothing of it when another
+/// player holds the subtitles chosen for the films of a server. The playing source
 /// is handed to the shared store, which keeps it out of History until the user
 /// opens it again, as on macOS (#1042).
 pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<usize> {
+    let subtitles = state.server_film.memory.lock_to_clear()?;
     let playing = current_history_source(state);
     let removed = state.history.clear_persisted(playing.as_ref())?;
     crate::playlist_ops::keep_pictures_with_history(state); // none of what plays from here on
@@ -1250,6 +1255,8 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     let films = crate::queue_resume::open_films(state);
     let library = state.library.upgrade();
     let films_cleared = library.is_none_or(|library| library.clear_viewing(&films));
+    // So are the subtitles chosen for them.
+    let subtitles = state.server_film.memory.clear(subtitles);
     // The side panel and History/Continue Watching surfaces read directly from
     // this store on their next UI poll. Clearing the pending restore state keeps
     // the currently open file from re-applying data that no longer exists.
@@ -1258,6 +1265,7 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     if !films_cleared {
         return Err(std::io::Error::other("a place in a Jellyfin film stays"));
     }
+    subtitles?;
     Ok(removed)
 }
 

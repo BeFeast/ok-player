@@ -10,6 +10,7 @@ mod excerpt;
 mod faces;
 mod films;
 mod focus;
+mod hidden_folders;
 mod identity;
 pub(crate) mod lan;
 mod libraries;
@@ -29,8 +30,10 @@ mod scout;
 pub use scout::people_on_screen;
 mod server;
 mod subtitle_audio;
+mod subtitle_choices;
 mod subtitle_loader;
 pub(crate) mod subtitle_lookup;
+mod subtitle_memory;
 mod subtitles;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -67,6 +70,7 @@ pub use films::{
     film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
 };
 pub use focus::{ScenePermission, focus, focus_portrait};
+use hidden_folders::Progress;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
@@ -75,9 +79,14 @@ pub use viewing::Places;
 /// What the viewer reads when the place in the open film is not kept any more.
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
 pub use subtitle_audio::subtitle_audio;
+pub use subtitle_choices::{Choice as SubtitleChoice, Pick as SubtitlePick, SubtitleChoices};
 #[cfg(unix)]
 pub use subtitle_loader::remove_left_behind as remove_left_behind_subtitles;
 pub use subtitle_loader::{SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader};
+pub use subtitle_memory::{
+    Action as SubtitleAction, Film as SubtitleFilm, Listing as SubtitleListing, OpenTrack, Playing,
+    Request as SubtitleRequest, SubtitleMemory,
+};
 pub use subtitles::{has_subtitle_audio, page_subtitle_language, subtitles};
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};
 
@@ -174,6 +183,15 @@ enum Action {
         id: Uuid,
     },
     Home,
+    /// Learn which folders are hidden, without waiting for the server. To be sent once a policy is
+    /// applied, and again for as long as `folders` is `loading`, or after `again` seconds. With another
+    /// `hiddenSet` than before, all that is shown is to be asked for again. `home` is already here.
+    /// After `refill` Recently Added is to be read once more: it has gaps.
+    Folders,
+    /// The page of this title is open.
+    Opened {
+        id: String,
+    },
     History,
     Following {
         id: String,
@@ -717,6 +735,8 @@ impl Jellyfin {
                         if libraries {
                             reply["libraries"] = self.libraries.load(&policy);
                         }
+                        self.catalogue = Catalogue::within(policy.folders());
+                        self.remote.catalogue = Catalogue::within(policy.folders());
                         server.set_visibility(policy)?;
                         if let Some(mut held) = self.held_queue.take() {
                             if let Err(error) = held.recheck(server) {
@@ -809,6 +829,32 @@ impl Jellyfin {
                     }
                     Action::Home => {
                         return Ok(json!({"home":self.catalogue.home(&self.viewing)}));
+                    }
+                    Action::Folders => {
+                        let folders = visibility.folders();
+                        if matches!(self.scope, Scope::Configured) {
+                            folders.start(server);
+                        }
+                        let mut reply = match folders.progress() {
+                            Progress::Loading => json!({"folders":"loading"}),
+                            Progress::Ready => json!({"folders":"ready"}),
+                            Progress::Later(wait) => {
+                                json!({"folders":"later","again":wait.as_secs() + 1})
+                            }
+                        };
+                        let set = folders.set();
+                        reply["hiddenSet"] = set.into();
+                        if self.catalogue.recent_has_gaps(set) {
+                            reply["refill"] = true.into();
+                        }
+                        if set > 0 {
+                            reply["home"] = self.catalogue.home(&self.viewing);
+                        }
+                        return Ok(reply);
+                    }
+                    Action::Opened { id } => {
+                        self.catalogue.open_page(&id, &self.viewing)?;
+                        return Ok(json!({}));
                     }
                     Action::History => (
                         Shelf::History,
@@ -1054,6 +1100,7 @@ impl Jellyfin {
                         (Shelf::Resume, browse, page, identities)
                     }
                     Action::Recent { browse } => {
+                        let set = visibility.folders().set();
                         let (page, identities) = catalogue(
                             server,
                             visibility,
@@ -1063,6 +1110,7 @@ impl Jellyfin {
                             browse,
                             &self.viewing,
                         )?;
+                        self.catalogue.fills_recent(set);
                         (Shelf::Recent, browse, page, identities)
                     }
                     Action::Movies { offset, browse } => {
@@ -1478,9 +1526,9 @@ fn field<'a>(object: &'a Value, key: &str) -> Result<&'a str, Failure> {
 
 fn fields(browse: bool) -> &'static str {
     if browse {
-        "CustomRating,Genres,MediaSourceCount,Overview,ProviderIds,Tags"
+        "CustomRating,Genres,MediaSourceCount,Overview,ParentId,ProviderIds,Tags"
     } else {
-        "Overview,Genres,Tags,CustomRating"
+        "Overview,Genres,Tags,CustomRating,ParentId"
     }
 }
 
@@ -1562,18 +1610,13 @@ fn catalogue(
 > {
     visibility.retry_absent();
     let limit = PAGE_SIZE.to_string();
-    let fields = if query.is_some() {
-        format!("{},ParentId", fields(browse))
-    } else {
-        fields(browse).to_owned()
-    };
     let mut params = vec![
         ("limit", limit.as_str()),
         (
             "enableUserData",
             if viewing.private { "false" } else { "true" },
         ),
-        ("fields", fields.as_str()),
+        ("fields", fields(browse)),
     ];
     let within = within.map(|root| root.simple().to_string());
     if let Some(root) = &within {
@@ -1597,6 +1640,8 @@ fn catalogue(
     };
     let mut items = Vec::new();
     let mut identities = std::collections::HashMap::new();
+    // What a folder hides stays on the shelf, and is listed again when the folder does not hide it.
+    let mut shown = 0;
     // Fill gaps left by hidden entries without an unbounded scan of the server.
     for page in 0..8 {
         let start = page * PAGE_SIZE;
@@ -1618,7 +1663,7 @@ fn catalogue(
             None => visibility.permits(row),
         };
         for row in listed.iter().filter(permitted) {
-            if items.len() == PAGE_SIZE {
+            if shown == PAGE_SIZE {
                 break;
             }
             let Some((mut item, identity)) =
@@ -1634,9 +1679,10 @@ fn catalogue(
             {
                 identities.entry(id.to_owned()).or_insert(identity);
             }
+            shown += usize::from(!visibility.folders().hides_row(row));
             items.push(item);
         }
-        if items.len() == PAGE_SIZE
+        if shown == PAGE_SIZE
             || rows.len() < PAGE_SIZE
             || reply["TotalRecordCount"]
                 .as_u64()

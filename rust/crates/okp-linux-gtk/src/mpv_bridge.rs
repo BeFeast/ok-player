@@ -2030,6 +2030,17 @@ pub(crate) fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) 
     mpv
 }
 
+/// The languages that subtitles are chosen by, and None for Auto.
+pub(crate) fn subtitle_languages(settings: &settings::SettingsStore) -> Option<String> {
+    if !names_subtitle_language(settings) {
+        return settings.subtitle_default_language();
+    }
+    // The last one counts, as in the engine.
+    let mut options = configured_raw_mpv_options(settings).into_iter().rev();
+    let named = options.find(|(name, _)| name.eq_ignore_ascii_case("slang"));
+    named.map(|(_, languages)| languages)
+}
+
 /// The viewer's own mpv.conf names the languages, and it is stronger than Settings.
 pub(crate) fn names_subtitle_language(settings: &settings::SettingsStore) -> bool {
     let options = configured_raw_mpv_options(settings);

@@ -1,0 +1,805 @@
+//! Which subtitles a film of a server begins with, and what is remembered of the viewer's choice.
+//!
+//! The address of such a film is new on every open and never enters History, so the choices are
+//! kept by [`SubtitleChoices`] under a digest of the account and the film. The files of the server
+//! arrive one by one after the film has begun; what the viewer does meanwhile wins.
+//!
+//! In this order: what the viewer does in this playback, the choice on the page of the film, the
+//! remembered one, a track carried along the queue, the language or Off of the episode before,
+//! the language of Settings, the track that the film turned on itself.
+//!
+//! Kept is what the viewer asked for, once the engine has it. Tracks and delays also change when a
+//! file ends or loads once more, which is nobody's choice. A delay is written once it rests: a key
+//! that is held moves it many times a second.
+//!
+//! There is no engine and no network here. A shell tells what plays with each poll and carries out
+//! what it gets back.
+
+use super::subtitle_choices::{LockToClear, Pick, SubtitleChoices, now as time};
+use crate::subtitle_sidecars::Language;
+use serde_json::Value;
+
+/// Whose choices these are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Film {
+    /// Not known yet, so nothing is decided.
+    Unknown,
+    /// A private session, or a server that does not name its accounts: nothing is read or kept.
+    Nobody,
+    /// The digest of the account, the film and its edition.
+    Known(String),
+}
+
+impl Film {
+    /// The same digest as in the Mac app.
+    #[must_use]
+    pub fn of(account: &str, item: &str, edition: &str) -> Self {
+        Self::Known(super::viewing::digest(&format!(
+            "{account}\n{item}\n{edition}"
+        )))
+    }
+
+    fn key(&self) -> Option<&str> {
+        match self {
+            Self::Known(key) => Some(key),
+            Self::Unknown | Self::Nobody => None,
+        }
+    }
+}
+
+/// What the viewer chose on the page of the film.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chosen {
+    Off,
+    Track(i64),
+    File {
+        path: String,
+        index: i32,
+        language: String,
+    },
+    /// It could not be read before the film opened, and may still come with the others.
+    Missing {
+        index: i32,
+        language: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub index: i32,
+    pub language: String,
+    /// Among those of one language: the full text, the one for the hard of hearing, and last the
+    /// forced one, which has only what is foreign in the film.
+    pub rank: u8,
+}
+
+/// What the open film says of its subtitles: the reply of [`super::subtitles`] without an index.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// None: the film never told, which is not the same as no tracks.
+    pub tracks: Option<Vec<Listed>>,
+    pub chosen: Option<Chosen>,
+    pub item: Option<String>,
+    pub edition: Option<String>,
+}
+
+impl Listing {
+    #[must_use]
+    pub fn from_reply(reply: &Value) -> Self {
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        let index = |value: &Value| i32::try_from(value["index"].as_i64()?).ok();
+        let tracks = reply["tracks"].as_array().map(|tracks| {
+            let listed = |track: &Value| {
+                Some(Listed {
+                    index: index(track)?,
+                    language: text(&track["language"])?,
+                    rank: if track["forced"] == true {
+                        2
+                    } else {
+                        u8::from(track["hearingImpaired"] == true)
+                    },
+                })
+            };
+            tracks.iter().filter_map(listed).collect()
+        });
+        let chosen = reply["chosen"].as_object().and_then(|chosen| {
+            let (kind, it) = chosen.iter().next()?;
+            match kind.as_str() {
+                "off" => Some(Chosen::Off),
+                "track" => Some(Chosen::Track(it["id"].as_i64()?)),
+                "file" => Some(Chosen::File {
+                    path: text(&it["path"])?,
+                    index: index(it)?,
+                    language: text(&it["language"])?,
+                }),
+                "missing" => Some(Chosen::Missing {
+                    index: index(it)?,
+                    language: text(&it["language"])?,
+                }),
+                _ => None,
+            }
+        });
+        Self {
+            tracks,
+            chosen,
+            item: text(&reply["item"]),
+            edition: text(&reply["edition"]),
+        }
+    }
+}
+
+/// What the viewer asked the player for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// A track, or Off.
+    Track(Option<i64>),
+    File(String),
+    Delay,
+}
+
+/// What the engine is to do now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Select(Option<i64>),
+    /// The track, or Off, that is remembered for the film. It is sent whatever seems to be on: a
+    /// poll can still show what was there before a track came along the queue. The first film of a
+    /// queue hands it on.
+    Restore(Option<i64>),
+    Delay(f64),
+}
+
+/// A subtitle track that the engine has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenTrack {
+    pub id: i64,
+    pub language: Option<String>,
+    /// Of a track that is not inside the film.
+    pub file: Option<String>,
+}
+
+/// What plays now. The film has loaded.
+#[derive(Clone, Debug)]
+pub struct Playing {
+    pub location: String,
+    /// The number of this opening: a row of a playlist opens again at the same address.
+    pub opening: u64,
+    /// The player has loaded the open film once more by itself, or after a failure. It goes on
+    /// with what the viewer chose, also when that is written nowhere.
+    pub again: bool,
+    pub tracks: Vec<OpenTrack>,
+    /// The first subtitle on the screen, not the second one.
+    pub selected: Option<i64>,
+    /// The files of the server that were handed to the engine, by the server's numbers.
+    pub served: Vec<(i32, String)>,
+    /// None until the film has told.
+    pub listing: Option<Listing>,
+    /// The files of the server are being handed to the engine.
+    pub loads: bool,
+    /// Those that could not be loaded.
+    pub failed: Vec<i32>,
+    /// The track that is on, or Off, was carried on from the row of the queue before.
+    pub carried: bool,
+    /// The delay that the engine has, and the one it was asked for.
+    pub delay: f64,
+    pub asked_delay: f64,
+    pub film: Film,
+    /// The language list of Settings, such as `ru,rus`.
+    pub preferred: Option<String>,
+}
+
+impl Playing {
+    fn track(&self, id: Option<i64>) -> Option<&OpenTrack> {
+        self.tracks.iter().find(|track| Some(track.id) == id)
+    }
+
+    fn selected_file(&self) -> Option<&str> {
+        self.track(self.selected)?.file.as_deref()
+    }
+
+    /// The file that the server has under this number.
+    fn file_of(&self, index: i32) -> Option<&str> {
+        let mut served = self.served.iter();
+        let (_, file) = served.find(|(served, _)| *served == index)?;
+        Some(file)
+    }
+
+    fn language_of(&self, index: i32) -> Option<&str> {
+        let file = self.file_of(index)?;
+        let mut tracks = self.tracks.iter();
+        let track = tracks.find(|track| track.file.as_deref() == Some(file))?;
+        track.language.as_deref()
+    }
+
+    /// Whether a file of the server can still arrive.
+    fn comes(&self, index: i32, language: &str) -> bool {
+        let listed = self.listing.as_ref().and_then(|it| it.tracks.as_ref());
+        let mut listed = listed.into_iter().flatten();
+        !self.failed.contains(&index)
+            && (self.listing.as_ref().is_none_or(|it| it.tracks.is_none())
+                || listed.any(|it| it.index == index && it.language == language))
+    }
+
+    /// The best of the server's files in one of these languages. They arrive one by one, so it is
+    /// known before it is there. Without a list it is the best of those that are there.
+    fn best(&self, languages: &[String]) -> Option<i32> {
+        let listed = self.listing.as_ref().and_then(|it| it.tracks.clone());
+        let tracks = listed.unwrap_or_else(|| {
+            let served = self.served.iter().map(|(index, _)| Listed {
+                index: *index,
+                language: self.language_of(*index).unwrap_or_default().to_owned(),
+                rank: 0,
+            });
+            served.collect()
+        });
+        // A forced one has no dialogue, so it does not replace a track that is on.
+        let last = if self.selected.is_none() { 2 } else { 1 };
+        let fits = |track: &&Listed| {
+            name_of(Some(&track.language)).is_some_and(|it| languages.contains(&it))
+                && !self.failed.contains(&track.index)
+                && track.rank <= last
+        };
+        let fitting = tracks.iter().filter(fits);
+        fitting
+            .min_by_key(|track| (track.rank, track.index))
+            .map(|track| track.index)
+    }
+
+    /// What is on, as it is kept. None for a file added by hand, which is not there the next time.
+    fn pick(&self) -> Option<Pick> {
+        self.pick_of(self.selected)
+    }
+
+    fn pick_of(&self, track: Option<i64>) -> Option<Pick> {
+        let Some(selected) = track else {
+            return Some(Pick::Off);
+        };
+        let track = self.track(Some(selected))?;
+        let Some(file) = track.file.as_deref() else {
+            return Some(Pick::Embedded {
+                id: selected,
+                language: track.language.clone(),
+            });
+        };
+        if let Some(Chosen::File {
+            path,
+            index,
+            language,
+        }) = self.listing.as_ref().and_then(|it| it.chosen.as_ref())
+            && path == file
+        {
+            return Some(Pick::Sidecar {
+                index: *index,
+                language: language.clone(),
+            });
+        }
+        let (index, _) = self.served.iter().find(|(_, served)| served == file)?;
+        let listed = self.listing.as_ref().and_then(|it| it.tracks.as_ref());
+        let listed = listed.and_then(|it| it.iter().find(|track| track.index == *index));
+        let language = listed.map(|it| it.language.clone());
+        Some(Pick::Sidecar {
+            index: *index,
+            language: language.or_else(|| track.language.clone())?,
+        })
+    }
+}
+
+/// One name for `en-US`, `en` and `eng`; None when no language is named.
+fn name_of(tag: Option<&str>) -> Option<String> {
+    let tag = tag?.trim().to_ascii_lowercase();
+    let code = tag.split(['-', '_']).find(|part| !part.is_empty())?;
+    if ["und", "zxx", "mis", "mul", "qaa"].contains(&code) {
+        return None;
+    }
+    Some(Language::name_of_code(code).unwrap_or(code).to_owned())
+}
+
+/// What the next episode takes over from this one. Never the delay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Habit {
+    Off,
+    Language { name: String, embedded: bool },
+}
+
+impl Habit {
+    fn language(tag: Option<&str>, embedded: bool) -> Option<Self> {
+        name_of(tag).map(|name| Self::Language { name, embedded })
+    }
+}
+
+/// What this playback begins with, as long as it is looked for.
+#[derive(Debug, Default)]
+struct Wish {
+    /// The file chosen on the page, which the engine does not have yet.
+    missing: Option<(i32, String)>,
+    pick: Option<Pick>,
+    /// The language of the episode before, which goes before those of Settings.
+    inherited: Option<(String, bool)>,
+    languages: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct Playback {
+    location: String,
+    opening: u64,
+    /// The history was cleared while this film was open.
+    cleared: bool,
+    /// What to begin with is known.
+    ready: bool,
+    /// The viewer has asked for a subtitle, or for a delay, in this playback.
+    decided: bool,
+    delayed: bool,
+    wish: Wish,
+    asked: Option<Request>,
+    /// A private session was on before the engine had it, so it is not written down.
+    asked_in_private: bool,
+    /// With the time at which the viewer asked for it.
+    asked_delay: Option<(f64, f64)>,
+    /// That delay is the time of a file added by hand, which is not there the next time.
+    delay_of_added: bool,
+    habit: Option<Habit>,
+    /// What the viewer chose for the film that is open, also in a private session.
+    own: Option<Pick>,
+    /// The film loaded again before the engine had it, so it is still to be kept.
+    owed: bool,
+}
+
+/// A delay that the engine has, on its way to the disk.
+#[derive(Debug)]
+struct Moved {
+    film: String,
+    delay: f64,
+    /// When the viewer moved it, which is not when it is written.
+    at: f64,
+    /// So often the engine was looked at since the viewer moved it.
+    looks: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct SubtitleMemory {
+    pub choices: SubtitleChoices,
+    moved: Option<Moved>,
+    playback: Option<Playback>,
+    following: Option<(String, Option<Habit>)>,
+}
+
+impl SubtitleMemory {
+    /// A step of the delay looks once itself. With two polls after it no key is held any more.
+    const RESTS: u32 = 3;
+
+    #[must_use]
+    pub fn new(choices: SubtitleChoices) -> Self {
+        Self {
+            choices,
+            ..Self::default()
+        }
+    }
+
+    /// The next episode opens at `location`: it takes over the language, or Off, of this one.
+    pub fn follow(&mut self, location: &str) {
+        let habit = self.playback.as_ref().and_then(|it| it.habit.clone());
+        self.following = Some((location.to_owned(), habit));
+    }
+
+    /// The viewer opens something else than the next row, so nothing goes on from here. This is not
+    /// known from the films that play: that one may never load.
+    pub fn breaks_off(&mut self) {
+        if let Some(playback) = &mut self.playback {
+            playback.habit = None;
+        }
+        self.following = None;
+    }
+
+    /// Whether something that the viewer chose is not on the disk yet.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        let of_film = |it: &Playback| it.asked.is_some() || it.asked_delay.is_some() || it.owed;
+        self.moved.is_some()
+            || self.choices.has_unsaved()
+            || self.playback.as_ref().is_some_and(of_film)
+    }
+
+    /// The film goes, the player quits, or a private session begins: what was chosen is written
+    /// now. `now` is what the engine itself says, not a poll from before the choice; None when it
+    /// does not play the film.
+    pub fn settle(&mut self, now: Option<&Playing>) {
+        if let Some(now) = now
+            && let Some(playback) = &self.playback
+            && playback.is_of(now)
+            && (now.selected.is_none() || now.track(now.selected).is_some())
+        {
+            self.confirm(now);
+        }
+        self.write_delay();
+        self.choices.save();
+    }
+
+    fn write_delay(&mut self) {
+        if let Some(Moved {
+            film, delay, at, ..
+        }) = self.moved.take()
+        {
+            self.choices.keep_delay(&film, delay, at);
+        }
+    }
+
+    /// To be taken before the history is cleared. Without it nothing is to be cleared.
+    pub fn lock_to_clear(&self) -> std::io::Result<LockToClear> {
+        self.choices.lock_to_clear()
+    }
+
+    /// The film that is open goes on as it is, and is kept again once it is opened anew.
+    pub fn clear(&mut self, lock: LockToClear) -> std::io::Result<()> {
+        if let Some(playback) = &mut self.playback {
+            playback.cleared = true;
+            playback.habit = None;
+        }
+        self.following = None;
+        self.moved = None;
+        self.choices.clear(lock)
+    }
+
+    /// The viewer asked for something, and the engine was told. Subtitles end the wait for the
+    /// files of the server.
+    pub fn asked(&mut self, request: Request, now: &Playing) -> Vec<Action> {
+        let playback = self.begin(now);
+        if request == Request::Delay {
+            playback.delayed = true;
+            playback.asked_delay = Some((now.asked_delay, time()));
+            playback.delay_of_added = now.track(now.selected).is_some() && now.pick().is_none();
+            if let Some(moved) = &mut self.moved {
+                moved.looks = 0;
+            }
+        } else {
+            playback.decided = true;
+            playback.wish = Wish::default();
+            // It holds for this film at once: that can load again before the engine has answered.
+            playback.own = match &request {
+                Request::Track(id) => now.pick_of(*id),
+                Request::File(file) => {
+                    let mut tracks = now.tracks.iter();
+                    let track = tracks.find(|track| track.file.as_deref() == Some(file));
+                    track.and_then(|track| now.pick_of(Some(track.id)))
+                }
+                Request::Delay => None,
+            };
+            playback.asked = Some(request);
+            playback.asked_in_private = false;
+        }
+        self.observe(now)
+    }
+
+    /// With every poll of the engine.
+    pub fn observe(&mut self, now: &Playing) -> Vec<Action> {
+        self.begin(now);
+        let mut actions = Vec::new();
+        // The tracks can be a moment older than the selection.
+        if now.selected.is_some() && now.track(now.selected).is_none() {
+            return actions;
+        }
+        self.prepare(now, &mut actions);
+        self.restore(now, &mut actions);
+        self.confirm(now);
+        if let Some(moved) = &mut self.moved {
+            moved.looks += 1;
+            if moved.looks >= Self::RESTS {
+                self.write_delay();
+            }
+        }
+        actions
+    }
+
+    fn begin(&mut self, now: &Playing) -> &mut Playback {
+        let before = self.playback.take();
+        if let Some(playback) = before {
+            if playback.is_of(now) {
+                return self.playback.insert(playback);
+            }
+            self.write_delay();
+            let delay = playback.asked_delay;
+            let delay = delay.filter(|_| now.again && !playback.delay_of_added);
+            let waits = playback.owed || playback.asked.is_some() && !playback.asked_in_private;
+            let own = playback.own.filter(|_| now.again);
+            let habit = playback.habit.filter(|_| now.again);
+            self.playback = Some(Playback {
+                cleared: playback.cleared && now.again,
+                delayed: delay.is_some(),
+                asked_delay: delay,
+                owed: waits && own.is_some(),
+                own,
+                habit,
+                ..Playback::default()
+            });
+        }
+        let playback = self.playback.get_or_insert_default();
+        if let Some((location, habit)) = self.following.take()
+            && location == now.location
+        {
+            playback.habit = habit;
+        }
+        playback.location.clone_from(&now.location);
+        playback.opening = now.opening;
+        playback
+    }
+
+    fn prepare(&mut self, now: &Playing, actions: &mut Vec<Action>) {
+        let Some(playback) = &mut self.playback else {
+            return;
+        };
+        let Some(listing) = now.listing.as_ref() else {
+            return;
+        };
+        if playback.ready || now.film == Film::Unknown {
+            return;
+        }
+        playback.ready = true;
+        if now.film == Film::Nobody {
+            playback.habit = None;
+        }
+        let known = now.film.key().and_then(|film| self.choices.choice(film));
+        if let Some(delay) = known.map(|it| it.delay)
+            && !playback.delayed
+            && delay != 0.0
+        {
+            actions.push(Action::Delay(delay));
+        }
+        if playback.decided {
+            return;
+        }
+        // The film was opened with it, but for the last one. It is the viewer's own choice, so it
+        // is kept like one. A film that loads once more has a newer one.
+        match listing.chosen.as_ref().filter(|_| playback.own.is_none()) {
+            Some(Chosen::Off) => playback.asked = Some(Request::Track(None)),
+            Some(Chosen::Track(id)) => playback.asked = Some(Request::Track(Some(*id))),
+            Some(Chosen::File { path, .. }) => playback.asked = Some(Request::File(path.clone())),
+            Some(Chosen::Missing { index, language }) => {
+                playback.wish.missing = Some((*index, language.clone()));
+            }
+            None => self.remember(now),
+        }
+    }
+
+    /// What to begin with when nothing was chosen on the page.
+    fn remember(&mut self, now: &Playing) {
+        let Some(playback) = &mut self.playback else {
+            return;
+        };
+        let saved = || {
+            let choice = self.choices.choice(now.film.key()?)?;
+            choice.pick
+        };
+        let known = playback.own.clone().or_else(saved);
+        let preferred = now.preferred.as_deref().unwrap_or_default().split(',');
+        let languages = preferred.filter_map(|it| name_of(Some(it))).collect();
+        playback.wish = Wish {
+            languages,
+            ..Wish::default()
+        };
+        if let Some(pick) = known {
+            playback.habit = match &pick {
+                Pick::Off => Some(Habit::Off),
+                Pick::Sidecar { language, .. } => Habit::language(Some(language), false),
+                Pick::Embedded { language, .. } => Habit::language(language.as_deref(), true),
+            };
+            if now.film == Film::Nobody {
+                playback.habit = None;
+            }
+            playback.wish.pick = Some(pick);
+            return;
+        }
+        if now.carried {
+            playback.wish = Wish::default();
+            return;
+        }
+        match playback.habit.clone() {
+            Some(Habit::Off) => playback.wish.pick = Some(Pick::Off),
+            Some(Habit::Language { name, embedded }) => {
+                playback.wish.inherited = Some((name, embedded));
+            }
+            None => {}
+        }
+    }
+
+    fn restore(&mut self, now: &Playing, actions: &mut Vec<Action>) {
+        let Some(playback) = &mut self.playback else {
+            return;
+        };
+        if let Some((index, language)) = playback.wish.missing.clone() {
+            if let Some(file) = now.file_of(index) {
+                playback.asked = Some(Request::File(file.to_owned()));
+                playback.wish.select_file(file, now, actions);
+                return;
+            }
+            if now.loads && now.comes(index, &language) {
+                return;
+            }
+            self.remember(now);
+        }
+        let Some(playback) = &mut self.playback else {
+            return;
+        };
+        let ready = playback.ready;
+        let wish = &mut playback.wish;
+        match wish.pick.clone() {
+            Some(Pick::Off) => {
+                *wish = Wish::default();
+                actions.push(Action::Restore(None));
+                return;
+            }
+            Some(Pick::Embedded { id, language }) => {
+                let mut tracks = now.tracks.iter();
+                if tracks.any(|it| it.id == id && it.file.is_none() && it.language == language) {
+                    *wish = Wish::default();
+                    actions.push(Action::Restore(Some(id)));
+                    return;
+                }
+                wish.lost(language.as_deref(), true);
+            }
+            Some(Pick::Sidecar { index, language }) => {
+                if let Some(file) = now.file_of(index)
+                    && now
+                        .listing
+                        .as_ref()
+                        .and_then(|it| it.tracks.as_ref())
+                        .is_none_or(|it| {
+                            it.iter()
+                                .any(|it| it.index == index && it.language == language)
+                        })
+                {
+                    wish.select_file(file, now, actions);
+                    return;
+                }
+                if now.comes(index, &language) {
+                    return;
+                }
+                wish.lost(Some(&language), false);
+            }
+            None => {}
+        }
+        if ready {
+            wish.by_language(now, actions);
+        }
+    }
+
+    /// Keep what was asked for when the engine has it, once.
+    fn confirm(&mut self, now: &Playing) {
+        let Some(playback) = &mut self.playback else {
+            return;
+        };
+        if now.film == Film::Unknown {
+            return;
+        }
+        let film = now.film.key().filter(|_| !playback.cleared);
+        playback.asked_in_private |= film.is_none();
+        let taken = match &playback.asked {
+            Some(Request::Track(id)) => now.selected == *id,
+            Some(Request::File(path)) => now.selected_file() == Some(path),
+            Some(Request::Delay) | None => false,
+        };
+        if taken {
+            playback.asked = None;
+            playback.owed = false;
+            let pick = now.pick();
+            playback.own.clone_from(&pick);
+            playback.habit = match now.track(now.selected) {
+                None => Some(Habit::Off),
+                Some(track) => Habit::language(track.language.as_deref(), track.file.is_none()),
+            };
+            if playback.asked_in_private && !playback.cleared {
+                playback.habit = None;
+            }
+            if let (Some(film), Some(pick)) = (film, pick)
+                && !playback.asked_in_private
+            {
+                self.choices.keep_pick(film, pick);
+            }
+        }
+        if playback.owed
+            && playback.ready
+            && let Some(film) = film
+            && let Some(own) = playback.own.clone()
+            && now.pick().as_ref() == Some(&own)
+        {
+            playback.owed = false;
+            self.choices.keep_pick(film, own);
+        }
+        if let Some((delay, at)) = playback.asked_delay
+            && (now.delay - delay).abs() < 0.0005
+        {
+            playback.asked_delay = None;
+            // The time of a file added by hand is not that of the track which comes back instead.
+            // At the end of the film its track is not on any more.
+            if let Some(film) = film
+                && now.pick().is_some()
+                && !playback.delay_of_added
+            {
+                self.moved = Some(Moved {
+                    film: film.to_owned(),
+                    delay,
+                    at,
+                    looks: 0,
+                });
+            }
+        }
+        if now.film == Film::Nobody {
+            // It stays with this film, and goes neither to the next one nor into the file.
+            (playback.asked_delay, playback.habit) = (None, None);
+            playback.owed = false;
+        }
+    }
+}
+
+impl Playback {
+    fn is_of(&self, now: &Playing) -> bool {
+        self.location == now.location && self.opening == now.opening
+    }
+}
+
+impl Wish {
+    fn select(&mut self, id: i64, now: &Playing, actions: &mut Vec<Action>) {
+        *self = Self::default();
+        if now.selected != Some(id) {
+            actions.push(Action::Select(Some(id)));
+        }
+    }
+
+    /// The file is handed over before the engine has loaded it. Until then there is no track.
+    fn select_file(&mut self, file: &str, now: &Playing, actions: &mut Vec<Action>) {
+        let mut tracks = now.tracks.iter();
+        if let Some(track) = tracks.find(|track| track.file.as_deref() == Some(file)) {
+            self.select(track.id, now, actions);
+        }
+    }
+
+    /// What was remembered is not there any more: its language, and then those of Settings.
+    fn lost(&mut self, language: Option<&str>, embedded: bool) {
+        self.pick = None;
+        self.inherited = name_of(language).map(|name| (name, embedded));
+    }
+
+    fn by_language(&mut self, now: &Playing, actions: &mut Vec<Action>) {
+        // None when nothing is on, and Some(None) when its language is not known.
+        let own = now
+            .track(now.selected)
+            .map(|track| name_of(track.language.as_deref()));
+        if let Some((name, first)) = self.inherited.clone() {
+            if own.as_ref().is_some_and(|own| own.as_ref() == Some(&name)) {
+                *self = Self::default();
+                return;
+            }
+            let served = now.best(std::slice::from_ref(&name));
+            let embedded = now.tracks.iter().find(|track| {
+                track.file.is_none() && name_of(track.language.as_deref()).as_ref() == Some(&name)
+            });
+            if let Some(track) = embedded
+                && (first || served.is_none())
+            {
+                self.select(track.id, now, actions);
+                return;
+            }
+            if let Some(index) = served {
+                if let Some(file) = now.file_of(index) {
+                    self.select_file(file, now, actions);
+                }
+                return;
+            }
+            self.inherited = None; // this episode does not have it
+        }
+        if self.languages.is_empty() {
+            return;
+        }
+        // The film's own track gives way only when it is known to be in another language.
+        if own.is_some_and(|own| own.is_none_or(|own| self.languages.contains(&own))) {
+            self.languages.clear();
+            return;
+        }
+        if let Some(index) = now.best(&self.languages)
+            && let Some(file) = now.file_of(index)
+        {
+            self.select_file(file, now, actions);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "subtitle_memory_tests.rs"]
+mod tests;

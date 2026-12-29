@@ -294,7 +294,9 @@ impl Jellyfin {
         listed: Vec<(Value, Option<(Uuid, Uuid)>)>,
         next: Option<u32>,
     ) -> Result<RemotePage, Failure> {
-        let (rows, folders): (Vec<_>, Vec<_>) = listed.into_iter().unzip();
+        let open = listed.into_iter();
+        let open = open.filter(|(row, _)| !self.remote.catalogue.is_hidden(row));
+        let (rows, folders): (Vec<_>, Vec<_>) = open.unzip();
         let mut page = json!({"items":rows});
         self.viewing.redact(&mut page);
         let rows = page["items"].as_array().cloned().unwrap_or_default();

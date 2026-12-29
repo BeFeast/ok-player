@@ -476,6 +476,51 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         XCTAssertEqual(early, 0, "a film that opens is not asked")
     }
 
+    /// The private session begins before the player has told of the choice.
+    func testAChoiceRightBeforeAPrivateSessionIsKept() async throws {
+        try await signIn(try makeMedia(seconds: 120), seconds: 120)
+        app.followSubtitleCommands(of: client)
+        app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", position: 0, fromStart: true, wanted: { true },
+                                       failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
+        try await wait("both server tracks are in the menu") { subtitles.count == 3 }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let listing = await JellyfinSubtitleReply.read(try XCTUnwrap(client.store.snapshot.source?.location), -1)
+        let key = try XCTUnwrap(app.jellyfinLibrary.subtitleFilm(listing).key)
+        client.dispatch(.selectTrack(kind: .subtitle, id: subtitles[2].id))
+        client.dispatch(.setSubtitleDelay(seconds: -2))
+        client.dispatch(.history(action: .setPrivate(enabled: true)))
+        XCTAssertEqual(app.jellyfinSubtitleMemory.choice(for: key)?.pick, .sidecar(index: 1, language: "rus"))
+        XCTAssertEqual(app.jellyfinSubtitleMemory.choice(for: key)?.delay, -2)
+    }
+
+    /// Nothing is loaded by itself, and the film begins again at the same address.
+    func testAFileThatTheViewerTookComesBackWhenTheFilmRepeats() async throws {
+        try await signIn(try makeMedia(seconds: 120), seconds: 120)
+        client.dispatch(.subtitles(action: .updateSettings(autoLoadExternal: false)))
+        app.followSubtitleCommands(of: client)
+        // A row of a playlist keeps its address.
+        let item = try XCTUnwrap(UUID(uuidString: "c30fc5b6-3d8e-4a96-a5a9-30e70298a452"))
+        let film = SavedPlaylistSource.jellyfin(profile: try XCTUnwrap(app.jellyfinLibrary.playlistProfile), item: item,
+                                                edition: "911e248912bd4b6698692c0fc76d6bb8")
+        try await app.playSavedPlaylist(SavedPlaylist(id: UUID(), label: "Evening", content: .snapshot(entries: [.init(label: "Film", source: film)])))
+        try await wait("the film plays") { client.store.snapshot.status == .playing && client.store.snapshot.duration != nil }
+        let address = try XCTUnwrap(client.store.snapshot.source?.location)
+        // As Get Subtitles does.
+        let reply = await JellyfinSubtitleReply.read(address, 1)
+        let written = await JellyfinSubtitleFile.write(try XCTUnwrap(reply?.srt), for: .init(index: 1, language: "rus"))
+        let file = try XCTUnwrap(written)
+        app.jellyfinSubtitleFiles.keep(file, index: 1, at: address)
+        client.dispatch(.addSubtitle(path: file.url.path))
+        try await wait("it is on") { subtitles.count == 2 && subtitles[1].selected }
+        client.dispatch(.setPlaybackSettings(repeat: .one))
+        client.dispatch(.seek(seconds: 60, mode: .absolute, precision: .exact))
+        try await wait("it is in the middle") { (client.store.snapshot.timePos ?? 0) >= 60 }
+        client.dispatch(.seek(seconds: 119, mode: .absolute, precision: .exact))
+        try await wait("it begins again") { client.store.snapshot.status == .playing && (client.store.snapshot.timePos ?? 99) < 60 }
+        XCTAssertEqual(client.store.snapshot.source?.location, address)
+        try await wait("Russian is on again") { subtitles.count == 2 && subtitles[1].selected }
+    }
+
     func testASavedPlaylistAndTheLibraryShareTheChoiceOfAFilm() async throws {
         try await signIn(try makeMedia(seconds: 120), seconds: 120)
         app.tracks.dispatch = { [client] in client!.dispatch($0) }

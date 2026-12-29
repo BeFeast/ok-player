@@ -165,6 +165,11 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
 
     let identity = AppIdentity::linux();
     let state = Rc::new(RefCell::new(PlayerState::default()));
+    if let Some(folder) = crate::history::viewing_directory() {
+        let choices =
+            okp_core::jellyfin::SubtitleChoices::at(folder.join("jellyfin-subtitles.json"));
+        state.borrow_mut().server_film.memory = okp_core::jellyfin::SubtitleMemory::new(choices);
+    }
     {
         let mut state = state.borrow_mut();
         state.karaoke = karaoke::ShellKaraoke::from_settings(&state.settings);

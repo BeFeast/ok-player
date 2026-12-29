@@ -163,6 +163,8 @@ final class JellyfinSubtitleFiles {
         files[index] = file
     }
 
+    func forget(_ index: Int32) { files[index] = nil }
+
     func clearUnlessPlaying(_ source: String?) {
         guard location != source else { return }
         files.removeAll()

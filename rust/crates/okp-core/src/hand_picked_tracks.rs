@@ -215,6 +215,13 @@ impl HandPickedTracks {
         gets
     }
 
+    /// The viewer turned the subtitles off, and that holds for the open file: also when it had none
+    /// to turn off as it loaded. Those of a server come later.
+    #[must_use]
+    pub fn subtitles_stay_off(&self) -> bool {
+        self.picks.subtitle == Some(None)
+    }
+
     /// A shell gave the file the subtitle that it remembers for it, or turned it off.
     pub fn remembered(&mut self, id: Option<i64>, private: bool) {
         if self.first {
@@ -391,6 +398,11 @@ mod tests {
         assert_eq!(picked.loaded(&episode(2), None), all);
         picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(3), None), PickedTracks::default());
+        picked.picked(TrackSlot::Subtitle, None, true);
+        picked.opening(Opens::InQueue, true);
+        assert!(picked.subtitles_stay_off());
+        picked.opening(Opens::InQueue, false);
+        assert!(!picked.subtitles_stay_off());
         // An ordinary pick with a private one behind it does not go on either.
         let (mut picked, _) = all_picked(false);
         picked.picked(TrackSlot::Audio, None, true);
@@ -435,6 +447,7 @@ mod tests {
     #[test]
     fn subtitles_turned_off_stay_off_in_a_file_with_other_tracks() {
         let (mut picked, _) = all_picked(false);
+        assert!(!picked.subtitles_stay_off(), "a track is on");
         picked.picked(TrackSlot::Subtitle, None, false);
         let mut other = episode(2);
         other.remove(1);
@@ -457,6 +470,7 @@ mod tests {
             picked.loaded(&episode(4)[..2], None),
             PickedTracks::default()
         );
+        assert!(picked.subtitles_stay_off(), "some may still come");
         picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&other, KNOWN), PickedTracks::default());
     }
@@ -505,6 +519,7 @@ mod tests {
                 picked.loaded(&episode(2)[..3], None);
             }
             picked.subtitle_added(false);
+            assert!(!picked.subtitles_stay_off());
             picked.opening(Opens::InQueue, false);
             assert_eq!(picked.loaded(&episode(3), None).subtitle, None);
         }

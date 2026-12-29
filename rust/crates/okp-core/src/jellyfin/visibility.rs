@@ -1,10 +1,11 @@
 //! A visibility policy is scoped to a single authenticated catalogue. It is
 //! a convenience for browsing, never a substitute for Jellyfin parental controls.
+use super::hidden_folders::HiddenFolders;
 use super::{Failure, Server, end_turn, field, in_turn, turn_is_over, turn_left};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -31,7 +32,9 @@ pub(super) struct Visibility {
     absent: RwLock<HashSet<Uuid>>,
     confirmed: RwLock<Confirmed>,
     /// Whether browsing would get to what is in this place, when no whole library is hidden.
-    places: RwLock<HashMap<Place, bool>>,
+    places: RwLock<Places>,
+    /// The same for what a shelf lists, which is asked about once and without waiting.
+    folders: Arc<HiddenFolders>,
 }
 
 /// Where a search found something: in this folder, or somewhere above this title.
@@ -39,6 +42,13 @@ pub(super) struct Visibility {
 enum Place {
     Folder(Uuid),
     Title(Uuid),
+}
+
+/// Learned while this set of hidden folders applied. With another one the marks are others.
+#[derive(Default)]
+struct Places {
+    set: u64,
+    open: HashMap<Place, bool>,
 }
 
 impl Place {
@@ -72,7 +82,7 @@ fn explicit(value: &str) -> bool {
         .any(|label| text.eq_ignore_ascii_case(label))
 }
 
-fn labelled(row: &Value) -> bool {
+pub(super) fn labelled(row: &Value) -> bool {
     ["Tags", "Genres"].iter().any(|key| {
         row[*key]
             .as_array()
@@ -80,6 +90,13 @@ fn labelled(row: &Value) -> bool {
     }) || ["OfficialRating", "CustomRating"]
         .iter()
         .any(|key| row[*key].as_str().is_some_and(explicit))
+}
+
+/// Whether a folder of this name hides the titles in it from shelves and searches. Browsing also hides
+/// a folder that is named just X. That is a letter as well, and the films kept under it were always
+/// listed, so the name alone does not hide them.
+pub(super) fn names_hidden(folder: &str) -> bool {
+    explicit(folder) && !folder.trim().eq_ignore_ascii_case("x")
 }
 
 fn id(row: &Value) -> Result<Uuid, Failure> {
@@ -117,6 +134,7 @@ impl Visibility {
         let mut policy = Self {
             show_adult,
             filter_movie_posters: !show_adult,
+            folders: HiddenFolders::filtering(!show_adult),
             ..Self::default()
         };
         for raw in private_libraries {
@@ -191,6 +209,10 @@ impl Visibility {
             }));
         }
         Ok(policy)
+    }
+
+    pub(super) fn folders(&self) -> &Arc<HiddenFolders> {
+        &self.folders
     }
 
     pub(super) fn roots(&self) -> &[Value] {
@@ -333,14 +355,21 @@ impl Visibility {
         if self.restricted() || self.show_adult {
             return Ok(());
         }
+        let set = self.folders.set();
         let mut items = Vec::new();
         let mut places = HashMap::new();
         {
-            let known = self.places.read().map_err(|_| Failure::Unavailable)?;
+            let mut known = self.places.write().map_err(|_| Failure::Unavailable)?;
+            if known.set != set {
+                *known = Places {
+                    set,
+                    open: HashMap::new(),
+                };
+            }
             let mut unique = HashSet::new();
             for row in rows.iter().filter(|row| self.permits(row)) {
                 if let (Ok(item), Some(place)) = (id(row), Place::of(row))
-                    && !known.contains_key(&place)
+                    && !known.open.contains_key(&place)
                     && unique.insert(place)
                 {
                     items.push(item);
@@ -360,9 +389,10 @@ impl Visibility {
                 Err(error) => return Err(error),
             };
             if let Ok(mut known) = self.places.write()
-                && known.len() < MAX_ENTRIES
+                && known.set == set
+                && known.open.len() < MAX_ENTRIES
             {
-                known.insert(places[&item], open);
+                known.open.insert(places[&item], open);
             }
             Ok(())
         })
@@ -375,7 +405,7 @@ impl Visibility {
                 || self.show_adult
                 || Place::of(row).is_some_and(|place| {
                     let known = self.places.read();
-                    known.is_ok_and(|known| known.get(&place) == Some(&true))
+                    known.is_ok_and(|known| known.open.get(&place) == Some(&true))
                 }))
     }
 
@@ -542,7 +572,7 @@ impl Visibility {
             known.retain(|_, parent| *parent != Some(root));
         }
         if let Ok(mut known) = self.places.write() {
-            known.clear();
+            known.open.clear();
         }
     }
 

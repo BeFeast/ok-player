@@ -242,6 +242,7 @@ pub(crate) fn start_lane(
         return false;
     };
     crate::playlist_ops::choose(state); // a folder still read would land in what is set aside
+    crate::file_choices::settle_server_film(&mut state.borrow_mut());
     let change = state.borrow().lanes.plan_start(lane);
     let parks_unnamed = state.borrow().remote.parks_unnamed();
     let parked_opened_as = state.borrow().parked_opened_as.clone();
@@ -267,6 +268,9 @@ pub(crate) fn start_lane(
     let loaded = open_current(state, start, private);
     let mut state_mut = state.borrow_mut();
     if loaded {
+        if lane == MediaLane::Video {
+            state_mut.server_film.memory.breaks_off(); // a queue of its own
+        }
         if outgoing.is_none() {
             state_mut.parked_choices = parked_choices; // still the same one
         }
@@ -407,6 +411,7 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if state.borrow().lanes.parked().is_none() {
         return false;
     }
+    crate::file_choices::settle_server_film(&mut state.borrow_mut());
     // What a private session is the first to bring in front is of that session, also after it. The
     // rest of a queue that it has only passed is not.
     let row_is_new = std::mem::take(&mut state.borrow_mut().parked_row_is_new);

@@ -29,8 +29,8 @@ final class JellyfinSubtitlePreloaderTests: XCTestCase {
         XCTAssertEqual(failures, 1, "somebody may wait for that track")
         let paths = try [Int32(1), 3].map { try XCTUnwrap(files.file(for: $0, at: source)?.url.path) }
         XCTAssertEqual(commands, [
-            .subtitles(action: .preloadJellyfin(path: paths[0], language: "rus", sourceGeneration: 12)),
-            .subtitles(action: .preloadJellyfin(path: paths[1], language: "heb", sourceGeneration: 12))
+            .subtitles(action: .preloadJellyfin(path: paths[0], language: "rus", sourceGeneration: 12, location: source)),
+            .subtitles(action: .preloadJellyfin(path: paths[1], language: "heb", sourceGeneration: 12, location: source))
         ])
         let bytes = try SessionJSON.makeEncoder().encode(CommandEnvelope(command: commands[0]))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? NSDictionary)
@@ -43,6 +43,36 @@ final class JellyfinSubtitlePreloaderTests: XCTestCase {
         await loader.pending?.value
         XCTAssertEqual(requests, [-1, 1, 2, 3, -1, 1, 2, 3])
         XCTAssertEqual(commands.count, 4)
+    }
+
+    @MainActor
+    func testAFilmThatOpensAgainGetsBackOnlyTheFilesItHadWhenNothingIsLoadedByItself() async throws {
+        let files = JellyfinSubtitleFiles(), loader = JellyfinSubtitlePreloader()
+        let source = "okpjellyfin://third/movie.mkv"
+        var commands: [Command] = [], plays = true
+        func opens(_ generation: UInt64) {
+            loader.giveBack(at: source, generation: generation, files: files) { commands.append($0); return plays }
+        }
+        opens(5)
+        for (index, language) in [(Int32(4), "heb"), (7, "rus")] {
+            let track = JellyfinSubtitleTrack(index: index, language: language)
+            let file = await JellyfinSubtitleFile.write("1\n", for: track)
+            files.keep(try XCTUnwrap(file), index: index, at: source)
+        }
+        opens(5)
+        XCTAssertEqual(commands, [], "the player has them")
+        let path = try XCTUnwrap(files.file(for: 7, at: source)?.url.path)
+        try FileManager.default.removeItem(at: try XCTUnwrap(files.file(for: 4, at: source)?.url))
+        plays = false
+        opens(6)
+        plays = true
+        for _ in 0..<3 { opens(6) }
+        let back = Command.subtitles(action: .preloadJellyfin(path: path, language: "rus", sourceGeneration: 6, kept: true, location: source))
+        XCTAssertEqual(commands, [back, back], "again after a refusal, and no more once it is taken")
+        XCTAssertNil(files.file(for: 4, at: source), "nobody waits for a file that is gone")
+        files.clearUnlessPlaying("another")
+        opens(7)
+        XCTAssertEqual(commands.count, 2)
     }
 
     @MainActor

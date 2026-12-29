@@ -400,6 +400,8 @@ fn check_jellyfin_subtitle_selection(session: &Session, root: &Path) {
                     path: path.clone(),
                     language: language.to_owned(),
                     source_generation,
+                    kept: false,
+                    location: None,
                 },
             }),
             DispatchResult::Applied {}
@@ -417,7 +419,9 @@ fn check_jellyfin_subtitle_selection(session: &Session, root: &Path) {
     assert!(rows()[0].selected, "Off must remain selected");
     assert!(rows()[1].label.contains("Jellyfin"));
     assert!(matches!(
-        session.dispatch(&Command::AddSubtitle { path: first }),
+        session.dispatch(&Command::AddSubtitle {
+            path: first.clone()
+        }),
         DispatchResult::Accepted { .. }
     ));
     assert!(wait_for(|| rows()[1].selected));
@@ -426,6 +430,34 @@ fn check_jellyfin_subtitle_selection(session: &Session, root: &Path) {
         2,
         "explicit selection reuses the preloaded file"
     );
+    // The engine itself tells of a choice at once. A busy machine can keep it from answering.
+    let now = || {
+        let mut answer = None;
+        assert!(wait_for(|| {
+            let QueryResult::SubtitleNow { answer: it } = session.query(&Query::SubtitleNow {})
+            else {
+                panic!("no answer of its kind");
+            };
+            answer = it;
+            answer.is_some()
+        }));
+        let answer = answer.unwrap();
+        assert_eq!(answer.source_generation, source_generation);
+        (answer.track_id, answer.path)
+    };
+    let id = rows()[1].id;
+    for choice in [None, id] {
+        let command = Command::SelectTrack {
+            kind: okp_session::protocol::TrackKind::Subtitle,
+            id: choice,
+        };
+        assert!(matches!(
+            session.dispatch(&command),
+            DispatchResult::Accepted { .. }
+        ));
+        assert_eq!(now(), (choice, choice.map(|_| first.clone())));
+    }
+    assert!(wait_for(|| rows()[1].selected));
     preload("heb");
     assert!(wait_for(|| rows().len() == 3));
     assert!(

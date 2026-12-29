@@ -909,6 +909,65 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertNotNil(memory.choice(for: "\(JellyfinSubtitleMemory.limit)"))
     }
 
+    func testAChoiceRightBeforeTheFilmGoesIsKeptAndThePlayerIsAskedOnlyThen() {
+        var asked = 0
+        /// `command` comes before the snapshot has seen what the player did.
+        func leave(_ command: Command, _ change: (inout JellyfinSubtitleMemory.Playing) -> Void = { _ in }) {
+            memory.settle(before: command) {
+                asked += 1
+                var now = self.now
+                change(&now)
+                return now
+            }
+        }
+        answersAtOnce = false
+        open(embedded: ["eng", "rus"])
+        leave(.close)
+        XCTAssertEqual(asked, 0, "nothing was chosen")
+        choose(2)
+        ask(.setSubtitleDelay(seconds: -2))
+        for command: Command in [.togglePause, .setSubtitleDelay(seconds: 1), .selectTrack(kind: .subtitle, id: 1),
+                                 .playlist(action: .setShuffle(enabled: true)), .history(action: .setPrivate(enabled: false))] {
+            leave(command)
+        }
+        XCTAssertEqual(asked, 0, "the film stays")
+        leave(.playlist(action: .next)) { $0.opening += 1; $0.selected = 2; $0.snapshot.subtitleDelay = -2 }
+        XCTAssertNil(memory.choice(for: "film"), "another film is there already")
+        leave(.history(action: .setPrivate(enabled: true))) { $0.selected = 2; $0.snapshot.subtitleDelay = -2 }
+        XCTAssertEqual(memory.choice(for: "film")?.pick, .embedded(id: 2, language: "rus"))
+        XCTAssertEqual(memory.choice(for: "film")?.delay, -2)
+        XCTAssertEqual(asked, 2)
+        leave(.close)
+        XCTAssertEqual(asked, 2, "all is kept")
+        let source = MediaSource(kind: .local, location: "/a.mkv")
+        for command: Command in [.close, .closeForQuit(), .invokeCommand(id: "close-media"), .open(source: source), .restoreQueue,
+                                 .playlist(action: .previous), .playlist(action: .jump(index: 1)), .playlist(action: .openTitle(source: source))] {
+            XCTAssertTrue(command.leavesFilm, "\(command)")
+        }
+    }
+
+    func testOffCarriedAlongTheQueueGivesWayToTheFilmsOwnChoiceThatArrivesLater() {
+        open()
+        arrive(hebrew)
+        choose(1)
+        (carried, preferred) = (true, "ru,rus")
+        open()
+        arrive(russian)
+        XCTAssertNil(selected, "Hebrew is still to come")
+        arrive(hebrew)
+        XCTAssertEqual(selected, 2)
+    }
+
+    func testTheAnswerOfThePlayerIsUnderstood() throws {
+        func answer(_ text: String) throws -> QueryResult {
+            try SessionJSON.makeDecoder().decode(QueryReply.self, from: Data(text.utf8)).result
+        }
+        let now = #"{"source_generation":4,"track_id":2,"path":"/a.srt","delay":-0.5}"#
+        XCTAssertEqual(try answer(#"{"schema_version":1,"result":{"subtitle_now":{"answer":\#(now)}}}"#),
+                       .subtitleNow(answer: SubtitleNow(sourceGeneration: 4, trackId: 2, path: "/a.srt", delay: -0.5)))
+        XCTAssertEqual(try answer(#"{"schema_version":1,"result":{"subtitle_now":{"answer":null}}}"#), .subtitleNow(answer: nil))
+    }
+
     func testEveryCommandForSubtitlesOrTheirDelayIsKnown() {
         let context = SubtitleCueContext(sourceGeneration: 1, trackId: 1)
         XCTAssertEqual(Command.selectTrack(kind: .subtitle, id: nil).subtitleRequest, .track(nil))

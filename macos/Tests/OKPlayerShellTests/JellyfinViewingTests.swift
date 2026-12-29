@@ -42,6 +42,205 @@ final class JellyfinViewingTests: XCTestCase {
         return library
     }
 
+    /// A core that knows the hidden folders when the test says so (#1741).
+    private final class FolderCore {
+        var asked: [String] = []
+        var opened: [String] = []
+        /// What the server lists, and what of it is hidden by the set of this number.
+        var titles = ["open", "hidden"]
+        var hides: Set<String> = []
+        var set = 0
+        var progress = "loading"
+        var filledFor = 0
+        var recentFails = false
+        var recentExpired = false
+        /// The answer about the folders is on its way until this is called.
+        var holdsFolders = false
+        var held: (() -> Void)?
+
+        func know(_ hidden: Set<String>) {
+            hides = hidden
+            set += 1
+            progress = "ready"
+        }
+
+        private func reply(_ ids: [String], _ more: String = "") -> JellyfinReply {
+            let rows = ids.filter { !hides.contains($0) }.map { id in
+                #"{"id":"\#(id)","title":"\#(id)","kind":"Movie","duration":7200,"position":0,"progress":0,"artwork":false}"#
+            }.joined(separator: ",")
+            let text = #"{"items":[\#(rows)],"home":{"continuing":[],"recent":[\#(rows)]}\#(more)}"#
+            return try! JSONDecoder().decode(JellyfinReply.self, from: Data(text.utf8))
+        }
+
+        func answer(_ request: [String: Any], _ done: @escaping (JellyfinReply) -> Void) {
+            let action = request["action"] as? String ?? ""
+            asked.append(action)
+            switch action {
+            case "login": done(JellyfinReply(user: "Viewer"))
+            case "visibility":
+                let keeps = (request["viewing"] as? [String: Any]) != nil
+                done(JellyfinReply(viewing: keeps, writable: keeps, sync: false))
+            case "resume": done(JellyfinReply(items: []))
+            case "recent":
+                if recentExpired { done(JellyfinReply(error: "Sign in again.", expired: true)); return }
+                if recentFails { done(JellyfinReply(error: "The server is not there.")); return }
+                filledFor = set
+                done(reply(set > 0 ? titles + ["older"] : titles))
+            case "movies": done(reply(titles, #","page":{"offset":0,"first":1,"last":2,"total":2}"#))
+            case "discover", "history", "search": done(reply(titles))
+            case "opened": opened.append(request["id"] as? String ?? ""); done(JellyfinReply())
+            case "folders":
+                let gaps = set > 0 && filledFor != set
+                let known = reply(titles, #","folders":"\#(progress)","hiddenSet":\#(set)"# + (gaps ? #","refill":true"# : ""))
+                if holdsFolders { held = { done(known) } } else { done(known) }
+            case "backdrop": done(JellyfinReply())
+            case "enqueue": done(JellyfinReply(queued: []))
+            default: XCTFail("Unexpected request: \(action)")
+            }
+        }
+
+        func count(_ action: String) -> Int { asked.filter { $0 == action }.count }
+    }
+
+    private func library(_ core: FolderCore, history: Bool = false) -> JellyfinLibrary {
+        let library = JellyfinLibrary { core.answer($0, $1) }
+        library.asksForFolders = true
+        if history { library.configureHistory(directory: profile) }
+        library.connect(password: "fixture")
+        return library
+    }
+
+    /// The library asks again after a quarter of a second for as long as the core does not know.
+    private func wait(until what: String, _ done: @escaping () -> Bool) {
+        let happened = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in done() }, object: nil)
+        happened.expectationDescription = what
+        wait(for: [happened], timeout: 30)
+    }
+
+    func testHomeLosesTheTitlesOfHiddenFoldersOnceTheCoreKnowsThemAndIsFilledUpOnce() {
+        let core = FolderCore()
+        let library = library(core)
+        XCTAssertEqual(library.recent.map(\.id), ["open", "hidden"], "no shelf waits")
+        XCTAssertEqual(core.asked.filter { $0 != "backdrop" }, ["login", "visibility", "folders", "resume", "recent"])
+        core.know(["hidden"])
+        wait(until: "the folders are known") { library.recent.map(\.id) == ["open", "older"] }
+        XCTAssertEqual(core.count("recent"), 2, "filled up once")
+        library.revisitHome()
+        XCTAssertEqual(core.count("recent"), 3, "without a history Home reads its shelves again")
+        XCTAssertEqual(library.recent.map(\.id), ["open", "older"])
+    }
+
+    func testAFolderThatIsNotHiddenAnyMoreGivesItsTitlesBack() {
+        let core = FolderCore()
+        let library = library(core, history: true)
+        core.know(["hidden"])
+        wait(until: "it is hidden") { !library.recent.map(\.id).contains("hidden") }
+        core.know([])
+        core.filledFor = core.set
+        library.revisitHome()
+        XCTAssertEqual(library.recent.map(\.id), ["open", "hidden"])
+        XCTAssertEqual(library.viewingHistory.map(\.id), ["open", "hidden"])
+    }
+
+    /// Welcome, the History page and its search show `viewingHistory`.
+    func testTheHistoryLosesTheTitlesOfHiddenFoldersToo() {
+        let core = FolderCore()
+        let library = library(core, history: true)
+        var shown = 0
+        library.viewingChanged = { shown += 1 }
+        XCTAssertEqual(library.viewingHistory.map(\.id), ["open", "hidden"])
+        core.know(["hidden"])
+        wait(until: "the folders are known") { library.viewingHistory.map(\.id) == ["open"] }
+        XCTAssertEqual(shown, 1)
+    }
+
+    func testMoviesOnScreenLoseTheTitlesOfHiddenFoldersAlsoWhenHomeWasNeverRead() {
+        for shelf in [JellyfinLibrary.Shelf.movies, .tonight] {
+            let core = FolderCore()
+            core.recentFails = true
+            let library = library(core)
+            library.show(shelf)
+            XCTAssertEqual(library.items.map(\.id), ["open", "hidden"])
+            core.know(["hidden"])
+            wait(until: "the folders are known in \(shelf)") { library.items.map(\.id) == ["open"] }
+        }
+    }
+
+    func testAnotherPolicyInMoviesAsksForItsFolders() {
+        let core = FolderCore()
+        let library = library(core)
+        library.show(.movies)
+        core.progress = "ready"
+        wait(until: "there is nothing to wait for") { core.count("folders") > 1 }
+        let before = core.count("folders")
+        library.refresh()
+        XCTAssertEqual(core.count("visibility"), 2)
+        XCTAssertEqual(core.count("folders"), before + 1)
+    }
+
+    func testSearchResultsOnScreenLoseTheTitlesOfHiddenFolders() {
+        let core = FolderCore()
+        let library = library(core)
+        library.query = "e"
+        library.search()
+        XCTAssertEqual(library.items.map(\.id), ["open", "hidden"])
+        core.know(["hidden"])
+        wait(until: "the folders are known") { library.items.map(\.id) == ["open"] }
+        XCTAssertEqual(library.query, "e")
+    }
+
+    /// Home is shown again while the answer is on its way. It says only once that there are gaps.
+    func testRecentlyAddedIsFilledUpThoughHomeIsVisitedAgainMeanwhile() {
+        let core = FolderCore()
+        let library = library(core, history: true)
+        core.know(["hidden"])
+        core.holdsFolders = true
+        wait(until: "the core is asked") { core.held != nil }
+        let answer = core.held
+        core.held = nil
+        library.revisitHome()
+        core.holdsFolders = false
+        answer?()
+        XCTAssertEqual(library.recent.map(\.id), ["open", "older"])
+        XCTAssertEqual(core.count("recent"), 2)
+        library.revisitHome()
+        XCTAssertEqual(core.count("recent"), 2, "filled up once")
+    }
+
+    func testAnExpiredSignInWhileRecentlyAddedIsFilledUpEndsTheSession() {
+        let core = FolderCore()
+        let library = library(core)
+        core.recentExpired = true
+        core.know(["hidden"])
+        wait(until: "it is signed out") { library.user == nil }
+        XCTAssertEqual(library.problem, "Sign in again.")
+    }
+
+    func testAPageThatIsOpenStillQueuesItsTitleWhenAFolderHidesIt() throws {
+        let core = FolderCore()
+        let library = library(core)
+        let title = try XCTUnwrap(library.recent.last)
+        library.selection = title
+        core.know(["hidden"])
+        wait(until: "it is hidden") { !library.recent.contains(title) }
+        XCTAssertEqual(library.selection, title)
+        library.queueNext(title)
+        XCTAssertEqual(core.count("enqueue"), 1)
+        library.selection = nil
+        library.queueNext(title)
+        XCTAssertEqual(core.count("enqueue"), 1, "not from a menu of a card that is gone")
+    }
+
+    /// A folder can hide the title while its page is open.
+    func testTheCoreIsToldWhichPageIsOpen() throws {
+        let core = FolderCore()
+        let library = library(core)
+        library.selection = try XCTUnwrap(library.recent.last)
+        XCTAssertEqual(core.opened, ["hidden"])
+        library.selection = nil
+        XCTAssertEqual(core.opened, ["hidden"])
+    }
+
     func testHomeMovesToTheLatestSavedTitleAndUpdatesAgainWhenReturningWithSyncOff() throws {
         let old = #"{"id":"old","title":"Earlier","kind":"Movie","duration":7200,"position":900,"progress":0.125,"artwork":false}"#
         let new = #"{"id":"new","title":"Later","kind":"Movie","duration":3600,"position":720,"progress":0.2,"artwork":false,"backdrop":true}"#
@@ -855,6 +1054,58 @@ extension JellyfinViewingTests {
 }
 
 extension JellyfinViewingTests {
+    func testTheOfferedEpisodeWithSeveralVersionsIsStillTheNextOneUnlessTheViewerLeavesItsPage() throws {
+        let titles = (4...6).map { n in
+            JellyfinTitle(id: String(n), title: "Episode \(n)", kind: "Episode", series: "Train", overview: nil, year: nil,
+                          season: 1, episode: n, duration: 1500, position: 0, progress: 0, artwork: false, nextEpisode: n == 5)
+        }
+        func opened(_ meanwhile: (JellyfinLibrary) -> Void) throws -> (followed: [MediaSource], opened: MediaSource?) {
+            let library = session { request, reply in
+                switch request["action"] as? String {
+                case "history": reply(JellyfinReply(items: titles))
+                case "following": reply(JellyfinReply(items: [titles[1]]))
+                case "play" where request["id"] as? String == "5" && request["version"] == nil:
+                    reply(JellyfinReply(versions: ["A", "B"].map { JellyfinVersion(id: $0, label: $0) }))
+                case "play": reply(JellyfinReply(stream: "okpjellyfin://" + (request["id"] as? String ?? "") + "/movie.mp4", canResume: false))
+                default: break
+                }
+            }
+            var followed: [MediaSource] = [], last: MediaSource?
+            library.nextEpisodeOpens = { followed.append($0) }
+            library.resumeViewing(titles[0]) { source, _ in last = source }
+            library.offerNextEpisode(for: SessionSnapshot(status: .ended, source: last, endReason: .eof))
+            library.playNextEpisode { _, _ in XCTFail("A version needs to be chosen") }
+            XCTAssertEqual(followed, [])
+            meanwhile(library)
+            if library.selection != titles[1] || library.versions.isEmpty {
+                library.selection = titles[1]
+                library.play(titles[1]) { _, _ in }
+            }
+            library.play(titles[1], version: try XCTUnwrap(library.versions.last)) { source, _ in last = source }
+            // The same page again is no next episode any more.
+            library.play(titles[1], version: try XCTUnwrap(library.versions.last)) { _, _ in }
+            return (followed, last)
+        }
+        let next = try opened { _ in }
+        XCTAssertEqual(next.followed.map(\.location), ["okpjellyfin://5/movie.mp4"])
+        XCTAssertEqual(next.followed.first, next.opened)
+        let left = try opened { $0.selection = nil }
+        XCTAssertEqual(left.followed, [], "the viewer left the page")
+        let another = try opened { library in
+            library.selection = titles[2]
+            library.play(titles[2]) { _, _ in }
+        }
+        XCTAssertEqual(another.followed, [], "the viewer opened another episode")
+        for other in [MediaSource(kind: .url, location: "okpjellyfin://playlist/movie.mp4"), MediaSource(kind: .local, location: "/clip.mkv")] {
+            let elsewhere = try opened { library in
+                library.observePlayback(SessionSnapshot(status: .opening, source: other), privateSession: false)
+            }
+            XCTAssertEqual(elsewhere.followed, [], "\(other.location) came from elsewhere")
+        }
+        let closed = try opened { $0.observePlayback(SessionSnapshot(), privateSession: false) }
+        XCTAssertEqual(closed.followed.count, 1, "the film before only closed")
+    }
+
     func testLocalRelaunchCannotLosePendingOrConfirmedServerQueueEdits() throws {
         let title = movie()
         var enqueue: ((JellyfinReply) -> Void)?

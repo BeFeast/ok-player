@@ -141,7 +141,11 @@ class Series(History):
         if 'Token="fixture"' not in self.headers.get("Authorization", ""):
             self.send_error(401)
             return
-        if path == "/UserViews":
+        if hover.asks_for_folders(uri):
+            self.reply_folders(uri, hover.folder_row(hover.STORAGE, "series", hover.DISKS),
+                               hover.folder_row(SHOW, SHOW_TITLE, hover.STORAGE, "Series"),
+                               hover.folder_row(SEASON, "Season 1", SHOW, "Season"))
+        elif path == "/UserViews":
             self.reply({"Items": [{"Name": "Series", "Id": hover.FOLDER, "Type": "CollectionFolder",
                                    "CollectionType": "tvshows"}]})
         elif path == "/UserItems/Resume":
@@ -218,6 +222,9 @@ class Libraries(History):
     # A CollectionFolder lists the children of a physical storage folder.
     # Only the translated user-facing parent appears in the ancestry chain.
     studio = library_node(5, "Studio", "Folder", 40)
+    # The list of all folders has the storage folders too. Their parent is not in it, so a name like
+    # "Adult" hides nothing there.
+    storage = [library_node(40, "Vinyl", "Folder", 90), library_node(41, "Adult", "Folder", 90)]
     album = library_node(6, "Night Shift", "MusicAlbum", 5, Artists=["Midnight Quartet"])
     stage = library_node(7, "On Stage", "MusicAlbum", 2, AlbumArtists=[{"Name": "The Signals"}],
                          ProductionYear=1992, RunTimeTicks=2_900_000_000)
@@ -304,6 +311,11 @@ class Libraries(History):
                 roots = [self.vinyl, second, self.records, self.cinema, self.hidden]
             self.record("renamed" if renamed else "views")
             self.reply({"Items": roots, "TotalRecordCount": len(roots)})
+            return
+        if hover.asks_for_folders(uri):
+            rows = [*self.storage, self.studio] if viewer else []
+            self.record("folders")
+            self.reply_folders(uri, *rows)
             return
         movie = self.pages[self.cinema["Id"]][1][0]
         if viewer and uri.path == f"/Items/{movie['Id']}" and not args:
@@ -396,10 +408,15 @@ class Libraries(History):
     def ordered(events):
         # Revalidating UserViews and reopening the private root are allowed.
         # Back navigation must not reread every page or silently scan siblings.
+        # Each policy reads its libraries and then, on its own time, the list of all folders once.
+        for account in ("Viewer", "Guest"):
+            policies = events.count(f"{account}/views") + events.count(f"{account}/renamed")
+            if not 1 <= events.count(f"{account}/folders") <= policies:
+                return False
         navigation = []
         for event in events:
             action = event.split("/", 1)[1]
-            if action in ("resume", "DatePlayed", "DateCreated"):
+            if action in ("resume", "DatePlayed", "DateCreated", "folders"):
                 continue
             if action in ("views", "renamed", "private-Vinyl") and event in navigation:
                 continue
