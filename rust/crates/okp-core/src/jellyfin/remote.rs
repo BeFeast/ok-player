@@ -33,8 +33,16 @@ pub(super) struct Remote {
     pub(super) refused: bool,
     /// It is this device that lists, not a phone somewhere else: the places kept here are its own.
     pub(super) own: bool,
-    /// Ends with the content policy, because a new one puts another [`Remote`] in this place.
-    policy: Arc<()>,
+    /// Lives as long as nothing is hidden or refused that an answer may have named. A new content
+    /// policy puts another [`Remote`] in this place.
+    answers: Arc<()>,
+}
+
+impl Remote {
+    /// What was answered before may name something that is closed now.
+    pub(super) fn withdraw_answers(&mut self) {
+        self.answers = Arc::default();
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,13 +60,13 @@ pub(crate) enum RemoteFailure {
 pub(crate) struct RemoteShows {
     pub(crate) found: Vec<(Uuid, Value)>,
     pub(crate) missing: Option<&'static str>,
-    policy: Weak<()>,
+    answers: Weak<()>,
 }
 
 impl RemoteShows {
-    /// Whether the content policy they were found under is still in force. Never waits.
+    /// Whether nothing was hidden or refused since they were found. Never waits.
     pub(crate) fn may_be_shown(&self) -> bool {
-        self.policy.strong_count() > 0
+        self.answers.strong_count() > 0
     }
 }
 
@@ -171,7 +179,7 @@ impl Jellyfin {
         &mut self,
         query: &str,
     ) -> Result<RemoteShows, RemoteFailure> {
-        self.remote(|me, server, policy| {
+        let (found, missing) = self.remote(|me, server, policy| {
             let mut found = Vec::new();
             let mut missing = None;
             for root in library_ids(policy, "tvshows") {
@@ -187,11 +195,14 @@ impl Jellyfin {
                     .map(|(root, show)| (show.clone(), Some((*root, *root))))
                     .collect(),
             )?;
-            Ok(RemoteShows {
-                found,
-                missing,
-                policy: Arc::downgrade(&me.remote.policy),
-            })
+            Ok((found, missing))
+        })?;
+        // Only now: a refusal of this question has had its say in `missing`.
+        let answers = Arc::downgrade(&self.remote.answers);
+        Ok(RemoteShows {
+            found,
+            missing,
+            answers,
         })
     }
 

@@ -16,6 +16,8 @@ struct Server {
     titles: Arc<Mutex<Vec<Value>>>,
     /// The files of every title.
     files: Arc<Mutex<Vec<Value>>>,
+    /// The libraries it lists to nobody.
+    refused: Arc<Mutex<Vec<String>>>,
 }
 
 fn begun(mut title: Value, seconds: u64, date: &str) -> Value {
@@ -44,11 +46,13 @@ impl Server {
             libraries: Arc::new(Mutex::new(libraries)),
             titles: Arc::new(Mutex::new(titles)),
             files: Arc::new(Mutex::new(vec![file("file")])),
+            refused: Arc::default(),
         };
         let asked = Arc::clone(&server.asked);
         let libraries = Arc::clone(&server.libraries);
         let titles = Arc::clone(&server.titles);
         let files = Arc::clone(&server.files);
+        let refused = Arc::clone(&server.refused);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -74,10 +78,14 @@ impl Server {
                 } else {
                     Self::reply(&line, &libraries.lock().unwrap(), &titles.lock().unwrap())
                 };
-                let body = reply.to_string();
+                let refused = refused.lock().unwrap();
+                let (status, body) = match refused.iter().any(|id| line.contains(id.as_str())) {
+                    true => ("401 Unauthorized", not_permitted()),
+                    false => ("200 OK", reply.to_string()),
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
                      Connection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -218,6 +226,11 @@ impl Phone {
         let plays = sample(false);
         if stopped { sample(true) } else { plays }
     }
+}
+
+/// How Jellyfin refuses a folder to an account that is signed in.
+fn not_permitted() -> String {
+    String::from_utf8(crate::jellyfin::tests::NOT_PERMITTED.to_vec()).unwrap()
 }
 
 fn films() -> Vec<Value> {
@@ -547,10 +560,10 @@ fn the_last_word_of_a_closed_player_does_not_move_the_place() {
     assert_eq!(phone.plays(FILM)["start"], 3000.0);
 }
 
-/// This device, whose viewer hides the shows between two questions of a search.
+/// This device, where something happens between two questions of a search.
 struct Meanwhile {
     client: Arc<Mutex<Jellyfin>>,
-    hides: Value,
+    happens: Box<dyn Fn(&mut Jellyfin) + Send + Sync>,
     /// Before which questions, counted from one.
     before: Vec<u64>,
     questions: AtomicU64,
@@ -576,7 +589,7 @@ impl RemoteHost for Meanwhile {
     fn jellyfin(&self) -> Option<Arc<Mutex<Jellyfin>>> {
         let question = self.questions.fetch_add(1, Ordering::Relaxed) + 1;
         if self.before.contains(&question) {
-            window(&mut self.client.lock().unwrap(), self.hides.clone());
+            (self.happens)(&mut self.client.lock().unwrap());
         }
         Some(Arc::clone(&self.client))
     }
@@ -597,11 +610,11 @@ fn a_show_of_a_library_that_was_just_hidden_is_not_found() {
     let film = row(1, FILM, "Low Tide", "Movie");
     let show = row(3, 30, "Tide Pools", "Series");
     let server = Server::start(films(), vec![film, show]);
-    let search = |before: &[u64]| {
+    let search = |before: &[u64], happens: Box<dyn Fn(&mut Jellyfin) + Send + Sync>| {
         let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
         let host = Meanwhile {
             client: Arc::clone(&phone.client),
-            hides: Phone::policy(folder.path(), &[1], false),
+            happens,
             before: before.to_vec(),
             questions: AtomicU64::new(0),
         };
@@ -610,11 +623,28 @@ fn a_show_of_a_library_that_was_just_hidden_is_not_found() {
             .search(&host, "jellyfin", "tide", None)
             .unwrap_or_else(|error| error.document())
     };
-    assert!(titles(&search(&[])).contains(&"Tide Pools"));
+    let policy = Phone::policy(folder.path(), &[1], false);
+    let hides = || {
+        let policy = policy.clone();
+        Box::new(move |client: &mut Jellyfin| drop(window(client, policy.clone())))
+    };
+    assert!(titles(&search(&[], hides())).contains(&"Tide Pools"));
     // One search asks for the shows and then for the films.
-    assert_eq!(titles(&search(&[2])), ["Low Tide"]);
-    let changing = search(&[2, 4]);
+    assert_eq!(titles(&search(&[2], hides())), ["Low Tide"]);
+    let changing = search(&[2, 4], hides());
     assert_eq!(changing["error"]["code"], "unavailable", "{changing}");
+
+    // The server refuses the shows to the window meanwhile, and to the search from then on.
+    let refused = Arc::clone(&server.refused);
+    let refuses = move |client: &mut Jellyfin| {
+        *refused.lock().unwrap() = vec![format!("parentId={}", hex(3))];
+        let shows = json!({"action":"children","root":hex(3),"parent":hex(3),"offset":0,
+            "music":false});
+        let reply = window(client, shows);
+        assert_eq!(reply["accessDenied"], true, "{reply}");
+    };
+    assert_eq!(titles(&search(&[2], Box::new(refuses))), ["Low Tide"]);
+    assert_eq!(titles(&search(&[], hides())), ["Low Tide"]);
 }
 
 /// The player is closed because the libraries change, or while they do.
@@ -703,6 +733,24 @@ fn a_file_keeps_its_place_when_another_one_comes_or_goes() {
         let start = if only { 4200.0 } else { 2400.0 };
         assert_eq!(phone.plays(FILM)["start"], start);
     }
+}
+
+#[test]
+fn a_file_that_comes_back_still_has_its_place() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    let there = |files: Vec<Value>| *server.files.lock().unwrap() = files;
+    there(vec![file("theatrical"), file("extended")]);
+    let film = phone.plays(FILM);
+    phone.watches(&film["place"], 1800.0, true, false);
+    there(vec![file("extended")]);
+    let film = phone.plays(FILM);
+    assert_eq!(film["start"], 0.0);
+    phone.watches(&film["place"], 600.0, true, false);
+    there(vec![file("theatrical")]);
+    assert_eq!(phone.plays(FILM)["start"], 1800.0);
 }
 
 /// The server still has the place of long ago, because nobody told it of the end.

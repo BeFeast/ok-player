@@ -79,6 +79,21 @@ impl Viewing {
         })
     }
 
+    /// The editions of `item` with a place to go on from, the last one first. None when it was
+    /// seen to the end last.
+    pub(in crate::jellyfin) fn kept_editions(&self, item: Uuid) -> Vec<String> {
+        self.places.with(|kept| {
+            let Some(profile) = &kept.profile else {
+                return Vec::new();
+            };
+            if profile.latest(item).is_some_and(|mark| mark.finished) {
+                return Vec::new();
+            }
+            let begun = profile.of(item).filter(|mark| !mark.finished);
+            begun.map(|mark| mark.revision.clone()).collect()
+        })
+    }
+
     /// `stream` plays, but the server could not say anything about it.
     pub(in crate::jellyfin) fn plays_unseen(&mut self, stream: &str, arrival: Arrival) {
         self.places.with(|kept| kept.plays_unseen(stream, arrival));

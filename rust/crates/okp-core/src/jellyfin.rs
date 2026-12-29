@@ -816,8 +816,9 @@ impl Jellyfin {
                         let info = server.playback_info(item)?;
                         // A TV names no directory for places, and a private session has none.
                         let keeps = self.viewing.settled();
-                        let edition = keeps.then(|| self.viewing.kept_edition(item)).flatten();
-                        let (source, multiple, edition) = server::tv_source(&info, edition)?;
+                        let editions = keeps.then(|| self.viewing.kept_editions(item));
+                        let (source, multiple, edition) =
+                            server::tv_source(&info, editions.unwrap_or_default())?;
                         let mut start = start;
                         let mut place = None;
                         if keeps {
@@ -1569,6 +1570,7 @@ impl Jellyfin {
         self.music.close(&self.libraries.gone(&closed));
         self.queue.revoke_folders(&closed, &titles, &self.catalogue);
         self.remote.refused = true;
+        self.remote.withdraw_answers();
         closed
     }
 

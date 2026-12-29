@@ -175,31 +175,32 @@ pub(super) struct Server {
 }
 
 /// The file of a title that the server can turn into a stream, and whether the title has others.
-/// `edition` is the one a place was kept in: that place is worth nothing in another file. It is
-/// given back when it is the file that was found.
+/// `editions` are those with a place, the best one first: a place is worth nothing in another file.
+/// The one that was found is given back.
 pub(super) fn tv_source(
     info: &Value,
-    edition: Option<String>,
+    editions: Vec<String>,
 ) -> Result<(&Value, bool, Option<String>), Failure> {
     let sources = info["MediaSources"]
         .as_array()
         .ok_or(Failure::InvalidReply)?;
     let multiple = sources.len() > 1;
-    let mut playable = sources
+    let playable: Vec<_> = sources
         .iter()
         .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
         .filter(|s| super::direct::file_source_id(s).is_some())
-        .peekable();
-    let first = playable.peek().copied().ok_or(Failure::NoDirectPlay)?;
+        .collect();
+    let first = *playable.first().ok_or(Failure::NoDirectPlay)?;
     // An edition also says whether the file was the only one. It is the same file when another one
     // has come or gone since.
-    let kept = edition.and_then(|edition| {
+    let kept = editions.into_iter().find_map(|edition| {
         let is_it = |s: &&Value| {
             [false, true]
                 .into_iter()
                 .any(|others| super::direct::options::revision(s, others) == edition)
         };
-        playable.find(is_it).map(|source| (source, edition))
+        let source = playable.iter().copied().find(is_it)?;
+        Some((source, edition))
     });
     Ok(match kept {
         Some((source, edition)) => (source, multiple, Some(edition)),

@@ -217,8 +217,8 @@ impl RemoteCatalogue {
         match source {
             "jellyfin" => {
                 let (shows, films) = in_turn(TURN, || {
-                    // The client is free between the two questions and after them. When another
-                    // content policy came meanwhile, both answers may name what is hidden now.
+                    // The client is free between the two questions and after them. When something
+                    // was hidden or refused meanwhile, both answers may still name it.
                     for _ in 0..2 {
                         let shows =
                             self.jellyfin(host, |client| client.remote_search_shows(query))?;
