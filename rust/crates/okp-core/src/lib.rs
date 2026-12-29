@@ -94,6 +94,7 @@ pub mod save_export;
 pub mod save_remux;
 pub mod scene_context;
 pub mod screenshot;
+pub mod scribe_jobs;
 pub mod scribe_route;
 pub mod scribe_subtitles;
 pub mod seek_preview;
