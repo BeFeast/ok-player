@@ -36,6 +36,7 @@ struct Watching {
     clock: WatchTime,
     sampled_at: Instant,
     eligible: bool,
+    has_played: bool,
     position: Option<u64>,
     last_sync: Option<Instant>,
     synced_position: Option<u64>,
@@ -193,7 +194,9 @@ impl ReplayLibrary {
     }
 
     pub fn source_changed(&mut self) {
-        if let Some(active) = self.active.take().filter(|active| active.eligible) {
+        if let Some(active) = self.active.take().filter(|active| {
+            active.eligible || (active.has_played && self.videos.iter().any(|v| v.id == active.id))
+        }) {
             self.pending = Some(active);
         }
     }
@@ -269,6 +272,7 @@ impl ReplayLibrary {
                 clock: WatchTime::default(),
                 sampled_at: now,
                 eligible: false,
+                has_played: false,
                 position: None,
                 last_sync: None,
                 synced_position: None,
@@ -288,6 +292,7 @@ impl ReplayLibrary {
             let playing =
                 sample.playing && sample.duration.is_some_and(|d| d.is_finite() && d > 0.0);
             let paused = active.playing && !playing;
+            active.has_played |= playing;
             active.eligible = active
                 .clock
                 .sample(now.duration_since(active.sampled_at), playing);
@@ -317,7 +322,7 @@ impl ReplayLibrary {
                 .find(|video| video.id == a.id)
                 .is_none_or(|video| !video.state.playable());
             (unresolved || a.position != a.synced_position)
-                && a.eligible
+                && (a.eligible || a.has_played && !unresolved)
                 && a.last_sync
                     .is_none_or(|last| now.duration_since(last) >= RETRY_INTERVAL)
         }) {
@@ -328,6 +333,15 @@ impl ReplayLibrary {
         } else if self.refresh_at.is_none_or(|at| now >= at) {
             self.refresh_at = Some(now + SYNC_INTERVAL);
             self.spawn(move || handle(client.list().map(Reply::Collection)));
+        }
+    }
+
+    pub(crate) fn next_wake(&self, now: Instant) -> Option<Instant> {
+        self.client.as_ref()?;
+        if self.worker.is_some() || self.active.as_ref().is_some_and(|active| active.playing) {
+            Some(now + Duration::from_millis(250))
+        } else {
+            self.refresh_at
         }
     }
 
@@ -357,7 +371,10 @@ fn synchronize(client: &Client, active: &Watching, cache: Option<&ReplayCache>) 
     handle((|| {
         let mut video = match client.get(&active.id)? {
             Some(existing) => existing,
-            None => client.request_copy(&active.id, active.height, &active.metadata)?,
+            None if active.eligible => {
+                client.request_copy(&active.id, active.height, &active.metadata)?
+            }
+            None => return Ok(Reply::Unchanged),
         };
         let synced = active
             .position

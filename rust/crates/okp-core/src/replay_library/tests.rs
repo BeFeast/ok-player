@@ -199,6 +199,17 @@ fn replay_service_roundtrip() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
+    let address = endpoint.strip_prefix("http://").unwrap();
+    let mut broken = TcpStream::connect(address).unwrap();
+    write!(
+        broken,
+        "PUT {} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer synthetic-desktop-device-token-123456\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nX-Content-SHA256: {hash}\r\n\r\n",
+        id.file_path(), fixture.len()
+    ).unwrap();
+    broken.write_all(&fixture[..16]).unwrap();
+    await_state(State::Uploading);
+    drop(broken);
+    await_state(State::NeedsUpload);
     desktop
         .upload(&id, "video/mp4", fixture.len() as u64, &hash, &fixture[..])
         .unwrap();

@@ -87,22 +87,41 @@ pub fn milliseconds(seconds: f64) -> Option<u64> {
 impl Metadata {
     pub fn from_stream(stream: &ResolvedUrlStream) -> Self {
         let youtube = stream.youtube.as_ref();
+        fn bounded(value: Option<&str>, bytes: usize) -> Option<String> {
+            value.map(|text| text[..text.floor_char_boundary(bytes.min(text.len()))].to_owned())
+        }
+
+        let mut chapters = Vec::new();
+        for chapter in &stream.chapters {
+            let (Some(start_ms), Some(title)) = (
+                milliseconds(chapter.start),
+                bounded(chapter.title.as_deref(), 512),
+            ) else {
+                continue;
+            };
+            if chapters
+                .last()
+                .is_none_or(|last: &Chapter| last.start_ms < start_ms)
+            {
+                chapters.push(Chapter { start_ms, title });
+                if chapters.len() == 300 {
+                    break;
+                }
+            }
+        }
         Self {
-            title: stream.title.clone(),
-            channel: youtube.and_then(|video| video.details.channel.clone()),
-            description: youtube.and_then(|video| video.description.clone()),
+            title: bounded(stream.title.as_deref(), 512),
+            channel: bounded(
+                youtube.and_then(|video| video.details.channel.as_deref()),
+                256,
+            ),
+            description: bounded(
+                youtube.and_then(|video| video.description.as_deref()),
+                32000,
+            ),
             published_at: youtube.and_then(|video| video.details.published.clone()),
             duration_ms: stream.duration.and_then(milliseconds),
-            chapters: stream
-                .chapters
-                .iter()
-                .filter_map(|chapter| {
-                    Some(Chapter {
-                        start_ms: milliseconds(chapter.start)?,
-                        title: chapter.title.clone()?,
-                    })
-                })
-                .collect(),
+            chapters,
             ..Self::default()
         }
     }
@@ -288,7 +307,7 @@ impl Client {
         self.check_allowed()?;
         let mut request = serde_json::json!({"url": id.watch_url(), "metadata": metadata});
         if let Some(height) = max_height {
-            request["max_height"] = height.into();
+            request["max_height"] = height.min(4320).into();
         }
         let reply = self
             .agent

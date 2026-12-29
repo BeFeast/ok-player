@@ -1084,6 +1084,9 @@ impl Session {
             wakeup: Mutex::new(None),
             running: AtomicBool::new(true),
         });
+        lock(&shared.state)
+            .replay_cache
+            .set_private(private_at_init);
         // Publish the engine's initial state (volume, speed) without waiting for
         // the first engine change.
         shared.signal.notify();
@@ -3734,6 +3737,7 @@ impl State {
                 _ => None,
             },
             self.next_replay_wake(now),
+            self.replay_cache.replay_library.next_wake(now),
         ]
         .into_iter()
         .flatten()
