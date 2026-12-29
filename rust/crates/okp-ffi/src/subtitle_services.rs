@@ -57,6 +57,52 @@ pub unsafe extern "C" fn okp_subtitle_services_for_youtube(
     SubtitleServices::for_youtube(page, title, audio).map_or(ptr::null_mut(), boxed)
 }
 
+/// Keep the jobs of a YouTube window in `directory`, the player's settings. A video that was sent
+/// is then found again instead of being sent twice.
+///
+/// # Safety
+/// The handle must be null or live. `directory` must be null or a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_subtitle_services_remember(
+    client: *const OkpSubtitleServices,
+    directory: *const c_char,
+) {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return;
+    };
+    if directory.is_null() {
+        return;
+    }
+    if let Ok(directory) = (unsafe { CStr::from_ptr(directory) }).to_str() {
+        client
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remember_in(std::path::Path::new(directory));
+    }
+}
+
+/// Ask about the remembered Scribe jobs of the player in `directory`. Blocking, off the UI thread.
+/// Never log requests or replies. Free the reply with `okp_string_free`.
+///
+/// # Safety
+/// Both must be null or valid NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_scribe_jobs_request(
+    directory: *const c_char,
+    request_json: *const c_char,
+) -> *mut c_char {
+    if directory.is_null() || request_json.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(directory) = (unsafe { CStr::from_ptr(directory) }).to_str() else {
+        return ptr::null_mut();
+    };
+    let request = unsafe { CStr::from_ptr(request_json) }.to_bytes();
+    let reply = okp_core::subtitle_services::jobs_request(std::path::Path::new(directory), request);
+    CString::new(reply.to_string()).map_or(ptr::null_mut(), CString::into_raw)
+}
+
 /// A token that stays valid after the window is freed. Free it with
 /// `okp_transcription_cancel_free`.
 ///

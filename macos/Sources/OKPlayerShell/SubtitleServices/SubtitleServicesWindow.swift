@@ -33,7 +33,8 @@ final class SubtitleServicesWindow: NSPanel, NSWindowDelegate {
         }
         let title = player.client?.store.snapshot.title
         let service = source.isYouTubeVideoPage
-            ? SubtitleServicesClient(youtube: player.client?.handle, page: source.location, title: title ?? "")
+            ? SubtitleServicesClient(youtube: player.client?.handle, page: source.location, title: title ?? "",
+                                     directory: SessionConfig.forApp().configDir)
             : SubtitleServicesClient(stream: source.isJellyfinStream ? source.location : nil)
         let canceller = service.canceller
         let model = SubtitleServicesModel(
@@ -47,6 +48,10 @@ final class SubtitleServicesWindow: NSPanel, NSWindowDelegate {
             },
             playbackFiles: player.jellyfinSubtitleFiles, playbackStore: player.client?.store,
             cancelTranscription: { canceller?.fire() },
+            sent: { [weak player] server, token in
+                if !token.isEmpty { player?.scribeJobs.tokens[server] = token }
+                player?.scribeJobs.follow()
+            },
             send: { await service.request($0) }
         )
         let directory = URL(fileURLWithPath: SessionConfig.forApp().configDir, isDirectory: true)
@@ -203,7 +208,7 @@ private struct SubtitleServicesView: View {
             Button("Send & Archive", role: .destructive) { Task { await model.generate(plan) } }
         } message: { plan in
             Text("\(plan.label) · \(plan.start.formatted())–\(plan.end.formatted()) s\n\(plan.origin)\n\nScribe adds this audio to Library and archives it in R2. External transcription providers may process it and charge your account. Closing the player will not delete it or cancel the job."
-                 + (plan.youtube ? " The text arrives here only while this video and window stay open." : ""))
+                 + (plan.youtube ? " The text comes to this video by itself, also when you open it later." : ""))
         }
     }
 

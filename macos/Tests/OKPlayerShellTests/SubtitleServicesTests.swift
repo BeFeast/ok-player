@@ -670,6 +670,34 @@ extension SubtitleServicesTests {
     }
 
     @MainActor
+    func testAVideoThatIsAtScribeIsNotSentAgainAndTheWindowLeavesTheJobToThePlayer() async throws {
+        var actions: [String] = []
+        var known = false
+        let model = youtubeModel { request in
+            let action = (try? JSONSerialization.jsonObject(with: request) as? [String: Any])?["action"] as? String ?? ""
+            actions.append(action)
+            switch action {
+            case "prepare" where known: return .init(ready: false, known: 5)
+            case "prepare": return .init(origin: "https://scribe.example.invalid", start: 0, end: 754)
+            case "extract": return .init(ready: true)
+            default: return .init(job: 5, remembered: true, status: "queued")
+            }
+        }
+        model.server = "https://scribe.example.invalid"
+        model.token = "fixture"
+        await model.prepare()
+        await model.generate(try XCTUnwrap(model.confirmation))
+        XCTAssertNil(model.watching)
+        XCTAssertTrue(model.note?.contains(SubtitleServicesModel.comesByItself) == true)
+        known = true
+        actions = []
+        await model.prepare()
+        XCTAssertNil(model.confirmation, "nothing to confirm")
+        XCTAssertEqual(actions, ["prepare"])
+        XCTAssertTrue(model.note?.contains("Nothing is sent again") == true)
+    }
+
+    @MainActor
     func testYouTubeTranscriptionInAPrivateSessionSendsNothing() async {
         var requests = 0
         let model = youtubeModel(privacy: { true }) { _ in requests += 1; return .init() }

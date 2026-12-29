@@ -1,0 +1,96 @@
+import XCTest
+@testable import OKPlayerShell
+
+@MainActor
+final class ScribeJobsTests: XCTestCase {
+    private let video = "https://www.youtube.com/watch?v=fixture0001"
+    private let other = "https://www.youtube.com/watch?v=fixture0002"
+
+    /// The core as a script: how many jobs wait at each question, and which video has its text.
+    private actor Core {
+        var waiting: [Int]
+        var texts: [String: String]
+        private(set) var asked: [[String: String]] = []
+
+        init(waiting: [Int], texts: [String: String] = [:]) { (self.waiting, self.texts) = (waiting, texts) }
+
+        func finish(_ video: String, _ path: String) { texts[video] = path }
+
+        func answer(_ bytes: Data) -> ScribeJobs.Reply? {
+            let request = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] ?? [:]
+            asked.append(request.compactMapValues { $0 as? String })
+            if request["private"] as? Bool != false { return .init(error: "private") }
+            if request["action"] as? String == "follow" {
+                return .init(waiting: waiting.count > 1 ? waiting.removeFirst() : waiting[0])
+            }
+            return .init(path: texts[request["video"] as? String ?? ""])
+        }
+    }
+
+    private func wait(_ what: String, _ done: () async -> Bool) async {
+        for _ in 0..<400 {
+            if await done() { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail(what)
+    }
+
+    func testTheTextComesToItsVideoAndToNoOther() async {
+        let core = Core(waiting: [1, 1, 0])
+        let jobs = ScribeJobs(pause: .milliseconds(5)) { await core.answer($0) }
+        var open: String? = other
+        var attached: [String] = []
+        jobs.privateSession = { false }
+        jobs.video = { open }
+        jobs.attach = { attached.append($0.path); return true }
+        jobs.playbackChanged()
+        await core.finish(video, "/texts/a.srt")
+        jobs.follow()
+        await wait("the core is asked until nothing waits") { await core.asked.filter { $0["action"] == "follow" }.count == 3 }
+        XCTAssertEqual(attached, [], "another video is open")
+
+        open = video
+        jobs.playbackChanged()
+        await wait("the video is opened again") { attached == ["/texts/a.srt"] }
+        jobs.playbackChanged()
+        await jobs.offer()
+        XCTAssertEqual(attached.count, 1, "once for each time it is opened")
+        open = nil
+        jobs.playbackChanged()
+        open = video
+        jobs.playbackChanged()
+        await wait("and the next time") { attached.count == 2 }
+    }
+
+    func testAVideoThatIsLeftWhileTheCoreAnswersGetsNothing() async {
+        var open: String? = video
+        var attached = 0
+        let jobs = ScribeJobs { _ in
+            await MainActor.run { open = nil }
+            return .init(path: "/texts/a.srt")
+        }
+        jobs.privateSession = { false }
+        jobs.video = { open }
+        jobs.attach = { _ in attached += 1; return true }
+        await jobs.offer()
+        XCTAssertEqual(attached, 0)
+    }
+
+    func testAPrivateSessionAsksNothingAndTheJobIsFollowedAfterIt() async throws {
+        let core = Core(waiting: [0], texts: [video: "/texts/a.srt"])
+        let jobs = ScribeJobs(pause: .milliseconds(5)) { await core.answer($0) }
+        var isPrivate = true
+        var attached = 0
+        jobs.privateSession = { isPrivate }
+        jobs.video = { self.video }
+        jobs.attach = { _ in attached += 1; return true }
+        jobs.playbackChanged()
+        jobs.follow()
+        try await Task.sleep(for: .milliseconds(60))
+        let asked = await core.asked.count
+        XCTAssertEqual([asked, attached], [0, 0])
+        isPrivate = false
+        await wait("after the private session") { attached == 1 }
+        jobs.stop()
+    }
+}

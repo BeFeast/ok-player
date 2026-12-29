@@ -217,10 +217,8 @@ impl SubtitleServices {
     }
 
     /// Keep what is sent for a YouTube video in this directory of the player.
-    #[must_use]
-    pub fn remembering(mut self, directory: &Path) -> Self {
+    pub fn remember_in(&mut self, directory: &Path) {
         self.jobs = Some(ScribeJobs::new(directory));
-        self
     }
 
     /// The job that this video has at `server` already, unless Scribe ended it without a text.
@@ -642,6 +640,65 @@ pub fn follow(
     jobs.finished(job, text.as_deref())
         .map_err(|_| "Could not save the finished transcript on this computer.")?;
     Ok(state)
+}
+
+/// What a shell asks about the remembered jobs of the player in `directory`. Blocking when it
+/// follows them. A private session gets no answer.
+pub fn jobs_request(directory: &Path, request: &[u8]) -> Value {
+    #[derive(Deserialize)]
+    #[serde(tag = "action", rename_all = "snake_case")]
+    enum Ask {
+        /// The job of one video, and the file with its text when it is there.
+        Of { video: String },
+        /// Ask Scribe about the jobs whose text is not here.
+        Follow {
+            /// Tokens that the viewer entered in this run, by server.
+            #[serde(default)]
+            tokens: std::collections::HashMap<String, String>,
+            /// The server that lets this network in, and its address.
+            trusted_server: Option<String>,
+            trusted_ip: Option<std::net::Ipv4Addr>,
+        },
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        private: bool,
+        #[serde(flatten)]
+        ask: Ask,
+    }
+    let Ok(Envelope { private, ask }) = serde_json::from_slice(request) else {
+        return json!({"error":INVALID});
+    };
+    if private {
+        return json!({"error":PROTECTED});
+    }
+    let jobs = ScribeJobs::new(directory);
+    match ask {
+        Ask::Of { video } => {
+            let page = YoutubeVideo::from_page(&video, None, None).map(|video| video.page_url);
+            let Some((page, job)) = page.and_then(|page| jobs.of(&page).map(|job| (page, job)))
+            else {
+                return json!({});
+            };
+            json!({"job":job.job, "state":job.state, "path":jobs.text(&page)})
+        }
+        Ask::Follow {
+            tokens,
+            trusted_server,
+            trusted_ip,
+        } => {
+            for job in jobs.waiting() {
+                let (token, ip) = match tokens.get(&job.server) {
+                    Some(token) => (token.as_str(), None),
+                    None if trusted_server.as_ref() == Some(&job.server) => ("", trusted_ip),
+                    // Nobody can ask that server now. The job stays.
+                    None => continue,
+                };
+                let _ = follow(&jobs, &job, token, ip);
+            }
+            json!({"waiting":jobs.waiting().len()})
+        }
+    }
 }
 
 fn interval(start: &str, end: &str, duration: f64) -> Result<(f64, f64)> {
@@ -2208,7 +2265,11 @@ mod youtube_transcription_tests {
         let folder = tempfile::tempdir().unwrap();
         let scribe = FakeScribe::start(r#"{"job_id":5,"status":"queued"}"#);
         let calls = Arc::new(AtomicUsize::new(0));
-        let open = || window(&calls, &Arc::default()).remembering(folder.path());
+        let open = || {
+            let mut client = window(&calls, &Arc::default());
+            client.remember_in(folder.path());
+            client
+        };
         let mut first = open();
         send(&mut first, prepare(&scribe.origin));
         send(&mut first, json!({"action":"extract"}));
@@ -2297,6 +2358,56 @@ mod youtube_transcription_tests {
                 "GET /transcripts/9/segments.json HTTP/1.1"
             ]
         );
+    }
+
+    #[test]
+    fn a_shell_follows_the_jobs_it_can_ask_about_and_finds_the_text_by_any_address_of_the_video() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let scribe = FakeScribe::answering(
+            "200 OK",
+            r#"{"job_id":5,"status":"done","transcript":{"id":9},"transcript_id":9,
+                "segments":[{"start":1.0,"end":2.5,"text":"Hello there"}]}"#,
+            || {},
+        );
+        jobs.sent(VIDEO, &scribe.origin, 5).unwrap();
+        let request = |mut ask: Value| {
+            if ask.get("private").is_none() {
+                ask["private"] = json!(false);
+            }
+            PLAIN_HTTP.with(|allowed| allowed.set(true));
+            let reply = jobs_request(folder.path(), ask.to_string().as_bytes());
+            PLAIN_HTTP.with(|allowed| allowed.set(false));
+            reply
+        };
+        let of = json!({"action":"of","video":"https://youtu.be/dQw4w9WgXcQ?t=5"});
+        assert_eq!(
+            request(of.clone()),
+            json!({"job":5,"state":"waiting","path":null})
+        );
+        // Without a way in, or in a private session, the server is not asked.
+        assert_eq!(request(json!({"action":"follow"})), json!({"waiting":1}));
+        let mut private = json!({"action":"follow","private":true});
+        assert_eq!(request(private.clone()), json!({"error":PROTECTED}));
+        private["action"] = json!("of");
+        private["video"] = json!(VIDEO);
+        assert_eq!(request(private), json!({"error":PROTECTED}));
+        assert_eq!(scribe.requests(), 0);
+
+        let follow = json!({"action":"follow","tokens":{&scribe.origin:"fixture"}});
+        assert_eq!(request(follow.clone()), json!({"waiting":0}));
+        let found = request(of);
+        assert_eq!(found["state"], "ready");
+        let text = std::fs::read_to_string(found["path"].as_str().unwrap()).unwrap();
+        assert!(text.contains("Hello there"));
+        request(follow);
+        assert_eq!(
+            scribe.requests(),
+            2,
+            "a finished job is not asked about again"
+        );
+        let other = json!({"action":"of","video":"https://www.youtube.com/watch?v=aqz-KE-bpKQ"});
+        assert_eq!(request(other), json!({}));
     }
 
     #[test]
