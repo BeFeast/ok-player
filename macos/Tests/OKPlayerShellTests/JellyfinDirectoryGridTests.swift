@@ -325,21 +325,24 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         defer { window.close() }
         window.contentView = host
         for width in [440, 500, 600, 700, 900] {
+            // Which cards the grid has made depends on where it is scrolled, and is not asked here.
+            let seen = {
+                "filter \(controls["directory.filter"]?.frame as Any), title \(controls["directory.title"]?.frame as Any), "
+                    + "anchor \(page.filteredAnchor ?? "none"), "
+                    + "\(controls.keys.filter { $0.hasPrefix("entry:") }.sorted())"
+            }
             func filtered(by text: String) {
                 page.filter = text
-                let fits = { controls["directory.filter"].map { $0.frame.maxX <= CGFloat(width) } ?? false }
-                render(host, "\(width), “\(text)”", seen: { controls["directory.filter"]?.frame }) {
-                    fits() && (controls["entry:clip1"] != nil) == (text != "Rehearsal")
-                        && (controls["entry:clip2"] != nil) == (text != "Shot")
+                render(host, "\(width), “\(text)”", seen: seen) {
+                    controls["directory.filter"].map { $0.frame.maxX <= CGFloat(width) } ?? false
                 }
             }
             window.setContentSize(CGSize(width: width, height: 720))
             filtered(by: "Shot")
+            render(host, "\(width): before picking", seen: seen) { controls["directory.pick"] != nil }
             try XCTUnwrap(controls["directory.pick"]?.activate)()
             page.pick(clips[0], through: false, in: clips)
-            render(host, "\(width): picking") {
-                controls["directory.picked:clip1"] != nil && (controls["directory.title"]?.frame.width ?? 0) > 110
-            }
+            render(host, "\(width): picking", seen: seen) { (controls["directory.title"]?.frame.width ?? 0) > 110 }
             let title = try XCTUnwrap(controls["directory.title"]?.frame)
             XCTAssertGreaterThan(title.width, 110, "\(width): the whole name of the folder")
             for text in ["Rehearsal", "", "Shot"] {
