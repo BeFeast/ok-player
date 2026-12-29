@@ -46,6 +46,30 @@ final class JellyfinSubtitlePreloaderTests: XCTestCase {
     }
 
     @MainActor
+    func testAFilmThatOpensAgainGetsBackOnlyTheFilesItHadWhenNothingIsLoadedByItself() async throws {
+        let files = JellyfinSubtitleFiles(), loader = JellyfinSubtitlePreloader()
+        let source = "okpjellyfin://third/movie.mkv"
+        var commands: [Command] = []
+        func opens(_ generation: UInt64) { loader.giveBack(at: source, generation: generation, files: files) { commands.append($0) } }
+        opens(5)
+        for (index, language) in [(Int32(4), "heb"), (7, "rus")] {
+            let track = JellyfinSubtitleTrack(index: index, language: language)
+            let file = await JellyfinSubtitleFile.write("1\n", for: track)
+            files.keep(try XCTUnwrap(file), index: index, at: source)
+        }
+        opens(5)
+        XCTAssertEqual(commands, [], "the player has them")
+        let path = try XCTUnwrap(files.file(for: 7, at: source)?.url.path)
+        try FileManager.default.removeItem(at: try XCTUnwrap(files.file(for: 4, at: source)?.url))
+        for _ in 0..<2 { opens(6) }
+        XCTAssertEqual(commands, [.subtitles(action: .preloadJellyfin(path: path, language: "rus", sourceGeneration: 6, kept: true))])
+        XCTAssertNil(files.file(for: 4, at: source), "nobody waits for a file that is gone")
+        files.clearUnlessPlaying("another")
+        opens(7)
+        XCTAssertEqual(commands.count, 1)
+    }
+
+    @MainActor
     func testCancellationAndConcurrentManualSelectionNeverAttachAnotherCopy() async throws {
         let files = JellyfinSubtitleFiles()
         let track = JellyfinSubtitleTrack(index: 8, language: "eng")

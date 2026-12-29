@@ -71,6 +71,10 @@ final class JellyfinSubtitleMemory {
         var film: Film
         /// The language list of Settings, such as `ru,rus`.
         var preferred: String?
+
+        /// The session is asked what is on, and the snapshot can be a moment older. Whose track that
+        /// is becomes known with the next one.
+        var knowsSelected: Bool { selected == nil || snapshot.tracks.contains { $0.kind == .subtitle && $0.id == selected } }
     }
 
     static let limit = 1000
@@ -139,11 +143,17 @@ final class JellyfinSubtitleMemory {
         guard let source = snapshot.source, source.isJellyfinStream else { location = nil; return }
         guard snapshot.status == .playing || snapshot.status == .paused else { return }
         begin(now, at: source.location)
-        // The session is asked what is on, and the snapshot can be a moment older. Whose track that
-        // is becomes known with the next one.
-        guard now.selected == nil || snapshot.tracks.contains(where: { $0.kind == .subtitle && $0.id == now.selected }) else { return }
+        guard now.knowsSelected else { return }
         prepare(now, send: send)
         restore(now, send: send)
+        confirm(now)
+    }
+
+    /// `command` can take the film away: what was asked for is kept while the player still has it.
+    /// `playing` asks the player, which can take a moment, so only when something is not kept yet.
+    func settle(before command: Command, _ playing: () -> Playing?) {
+        guard location != nil, asked != nil || askedDelay != nil, command.leavesFilm, let now = playing(),
+              location == now.snapshot.source?.location, opening == now.opening, now.knowsSelected else { return }
         confirm(now)
     }
 
@@ -380,6 +390,15 @@ extension Command {
         default: return nil
         }
     }
+
+    /// Whether something else opens with it, the film closes, or a private session begins.
+    var leavesFilm: Bool {
+        switch self {
+        case .close, .closeForQuit, .invokeCommand("close-media"), .restoreQueue, .handleLink, .handleLaunchArgs,
+             .playlist(.next), .playlist(.previous), .playlist(.jump), .history(.setPrivate(true)): return true
+        default: return chosen != nil
+        }
+    }
 }
 
 extension PlayerApp {
@@ -387,6 +406,11 @@ extension PlayerApp {
     func followSubtitleCommands(of client: SessionClient) {
         jellyfinLibrary.nextEpisodeOpens = { [weak self] source in
             MainActor.assumeIsolated { self?.jellyfinSubtitleMemory.follow(at: source.location) }
+        }
+        client.beforeCommand = { [weak self] command in
+            MainActor.assumeIsolated {
+                self?.jellyfinSubtitleMemory.settle(before: command) { self?.jellyfinPlaying(asksPlayer: true) }
+            }
         }
         client.onCommand = { [weak self] command, result in
             guard command.subtitleRequest != nil else { return }
@@ -405,23 +429,7 @@ extension PlayerApp {
     /// The session or the preloader moved, or the viewer asked for something: give the film its
     /// subtitles, or keep them.
     @MainActor func updateJellyfinSubtitles(after request: JellyfinSubtitleMemory.Request? = nil) {
-        guard let client, let source = client.store.snapshot.source, source.isJellyfinStream,
-              case .tracks(let tracks)? = client.query(.tracks),
-              case .subtitleSettings(let settings)? = client.query(.subtitleSettings),
-              case .sceneSelection(let path, let track, let opening, let carried)? = client.query(.sceneSelection) else { return }
-        let selected = tracks.subtitles.first(where: \.selected)?.id
-        let status = client.store.snapshot.status
-        let listing = status != .playing && status != .paused ? nil
-            : jellyfinSubtitleListing.reply(for: source.location, opening: opening) { [weak self] in self?.updateJellyfinSubtitles() }
-        jellyfinSubtitlePreloader.onFailure = { [weak self] in self?.updateJellyfinSubtitles() }
-        let now = JellyfinSubtitleMemory.Playing(
-            snapshot: client.store.snapshot, opening: opening, selected: selected, selectedFile: track == selected ? path : nil,
-            sidecars: jellyfinSubtitleFiles.sidecars(at: source.location), listing: listing,
-            loads: settings.autoLoadExternal && !client.store.privateSession,
-            failed: jellyfinSubtitlePreloader.failed, carried: carried, delay: tracks.subtitleDelay.value,
-            film: client.store.privateSession ? .nobody : jellyfinLibrary.subtitleFilm(listing),
-            preferred: settings.defaultLanguage
-        )
+        guard let client, let now = jellyfinPlaying(asksPlayer: request != nil) else { return }
         let send: (Command) -> Bool = { [weak self] command in
             self?.restoringSubtitles = true
             defer { self?.restoringSubtitles = false }
@@ -433,5 +441,30 @@ extension PlayerApp {
         } else {
             jellyfinSubtitleMemory.observe(now, send: send)
         }
+    }
+
+    /// `asksPlayer`: right after a command the session does not know yet what it did.
+    @MainActor private func jellyfinPlaying(asksPlayer: Bool) -> JellyfinSubtitleMemory.Playing? {
+        guard let client, let source = client.store.snapshot.source, source.isJellyfinStream,
+              case .tracks(let tracks)? = client.query(.tracks),
+              case .subtitleSettings(let settings)? = client.query(.subtitleSettings),
+              case .sceneSelection(let path, let track, let opening, let carried)? = client.query(.sceneSelection) else { return nil }
+        let selected = tracks.subtitles.first(where: \.selected)?.id
+        let status = client.store.snapshot.status
+        let listing = status != .playing && status != .paused ? nil
+            : jellyfinSubtitleListing.reply(for: source.location, opening: opening) { [weak self] in self?.updateJellyfinSubtitles() }
+        jellyfinSubtitlePreloader.onFailure = { [weak self] in self?.updateJellyfinSubtitles() }
+        var now = JellyfinSubtitleMemory.Playing(
+            snapshot: client.store.snapshot, opening: opening, selected: selected, selectedFile: track == selected ? path : nil,
+            sidecars: jellyfinSubtitleFiles.sidecars(at: source.location), listing: listing,
+            loads: settings.autoLoadExternal && !client.store.privateSession,
+            failed: jellyfinSubtitlePreloader.failed, carried: carried, delay: tracks.subtitleDelay.value,
+            film: client.store.privateSession ? .nobody : jellyfinLibrary.subtitleFilm(listing),
+            preferred: settings.defaultLanguage
+        )
+        if asksPlayer, now.film != .nobody, case .subtitleNow(let answer?)? = client.query(.subtitleNow), answer.sourceGeneration == opening {
+            (now.selected, now.selectedFile, now.snapshot.subtitleDelay) = (answer.trackId, answer.path, answer.delay)
+        }
+        return now
     }
 }

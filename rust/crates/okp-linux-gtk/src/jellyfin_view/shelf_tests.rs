@@ -70,6 +70,8 @@ struct Host {
     items: Mutex<Vec<Value>>,
     lines: Mutex<Vec<String>>,
     media: Vec<u8>,
+    /// The one film that is another file.
+    other_media: Mutex<Option<(String, Vec<u8>)>>,
     /// The account that signs in.
     account: AtomicU8,
     /// Every answer is an error, or that the sign-in is no longer good.
@@ -128,6 +130,7 @@ impl Server {
             items: Mutex::new(items),
             lines: Mutex::default(),
             media,
+            other_media: Mutex::default(),
             account: AtomicU8::new(1),
             away: AtomicBool::new(false),
             expired: AtomicBool::new(false),
@@ -246,13 +249,16 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         let text = if damaged { "<html>no</html>" } else { text };
         (200, String::new(), text.into())
     } else if route.contains("/Videos/") || route.contains("/Audio/") {
-        let (from, to): (usize, usize) = range.unwrap_or((0, host.media.len() - 1));
-        let to = to.min(host.media.len() - 1);
+        let other = host.other_media.lock().unwrap();
+        let other = other.as_ref().filter(|(id, _)| route.contains(id));
+        let media = other.map_or(&host.media, |(_, media)| media);
+        let (from, to): (usize, usize) = range.unwrap_or((0, media.len() - 1));
+        let to = to.min(media.len() - 1);
         let headers = format!(
             "Content-Range: bytes {from}-{to}/{}\r\nETag: \"one\"\r\n",
-            host.media.len()
+            media.len()
         );
-        (206, headers, host.media[from..=to].to_vec())
+        (206, headers, media[from..=to].to_vec())
     } else if query.contains(FOLDER_LIST) {
         while host.slow_folders.load(Ordering::SeqCst) && !host.stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
@@ -1252,6 +1258,75 @@ fn a_subtitle_chosen_right_before_the_film_goes_is_kept() {
         assert_eq!(kept.len(), 2);
         assert!(kept.contains(&(russian, 0.0)), "{kept:?}");
         settle_main_loop(20); // the shutdown ends
+    });
+}
+
+/// The files of a server come after the film, so there is nothing to turn off as a row loads.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn subtitles_turned_off_stay_off_along_the_queue_but_not_for_a_film_with_its_own() {
+    use okp_core::hand_picked_tracks::TrackSlot;
+    on_gtk_thread(|| {
+        let films = [FILM, OTHER, EPISODE].map(|id| {
+            let mut film = film(id, id);
+            film["MediaStreams"] = json!([(0, "heb"), (1, "rus")].map(|(index, language)| {
+                json!({"Type":"Subtitle","IsExternal":true,"IsTextSubtitleStream":true,
+                    "Codec":"subrip","Index":index,"Language":language})
+            }));
+            film
+        });
+        let server = Server::start(films.to_vec());
+        // The others have no such tracks, so what was picked in this one is not theirs. Off is.
+        let with_its_own = matroska(LENGTH as u32, "eng");
+        *server.host.other_media.lock().unwrap() = Some((FILM.to_owned(), with_its_own));
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        let state = &player.state;
+        let languages = Some("ru,rus");
+        state
+            .borrow_mut()
+            .settings
+            .set_subtitle_default_language(languages);
+        let shows = |expected: Option<&str>, what: &str| {
+            film_has_loaded(&player);
+            let both = ["heb".to_owned(), "rus".to_owned()];
+            after_polls(&player, what, || {
+                let (all, on) = subtitles_of(&player);
+                all.ends_with(&both) && on.as_deref() == expected
+            });
+        };
+        let pick = |language: Option<&str>| {
+            let tracks = crate::track_popovers::read_tracks(state);
+            let id = language.map(|language| {
+                let mut tracks = tracks.iter();
+                let track = tracks.find(|it| it.lang.as_deref() == Some(language));
+                track.unwrap().id
+            });
+            let slot = TrackSlot::Subtitle;
+            assert!(crate::file_choices::pick_track(state, slot, id));
+        };
+        open_on_page(&player, &[OTHER]);
+        shows(Some("rus"), "the language of Settings");
+        pick(Some("heb"));
+
+        open_on_page(&player, &[FILM, OTHER, EPISODE]);
+        shows(Some("rus"), "the language of Settings");
+        pick(None);
+        go_to_next_row(&player);
+        shows(Some("heb"), "it is remembered for this one");
+        go_to_next_row(&player);
+        shows(None, "Off is still what the viewer wants of the others");
+
+        // Off of a private session goes no further than the queue of that session.
+        open_on_page(&player, &[EPISODE, OTHER, FILM]);
+        shows(Some("rus"), "the language of Settings");
+        crate::playback::switch_private_session(state);
+        pick(None);
+        crate::playback::switch_private_session(state);
+        go_to_next_row(&player);
+        shows(None, "its queue stays private");
+        open_on_page(&player, &[EPISODE]);
+        shows(Some("rus"), "the language of Settings again");
     });
 }
 

@@ -9,7 +9,8 @@ enum SubtitleCueStep: String, Codable, CaseIterable, Equatable {
 }
 
 enum SubtitleAction: Codable, Equatable {
-    case preloadJellyfin(path: String, language: String, sourceGeneration: UInt64)
+    /// `kept`: the viewer had it before the film opened again at the same address.
+    case preloadJellyfin(path: String, language: String, sourceGeneration: UInt64, kept: Bool = false)
     /// The choice for this film: no pick of the viewer that goes on along the queue. Only what is
     /// remembered for the first film of a queue goes on.
     case restore(id: Int64? = nil, path: String? = nil, remembered: Bool = false)
@@ -40,6 +41,14 @@ enum SubtitleActionResult: Codable, Equatable {
     case unchanged(message: String, settings: SubtitleSettingsView)
     case unavailable(message: String)
     case failed(message: String)
+}
+
+/// What is on in the opening `sourceGeneration`; `path` is that of a track in a file of its own.
+struct SubtitleNow: Codable, Equatable {
+    var sourceGeneration: UInt64
+    var trackId: Int64?
+    var path: String?
+    var delay: Double
 }
 
 struct SubtitleLanguageChoice: Codable, Equatable {

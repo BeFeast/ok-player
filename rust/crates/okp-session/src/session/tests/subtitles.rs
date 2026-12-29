@@ -14,15 +14,17 @@ fn jellyfin_preloads_are_scoped_to_the_playing_edition_and_do_not_change_selecti
     let (session, fake) = session_with_profile(dir.path());
     let file = tempfile::Builder::new().suffix(".srt").tempfile().unwrap();
     let path = file.path().to_str().unwrap();
-    let load = |generation, language: &str| {
+    let give = |generation, language: &str, kept| {
         session.dispatch(&Command::Subtitles {
             action: SubtitleAction::PreloadJellyfin {
                 path: path.to_owned(),
                 language: language.to_owned(),
                 source_generation: generation,
+                kept,
             },
         })
     };
+    let load = |generation, language: &str| give(generation, language, false);
     let open_source = |source| {
         assert!(matches!(
             session.dispatch(&Command::Open {
@@ -70,15 +72,23 @@ fn jellyfin_preloads_are_scoped_to_the_playing_edition_and_do_not_change_selecti
         assert_eq!(sub_settings(&session).auto_load_external, enabled);
         if !enabled {
             assert_eq!(load(next, "rus"), DispatchResult::NoOp {});
+            // What the viewer had before the film opened again comes back all the same, once.
+            assert_eq!(give(generation, "rus", true), DispatchResult::NoOp {});
+            assert_eq!(give(next, "rus", true), DispatchResult::Applied {});
+            let track = mpv_sub(1, "rus", "subrip", true, Some(path), false);
+            fake.publish(|observation| observation.tracks = vec![track], vec![]);
+            assert_eq!(give(next, "rus", true), DispatchResult::NoOp {});
+            fake.publish(|observation| observation.tracks.clear(), vec![]);
         }
     }
     session.dispatch(&Command::History {
         action: HistoryAction::SetPrivate { enabled: true },
     });
     assert_eq!(load(next, "rus"), DispatchResult::NoOp {});
+    assert_eq!(give(next, "rus", true), DispatchResult::NoOp {});
     assert_eq!(
         *lock(&fake.preloaded_subtitles),
-        [(path.to_owned(), "heb".to_owned())]
+        ["heb", "rus"].map(|language| (path.to_owned(), language.to_owned()))
     );
 }
 
@@ -1161,6 +1171,137 @@ fn scene_selection_follows_the_primary_external_subtitle_and_generation() {
             subtitle_carried: false,
         } if generation != source_generation
     ));
+}
+
+/// A film of a server has no subtitles as it loads: they come later.
+#[test]
+fn subtitles_turned_off_stay_off_in_a_row_that_has_none_yet() {
+    for private in [false, true] {
+        let dir = unique_temp_dir("okp-carried-off");
+        let (session, fake) = session_with_profile(dir.path());
+        // The same rule for any row: one of a server needs a server to get into the queue.
+        // Each in a folder of its own, which would come into the queue by itself.
+        let films = ["first", "second"].map(|it| dir.path().join(it).join("film.mkv"));
+        for film in &films {
+            fs::create_dir(film.parent().unwrap()).unwrap();
+            fs::write(film, "film").unwrap();
+        }
+        let films = films.map(|film| film.to_str().unwrap().to_owned());
+        let is_carried = || match session.query(&Query::SceneSelection {}) {
+            QueryResult::SceneSelection {
+                subtitle_carried, ..
+            } => subtitle_carried,
+            other => panic!("{other:?}"),
+        };
+        let plays = |film: &str| {
+            let of_film = || {
+                let source = session.snapshot().source;
+                source.is_some_and(|source| source.location == film)
+            };
+            assert!(wait_for(of_film));
+            fake.publish(
+                |observation| {
+                    observation.tracks.clear();
+                    observation.playback.duration = Some(60.0);
+                },
+                vec![MpvEvent::FileLoaded {
+                    video_dimensions: None,
+                }],
+            );
+            assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        };
+        let be_private = |enabled| {
+            session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled },
+            });
+        };
+        session.dispatch(&open(&films[0]));
+        plays(&films[0]);
+        let queued = session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Queue {
+                sources: vec![MediaSource::local(Path::new(&films[1]))],
+                mode: QueueMode::Append,
+            },
+        });
+        assert_eq!(queued, DispatchResult::Applied {});
+        assert!(!is_carried());
+        if private {
+            be_private(true);
+        }
+        session.dispatch(&Command::SelectTrack {
+            kind: TrackKind::Subtitle,
+            id: None,
+        });
+        if private {
+            be_private(false);
+        }
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        });
+        plays(&films[1]);
+        // The queue of a private session is private to its end, and Off goes no further.
+        assert!(is_carried(), "private: {private}");
+        session.dispatch(&open(&films[0]));
+        plays(&films[0]);
+        assert!(!is_carried(), "private: {private}");
+    }
+}
+
+#[test]
+fn the_engine_is_asked_what_is_on_without_the_lock_and_only_for_the_open_film() {
+    use std::sync::mpsc::channel;
+    let dir = unique_temp_dir("okp-subtitle-now");
+    let (session, fake) = session_with_profile(dir.path());
+    let file = "/media/Film.rus.srt";
+    let tracks = || {
+        vec![
+            mpv_sub(1, "eng", "subrip", false, None, true),
+            mpv_sub(2, "rus", "subrip", true, Some(file), false),
+        ]
+    };
+    load_file(&session, &fake, "/media/Film.mkv", tracks());
+    let ask = || match session.query(&Query::SubtitleNow {}) {
+        QueryResult::SubtitleNow { answer } => answer,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ask(), None, "it does not answer");
+    *lock(&fake.subtitle_now) = Some((Some(2), -0.5));
+    let opening = lock(&session.shared.state).source_generation;
+    let query = r#"{"schema_version":1,"query":{"subtitle_now":{}}}"#;
+    let reply: serde_json::Value = serde_json::from_str(&session.query_json(query)).unwrap();
+    let answer = serde_json::json!({
+        "source_generation": opening, "track_id": 2, "path": file, "delay": -0.5
+    });
+    assert_eq!(reply["result"]["subtitle_now"]["answer"], answer);
+    *lock(&fake.subtitle_now) = Some((None, 0.0));
+    let off = ask().unwrap();
+    assert_eq!((off.track_id, off.path), (None, None));
+
+    for another_opens in [false, true] {
+        let (tell_asked, asked) = channel();
+        let (answer, may_answer) = channel::<()>();
+        let (tell_free, was_free) = channel();
+        *lock(&fake.on_question) = Some(Box::new(move || {
+            tell_asked.send(()).unwrap();
+            let free = may_answer.recv_timeout(Duration::from_secs(20)).is_ok();
+            tell_free.send(free).unwrap();
+        }));
+        std::thread::scope(|scope| {
+            let question = scope.spawn(ask);
+            asked.recv_timeout(Duration::from_secs(20)).unwrap();
+            if another_opens {
+                load_file(&session, &fake, "/media/Next.mkv", tracks());
+            } else {
+                session.query(&Query::Tracks {});
+            }
+            let _ = answer.send(());
+            assert_eq!(question.join().unwrap().is_none(), another_opens);
+        });
+        assert!(
+            was_free.recv().unwrap(),
+            "the session waited for the engine"
+        );
+    }
 }
 
 #[test]

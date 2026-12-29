@@ -322,6 +322,12 @@ pub(crate) trait Engine: Send + Sync {
         Err("Subtitle preloading is unavailable.".to_owned())
     }
 
+    /// The first subtitle that is on and the subtitle delay, asked of the engine itself. None when
+    /// it does not answer at once.
+    fn subtitle_and_delay_now(&self) -> Option<(Option<i64>, f64)> {
+        None
+    }
+
     /// Select or turn off the secondary subtitle track (`secondary-sid`).
     fn select_secondary_subtitle(&self, _id: Option<i64>) -> Result<(), String> {
         Ok(())
@@ -2107,6 +2113,10 @@ impl Engine for MpvEngine {
         self.mpv
             .add_server_subtitle(path, language)
             .map_err(|error| error.to_string())
+    }
+
+    fn subtitle_and_delay_now(&self) -> Option<(Option<i64>, f64)> {
+        self.mpv.subtitle_and_delay_now()
     }
 
     fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), String> {

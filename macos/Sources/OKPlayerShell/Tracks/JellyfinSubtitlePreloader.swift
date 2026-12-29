@@ -32,12 +32,13 @@ final class JellyfinSubtitlePreloader {
             stop()
             return
         }
+        guard case .sceneSelection(_, _, let generation, _)? = client.query(.sceneSelection) else { return }
         guard case .subtitleSettings(let settings)? = client.query(.subtitleSettings),
               settings.autoLoadExternal else {
             stop()
+            giveBack(at: source.location, generation: generation, files: files) { client.dispatch($0) }
             return
         }
-        guard case .sceneSelection(_, _, let generation, _)? = client.query(.sceneSelection) else { return }
         // A row of a playlist opened again: the player has none of the files any more.
         if opening != nil, opening != generation { files.clearUnlessPlaying(nil) }
         start(source.location, generation: generation, files: files) { [weak client] command in
@@ -45,6 +46,18 @@ final class JellyfinSubtitlePreloader {
                   client.store.snapshot.source == source,
                   case .applied = client.dispatch(command) else { return false }
             return true
+        }
+    }
+
+    /// Nothing is loaded by itself. A film that opens again at the same address gets back the files
+    /// that the viewer had in it: the player has none of them any more.
+    func giveBack(at source: String, generation: UInt64, files: JellyfinSubtitleFiles, submit: (Command) -> Void) {
+        defer { opening = generation }
+        guard opening != nil, opening != generation else { return }
+        for file in files.sidecars(at: source) {
+            guard FileManager.default.fileExists(atPath: file.url.path) else { files.forget(file.index); continue }
+            submit(.subtitles(action: .preloadJellyfin(path: file.url.path, language: file.language,
+                                                       sourceGeneration: generation, kept: true)))
         }
     }
 

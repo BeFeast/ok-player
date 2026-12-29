@@ -532,6 +532,12 @@ it again after `subtitles_changed`. Send advanced actions through
   source a subtitle, or Off, picked by hand in an earlier entry of the queue.
   This query never reads subtitle contents. Check the
   generation and track again before applying an asynchronous result.
+- `subtitle_now {}` asks the engine itself for the primary subtitle and the
+  delay, because its reports right after a command are still from before it.
+  `answer` has `source_generation`, `track_id`, `path` and `delay`. It is null
+  when the engine does not answer within 100 ms, when it still owes an earlier
+  answer, or when something else has opened meanwhile. Other calls do not wait
+  for it.
 - `cycle_style` steps through the curated text presets. ASS/SSA keeps its
   authored style and image subtitles retain their bitmap appearance.
 - Legacy `attempt_scribe` and `attempt_online_search` actions still return
