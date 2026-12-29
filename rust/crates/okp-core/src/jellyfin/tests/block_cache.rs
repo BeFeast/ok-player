@@ -441,7 +441,7 @@ fn changed_original_invalidates_already_buffered_ranges() {
 
 /// What ends a break, and what only looks like it. The film plays the whole time.
 #[test]
-fn a_break_ends_with_a_later_seek_or_with_what_had_failed() {
+fn a_break_ends_with_a_later_seek_or_when_the_film_plays_on() {
     let location = "okpjellyfin://break-test/Jellyfin.mkv";
     let played = Instant::now();
     let later = || {
@@ -449,8 +449,8 @@ fn a_break_ends_with_a_later_seek_or_with_what_had_failed() {
         Instant::now()
     };
     let longer = || std::thread::sleep(Duration::from_millis(520));
-    let read = |offset, count| stream_read(location, offset, count);
-    let goes = |sought| goes_on(location, sought, Some(played));
+    let read = |offset, count| stream_read(location, Instant::now(), offset, count);
+    let goes = |sought| goes_on(location, sought, Some((played, Instant::now())));
 
     let early = later();
     read(1000, None);
@@ -470,7 +470,8 @@ fn a_break_ends_with_a_later_seek_or_with_what_had_failed() {
     longer();
     goes_on(location, None, None);
     assert!(broke_off(location), "it stands still");
-    goes_on(location, None, Some(later()));
+    let begun = later();
+    goes_on(location, None, Some((begun, later())));
     assert!(broke_off(location), "it has just begun to play");
     goes(None);
     assert!(!broke_off(location), "it plays on");
@@ -495,6 +496,37 @@ fn a_break_ends_with_a_later_seek_or_with_what_had_failed() {
     longer();
     goes(None);
     assert!(!broke_off(location));
+
+    // The server hangs, the viewer seeks once more, and only then the old read fails.
+    let hangs = || {
+        let began = later();
+        let sought = later();
+        later();
+        stream_read(location, began, 3000, None);
+        later();
+        sought
+    };
+    let sought = hangs();
+    longer();
+    goes(Some(sought));
+    assert!(broke_off(location), "nothing came, it plays what it had");
+    read(6000, Some(100));
+    longer();
+    goes_on(location, Some(sought), None);
+    assert!(
+        broke_off(location),
+        "it stands still: this can be the tail of the file"
+    );
+    goes(Some(sought));
+    assert!(!broke_off(location), "it plays from where the viewer went");
+
+    let before = later();
+    hangs();
+    read(6000, Some(100));
+    longer();
+    goes(Some(before));
+    assert!(broke_off(location), "a seek from before the read");
+    let _ = DirectStream::open(location);
 }
 
 /// #1762: the engine cannot tell a film that was cut short from one that has ended.

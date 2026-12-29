@@ -706,10 +706,13 @@ impl BlockCache {
 /// A film with a read that failed, and what was read since.
 struct Broken {
     location: String,
-    /// Where in the file, and when.
+    /// Where in the file.
     offset: u64,
+    /// When it was asked for, and when it failed: a server can hang for seconds in between.
+    began: Instant,
     failed: Instant,
-    /// The last read that went well after it.
+    /// The first and the last read that went well after it.
+    first_well: Option<Instant>,
     well: Option<Instant>,
     /// The first one that brought what had failed.
     resumed: Option<Instant>,
@@ -726,8 +729,9 @@ fn broken() -> MutexGuard<'static, VecDeque<Broken>> {
     BROKEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A read of the stream at `location` from `offset` on brought `count` bytes, or failed.
-fn remember(location: &str, offset: u64, count: Option<usize>) {
+/// A read of the stream at `location` from `offset` on, asked for at `began`, brought `count` bytes,
+/// or failed.
+fn remember(location: &str, began: Instant, offset: u64, count: Option<usize>) {
     if location.is_empty() {
         return; // a sidecar or a still: nobody asks about it
     }
@@ -741,13 +745,16 @@ fn remember(location: &str, offset: u64, count: Option<usize>) {
         broken.push_back(Broken {
             location: location.to_owned(),
             offset,
+            began,
             failed: now,
+            first_well: None,
             well: None,
             resumed: None,
         });
         return;
     };
     if let Some(it) = broken.iter_mut().find(|it| it.location == location) {
+        it.first_well.get_or_insert(now);
         it.well = Some(now);
         if (offset..offset + count as u64).contains(&it.offset) {
             it.resumed.get_or_insert(now);
@@ -758,8 +765,8 @@ fn remember(location: &str, offset: u64, count: Option<usize>) {
 /// For the tests of the engine, which have no server: see [`remember`].
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
-pub fn stream_read(location: &str, offset: u64, count: Option<usize>) {
-    remember(location, offset, count);
+pub fn stream_read(location: &str, began: Instant, offset: u64, count: Option<usize>) {
+    remember(location, began, offset, count);
 }
 
 /// Whether the stream at `location` stopped because the server or the account went away, and not
@@ -772,15 +779,22 @@ pub fn broke_off(location: &str) -> bool {
 }
 
 /// The film at `location` has its playhead at a real place now. `sought`: the last seek of the
-/// viewer. `plays_since`: since when it has been going forward by itself. A break is over when the
-/// server answered to a later seek of the viewer, or when the film plays on from what had failed.
-pub fn goes_on(location: &str, sought: Option<Instant>, plays_since: Option<Instant>) {
+/// viewer. `plays`: since when it has been going forward by itself, and its last step so far. A
+/// break is over in three cases:
+/// - the server answered to a seek that came after the failure;
+/// - the film plays on from what had failed;
+/// - the viewer sought while the read that failed was still waiting, and the film plays on from what
+///   came after it. The seek alone proves nothing here: it can stay in what was read before.
+pub fn goes_on(location: &str, sought: Option<Instant>, plays: Option<(Instant, Instant)>) {
+    let plays_from = |from: Option<Instant>| {
+        plays.zip(from).is_some_and(|((since, last), from)| {
+            last.saturating_duration_since(since.max(from)) >= PLAYS_ON
+        })
+    };
     let over = |it: &Broken| {
         let answered = sought.is_some_and(|at| at > it.failed && it.well > Some(at));
-        let plays = plays_since
-            .zip(it.resumed)
-            .is_some_and(|(since, resumed)| since.max(resumed).elapsed() >= PLAYS_ON);
-        answered || plays
+        let left = sought.is_some_and(|at| at > it.began && it.first_well > Some(at));
+        answered || plays_from(it.resumed) || left && plays_from(it.first_well)
     };
     broken().retain(|it| it.location != location || !over(it));
 }
@@ -902,12 +916,12 @@ impl DirectStream {
 
     /// Return a bounded window for the decoder to copy to its own buffer.
     pub fn read_chunk(&mut self, limit: usize) -> io::Result<&[u8]> {
-        let from = self.offset;
+        let (began, from) = (Instant::now(), self.offset);
         let read = self.read_next(limit);
         // An empty one, at the end or for nothing, says nothing about the server.
         let count = read.as_ref().ok().map(|(_, count)| *count);
         if count != Some(0) {
-            remember(&self.location, from, count);
+            remember(&self.location, began, from, count);
         }
         let (start, count) = read?;
         Ok(&self.cache.newest()[start..start + count])

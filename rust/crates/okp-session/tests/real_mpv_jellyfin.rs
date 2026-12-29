@@ -552,6 +552,39 @@ fn a_film_whose_server_came_back_is_watched_to_its_end() {
     root.close().unwrap();
 }
 
+/// The server hangs on the first seek, and the viewer seeks further before that read fails. The film
+/// goes on from there, and the end that it plays to is the end.
+#[test]
+fn a_film_that_left_a_hanging_seek_is_watched_to_its_end() {
+    use std::sync::atomic::Ordering;
+    let _lock = engine_lock();
+    let root = unique_temp_dir("okp-jellyfin-left");
+    let Some(mut film) = LibraryFilm::plays(root.path(), true, 0.0) else {
+        return;
+    };
+    let place = |film: &LibraryFilm| film.session.snapshot().time_pos;
+    film.until("it plays", |film| place(film).is_some_and(|at| at > 0.3));
+    let seek = |film: &LibraryFilm, seconds| {
+        film.session.dispatch(&Command::Seek {
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact,
+            seconds,
+        });
+        std::thread::sleep(Duration::from_millis(400));
+    };
+    film.hangs.store(true, Ordering::SeqCst);
+    seek(&film, 3.0);
+    assert!(film.session.snapshot().seeking, "the server hangs");
+    film.hangs.store(false, Ordering::SeqCst);
+    seek(&film, 4.5);
+    film.until("it was watched to its end", |film| {
+        film.rounds == 1 || !film.failures.is_empty()
+    });
+    assert_eq!(film.failures, [] as [&str; 0]);
+    drop(film);
+    root.close().unwrap();
+}
+
 /// The film goes on from a kept place, and the connection breaks before its first picture. The
 /// engine, which holds the end, then stands at the full length, and that is no place.
 #[test]
