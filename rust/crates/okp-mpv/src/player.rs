@@ -39,6 +39,11 @@ const LEGACY_TRANSPARENT_SUBTITLE_BACKGROUND: &str = "0.0/0.0";
 const TEXT_DIRECTION_OPTIONS: [&str; 2] = ["sub-ass-force-style", "sub-ass-style-overrides"];
 /// libass: the base direction of a line is that of its first letter.
 const FOLLOW_TEXT_DIRECTION: &str = "Encoding=-1";
+/// Later libmpv follows the text by itself, and this lays the lines out from the left again.
+const FROM_THE_LEFT_OPTION: &str = "sub-vsfilter-bidi-compat";
+/// The layout from the left, as a style. libmpv builds a track anew only when a style changes, and
+/// a track that has been on the screen keeps its direction until then.
+const FROM_THE_LEFT: &str = "Encoding=1";
 const DEFERRED_TERMINATE_TIMEOUT: Duration = Duration::from_millis(250);
 const WAYLAND_EMBED_DISPLAY_OPTION: &str = "wayland-embed-display";
 const WAYLAND_EMBED_PARENT_OPTION: &str = "wayland-embed-parent";
@@ -1714,9 +1719,9 @@ impl Mpv {
         self.set_option_if_supported("secondary-sub-ass-override", "scale")?;
         // libass lays every line out from the left unless it is told to look at the text.
         // The session turns this off for the tracks it would harm.
-        self.viewer_chose_direction = options
-            .iter()
-            .any(|(name, _)| TEXT_DIRECTION_OPTIONS.contains(&name.as_str()));
+        self.viewer_chose_direction = options.iter().any(|(name, _)| {
+            TEXT_DIRECTION_OPTIONS.contains(&name.as_str()) || name == FROM_THE_LEFT_OPTION
+        });
         #[cfg(target_os = "macos")]
         if !self.viewer_chose_direction {
             self.set_option_if_supported(TEXT_DIRECTION_OPTIONS[0], FOLLOW_TEXT_DIRECTION)?;
@@ -2852,9 +2857,10 @@ impl Mpv {
         self.command(&["set", "sid", &value])
     }
 
-    /// Only the Mac's libmpv has been looked at with this, and the viewer's mpv.conf decides.
+    /// Only the libmpv of the Mac and of Linux have been looked at with this, and the viewer's
+    /// mpv.conf decides.
     pub fn offers_subtitle_text_direction(&self) -> bool {
-        cfg!(target_os = "macos") && !self.viewer_chose_direction
+        cfg!(any(target_os = "macos", target_os = "linux")) && !self.viewer_chose_direction
     }
 
     /// Take the direction of each subtitle line from its text, or lay all of them out from the
@@ -2863,7 +2869,15 @@ impl Mpv {
         if !self.offers_subtitle_text_direction() {
             return Ok(());
         }
-        let style = if follow { FOLLOW_TEXT_DIRECTION } else { "" };
+        let from_the_left = if follow { "no" } else { "yes" };
+        let follows_by_itself = self
+            .set_string_property(&format!("options/{FROM_THE_LEFT_OPTION}"), from_the_left)
+            .is_ok();
+        let style = match (follows_by_itself, follow) {
+            (true, true) | (false, false) => "",
+            (true, false) => FROM_THE_LEFT,
+            (false, true) => FOLLOW_TEXT_DIRECTION,
+        };
         self.command(&["set", TEXT_DIRECTION_OPTIONS[0], style])
     }
 
@@ -5696,6 +5710,39 @@ mod tests {
         assert_eq!(style(&mpv), "");
         mpv.follow_subtitle_text_direction(true).unwrap();
         assert_eq!(style(&mpv), "Encoding=-1");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_track_is_laid_out_from_the_left_only_when_it_needs_that() {
+        if !enter_real_mpv_case(
+            "text-direction",
+            "player::tests::a_track_is_laid_out_from_the_left_only_when_it_needs_that",
+        ) {
+            return;
+        }
+        let read = |mpv: &Mpv, name: &str| mpv.reader().get_string(name).ok().flatten();
+        let mpv = test_mpv();
+        let by_itself = read(&mpv, "options/sub-vsfilter-bidi-compat").is_some();
+        assert!(mpv.offers_subtitle_text_direction());
+        for (follow, compat, style) in [
+            (false, "yes", if by_itself { "Encoding=1" } else { "" }),
+            (true, "no", if by_itself { "" } else { "Encoding=-1" }),
+        ] {
+            mpv.follow_subtitle_text_direction(follow).unwrap();
+            if by_itself {
+                assert_eq!(
+                    read(&mpv, "options/sub-vsfilter-bidi-compat").as_deref(),
+                    Some(compat)
+                );
+            }
+            assert_eq!(read(&mpv, "sub-ass-force-style").as_deref(), Some(style));
+        }
+        let own = [("sub-vsfilter-bidi-compat".to_owned(), "yes".to_owned())];
+        if by_itself {
+            let mpv = Mpv::new_with_options("no", &own).unwrap();
+            assert!(!mpv.offers_subtitle_text_direction(), "the viewer decides");
+        }
     }
 
     #[cfg(target_os = "macos")]

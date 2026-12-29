@@ -841,6 +841,7 @@ fn start_native_mpv(
         state.native_video_plane = Some(plane);
         state.native_render_loop = Some(render_loop);
         state.mpv = Some(mpv);
+        state.text_direction = None; // the new engine follows the text
     }
     // A plane built into an already-rounded shell has to pick the mask up at
     // creation; it is square only while maximized or fullscreen (#778).

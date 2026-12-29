@@ -14,7 +14,8 @@ use crate::tracks::ShownSubtitle;
 type Waker = Arc<dyn Fn() + Send + Sync>;
 type Answer = Arc<Mutex<Option<bool>>>;
 
-pub(crate) struct TextDirection {
+/// Follows the subtitles on the screen for one engine.
+pub struct TextDirection {
     /// The opening they are shown in: the file behind the same path may be another by the next.
     generation: u64,
     shown: Vec<ShownSubtitle>,
@@ -27,7 +28,9 @@ pub(crate) struct TextDirection {
 }
 
 impl TextDirection {
-    pub(crate) fn new(wake: Waker) -> Self {
+    /// `wake` is called from another thread when a file has been read.
+    #[must_use]
+    pub fn new(wake: Waker) -> Self {
         Self {
             generation: 0,
             shown: Vec::new(),
@@ -40,7 +43,7 @@ impl TextDirection {
     }
 
     /// Tell the engine through `set` when the subtitles on the screen need the other setting.
-    pub(crate) fn update(
+    pub fn update(
         &mut self,
         generation: u64,
         shown: Vec<ShownSubtitle>,
