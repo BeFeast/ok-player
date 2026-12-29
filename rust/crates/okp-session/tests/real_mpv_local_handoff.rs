@@ -2920,7 +2920,7 @@ printf 'OKP-META\tv3p1keep111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
     );
 
     // Sub-case A: Split A/V last-step file disappearance right after publish on okpyt://.
-    {
+    for attempt in 1..=3 {
         let root_a = TestDir::new("v3_red_p1_1_split_missing");
         let cache_a = root_a.path().join("cache");
         let pcm_a = root_a.path().join("pcm_a.raw");
@@ -3085,18 +3085,29 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
         assert!(pcm_before_a > 0);
 
         fs::write(&gate_a, b"go").expect("release split last-step download");
-        // Race cached file removal right as entry_count == 1 publishes (2ms poll window).
+        // Remove the files after publication, while the handoff can still reject them.
         let publish_deadline = Instant::now() + Duration::from_secs(12);
         let mut published = false;
+        let mut last_unpublished = Instant::now();
         while Instant::now() < publish_deadline {
             let _ = session_a.drain_events();
+            let polled_at = Instant::now();
             if replay_query(&session_a).entry_count == 1 {
                 published = true;
                 break;
             }
+            last_unpublished = polled_at;
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(published, "expected replay cache publish for v3spllast11");
+        if replay_query(&session_a).active_source_state == ReplayCacheSourceState::PlayingCached {
+            let gap = last_unpublished.elapsed();
+            assert!(
+                gap > Duration::from_millis(100) && attempt < 3,
+                "split handoff committed before removal on attempt {attempt} (poll gap {gap:?})"
+            );
+            continue;
+        }
         let files_dir_a = cache_a.join("replay-cache/files");
         if let Ok(entries) = fs::read_dir(&files_dir_a) {
             for entry in entries.flatten() {
@@ -3132,6 +3143,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
             replay_query(&session_a).active_source_state,
             ReplayCacheSourceState::PlayingCached
         );
+        break;
     }
 
     // Sub-case B: Split A/V companion audio mismatch must stay atomic and consistent.

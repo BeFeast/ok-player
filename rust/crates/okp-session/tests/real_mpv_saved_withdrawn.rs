@@ -2,7 +2,7 @@
 //! after Play, while a local track is playing. The only origin is a loopback
 //! fixture.
 mod common;
-use common::{engine_lock, headless_config, wait_for, write_two_audio_fixture};
+use common::{engine_lock, headless_config, wait_for, write_tone, write_two_audio_fixture};
 use okp_core::jellyfin::{Jellyfin, direct_play_title, is_unavailable_playlist_stream};
 use okp_session::{
     Session,
@@ -210,10 +210,16 @@ fn open_saved(
 fn saved_edition_withdrawn_after_play_is_skipped_and_retried() {
     let _lock = engine_lock();
     let root = unique_temp_dir("okp-session-1309-withdrawn");
-    write_two_audio_fixture(root.path());
-    let first = MediaSource::local(&root.path().join("first.wav"));
-    let last = MediaSource::local(&root.path().join("second.wav"));
-    let bytes = std::fs::read(root.path().join("first.wav")).unwrap();
+    let first_path = root.path().join("first.wav");
+    let last_path = root.path().join("second.wav");
+    let retry_path = root.path().join("retry.wav");
+    // The first row reaches EOF on its own. The other two stay available for observation.
+    write_tone(&first_path, 2);
+    write_tone(&last_path, 60);
+    write_tone(&retry_path, 60);
+    let first = MediaSource::local(&first_path);
+    let last = MediaSource::local(&last_path);
+    let bytes = std::fs::read(retry_path).unwrap();
     let retried = Arc::new(AtomicBool::new(false));
     let explicit = Arc::clone(&retried);
     let recheck = Arc::clone(&retried);

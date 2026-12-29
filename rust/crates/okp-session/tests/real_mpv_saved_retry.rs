@@ -1,12 +1,12 @@
 //! Offscreen session proof for #1309. The only origin is a loopback fixture.
 mod common;
-use common::{engine_lock, headless_config, wait_for, write_two_audio_fixture};
+use common::{engine_lock, headless_config, wait_for, write_tone};
 use okp_core::jellyfin::{Jellyfin, direct_play_title, is_unavailable_playlist_stream};
 use okp_session::{
     Session,
     protocol::{
         Command, DispatchResult, MediaSource, PlaylistAction, PlaylistState, Query, QueryResult,
-        Status,
+        SeekMode, SeekPrecision, Status,
     },
 };
 use okp_test_fixtures::unique_temp_dir;
@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 const ITEM: &str = "00000000000000000000000000000003";
+const TONE_SECONDS: u32 = 60;
 
 fn playlist(session: &Session) -> PlaylistState {
     let QueryResult::Playlist { playlist } = session.query(&Query::Playlist {}) else {
@@ -33,10 +34,13 @@ fn playlist(session: &Session) -> PlaylistState {
 fn saved_wav_missing_jellyfin_wav_and_retry() {
     let _lock = engine_lock();
     let root = unique_temp_dir("okp-session-1309");
-    write_two_audio_fixture(root.path());
-    let first = MediaSource::local(&root.path().join("first.wav"));
-    let last = MediaSource::local(&root.path().join("second.wav"));
-    let bytes = std::fs::read(root.path().join("first.wav")).unwrap();
+    let first_path = root.path().join("first.wav");
+    let last_path = root.path().join("second.wav");
+    write_tone(&first_path, TONE_SECONDS);
+    write_tone(&last_path, TONE_SECONDS);
+    let first = MediaSource::local(&first_path);
+    let last = MediaSource::local(&last_path);
+    let bytes = std::fs::read(first_path).unwrap();
     let socket = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     socket.set_nonblocking(true).unwrap();
     let url = format!("http://{}", socket.local_addr().unwrap());
@@ -184,7 +188,8 @@ fn saved_wav_missing_jellyfin_wav_and_retry() {
         wait_for(|| {
             let s = session.snapshot();
             s.source.as_ref() == Some(&first)
-                && s.duration.is_some_and(|d| (d - 2.0).abs() < 0.1)
+                && s.duration
+                    .is_some_and(|d| (d - f64::from(TONE_SECONDS)).abs() < 0.1)
                 && s.status == Status::Paused
         }),
         "first WAV did not load: {:?}",
@@ -207,9 +212,16 @@ fn saved_wav_missing_jellyfin_wav_and_retry() {
         "first WAV never advanced: {:?}",
         session.snapshot()
     );
-    println!(
-        "PASS 1 / first.wav decoded, duration 2 s, clock advancing, unavailable Jellyfin row retained"
-    );
+    println!("PASS 1 / first.wav decoded, clock advancing, unavailable Jellyfin row retained");
+    // Prove automatic advance at EOF without playing the entire fixture.
+    assert!(matches!(
+        session.dispatch(&Command::Seek {
+            seconds: f64::from(TONE_SECONDS) - 1.0,
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact,
+        }),
+        DispatchResult::Accepted { .. }
+    ));
     assert!(
         wait_for(|| {
             let s = session.snapshot();
@@ -245,7 +257,8 @@ fn saved_wav_missing_jellyfin_wav_and_retry() {
             let s = session.snapshot();
             s.source.as_ref() == Some(&sources[1])
                 && s.status == Status::Playing
-                && s.duration.is_some_and(|d| (d - 2.0).abs() < 0.1)
+                && s.duration
+                    .is_some_and(|d| (d - f64::from(TONE_SECONDS)).abs() < 0.1)
                 && s.time_pos.is_some_and(|t| t > 0.02)
         }),
         "retry did not play: {:?}",
