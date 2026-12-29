@@ -45,46 +45,50 @@ impl Host {
                 if away.load(Ordering::SeqCst) {
                     continue;
                 }
-                let request = read_request(&stream);
-                let path = request.line.split_whitespace().nth(1).unwrap().to_owned();
-                log.lock().unwrap().push(path.clone());
-                let rows = json!([{"Id":ID,"Name":"A Night at Sea","Type":"Movie",
-                    "MediaSources":sources()}]);
-                let mut headers = String::new();
-                let mut status = 200;
-                let body = if path == "/Users/AuthenticateByName" {
-                    json!({"User":{"Name":"Ada","Id":Uuid::from_u128(33)},
-                        "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"})
-                    .to_string()
-                    .into_bytes()
-                } else if path.contains("/PlaybackInfo") {
-                    json!({"MediaSources":sources()}).to_string().into_bytes()
-                } else if path.contains("/Subtitles/") {
-                    b"1\n00:00:01,000 --> 00:00:02,000\nHarbour\n".to_vec()
-                } else if path.starts_with("/Videos/") {
-                    let range = request.range.strip_prefix("bytes=").unwrap();
-                    let (from, to) = range.split_once('-').unwrap();
-                    let (from, to): (usize, usize) = (from.parse().unwrap(), to.parse().unwrap());
-                    headers =
-                        format!("Content-Range: bytes {from}-{to}/{FILM}\r\nETag: \"one\"\r\n");
-                    status = 206;
-                    vec![7; to + 1 - from]
-                } else if path.starts_with("/Items?") && path.contains("ids=") {
-                    let gone = hidden.load(Ordering::SeqCst);
-                    let rows = if gone { json!([]) } else { rows };
-                    json!({"Items":rows}).to_string().into_bytes()
-                } else {
-                    json!({"Items":rows,"TotalRecordCount":1})
+                let (log, hidden) = (log.clone(), hidden.clone());
+                // An open film that nobody reads on holds its answer up, and only its own.
+                thread::spawn(move || {
+                    let request = read_request(&stream);
+                    let path = request.line.split_whitespace().nth(1).unwrap().to_owned();
+                    log.lock().unwrap().push(path.clone());
+                    let rows = json!([{"Id":ID,"Name":"A Night at Sea","Type":"Movie",
+                        "MediaSources":sources()}]);
+                    let mut headers = String::new();
+                    let mut status = 200;
+                    let body = if path == "/Users/AuthenticateByName" {
+                        json!({"User":{"Name":"Ada","Id":Uuid::from_u128(33)},
+                            "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"})
                         .to_string()
                         .into_bytes()
-                };
-                // The reader may be gone by now.
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
-                    body.len()
-                )
-                .and_then(|()| stream.write_all(&body));
+                    } else if path.contains("/PlaybackInfo") {
+                        json!({"MediaSources":sources()}).to_string().into_bytes()
+                    } else if path.contains("/Subtitles/") {
+                        b"1\n00:00:01,000 --> 00:00:02,000\nHarbour\n".to_vec()
+                    } else if path.starts_with("/Videos/") {
+                        let range = request.range.strip_prefix("bytes=").unwrap();
+                        let (from, to) = range.split_once('-').unwrap();
+                        let (from, to): (usize, usize) = (from.parse().unwrap(), to.parse().unwrap());
+                        headers =
+                            format!("Content-Range: bytes {from}-{to}/{FILM}\r\nETag: \"one\"\r\n");
+                        status = 206;
+                        vec![7; to + 1 - from]
+                    } else if path.starts_with("/Items?") && path.contains("ids=") {
+                        let gone = hidden.load(Ordering::SeqCst);
+                        let rows = if gone { json!([]) } else { rows };
+                        json!({"Items":rows}).to_string().into_bytes()
+                    } else {
+                        json!({"Items":rows,"TotalRecordCount":1})
+                            .to_string()
+                            .into_bytes()
+                    };
+                    // The reader may be gone by now.
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .and_then(|()| stream.write_all(&body));
+                });
             }
         });
         host
