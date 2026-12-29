@@ -292,6 +292,7 @@ fn apply_endfile_diagnostic(
 
 /// Return to idle: nothing is open and Up Next is empty.
 pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
+    crate::file_choices::settle_server_film(&mut state.borrow_mut());
     retire_loaded_media(state);
     let mut state = state.borrow_mut();
     state.playlist.closed();
@@ -645,6 +646,7 @@ fn prepare_history_open_at(
     url_start: Option<f64>,
 ) -> Option<f64> {
     let mut state = state.borrow_mut();
+    crate::file_choices::settle_server_film(&mut state);
     crate::music_lane::note_external_open(&mut state);
     let start = state
         .next_launch_directives
@@ -736,6 +738,7 @@ pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
                     outcome.played |= restart_current_file(state);
                 } else if crate::queue_resume::title_on_its_way(&state.borrow()) {
                     // It opens from this queue once its server answers.
+                    crate::file_choices::settle_server_film(&mut state.borrow_mut());
                     retire_loaded_media(state);
                 } else {
                     // okp-core has resolved this end to no follow-up item (auto-advance is
@@ -2515,6 +2518,7 @@ pub(crate) fn save_current_preferences_with_subtitle_delay(
     subtitle_delay: f64,
 ) {
     save_current_preferences_impl(state, Some(subtitle_delay), None, None);
+    crate::file_choices::delay_asked(&mut state.borrow_mut());
 }
 
 /// Persist the subtitle scale just sent to mpv instead of re-reading the asynchronous observed
@@ -2633,6 +2637,7 @@ pub(crate) fn speed_matches(left: f64, right: f64) -> bool {
 pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
     refresh_history(state);
     record_observed_progress(state);
+    crate::file_choices::settle_server_film(&mut state.borrow_mut());
     state.borrow_mut().history.save_progress();
 }
 
@@ -3367,7 +3372,7 @@ pub(crate) fn load_subtitle_import(
 
     match result {
         Some(Ok(())) => {
-            crate::file_choices::subtitle_added(&mut state.borrow_mut());
+            crate::file_choices::subtitle_added(&mut state.borrow_mut(), &path);
             true
         }
         Some(Err(error)) => {
@@ -3408,7 +3413,7 @@ pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
         };
 
         if matches!(result, Some(Ok(()))) {
-            crate::file_choices::subtitle_added(&mut state.borrow_mut());
+            crate::file_choices::subtitle_added(&mut state.borrow_mut(), &path);
         } else {
             retry.push(path);
         }
@@ -3600,6 +3605,35 @@ mod queue_tests {
             history::HistoryStore::open_test(history_path).resume_position_for_source(&source),
             Some(140.0)
         );
+    }
+
+    #[test]
+    fn history_is_cleared_with_the_chosen_subtitles_or_not_at_all() {
+        use okp_core::jellyfin::{SubtitleChoices, SubtitleMemory};
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let path = root.path().join("movie.mkv");
+        fs::write(&path, []).expect("test media should be written");
+        let chosen = root.path().join("jellyfin-subtitles.json");
+        fs::write(&chosen, r#"{"a":{"used":1,"delay":0,"pick":{"off":{}}}}"#).unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(root.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        let choices = SubtitleChoices::at(chosen.clone());
+        state.borrow_mut().server_film.memory = SubtitleMemory::new(choices);
+        load_media_path(&state, path);
+        progress_save(&state, 120.0);
+
+        // Another player writes, and does not come to an end.
+        let other = fs::File::create(chosen.with_extension("json.lock")).unwrap();
+        other.lock().unwrap();
+        assert!(crate::playback::clear_history_state(&mut state.borrow_mut()).is_err());
+        assert_eq!(state.borrow().history.entry_count(), 1);
+        assert!(chosen.exists());
+        drop(other);
+        let cleared = crate::playback::clear_history_state(&mut state.borrow_mut());
+        assert_eq!(cleared.unwrap(), 1);
+        assert!(!chosen.exists());
     }
 
     #[test]
