@@ -1,0 +1,310 @@
+import AVFoundation
+import AVKit
+import Security
+import SwiftUI
+
+private struct ReplayConnectionSettings: Codable {
+    let address: String
+    let deviceToken: String
+
+    enum CodingKeys: String, CodingKey {
+        case address
+        case deviceToken = "device_token"
+    }
+
+    private static let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "com.befeast.okplayer.tv.replay-library",
+        kSecAttrAccount as String: "device",
+        kSecAttrSynchronizable as String: false,
+    ]
+
+    static func load() -> Self? {
+        var query = query
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var value: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
+              let data = value as? Data else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    func save() -> Bool {
+        guard let data = try? JSONEncoder().encode(self) else { return false }
+        let change = [kSecValueData as String: data]
+        let status = SecItemUpdate(Self.query as CFDictionary, change as CFDictionary)
+        if status == errSecItemNotFound {
+            let item = Self.query.merging(change) { _, new in new }
+            return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        }
+        return status == errSecSuccess
+    }
+}
+
+private struct ReplayVideo: Codable, Identifiable {
+    struct Metadata: Codable {
+        let title: String?
+        let channel: String?
+    }
+
+    let id: String
+    let state: String
+    let metadata: Metadata
+    let positionMs: UInt64
+
+    var playable: Bool { state == "ready" || state == "saved" }
+
+    enum CodingKeys: String, CodingKey {
+        case id, state, metadata
+        case positionMs = "position_ms"
+    }
+}
+
+private struct ReplayReply: Codable {
+    var videos: [ReplayVideo]?
+    var url: URL?
+    var positionMs: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case videos, url
+        case positionMs = "position_ms"
+    }
+}
+
+/// Calls serialize on the same worker as stream teardown and progress updates.
+private final class ReplayConnection: @unchecked Sendable {
+    private let worker = DispatchQueue(label: "OKPlayer.TV.ReplayLibrary")
+    private var handle: OpaquePointer?
+
+    deinit { if let handle { okp_replay_library_free(handle) } }
+
+    func configure(_ settings: ReplayConnectionSettings) async -> Bool {
+        guard let data = try? JSONEncoder().encode(settings) else { return false }
+        return await withCheckedContinuation { continuation in
+            worker.async { [self] in
+                if let handle { okp_replay_library_free(handle) }
+                handle = String(decoding: data, as: UTF8.self).withCString(okp_replay_library_new)
+                continuation.resume(returning: handle != nil)
+            }
+        }
+    }
+
+    func request(_ operation: String, id: String? = nil, position: Double? = nil) async -> ReplayReply? {
+        await withCheckedContinuation { continuation in
+            send(operation, id: id, position: position) { continuation.resume(returning: $0) }
+        }
+    }
+
+    func send(
+        _ operation: String, id: String? = nil, position: Double? = nil,
+        reply: @escaping @Sendable (ReplayReply?) -> Void = { _ in }
+    ) {
+        var fields: [String: Any] = ["action": operation]
+        if let id { fields["id"] = id }
+        if let position, position.isFinite, (0...Double(Int32.max)).contains(position) {
+            fields["position_ms"] = UInt64((position * 1000).rounded())
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: fields) else {
+            reply(nil)
+            return
+        }
+        worker.async { [self] in
+            guard let handle,
+                  let result = String(decoding: data, as: UTF8.self).withCString({
+                      okp_replay_library_request(handle, $0)
+                  }) else {
+                reply(nil)
+                return
+            }
+            defer { okp_string_free(result) }
+            reply(try? JSONDecoder().decode(ReplayReply.self, from: Data(String(cString: result).utf8)))
+        }
+    }
+}
+
+@MainActor
+struct TVReplayLibrary: View {
+    let close: () -> Void
+
+    @State private var connection = ReplayConnection()
+    @State private var address = ""
+    @State private var token = ""
+    @State private var editingConnection = false
+    @State private var videos: [ReplayVideo] = []
+    @State private var problem: String?
+    @State private var opening = false
+    @State private var removing: ReplayVideo?
+    @State private var active: ReplayVideo?
+    @State private var player: AVPlayer?
+    @State private var timeObserver: Any?
+    @State private var pauseObserver: NSKeyValueObservation?
+
+    var body: some View {
+        Group {
+            if let player {
+                ReplayPlayer(player: player)
+                    .ignoresSafeArea()
+            } else if editingConnection {
+                VStack(spacing: 20) {
+                    TextField("HTTPS address", text: $address)
+                        .textContentType(.URL)
+                        .autocorrectionDisabled()
+                    SecureField("Device token", text: $token)
+                    Button("Connect") { Task { await connect() } }
+                }
+                .frame(maxWidth: 900)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 20) {
+                        ForEach(videos) { video in
+                            Button {
+                                Task { await play(video) }
+                            } label: {
+                                VStack(alignment: .leading) {
+                                    Text(video.metadata.title ?? "YouTube video")
+                                    if let channel = video.metadata.channel {
+                                        Text(channel).font(.caption)
+                                    }
+                                }
+                            }
+                            .disabled(opening)
+                            .contextMenu {
+                                if video.state == "ready" {
+                                    Button("Save to YouTube Library") { Task { await change("save", video) } }
+                                }
+                                Button("Delete…", role: .destructive) { removing = video }
+                            }
+                        }
+                        if videos.isEmpty && problem == nil { Text("No shared videos yet.") }
+                    }
+                }
+            }
+            if let problem { Text(problem).font(.callout) }
+            if player == nil {
+                HStack {
+                    Button("Back", action: close)
+                    if !editingConnection {
+                        Button("Refresh") { Task { await refresh() } }
+                        Button("Connection Settings") { editingConnection = true }
+                    }
+                }
+            }
+        }
+        .task {
+            if let settings = ReplayConnectionSettings.load(), await connection.configure(settings) {
+                address = settings.address
+                await refresh()
+            } else {
+                editingConnection = true
+            }
+        }
+        .onExitCommand {
+            if let player { finish(player) } else { close() }
+        }
+        .onDisappear { if let player { finish(player) } }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
+            if let player, let item = note.object as? AVPlayerItem, item === player.currentItem {
+                finish(player)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { note in
+            if let player, let item = note.object as? AVPlayerItem, item === player.currentItem {
+                finish(player)
+                problem = "Could not play the shared copy."
+            }
+        }
+        .alert("Delete from the replay server?", isPresented: Binding(
+            get: { removing != nil }, set: { if !$0 { removing = nil } }
+        ), presenting: removing) { video in
+            Button("Delete", role: .destructive) { Task { await change("delete", video) } }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func connect() async {
+        let settings = ReplayConnectionSettings(address: address.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                deviceToken: token)
+        guard await connection.configure(settings), await refresh(), settings.save() else {
+            problem = "Could not connect. Check the address and device token."
+            return
+        }
+        token = ""
+        editingConnection = false
+    }
+
+    @discardableResult
+    private func refresh() async -> Bool {
+        guard let reply = await connection.request("list"), let videos = reply.videos else {
+            problem = "The replay server is unavailable."
+            self.videos = []
+            return false
+        }
+        problem = nil
+        self.videos = videos.filter(\.playable)
+        return true
+    }
+
+    private func change(_ action: String, _ video: ReplayVideo) async {
+        guard await connection.request(action, id: video.id) != nil else {
+            problem = "The replay server could not update this copy."
+            return
+        }
+        await refresh()
+    }
+
+    private func play(_ video: ReplayVideo) async {
+        opening = true
+        defer { opening = false }
+        guard let reply = await connection.request("open", id: video.id), let url = reply.url else {
+            problem = "Could not open the shared copy."
+            return
+        }
+        problem = nil
+        let player = AVPlayer(url: url)
+        let seconds = Double(reply.positionMs ?? video.positionMs) / 1000
+        if seconds > 0 {
+            player.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000),
+                        toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        let connection = connection
+        active = video
+        self.player = player
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 1),
+                                                      queue: .main) { time in
+            connection.send("progress", id: video.id, position: time.seconds)
+        }
+        pauseObserver = player.observe(\.timeControlStatus, options: [.new]) { observed, _ in
+            if observed.timeControlStatus == .paused {
+                connection.send("progress", id: video.id, position: observed.currentTime().seconds)
+            }
+        }
+        player.play()
+    }
+
+    private func finish(_ player: AVPlayer) {
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        pauseObserver = nil
+        if let active {
+            connection.send("progress", id: active.id, position: player.currentTime().seconds)
+        }
+        connection.send("close")
+        player.pause()
+        self.player = nil
+        active = nil
+    }
+}
+
+private struct ReplayPlayer: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.player = player
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        controller.player = player
+    }
+}

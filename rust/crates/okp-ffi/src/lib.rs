@@ -72,6 +72,8 @@ mod queue_resume;
 pub use queue_resume::*;
 mod remote;
 pub use remote::*;
+mod replay_library;
+pub use replay_library::*;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
 mod save_video;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]

@@ -153,3 +153,87 @@ fn only_observed_playback_time_counts() {
     assert!(!watch.sample(Duration::from_secs(200), true));
     assert!(watch.sample(second, true));
 }
+
+#[test]
+#[ignore = "requires the replay service and a synthetic video fixture"]
+fn replay_service_roundtrip() {
+    let endpoint = std::env::var("OKP_REPLAY_TEST_ENDPOINT").unwrap();
+    let fixture = std::fs::read(std::env::var_os("OKP_REPLAY_TEST_MP4").unwrap()).unwrap();
+    let client = |token: &str| {
+        Client::connect(&endpoint, token, Arc::new(AtomicBool::new(false)), true).unwrap()
+    };
+    let desktop = client("synthetic-desktop-device-token-123456");
+    let television = client("synthetic-tv-device-token-123456789");
+    let id = id();
+    desktop.delete(&id).unwrap();
+    let requested = desktop
+        .request_copy(
+            &id,
+            Some(720),
+            &Metadata {
+                title: Some("Replay fixture".to_owned()),
+                channel: Some("Test channel".to_owned()),
+                published_at: Some("2024-01-15".to_owned()),
+                chapters: vec![Chapter {
+                    start_ms: 0,
+                    title: "Start".to_owned(),
+                }],
+                ..Metadata::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(requested.id, id);
+    let await_state = |state: State| {
+        for _ in 0..100 {
+            let record = desktop.get(&id).unwrap().unwrap();
+            if record.state == state {
+                return record;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("service did not reach {state:?}");
+    };
+    await_state(State::NeedsUpload);
+    desktop.progress(&id, 1_000).unwrap();
+    let hash: String = Sha256::digest(&fixture)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    desktop
+        .upload(&id, "video/mp4", fixture.len() as u64, &hash, &fixture[..])
+        .unwrap();
+    await_state(State::Ready);
+    desktop
+        .upload(&id, "video/mp4", fixture.len() as u64, &hash, &fixture[..])
+        .unwrap();
+    let collection = television.list().unwrap();
+    assert_eq!(collection.len(), 1);
+    assert_eq!(collection[0].position_ms, 1_000);
+    let stream = PlaybackStream::open(&television, &collection[0]).unwrap();
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build(),
+    );
+    let mut reply = agent
+        .get(stream.url())
+        .header("Range", "bytes=0-15")
+        .call()
+        .unwrap();
+    assert_eq!(reply.status(), 206);
+    let mut prefix = Vec::new();
+    reply
+        .body_mut()
+        .as_reader()
+        .read_to_end(&mut prefix)
+        .unwrap();
+    assert_eq!(prefix.len(), 16);
+    assert_eq!(&prefix[4..8], b"ftyp");
+    television.progress(&id, 1_750).unwrap();
+    assert_eq!(desktop.get(&id).unwrap().unwrap().position_ms, 1_750);
+    assert_eq!(desktop.save(&id).unwrap().state, State::Saved);
+    assert_eq!(television.get(&id).unwrap().unwrap().state, State::Saved);
+    desktop.delete(&id).unwrap();
+    desktop.delete(&id).unwrap();
+    assert!(television.list().unwrap().is_empty());
+}

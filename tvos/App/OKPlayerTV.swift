@@ -15,6 +15,7 @@ struct OKPlayerTV: App {
     @State private var session: TVSession
     @State private var confirmingSignOut = false
     @State private var showingRemote = false
+    @State private var showingReplayLibrary = false
     @State private var remote = TVRemoteModel()
     @Environment(\.scenePhase) private var phase
     private let connection: TVConnection
@@ -39,6 +40,8 @@ struct OKPlayerTV: App {
                 }
                 if showingRemote {
                     TVRemoteScreen(model: remote) { showingRemote = false }
+                } else if showingReplayLibrary {
+                    TVReplayLibrary { showingReplayLibrary = false }
                 } else if session.user != nil {
                     LibraryScreen(session: session)
                 } else {
@@ -70,7 +73,10 @@ struct OKPlayerTV: App {
                 remote.setAsleep(phase == .background)
             }
             // A question left open would keep the video off the screen.
-            .onChange(of: session.opens) { confirmingSignOut = false }
+            .onChange(of: session.opens) {
+                confirmingSignOut = false
+                if session.presentation != nil { showingReplayLibrary = false }
+            }
             .onChange(of: session.connectivity, initial: true) { _, snapshot in
                 TVReceipt.record(snapshot, playback: session.playback)
             }
@@ -102,8 +108,13 @@ struct OKPlayerTV: App {
             Text("Jellyfin").foregroundStyle(Color(.textMuted))
             Spacer()
             // The page has its own way out, and its switch must get the focus.
-            if !showingRemote { Button("Phone Remote") { showingRemote = true }.systemLabel() }
-            if !showingRemote, let user = session.user {
+            if !showingRemote && !showingReplayLibrary {
+                Button("Phone Remote") { showingRemote = true }.systemLabel()
+                if session.user != nil {
+                    Button("YouTube Library") { showingReplayLibrary = true }.systemLabel()
+                }
+            }
+            if !showingRemote && !showingReplayLibrary, let user = session.user {
                 Label(user, systemImage: "person.crop.circle")
                     .lineLimit(1).font(.callout)
                 Button("Refresh") { Task { await session.refresh() } }
