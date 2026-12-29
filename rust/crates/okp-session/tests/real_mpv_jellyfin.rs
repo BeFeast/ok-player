@@ -639,17 +639,41 @@ fn a_refused_seek_never_tells_the_end_as_the_place() {
     let _lock = engine_lock();
     for (repeats, paused) in [(true, false), (true, true), (false, false)] {
         let root = unique_temp_dir("okp-jellyfin-refused");
-        let Some(mut film) = LibraryFilm::plays(root.path(), repeats, 0.0) else {
-            return;
+        let stands = if paused {
+            Status::Paused
+        } else {
+            Status::Playing
         };
-        film.until("it plays", |film| {
-            film.session.snapshot().time_pos.is_some_and(|at| at > 0.3)
-        });
-        film.session.dispatch(&Command::SetPaused { paused });
-        film.away.store(true, std::sync::atomic::Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(100));
-        let before = film.session.snapshot().time_pos.unwrap();
-        film.session.drain_events();
+        let mut seen = Vec::new();
+        let (film, before) = loop {
+            let Some(mut film) = LibraryFilm::plays(root.path(), repeats, 0.0) else {
+                return;
+            };
+            film.until("it plays", |film| {
+                film.session.snapshot().time_pos.is_some_and(|at| at > 0.3)
+            });
+            film.session.dispatch(&Command::SetPaused { paused });
+            film.until("it stands or plays", |film| {
+                film.session.snapshot().status == stands
+            });
+            let before = film.session.snapshot().time_pos;
+            film.session.drain_events();
+            film.away.store(true, std::sync::atomic::Ordering::SeqCst);
+            // What was read before lasts for a quarter of a second. When a busy computer needs
+            // longer, the film has broken off by itself, and there is no seek to refuse.
+            let now = film.session.snapshot();
+            if let Some(before) = before
+                && now.status == stands
+                && now.time_pos.is_some()
+            {
+                break (film, before);
+            }
+            seen.push((before, now.status, now.time_pos));
+            assert!(
+                seen.len() < 10,
+                "it always breaks before the seek: {seen:?}"
+            );
+        };
         film.session.dispatch(&Command::Seek {
             mode: SeekMode::Absolute,
             precision: SeekPrecision::Exact,
