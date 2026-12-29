@@ -82,7 +82,7 @@ use crate::protocol::{
     EventBatch, KaraokeAction, MediaSource, PlaylistAction, Query, QueryEnvelope, QueryReply,
     QueryResult, QueueMode, RejectReason, ReplayCacheAction, ReplayCacheView, Route,
     SCHEMA_VERSION, SeekMode, SeekPrecision, SessionConfig, SessionSnapshot, SourceKind, Status,
-    Track, TrackKind, VideoGeometry, parse_envelope, to_json,
+    SubtitleNow, Track, TrackKind, VideoGeometry, parse_envelope, to_json,
 };
 use crate::queue_prefetch;
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
@@ -1905,6 +1905,9 @@ impl Session {
                     subtitle_carried: state.subtitle_carried == Some(state.source_generation),
                 }
             }),
+            Query::SubtitleNow {} => QueryResult::SubtitleNow {
+                answer: self.subtitle_now(),
+            },
             Query::SubtitleSearch { query, limit } => {
                 self.with_refreshed_state_mut(|state| QueryResult::SubtitleSearch {
                     search: subtitles::search_cues(
@@ -2487,6 +2490,8 @@ impl Session {
                 path,
                 language,
                 source_generation,
+                kept,
+                location,
             } => {
                 let mut state = lock(&self.shared.state);
                 state.refresh(engine, Instant::now());
@@ -2497,12 +2502,17 @@ impl Session {
                     || !snapshot.source.as_ref().is_some_and(|source| {
                         source.kind == SourceKind::Url
                             && okp_core::jellyfin::is_direct_play(&source.location)
+                            && location.as_ref().is_none_or(|it| *it == source.location)
                     })
-                    || lock(&self.settings)
-                        .as_ref()
-                        .is_some_and(|store| !store.subtitle_auto_load_external())
+                    || !kept
+                        && lock(&self.settings)
+                            .as_ref()
+                            .is_some_and(|store| !store.subtitle_auto_load_external())
                 {
                     return DispatchResult::NoOp {};
+                }
+                if state.tracks.subtitle_from(path).is_some() {
+                    return DispatchResult::Applied {}; // the player has it already
                 }
                 let file = Path::new(path);
                 if !(2..=3).contains(&language.len())
@@ -3088,6 +3098,22 @@ impl Session {
             Invocation::Perform => DispatchResult::Perform {},
             Invocation::Refuse(reason, message) => DispatchResult::Rejected { reason, message },
         }
+    }
+
+    /// The engine is asked without the lock of the session: it can be busy, and the event thread
+    /// goes on meanwhile. What it says is of the source that was open before and after that.
+    fn subtitle_now(&self) -> Option<SubtitleNow> {
+        let opening = lock(&self.shared.state).source_generation;
+        let (track_id, delay) = self.shared.engine.subtitle_and_delay_now()?;
+        self.with_refreshed_state(|state, _| {
+            let path = track_id.and_then(|id| state.tracks.external_filename(id));
+            (state.source_generation == opening).then(|| SubtitleNow {
+                source_generation: opening,
+                track_id,
+                path: path.map(str::to_owned),
+                delay,
+            })
+        })
     }
 
     /// Refresh the session under one lock and project a value from the
@@ -9337,6 +9363,14 @@ impl State {
         };
         let known = self.history.own_tracks(tracks).map(without_named);
         let picked = without_named(self.hand_picked.loaded(tracks, known)).fitting(tracks);
+        let mut named = self.pending_tracks.iter().map(|(kind, _)| *kind);
+        if known.is_none()
+            && !named.any(|kind| kind == TrackKind::Subtitle)
+            && self.hand_picked.subtitles_stay_off()
+        {
+            // Also without a track to turn off: the files of a server come later.
+            self.subtitle_carried = Some(self.source_generation);
+        }
         let mut failed = None;
         for (kind, pick) in [
             (TrackKind::Audio, picked.audio),
@@ -10596,6 +10630,9 @@ mod tests {
         screenshot_refuse: Mutex<Option<String>>,
         secondary_subtitles: Mutex<Vec<Option<i64>>>,
         preloaded_subtitles: Mutex<Vec<(String, String)>>,
+        /// What the engine answers when it is asked itself, and what happens before it does.
+        subtitle_now: Mutex<Option<(Option<i64>, f64)>>,
+        on_question: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         subtitle_styles: Mutex<Vec<Vec<(String, String)>>>,
         text_directions: Mutex<Vec<bool>>,
         no_text_direction: AtomicBool,
@@ -10840,6 +10877,14 @@ mod tests {
         fn preload_jellyfin_subtitle(&self, path: &str, language: &str) -> Result<(), String> {
             lock(&self.0.preloaded_subtitles).push((path.to_owned(), language.to_owned()));
             Ok(())
+        }
+
+        fn subtitle_and_delay_now(&self) -> Option<(Option<i64>, f64)> {
+            let meanwhile = lock(&self.0.on_question).take();
+            if let Some(meanwhile) = meanwhile {
+                meanwhile();
+            }
+            *lock(&self.0.subtitle_now)
         }
 
         fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), String> {

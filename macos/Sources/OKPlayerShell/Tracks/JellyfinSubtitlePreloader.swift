@@ -32,12 +32,13 @@ final class JellyfinSubtitlePreloader {
             stop()
             return
         }
+        guard case .sceneSelection(_, _, let generation, _)? = client.query(.sceneSelection) else { return }
         guard case .subtitleSettings(let settings)? = client.query(.subtitleSettings),
               settings.autoLoadExternal else {
             stop()
+            giveBack(at: source.location, generation: generation, files: files) { client.dispatch($0) != .noOp }
             return
         }
-        guard case .sceneSelection(_, _, let generation, _)? = client.query(.sceneSelection) else { return }
         // A row of a playlist opened again: the player has none of the files any more.
         if opening != nil, opening != generation { files.clearUnlessPlaying(nil) }
         start(source.location, generation: generation, files: files) { [weak client] command in
@@ -46,6 +47,20 @@ final class JellyfinSubtitlePreloader {
                   case .applied = client.dispatch(command) else { return false }
             return true
         }
+    }
+
+    /// Nothing is loaded by itself. A film that opens again at the same address gets back the files
+    /// that the viewer had in it: the player has none of them any more. `submit` is false when the
+    /// film does not play yet, and then the next change of the player asks again.
+    func giveBack(at source: String, generation: UInt64, files: JellyfinSubtitleFiles, submit: (Command) -> Bool) {
+        guard opening != nil, opening != generation else { opening = generation; return }
+        for file in files.sidecars(at: source) {
+            guard FileManager.default.fileExists(atPath: file.url.path) else { files.forget(file.index); continue }
+            let action = SubtitleAction.preloadJellyfin(path: file.url.path, language: file.language,
+                                                       sourceGeneration: generation, kept: true, location: source)
+            guard submit(.subtitles(action: action)) else { return }
+        }
+        opening = generation
     }
 
     func start(_ source: String, generation: UInt64, files: JellyfinSubtitleFiles,
@@ -73,7 +88,7 @@ final class JellyfinSubtitlePreloader {
                 // Get Subtitles can explicitly select this track during either await.
                 guard files.file(for: track.index, at: source) == nil else { continue }
                 let action = SubtitleAction.preloadJellyfin(path: file.url.path, language: track.language,
-                                                           sourceGeneration: generation)
+                                                           sourceGeneration: generation, location: source)
                 guard submit(.subtitles(action: action)) else { return }
                 files.keep(file, index: track.index, at: source)
             }

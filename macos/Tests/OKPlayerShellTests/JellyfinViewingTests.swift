@@ -1054,6 +1054,58 @@ extension JellyfinViewingTests {
 }
 
 extension JellyfinViewingTests {
+    func testTheOfferedEpisodeWithSeveralVersionsIsStillTheNextOneUnlessTheViewerLeavesItsPage() throws {
+        let titles = (4...6).map { n in
+            JellyfinTitle(id: String(n), title: "Episode \(n)", kind: "Episode", series: "Train", overview: nil, year: nil,
+                          season: 1, episode: n, duration: 1500, position: 0, progress: 0, artwork: false, nextEpisode: n == 5)
+        }
+        func opened(_ meanwhile: (JellyfinLibrary) -> Void) throws -> (followed: [MediaSource], opened: MediaSource?) {
+            let library = session { request, reply in
+                switch request["action"] as? String {
+                case "history": reply(JellyfinReply(items: titles))
+                case "following": reply(JellyfinReply(items: [titles[1]]))
+                case "play" where request["id"] as? String == "5" && request["version"] == nil:
+                    reply(JellyfinReply(versions: ["A", "B"].map { JellyfinVersion(id: $0, label: $0) }))
+                case "play": reply(JellyfinReply(stream: "okpjellyfin://" + (request["id"] as? String ?? "") + "/movie.mp4", canResume: false))
+                default: break
+                }
+            }
+            var followed: [MediaSource] = [], last: MediaSource?
+            library.nextEpisodeOpens = { followed.append($0) }
+            library.resumeViewing(titles[0]) { source, _ in last = source }
+            library.offerNextEpisode(for: SessionSnapshot(status: .ended, source: last, endReason: .eof))
+            library.playNextEpisode { _, _ in XCTFail("A version needs to be chosen") }
+            XCTAssertEqual(followed, [])
+            meanwhile(library)
+            if library.selection != titles[1] || library.versions.isEmpty {
+                library.selection = titles[1]
+                library.play(titles[1]) { _, _ in }
+            }
+            library.play(titles[1], version: try XCTUnwrap(library.versions.last)) { source, _ in last = source }
+            // The same page again is no next episode any more.
+            library.play(titles[1], version: try XCTUnwrap(library.versions.last)) { _, _ in }
+            return (followed, last)
+        }
+        let next = try opened { _ in }
+        XCTAssertEqual(next.followed.map(\.location), ["okpjellyfin://5/movie.mp4"])
+        XCTAssertEqual(next.followed.first, next.opened)
+        let left = try opened { $0.selection = nil }
+        XCTAssertEqual(left.followed, [], "the viewer left the page")
+        let another = try opened { library in
+            library.selection = titles[2]
+            library.play(titles[2]) { _, _ in }
+        }
+        XCTAssertEqual(another.followed, [], "the viewer opened another episode")
+        for other in [MediaSource(kind: .url, location: "okpjellyfin://playlist/movie.mp4"), MediaSource(kind: .local, location: "/clip.mkv")] {
+            let elsewhere = try opened { library in
+                library.observePlayback(SessionSnapshot(status: .opening, source: other), privateSession: false)
+            }
+            XCTAssertEqual(elsewhere.followed, [], "\(other.location) came from elsewhere")
+        }
+        let closed = try opened { $0.observePlayback(SessionSnapshot(), privateSession: false) }
+        XCTAssertEqual(closed.followed.count, 1, "the film before only closed")
+    }
+
     func testLocalRelaunchCannotLosePendingOrConfirmedServerQueueEdits() throws {
         let title = movie()
         var enqueue: ((JellyfinReply) -> Void)?

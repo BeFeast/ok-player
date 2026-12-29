@@ -312,6 +312,7 @@ final class JellyfinLibrary {
                 send(["action": "opened", "id": opened.id]) { _ in }
             }
             versions = []
+            followingEpisode = nil
             failedPlay = nil
             details = nil
             similar = []
@@ -775,6 +776,8 @@ final class JellyfinLibrary {
     @ObservationIgnored private var approvedPaths: Set<String> = []
     @ObservationIgnored private var episodeSource: (stream: String, item: JellyfinTitle)?
     @ObservationIgnored private var episodeRequest = 0
+    /// The offered episode while its page is open: it can ask for a version before it plays.
+    @ObservationIgnored private var followingEpisode: String?
     @ObservationIgnored var episodePromptChanged: (Bool) -> Void = { _ in }
     private(set) var nextEpisode: JellyfinTitle? {
         didSet { episodePromptChanged(nextEpisode != nil) }
@@ -1680,6 +1683,8 @@ final class JellyfinLibrary {
             let start = library.startPosition(reply, item: item, asked: asked, fromStart: fromStart, preview: preview,
                                               explicitVersion: version != nil)
             library.arm(source, item: item, version: picked?.id ?? reply.version)
+            if library.followingEpisode == item.id { library.nextEpisodeOpens?(source) }
+            library.followingEpisode = nil
             ready(source, chapter ?? start)
         }
     }
@@ -2716,6 +2721,8 @@ extension JellyfinLibrary {
     /// The session brings a film back only after a launch, when nothing is kept out yet. A Retry keeps the source.
     private func noteOpenFilm(_ snapshot: SessionSnapshot, privateSession guest: Bool) {
         let open = snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
+        // Something else has opened. A film that only closes leaves the offer.
+        if let source = snapshot.source, source.location != openFilm { followingEpisode = nil }
         if open != openFilm {
             openFilm = open
             openFilmSettles = open != nil
@@ -3000,9 +3007,7 @@ extension JellyfinLibrary {
     func playNextEpisode(ready: @escaping (MediaSource, Double) -> Void) {
         guard let nextEpisode, !privateSession, !busy else { return }
         selectViewing(nextEpisode)
-        play(nextEpisode) { [weak self] source, start in
-            self?.nextEpisodeOpens?(source)
-            ready(source, start)
-        }
+        followingEpisode = nextEpisode.id
+        play(nextEpisode, ready: ready)
     }
 }

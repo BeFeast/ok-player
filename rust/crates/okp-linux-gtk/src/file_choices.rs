@@ -241,8 +241,11 @@ pub(crate) fn loaded(
     choices.merge(state.choices.file.chosen.clone());
     state.choices.file.chosen = per_file(&choices);
     state.choices.file.awaited_secondary = state.choices.file.server_secondary;
-    // Also when the film loads once more: what came along the queue is among them.
-    let carried = named_by_link || state.choices.file.chosen.subtitle_enabled.is_some();
+    // Also when the film loads once more: what came along the queue is among them. Off holds before
+    // the film has any subtitles: the files of its server come later.
+    let carried = named_by_link
+        || state.choices.file.chosen.subtitle_enabled.is_some()
+        || state.choices.hand_picked.subtitles_stay_off();
     // The choices go with their film: Retry, or a song that played over it, leaves them.
     let once_more = state.choices.file.seen;
     state.server_film.loaded(once_more, carried);

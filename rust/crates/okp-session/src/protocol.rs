@@ -588,6 +588,10 @@ pub enum Query {
     SubtitleSettings {},
     /// Resolve the primary external subtitle for a local, in-memory scene search.
     SceneSelection {},
+    /// The primary subtitle and the delay, asked of the engine itself: right after a command its
+    /// reports are still from before it. Waits a moment at most. While an earlier question is not
+    /// answered there is no answer at once.
+    SubtitleNow {},
     /// Search the active external SRT/LRC subtitle track for matching cue text.
     SubtitleSearch {
         query: String,
@@ -604,6 +608,16 @@ pub enum Query {
 pub struct QueryReply {
     pub schema_version: u32,
     pub result: QueryResult,
+}
+
+/// What is on in the opening `source_generation`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleNow {
+    pub source_generation: u64,
+    pub track_id: Option<i64>,
+    /// Of a track in a file of its own.
+    pub path: Option<String>,
+    pub delay: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -759,6 +773,10 @@ pub enum QueryResult {
         source_generation: u64,
         /// The subtitle that is on, or Off, was picked by hand in an earlier entry of the queue.
         subtitle_carried: bool,
+    },
+    SubtitleNow {
+        /// None when the engine is busy, or something else has opened meanwhile.
+        answer: Option<SubtitleNow>,
     },
     SubtitleSearch {
         search: SubtitleSearchView,
