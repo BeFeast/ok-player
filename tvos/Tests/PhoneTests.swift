@@ -169,7 +169,8 @@ final class PhoneTests: XCTestCase {
     }
 
     func testAPrivateSessionTellsTheCoreAndKeepsNoPlace() async throws {
-        let (session, _, _) = try await playing()
+        let (session, old, _) = try await playing()
+        session.rememberPlace(old)
         keepsPlaces = false // as the core answers then
         await session.setPrivate(true)
         XCTAssertNil(session.presentation, "the film of before is over")

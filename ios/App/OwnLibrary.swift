@@ -109,12 +109,13 @@ final class OwnCalls: PlayerCalls {
 
     private func list(_ question: [String: Any]) async throws -> BrowsePage { try await ask(question, as: BrowsePage.self) }
 
+    private struct Refusal: Decodable {
+        struct Inner: Decodable { var code: String; var message: String }
+        var error: Inner
+    }
+
     /// Nothing is asked before the libraries were chosen, and an answer from before another choice is thrown away.
     private func ask<Answer: Decodable>(_ question: [String: Any], as type: Answer.Type) async throws -> Answer {
-        struct Refusal: Decodable {
-            struct Inner: Decodable { var code: String; var message: String }
-            var error: Inner
-        }
         guard session.isOpen else { throw RemoteProblem.unavailable("Sign in to Jellyfin and choose the libraries for this iPhone.") }
         let policy = session.policies
         guard let data = await connection.ask(library: question) else { throw RemoteProblem.other("Jellyfin did not answer.") }

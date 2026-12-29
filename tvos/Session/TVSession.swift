@@ -93,7 +93,7 @@ final class TVSession {
         let index: Int
         let pages: Int
     }
-    private var choices: [[String]: FolderChoice] = [:]
+    private var folderChoices: [[String]: FolderChoice] = [:]
     private var pages = 0
 
     /// Whether `entries` are what the server listed for `path`.
@@ -278,7 +278,7 @@ final class TVSession {
     }
 
     private func resetNavigation() {
-        choices = [:]
+        folderChoices = [:]
         returnFocusID = nil
         pages = 0
         forgetRefusals()
@@ -381,15 +381,15 @@ final class TVSession {
         returnFocusID = nil
         if loaded, destination.dropLast().elementsEqual(path), let child = destination.last,
            let index = entries.firstIndex(of: child) {
-            choices[path.map(\.id)] = FolderChoice(id: child.id, index: index, pages: pages)
+            folderChoices[path.map(\.id)] = FolderChoice(id: child.id, index: index, pages: pages)
         }
         let listed = entries.count
         guard await load(destination, offset: offset) else { return }
 
         // A refusal can land us several levels above the requested folder.
         let current = path.map(\.id)
-        let choice = choices[current]
-        choices = choices.filter { $0.key.count < current.count && current.starts(with: $0.key) }
+        let choice = folderChoices[current]
+        folderChoices = folderChoices.filter { $0.key.count < current.count && current.starts(with: $0.key) }
         guard loaded else { return }
         let selectable = { [self] in entries.indices.filter { entries[$0].folder || entries[$0].video != nil } }
         guard let choice else {
