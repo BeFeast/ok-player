@@ -110,6 +110,8 @@ fn add(
         ) else {
             continue;
         };
+        // As for audio: a preferred language still wins, but no track comes on for being external.
+        let flag = if sidecar.offered_only { c"auto" } else { flag };
         let args = [
             command.as_ptr(),
             path.as_ptr(),

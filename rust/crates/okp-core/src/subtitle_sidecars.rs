@@ -17,6 +17,9 @@ pub struct Sidecar {
     pub path: PathBuf,
     pub title: String,
     pub language: Option<Language>,
+    /// From a folder of subtitles, which often holds a dozen languages: it is
+    /// offered, but does not come on unless its language is preferred.
+    pub offered_only: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,6 +162,7 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
                         path,
                         title,
                         language,
+                        offered_only: false,
                     },
                 ));
             }
@@ -197,6 +201,7 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
                     path,
                     title,
                     language,
+                    offered_only: false,
                 },
             ));
         }
@@ -307,6 +312,7 @@ fn in_subtitle_folders(
                     path: path.clone(),
                     title,
                     language,
+                    offered_only: true,
                 };
                 found.push((
                     (false, true, language.is_some()),
