@@ -1537,6 +1537,17 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             {
                 state.current_engine_entry = state.resolved_playback.active_entry();
                 state.resolved_engine_url = target;
+                if !completion.signed_in && !names_nothing(&state) {
+                    let generation = state.source_generation;
+                    let format = configured_url_load_options(&state.settings, &url)
+                        .ytdl_format()
+                        .map(str::to_owned);
+                    state
+                        .replay_cache
+                        .session_cache()
+                        .replay_library
+                        .remember_metadata(generation, &resolved, format.as_deref());
+                }
                 state.resolved_url_title = resolved.title;
                 state.resolved_youtube = resolved.youtube;
                 state.resolved_web_page = resolved.web_page;

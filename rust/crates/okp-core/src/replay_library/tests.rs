@@ -88,7 +88,10 @@ fn interrupted_transfer_can_be_replayed_with_the_same_id_and_checksum() {
     let client = test_client(&server, Arc::new(AtomicBool::new(false)));
     let ready = r#"{"id":"abcdefghijk","state":"ready","file_url":"/v1/videos/abcdefghijk/file","position_ms":70321}"#;
     let body = b"fixture";
-    let hash = format!("{:x}", Sha256::digest(body));
+    let hash: String = Sha256::digest(body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let expected_hash = hash.clone();
     let worker = thread::spawn(move || {
         for attempt in 0..5 {

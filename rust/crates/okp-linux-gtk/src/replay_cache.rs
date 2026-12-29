@@ -220,6 +220,28 @@ pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: 
         snapshot.4,
         snapshot.5,
     );
+    {
+        let mut state = state.borrow_mut();
+        let playback = state.mpv.as_ref().map(|mpv| mpv.observed_playback_state());
+        let blocked = state.private_session
+            || state.opening_from_private
+            || state.playlist.is_private()
+            || !state.settings.replay_cache_enabled()
+            || state.url_resolver.is_private();
+        let generation = state.source_generation;
+        let playing = snapshot.3 && playback.as_ref().is_some_and(|p| !p.paused);
+        state
+            .replay_cache
+            .cache
+            .poll_replay_library(okp_session::replay_library::Sample {
+                generation,
+                url: snapshot.1.as_deref(),
+                position: playback.as_ref().and_then(|p| p.time_pos),
+                duration: snapshot.2,
+                playing,
+                excluded: blocked || playback.is_some_and(|p| p.seekable == Some(false)),
+            });
+    }
     report_replay_cache_status(state);
     if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
         for notice in &notices {

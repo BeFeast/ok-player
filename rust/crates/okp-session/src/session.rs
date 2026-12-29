@@ -5214,6 +5214,13 @@ impl State {
                         if resolved.is_live {
                             self.handle_policy_flip(engine, "resolved stream is live");
                         }
+                        if !policy_isolated {
+                            self.replay_cache.replay_library.remember_metadata(
+                                self.source_generation,
+                                &resolved,
+                                completion.format_selector.as_deref(),
+                            );
+                        }
                         self.active_resolved_meta = Some(ActiveResolvedMeta {
                             url: completion.original_url.clone(),
                             video_height: resolved.video_height,
@@ -5855,6 +5862,20 @@ impl State {
             &demand,
             self.resolved_is_live,
         );
+        self.replay_cache
+            .poll_replay_library(crate::replay_library::Sample {
+                generation: self.source_generation,
+                url: current_url.as_deref(),
+                position: snapshot_time_pos,
+                duration: demand.duration,
+                playing: self.machine.machine().status() == PlaybackStatus::Playing
+                    && !self.end_failed
+                    && !demand.buffering
+                    && !demand.waiting_for_playback
+                    && !demand.resolving
+                    && !demand.guest_start_held,
+                excluded: isolated || self.resolved_is_live,
+            });
         for notice in outcome.notices {
             self.queue.push(Event::Notice { text: notice });
         }

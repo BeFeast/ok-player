@@ -231,6 +231,7 @@ impl ActiveReplayDownload {
 /// Replay cache runtime: policy, lazy storage, background `yt-dlp` downloads,
 /// eviction, and view projection.
 pub struct SessionReplayCache {
+    pub replay_library: crate::replay_library::ReplayLibrary,
     root: Option<PathBuf>,
     enabled: bool,
     capacity_bytes: u64,
@@ -343,6 +344,7 @@ impl SessionReplayCache {
             temporarily_rejected_versions: Vec::new(),
             cancelled_by_viewer: None,
             cancel_to_report: false,
+            replay_library: crate::replay_library::ReplayLibrary::from_environment(),
         };
         cache.status = cache.resting_status();
         cache
@@ -488,6 +490,8 @@ impl SessionReplayCache {
             return false;
         }
         self.private_session = private;
+        self.replay_library
+            .set_private(private, self.current_generation);
         if private {
             self.candidate = None;
             self.resumable = None;
@@ -506,6 +510,7 @@ impl SessionReplayCache {
 
     /// Called when the active media source is replaced or closed.
     pub fn source_changed(&mut self) {
+        self.replay_library.source_changed();
         self.candidate = None;
         self.ineligible_generation = None;
         self.disarmed_generation = None;
@@ -1401,6 +1406,10 @@ impl SessionReplayCache {
             changed = true;
         }
         PollOutcome { changed, notices }
+    }
+
+    pub fn poll_replay_library(&mut self, sample: crate::replay_library::Sample<'_>) {
+        self.replay_library.poll(sample, self.cache.as_ref());
     }
 
     /// The URL armed for a background save, if any.

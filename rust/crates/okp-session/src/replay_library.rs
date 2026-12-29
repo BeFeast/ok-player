@@ -1,0 +1,324 @@
+//! Background coordination shared by the native engine session and the Linux shell.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use okp_core::replay_cache::ReplayCache;
+use okp_core::replay_library::{Client, Error, Metadata, Video, VideoId, WatchTime, milliseconds};
+use okp_core::url_resolver::ResolvedUrlStream;
+
+const SYNC_INTERVAL: Duration = Duration::from_secs(12);
+const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub struct ReplayLibrary {
+    enabled: Option<(String, String)>,
+    client: Option<Client>,
+    cancelled: Arc<AtomicBool>,
+    private: bool,
+    worker: Option<Receiver<Reply>>,
+    videos: Vec<Video>,
+    refresh_at: Option<Instant>,
+    active: Option<Watching>,
+    pending: Option<Watching>,
+    private_generation: Option<u64>,
+    action: Option<(VideoId, Action)>,
+    resolved: Option<(u64, VideoId, Metadata, Option<u64>, Option<String>)>,
+}
+
+#[derive(Clone)]
+struct Watching {
+    id: VideoId,
+    generation: u64,
+    clock: WatchTime,
+    sampled_at: Instant,
+    eligible: bool,
+    position: Option<u64>,
+    last_sync: Option<Instant>,
+    playing: bool,
+    metadata: Metadata,
+    height: Option<u64>,
+    format: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    Save,
+    Delete,
+}
+
+enum Reply {
+    Collection(Vec<Video>),
+    Video(Video),
+    Deleted(VideoId),
+    Unavailable,
+    Unchanged,
+}
+
+pub struct Sample<'a> {
+    pub generation: u64,
+    pub url: Option<&'a str>,
+    pub position: Option<f64>,
+    pub duration: Option<f64>,
+    /// Playing with a seekable timeline, without a stall.
+    pub playing: bool,
+    pub excluded: bool,
+}
+
+impl ReplayLibrary {
+    pub fn from_environment() -> Self {
+        let mut this = Self::default();
+        if let (Ok(address), Ok(token)) = (
+            std::env::var("OKP_REPLAY_LIBRARY_URL"),
+            std::env::var("OKP_REPLAY_LIBRARY_TOKEN"),
+        ) {
+            this.configure(address, token);
+        }
+        this
+    }
+
+    pub fn configure(&mut self, address: String, token: String) {
+        self.cancelled.store(true, Ordering::Release);
+        self.worker = None;
+        self.active = None;
+        self.pending = None;
+        self.videos.clear();
+        self.refresh_at = None;
+        self.action = None;
+        self.enabled = Some((address, token));
+        self.reconnect();
+    }
+
+    fn reconnect(&mut self) {
+        self.cancelled = Arc::new(AtomicBool::new(self.private));
+        self.client = self
+            .enabled
+            .as_ref()
+            .filter(|_| !self.private)
+            .and_then(|(url, token)| Client::new(url, token, self.cancelled.clone()).ok());
+    }
+
+    pub fn set_private(&mut self, enabled: bool, generation: u64) {
+        if self.private == enabled {
+            return;
+        }
+        self.private = enabled;
+        if enabled {
+            self.private_generation = Some(generation);
+            self.resolved = None;
+            self.cancelled.store(true, Ordering::Release);
+            self.worker = None;
+            self.active = None;
+            self.pending = None;
+            self.videos.clear();
+            self.action = None;
+            self.refresh_at = None;
+            self.client = None;
+        } else {
+            self.reconnect();
+        }
+    }
+
+    pub fn remember_metadata(
+        &mut self,
+        generation: u64,
+        stream: &ResolvedUrlStream,
+        format: Option<&str>,
+    ) {
+        if self.client.is_some()
+            && stream.is_youtube_vod()
+            && let Some(id) = VideoId::from_url(&stream.original_url)
+        {
+            self.resolved = Some((
+                generation,
+                id,
+                Metadata::from_stream(stream),
+                stream.video_height,
+                format.map(str::to_owned),
+            ));
+        }
+    }
+
+    pub fn video(&self, url: &str) -> Option<&Video> {
+        let id = VideoId::from_url(url)?;
+        self.videos.iter().find(|video| video.id == id)
+    }
+
+    pub fn manage_copy(&mut self, url: &str, action: Action) {
+        if let Some(video) = self.video(url).filter(|video| video.state.playable()) {
+            self.action = Some((video.id.clone(), action));
+        }
+    }
+
+    pub fn source_changed(&mut self) {
+        if let Some(active) = self.active.take().filter(|active| active.eligible) {
+            self.pending = Some(active);
+        }
+    }
+
+    pub fn poll(&mut self, sample: Sample<'_>, cache: Option<&ReplayCache>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(reply) = self
+            .worker
+            .as_ref()
+            .and_then(|worker| match worker.try_recv() {
+                Ok(reply) => Some(reply),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Reply::Unavailable),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            })
+        {
+            self.worker = None;
+            match reply {
+                Reply::Collection(videos) => self.videos = videos,
+                Reply::Video(video) => {
+                    self.videos.retain(|other| other.id != video.id);
+                    self.videos.insert(0, video);
+                }
+                Reply::Deleted(id) => {
+                    self.videos.retain(|other| other.id != id);
+                    for watching in [&mut self.active, &mut self.pending].into_iter().flatten() {
+                        if watching.id == id {
+                            // Do not immediately recreate an explicitly deleted copy.
+                            watching.eligible = false;
+                            self.private_generation = Some(watching.generation);
+                        }
+                    }
+                }
+                Reply::Unavailable => self.videos.clear(),
+                Reply::Unchanged => {}
+            }
+        }
+
+        let id = (!sample.excluded && self.private_generation != Some(sample.generation))
+            .then(|| sample.url.and_then(VideoId::from_url))
+            .flatten();
+        if self.active.as_ref().is_some_and(|active| {
+            active.generation != sample.generation || id.as_ref() != Some(&active.id)
+        }) {
+            if sample.excluded
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.generation == sample.generation)
+            {
+                self.active = None;
+            } else {
+                self.source_changed();
+            }
+        }
+        if let Some(id) = id {
+            let active = self.active.get_or_insert_with(|| Watching {
+                id,
+                generation: sample.generation,
+                clock: WatchTime::default(),
+                sampled_at: now,
+                eligible: false,
+                position: None,
+                last_sync: None,
+                playing: false,
+                metadata: Metadata::default(),
+                height: None,
+                format: None,
+            });
+            if let Some((generation, id, metadata, height, format)) = self.resolved.take()
+                && generation == active.generation
+                && id == active.id
+            {
+                active.metadata = metadata;
+                active.height = height;
+                active.format = format;
+            }
+            let playing =
+                sample.playing && sample.duration.is_some_and(|d| d.is_finite() && d > 0.0);
+            let paused = active.playing && !playing;
+            active.eligible = active
+                .clock
+                .sample(now.duration_since(active.sampled_at), playing);
+            active.sampled_at = now;
+            active.playing = playing;
+            active.position = sample.position.and_then(milliseconds).or(active.position);
+            if paused {
+                active.last_sync = None;
+            }
+        }
+        if self.worker.is_some() {
+            return;
+        }
+
+        if let Some((id, action)) = self.action.take() {
+            self.spawn(move || match action {
+                Action::Save => handle(client.save(&id).map(Reply::Video)),
+                Action::Delete => handle(client.delete(&id).map(|()| Reply::Deleted(id))),
+            });
+        } else if let Some(active) = self.pending.take() {
+            let cache = cache.cloned();
+            self.spawn(move || synchronize(&client, &active, cache.as_ref()));
+        } else if let Some(active) = self.active.as_mut().filter(|a| {
+            a.eligible
+                && a.last_sync
+                    .is_none_or(|last| now.duration_since(last) >= RETRY_INTERVAL)
+        }) {
+            active.last_sync = Some(now);
+            let active = active.clone();
+            let cache = cache.cloned();
+            self.spawn(move || synchronize(&client, &active, cache.as_ref()));
+        } else if self.refresh_at.is_none_or(|at| now >= at) {
+            self.refresh_at = Some(now + SYNC_INTERVAL);
+            self.spawn(move || handle(client.list().map(Reply::Collection)));
+        }
+    }
+
+    fn spawn(&mut self, work: impl FnOnce() -> Reply + Send + 'static) {
+        let (send, receive) = sync_channel(1);
+        if thread::Builder::new()
+            .name("okp-replay-library".to_owned())
+            .spawn(move || {
+                let _ = send.send(work());
+            })
+            .is_ok()
+        {
+            self.worker = Some(receive);
+        }
+    }
+}
+
+fn handle(result: Result<Reply, Error>) -> Reply {
+    match result {
+        Ok(reply) => reply,
+        Err(Error::Unavailable | Error::Status(401 | 403 | 500..=599)) => Reply::Unavailable,
+        Err(_) => Reply::Unchanged,
+    }
+}
+
+fn synchronize(client: &Client, active: &Watching, cache: Option<&ReplayCache>) -> Reply {
+    handle((|| {
+        let mut video = match client.get(&active.id)? {
+            Some(existing) => existing,
+            None => client.request_copy(&active.id, active.height, &active.metadata)?,
+        };
+        if let Some(position) = active.position {
+            client.progress(&active.id, position)?;
+            video.position_ms = position;
+        }
+        if video.needs_upload()
+            && let Some(cache) = cache
+            && let Some(uploaded) =
+                client.upload_cached(&active.id, cache, active.format.as_deref())?
+        {
+            video = uploaded;
+        }
+        Ok(Reply::Video(video))
+    })())
+}
+
+impl Drop for ReplayLibrary {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}

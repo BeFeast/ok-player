@@ -153,7 +153,7 @@ impl Video {
 }
 
 /// Tracks played time from observations, excluding pauses, stalls and gaps in observation.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WatchTime {
     elapsed: Duration,
     was_playing: bool,
@@ -382,20 +382,30 @@ impl Client {
         // Replay Cache's fingerprint includes the length as a prefix. The service
         // verifies the raw upload bytes, so compute its checksum on the pinned FD.
         let mut hash = Sha256::new();
-        let bytes = io::copy(
-            &mut CancelReader {
-                file: &mut file,
-                cancel: &self.cancel,
-            },
-            &mut hash,
-        )
-        .map_err(|_| Error::File)?;
+        let mut reader = CancelReader {
+            file: &mut file,
+            cancel: &self.cancel,
+        };
+        let mut buffer = vec![0; 64 * 1024];
+        let mut bytes = 0;
+        loop {
+            let read = reader.read(&mut buffer).map_err(|_| Error::File)?;
+            if read == 0 {
+                break;
+            }
+            bytes += read as u64;
+            hash.update(&buffer[..read]);
+        }
         if bytes != candidate.bytes {
             return Err(Error::File);
         }
         file.rewind().map_err(|_| Error::File)?;
-        self.upload(id, mime, bytes, &format!("{:x}", hash.finalize()), file)
-            .map(Some)
+        let hash: String = hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.upload(id, mime, bytes, &hash, file).map(Some)
     }
 
     fn upload(
