@@ -412,6 +412,25 @@ impl Viewing {
         });
     }
 
+    /// The connection broke when `stream` was at `place`, whatever was seen of it last. The place
+    /// is saved now: the film can stay on its card, and the next open reads it.
+    pub(crate) fn cut_short(&self, stream: &str, place: f64) {
+        let last = {
+            let mut tracking = self.tracking.borrow_mut();
+            let Some(last) = tracking
+                .as_mut()
+                .filter(|tracking| tracking.stream == stream)
+                .and_then(|tracking| tracking.last.as_mut())
+            else {
+                return;
+            };
+            last.position = place.clamp(0.0, last.duration);
+            last.playing = false;
+            *last
+        };
+        self.checkpoint(last);
+    }
+
     /// Stop following the film and save its last place.
     pub(crate) fn stop(&self, finished: bool) {
         let Some(tracking) = self.tracking.borrow_mut().take() else {

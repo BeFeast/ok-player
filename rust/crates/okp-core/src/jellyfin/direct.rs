@@ -712,6 +712,27 @@ fn broken() -> MutexGuard<'static, VecDeque<String>> {
     BROKEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn remember(location: &str, well: bool) {
+    if location.is_empty() {
+        return; // a sidecar or a still: nobody asks about it
+    }
+    let mut broken = broken();
+    broken.retain(|broken| broken != location);
+    if !well {
+        if broken.len() == MAX_BROKEN {
+            broken.pop_front();
+        }
+        broken.push_back(location.to_owned());
+    }
+}
+
+/// For the tests of the engine, which have no server.
+#[cfg(feature = "loopback-fixtures")]
+#[doc(hidden)]
+pub fn set_broke_off(location: &str, broke: bool) {
+    remember(location, !broke);
+}
+
 /// Whether the stream at `location` stopped because the server or the account went away, and not
 /// because everything was read.
 #[must_use]
@@ -759,6 +780,7 @@ impl DirectStream {
         if let Some(source) = still::take(location) {
             return Some(Self::audio_only(source));
         }
+        remember(location, true);
         // Resolve a saved edition only when the decoder reaches that row.
         // Never hold the registry or handoff locks during network access.
         let saved = music::open(location).or_else(|| saved::open(location));
@@ -823,17 +845,7 @@ impl DirectStream {
 
     /// Remember how the last read of the stream went. See [`broke_off`].
     fn went(&self, well: bool) {
-        if self.location.is_empty() {
-            return; // a sidecar or a still: nobody asks about it
-        }
-        let mut broken = broken();
-        broken.retain(|location| *location != self.location);
-        if !well {
-            if broken.len() == MAX_BROKEN {
-                broken.pop_front();
-            }
-            broken.push_back(self.location.clone());
-        }
+        remember(&self.location, well);
     }
 
     pub fn size(&self) -> i64 {
@@ -851,7 +863,10 @@ impl DirectStream {
     /// Return a bounded window for the decoder to copy to its own buffer.
     pub fn read_chunk(&mut self, limit: usize) -> io::Result<&[u8]> {
         let read = self.read_next(limit);
-        self.went(read.is_ok());
+        // An empty one, at the end or for nothing, says nothing about the server.
+        if !matches!(read, Ok((_, 0))) {
+            self.went(read.is_ok());
+        }
         let (start, count) = read?;
         Ok(&self.cache.newest()[start..start + count])
     }

@@ -172,6 +172,11 @@ pub(crate) trait Engine: Send + Sync {
         crate::repeat_round::broke_off(source)
     }
 
+    /// Where the open file, or the one that has just ended, was last played.
+    fn last_place(&self) -> Option<f64> {
+        None
+    }
+
     /// From the end that is held to the start.
     fn start_again(&self) -> Result<(), String> {
         Err("this engine cannot start a file again".to_owned())
@@ -2000,6 +2005,10 @@ impl Engine for MpvEngine {
         if let Err(error) = self.mpv.hold_at_end(hold) {
             eprintln!("[okp-session] the end of the file could not be held: {error}");
         }
+    }
+
+    fn last_place(&self) -> Option<f64> {
+        self.mpv.last_place()
     }
 
     fn start_again(&self) -> Result<(), String> {

@@ -1428,6 +1428,60 @@ extension JellyfinViewingTests {
         XCTAssertEqual(samples.map { $0["stopped"] as? Bool }, [false, false, true])
     }
 
+    /// #1762: the player was last seen at the target of a seek that never arrived.
+    func testAFilmThatIsCutShortKeepsThePlaceThatWasPlayed() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var stops: [[String: Any]] = []
+        var lists = 0
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": lists += 1; reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe":
+                if request["stopped"] as? Bool == true { stops.append(request) }
+                reply(JellyfinReply())
+            default: break
+            }
+        }
+        library.resumeViewing(title) { _, _ in }
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 5000, duration: 7200),
+                                privateSession: false)
+        lists = 0
+        let batch = EventBatch(schemaVersion: 1, events: [
+            .filmCutShort(place: 3150), .error(kind: .loadFailed, message: "Lost", requestId: nil),
+        ])
+        library.observePlayback(SessionSnapshot(status: .ended, source: source, timePos: 7200, duration: 7200,
+                                                endReason: .error), privateSession: false, batch: batch)
+        XCTAssertEqual(stops.map { $0["position"] as? Double }, [3150])
+        XCTAssertEqual(stops.map { $0["finished"] as? Bool }, [false])
+        XCTAssertEqual(lists, 1, "the shelves are read again, also when nothing new was written")
+    }
+
+    /// A round and the step to the next film can come in one batch.
+    func testTheLastRoundOfAFilmIsNotGivenToTheNext() {
+        let title = movie()
+        let first = MediaSource(kind: .url, location: "okpjellyfin://one/Jellyfin.mkv")
+        let next = MediaSource(kind: .url, location: "okpjellyfin://two/Jellyfin.mkv")
+        var ends: [String?] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: first.location))
+            case "observe":
+                if request["finished"] as? Bool == true { ends.append(request["stream"] as? String) }
+                reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        library.resumeViewing(title) { _, _ in }
+        library.observePlayback(SessionSnapshot(status: .playing, source: first, timePos: 7199, duration: 7200),
+                                privateSession: false)
+        library.observePlayback(SessionSnapshot(status: .playing, source: next, timePos: 1, duration: 5400),
+                                privateSession: false, batch: EventBatch(schemaVersion: 1, events: [.filmRepeated]))
+        XCTAssertEqual(ends, [first.location])
+    }
+
     /// #1760: a round that ends while a new content policy is on its way is told once the policy is there.
     func testARoundThatEndsUnderANewPolicyIsNotLost() {
         let title = movie()

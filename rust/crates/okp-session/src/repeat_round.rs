@@ -59,6 +59,8 @@ pub fn broke_off(source: &PlaylistItem) -> bool {
 pub struct Look {
     /// Where the engine itself is, not what is shown.
     pub position: Option<f64>,
+    /// It looks for the target of a seek, and is not where it says.
+    pub seeking: bool,
     /// Since when it stands still at the end.
     pub end: Option<Instant>,
     pub paused: bool,
@@ -136,17 +138,17 @@ impl RepeatRound {
             }
             return Step::Nothing;
         }
-        let ended = look.end.is_some_and(|since| {
+        let ended = look.end.filter(|since| {
             self.sought
-                .is_none_or(|sought| since > sought || now >= sought + SETTLED)
+                .is_none_or(|sought| *since > sought || now >= sought + SETTLED)
         });
-        if !ended {
+        let Some(since) = ended else {
             if self.starting.is_some_and(|give_up| now >= give_up) {
                 self.starting = None;
                 return Step::Failed(NOT_STARTED);
             }
             return Step::Nothing;
-        }
+        };
         if self.starting.take().is_some() {
             return Step::Failed(NOT_STARTED);
         }
@@ -157,14 +159,25 @@ impl RepeatRound {
             return Step::LetGo;
         }
         let watched = self.played;
-        self.sought(now);
+        // The engine can have come to the end after `now` was taken. The next look at that same end
+        // must not take it for a second one.
+        self.sought(now.max(since));
         self.starting = Some(now + START_LIMIT);
         Step::Again { watched }
     }
 
     /// Only small steps forward are the film playing: anything else is a seek or a wait.
     fn follow(&mut self, look: Look, now: Instant) {
-        let Some(at) = look.position.filter(|at| at.is_finite()) else {
+        // A seek starts from where it arrives, and coming to the end is not playing either: after a
+        // short or refused seek it is a jump as small as a step.
+        if look.seeking {
+            self.last = None;
+            return;
+        }
+        let Some(at) = look
+            .position
+            .filter(|at| at.is_finite() && look.end.is_none())
+        else {
             return;
         };
         let before = self.last.replace((now, at));
@@ -203,6 +216,7 @@ mod tests {
     struct Film {
         round: RepeatRound,
         now: Instant,
+        seeking: bool,
         end: Option<Instant>,
         paused: bool,
         broke: bool,
@@ -214,6 +228,7 @@ mod tests {
             let mut film = Self {
                 round: RepeatRound::default(),
                 now: Instant::now(),
+                seeking: false,
                 end: None,
                 paused: false,
                 broke: false,
@@ -229,6 +244,7 @@ mod tests {
             self.now += Duration::from_millis(100);
             let look = Look {
                 position: Some(position),
+                seeking: self.seeking,
                 end: self.end,
                 paused: self.paused,
                 broke: self.broke,
@@ -292,6 +308,17 @@ mod tests {
     }
 
     #[test]
+    fn a_short_seek_to_the_very_end_is_no_viewing() {
+        let mut film = Film::at(99.0);
+        film.seeks();
+        film.seeking = true;
+        assert_eq!(film.look(99.6), Step::Nothing);
+        film.seeking = false;
+        assert_eq!(film.look(99.6), Step::Nothing);
+        assert_eq!(film.stands(LENGTH), Step::Again { watched: false });
+    }
+
+    #[test]
     fn an_end_from_before_a_seek_is_not_the_end_after_it_unless_it_stays() {
         let mut film = Film::at(99.0);
         film.end = Some(film.now + Duration::from_millis(10));
@@ -310,6 +337,34 @@ mod tests {
         film.end = None;
         assert_eq!(film.look(0.0), Step::Nothing);
         assert_eq!(film.stands(LENGTH), Step::Failed(NOT_STARTED));
+    }
+
+    #[test]
+    fn an_end_that_came_during_the_look_is_one_end() {
+        let mut film = Film::at(99.0);
+        film.end = Some(film.now + Duration::from_millis(150));
+        assert_eq!(film.look(LENGTH), Step::Again { watched: true });
+        assert_eq!(film.look(LENGTH), Step::Nothing);
+        assert!(film.round.is_starting());
+    }
+
+    #[test]
+    fn what_shows_while_a_seek_is_under_way_is_no_viewing() {
+        let mut film = Film::at(40.0);
+        film.seeks();
+        film.seeking = true;
+        film.plays(99.0);
+        film.seeking = false;
+        assert_eq!(film.stands(LENGTH), Step::Again { watched: false });
+    }
+
+    #[test]
+    fn a_jump_that_nobody_told_of_is_no_viewing() {
+        let mut film = Film::at(40.0);
+        film.seeks();
+        assert_eq!(film.look(40.0), Step::Nothing);
+        assert_eq!(film.look(90.0), Step::Nothing);
+        assert_eq!(film.stands(LENGTH), Step::Again { watched: false });
     }
 
     #[test]

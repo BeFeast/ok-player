@@ -485,6 +485,8 @@ fn a_stream_knows_whether_it_ended_or_broke_off() {
     assert!(!broke_off(location));
     assert!(reader.read_chunk(MIB / 8).is_err());
     assert!(broke_off(location));
+    assert!(reader.read_chunk(0).unwrap().is_empty());
+    assert!(broke_off(location), "nothing was read");
     // The server is back: what failed before is over.
     read_to(&mut reader, MIB, 2 * MIB);
     assert!(!broke_off(location));
@@ -495,5 +497,7 @@ fn a_stream_knows_whether_it_ended_or_broke_off() {
     assert!(reader.read_chunk(1).is_err());
     drop(reader);
     assert!(broke_off(location));
+    let _ = DirectStream::open(location);
+    assert!(!broke_off(location), "an open starts anew");
     drop(calls);
 }

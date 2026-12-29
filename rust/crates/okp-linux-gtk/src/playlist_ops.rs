@@ -2285,6 +2285,7 @@ pub(crate) fn sync_round(state: &Rc<RefCell<PlayerState>>, now: Instant) {
         let end = mpv.observed_end();
         let look = Look {
             position: mpv.observed_engine_position(),
+            seeking: mpv.observed_playback_diagnostics().seeking,
             end,
             paused: mpv.observed_playback_state().paused,
             broke: end.is_some() && source.as_ref().is_some_and(broke_off),
@@ -2316,15 +2317,36 @@ pub(crate) fn sync_round(state: &Rc<RefCell<PlayerState>>, now: Instant) {
     }
 }
 
+/// The connection broke: keep where the open film was played. The last poll can have seen the
+/// target of a seek that never arrived.
+fn keep_the_place(state: &Rc<RefCell<PlayerState>>) {
+    let (url, place, library) = {
+        let state = state.borrow();
+        let place = state.mpv.as_ref().and_then(Mpv::last_place);
+        (state.current_url.clone(), place, state.library.upgrade())
+    };
+    if let (Some(url), Some(place), Some(library)) = (url, place, library) {
+        library.cut_short(&url, place);
+    }
+}
+
 /// The connection to the server broke, and the engine took that for the end of the film (#1762).
 /// Returns whether it was so: a card says it, and the queue stays where it is.
-pub(crate) fn film_broke_off(state: &Rc<RefCell<PlayerState>>) -> bool {
+pub(crate) fn film_broke_off(
+    state: &Rc<RefCell<PlayerState>>,
+    entry: Option<i64>,
+    path: Option<&str>,
+) -> bool {
     use okp_session::repeat_round::{BROKE_OFF, broke_off};
     let broke = current_history_source(&state.borrow()).is_some_and(|source| broke_off(&source));
     let card = broke
         .then(|| okp_session::repeat_round::failure(BROKE_OFF))
         .flatten();
-    card.is_some_and(|card| apply_endfile_diagnostic(state, None, None, card))
+    if !card.is_some_and(|card| apply_endfile_diagnostic(state, entry, path, card)) {
+        return false;
+    }
+    keep_the_place(state);
+    true
 }
 
 /// The open film was watched to its end and begins again. The player's own History has no films
@@ -2350,6 +2372,9 @@ fn fail_round(state: &Rc<RefCell<PlayerState>>, message: &str) {
     }
     if let Some(card) = okp_session::repeat_round::failure(message) {
         apply_endfile_diagnostic(state, None, None, card);
+    }
+    if message == okp_session::repeat_round::BROKE_OFF {
+        keep_the_place(state);
     }
     let mut state = state.borrow_mut();
     let state = &mut *state;

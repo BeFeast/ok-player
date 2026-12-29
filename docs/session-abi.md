@@ -674,6 +674,9 @@ snapshot from a query gives the session's state as of the drain.
 `film_repeated {}` says that a film of a server played to its end and begins
 again in the same open stream: the source stays and `status` never says `ended`.
 A shell that keeps the place in the film marks it as watched and follows it on.
+`film_cut_short {place}` says that the connection to the server broke, with the
+place that was last played: `time_pos` can have been the target of a seek that
+never arrived.
 
 `error` events (`kind`, `message`, `request_id` when the error answers a
 command), `history` events and `notice` events (see Status surface and

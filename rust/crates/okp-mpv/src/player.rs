@@ -1874,7 +1874,13 @@ impl Mpv {
 
     /// Where the engine itself is, also while [`Self::start_again`] shows the start.
     pub fn observed_engine_position(&self) -> Option<f64> {
-        self.pump.as_ref()?.playback_state().time_pos
+        self.pump.as_ref()?.engine_position()
+    }
+
+    /// Where the open file, or the one that has just ended, was last played or put by a seek that
+    /// arrived.
+    pub fn last_place(&self) -> Option<f64> {
+        self.pump.as_ref()?.place()
     }
 
     fn shown(&self, mut playback: PlaybackState) -> PlaybackState {
@@ -6327,6 +6333,42 @@ mod tests {
             "a cover must not size the window: {dimensions:?}"
         );
         assert_eq!(mpv.observed_video_dimensions(), None);
+    }
+
+    #[test]
+    fn a_file_that_goes_back_from_its_end_is_shown_at_its_start() {
+        if !enter_real_mpv_case(
+            "back-to-start",
+            "player::tests::a_file_that_goes_back_from_its_end_is_shown_at_its_start",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-back-to-start");
+        let song = root.path().join("song.wav");
+        write_silent_wav(&song);
+        let mut mpv =
+            Mpv::new_with_options("no", &[("ao".to_owned(), "null".to_owned())]).expect("libmpv");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.hold_at_end(true).unwrap();
+        mpv.load_file(&song).expect("fixture should load");
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until("it comes to its end", &|| {
+            mpv.observed_end().is_some()
+                && mpv.observed_engine_position().is_some_and(|at| at > 0.0)
+        });
+        // Paused, so that the engine cannot come to the end again before it is asked.
+        mpv.set_paused(true).unwrap();
+        mpv.start_again().unwrap();
+        assert_eq!(mpv.observed_playback_state().time_pos, Some(0.0));
+        mpv.started_again();
+        drop(mpv);
+        root.close().unwrap();
     }
 
     /// The reason libmpv ends `media` for when no audio output can be opened.

@@ -40,7 +40,7 @@ final class SessionStore {
             case .notice:
                 // Shown by the status layer; nothing to keep.
                 break
-            case .filmRepeated:
+            case .filmRepeated, .filmCutShort:
                 // JellyfinLibrary marks the film as watched; nothing to keep in the store.
                 break
             case .lyricsChanged:

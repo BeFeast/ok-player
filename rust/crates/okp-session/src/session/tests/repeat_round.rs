@@ -30,7 +30,8 @@ fn film(mode: RepeatMode) -> (Session, Arc<FakeState>) {
     let (session, engine) = fake_session();
     plays(&session, &engine, MediaSource::url(FILM));
     repeat(&session, mode);
-    assert_eq!(*lock(&engine.end_holds), [true]);
+    let holds = lock(&engine.end_holds).clone();
+    assert_eq!(holds.last() == Some(&true), mode != RepeatMode::Off);
     session.drain_events();
     (session, engine)
 }
@@ -265,4 +266,38 @@ fn a_connection_that_breaks_off_does_not_lead_to_the_next_row() {
         |event: &&Event| matches!(event, Event::Error { message, .. } if message == BROKE_OFF);
     assert_eq!(events.iter().filter(card).count(), 1);
     assert_eq!(opens(&engine), 1);
+}
+
+/// A seek that the server refuses puts the engine at the end of the film. Nobody may keep that.
+#[test]
+fn the_place_of_a_broken_film_is_where_it_was_played() {
+    for repeats in [true, false] {
+        let (session, engine) = film(if repeats {
+            RepeatMode::One
+        } else {
+            RepeatMode::Off
+        });
+        plays_at(&session, &engine, 50.0); // the target of a seek
+        *lock(&engine.last_place) = Some(40.0);
+        engine.broke.store(true, Ordering::SeqCst);
+        if repeats {
+            engine.publish(
+                |report| {
+                    report.playback.time_pos = Some(40.0);
+                    report.engine_position = Some(100.0);
+                    report.end = Some(Instant::now());
+                },
+                vec![],
+            );
+            session.next_wake();
+            // The clock is told ten times a second at most.
+            assert!(wait_for(|| session.snapshot().time_pos == Some(40.0)));
+        }
+        engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+        assert!(wait_for(|| session.snapshot().status == Status::Ended));
+        assert_eq!(lock(&session.shared.state).failed_at, Some(40.0));
+        let events = session.drain_events();
+        let cut = |event: &&Event| matches!(event, Event::FilmCutShort { place } if *place == 40.0);
+        assert_eq!(events.iter().filter(cut).count(), 1, "{events:?}");
+    }
 }

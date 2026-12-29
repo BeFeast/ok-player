@@ -448,6 +448,73 @@ fn a_library_film_that_is_cut_short_says_so() {
     }
 }
 
+/// The server is gone when the viewer seeks. libmpv puts itself at the end of the film then, and
+/// that is not where the viewer was: nobody may be told it, not while paused either.
+#[test]
+fn a_refused_seek_never_tells_the_end_as_the_place() {
+    use okp_session::protocol::SnapshotChange;
+    let _lock = engine_lock();
+    for (repeats, paused) in [(true, false), (true, true), (false, false)] {
+        let root = unique_temp_dir("okp-jellyfin-refused");
+        let Some(mut film) = LibraryFilm::plays(root.path(), repeats, 0.0) else {
+            return;
+        };
+        film.until("it plays", |film| {
+            film.session.snapshot().time_pos.is_some_and(|at| at > 0.3)
+        });
+        film.session.dispatch(&Command::SetPaused { paused });
+        film.away.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        let before = film.session.snapshot().time_pos.unwrap();
+        film.session.drain_events();
+        film.session.dispatch(&Command::Seek {
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact,
+            seconds: 5.0,
+        });
+        let mut told = Vec::new();
+        let mut failed = false;
+        let mut cut = None;
+        let mut look = |film: &LibraryFilm| {
+            for event in film.session.drain_events() {
+                match event {
+                    Event::SnapshotChanged { changes } => {
+                        told.extend(changes.into_iter().filter_map(|change| match change {
+                            SnapshotChange::TimePos { value } => value,
+                            _ => None,
+                        }));
+                    }
+                    Event::FilmCutShort { place } => cut = Some(place),
+                    Event::Error { .. } => failed = true,
+                    _ => {}
+                }
+            }
+            (told.last().copied(), failed, cut)
+        };
+        if paused {
+            // The engine comes to stand at the end, and the viewer still sees the old place.
+            std::thread::sleep(Duration::from_secs(2));
+            let (last, failed, _) = look(&film);
+            assert!(!failed, "it waits for Play");
+            assert!(
+                last.is_none_or(|at| (at - before).abs() < 0.2),
+                "{last:?}, {before}"
+            );
+            film.session.dispatch(&Command::SetPaused { paused: false });
+        }
+        assert!(wait_for(|| look(&film).1));
+        let (_, _, cut) = look(&film);
+        let cut = cut.expect("the place");
+        assert!((cut - before).abs() < 1.0, "{cut}, not {before}");
+        assert!(
+            told.iter().all(|at| *at <= 5.1),
+            "the end was told: {told:?}"
+        );
+        drop(film);
+        root.close().unwrap();
+    }
+}
+
 fn exercise_playback(preselect: bool) {
     let _lock = engine_lock();
     let root = unique_temp_dir("okp-jellyfin");

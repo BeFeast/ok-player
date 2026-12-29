@@ -2141,6 +2141,11 @@ impl LibrarySurface {
         self.viewing.repeated(stream);
     }
 
+    /// The connection broke when `stream` was at `place`.
+    pub(crate) fn cut_short(&self, stream: &str, place: f64) {
+        self.viewing.cut_short(stream, place);
+    }
+
     /// The player closes: the last place is saved on the thread returned.
     pub(crate) fn finish_viewing(&self) -> Option<std::thread::JoinHandle<()>> {
         self.viewing.finish()

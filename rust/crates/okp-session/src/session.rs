@@ -9949,6 +9949,7 @@ impl State {
                 self.end_failed = error.is_some();
                 self.failed_at = match end_failure {
                     Some((_, place)) => Some(place),
+                    None if broke => engine.last_place().or_else(|| self.place_of_failure()),
                     None => self.end_failed.then(|| self.place_of_failure()).flatten(),
                 };
                 if (reason == EndFileReason::Eof || skipped)
@@ -9956,6 +9957,9 @@ impl State {
                     && !self.history.awaiting_play()
                 {
                     self.playlist.end_of_file();
+                }
+                if broke && let Some(place) = self.failed_at {
+                    self.queue.push(Event::FilmCutShort { place });
                 }
                 if let Some(mut message) = error {
                     if let Some(source) = self.machine.machine().snapshot().source.clone() {
@@ -10134,6 +10138,7 @@ impl State {
             .or(observation.playback.time_pos);
         let look = Look {
             position,
+            seeking: observation.seeking,
             end: observation.end,
             paused: observation.playback.paused,
             broke: observation.end.is_some() && self.stream_broke_off(engine),
@@ -10150,7 +10155,11 @@ impl State {
             RoundStep::Failed(message) => {
                 let place = match message {
                     repeat_round::NOT_STARTED => 0.0,
-                    _ => position.unwrap_or(0.0),
+                    // The engine itself can stand at the end of the film by now.
+                    _ => engine
+                        .last_place()
+                        .or(observation.playback.time_pos)
+                        .unwrap_or(0.0),
                 };
                 self.fail_round(engine, message, place);
             }
@@ -10779,6 +10788,7 @@ mod tests {
         /// What the session said about holding the end of the file, and its seeks to the start.
         end_holds: Mutex<Vec<bool>>,
         restarts: AtomicUsize,
+        last_place: Mutex<Option<f64>>,
         /// The last read of the stream failed.
         broke: AtomicBool,
     }
@@ -10929,6 +10939,10 @@ mod tests {
 
         fn hold_at_end(&self, hold: bool) {
             lock(&self.0.end_holds).push(hold);
+        }
+
+        fn last_place(&self) -> Option<f64> {
+            *lock(&self.0.last_place)
         }
 
         fn broke_off(&self, _source: &PlaylistItem) -> bool {

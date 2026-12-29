@@ -2641,7 +2641,7 @@ extension JellyfinLibrary {
                 reset()
             }
         }
-        let rounds = batch?.events.filter { $0 == .filmRepeated }.count ?? 0
+        var rounds = batch?.events.filter { $0 == .filmRepeated }.count ?? 0
         if var film = followed {
             if followedStream(of: snapshot) == film.sample.stream { film.rounds += rounds }
             followed = guest ? nil : moved(film, to: snapshot)
@@ -2664,6 +2664,9 @@ extension JellyfinLibrary {
             if verifiedFile?.token == previous.stream { verifiedFile = nil }
             if armed == previous.stream { armed = nil }
             lastSample = nil
+            // They were its rounds: the next film has only opened.
+            sendRounds(rounds, of: previous)
+            rounds = 0
             sendSample(previous, stopped: true, finished: finished)
         }
         // A film of a saved playlist or of the last launch's queue has no library play to arm it. The core
@@ -2678,6 +2681,12 @@ extension JellyfinLibrary {
         if let last = lastSample, rounds > 0 {
             lastSent = ProcessInfo.processInfo.systemUptime
             sendRounds(rounds, of: last)
+        }
+        // Not where the player was last seen: that can be the target of a seek that never arrived.
+        for case .filmCutShort(let place) in batch?.events ?? [] {
+            guard let last = lastSample, place.isFinite, place >= 0 else { continue }
+            lastSample = ViewingSample(stream: last.stream, position: min(place, last.duration),
+                                       duration: last.duration, playing: last.playing)
         }
         let ended = snapshot.status == .ended || snapshot.status == .idle
         if ended && failedEnd {
@@ -2819,7 +2828,8 @@ extension JellyfinLibrary {
                 if lastSample?.stream == sample.stream { lastSample = nil }
             }
             if reply.reported == false { problem = "The Jellyfin edition or progress changed. Your local position is saved." }
-            if stopped && quitCallbacks.isEmpty && (reply.saved == true || reply.error != nil) {
+            // Also when nothing was written: the rounds before it have been told meanwhile.
+            if stopped && quitCallbacks.isEmpty {
                 refreshViewingHistory()
             } else if !stopped, reply.saved == true, lastSample?.stream == sample.stream,
                       selection == nil, libraryVisible() {

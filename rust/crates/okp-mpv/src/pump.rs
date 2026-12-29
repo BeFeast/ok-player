@@ -116,6 +116,48 @@ pub(crate) struct Snapshot {
     audio_metadata: Option<AudioMetadata>,
     /// Since when the file stands still at its end: see `Mpv::hold_at_end`.
     end: Option<Instant>,
+    /// What libmpv calls the open file, from the time it is loaded, also after its end.
+    location: Option<String>,
+    /// Where the playhead was last played or put: not the target of a seek that never arrived and
+    /// not the end of the file. Stays after the end.
+    place: Option<f64>,
+    /// The last pass at which the playhead was settled, and where.
+    clock: Option<(Instant, f64)>,
+}
+
+impl Snapshot {
+    /// The clock as it may be told. When the stream breaks, libmpv puts itself at the target of a
+    /// seek or at the end of the file, and neither has been played.
+    fn told(&self) -> PlaybackState {
+        let mut playback = self.playback;
+        if self.broke_off() {
+            playback.time_pos = playback.time_pos.map(|at| self.place.unwrap_or(at));
+        }
+        playback
+    }
+
+    fn broke_off(&self) -> bool {
+        self.location
+            .as_deref()
+            .is_some_and(okp_core::jellyfin::broke_off)
+    }
+
+    /// Where the playhead is on this pass. `settled`: it is neither on its way nor at the end.
+    /// From a stream that broke only small steps forward count: what was read before still plays.
+    fn moves_to(&mut self, at: Option<f64>, settled: bool, now: Instant) {
+        let Some(at) = at.filter(|_| settled) else {
+            self.clock = None;
+            return;
+        };
+        let before = self.clock.replace((now, at));
+        let plays = before.is_some_and(|(then, last)| {
+            let most = now.saturating_duration_since(then).as_secs_f64().min(1.0) * 4.0 + 0.5;
+            at > last && at - last <= most
+        });
+        if plays || !self.broke_off() {
+            self.place = Some(at);
+        }
+    }
 }
 
 impl Default for Snapshot {
@@ -141,6 +183,9 @@ impl Default for Snapshot {
             media_info_entry: None,
             audio_metadata: None,
             end: None,
+            location: None,
+            place: None,
+            clock: None,
         }
     }
 }
@@ -325,8 +370,18 @@ impl EventPump {
         lock(&self.shared.snapshot).end
     }
 
+    /// Where the engine itself is, whatever [`Self::playback_state`] tells.
+    pub(crate) fn engine_position(&self) -> Option<f64> {
+        lock(&self.shared.snapshot).playback.time_pos
+    }
+
+    /// Where the open file, or the one that has just ended, was last played or put.
+    pub(crate) fn place(&self) -> Option<f64> {
+        lock(&self.shared.snapshot).place
+    }
+
     pub(crate) fn playback_state(&self) -> PlaybackState {
-        lock(&self.shared.snapshot).playback
+        lock(&self.shared.snapshot).told()
     }
 
     pub(crate) fn avsync(&self) -> Option<f64> {
@@ -341,7 +396,7 @@ impl EventPump {
     /// from two passes and pair a finished cache pause with a clock that already runs.
     pub(crate) fn playback_with_diagnostics(&self) -> (PlaybackState, PlaybackDiagnostics) {
         let snapshot = lock(&self.shared.snapshot);
-        (snapshot.playback, snapshot.playback_diagnostics.clone())
+        (snapshot.told(), snapshot.playback_diagnostics.clone())
     }
 
     /// Publishes a pass the way the pump thread does, from any thread.
@@ -806,7 +861,13 @@ fn drain_events(
             ffi::MPV_EVENT_START_FILE => {
                 lifecycle.loaded = None;
                 lifecycle.renderer.left_on_screen = lifecycle.renderer.now;
-                lock(&shared.snapshot).media_info_entry = None;
+                {
+                    let mut snapshot = lock(&shared.snapshot);
+                    snapshot.media_info_entry = None;
+                    snapshot.location = None;
+                    snapshot.place = None;
+                    snapshot.clock = None;
+                }
                 if let Some(start_file) =
                     unsafe { event.data.cast::<ffi::mpv_event_start_file>().as_ref() }
                 {
@@ -825,7 +886,14 @@ fn drain_events(
                     .ok()
                     .flatten();
                 lifecycle.renderer.now = shared.reader.size_on_screen();
-                lock(&shared.snapshot).video_dimensions = video_dimensions;
+                // Asked for after the size: a file can be so short that a read before it costs the
+                // size, and with it the answer whether a picture was seen.
+                let location = shared.reader.path();
+                {
+                    let mut snapshot = lock(&shared.snapshot);
+                    snapshot.video_dimensions = video_dimensions;
+                    snapshot.location = location;
+                }
                 // A successful load finalizes the previous source; discard any
                 // stale log messages so they cannot be misattributed to a later
                 // failure. Logs from the currently ending source are captured
@@ -1240,6 +1308,12 @@ impl CacheTrace {
     }
 }
 
+/// Whether the clock says where the file is. While the file is being closed there is no answer to
+/// `eof-reached`, and the clock can still name the target of a seek.
+fn is_settled(seeking: bool, eof_reached: Option<&str>) -> bool {
+    !seeking && eof_reached == Some("no")
+}
+
 /// Read the current values off the background thread and publish them. Scalars
 /// are cheap and refreshed on every wakeup; the heavier lists are only re-read
 /// when a change flagged them, so playback ticks stay lightweight.
@@ -1265,6 +1339,9 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
     }
     let avsync = shared.presentation_log.then(|| reader.avsync()).flatten();
     let playback_diagnostics = reader.playback_diagnostics().unwrap_or_default();
+    // Read after the clock: one that has jumped to the end is already seeking or at the end then.
+    let at_end = reader.get_string("eof-reached").ok().flatten();
+    let settled = is_settled(playback_diagnostics.seeking, at_end.as_deref());
     let subtitle_scale = reader.subtitle_scale().unwrap_or(1.0);
     let speed = reader.speed().unwrap_or(1.0);
     let secondary_subtitle_id = reader.secondary_subtitle_id().unwrap_or_default();
@@ -1288,6 +1365,7 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
             }
         }
         snapshot.playback = playback;
+        snapshot.moves_to(playback.time_pos, settled, Instant::now());
         snapshot.playback_diagnostics = playback_diagnostics;
         snapshot.avsync = avsync;
         snapshot.ab_loop = ab_loop;
@@ -1785,5 +1863,49 @@ mod tests {
 
         release_tx.send(()).expect("test worker should be released");
         join.join().expect("test worker should finish cleanly");
+    }
+
+    #[test]
+    fn a_file_that_is_being_closed_has_no_place() {
+        assert!(is_settled(false, Some("no")));
+        assert!(!is_settled(true, Some("no")));
+        assert!(!is_settled(false, Some("yes")));
+        assert!(!is_settled(false, None));
+    }
+
+    /// A seek that a broken stream refuses leaves the clock at its target, also where nothing says
+    /// that this is the end, as in a paused song.
+    #[test]
+    fn a_broken_stream_tells_only_what_was_played() {
+        let now = Instant::now();
+        let at = |step: u64| now + Duration::from_millis(step * 100);
+        let mut snapshot = Snapshot::default();
+        let seen = |snapshot: &mut Snapshot, position: f64, settled: bool, step: u64| {
+            snapshot.playback.time_pos = Some(position);
+            snapshot.moves_to(Some(position), settled, at(step));
+            (snapshot.told().time_pos, snapshot.place)
+        };
+        let location = "okpjellyfin://pump-test/Jellyfin.mkv";
+        snapshot.location = Some(location.to_owned());
+        assert_eq!(seen(&mut snapshot, 40.0, true, 0), (Some(40.0), Some(40.0)));
+        // A seek on its way shows its target, and is not a place yet.
+        assert_eq!(
+            seen(&mut snapshot, 50.0, false, 1),
+            (Some(50.0), Some(40.0))
+        );
+        okp_core::jellyfin::set_broke_off(location, true);
+        assert_eq!(
+            seen(&mut snapshot, 50.0, false, 2),
+            (Some(40.0), Some(40.0))
+        );
+        for step in 3..6 {
+            assert_eq!(seen(&mut snapshot, 50.0, true, step).0, Some(40.0));
+        }
+        // What was read before the break still plays, from where a seek put it.
+        assert_eq!(seen(&mut snapshot, 20.0, true, 7).0, Some(40.0));
+        assert_eq!(seen(&mut snapshot, 20.1, true, 8).0, Some(20.1));
+        assert_eq!(seen(&mut snapshot, 100.0, false, 9).0, Some(20.1));
+        okp_core::jellyfin::set_broke_off(location, false);
+        assert_eq!(seen(&mut snapshot, 60.0, true, 10).0, Some(60.0));
     }
 }
