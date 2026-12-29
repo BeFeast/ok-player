@@ -58,14 +58,14 @@ pub use direct::saved::{
     is_saved_playlist_stream, is_unavailable_playlist_stream, saved_account_closed,
     saved_open_failure,
 };
-#[cfg(feature = "loopback-fixtures")]
+#[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
-pub use direct::set_broke_off;
+pub use direct::stream_read;
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening, broke_off,
-    direct_play_title, discard_music_stream, initial_tracks, is_direct_play, is_resume_placeholder,
-    is_sidecar_choice, is_withdrawn_song, outlives_policy, queued_music_album, queued_music_track,
-    resume_pin,
+    direct_play_title, discard_music_stream, goes_on, initial_tracks, is_direct_play,
+    is_resume_placeholder, is_sidecar_choice, is_withdrawn_song, outlives_policy,
+    queued_music_album, queued_music_track, resume_pin,
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};

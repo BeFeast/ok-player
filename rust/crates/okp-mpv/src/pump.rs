@@ -121,11 +121,28 @@ pub(crate) struct Snapshot {
     /// Where the playhead was last played or put: not the target of a seek that never arrived and
     /// not the end of the file. Stays after the end.
     place: Option<f64>,
-    /// The last pass at which the playhead was settled, and where.
+    /// The settled playhead: since when it is there, and where.
     clock: Option<(Instant, f64)>,
+    /// Since when it goes forward by small steps, the last of them, and how many there were.
+    run: Option<(Instant, Instant, u32)>,
+    /// The last seek that was asked for.
+    sought: Option<Instant>,
+    /// When libmpv last came to an end that was none, because the stream had broken.
+    false_end: Option<Instant>,
 }
 
+/// A clock that shows the same for longer stands still.
+const STANDS: Duration = Duration::from_millis(500);
+
 impl Snapshot {
+    /// libmpv says whether the file stands at its end.
+    fn ends(&mut self, end: bool, now: Instant) {
+        self.end = end.then_some(now);
+        if end && self.broke_off() {
+            self.false_end = Some(now);
+        }
+    }
+
     /// The clock as it may be told. When the stream breaks, libmpv puts itself at the target of a
     /// seek or at the end of the file, and neither has been played. A film that never came to play
     /// is nowhere.
@@ -144,18 +161,36 @@ impl Snapshot {
     }
 
     /// Where the playhead is on this pass. `settled`: it is neither on its way nor at the end.
-    /// From a stream that broke only small steps forward count: what was read before still plays.
+    /// From a stream that broke only a film that plays counts: what was read before still does.
     fn moves_to(&mut self, at: Option<f64>, settled: bool, now: Instant) {
         let Some(at) = at.filter(|_| settled) else {
-            self.clock = None;
+            (self.clock, self.run) = (None, None);
             return;
         };
-        let before = self.clock.replace((now, at));
-        let plays = before.is_some_and(|(then, last)| {
-            let most = now.saturating_duration_since(then).as_secs_f64().min(1.0) * 4.0 + 0.5;
-            at > last && at - last <= most
-        });
-        if plays || !self.broke_off() {
+        // Most passes are not about the clock, and find it where it was.
+        let same = |(then, last)| at == last && now.saturating_duration_since(then) <= STANDS;
+        if !self.clock.is_some_and(same) {
+            let before = self.clock.replace((now, at));
+            let from = before.filter(|(then, last)| {
+                let most = now.saturating_duration_since(*then).as_secs_f64().min(1.0) * 4.0 + 0.5;
+                at > *last && at - last <= most
+            });
+            self.run = from.map(|(then, _)| {
+                let (since, _, steps) = self.run.unwrap_or((then, then, 0));
+                (since, now, steps + 1)
+            });
+        }
+        // After a false end libmpv looks for a last picture, and can play the tail of the file from
+        // there. Nobody wanted that, so only a seek of the viewer leads on.
+        if self.false_end.is_some_and(|end| self.sought <= Some(end)) && self.broke_off() {
+            return;
+        }
+        if let Some(location) = &self.location {
+            let plays = self.run.map(|(since, last, _)| (since, last));
+            okp_core::jellyfin::goes_on(location, self.sought, plays);
+        }
+        // One step can also be the last picture that libmpv looks for at a false end.
+        if !self.broke_off() || self.run.is_some_and(|(_, _, steps)| steps > 1) {
             self.place = Some(at);
         }
     }
@@ -187,6 +222,9 @@ impl Default for Snapshot {
             location: None,
             place: None,
             clock: None,
+            run: None,
+            sought: None,
+            false_end: None,
         }
     }
 }
@@ -374,6 +412,11 @@ impl EventPump {
     /// Where the engine itself is, whatever [`Self::playback_state`] tells.
     pub(crate) fn engine_position(&self) -> Option<f64> {
         lock(&self.shared.snapshot).playback.time_pos
+    }
+
+    /// The viewer asks for a seek now.
+    pub(crate) fn seeks(&self) {
+        lock(&self.shared.snapshot).sought = Some(Instant::now());
     }
 
     /// Where the open file, or the one that has just ended, was last played or put.
@@ -868,6 +911,9 @@ fn drain_events(
                     snapshot.location = None;
                     snapshot.place = None;
                     snapshot.clock = None;
+                    snapshot.run = None;
+                    snapshot.sought = None;
+                    snapshot.false_end = None;
                 }
                 if let Some(start_file) =
                     unsafe { event.data.cast::<ffi::mpv_event_start_file>().as_ref() }
@@ -1016,7 +1062,7 @@ fn drain_events(
                         }
                         b"eof-reached" => {
                             let end = unsafe { property_flag(property) } == Some(true);
-                            lock(&shared.snapshot).end = end.then(Instant::now);
+                            lock(&shared.snapshot).ends(end, Instant::now());
                         }
                         b"audio-device-list" => {
                             if let Some(entries) = unsafe { audio_device_entries(property) } {
@@ -1874,48 +1920,127 @@ mod tests {
         assert!(!is_settled(false, None));
     }
 
-    /// A seek that a broken stream refuses leaves the clock at its target, also where nothing says
-    /// that this is the end, as in a paused song.
+    /// The server refuses a seek and is back at once. libmpv says that this is the end, takes it
+    /// back, and plays the last second of the file.
     #[test]
-    fn a_broken_stream_tells_only_what_was_played() {
-        let now = Instant::now();
-        let at = |step: u64| now + Duration::from_millis(step * 100);
-        let mut snapshot = Snapshot::default();
-        let seen = |snapshot: &mut Snapshot, position: f64, settled: bool, step: u64| {
-            snapshot.playback.time_pos = Some(position);
-            snapshot.moves_to(Some(position), settled, at(step));
-            (snapshot.told().time_pos, snapshot.place)
-        };
-        let location = "okpjellyfin://pump-test/Jellyfin.mkv";
-        snapshot.location = Some(location.to_owned());
-        assert_eq!(seen(&mut snapshot, 40.0, true, 0), (Some(40.0), Some(40.0)));
-        // A seek on its way shows its target, and is not a place yet.
-        assert_eq!(
-            seen(&mut snapshot, 50.0, false, 1),
-            (Some(50.0), Some(40.0))
-        );
-        okp_core::jellyfin::set_broke_off(location, true);
-        assert_eq!(
-            seen(&mut snapshot, 50.0, false, 2),
-            (Some(40.0), Some(40.0))
-        );
-        for step in 3..6 {
-            assert_eq!(seen(&mut snapshot, 50.0, true, step).0, Some(40.0));
-        }
-        // What was read before the break still plays, from where a seek put it.
-        assert_eq!(seen(&mut snapshot, 20.0, true, 7).0, Some(40.0));
-        assert_eq!(seen(&mut snapshot, 20.1, true, 8).0, Some(20.1));
-        assert_eq!(seen(&mut snapshot, 100.0, false, 9).0, Some(20.1));
-        okp_core::jellyfin::set_broke_off(location, false);
-        assert_eq!(seen(&mut snapshot, 60.0, true, 10).0, Some(60.0));
-        // It broke before the first picture, and libmpv stands at the end.
+    fn the_tail_after_a_false_end_is_not_the_film_going_on() {
+        use okp_core::jellyfin::stream_read;
+        let location = "okpjellyfin://pump-tail/Jellyfin.mkv";
         let mut snapshot = Snapshot {
             location: Some(location.to_owned()),
             ..Snapshot::default()
         };
-        assert_eq!(seen(&mut snapshot, 40.0, false, 11), (Some(40.0), None));
-        okp_core::jellyfin::set_broke_off(location, true);
-        assert_eq!(seen(&mut snapshot, 100.0, true, 12), (None, None));
-        okp_core::jellyfin::set_broke_off(location, false);
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        snapshot.moves_to(Some(3.0), true, at(0));
+        snapshot.sought = Some(at(0));
+        stream_read(location, at(1), 5000, None);
+        snapshot.ends(true, at(10));
+        snapshot.ends(false, at(16));
+        stream_read(location, Instant::now(), 5000, Some(100));
+        for step in 0..10_u64 {
+            snapshot.moves_to(Some(44.0 + step as f64 * 0.1), true, at(100 + step * 100));
+        }
+        assert!(snapshot.broke_off());
+        assert_eq!(snapshot.place, Some(3.0));
+        // The viewer seeks again, and that leads on.
+        std::thread::sleep(Duration::from_millis(20));
+        snapshot.sought = Some(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+        stream_read(location, Instant::now(), 6000, Some(100));
+        snapshot.moves_to(Some(20.0), true, at(1200));
+        assert!(!snapshot.broke_off());
+        assert_eq!(snapshot.place, Some(20.0));
+    }
+
+    /// The pump passes several times between two steps of the clock, and a pause is no playing.
+    #[test]
+    fn a_film_plays_on_however_often_the_pump_looks() {
+        use okp_core::jellyfin::stream_read;
+        let location = "okpjellyfin://pump-steps/Jellyfin.mkv";
+        let mut snapshot = Snapshot {
+            location: Some(location.to_owned()),
+            ..Snapshot::default()
+        };
+        stream_read(location, Instant::now(), 5000, None);
+        stream_read(location, Instant::now(), 5000, Some(100));
+        let read = Instant::now();
+        let mut pass = |position: f64, millis: u64| {
+            snapshot.moves_to(Some(position), true, read + Duration::from_millis(millis));
+            snapshot.broke_off()
+        };
+        // It plays for 0.4 s, looked at every 25 ms, and then stands still.
+        for look in 0..=16_u64 {
+            assert!(pass(40.0 + (look / 4) as f64 * 0.1, look * 25));
+        }
+        for look in 17..60_u64 {
+            assert!(pass(40.4, look * 25), "standing still is no playing");
+        }
+        // It goes on, and only that counts.
+        for look in 0..20_u64 {
+            assert!(pass(40.4 + (look / 4) as f64 * 0.1, 1500 + look * 25));
+        }
+        assert!(!pass(40.9, 2000), "half a second");
+    }
+
+    /// A seek that a broken stream refuses leaves the clock at its target, also where nothing says
+    /// that this is the end, as in a paused song.
+    #[test]
+    fn a_broken_stream_tells_only_what_was_played() {
+        use okp_core::jellyfin::stream_read;
+        let now = Instant::now();
+        let mut step = 0;
+        let mut seen = |snapshot: &mut Snapshot, position: f64, settled: bool| {
+            step += 1;
+            snapshot.playback.time_pos = Some(position);
+            snapshot.moves_to(
+                Some(position),
+                settled,
+                now + Duration::from_millis(step * 100),
+            );
+            (snapshot.told().time_pos, snapshot.place)
+        };
+        let location = "okpjellyfin://pump-test/Jellyfin.mkv";
+        let open = || Snapshot {
+            location: Some(location.to_owned()),
+            ..Snapshot::default()
+        };
+        let mut snapshot = open();
+        assert_eq!(seen(&mut snapshot, 40.0, true), (Some(40.0), Some(40.0)));
+        // A seek on its way shows its target, and is not a place yet.
+        assert_eq!(seen(&mut snapshot, 50.0, false), (Some(50.0), Some(40.0)));
+        stream_read(location, Instant::now(), 5000, None);
+        assert_eq!(seen(&mut snapshot, 50.0, false), (Some(40.0), Some(40.0)));
+        for _ in 0..3 {
+            assert_eq!(seen(&mut snapshot, 50.0, true).0, Some(40.0));
+        }
+        // What was read before the break still plays, from where a seek put it.
+        assert_eq!(seen(&mut snapshot, 20.0, true).0, Some(40.0));
+        assert_eq!(seen(&mut snapshot, 20.1, true).0, Some(40.0));
+        assert_eq!(seen(&mut snapshot, 20.2, true).0, Some(20.2));
+        assert_eq!(seen(&mut snapshot, 100.0, false).0, Some(20.2));
+        // At the false end libmpv reads the tail of the file, and that goes well.
+        stream_read(location, Instant::now(), 9900, Some(100));
+        assert_eq!(seen(&mut snapshot, 99.0, true).0, Some(20.2));
+        assert_eq!(seen(&mut snapshot, 99.1, true).0, Some(20.2));
+        assert_eq!(seen(&mut snapshot, 100.0, false).0, Some(20.2));
+        assert!(snapshot.broke_off(), "this is no end of the film");
+        // The viewer goes elsewhere, and the server answers: a place at once, paused too.
+        std::thread::sleep(Duration::from_millis(5));
+        snapshot.sought = Some(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(seen(&mut snapshot, 60.0, false).0, Some(20.2));
+        stream_read(location, Instant::now(), 6000, Some(100));
+        assert_eq!(seen(&mut snapshot, 60.0, true), (Some(60.0), Some(60.0)));
+        assert!(!snapshot.broke_off());
+
+        // It broke before the first picture, and libmpv stands at the end.
+        let mut snapshot = open();
+        assert_eq!(seen(&mut snapshot, 40.0, false), (Some(40.0), None));
+        stream_read(location, Instant::now(), 4000, None);
+        assert_eq!(seen(&mut snapshot, 100.0, false), (None, None));
+        stream_read(location, Instant::now(), 9900, Some(100));
+        assert_eq!(seen(&mut snapshot, 99.0, true), (None, None));
+        assert!(snapshot.broke_off());
     }
 }
