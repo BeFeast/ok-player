@@ -158,7 +158,7 @@ impl LibrarySurface {
                     me.show_toast("Your Jellyfin title is back, paused where you stopped.");
                 }
                 if let Some((_, item, _)) = okp_core::jellyfin::resume_pin(&stream) {
-                    me.note_playing(&stream, &item.simple().to_string(), None);
+                    me.note_playing(&stream, &item.simple().to_string(), None, false);
                 }
             });
         });

@@ -610,7 +610,10 @@ fn a_stream_knows_whether_it_ended_or_broke_off() {
     assert!(reader.read_chunk(1).is_err());
     drop(reader);
     assert!(broke_off(location));
-    let _ = DirectStream::open(location);
-    assert!(!broke_off(location), "an open starts anew");
+    assert!(DirectStream::open(location).is_none());
+    assert!(
+        broke_off(location),
+        "nothing was opened, so the place holds"
+    );
     drop(calls);
 }
