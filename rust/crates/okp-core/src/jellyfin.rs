@@ -449,6 +449,18 @@ struct TvStream {
     proxy: tv_proxy::Proxy,
     id: String,
     source: discover::Source,
+    /// What its place is kept under, on a device that keeps places.
+    place: Option<String>,
+}
+
+impl TvStream {
+    /// Give the stream back. A player that is late with its last word finds nothing to write to:
+    /// the same film may be open again by then.
+    fn end(stream: &mut Option<Self>, viewing: &viewing::Viewing) {
+        if let Some(place) = stream.take().and_then(|stream| stream.place) {
+            viewing.forget_stream(&place);
+        }
+    }
 }
 
 /// Dispatch requests serially on a worker thread. Logout revokes the remote
@@ -720,7 +732,7 @@ impl Jellyfin {
                         self.page_focus = None;
                         self.scout = None;
                         self.handoff = None;
-                        self.tv_stream = None;
+                        TvStream::end(&mut self.tv_stream, &self.viewing);
                         self.music = direct::Music::default();
                         if !matches!(self.scope, Scope::AwaitingPolicy) {
                             self.scope = Scope::Closed;
@@ -808,24 +820,26 @@ impl Jellyfin {
                     } => {
                         self.catalogue.title(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
-                        self.tv_stream = None;
+                        TvStream::end(&mut self.tv_stream, &self.viewing);
                         let info = server.playback_info(item)?;
-                        let (source, multiple) = server::tv_source(&info)?;
+                        // A TV names no directory for places, and a private session has none.
+                        let keeps = self.viewing.settled();
+                        let edition = keeps.then(|| self.viewing.kept_edition(item)).flatten();
+                        let (source, multiple) = server::tv_source(&info, edition.as_deref())?;
                         let mut start = start;
                         let mut place = None;
-                        // A TV names no directory for places, and a private session has none.
-                        if self.viewing.settled() {
+                        if keeps {
                             // The loopback address is another one each time and ends with it.
                             let key = format!("okptv://{}", Uuid::new_v4().simple());
-                            let mut kept = json!({"stream":key});
+                            // No server is told of this place, whatever the viewer has agreed to
+                            // for Direct Play.
+                            let mut kept = json!({"stream":key, "canReport":false});
                             let original = viewing::Original {
                                 item,
                                 row: self.catalogue.row(&id)?,
                                 source,
                                 multiple,
-                                // No file is that long, so no server is told of this place,
-                                // whatever the viewer has agreed to for Direct Play.
-                                length: u64::MAX,
+                                length: 0,
                             };
                             self.viewing.open(server, original, &mut kept)?;
                             if resume {
@@ -837,10 +851,14 @@ impl Jellyfin {
                             true => tv_format::Tv::iphone(hdr),
                             false => tv_format::Tv::apple(hdr),
                         });
-                        let (stream, copied) = server.tv_stream(item, source, start, &tv, safe)?;
+                        let opened = server.tv_stream(item, source, start, &tv, safe);
+                        if let (Err(_), Some(place)) = (&opened, &place) {
+                            self.viewing.forget_stream(place);
+                        }
+                        let (stream, copied) = opened?;
                         let mut reply = json!({"stream":stream.url(),"copied":copied});
-                        if let Some(place) = place {
-                            reply["place"] = place.into();
+                        if let Some(place) = &place {
+                            reply["place"] = place.as_str().into();
                             reply["start"] = start.into();
                         }
                         if iphone {
@@ -857,6 +875,7 @@ impl Jellyfin {
                             proxy: stream,
                             source: self.catalogue.source(&id),
                             id,
+                            place,
                         });
                         return Ok(reply);
                     }
@@ -866,7 +885,7 @@ impl Jellyfin {
                         );
                     }
                     Action::TvStop => {
-                        self.tv_stream = None;
+                        TvStream::end(&mut self.tv_stream, &self.viewing);
                         return Ok(json!({}));
                     }
                     Action::PlayMusic { root, parent, id } => {
@@ -1549,7 +1568,7 @@ impl Jellyfin {
         if let Some(stream) = &mut self.tv_stream {
             let TvStream { id, source, .. } = stream;
             if titles.contains(id) && !source.survives(&closed, &self.catalogue, id) {
-                self.tv_stream = None;
+                TvStream::end(&mut self.tv_stream, &self.viewing);
             }
         }
         self.music.close(&self.libraries.gone(&closed));

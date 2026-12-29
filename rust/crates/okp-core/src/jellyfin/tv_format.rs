@@ -100,12 +100,17 @@ pub(super) struct Format {
 pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
     let video = first(source, "Video", |_| true);
     let Some(video) = video.filter(|video| !safe && plays(video, tv)) else {
-        return Format {
-            query: "VideoCodec=h264&AudioCodec=aac&VideoBitrate=12000000&AudioBitrate=192000\
+        let mut query = "VideoCodec=h264&AudioCodec=aac&VideoBitrate=12000000&AudioBitrate=192000\
                     &MaxAudioChannels=2&MaxWidth=1920&MaxHeight=1080&SegmentContainer=ts\
                     &SegmentLength=4&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=true\
                     &MaxVideoBitDepth=8&EnableAutoStreamCopy=true"
-                .to_owned(),
+            .to_owned();
+        // Without it the server could still copy a faster H.264 film.
+        if let Some(most) = tv.fps {
+            query.push_str(&format!("&MaxFramerate={most}"));
+        }
+        return Format {
+            query,
             copies_video: false,
         };
     };
@@ -383,12 +388,18 @@ mod tests {
             assert!(!phone(video.clone(), true).copies_video, "{video}");
         }
         assert!(!phone(hevc("HDR10"), false).copies_video);
+        // Not even through the request for an encoded one, which lets the server copy too.
+        let slow = phone(with(h264(), json!({"RealFrameRate":119.88})), true).query;
+        assert!(slow.ends_with("&MaxFramerate=60"), "{slow}");
         for rate in [23.976, 59.94, 60.0] {
             assert!(phone(with(h264(), json!({"RealFrameRate":rate})), true).copies_video);
         }
         // An Apple TV is asked nothing new.
         let fast = with(h264(), json!({"RealFrameRate":119.88}));
-        assert!(ask(fast, audio("aac", 2), true).copies_video);
+        assert!(ask(fast.clone(), audio("aac", 2), true).copies_video);
+        let failed = json!({"MediaStreams":[fast]});
+        let failed = choose(&failed, &Tv::apple(true), true).query;
+        assert!(!failed.contains("MaxFramerate"));
     }
 
     #[test]

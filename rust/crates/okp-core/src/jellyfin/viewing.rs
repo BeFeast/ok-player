@@ -358,6 +358,11 @@ impl Viewing {
         Ok(json!({"items":result}))
     }
 
+    /// The stream behind this address is over. No later sample of it is written.
+    pub(super) fn forget_stream(&self, stream: &str) {
+        self.places.with(|kept| kept.forget_stream(stream));
+    }
+
     /// Show the places kept here in rows of a catalogue, for a device that lists its own.
     pub(super) fn show_places<'a>(&self, rows: impl IntoIterator<Item = &'a mut Value>) {
         let Some(pages) = self.pages() else {

@@ -14,6 +14,8 @@ struct Server {
     asked: Arc<Mutex<Vec<String>>>,
     libraries: Arc<Mutex<Vec<Value>>>,
     titles: Arc<Mutex<Vec<Value>>>,
+    /// The files of every title.
+    files: Arc<Mutex<Vec<Value>>>,
 }
 
 fn begun(mut title: Value, seconds: u64, date: &str) -> Value {
@@ -22,14 +24,15 @@ fn begun(mut title: Value, seconds: u64, date: &str) -> Value {
     title
 }
 
-fn playback_info() -> Value {
-    json!({"MediaSources":[{"Id":"file","Protocol":"File","SupportsTranscoding":true,
-        "Container":"mkv","RunTimeTicks":60_000_000_000_u64,"Size":4096,"MediaStreams":[
+fn file(id: &str) -> Value {
+    json!({"Id":id,"Protocol":"File","SupportsTranscoding":true,"Container":"mkv",
+        // The length the core gives a stream, so only its own word keeps the place from a server.
+        "RunTimeTicks":60_000_000_000_u64,"Size":0,"MediaStreams":[
             {"Type":"Video","Index":0,"Codec":"h264","Profile":"High","Level":41,"Width":1920,
                 "Height":1080,"VideoRangeType":"SDR"},
-            {"Type":"Audio","Index":1,"Codec":"aac","Channels":2},
+            {"Type":"Audio","Index":1,"Codec":"aac","Channels":2,"Title":id},
             {"Type":"Audio","Index":2,"Codec":"ac3","Channels":6},
-            {"Type":"Subtitle","Index":3,"Codec":"subrip"}]}]})
+            {"Type":"Subtitle","Index":3,"Codec":"subrip"}]})
 }
 
 impl Server {
@@ -40,10 +43,12 @@ impl Server {
             asked: Arc::default(),
             libraries: Arc::new(Mutex::new(libraries)),
             titles: Arc::new(Mutex::new(titles)),
+            files: Arc::new(Mutex::new(vec![file("file")])),
         };
         let asked = Arc::clone(&server.asked);
         let libraries = Arc::clone(&server.libraries);
         let titles = Arc::clone(&server.titles);
+        let files = Arc::clone(&server.files);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -64,7 +69,11 @@ impl Server {
                 }
                 reader.read_exact(&mut vec![0; length]).unwrap();
                 asked.lock().unwrap().push(line.trim().to_owned());
-                let reply = Self::reply(&line, &libraries.lock().unwrap(), &titles.lock().unwrap());
+                let reply = if line.contains("/PlaybackInfo") {
+                    json!({"MediaSources":*files.lock().unwrap()})
+                } else {
+                    Self::reply(&line, &libraries.lock().unwrap(), &titles.lock().unwrap())
+                };
                 let body = reply.to_string();
                 let _ = write!(
                     stream,
@@ -90,8 +99,11 @@ impl Server {
         if line.contains("/UserViews") {
             return list(libraries.to_vec());
         }
-        if line.contains("/PlaybackInfo") {
-            return playback_info();
+        if let Some(item) = line.split("/UserItems/").nth(1)
+            && line.contains("/UserData")
+        {
+            return json!({"ItemId":&item[..32],"PlaybackPositionTicks":0,"Played":false,
+                "PlayCount":0,"LastPlayedDate":null});
         }
         if line.contains("/Ancestors") {
             let title = titles
@@ -462,4 +474,94 @@ fn a_library_nobody_chose_is_offered_and_shows_nothing() {
     assert_eq!(search(&phone).len(), 4);
     phone.shows(folder.path(), &[1, 2, 3, 4], false);
     assert_eq!(search(&phone).len(), 5);
+}
+
+#[test]
+fn a_library_that_appears_later_is_hidden_where_everything_else_is_shown() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (phone, reply) = Phone::new(&server, folder.path(), &[1, 3], false);
+    let all = reply["choices"].as_array().unwrap().iter();
+    assert!(all.clone().count() == 2 && all.clone().all(|choice| choice["shown"] == true));
+    let search = || {
+        let found = phone.answer(&json!({"search":{"text":"tide"}}));
+        titles(&found).len()
+    };
+    assert_eq!(search(), 2);
+    server
+        .libraries
+        .lock()
+        .unwrap()
+        .push(root(4, "New", "movies"));
+    server
+        .titles
+        .lock()
+        .unwrap()
+        .push(row(4, 41, "Tide of War", "Movie"));
+    assert_eq!(
+        search(),
+        2,
+        "the app has not even asked for the libraries again"
+    );
+}
+
+#[test]
+fn a_place_is_kept_in_the_file_it_belongs_to() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut film = row(1, FILM, "Low Tide", "Movie");
+    film["MediaSourceCount"] = 2.into();
+    let server = Server::start(films(), vec![film]);
+    *server.files.lock().unwrap() = vec![file("theatrical"), file("extended")];
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    let film = phone.plays(FILM);
+    phone.watches(&film["place"], 1800.0, true, false);
+    // The server lists its files in another order, and then has lost one.
+    *server.files.lock().unwrap() = vec![file("extended"), file("theatrical")];
+    assert_eq!(
+        phone.browse("jellyfin.continue")["items"][0]["progress"],
+        0.3
+    );
+    assert_eq!(phone.plays(FILM)["start"], 1800.0);
+    *server.files.lock().unwrap() = vec![file("extended"), file("third")];
+    assert_eq!(phone.plays(FILM)["start"], 0.0);
+}
+
+#[test]
+fn the_last_word_of_a_closed_player_does_not_move_the_place() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    let first = phone.plays(FILM);
+    phone.watches(&first["place"], 1200.0, false, false);
+    let second = phone.plays(FILM);
+    phone.watches(&second["place"], 3000.0, false, false);
+    let late = phone.watches(&first["place"], 1201.0, true, false);
+    assert!(late["error"].is_string(), "{late}");
+    phone.ask(json!({"action":"tvstop"}));
+    let late = phone.watches(&second["place"], 10.0, true, false);
+    assert!(late["error"].is_string(), "{late}");
+    assert_eq!(phone.plays(FILM)["start"], 3000.0);
+}
+
+/// Another content policy came between the two questions of a search.
+#[test]
+fn a_show_of_a_library_that_was_just_hidden_is_not_found() {
+    let folder = tempfile::tempdir().unwrap();
+    let show = row(3, 30, "Tide Pools", "Series");
+    let server = Server::start(films(), vec![show]);
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    let mut shows = phone
+        .client
+        .lock()
+        .unwrap()
+        .remote_search_shows("tide")
+        .unwrap();
+    assert_eq!(shows.found.len(), 1);
+    phone.library.keep_open(&mut shows);
+    assert_eq!(shows.found.len(), 1);
+    phone.shows(folder.path(), &[1], false);
+    phone.library.keep_open(&mut shows);
+    assert!(shows.found.is_empty());
 }

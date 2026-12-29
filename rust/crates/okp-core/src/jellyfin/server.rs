@@ -175,16 +175,25 @@ pub(super) struct Server {
 }
 
 /// The file of a title that the server can turn into a stream, and whether the title has others.
-pub(super) fn tv_source(info: &Value) -> Result<(&Value, bool), Failure> {
+/// `edition` is the one a place was kept in: that place is worth nothing in another file.
+pub(super) fn tv_source<'a>(
+    info: &'a Value,
+    edition: Option<&str>,
+) -> Result<(&'a Value, bool), Failure> {
     let sources = info["MediaSources"]
         .as_array()
         .ok_or(Failure::InvalidReply)?;
-    let source = sources
+    let multiple = sources.len() > 1;
+    let mut playable = sources
         .iter()
         .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
-        .find(|s| super::direct::file_source_id(s).is_some())
-        .ok_or(Failure::NoDirectPlay)?;
-    Ok((source, sources.len() > 1))
+        .filter(|s| super::direct::file_source_id(s).is_some())
+        .peekable();
+    let first = playable.peek().copied().ok_or(Failure::NoDirectPlay)?;
+    let kept = edition.and_then(|edition| {
+        playable.find(|s| super::direct::options::revision(s, multiple) == edition)
+    });
+    Ok((kept.unwrap_or(first), multiple))
 }
 
 impl Server {
