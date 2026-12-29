@@ -110,6 +110,7 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
     private func choose(_ id: Int64?) { ask(.selectTrack(kind: .subtitle, id: id)) }
 
     /// A new address every time. `embedded` are the file's own languages, the first one selected.
+    /// `rus!` is a forced one, and `rus~` one for the hard of hearing.
     /// `step`: as the next row of the same queue.
     private func open(embedded: [String] = [], page chosen: JellyfinSubtitleReply.Chosen? = nil, listed: Bool = true, step: Bool = false) {
         opened += 1
@@ -119,7 +120,8 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         (sent, waiting, sidecars, files, delay) = ([], [], [], [:], 0)
         snapshot = SessionSnapshot(status: .playing, source: MediaSource(kind: .url, location: "okpjellyfin://\(opened)/Film.mkv"))
         snapshot.tracks = embedded.enumerated().map {
-            Track(id: Int64($0.offset + 1), kind: .subtitle, selected: $0.offset == 0, external: false, default: false, title: nil, lang: $0.element)
+            Track(id: Int64($0.offset + 1), kind: .subtitle, selected: $0.offset == 0, external: false, default: false, title: nil, lang: $0.element.trimmingCharacters(in: ["!", "~"]),
+                  forced: $0.element.hasSuffix("!"), hearingImpaired: $0.element.hasSuffix("~"))
         }
         look()
     }
@@ -502,6 +504,123 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         arrive(hebrew)
         arrive(russian)
         XCTAssertEqual(selected, 3, "the language of Settings")
+    }
+
+    /// #1769: each of these by the offer of the next episode and by a step along the queue. The
+    /// viewer chose track `id` among `languages`, and nothing comes from the server.
+    private func eachWay(_ languages: [String], choose id: Int64, _ body: ((String, [String]) -> Void) -> Void) {
+        for steps in [false, true] {
+            memory = JellyfinSubtitleMemory()
+            film = "film"
+            server = []
+            open(embedded: languages)
+            choose(id)
+            body { name, embedded in
+                if steps {
+                    film = name
+                    open(embedded: embedded, step: true)
+                } else {
+                    next(name, embedded: embedded)
+                }
+            }
+        }
+    }
+
+    func testTheLanguageComesBackAsTheFullTrackWhateverStandsFirst() {
+        eachWay(["eng", "rus"], choose: 2) { go in
+            for (languages, on, why) in [
+                (["eng", "rus!", "rus"], 3, "the forced one stands first"),
+                (["eng", "rus!", "rus~", "rus"], 4, "all three kinds"),
+                (["eng", "rus!", "rus~"], 3, "no full one"),
+                (["eng", "rus!"], 1, "a forced one replaces nothing"),
+                (["rus!", "rus"], 2, "the player began with the forced one"),
+                (["rus!"], 1, "there is nothing else"),
+                (["rus", "rus!"], 1, "the player began with the full one"),
+            ] as [([String], Int64, String)] {
+                go(why, languages)
+                XCTAssertEqual(selected, on, why)
+                XCTAssertNil(memory.choice(for: why), "it is not chosen for this one")
+            }
+        }
+    }
+
+    func testAFullTrackOfTheServerGoesBeforeAForcedOneInsideTheFilm() {
+        eachWay(["eng", "rus"], choose: 2) { go in
+            server = [.init(index: 7, language: "rus")]
+            for languages in [["eng", "rus!"], ["rus!", "eng"], ["eng", "rus~"]] {
+                go("two", languages)
+                arrive(russian)
+                XCTAssertEqual(selected, 3, "\(languages)")
+            }
+            go("three", ["rus!", "eng"])
+            failed = [7]
+            look()
+            XCTAssertEqual(selected, 1, "it cannot be loaded")
+        }
+    }
+
+    func testAForcedTrackThatTheViewerChoseGoesOnAsAForcedOne() async throws {
+        let forced = try await server(9, "rus")
+        preferred = "ru,rus"
+        eachWay(["eng", "rus", "rus!"], choose: 3) { go in
+            for (languages, on, why) in [
+                (["eng", "rus", "rus!"], 3, "the forced one stands last"),
+                (["rus", "rus!"], 2, "the player began with the full one"),
+                (["rus"], nil, "there is only the full one"),
+                (["eng", "rus"], 1, "the film's own in another language"),
+                (["rus~", "rus!"], 2, "it is not forgotten on the way"),
+            ] as [([String], Int64?, String)] {
+                go(why, languages)
+                XCTAssertEqual(selected, on, why)
+            }
+            // That of the server as well, and never its full one.
+            server = [.init(index: 7, language: "rus"), .init(index: 9, language: "rus", forced: true)]
+            go("both", ["eng"])
+            arrive(russian)
+            XCTAssertEqual(selected, 1, "the forced one is still to come")
+            arrive(forced)
+            XCTAssertEqual(selected, 3)
+            server = [.init(index: 7, language: "rus")]
+            go("full", [])
+            arrive(russian)
+            XCTAssertNil(selected)
+        }
+    }
+
+    func testATrackForTheHardOfHearingGoesOnAsOne() {
+        eachWay(["eng", "eng~"], choose: 2) { go in
+            for (languages, on) in [(["eng", "eng!", "eng~"], 3), (["rus", "eng!", "eng"], 3), (["rus", "eng", "eng~"], 3)] as [([String], Int64)] {
+                go("next", languages)
+                XCTAssertEqual(selected, on, "\(languages)")
+            }
+        }
+    }
+
+    func testAChosenTrackThatIsGoneLeavesItsKindAndAnOldFileIsRead() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("choices.json")
+        func restart() {
+            memory = JellyfinSubtitleMemory()
+            memory.file = file
+        }
+        restart()
+        server = []
+        open(embedded: ["eng", "rus", "rus!"])
+        choose(3)
+        restart()
+        open(embedded: ["eng", "rus", "rus!"])
+        XCTAssertEqual(selected, 3, "the choice for this very film")
+        open(embedded: ["eng", "rus!"])
+        XCTAssertEqual(selected, 2)
+        // A file of before says nothing of the kind.
+        var films = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: [String: Any]])
+        XCTAssertEqual(films["film"]?["rank"] as? Int, 2)
+        films["film"]?["rank"] = nil
+        try JSONSerialization.data(withJSONObject: films).write(to: file)
+        restart()
+        open(embedded: ["heb", "rus!", "eng", "eng", "rus"])
+        XCTAssertEqual(selected, 5, "the full one")
     }
 
     /// The session has brought the track itself where the rows have the same ones. With two of one

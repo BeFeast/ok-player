@@ -637,3 +637,45 @@ fn real_mpv_replays_a_line_from_off_and_pauses_again_with_subtitles_off() {
     drop(session);
     root.close().unwrap();
 }
+
+/// #1769: by the flag of the file, and by the title where the file has no flag.
+#[test]
+fn a_film_says_which_of_its_subtitles_are_forced() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-forced-subtitles");
+    let cues = root.path().join("cues.srt");
+    fs::write(&cues, CUE).unwrap();
+    let tone = common::tone_fixture(root.path());
+    common::write_tone(&tone, 2);
+    let film = root.path().join("film.mkv");
+    let mut ffmpeg = std::process::Command::new("ffmpeg");
+    ffmpeg.args(["-v", "error", "-y", "-i"]).arg(&tone);
+    ffmpeg.arg("-i").arg(&cues).args(["-map", "0:a"]);
+    // Flagged; full; told by the title only; for the hard of hearing.
+    for (at, title) in ["Russian", "Full", "Signs & Songs", "SDH"]
+        .iter()
+        .enumerate()
+    {
+        ffmpeg.args(["-map", "1:s"]);
+        ffmpeg.args([format!("-metadata:s:s:{at}"), format!("title={title}")]);
+        ffmpeg.args([format!("-metadata:s:s:{at}"), "language=rus".to_owned()]);
+        let flag = if at == 0 { "forced" } else { "0" };
+        ffmpeg.args([format!("-disposition:s:{at}"), flag.to_owned()]);
+    }
+    let made = ffmpeg.args(["-c:s", "srt"]).arg(&film).output();
+    let made = made.expect("this test needs ffmpeg");
+    assert!(made.status.success(), "{made:?}");
+    let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
+    open(&session, &film);
+    assert!(wait_for(|| subtitle_count(&session) == 4));
+    let snapshot = session.snapshot();
+    let tracks = snapshot.tracks.iter();
+    let subtitles = tracks.filter(|track| track.kind == TrackKind::Subtitle);
+    let kinds: Vec<_> = subtitles
+        .map(|track| (track.forced, track.hearing_impaired))
+        .collect();
+    let (forced, full, deaf) = ((true, false), (false, false), (false, true));
+    assert_eq!(kinds, [forced, full, forced, deaf]);
+    drop(session);
+    root.close().expect("fixture directory is removed");
+}

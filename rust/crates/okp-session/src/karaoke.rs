@@ -1372,6 +1372,8 @@ mod tests {
             external,
             external_filename: None,
             default: false,
+            forced: false,
+            hearing_impaired: false,
             title: title.map(str::to_owned),
             lang: None,
             codec: None,

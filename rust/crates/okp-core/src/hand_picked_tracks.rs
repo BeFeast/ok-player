@@ -48,6 +48,9 @@ struct Track {
     /// another one for each episode.
     title: Option<String>,
     external: bool,
+    /// With no titles it is all that tells the full text from the forced one.
+    forced: bool,
+    hearing_impaired: bool,
 }
 
 fn same_text(text: Option<&str>) -> Option<String> {
@@ -64,6 +67,8 @@ fn layout(tracks: &[TrackInfo]) -> Vec<Track> {
             lang: same_text(track.lang.as_deref()),
             title: same_text(track.title.as_deref()).filter(|_| !track.external),
             external: track.external,
+            forced: track.forced,
+            hearing_impaired: track.hearing_impaired,
         })
         .collect();
     layout.sort_by_key(|track| (track.kind == TrackKind::Subtitle, track.id));
@@ -299,6 +304,8 @@ mod tests {
             selected: id == 1,
             external: false,
             default: id == 1,
+            forced: false,
+            hearing_impaired: false,
             title: Some(title.to_owned()),
             lang: Some(lang.to_owned()),
         }
@@ -556,5 +563,31 @@ mod tests {
         assert_eq!(picked.loaded(&episode(3), None), PickedTracks::default());
         picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(4), None), all);
+    }
+
+    /// #1769: with no titles the numbers alone would turn the full text into the forced one.
+    #[test]
+    fn tracks_in_another_order_of_their_kinds_are_not_the_same_ones() {
+        let subtitles = |forced: i64| {
+            let track = |id| TrackInfo {
+                title: None,
+                forced: id == forced,
+                ..track(TrackKind::Subtitle, id, "ru", "")
+            };
+            vec![track(1), track(2)]
+        };
+        let mut picked = HandPickedTracks::default();
+        picked.opening(Opens::NewQueue, false);
+        let _ = picked.loaded(&subtitles(1), None);
+        picked.picked(TrackSlot::Subtitle, Some(2), false);
+        picked.opening(Opens::InQueue, false);
+        assert_eq!(
+            picked.loaded(&subtitles(2), None),
+            PickedTracks::default(),
+            "the second one is the forced one here"
+        );
+        picked.opening(Opens::InQueue, false);
+        let same = PickedTracks::only(TrackSlot::Subtitle, Some(2));
+        assert_eq!(picked.loaded(&subtitles(1), None), same);
     }
 }

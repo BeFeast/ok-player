@@ -112,6 +112,7 @@ pub mod srt;
 pub mod subtitle_delay;
 pub mod subtitle_format;
 pub mod subtitle_import;
+pub mod subtitle_kind;
 pub mod subtitle_lift;
 pub mod subtitle_providers;
 pub mod subtitle_search;

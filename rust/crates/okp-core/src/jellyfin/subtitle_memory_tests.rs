@@ -76,6 +76,7 @@ impl Player {
     }
 
     /// A new address every time. `languages` are the film's own tracks, the first one selected.
+    /// `rus!` is a forced one, and `rus~` one for the hard of hearing.
     fn open_with(&mut self, languages: &[&str], listing: Option<Listing>) {
         self.opened += 1;
         self.now.location = format!("okpjellyfin://{}/Film.mkv", self.opened);
@@ -91,7 +92,12 @@ impl Player {
         now.listing = listing;
         let track = |(id, language): (i64, &&str)| OpenTrack {
             id,
-            language: Some((*language).to_owned()),
+            language: Some(language.trim_end_matches(['!', '~']).to_owned()),
+            rank: match language.as_bytes().last() {
+                Some(b'!') => 2,
+                Some(b'~') => 1,
+                _ => 0,
+            },
             file: None,
         };
         now.tracks = (1..).zip(languages).map(track).collect();
@@ -122,6 +128,7 @@ impl Player {
         self.now.tracks.push(OpenTrack {
             id,
             language: language.map(str::to_owned),
+            rank: 0,
             file: Some(file.to_owned()),
         });
         id
@@ -1260,4 +1267,163 @@ fn choices_are_on_disk_and_go_with_the_history() {
     assert_eq!(player.on(), None);
     player.choose(Some(1));
     assert!(file.exists());
+}
+
+/// The viewer chose track `id` among `languages`. Nothing comes from the server.
+fn viewer_of(languages: &[&str], id: i64) -> Player {
+    let mut player = Player::new("");
+    player.server.clear();
+    player.open(languages);
+    player.choose(Some(id));
+    player
+}
+
+#[test]
+fn the_language_comes_back_as_the_full_track_whatever_stands_first() {
+    let mut player = viewer_of(&["eng", "rus"], 2);
+    for (languages, on, why) in [
+        (
+            &["eng", "rus!", "rus"][..],
+            3,
+            "the forced one stands first",
+        ),
+        (&["eng", "rus!", "rus~", "rus"][..], 4, "all three kinds"),
+        (&["eng", "rus!", "rus~"][..], 3, "no full one"),
+        (&["eng", "rus!"][..], 1, "a forced one replaces nothing"),
+        (
+            &["rus!", "rus"][..],
+            2,
+            "the engine began with the forced one",
+        ),
+        (&["rus!"][..], 1, "there is nothing else"),
+        (
+            &["rus", "rus!"][..],
+            1,
+            "the engine began with the full one",
+        ),
+    ] {
+        player.next(why, languages);
+        assert_eq!(player.on(), Some(on), "{why}");
+        assert_eq!(player.kept(why), None, "it is not chosen for this one");
+    }
+}
+
+#[test]
+fn a_full_track_of_the_server_goes_before_a_forced_one_inside_the_film() {
+    let mut player = viewer_of(&["eng", "rus"], 2);
+    player.server = vec![listed(RUSSIAN, 0)];
+    for languages in [["eng", "rus!"], ["rus!", "eng"], ["eng", "rus~"]] {
+        player.next("two", &languages);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), Some(3), "{languages:?}");
+    }
+    // It cannot be loaded, and the engine began with the forced one.
+    player.next("three", &["rus!", "eng"]);
+    player.fail(&[RUSSIAN.0]);
+    assert_eq!(player.on(), Some(1));
+}
+
+#[test]
+fn a_forced_track_that_the_viewer_chose_goes_on_as_a_forced_one() {
+    let mut player = viewer_of(&["eng", "rus", "rus!"], 3);
+    player.now.preferred = Some("ru,rus".to_owned());
+    for (languages, on, why) in [
+        (
+            &["eng", "rus", "rus!"][..],
+            Some(3),
+            "the forced one stands last",
+        ),
+        (
+            &["rus", "rus!"][..],
+            Some(2),
+            "the engine began with the full one",
+        ),
+        (&["rus"][..], None, "there is only the full one"),
+        (
+            &["eng", "rus"][..],
+            Some(1),
+            "the film's own in another language",
+        ),
+        (
+            &["rus~", "rus!"][..],
+            Some(2),
+            "it is not forgotten on the way",
+        ),
+    ] {
+        player.next(why, languages);
+        assert_eq!(player.on(), on, "{why}");
+    }
+    // That of the server as well, and never its full one.
+    let forced = (9, "rus");
+    player.server = vec![listed(RUSSIAN, 0), listed(forced, 2)];
+    player.next("both", &["eng"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1), "the forced one is still to come");
+    player.arrive(forced);
+    assert_eq!(player.on(), Some(3));
+    player.server = vec![listed(RUSSIAN, 0)];
+    player.next("full", &[]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+}
+
+#[test]
+fn a_track_for_the_hard_of_hearing_goes_on_as_one() {
+    let mut player = viewer_of(&["eng", "eng~"], 2);
+    for (languages, on) in [
+        (&["eng", "eng!", "eng~"][..], 3),
+        (&["rus", "eng!", "eng"][..], 3),
+        (&["rus", "eng", "eng~"][..], 3),
+    ] {
+        player.next("next", languages);
+        assert_eq!(player.on(), Some(on), "{languages:?}");
+    }
+}
+
+#[test]
+fn a_kind_that_was_chosen_on_the_server_goes_on_too() {
+    let forced = (9, "rus");
+    let mut player = Player::new("");
+    player.server = vec![listed(RUSSIAN, 0), listed(forced, 2)];
+    player.open(&[]);
+    player.arrive(RUSSIAN);
+    player.arrive(forced);
+    player.choose(Some(2));
+    player.next("two", &["rus", "rus!"]);
+    player.arrive(RUSSIAN);
+    player.arrive(forced);
+    assert_eq!(player.on(), Some(4), "again the one of the server");
+}
+
+#[test]
+fn a_chosen_track_that_is_gone_leaves_its_kind_also_after_a_restart() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("choices.json");
+    let restarted = || SubtitleMemory::new(SubtitleChoices::at(file.clone()));
+    let mut player = Player::new("");
+    player.memory = restarted();
+    player.server.clear();
+    player.open(&["eng", "rus", "rus!"]);
+    player.choose(Some(3));
+    player.memory = restarted();
+    player.open(&["eng", "rus", "rus!"]);
+    assert_eq!(player.on(), Some(3), "the choice for this very film");
+    player.open(&["eng", "rus!", "rus", "heb"]);
+    assert_eq!(player.on(), Some(3), "it is there, whatever it is now");
+    player.open(&["eng", "rus!"]);
+    assert_eq!(player.on(), Some(2));
+    // A file of before says nothing of the kind.
+    let text = std::fs::read_to_string(&file).unwrap();
+    let old = text.replace("\"rank\":2,", "").replace(",\"rank\":2", "");
+    assert_ne!(old, text);
+    std::fs::write(&file, old).unwrap();
+    player.memory = restarted();
+    player.open(&["heb", "rus!", "eng", "eng", "rus"]);
+    assert_eq!(player.on(), Some(5), "the full one");
+    // The full text goes without a kind again.
+    player.choose(Some(5));
+    player.choose(Some(2));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("rank"));
+    player.choose(Some(5));
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("rank"));
 }

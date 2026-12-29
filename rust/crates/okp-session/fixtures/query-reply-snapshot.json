@@ -18,6 +18,8 @@
             "selected": true,
             "external": false,
             "default": true,
+            "forced": false,
+            "hearing_impaired": false,
             "title": "Stereo",
             "lang": "eng"
           },
@@ -27,6 +29,8 @@
             "selected": false,
             "external": true,
             "default": false,
+            "forced": false,
+            "hearing_impaired": false,
             "title": null,
             "lang": null
           }
