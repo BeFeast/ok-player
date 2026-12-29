@@ -1,0 +1,158 @@
+import RemoteKit
+import SwiftUI
+
+/// What stands before the library of this phone: the sign-in to Jellyfin, then the choice of libraries.
+struct OwnLibraryView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let session = model.own.session
+        if let code = session.code {
+            MessageView(icon: "person.badge.key", title: "Quick Connect", detail: "In Jellyfin, open your profile and enter this code under Quick Connect.") {
+                Text(code).font(.system(size: 44, weight: .semibold, design: .monospaced)).foregroundStyle(Color(.text))
+                    .textSelection(.enabled).accessibilityIdentifier("quick-connect")
+                Button("Cancel") { Task { await session.signOut() } }.frame(minHeight: 44)
+            }
+        } else if let status = session.status {
+            VStack(spacing: 16) {
+                ProgressView().controlSize(.large)
+                Text(status).foregroundStyle(Color(.textMuted))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if session.user != nil, session.error == nil {
+            NavigationStack {
+                LibraryChoice(session: session, action: "Show these libraries").navigationTitle("Choose libraries")
+            }
+        } else if session.user != nil || session.saved {
+            MessageView(icon: "wifi.exclamationmark", title: "Can’t open your library", detail: session.error ?? "Jellyfin did not answer.") {
+                Button("Try again") { Task { session.user == nil ? await session.retry() : await session.refresh() } }.buttonStyle(FilledButton())
+                Button("Sign out") { Task { await session.signOut() } }.frame(minHeight: 44)
+            }
+        } else {
+            SignInForm(session: session)
+        }
+    }
+}
+
+private struct SignInForm: View {
+    @Bindable var session: TVSession
+    @FocusState private var focused: Bool
+
+    private var address: String { session.address.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("https://jellyfin.example", text: $session.address)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.continue)
+                    .focused($focused)
+                    .onSubmit(connect)
+                    .accessibilityIdentifier("jellyfin-address")
+                if address.lowercased().hasPrefix("http://") {
+                    Toggle("Allow an unencrypted connection in this network until the app is closed", isOn: $session.allowHTTP)
+                }
+            } header: {
+                Text("Your Jellyfin server")
+            } footer: {
+                if let error = session.error { Text(error).foregroundStyle(Color(.danger)) } else {
+                    Text("Films and episodes play on this iPhone. The sign-in stays on it.")
+                }
+            }
+            .listRowBackground(Color(.surface))
+            Section { Button("Quick Connect", action: connect).disabled(address.isEmpty).accessibilityIdentifier("connect") }
+                .listRowBackground(Color(.surface))
+        }
+        .scrollContentBackground(.hidden)
+    }
+
+    private func connect() {
+        guard !address.isEmpty else { return }
+        session.address = address
+        focused = false
+        Task { await session.pair() }
+    }
+}
+
+/// Which libraries this phone shows. A new one on the server is off until it is chosen here.
+private struct LibraryChoice: View {
+    let session: TVSession
+    var action: String
+    @State private var chosen: Set<String> = []
+
+    private var shown: Set<String> { Set(session.choices.filter(\.shown).map(\.id)) }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(session.choices) { library in
+                    Toggle(library.title, isOn: Binding(get: { chosen.contains(library.id) }, set: { on in
+                        if on { chosen.insert(library.id) } else { chosen.remove(library.id) }
+                    }))
+                }
+                if session.choices.isEmpty { Text("This account has no libraries to show.").foregroundStyle(Color(.textMuted)) }
+            } footer: {
+                Text("Only these are listed, searched and shown on this iPhone. A library that is added to the server later stays hidden until you turn it on here.")
+            }
+            .listRowBackground(Color(.surface))
+            Section {
+                Button(action) { Task { await session.show(session.choices.map(\.id).filter(chosen.contains)) } }
+                    .disabled(chosen.isEmpty || (session.isOpen && chosen == shown))
+                    .accessibilityIdentifier("show-libraries")
+            }
+            .listRowBackground(Color(.surface))
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color(.canvas))
+        .onChange(of: session.choices, initial: true) { chosen = shown }
+    }
+}
+
+struct OwnLibrarySettings: View {
+    @Environment(AppModel.self) private var model
+    @State private var isLeaving = false
+
+    var body: some View {
+        let session = model.own.session
+        List {
+            Section {
+                Toggle("Private Session", isOn: Binding(get: { session.privateSession }, set: { on in Task { await session.setPrivate(on) } }))
+                    .accessibilityIdentifier("private-session")
+            } footer: {
+                Text("What you watch on this iPhone is not kept, and places kept before are not shown. A film that plays is closed. It ends when the app is closed.")
+            }
+            .listRowBackground(Color(.surface))
+            Section {
+                NavigationLink("Libraries") {
+                    LibraryChoice(session: session, action: "Save").navigationTitle("Libraries").navigationBarTitleDisplayMode(.inline)
+                }
+                if let user = session.user { LabeledContent("Signed in as", value: user) }
+                Button("Sign out", role: .destructive) { isLeaving = true }
+            } footer: {
+                if let text = session.warning ?? session.error { Text(text).foregroundStyle(Color(.warning)) }
+            }
+            .listRowBackground(Color(.surface))
+        }
+        .disabled(session.status != nil)
+        .scrollContentBackground(.hidden)
+        .background(Color(.canvas))
+        .navigationTitle("Jellyfin on this iPhone")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Sign out of Jellyfin on this iPhone?", isPresented: $isLeaving, titleVisibility: .visible) {
+            Button("Sign out", role: .destructive) { Task { await session.signOut() } }
+        }
+    }
+}
+
+struct OwnVideoFailure: ViewModifier {
+    let video: OwnVideo
+
+    func body(content: Content) -> some View {
+        content.alert("The film did not play", isPresented: Binding(get: { video.failure != nil }, set: { _ in })) {
+            Button("Try again") { video.tryAgain() }
+            Button("Close", role: .cancel) { video.giveUp() }
+        } message: { Text(video.failure ?? "") }
+    }
+}
