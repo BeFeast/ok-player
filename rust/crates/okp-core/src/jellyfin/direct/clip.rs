@@ -31,7 +31,10 @@ fn demuxer_for(location: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) struct ClipLease(String);
+pub(super) struct ClipLease {
+    location: String,
+    grant: Arc<Grant>,
+}
 impl ClipLease {
     pub(super) fn register(location: &str, original: &Original) -> Option<Self> {
         // Download is scoped to the main item. Don't authorize a different cut.
@@ -43,13 +46,21 @@ impl ClipLease {
             original: original.clone(),
             demuxer,
         });
-        grants().insert(location.to_owned(), grant);
-        Some(Self(location.to_owned()))
+        grants().insert(location.to_owned(), grant.clone());
+        Some(Self {
+            location: location.to_owned(),
+            grant,
+        })
     }
 }
 impl Drop for ClipLease {
     fn drop(&mut self) {
-        grants().remove(&self.0);
+        // The row can be open again already.
+        let mut grants = grants();
+        let own = |it: &Arc<Grant>| Arc::ptr_eq(it, &self.grant);
+        if grants.get(&self.location).is_some_and(own) {
+            grants.remove(&self.location);
+        }
     }
 }
 

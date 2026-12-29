@@ -51,10 +51,22 @@ impl PreviewLease {
     }
 }
 
+#[cfg(test)]
+pub(super) fn knows(location: &str) -> bool {
+    sources()
+        .get(location)
+        .is_some_and(|it| it.strong_count() > 0)
+}
+
 impl Drop for PreviewLease {
     fn drop(&mut self) {
         self.source.disabled.store(true, Ordering::Release);
-        sources().remove(&self.location);
+        // The row can be open again already.
+        let mut sources = sources();
+        let own = |it: &Weak<Source>| it.ptr_eq(&Arc::downgrade(&self.source));
+        if sources.get(&self.location).is_some_and(own) {
+            sources.remove(&self.location);
+        }
     }
 }
 
