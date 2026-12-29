@@ -440,8 +440,13 @@ final class PlayerWindowControllerTests: XCTestCase {
         try checkBackgroundDrag(history.shelfView)
     }
 
+    /// The picture of the latest entry is taller than its place. The part that is cut off reaches
+    /// down behind the History heading, and must not take the presses there.
     @MainActor
-    func testSpaceBesideHomeHistoryMovesTheWindow() throws {
+    func testSpaceBesideHomeHistoryMovesTheWindow() async throws {
+        let picture = try XCTUnwrap(CGContext(data: nil, width: 16, height: 9, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage())
         let first = try HistoryFixtures.localEntry()
         var second = first
         second.source.location = "Encore.mkv"
@@ -456,12 +461,16 @@ final class PlayerWindowControllerTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: Riviera.key)
         var heading: CGRect?
-        let home = WelcomeView(model: model, posters: HistoryPosters(canDecode: false)) {
+        var artwork: CGRect?
+        let posters = HistoryPosters(decoder: { _, _ in picture }, fingerprint: { _ in "film" })
+        let home = WelcomeView(model: model, posters: posters) {
             heading = $0["home-history"]?.frame
+            artwork = $0["poster:" + first.id]?.frame
         }
         let root = try XCTUnwrap(window.contentView)
         let host = FirstClickHostingView(rootView: home.defaultAppStorage(defaults))
         host.sizingOptions = []
+        host.safeAreaRegions = []
         host.frame = root.bounds
         root.addSubview(host)
         window.setFrameOrigin(NSPoint(x: 100, y: 100))
@@ -469,12 +478,17 @@ final class PlayerWindowControllerTests: XCTestCase {
         repeat {
             root.layoutSubtreeIfNeeded()
             root.displayIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        } while heading == nil && Date() < deadline
+            try await Task.sleep(for: .milliseconds(10))
+        } while (heading == nil || artwork == nil) && Date() < deadline
+        XCTAssertNotNil(artwork)
         let button = try XCTUnwrap(heading)
         let y = host.isFlipped ? button.midY : host.bounds.height - button.midY
         XCTAssertFalse(controller.isDraggableBackground(at: host.convert(NSPoint(x: button.midX, y: y), to: nil)))
         try checkBackgroundDrag(at: host.convert(NSPoint(x: host.bounds.midX, y: y), to: nil))
+        // The space between the picture and the heading as well.
+        let above = button.minY - 5
+        let gap = host.isFlipped ? above : host.bounds.height - above
+        try checkBackgroundDrag(at: host.convert(NSPoint(x: host.bounds.midX, y: gap), to: nil))
     }
 
     @MainActor
@@ -491,6 +505,7 @@ final class PlayerWindowControllerTests: XCTestCase {
         let host = FirstClickHostingView(rootView: sidebar.coordinateSpace(name: "history-surface")
             .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 })
         host.sizingOptions = []
+        host.safeAreaRegions = []
         host.frame = NSRect(x: 0, y: 0, width: layout.sidebarWidth, height: layout.height)
         root.addSubview(host)
         controller.setLibraryVisible(true)

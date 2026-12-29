@@ -289,6 +289,9 @@ struct WelcomeView: View {
                           width: panelWidth, height: height, spotlight: true, showsProgress: false)
                 .overlay { backdrop(width: width) }
                 .clipShape(mask)
+                // The picture is taller than its place. What is cut off still takes presses,
+                // down to the History heading, and kept them from the window.
+                .allowsHitTesting(false)
                 // A click opens the entry and a drag moves the window. The artwork
                 // continues behind the top row, whose presses belong to the row.
                 .overlay { WindowDragArea { model.resume(entry) }.padding(.top, row) }
@@ -428,8 +431,6 @@ struct WelcomeView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .frame(width: width, alignment: .leading)
-            .background(WindowDragBackground())
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 16) {
                     ForEach(model.entries.dropFirst().prefix(12)) { entry in
