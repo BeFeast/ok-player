@@ -88,6 +88,7 @@ pub mod remote;
 pub mod render_load;
 pub mod replay_cache;
 pub mod replay_handoff;
+pub mod replay_library;
 pub mod resize_authority;
 pub mod resolved_stream_cache;
 pub mod save_export;
