@@ -150,6 +150,7 @@ pub(super) struct CopyProof {
     pub(super) revision: String,
 }
 
+#[derive(Clone)]
 pub(super) struct Playback {
     pub(super) stream: String,
     pub(super) item: Uuid,
@@ -445,7 +446,6 @@ impl Kept {
         if !(sample.duration > 0.0
             && sample.position >= 0.0
             && sample.position <= sample.duration + 1.0)
-            || (sample.finished && !sample.stopped)
         {
             return Err(Failure::InvalidRequest);
         }
@@ -459,8 +459,11 @@ impl Kept {
         let paused = playback.was_playing && !sample.playing;
         playback.was_playing = sample.playing;
         playback.observed_playing |= sample.playing;
+        // It played to its end and goes on from its start (#1760).
+        let again = sample.finished && !sample.stopped;
         let save = playback.observed_playing
             && (sample.stopped
+                || again
                 || paused
                 || (playback.main == 0.0 && sample.position > 0.0)
                 || playback
@@ -480,7 +483,7 @@ impl Kept {
                 return self.missed(playback, sample, Failure::InvalidRequest);
             }
             if !protected {
-                playback.guard = PreviewGuard::new(Some(position));
+                playback.guard = PreviewGuard::new((!again).then_some(position));
             }
             playback.main = position;
             playback.last_save = Some(now);
@@ -512,12 +515,15 @@ impl Kept {
             }
             reply["saved"] = true.into();
             if newest
-                && sample.stopped
+                && (sample.stopped || again)
                 && playback.sync
                 && profile.sync_enabled()
                 && !protected
                 && (position > 0.0 || sample.finished)
             {
+                if again {
+                    self.active.push(playback.clone());
+                }
                 return Ok((reply, Some(playback)));
             }
         }

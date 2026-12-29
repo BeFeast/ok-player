@@ -267,6 +267,11 @@ impl ShellHistory {
         followed
     }
 
+    /// The media the history follows played to its end and begins again in the open file.
+    pub fn repeated(&mut self) {
+        self.history.repeated(&mut self.queue);
+    }
+
     /// The tracks that History has for the open media, which has loaded with `tracks`. None when it
     /// did not know it.
     #[must_use]

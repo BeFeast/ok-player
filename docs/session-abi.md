@@ -671,6 +671,10 @@ in snapshot order, each as `{"<field>":{"value":...}}`. A field that changed
 several times between drains appears once. Applying the changes in order to the
 snapshot from a query gives the session's state as of the drain.
 
+`film_repeated {}` says that a film of a server played to its end and begins
+again in the same open stream: the source stays and `status` never says `ended`.
+A shell that keeps the place in the film marks it as watched and follows it on.
+
 `error` events (`kind`, `message`, `request_id` when the error answers a
 command), `history` events and `notice` events (see Status surface and
 notices) follow in the order they happened, and `shutdown` comes last. The

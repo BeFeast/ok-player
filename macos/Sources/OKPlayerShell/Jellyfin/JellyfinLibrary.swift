@@ -2678,6 +2678,12 @@ extension JellyfinLibrary {
             }
             return
         }
+        if let last = lastSample, batch?.events.contains(.filmRepeated) == true {
+            // Watched to its end, and followed on from its start.
+            lastSent = ProcessInfo.processInfo.systemUptime
+            sendSample(ViewingSample(stream: stream, position: last.duration, duration: last.duration, playing: true),
+                       stopped: false, finished: true)
+        }
         let playing = snapshot.status == .playing && !snapshot.buffering
         guard let position = snapshot.timePos ?? lastSample?.position,
               let duration = snapshot.duration ?? lastSample?.duration, duration > 0,

@@ -2321,3 +2321,80 @@ fn a_video_without_a_picture_gives_no_frame_while_any_video_plays() {
         player.settle();
     });
 }
+
+/// Whether the one film with a place in the documents of `folder` was finished, and its place.
+fn kept(folder: &Path) -> (bool, f64) {
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("jellyfin-viewing-v1-"))
+            {
+                let document: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                let mark = &document["marks"][0];
+                return (mark["finished"] == true, mark["position"].as_f64().unwrap());
+            }
+        }
+    }
+    panic!("no place was kept");
+}
+
+/// #1760: with a real engine. The address of a film opens once, so a repeat stays in it.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_film_that_repeats_goes_on_in_its_open_stream_and_was_watched() {
+    use okp_core::playlist::RepeatMode;
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "One")]);
+        for mode in [RepeatMode::One, RepeatMode::All] {
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            player.state.borrow_mut().playlist.set_repeat(mode);
+            let stream = player.stream();
+            let toast = crate::StatusToast::new();
+            let place = || {
+                let state = player.state.borrow();
+                state
+                    .mpv
+                    .as_ref()
+                    .unwrap()
+                    .observed_playback_state()
+                    .time_pos
+            };
+            // As the window does, five times a second.
+            let look = || {
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                crate::playlist_ops::poll_playlist(&player.state);
+                crate::playlist_ops::sync_round(&player.state, Instant::now());
+            };
+            look();
+            for _ in 0..2 {
+                player.poll_at(LENGTH - 0.5);
+                crate::playback::seek_absolute(&player.state, LENGTH - 1.5);
+                player.until("the end comes near", || {
+                    look();
+                    place().is_some_and(|at| at > LENGTH - 2.0)
+                });
+                player.until("it begins again", || {
+                    look();
+                    place().is_some_and(|at| at > 0.1 && at < 60.0)
+                });
+                player.settle();
+                assert_eq!(player.library.viewing.followed(), Some(stream.clone()));
+                assert_eq!(kept(folder.path()), (true, 0.0), "{mode:?}");
+            }
+            let state = player.state.borrow();
+            assert_eq!(
+                state.media_load_state,
+                network_media::MediaLoadState::Playing
+            );
+            assert_eq!(state.current_url.as_deref(), Some(stream.as_str()));
+        }
+    });
+}

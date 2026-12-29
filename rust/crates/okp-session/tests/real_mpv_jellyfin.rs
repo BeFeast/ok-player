@@ -189,6 +189,160 @@ fn movie_page_starts_with_selected_external_audio_and_subtitles() {
     exercise_playback(true);
 }
 
+/// A server that answers any number of requests and forgets nothing.
+fn serve_film(data: Vec<u8>, container: &'static str) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let data = std::sync::Arc::new(data);
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            let data = std::sync::Arc::clone(&data);
+            std::thread::spawn(move || {
+                let mut input = BufReader::new(client.try_clone().unwrap());
+                let mut line = String::new();
+                input.read_line(&mut line).unwrap();
+                let (mut length, mut range) = (0, (0, data.len() - 1));
+                for header in input.by_ref().lines() {
+                    let header = header.unwrap().to_ascii_lowercase();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if let Some((from, to)) = header
+                        .strip_prefix("range: bytes=")
+                        .and_then(|value| value.split_once('-'))
+                    {
+                        let last = data.len() - 1;
+                        range = (from.parse().unwrap(), to.parse().unwrap_or(last).min(last));
+                    }
+                }
+                input.read_exact(&mut vec![0; length]).unwrap();
+                let (status, extra, body) = if line.contains("/stream?") {
+                    let (from, to) = range;
+                    let extra = format!("Content-Range: bytes {from}-{to}/{}\r\n", data.len());
+                    (206, extra, data[from..=to].to_vec())
+                } else {
+                    let reply = if line.contains("Authenticate") {
+                        json!({"User":{"Name":"Harbour"},"AccessToken":"synthetic-secret"})
+                    } else if line.contains("PlaybackInfo") {
+                        json!({"MediaSources":[{"Id":EDITION,"Protocol":"File",
+                            "SupportsDirectPlay":true,"Container":container,"MediaStreams":[]}]})
+                    } else {
+                        json!({"Items":[{"Id":MOVIE,"Name":"By the Sea","Type":"Movie"}]})
+                    };
+                    (200, String::new(), reply.to_string().into_bytes())
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n{extra}\r\n",
+                    body.len()
+                );
+                // The player can go away in the middle of an answer.
+                let _ = client
+                    .write_all(head.as_bytes())
+                    .and_then(|()| client.write_all(&body));
+            });
+        }
+    });
+    address
+}
+
+/// #1760: the address of a library film opens once, so a repeat stays in the open stream. The
+/// account that goes away ends it with one failure and without false rounds.
+#[test]
+fn a_library_film_repeats_in_its_open_stream_until_its_account_leaves() {
+    use okp_session::playlist::{PlaylistAction, RepeatMode};
+    use okp_session::protocol::{EndReason, MpvOption, SnapshotChange};
+    let _lock = engine_lock();
+    let root = unique_temp_dir("okp-jellyfin-repeat");
+    let Some(ffmpeg) = discover_ffmpeg(&ClipExporterConfig::default()) else {
+        return;
+    };
+    // Some megabytes: the engine must need the server again for every round.
+    let path = root.path().join("film.mp4");
+    let made = std::process::Command::new(ffmpeg)
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc2=s=640x360:r=24:d=2", "-c:v", "mpeg4", "-g", "12"])
+        .args(["-b:v", "24M", "-minrate", "24M", "-maxrate", "24M"])
+        .args(["-bufsize", "24M", "-movflags", "+faststart"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let data = std::fs::read(path).unwrap();
+    assert!(data.len() > 2 << 20, "{} bytes", data.len());
+    let mut library = Jellyfin::default();
+    let mut send = |payload: Value| library.request(payload.to_string().as_bytes());
+    let server = serve_film(data, "mov,mp4,m4a,3gp,3g2,mj2");
+    send(json!({"action":"login","server":server,"username":"Harbour","password":"demo"}));
+    send(json!({"action":"recent"}));
+    let prepared = send(json!({"action":"play","id":MOVIE}));
+    let mut config = headless_config(root.path());
+    // Nothing of what has played stays in memory, as with a film of an ordinary length.
+    for (name, value) in [
+        ("demuxer-max-bytes", "65536"),
+        ("demuxer-max-back-bytes", "0"),
+    ] {
+        config.mpv_options.push(MpvOption {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    let session = Session::new(&config).expect("libmpv starts");
+    session.dispatch(&Command::Open {
+        source: MediaSource::url(prepared["stream"].as_str().unwrap()),
+        resume_from: None,
+        audio_track: None,
+        subtitle_track: None,
+    });
+    let action = PlaylistAction::SetRepeat {
+        mode: RepeatMode::One,
+    };
+    session.dispatch(&Command::Playlist { action });
+    assert!(wait_for(|| session.snapshot().duration.is_some()));
+    session.dispatch(&Command::SetPaused { paused: false });
+    let (mut rounds, mut ends, mut failures) = (0, Vec::new(), Vec::new());
+    let mut look = |rounds: &mut usize| {
+        for event in session.drain_events() {
+            match event {
+                Event::FilmRepeated {} => *rounds += 1,
+                Event::Error { message, .. } => failures.push(message),
+                Event::SnapshotChanged { changes } => {
+                    ends.extend(changes.into_iter().filter_map(|change| match change {
+                        SnapshotChange::Status {
+                            value: Status::Ended,
+                        } => Some(()),
+                        _ => None,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        (ends.len(), failures.clone())
+    };
+    assert!(wait_for(|| {
+        look(&mut rounds);
+        rounds == 2
+    }));
+    assert_eq!(
+        look(&mut rounds),
+        (0, Vec::new()),
+        "{:?}",
+        session.snapshot()
+    );
+    drop(library);
+    let ended = wait_for(|| look(&mut rounds).0 == 1);
+    assert!(ended, "{rounds} rounds, {:?}", session.snapshot());
+    let (_, failures) = look(&mut rounds);
+    assert_eq!(failures.len(), 1, "one card: {failures:?}");
+    assert!(rounds <= 3, "{rounds} rounds");
+    assert_eq!(session.snapshot().end_reason, Some(EndReason::Error));
+    drop(session);
+    root.close().unwrap();
+}
+
 fn exercise_playback(preselect: bool) {
     let _lock = engine_lock();
     let root = unique_temp_dir("okp-jellyfin");

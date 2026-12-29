@@ -324,6 +324,16 @@ impl Viewing {
             && let Some(reported) = playback.report(server, sample, reports)?
         {
             reply["reported"] = reported.into();
+            if reported && !sample.stopped {
+                // The film goes on, and the next report is compared with what this one left.
+                let left = stamp(server, playback.item).ok();
+                self.places.with(|kept| {
+                    if let Some(open) = kept.active.iter_mut().find(|p| p.stream == sample.stream) {
+                        open.sync &= left.is_some();
+                        open.baseline = left;
+                    }
+                });
+            }
         }
         Ok(())
     }

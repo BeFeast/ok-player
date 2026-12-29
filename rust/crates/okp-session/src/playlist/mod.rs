@@ -766,6 +766,15 @@ impl SessionPlaylist {
             .auto_advance_matching(|item| unavailable_reason(item).is_none())
     }
 
+    /// Whether `playing` is what follows itself when it ends now: Repeat One, or Repeat All when
+    /// nothing else can play.
+    pub fn repeats_current(&self, playing: &PlaylistItem) -> bool {
+        self.active.is_none()
+            && self.list.current() == Some(playing)
+            && self.next_available_index().is_some()
+            && self.next_available_index() == self.list.current_index()
+    }
+
     pub fn queue_view(&self, media_title: Option<&str>) -> crate::queue::QueueView {
         let mut view = crate::queue::QueueView::project(
             self.list.items(),

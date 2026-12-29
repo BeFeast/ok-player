@@ -1373,6 +1373,35 @@ extension JellyfinViewingTests {
         XCTAssertNotNil(library.viewingProblem)
     }
 
+    /// #1760: the film goes on in the same stream, and each round was watched. Not in a private session.
+    func testAFilmThatRepeatsIsWatchedEachRoundAndFollowedOn() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var samples: [[String: Any]] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe": samples.append(request); reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        let again = EventBatch(schemaVersion: 1, events: [.filmRepeated])
+        func show(_ place: Double, guest: Bool = false, batch: EventBatch? = nil) {
+            library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: place, duration: 7200),
+                                    privateSession: guest, batch: batch)
+        }
+        library.resumeViewing(title) { _, _ in }
+        show(7199)
+        for _ in 0..<2 { show(0, batch: again) }
+        let ends = samples.filter { $0["finished"] as? Bool == true }
+        XCTAssertEqual(ends.count, 2)
+        XCTAssertTrue(ends.allSatisfy { $0["stopped"] as? Bool == false && $0["position"] as? Double == 7200 })
+        XCTAssertFalse(samples.contains { $0["stopped"] as? Bool == true })
+        show(0, guest: true, batch: again)
+        XCTAssertEqual(samples.filter { $0["finished"] as? Bool == true }.count, 2)
+    }
+
     func testDecoderFailureReportedAtEOFStopsAtTheLastActualSample() {
         let title = movie()
         let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")

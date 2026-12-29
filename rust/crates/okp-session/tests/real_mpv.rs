@@ -52,6 +52,7 @@ impl Store {
                 | Event::Shutdown {}
                 | Event::History { .. }
                 | Event::Notice { .. }
+                | Event::FilmRepeated {}
                 | Event::LyricsChanged {}
                 | Event::KaraokeChanged {}
                 | Event::ReplayCacheChanged {}
@@ -239,6 +240,7 @@ fn a_missing_file_ends_with_a_load_error() {
                 | Event::Shutdown {}
                 | Event::History { .. }
                 | Event::Notice { .. }
+                | Event::FilmRepeated {}
                 | Event::LyricsChanged {}
                 | Event::KaraokeChanged {}
                 | Event::ReplayCacheChanged {}

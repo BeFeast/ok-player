@@ -409,6 +409,8 @@ struct PlayerState {
     /// Up Next: the session playlist, which also lists a local file's folder (#870) and reads
     /// a chooser or drop open's folders (#1031) off the UI thread (#895).
     playlist: SessionPlaylist,
+    /// A film of a server that repeats in its open stream.
+    round: okp_session::repeat_round::RepeatRound,
     /// Hands Up Next over from one start to the next (#993).
     queue_resume: okp_session::queue_handoff::ShellQueueResume,
     /// The queue that waited when a private session began, as it was.

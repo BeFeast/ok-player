@@ -2494,6 +2494,9 @@ pub(crate) fn drain_mpv_events(
                 // last frame (#1277).
                 crate::mpv_bridge::request_video_redraw(&state.borrow());
             }
+            MpvEvent::HeldAtEnd { position, duration } => {
+                crate::playlist_ops::held_at_end(state, position, duration, Instant::now());
+            }
             MpvEvent::EndFile {
                 reason,
                 path,

@@ -2244,6 +2244,108 @@ pub(crate) fn current_item_ended(
     advance_playlist_on_eof(state)
 }
 
+/// Whether the open film follows itself in its open stream (#1760).
+fn repeats_in_place(state: &PlayerState) -> bool {
+    use okp_session::repeat_round;
+    state.media_load_state == network_media::MediaLoadState::Playing
+        && state.resolved_engine_url.is_none()
+        && state.replay_engine_path.is_none()
+        && state
+            .mpv
+            .as_ref()
+            .is_some_and(|mpv| mpv.observed_playback_state().duration.is_some())
+        && current_history_source(state).is_some_and(|source| {
+            repeat_round::repeats_in_place(&source) && state.playlist.repeats_current(&source)
+        })
+}
+
+/// One engine poll: the engine stands still at the end of a film that repeats, and nowhere else.
+/// An end that is held when something else follows by now is let go, and the file ends as any other.
+pub(crate) fn sync_round(state: &Rc<RefCell<PlayerState>>, now: Instant) {
+    let late = {
+        let mut state = state.borrow_mut();
+        let state = &mut *state;
+        let wanted = repeats_in_place(state);
+        let Some(mpv) = state.mpv.as_ref() else {
+            return;
+        };
+        if let Some(hold) = state.round.hold(wanted)
+            && let Err(error) = mpv.hold_at_end(hold)
+        {
+            eprintln!("The end of the film could not be held: {error}");
+        }
+        let playback = mpv.observed_playback_state();
+        let starting = state.round.is_starting();
+        let place = mpv.observed_engine_position();
+        let late = state
+            .round
+            .observe(place, playback.duration, playback.paused, now);
+        if starting && !state.round.is_starting() {
+            mpv.started_again();
+        }
+        late
+    };
+    if late {
+        fail_round(state, okp_session::repeat_round::NOT_STARTED);
+    }
+}
+
+/// The engine stands still at the end of the open film, as [`sync_round`] asked.
+pub(crate) fn held_at_end(
+    state: &Rc<RefCell<PlayerState>>,
+    position: Option<f64>,
+    duration: Option<f64>,
+    now: Instant,
+) {
+    use okp_session::repeat_round::{AtEnd, NOT_STARTED};
+    let step = {
+        let mut state = state.borrow_mut();
+        let again = repeats_in_place(&state);
+        state.round.at_end(position, duration, again, now)
+    };
+    match step {
+        AtEnd::Nothing => {}
+        AtEnd::LetGo => sync_round(state, now),
+        AtEnd::Failed(message) => fail_round(state, message),
+        AtEnd::Again { watched } => {
+            if watched && !state.borrow().history.awaiting_play() {
+                film_repeats(state);
+            }
+            let started = with_mpv(state, Mpv::start_again);
+            if !started {
+                fail_round(state, NOT_STARTED);
+            }
+        }
+    }
+}
+
+/// The open film was watched to its end and begins again.
+fn film_repeats(state: &Rc<RefCell<PlayerState>>) {
+    let (url, library) = {
+        let mut state = state.borrow_mut();
+        state.history.repeated();
+        (state.current_url.clone(), state.library.upgrade())
+    };
+    if let (Some(url), Some(library)) = (url, library) {
+        library.repeated(&url);
+    }
+}
+
+/// End the open film with a card that says `message`.
+fn fail_round(state: &Rc<RefCell<PlayerState>>, message: &str) {
+    if let Some(mpv) = state.borrow().mpv.as_ref() {
+        // Stopped first: an end that is let go would be taken for the end of the film.
+        if let Err(error) = mpv.stop_sync() {
+            eprintln!("The film could not be stopped: {error}");
+        }
+        mpv.started_again();
+    }
+    let diagnostic =
+        okp_core::playback_failure::PlaybackFailureDiagnostic::application(message.to_owned());
+    apply_endfile_diagnostic(state, None, None, diagnostic);
+    sync_round(state, Instant::now());
+}
+
 pub(crate) fn move_playlist_item(state: &Rc<RefCell<PlayerState>>, from: usize, to: usize) -> bool {
     state.borrow_mut().playlist.reorder(from, to)
 }
@@ -2442,6 +2544,10 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.replay_cache.source_changed();
     state.url_history_load_confirmed = false;
     state.source_generation = state.source_generation.wrapping_add(1);
+    state.round.opened();
+    if let Some(mpv) = state.mpv.as_ref() {
+        mpv.started_again();
+    }
     state.server_subtitles.clear();
     state.current_engine_entry = None;
     state.current_video_dimensions = None;

@@ -554,6 +554,8 @@ enum Event: Codable, Equatable {
     case history(event: HistoryEvent)
     /// A one-line message for the toast (Status/StatusRules.swift).
     case notice(text: String)
+    /// The film played to its end and begins again in the same open stream.
+    case filmRepeated
     /// Local sidecar lyrics state changed; query `lyrics` again.
     case lyricsChanged
     /// Karaoke state changed; query `karaoke` again.

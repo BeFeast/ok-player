@@ -2136,6 +2136,11 @@ impl LibrarySurface {
         self.viewing.reached_end(stream);
     }
 
+    /// `stream` played to its end and begins again in the open player.
+    pub(crate) fn repeated(&self, stream: &str) {
+        self.viewing.repeated(stream);
+    }
+
     /// The player closes: the last place is saved on the thread returned.
     pub(crate) fn finish_viewing(&self) -> Option<std::thread::JoinHandle<()>> {
         self.viewing.finish()

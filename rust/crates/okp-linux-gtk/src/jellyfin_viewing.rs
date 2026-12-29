@@ -388,6 +388,29 @@ impl Viewing {
         self.stop(finished);
     }
 
+    /// `stream` played to its end and begins again: the film was watched, and it is followed on.
+    pub(crate) fn repeated(&self, stream: &str) {
+        let (client, last) = {
+            let tracking = self.tracking.borrow();
+            let Some(tracking) = tracking.as_ref().filter(|t| t.stream == stream) else {
+                return;
+            };
+            let Some(last) = tracking.last.filter(|_| !tracking.held) else {
+                return;
+            };
+            (Arc::clone(&tracking.client), last)
+        };
+        let me = self.me.clone();
+        self.send(client, &observe(stream, last, false, true), move |reply| {
+            if let Some(me) = me.upgrade()
+                && let Some(error) = reply["error"].as_str()
+                && reply["unknown"] != true
+            {
+                me.say(error);
+            }
+        });
+    }
+
     /// Stop following the film and save its last place.
     pub(crate) fn stop(&self, finished: bool) {
         let Some(tracking) = self.tracking.borrow_mut().take() else {

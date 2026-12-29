@@ -86,6 +86,7 @@ use crate::protocol::{
 };
 use crate::queue_prefetch;
 use crate::reconcile::{core_end_reason, endfile_error, event_matches_source};
+use crate::repeat_round::{self, AtEnd, RepeatRound};
 use crate::replay_cache::{PartialReplay, PartialReplayStep, SessionReplayCache};
 use crate::save_video::{
     PrepareInput, SaveVideoAction, SaveVideoActionResult, SaveVideoView, SessionSaveVideo,
@@ -316,6 +317,10 @@ struct State {
     youtube_handoff: Option<YoutubeHandoff>,
     /// Timestamp of the last accepted seek, used to avoid background cache contention during rapid seeks.
     last_seek_at: Option<Instant>,
+    /// A film that repeats in its open stream.
+    round: RepeatRound,
+    /// Why the file that is about to end failed, when the engine does not know it.
+    end_failure: Option<(&'static str, f64)>,
     /// Timestamp when the most recent demuxer seek completed (`seeking` true->false or PlaybackRestart).
     last_seek_completed_at: Option<Instant>,
     /// Previous `observation.seeking` sample used to detect seek-completion transitions.
@@ -1029,6 +1034,8 @@ impl Session {
                 guest_start: None,
                 youtube_handoff: None,
                 last_seek_at: None,
+                round: RepeatRound::default(),
+                end_failure: None,
                 last_seek_completed_at: None,
                 observed_seeking: false,
                 source_generation: 0,
@@ -3389,6 +3396,19 @@ impl State {
         if let Some(url) = self.pending_stream_retry.take() {
             self.reopen_with_fresh_stream(engine, url);
         }
+        let starting = self.round.is_starting();
+        if self.round.observe(
+            observation
+                .engine_position
+                .or(observation.playback.time_pos),
+            observation.playback.duration,
+            observation.playback.paused,
+            now,
+        ) {
+            self.fail_round(engine, repeat_round::NOT_STARTED, 0.0);
+        } else if starting && !self.round.is_starting() {
+            engine.started_again();
+        }
         self.reconcile_observation(engine, &observation);
         self.poll_open_replay_verify(engine);
         self.poll_url_resolver(engine);
@@ -3477,6 +3497,7 @@ impl State {
             self.add_pending_subtitles(engine);
         }
         self.advance_playlist(engine);
+        self.sync_round(engine);
         self.sync_queue_prefetch();
         let mut current = self.project(&observation);
         let wait = self
@@ -3685,6 +3706,7 @@ impl State {
             self.history.next_missing_report(),
             self.karaoke_badges.next_report(),
             self.dialogue.deadline(),
+            self.round.next_wake(),
             match self.guest_start {
                 Some(GuestStart::Checking(at) | GuestStart::Releasing(at)) => Some(at),
                 _ => None,
@@ -8173,6 +8195,10 @@ impl State {
                 return result;
             }
         }
+        if matches!(command, Command::Seek { .. }) && self.round.is_starting() {
+            self.round.sought();
+            engine.started_again();
+        }
         let paused = load_options.paused;
         // A page URL's start time (`?t=`, `#t=`) opens the video at that second;
         // the source is the URL without it, so History, posters and yt-dlp see one
@@ -8686,6 +8712,9 @@ impl State {
             engine.abort_staged_handoff();
             engine.abandon_retiring_handoff();
             self.source_generation = self.source_generation.wrapping_add(1);
+            self.round.opened();
+            self.end_failure = None;
+            engine.started_again();
             if matches!(*command, Command::Close {}) {
                 self.hand_picked.closed();
             } else {
@@ -9133,6 +9162,7 @@ impl State {
         } else if let Some(text) = status::playlist_notice(action, &result) {
             self.queue.push(Event::Notice { text });
         }
+        self.sync_round(engine);
         self.sync_queue_prefetch();
         result
     }
@@ -9805,7 +9835,8 @@ impl State {
                 path,
                 last_duration,
             } => {
-                let mut error = endfile_error(reason, &diagnostic_messages);
+                let mut error = endfile_error(reason, &diagnostic_messages)
+                    .or_else(|| self.end_failure.map(|(message, _)| message.to_owned()));
                 let current =
                     self.ends_current_media(entry, reason, error.is_some(), path.as_deref());
                 okp_core::open_trace::mark(&format!(
@@ -9853,6 +9884,9 @@ impl State {
                     return false;
                 }
                 self.guest_start = None;
+                let end_failure = self.end_failure.take();
+                engine.started_again();
+                self.round.opened();
                 if let Some(exit) =
                     self.partial_replay_exit(reason == EndFileReason::Eof, error.is_some())
                 {
@@ -9917,7 +9951,10 @@ impl State {
                 self.pending_subtitles = None;
                 self.pending_guest_resume = None;
                 self.end_failed = error.is_some();
-                self.failed_at = self.end_failed.then(|| self.place_of_failure()).flatten();
+                self.failed_at = match end_failure {
+                    Some((_, place)) => Some(place),
+                    None => self.end_failed.then(|| self.place_of_failure()).flatten(),
+                };
                 if (reason == EndFileReason::Eof || skipped)
                     && error.is_none()
                     && !self.history.awaiting_play()
@@ -9947,13 +9984,21 @@ impl State {
                         request_id: None,
                     });
                 }
-                self.machine.apply_event(PlayerEvent::Ended(if interrupted {
-                    CoreEndReason::Error
-                } else if skipped {
-                    CoreEndReason::Eof
-                } else {
-                    core_end_reason(reason)
-                }));
+                self.machine.apply_event(PlayerEvent::Ended(
+                    if interrupted || end_failure.is_some() {
+                        CoreEndReason::Error
+                    } else if skipped {
+                        CoreEndReason::Eof
+                    } else {
+                        core_end_reason(reason)
+                    },
+                ));
+            }
+            MpvEvent::HeldAtEnd { position, duration } => {
+                if self.is_current_load(entry) && is_loaded(self.machine.machine().status()) {
+                    self.held_at_end(engine, position, duration);
+                }
+                return false;
             }
             MpvEvent::ScreenshotRawReply { request_id, frame } => {
                 let Some(frame) = self.url_posters.take_frame(request_id, frame) else {
@@ -10081,6 +10126,67 @@ impl State {
             }
         }
         false
+    }
+
+    /// The engine stands still at the end of the open film, as [`Self::sync_round`] asked.
+    fn held_at_end(&mut self, engine: &dyn Engine, position: Option<f64>, duration: Option<f64>) {
+        let again = self.repeats_in_place();
+        let now = Instant::now();
+        match self.round.at_end(position, duration, again, now) {
+            AtEnd::Nothing => {}
+            AtEnd::LetGo => self.hold_round(engine, false),
+            AtEnd::Failed(message) => {
+                let place = match message {
+                    repeat_round::NOT_STARTED => 0.0,
+                    _ => position.unwrap_or(0.0),
+                };
+                self.fail_round(engine, message, place);
+            }
+            AtEnd::Again { watched } => {
+                if watched && !self.history.awaiting_play() {
+                    self.history.repeated(&mut self.queue);
+                    self.queue.push(Event::FilmRepeated {});
+                }
+                if let Err(error) = engine.start_again() {
+                    eprintln!("[okp-session] the film could not start again: {error}");
+                    self.fail_round(engine, repeat_round::NOT_STARTED, 0.0);
+                }
+            }
+        }
+    }
+
+    /// End the open film with `message`. Retry goes on at `place`.
+    fn fail_round(&mut self, engine: &dyn Engine, message: &'static str, place: f64) {
+        self.end_failure = Some((message, place));
+        self.hold_round(engine, false);
+        engine.stop_for_resolution();
+    }
+
+    fn hold_round(&mut self, engine: &dyn Engine, wanted: bool) {
+        if let Some(hold) = self.round.hold(wanted) {
+            engine.hold_at_end(hold);
+        }
+    }
+
+    /// Whether the open film follows itself in its open stream.
+    fn repeats_in_place(&self) -> bool {
+        let core = self.machine.machine();
+        is_loaded(core.status())
+            && self.end_failure.is_none()
+            && self.resolved_engine_url.is_none()
+            && self.replay_engine_path.is_none()
+            && !self.resolved_is_live
+            && core.snapshot().duration.is_some()
+            && core.snapshot().source.as_ref().is_some_and(|source| {
+                repeat_round::repeats_in_place(source) && self.playlist.repeats_current(source)
+            })
+    }
+
+    /// Keep the engine at the end of a film that repeats, and nowhere else. An end that is held
+    /// when something else follows by now is let go, and the file ends as any other.
+    fn sync_round(&mut self, engine: &dyn Engine) {
+        let wanted = self.repeats_in_place();
+        self.hold_round(engine, wanted);
     }
 
     /// Whether an end-of-file ends the current media, rather than media it
@@ -10659,6 +10765,9 @@ mod tests {
         /// Each audio device hold the session applied, with how many commands
         /// had been forwarded before it.
         device_holds: Mutex<Vec<(bool, usize)>>,
+        /// What the session said about holding the end of the file, and its seeks to the start.
+        end_holds: Mutex<Vec<bool>>,
+        restarts: AtomicUsize,
     }
 
     impl FakeState {
@@ -10803,6 +10912,15 @@ mod tests {
 
         fn youtube_handoff_refusal(&self) -> Option<u16> {
             *lock(&self.0.youtube_refusal)
+        }
+
+        fn hold_at_end(&self, hold: bool) {
+            lock(&self.0.end_holds).push(hold);
+        }
+
+        fn start_again(&self) -> Result<(), String> {
+            self.0.restarts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
 
         fn stop_for_resolution(&self) {
@@ -12507,6 +12625,7 @@ mod tests {
     /// The playlist through the session: folder scans, auto-advance, commands.
     mod playlist;
     mod relaunch;
+    mod repeat_round;
     /// Asynchronous Save Video download, staging, cancellation, and privacy.
     mod save_video;
     /// Clean/subtitled screenshots, clipboard capture, and screenshot settings.

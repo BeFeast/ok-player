@@ -350,6 +350,11 @@ pub enum MpvEvent {
         /// got a history row (#768).
         last_duration: Option<f64>,
     },
+    /// The file has nothing more to play and stays open, as [`Mpv::hold_at_end`] asked.
+    HeldAtEnd {
+        position: Option<f64>,
+        duration: Option<f64>,
+    },
     CommandReply {
         request_id: u64,
         error: c_int,
@@ -1467,6 +1472,10 @@ pub struct Mpv {
     native_subtitle_autoload: String,
     auto_load_external_subtitles: Arc<AtomicBool>,
     software_rotation: Arc<SoftwareRotation>,
+    /// `keep-open` and `keep-open-pause` as the viewer's mpv.conf has them.
+    usual_end: Option<[String; 2]>,
+    /// The file goes back from its end to its start and is shown there already.
+    back_to_start: AtomicBool,
     #[cfg(debug_assertions)]
     blocking_read_guard: crate::guard::BlockingReadGuard,
 }
@@ -1646,6 +1655,8 @@ impl Mpv {
             native_subtitle_autoload: "exact".to_owned(),
             auto_load_external_subtitles: Arc::new(AtomicBool::new(true)),
             software_rotation: Arc::default(),
+            usual_end: None,
+            back_to_start: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             blocking_read_guard: Default::default(),
         };
@@ -1721,6 +1732,12 @@ impl Mpv {
         // runtime's default value when the app selects Auto.
         if let Some(value) = reader.get_string("option-info/video-aspect-override/default-value")? {
             self.default_video_aspect = value;
+        }
+        if let (Some(open), Some(pause)) = (
+            reader.get_string("options/keep-open")?,
+            reader.get_string("options/keep-open-pause")?,
+        ) {
+            self.usual_end = Some([open, pause]);
         }
         if !self.viewer_chose_scaling {
             for (name, _) in okp_core::render_load::LIGHT_SCALING {
@@ -1856,7 +1873,48 @@ impl Mpv {
         self.pump
             .as_ref()
             .map(EventPump::playback_state)
+            .map(|playback| self.shown(playback))
             .unwrap_or_default()
+    }
+
+    /// Where the engine itself is, also while [`Self::start_again`] shows the start.
+    pub fn observed_engine_position(&self) -> Option<f64> {
+        self.pump.as_ref()?.playback_state().time_pos
+    }
+
+    fn shown(&self, mut playback: PlaybackState) -> PlaybackState {
+        if self.back_to_start.load(Ordering::Acquire) {
+            playback.time_pos = playback.time_pos.map(|_| 0.0);
+        }
+        playback
+    }
+
+    /// Keep the file open at its end and say so with [`MpvEvent::HeldAtEnd`], or let it end.
+    /// One that stands at its end then ends at once.
+    pub fn hold_at_end(&self, hold: bool) -> Result<(), MpvError> {
+        let Some([open, pause]) = &self.usual_end else {
+            return Ok(());
+        };
+        let (open, pause) = if hold {
+            ("always", "no")
+        } else {
+            (open.as_str(), pause.as_str())
+        };
+        self.command_async(&["set", "keep-open-pause", pause])?;
+        self.command_async(&["set", "keep-open", open])
+    }
+
+    /// Go from the end that is held to the start. The start is what is reported until
+    /// [`Self::started_again`].
+    pub fn start_again(&self) -> Result<(), MpvError> {
+        self.back_to_start.store(true, Ordering::Release);
+        self.seek_absolute(0.0)
+            .inspect_err(|_| self.started_again())
+    }
+
+    /// The engine is where it says it is again.
+    pub fn started_again(&self) {
+        self.back_to_start.store(false, Ordering::Release);
     }
 
     pub fn observed_avsync(&self) -> Option<f64> {
@@ -1876,6 +1934,7 @@ impl Mpv {
         self.pump
             .as_ref()
             .map(EventPump::playback_with_diagnostics)
+            .map(|(playback, diagnostics)| (self.shown(playback), diagnostics))
             .unwrap_or_default()
     }
 

@@ -2179,6 +2179,7 @@ pub(crate) fn connect_state_poll(
         if let Some(message) = poll_playlist(&state).toast {
             status_toast.show(message);
         }
+        crate::playlist_ops::sync_round(&state, Instant::now());
         sync_queue_prefetch(&state);
         // Only a loaded source may size the window. libmpv can still publish a dimension
         // payload for a source that has just been retired, and taking it used to arm a fit

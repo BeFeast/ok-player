@@ -846,6 +846,9 @@ pub enum Event {
     Notice {
         text: String,
     },
+    /// The film played to its end and begins again in the same open stream (#1760). The source
+    /// and its generation stay, and `status` never says `ended`.
+    FilmRepeated {},
     /// Local lyrics for the active audio track changed (query `lyrics` again).
     LyricsChanged {},
     /// Karaoke state for the active file changed (query `karaoke` again).

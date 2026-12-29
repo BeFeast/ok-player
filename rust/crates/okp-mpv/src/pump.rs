@@ -68,6 +68,8 @@ const OBSERVED_PROPERTIES: &[(&str, libc::c_int)] = &[
     // Audio sync offset surfaced in the audio popover / saved preferences.
     ("audio-delay", ffi::MPV_FORMAT_NONE),
     // A-B loop endpoints surfaced on the timeline.
+    // The file stands still at its end: see `Mpv::hold_at_end`.
+    ("eof-reached", ffi::MPV_FORMAT_FLAG),
     ("ab-loop-a", ffi::MPV_FORMAT_NONE),
     ("ab-loop-b", ffi::MPV_FORMAT_NONE),
     // Lists that only change on load / track or device selection.
@@ -937,6 +939,17 @@ fn drain_events(
                             flags.chapters = true;
                             flags.media_info = true;
                         }
+                        b"eof-reached" => {
+                            // Read now: a seek away from the end is already possible.
+                            if unsafe { property_flag(property) } == Some(true)
+                                && let Ok(playback) = shared.reader.playback_state()
+                            {
+                                lifecycle.push(MpvEvent::HeldAtEnd {
+                                    position: playback.time_pos,
+                                    duration: playback.duration,
+                                });
+                            }
+                        }
                         b"audio-device-list" => {
                             if let Some(entries) = unsafe { audio_device_entries(property) } {
                                 let mut snapshot = lock(&shared.snapshot);
@@ -1515,6 +1528,13 @@ unsafe fn node_map_byte_array<'a>(node: &'a ffi::mpv_node, wanted: &[u8]) -> Opt
         }
     }
     None
+}
+
+unsafe fn property_flag(property: &ffi::mpv_event_property) -> Option<bool> {
+    if property.format != ffi::MPV_FORMAT_FLAG || property.data.is_null() {
+        return None;
+    }
+    Some(unsafe { *property.data.cast::<libc::c_int>() } != 0)
 }
 
 unsafe fn property_string(property: &ffi::mpv_event_property) -> Option<String> {

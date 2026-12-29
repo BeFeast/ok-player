@@ -835,6 +835,13 @@ pub(crate) fn frame_step_with_readout(
 }
 
 pub(crate) fn seek_absolute(state: &Rc<RefCell<PlayerState>>, seconds: f64) -> bool {
+    if state.borrow().round.is_starting() {
+        let mut state = state.borrow_mut();
+        state.round.sought();
+        if let Some(mpv) = state.mpv.as_ref() {
+            mpv.started_again();
+        }
+    }
     let sent = with_mpv(state, |mpv| mpv.seek_absolute(seconds));
     if sent {
         advance_seek_generation(state);
