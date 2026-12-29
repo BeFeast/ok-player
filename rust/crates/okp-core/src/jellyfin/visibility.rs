@@ -75,7 +75,7 @@ fn explicit(value: &str) -> bool {
         .any(|label| text.eq_ignore_ascii_case(label))
 }
 
-fn labelled(row: &Value) -> bool {
+pub(super) fn labelled(row: &Value) -> bool {
     ["Tags", "Genres"].iter().any(|key| {
         row[*key]
             .as_array()
@@ -85,14 +85,11 @@ fn labelled(row: &Value) -> bool {
         .any(|key| row[*key].as_str().is_some_and(explicit))
 }
 
-/// Whether a folder hides the titles in it from shelves and searches. Browsing also hides a folder
-/// that is named just X. That is a letter as well, and the films kept under it were always listed,
-/// so the name alone does not hide them.
-pub(super) fn hides_inside(folder: &Value) -> bool {
-    labelled(folder)
-        || folder["Name"]
-            .as_str()
-            .is_some_and(|name| explicit(name) && !name.trim().eq_ignore_ascii_case("x"))
+/// Whether a folder of this name hides the titles in it from shelves and searches. Browsing also hides
+/// a folder that is named just X. That is a letter as well, and the films kept under it were always
+/// listed, so the name alone does not hide them.
+pub(super) fn names_hidden(folder: &str) -> bool {
+    explicit(folder) && !folder.trim().eq_ignore_ascii_case("x")
 }
 
 fn id(row: &Value) -> Result<Uuid, Failure> {

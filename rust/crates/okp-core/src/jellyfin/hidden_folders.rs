@@ -9,7 +9,7 @@
 //! This belongs to one content policy of one account. A new policy has its own, and an answer to
 //! the one before finds nobody who would use it.
 
-use super::visibility::hides_inside;
+use super::visibility::{labelled, names_hidden};
 use super::{Failure, Server, field};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -17,9 +17,12 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// One reply may have 2 MB, and a folder takes up to half a kilobyte.
-const PAGE: usize = 2000;
+/// Folders in one reply. When they are more than a reply may have, half of them are asked for.
+const PAGE: usize = 500;
+const SMALLEST_PAGE: usize = 50;
 const MAX_FOLDERS: usize = 65_536;
+const MAX_TITLES: usize = 65_536;
+const TYPES: [&str; 4] = ["Folder", "Series", "Season", "PhotoAlbum"];
 /// A folder can be marked while the player is open.
 const FRESH: Duration = Duration::from_secs(600);
 const AGAIN: [Duration; 3] = [
@@ -44,9 +47,8 @@ struct State {
     failures: usize,
     /// Not before this is the server asked again.
     due: Option<Instant>,
-    /// Counts the different sets of hidden folders, and the last one that shelves were filled for.
+    /// The number of this set of hidden folders. The first one is empty and has 0.
     set: u64,
-    filled_for: u64,
 }
 
 /// How far the list is.
@@ -127,7 +129,8 @@ impl HiddenFolders {
         let _ = std::thread::Builder::new()
             .name("okp-jf-folders".to_owned())
             .spawn(move || {
-                if let Ok(hidden) = read(&server) {
+                let hidden = asking.0.as_ref().map(|folders| read(&server, folders));
+                if let Some(Ok(hidden)) = hidden {
                     asking.learned(hidden);
                 }
             });
@@ -144,11 +147,10 @@ impl HiddenFolders {
         }
     }
 
-    /// True once for each new set of hidden folders: what was read before it may have gaps now.
-    pub(super) fn is_new(&self) -> bool {
-        let mut state = self.state();
-        let set = state.set;
-        std::mem::replace(&mut state.filled_for, set) != set
+    /// The number of the set that hides now. Whoever shows titles has to look again when it is
+    /// another one than before. It is 0 for as long as nothing was hidden.
+    pub(super) fn set(&self) -> u64 {
+        self.state().set
     }
 
     #[cfg(test)]
@@ -156,6 +158,7 @@ impl HiddenFolders {
         self.state().due = None;
     }
 
+    #[cfg(test)]
     pub(super) fn hides_some(&self) -> bool {
         !self.state().hidden.is_empty()
     }
@@ -167,9 +170,13 @@ impl HiddenFolders {
         }
         let Some(id) = uuid(row, "Id") else { return };
         let above = ["ParentId", "SeasonId", "SeriesId"].map(|key| uuid(row, key));
+        // There is always room for what is hidden: its row says so only now.
+        let hidden = self.hides_row(row);
         if let Ok(mut known) = self.above.write()
             && above.iter().any(Option::is_some)
-            && (known.len() < MAX_FOLDERS || known.contains_key(&id))
+            && (known.len() < MAX_TITLES
+                || known.contains_key(&id)
+                || hidden && known.len() < 2 * MAX_TITLES)
         {
             // Not every list says all of it.
             let before = known.entry(id).or_default();
@@ -204,37 +211,57 @@ impl HiddenFolders {
 }
 
 /// All folders or none: one page of them could lack the marked one.
-fn read(server: &Server) -> Result<HashSet<Uuid>, Failure> {
+fn read(server: &Server, asks: &Arc<HiddenFolders>) -> Result<HashSet<Uuid>, Failure> {
     let mut folders = HashMap::new();
-    let (mut start, mut all) = (0, None);
+    let (mut start, mut all, mut page) = (0, None, PAGE);
     loop {
-        let reply = server.get(
+        if server.stopped() || !Arc::ptr_eq(server.visibility()?.folders(), asks) {
+            return Err(Failure::InvalidRequest); // nobody would use it
+        }
+        let reply = server.get_bytes(
             "/Items",
             &[
                 ("recursive", "true"),
-                ("includeItemTypes", "Folder,Series,Season,PhotoAlbum"),
+                ("includeItemTypes", &TYPES.join(",")),
                 ("fields", "Tags,Genres,CustomRating,ParentId"),
                 ("collapseBoxSetItems", "false"),
                 ("enableImages", "false"),
                 ("enableUserData", "false"),
                 ("sortBy", "SortName"),
                 ("startIndex", &start.to_string()),
-                ("limit", &PAGE.to_string()),
+                ("limit", &page.to_string()),
             ],
-        )?;
+        );
+        let reply = match reply {
+            Err(Failure::InvalidReply) if page / 2 >= SMALLEST_PAGE => {
+                page /= 2; // it was too long
+                continue;
+            }
+            reply => reply?,
+        };
+        let reply: Value = serde_json::from_slice(&reply).map_err(|_| Failure::InvalidReply)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let total = reply["TotalRecordCount"]
             .as_u64()
             .and_then(|total| usize::try_from(total).ok())
-            .filter(|total| *total <= MAX_FOLDERS && rows.len() <= *total)
+            .filter(|total| *total <= MAX_FOLDERS && start + rows.len() <= *total)
             .ok_or(Failure::InvalidReply)?;
         if *all.get_or_insert(total) != total {
             return Err(Failure::InvalidReply); // it changes right now
         }
         for row in rows {
-            field(row, "Name")?;
             let id = uuid(row, "Id").ok_or(Failure::InvalidReply)?;
-            folders.insert(id, (uuid(row, "ParentId"), hides_inside(row)));
+            let mark = match field(row, "Name")? {
+                _ if labelled(row) => Mark::Label,
+                name if names_hidden(name) => Mark::Name,
+                _ => Mark::No,
+            };
+            // A folder that moves between two pages can be in both, and another one in neither.
+            if !TYPES.contains(&field(row, "Type")?)
+                || folders.insert(id, (uuid(row, "ParentId"), mark)).is_some()
+            {
+                return Err(Failure::InvalidReply);
+            }
         }
         start += rows.len();
         if start >= total {
@@ -244,16 +271,21 @@ fn read(server: &Server) -> Result<HashSet<Uuid>, Failure> {
             return Err(Failure::InvalidReply);
         }
     }
-    // Between two pages a folder can move from one to the other, and be in neither.
-    if start > PAGE && folders.len() != start {
-        return Err(Failure::InvalidReply);
-    }
     Ok(hidden(&folders))
 }
 
+/// Why a folder hides what is in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    No,
+    Name,
+    Label,
+}
+
 /// The marked folders and all that are below them. What is above a folder that is not in the list
-/// is not known, and hides nothing.
-fn hidden(folders: &HashMap<Uuid, (Option<Uuid>, bool)>) -> HashSet<Uuid> {
+/// is not known, and hides nothing. Such a folder is mostly the directory where a library is stored.
+/// Browsing never shows it, only the library with a name of its own, so its name does not count.
+fn hidden(folders: &HashMap<Uuid, (Option<Uuid>, Mark)>) -> HashSet<Uuid> {
     let mut known: HashMap<Uuid, bool> = HashMap::new();
     for &folder in folders.keys() {
         let (mut path, mut at) = (Vec::new(), Some(folder));
@@ -263,14 +295,15 @@ fn hidden(folders: &HashMap<Uuid, (Option<Uuid>, bool)>) -> HashSet<Uuid> {
             if let Some(&answer) = known.get(&id) {
                 break answer;
             }
-            let Some(&(parent, marked)) = folders.get(&id) else {
+            let Some(&(parent, mark)) = folders.get(&id) else {
                 break false;
             };
             if !seen.insert(id) {
                 break false; // they are in each other
             }
             path.push(id);
-            if marked {
+            let inside = parent.is_some_and(|parent| folders.contains_key(&parent));
+            if mark == Mark::Label || mark == Mark::Name && inside {
                 break true;
             }
             at = parent;
@@ -289,20 +322,40 @@ mod tests {
     fn a_marked_folder_hides_what_is_below_it_and_nothing_else() {
         let id = Uuid::from_u128;
         // 1 > 2 > 3 (marked) > 4 > 5, beside them 6; 8 and 9 are in each other, 10 in one unknown.
+        // 12 and 13 have a name that hides, 12 in a folder and 13 in none that is known.
         let folders = HashMap::from([
-            (id(1), (Some(id(77)), false)),
-            (id(2), (Some(id(1)), false)),
-            (id(3), (Some(id(2)), true)),
-            (id(4), (Some(id(3)), false)),
-            (id(5), (Some(id(4)), false)),
-            (id(6), (Some(id(2)), false)),
-            (id(8), (Some(id(9)), false)),
-            (id(9), (Some(id(8)), false)),
-            (id(10), (Some(id(99)), false)),
-            (id(11), (None, true)),
+            (id(1), (Some(id(77)), Mark::No)),
+            (id(2), (Some(id(1)), Mark::No)),
+            (id(3), (Some(id(2)), Mark::Label)),
+            (id(4), (Some(id(3)), Mark::No)),
+            (id(5), (Some(id(4)), Mark::No)),
+            (id(6), (Some(id(2)), Mark::No)),
+            (id(8), (Some(id(9)), Mark::No)),
+            (id(9), (Some(id(8)), Mark::No)),
+            (id(10), (Some(id(99)), Mark::No)),
+            (id(11), (None, Mark::Label)),
+            (id(12), (Some(id(6)), Mark::Name)),
+            (id(13), (Some(id(77)), Mark::Name)),
+            (id(14), (Some(id(13)), Mark::No)),
         ]);
-        let expected = HashSet::from([id(3), id(4), id(5), id(11)]);
+        let expected = HashSet::from([id(3), id(4), id(5), id(11), id(12)]);
         assert_eq!(hidden(&folders), expected);
+    }
+
+    #[test]
+    fn a_title_in_a_hidden_folder_is_remembered_also_when_there_are_too_many() {
+        let folders = HiddenFolders::filtering(true);
+        let hex = |n: u128| Uuid::from_u128(n).simple().to_string();
+        let row = |n, folder| serde_json::json!({"Id":hex(n),"ParentId":hex(folder)});
+        folders.state().learned(HashSet::from([Uuid::from_u128(7)]));
+        for n in 0..=MAX_TITLES as u128 {
+            folders.place(&row(0x10_0000 + n, 8));
+        }
+        assert_eq!(folders.above.read().unwrap().len(), MAX_TITLES);
+        folders.place(&row(1, 7));
+        folders.place(&row(2, 8));
+        assert!(folders.hides(&hex(1)) && !folders.hides(&hex(2)));
+        assert_eq!(folders.above.read().unwrap().len(), MAX_TITLES + 1);
     }
 
     #[test]

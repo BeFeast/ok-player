@@ -218,6 +218,8 @@ pub(super) struct Catalogue {
     copies: HashMap<String, Source>,
     /// What is in one of these stays on its shelf, and is neither shown nor opened from there.
     folders: Arc<HiddenFolders>,
+    /// The set of hidden folders that Recently Added was filled up for.
+    recent_for: u64,
 }
 
 #[derive(Default, Deserialize)]
@@ -482,11 +484,22 @@ impl Catalogue {
         row["id"].as_str().is_some_and(|id| self.folders.hides(id))
     }
 
-    /// Whether Recently Added has gaps, because what it listed is hidden by now.
-    pub(super) fn recent_has_gaps(&self) -> bool {
-        self.rows(Shelf::Recent)
-            .iter()
-            .any(|row| self.is_hidden(row))
+    /// Recently Added is read, and lists enough that this set does not hide.
+    pub(super) fn fills_recent(&mut self, set: u64) {
+        self.recent_for = set;
+    }
+
+    /// Whether Recently Added has gaps, because this set hides what it listed. Reading it for this set
+    /// ends that, however much it lists then.
+    pub(super) fn recent_has_gaps(&self, set: u64) -> bool {
+        let rows = self.rows(Shelf::Recent);
+        self.recent_for != set && rows.iter().any(|row| self.is_hidden(row))
+    }
+
+    /// The page of a title is open, and opens it from now on, also when a folder hides it later.
+    pub(super) fn open_page(&mut self, id: &str, viewing: &Viewing) -> Result<(), Failure> {
+        let opened = (self.row(id)?.clone(), self.source(id));
+        self.keep_copies(Shelf::Opened, vec![opened], 241, viewing)
     }
 
     pub(super) fn update(
@@ -610,8 +623,8 @@ impl Catalogue {
         found: Vec<(Value, Option<MovieIdentity>)>,
         viewing: &Viewing,
     ) -> Result<Value, Failure> {
-        let row = self.row(id)?.clone();
-        let source = self.source(id);
+        let opened = (self.row(id)?.clone(), self.source(id));
+        let row = &opened.0;
         let own = row["movieKey"].as_str().map(str::to_owned);
         let mut seen = HashSet::new();
         let mut identities = HashMap::new();
@@ -637,7 +650,7 @@ impl Catalogue {
         rows.extend(self.rows(Shelf::Related).iter().take(240).cloned());
         self.update_with_identities(Shelf::Related, json!({"items":rows}), identities, viewing)?;
         // The server did not list this one here.
-        self.keep_copies(Shelf::Opened, vec![(row, source)], 241, viewing)?;
+        self.keep_copies(Shelf::Opened, vec![opened], 241, viewing)?;
         Ok(json!({"items":items}))
     }
 
@@ -846,6 +859,7 @@ impl Catalogue {
             .rows(Shelf::Recent)
             .iter()
             .filter(|row| !shown.contains(&row["id"]) && !self.is_hidden(row))
+            .take(super::PAGE_SIZE)
             .filter_map(|row| {
                 let badge = latest
                     .get(&row["id"])

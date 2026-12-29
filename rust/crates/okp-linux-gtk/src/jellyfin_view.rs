@@ -16,9 +16,9 @@ use std::rc::Weak;
 
 /// Covers fetched per `artworks` request; the core rejects larger batches.
 const ARTWORK_BATCH: usize = 6;
-/// Quick Connect status reads, the same cadence the macOS shell uses.
 /// How often the client is asked whether it knows the hidden folders. It asks nobody for that.
 const FOLDERS_POLL: Duration = Duration::from_millis(250);
+/// Quick Connect status reads, the same cadence the macOS shell uses.
 const QUICK_CONNECT_POLL: Duration = Duration::from_secs(5);
 const COVER_WIDTH: i32 = 154;
 const COVER_HEIGHT: i32 = 231;
@@ -2143,6 +2143,8 @@ impl LibrarySurface {
                 }
                 me.take_shelf(turn, &reply);
             });
+            // The turn before this one may still have waited for the hidden folders.
+            self.follow_folders(turn);
         }
         cleared
     }
@@ -2741,7 +2743,8 @@ impl LibrarySurface {
     }
 
     /// Take the titles of hidden folders off the shelves once the client knows these folders. It
-    /// does not wait for them itself.
+    /// does not wait for them itself. Home is all that shows them here, and each answer has all of
+    /// it, so an answer that comes too late loses nothing.
     fn follow_folders(&self, turn: u64) {
         self.send(json!({"action":"folders"}), move |me, reply| {
             if me.shelf_turn.get() != turn || !reply["error"].is_null() {

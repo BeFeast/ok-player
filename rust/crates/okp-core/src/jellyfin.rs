@@ -64,7 +64,6 @@ pub use direct::{
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
-
 pub use films::{
     film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
 };
@@ -177,11 +176,15 @@ enum Action {
         id: Uuid,
     },
     Home,
-    /// Learn which folders are hidden, without waiting for the server. To be sent with the first
-    /// shelf, and again after the shelves for as long as `folders` is `loading`, or after `again`
-    /// seconds. `home` is there when something is hidden. After `refill` Recently Added is to be
-    /// read once more: it has gaps.
+    /// Learn which folders are hidden, without waiting for the server. To be sent once a policy is
+    /// applied, and again for as long as `folders` is `loading`, or after `again` seconds. With another
+    /// `hiddenSet` than before, all that is shown is to be asked for again. `home` is already here.
+    /// After `refill` Recently Added is to be read once more: it has gaps.
     Folders,
+    /// The page of this title is open.
+    Opened {
+        id: String,
+    },
     History,
     Following {
         id: String,
@@ -832,13 +835,19 @@ impl Jellyfin {
                                 json!({"folders":"later","again":wait.as_secs() + 1})
                             }
                         };
-                        if folders.is_new() && self.catalogue.recent_has_gaps() {
+                        let set = folders.set();
+                        reply["hiddenSet"] = set.into();
+                        if self.catalogue.recent_has_gaps(set) {
                             reply["refill"] = true.into();
                         }
-                        if folders.hides_some() {
+                        if set > 0 {
                             reply["home"] = self.catalogue.home(&self.viewing);
                         }
                         return Ok(reply);
+                    }
+                    Action::Opened { id } => {
+                        self.catalogue.open_page(&id, &self.viewing)?;
+                        return Ok(json!({}));
                     }
                     Action::History => (
                         Shelf::History,
@@ -1084,6 +1093,7 @@ impl Jellyfin {
                         (Shelf::Resume, browse, page, identities)
                     }
                     Action::Recent { browse } => {
+                        let set = visibility.folders().set();
                         let (page, identities) = catalogue(
                             server,
                             visibility,
@@ -1093,6 +1103,7 @@ impl Jellyfin {
                             browse,
                             &self.viewing,
                         )?;
+                        self.catalogue.fills_recent(set);
                         (Shelf::Recent, browse, page, identities)
                     }
                     Action::Movies { offset, browse } => {
@@ -1622,6 +1633,8 @@ fn catalogue(
     };
     let mut items = Vec::new();
     let mut identities = std::collections::HashMap::new();
+    // What a folder hides stays on the shelf, and is listed again when the folder does not hide it.
+    let mut shown = 0;
     // Fill gaps left by hidden entries without an unbounded scan of the server.
     for page in 0..8 {
         let start = page * PAGE_SIZE;
@@ -1640,10 +1653,10 @@ fn catalogue(
         }
         let permitted = |row: &&Value| match query {
             Some(_) => visibility.permits_found(row),
-            None => visibility.permits(row) && !visibility.folders().hides_row(row),
+            None => visibility.permits(row),
         };
         for row in listed.iter().filter(permitted) {
-            if items.len() == PAGE_SIZE {
+            if shown == PAGE_SIZE {
                 break;
             }
             let Some((mut item, identity)) =
@@ -1659,9 +1672,10 @@ fn catalogue(
             {
                 identities.entry(id.to_owned()).or_insert(identity);
             }
+            shown += usize::from(!visibility.folders().hides_row(row));
             items.push(item);
         }
-        if items.len() == PAGE_SIZE
+        if shown == PAGE_SIZE
             || rows.len() < PAGE_SIZE
             || reply["TotalRecordCount"]
                 .as_u64()

@@ -1430,7 +1430,7 @@ fn a_private_session_and_the_content_policy_keep_places_off_the_shelves() {
     });
 }
 
-/// #1531 for the films of the library: a place that is saved changes its card and nothing else.
+/// The folders are known a moment after the shelves (#1741).
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
@@ -1518,6 +1518,33 @@ fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
     });
 }
 
+/// The viewer clears the history while the folders are not known yet.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_of_a_hidden_folder_leaves_home_also_after_the_history_was_cleared() {
+    on_gtk_thread(|| {
+        let mut hidden = reported(film(OTHER, "Harbour"), 50.0);
+        hidden["ParentId"] = format!("{:032x}", 0x72).into();
+        let server = Server::start(vec![reported(film(FILM, "A Night at Sea"), 60.0), hidden]);
+        *server.host.all_folders.lock().unwrap() = vec![json!({"Id":format!("{:032x}", 0x72),
+            "Name":"Beach","Type":"Folder","IsFolder":true,"Tags":["Adult"]})];
+        server.host.slow_folders.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let home = || {
+            let model = player.library.model.borrow();
+            let films = model.home_movies.iter();
+            films.map(|film| film.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(home(), [FILM, OTHER]);
+        assert!(player.library.clear_viewing(&[]));
+        player.settle();
+        assert!(home().contains(&OTHER.to_owned()), "nobody knows yet");
+        server.host.slow_folders.store(false, Ordering::SeqCst);
+        player.until("the hidden one is gone", || home() == [FILM]);
+    });
+}
+
 /// Recently Added never listed it, so there is nothing to read again.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
@@ -1543,6 +1570,10 @@ fn a_film_that_is_only_continued_leaves_home_with_its_hidden_folder() {
             shelves.count()
         };
         assert_eq!(home(), [FILM, OTHER]);
+        player.until("the folders are asked for", || {
+            let lines = server.host.lines.lock().unwrap();
+            lines.iter().any(|line| line.contains(FOLDER_LIST))
+        });
         let before = asked();
         server.host.slow_folders.store(false, Ordering::SeqCst);
         player.until("the hidden one is gone", || home() == [FILM]);
@@ -1551,6 +1582,7 @@ fn a_film_that_is_only_continued_leaves_home_with_its_hidden_folder() {
     });
 }
 
+/// #1531 for the films of the library: a place that is saved changes its card and nothing else.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_new_place_changes_home_in_place() {

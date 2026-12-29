@@ -7,6 +7,10 @@ use std::sync::{Arc, Condvar, Mutex};
 
 const LIBRARY: u128 = 0xa1;
 const SHOWS: u128 = 0xa2;
+/// Where the two are stored. The server lists these directories too, in one that it does not list.
+const FILMS_DISK: u128 = 0xb1;
+const SHOWS_DISK: u128 = 0xb2;
+const DISKS: u128 = 0xb0;
 /// `Trips` has `Beach`, which is marked, and that has three more inside each other.
 const TRIPS: u128 = 0x10;
 const BEACH: u128 = 0x11;
@@ -35,6 +39,12 @@ enum List {
     /// It says that there are more, and has no more.
     Breaks,
     Garbles,
+    /// It has one folder twice, more folders than it says, or something else among them.
+    Repeats,
+    Exceeds,
+    Strange,
+    /// The reply is too long with more than 100 folders.
+    Swells,
     Waits,
 }
 
@@ -93,15 +103,17 @@ fn marked(mut folder: Value) -> Value {
 impl Fake {
     fn new() -> Self {
         let mut folders = vec![
-            folder(TRIPS, LIBRARY, "Trips"),
+            folder(FILMS_DISK, DISKS, "films"),
+            folder(SHOWS_DISK, DISKS, "shows"),
+            folder(TRIPS, FILMS_DISK, "Trips"),
             marked(folder(BEACH, TRIPS, "Beach")),
             folder(0x12, BEACH, "One"),
             folder(0x13, 0x12, "Two"),
             folder(DEEP, 0x13, "Three"),
-            folder(LETTER, LIBRARY, "X"),
+            folder(LETTER, FILMS_DISK, "X"),
         ];
         for (n, parent, kind) in [
-            (SHOW, SHOWS, "Series"),
+            (SHOW, SHOWS_DISK, "Series"),
             (SEASON, SHOW, "Season"),
             (HIDDEN_SEASON, SHOW, "Season"),
             (HIDDEN_SHOW, BEACH, "Series"),
@@ -166,6 +178,21 @@ impl Fake {
                 row["Tags"] = if hidden { json!(["Adult"]) } else { json!([]) };
             }
         }
+    }
+
+    fn rename(&self, n: u128, name: &str) {
+        for row in self.world.folders.lock().unwrap().iter_mut() {
+            if row["Id"] == hex(n) {
+                row["Name"] = name.into();
+            }
+        }
+    }
+
+    /// So many more, which come before all others.
+    fn add_folders(&self, count: u128) {
+        let mut folders = self.world.folders.lock().unwrap();
+        let more = (0..count).map(|n| folder(0x5000 + n, TRIPS, "Trip"));
+        folders.splice(..0, more);
     }
 
     fn unmark_all(&self) {
@@ -233,7 +260,8 @@ impl World {
                 library(SHOWS, "Shows", "tvshows"),
             ]
         } else if path.contains(FOLDERS) {
-            return self.folder_list(query("startIndex").unwrap().parse().unwrap());
+            let number = |name| query(name).unwrap().parse().unwrap();
+            return self.folder_list(number("startIndex"), number("limit"));
         } else if path.ends_with("/PlaybackInfo") {
             let source = json!({"MediaSources":[{"Id":"cut","Protocol":"File",
                 "SupportsDirectPlay":true,"Container":"mkv","RunTimeTicks":72_000_000_000u64,
@@ -278,7 +306,10 @@ impl World {
             films()
         } else if path.starts_with("/Items?") {
             // One folder, as browsing opens it.
-            let parent = query("parentId").unwrap_or_default();
+            let mut parent = query("parentId").unwrap_or_default();
+            if parent == hex(LIBRARY) {
+                parent = hex(FILMS_DISK);
+            }
             let folders = self.folders.lock().unwrap().clone();
             let all = folders.into_iter().chain(films());
             all.filter(|row| row["ParentId"] == parent).collect()
@@ -292,20 +323,30 @@ impl World {
         (200, reply.to_string().into_bytes(), "")
     }
 
-    fn folder_list(&self, start: usize) -> (u16, Vec<u8>, &'static str) {
-        let rows = self.folders.lock().unwrap().clone();
+    fn folder_list(&self, start: usize, limit: usize) -> (u16, Vec<u8>, &'static str) {
+        let mut rows = self.folders.lock().unwrap().clone();
         self.told.fetch_add(1, Ordering::SeqCst);
         let list = self.list.lock().unwrap();
         let list = self
             .changed
             .wait_while(list, |list| *list == List::Waits)
             .unwrap();
-        let total = rows.len() + usize::from(*list == List::Breaks);
+        match *list {
+            List::Repeats => rows.push(rows[0].clone()),
+            List::Strange => rows.push(film(0x999, TRIPS)),
+            _ => {}
+        }
+        let total = match *list {
+            List::Breaks => rows.len() + 1,
+            List::Exceeds => rows.len() - 1,
+            _ => rows.len(),
+        };
         match *list {
             List::Fails => (500, Vec::new(), ""),
             List::Garbles => (200, br#"{"Items":[{"Name":"Beach"}]"#.to_vec(), ""),
+            List::Swells if limit > 100 => (200, vec![b' '; 2 * 1024 * 1024 + 1], ""),
             _ => {
-                let page: Vec<_> = rows.iter().skip(start).take(2000).collect();
+                let page: Vec<_> = rows.iter().skip(start).take(limit).collect();
                 let reply = json!({"Items":page,"TotalRecordCount":total});
                 (200, reply.to_string().into_bytes(), "")
             }
@@ -539,12 +580,13 @@ fn without_hidden_folders_nothing_changes_and_nothing_more_is_asked() {
         fake.world.log.lock().unwrap().clear();
         if asks {
             let reply = settled(&mut client);
-            assert_eq!(reply, json!({"folders":"ready"}));
+            assert_eq!(reply, json!({"folders":"ready","hiddenSet":0}));
         }
         let home = shelves(&mut client);
         let movies = shelf(&mut client, "movies");
         if asks {
-            assert_eq!(settled(&mut client), json!({"folders":"ready"}));
+            let reply = settled(&mut client);
+            assert_eq!(reply, json!({"folders":"ready","hiddenSet":0}));
         }
         let mut log = fake.world.log.lock().unwrap().clone();
         log.retain(|line| !line.contains(FOLDERS));
@@ -563,7 +605,10 @@ fn no_shelf_and_no_film_waits_for_the_folders_and_neither_does_the_end() {
     assert_eq!(folders(&mut client)["folders"], "loading");
     assert_eq!(on_home(&shelves(&mut client)), EVERYTHING);
     assert!(plays(&mut client, HIDDEN_FILM));
-    assert_eq!(folders(&mut client), json!({"folders":"loading"}));
+    assert_eq!(
+        folders(&mut client),
+        json!({"folders":"loading","hiddenSet":0})
+    );
     let deadline = Instant::now() + SERVER_WAIT;
     while fake.asked(FOLDERS) == 0 {
         assert!(Instant::now() < deadline, "it was never asked");
@@ -577,8 +622,17 @@ fn no_shelf_and_no_film_waits_for_the_folders_and_neither_does_the_end() {
 
 #[test]
 fn a_list_that_does_not_come_takes_no_row_away() {
-    for list in [List::Fails, List::Breaks, List::Garbles] {
+    for list in [
+        List::Fails,
+        List::Breaks,
+        List::Garbles,
+        List::Repeats,
+        List::Exceeds,
+        List::Strange,
+    ] {
         let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        // The fault is on the second page.
+        fake.add_folders(500);
         fake.lists(list);
         let mut client = fake.client(&dir);
         let reply = settled(&mut client);
@@ -637,7 +691,7 @@ fn an_answer_to_an_earlier_policy_hides_nothing() {
             thread::sleep(Duration::from_millis(1));
         }
         let reply = settled(&mut client);
-        assert_eq!(reply, json!({"folders":"ready"}));
+        assert_eq!(reply, json!({"folders":"ready","hiddenSet":0}));
         assert!(ids(&shelf(&mut client, "recent")["items"]).contains(&HIDDEN_FILM));
         assert!(plays(&mut client, HIDDEN_FILM));
         assert_eq!(fake.asked(FOLDERS), 1 + usize::from(!adult));
@@ -663,7 +717,12 @@ fn recently_added_is_filled_up_once_for_each_new_set() {
     let reply = settled(&mut client);
     assert_eq!(reply["refill"], true);
     assert_eq!(on_home(&reply["home"]).len(), 6);
-    assert!(folders(&mut client)["refill"].is_null(), "once");
+    // An answer that nobody read is given again, until the shelf is read for this set.
+    let again = folders(&mut client);
+    assert_eq!(
+        (&again["refill"], &again["hiddenSet"]),
+        (&json!(true), &reply["hiddenSet"])
+    );
     assert_eq!(
         shelf(&mut client, "recent")["items"]
             .as_array()
@@ -753,7 +812,10 @@ fn with_adult_content_on_nobody_asks() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
     let mut client = fake.client(&dir);
     policy(&mut client, &dir, true, false);
-    assert_eq!(folders(&mut client), json!({"folders":"ready"}));
+    assert_eq!(
+        folders(&mut client),
+        json!({"folders":"ready","hiddenSet":0})
+    );
     assert_eq!(on_home(&shelves(&mut client)), EVERYTHING);
     assert_eq!(fake.asked(FOLDERS), 0);
 }
@@ -762,13 +824,155 @@ fn with_adult_content_on_nobody_asks() {
 #[test]
 fn a_long_list_is_read_to_its_end() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
-    let mut all: Vec<_> = (0..4100)
-        .map(|n| folder(0x5000 + n, TRIPS, "Trip"))
-        .collect();
-    all.append(&mut fake.world.folders.lock().unwrap());
-    *fake.world.folders.lock().unwrap() = all;
+    fake.add_folders(1200);
     let mut client = fake.client(&dir);
     settled(&mut client);
     assert_eq!(on_home(&shelves(&mut client)), THE_REST);
     assert_eq!(fake.asked(FOLDERS), 3);
+}
+
+/// Nor does a reply that is too long: the same folders are asked for in smaller parts.
+#[test]
+fn a_reply_that_is_too_long_is_asked_for_in_parts() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.add_folders(100);
+    fake.lists(List::Swells);
+    let mut client = fake.client(&dir);
+    assert_eq!(settled(&mut client)["folders"], "ready");
+    assert_eq!(on_home(&shelves(&mut client)), THE_REST);
+    let sizes = [500, 250, 125, 62].map(|n| fake.asked(&format!("startIndex=0&limit={n}")));
+    assert_eq!((sizes, fake.asked(FOLDERS)), ([1; 4], 5));
+}
+
+/// The library has a name of its own, and browsing shows it. Its directory on the server may be called
+/// anything, and only a label of it counts.
+#[test]
+fn the_name_of_the_directory_of_a_library_hides_nothing() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.unmark_all();
+    fake.rename(FILMS_DISK, "Adult");
+    fake.rename(SHOWS_DISK, "xxx");
+    let mut client = fake.client(&dir);
+    assert_eq!(
+        settled(&mut client),
+        json!({"folders":"ready","hiddenSet":0})
+    );
+    assert_eq!(on_home(&shelves(&mut client)), EVERYTHING);
+    assert!(plays(&mut client, OPEN_FILM));
+    // A folder in it with such a name does.
+    fake.rename(TRIPS, "Adult");
+    time_passes(&client);
+    assert_eq!(on_home(&settled(&mut client)["home"]), [LETTER_FILM]);
+    fake.rename(TRIPS, "Trips");
+    fake.mark(FILMS_DISK, true);
+    time_passes(&client);
+    assert_eq!(on_home(&settled(&mut client)["home"]), []);
+}
+
+/// The shelves were read while the folder was hidden, and nobody has to read them again.
+#[test]
+fn a_folder_that_is_no_longer_hidden_gives_its_videos_back() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    let first = settled(&mut client)["hiddenSet"].clone();
+    assert_eq!(on_home(&shelves(&mut client)), THE_REST);
+    shelf(&mut client, "movies");
+    fake.unmark_all();
+    time_passes(&client);
+    fake.world.log.lock().unwrap().clear();
+    let reply = settled(&mut client);
+    assert_ne!(reply["hiddenSet"], first);
+    assert_eq!(on_home(&reply["home"]), EVERYTHING);
+    assert!(reply["refill"].is_null(), "it has no gaps");
+    let movies = request(&mut client, json!({"action":"discover"}));
+    assert_eq!(ids(&movies["items"]), EVERYTHING);
+    assert_eq!(fake.world.log.lock().unwrap().len(), 1, "only the folders");
+    assert!(plays(&mut client, HIDDEN_FILM));
+}
+
+#[test]
+fn a_page_that_is_open_still_opens_its_title() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    // A home video and an episode have no page of similar films.
+    let mut video = film(0x300, DEEP);
+    video["Type"] = "Video".into();
+    *fake.world.films.lock().unwrap() = vec![video, film(HIDDEN_FILM, DEEP)];
+    fake.lists(List::Waits);
+    let mut client = fake.client(&dir);
+    folders(&mut client);
+    shelves(&mut client);
+    for opened in [0x300, HIDDEN_NEXT] {
+        let reply = request(&mut client, json!({"action":"opened","id":hex(opened)}));
+        assert_eq!(reply, json!({}));
+    }
+    fake.lists(List::Answers);
+    assert_eq!(on_home(&settled(&mut client)["home"]), []);
+    for opened in [0x300, HIDDEN_NEXT] {
+        assert!(plays(&mut client, opened) && has_cover(&mut client, opened));
+        let queued = request(&mut client, json!({"action":"enqueue","id":hex(opened)}));
+        assert!(ids(&queued["queued"]).contains(&opened), "{queued}");
+    }
+    assert!(!plays(&mut client, HIDDEN_FILM), "its page was not open");
+    let late = request(
+        &mut client,
+        json!({"action":"opened","id":hex(HIDDEN_FILM)}),
+    );
+    assert!(late["error"].is_string());
+}
+
+#[test]
+fn the_other_films_of_an_actor_are_not_from_a_hidden_folder() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.world.films.lock().unwrap()[0]["People"] =
+        json!([{"Type":"Actor","Name":"Ada","Id":hex(0x40)}]);
+    fake.lists(List::Waits);
+    let mut client = fake.client(&dir);
+    folders(&mut client);
+    shelves(&mut client);
+    let play = request(&mut client, json!({"action":"play","id":hex(OPEN_FILM)}));
+    let stream = play["stream"].as_str().unwrap();
+    let _reader = DirectStream::open(stream).unwrap();
+    let others = || {
+        let movies = focus(stream, Some(0)).unwrap()["otherMovies"].clone();
+        let titles = movies.as_array().unwrap().iter();
+        titles
+            .map(|movie| movie["title"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(others(), ["Film 101", "Film 102"], "nobody knows yet");
+    fake.lists(List::Answers);
+    settled(&mut client);
+    assert_eq!(others(), ["Film 102"]);
+    assert_eq!(fake.asked("personIds="), 1);
+    // This server always says where a film is, and a real one only when it is asked for that.
+    let log = fake.world.log.lock().unwrap();
+    let mut films = log.iter().filter(|line| line.contains("personIds="));
+    assert!(films.all(|line| line.contains("ParentId")));
+}
+
+/// Another policy has a list of its own, so this one is not read to its end.
+#[test]
+fn an_earlier_list_is_not_read_any_further() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.add_folders(1200);
+    fake.lists(List::Waits);
+    let mut client = fake.client(&dir);
+    folders(&mut client);
+    let deadline = Instant::now() + SERVER_WAIT;
+    while fake.world.told.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let Session::Ready(server) = &client.session else {
+        panic!("nobody is signed in");
+    };
+    let earlier = Arc::clone(server.visibility().unwrap().folders());
+    policy(&mut client, &dir, true, false);
+    fake.lists(List::Answers);
+    while earlier.progress() == Progress::Loading {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fake.asked(FOLDERS), 1);
+    assert!(!earlier.hides_some());
 }
