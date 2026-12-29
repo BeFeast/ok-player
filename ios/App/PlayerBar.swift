@@ -97,6 +97,9 @@ struct PlayerLabel: View {
             Image(systemName: PlatformIcon.name(model.link.player?.platform ?? ""))
             Text(model.link.player?.name ?? "Choose a player").fontWeight(.semibold)
             if let status { Text(status).foregroundStyle(Color(.textMuted)) }
+            if model.link.isOwn, model.own.session.privateSession {
+                Image(systemName: "eye.slash").foregroundStyle(Color(.textMuted)).accessibilityLabel("Private Session")
+            }
             Spacer(minLength: 0)
             Image(systemName: "chevron.up").font(.caption.weight(.semibold)).foregroundStyle(Color(.textMuted))
         }

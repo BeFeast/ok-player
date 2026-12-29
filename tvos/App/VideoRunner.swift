@@ -57,7 +57,8 @@ private final class PlayerTransport: TVTransport {
 final class VideoRunner {
     let session: TVSession
     let request: TVPresentation
-    let controller = AVPlayerViewController()
+    /// Made when it is first shown: SwiftUI can make a runner that it then throws away.
+    @ObservationIgnored private(set) lazy var controller = AVPlayerViewController()
 
     private(set) var failure: String?
     private(set) var loading = true
@@ -65,6 +66,15 @@ final class VideoRunner {
     @ObservationIgnored private var audioActive = false
     /// Copying this video has failed. The server encodes it instead.
     @ObservationIgnored private var safe = false
+
+    // What a phone does differently. An Apple TV leaves all three as they are.
+
+    /// The picture is out of sight on purpose, and the video goes on.
+    @ObservationIgnored var isAway: () -> Bool = { false }
+    /// A new player, before it plays.
+    @ObservationIgnored var prepare: (AVPlayer) -> Void = { _ in }
+    /// Whether the address still answers after a pause in which the app may have been suspended.
+    @ObservationIgnored var answers: ((URL) -> Bool)?
 
     init(session: TVSession, request: TVPresentation) {
         self.session = session
@@ -101,7 +111,7 @@ final class VideoRunner {
         let url = await session.stream(request, safe: safe)
         guard !Task.isCancelled, !session.asleep, session.presentation?.id == request.id else { return }
         guard let url else {
-            failure = session.streamRefusal ?? TVPlayback.FailureStage.openStream.message
+            failure = session.streamRefusal ?? TVPlayback.FailureStage.openStream.message(on: session.device.name)
             session.releaseStream(request)
             return
         }
@@ -118,13 +128,22 @@ final class VideoRunner {
         // Show the first picture as soon as there is one. The loopback proxy reads ahead of
         // a server in the same house, so waiting for a large buffer only costs time.
         player.automaticallyWaitsToMinimizeStalling = false
+        prepare(player)
         let transport = PlayerTransport(player, from: session.place)
         controller.player = player
         session.attach(transport, for: request)
         var shown = false
         var progress = TVVideoProgress()
         var waited = TVWaiting()
+        var watch = TVWatch()
+        var looked = ContinuousClock.now
         while !Task.isCancelled, controller.player === player, let item = player.currentItem {
+            let gap = looked.duration(to: .now)
+            looked = .now
+            if gap > .seconds(3), let answers, !answers(url) {
+                reopen()
+                return
+            }
             if player.status == .failed || item.status == .failed {
                 failed(.player, item.error ?? player.error)
                 return
@@ -134,7 +153,9 @@ final class VideoRunner {
                 session.reached(.ready, request)
             }
             let visible = controller.isReadyForDisplay
-            if visible, !shown {
+            let away = isAway()
+            let moves = watch.moves(to: player.currentTime().seconds, playing: player.timeControlStatus == .playing)
+            if TVWatch.begins(visible: visible, away: away, moves: moves), !shown {
                 shown = true
                 session.reached(.picture, request)
                 player.automaticallyWaitsToMinimizeStalling = true
@@ -142,9 +163,9 @@ final class VideoRunner {
             }
             session.rememberPlace(request)
             let playing = player.timeControlStatus == .playing
-            let paused = player.timeControlStatus == .paused && visible
+            let paused = player.timeControlStatus == .paused && (visible || away)
             progress.observe(position: player.currentTime().seconds, playing: playing, displaying: visible)
-            let waiting = !visible || (!playing && !paused)
+            let waiting = TVWatch.waits(visible: visible, playing: playing, paused: paused, away: away, moves: moves)
             waited.observe(waiting)
             // An encoder can take long. A copied stream that shows nothing will not.
             let patience: Duration = session.opening.copied && !shown ? .seconds(20) : .seconds(45)
@@ -163,6 +184,14 @@ final class VideoRunner {
             // Closely until the picture is there, so that the measured times are right.
             do { try await Task.sleep(for: .milliseconds(shown ? 250 : 50)) } catch { return }
         }
+    }
+
+    /// The core's server is gone, because the app was suspended. The core starts another one.
+    private func reopen() {
+        session.lostStream(request)
+        releasePlayer()
+        loading = true
+        attempt += 1
     }
 
     private func releasePlayer() {
@@ -193,7 +222,7 @@ final class VideoRunner {
         session.reportFailure(request, at: stage, error: error, streamCode: code)
         releasePlayer()
         session.releaseStream(request)
-        failure = stage.message
+        failure = stage.message(on: session.device.name)
     }
 
     func finish(_ phase: TVPlayback.Phase) {

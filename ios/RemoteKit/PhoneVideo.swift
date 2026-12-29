@@ -1,0 +1,77 @@
+import Foundation
+
+// The rules of a video that plays on this phone, without UIKit and AVKit.
+
+/// Whether the viewer has closed the video. The system takes the player off the screen for two reasons:
+/// it was closed, or it floats on in Picture in Picture. Only the first one ends the film.
+public struct VideoPresence: Sendable {
+    private var wasShown = false
+    private var missing = 0
+
+    public init() {}
+
+    /// To be asked again and again. `isMoving`: it is on its way to the screen or off it. True once it is gone.
+    public mutating func isClosed(isShown: Bool, isMoving: Bool, isFloating: Bool) -> Bool {
+        if isShown || isFloating {
+            wasShown = true
+            missing = 0
+            return false
+        }
+        guard wasShown, !isMoving else { return false }
+        // Between the screen and Picture in Picture, one look can see neither.
+        missing += 1
+        return missing > 1
+    }
+}
+
+/// When a paused video gives its stream back. Behind a locked screen or another app nothing keeps a
+/// silent app running, and the address of the stream does not outlive it.
+public struct VideoRest: Sendable {
+    /// iOS lets an app finish for about half a minute. It has to be over before that.
+    public static let patience: TimeInterval = 20
+    private var since: Date?
+
+    public init() {}
+
+    /// `isFloating`: a window with a paused video is still on the screen, and the viewer sees it.
+    public mutating func isDue(inBackground: Bool, isFloating: Bool, isPaused: Bool, at now: Date = Date()) -> Bool {
+        guard inBackground, !isFloating, isPaused else { since = nil; return false }
+        guard let since else { self.since = now; return false }
+        return now.timeIntervalSince(since) >= Self.patience
+    }
+}
+
+/// What the lock screen says. In a Private Session it says as little as Now Playing on the Mac does.
+public struct LockScreenCard: Equatable, Sendable {
+    public var title: String
+    public var detail: String?
+    /// Nil also for the system's own placeholder.
+    public var artwork: String?
+    public var position: Double
+    public var duration: Double?
+    public var isPlaying: Bool
+
+    public init(title: String, series: String?, season: Int?, episode: Int?, year: Int?, artwork: String?,
+                position: Double, duration: Double?, isPlaying: Bool, isPrivate: Bool) {
+        self.position = position
+        self.duration = duration
+        self.isPlaying = isPlaying
+        guard !isPrivate else { self.title = "OK Player"; return }
+        self.title = title
+        self.artwork = artwork
+        if let series {
+            detail = season.flatMap { season in episode.map { "\(series) · S\(season) E\($0)" } } ?? series
+        } else {
+            detail = year.map(String.init)
+        }
+    }
+
+    /// The system moves the position on by itself. It hears of a change and of a jump, not of every second.
+    public func says(moreThan last: LockScreenCard?, after passed: TimeInterval) -> Bool {
+        guard var expected = last else { return true }
+        if expected.isPlaying { expected.position += passed }
+        let jumped = abs(expected.position - position) > 1.5
+        expected.position = position
+        return jumped || expected != self
+    }
+}

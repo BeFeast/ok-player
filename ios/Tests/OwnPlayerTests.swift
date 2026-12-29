@@ -1,0 +1,177 @@
+import XCTest
+@testable import RemoteKit
+
+/// The player inside the app, as the link sees it.
+private actor FakeOwn: PlayerCalls {
+    private(set) var commands: [PlayerAction] = []
+    private(set) var plays: [PlayRequest] = []
+    var status = PlaybackStatus.playing
+
+    func state() async throws -> PlayerState { PlayerState(status: status, item: NowPlayingItem(title: "Own film"), position: 5, duration: 100) }
+    func browse(node: String?, cursor: String?) async throws -> BrowsePage {
+        BrowsePage(title: node ?? "top", layout: .list, items: [BrowseItem(id: "v", kind: .video, title: "Own film")])
+    }
+    func search(source: String, text: String, cursor: String?) async throws -> BrowsePage {
+        throw PlayerFault(status: 503, code: "unavailable", message: "Choose the libraries first.")
+    }
+    func artwork(path: String) async throws -> Data { Data(path.utf8) }
+    func command(_ command: PlayerCommand) async throws -> PlayerState {
+        commands.append(command.action)
+        if command.action == .stop { status = .idle }
+        return try await state()
+    }
+    func play(_ request: PlayRequest) async throws -> PlayerState {
+        plays.append(request)
+        return try await state()
+    }
+}
+
+@MainActor
+final class OwnPlayerTests: XCTestCase {
+    private let desk = RememberedPlayer(id: "p1", name: "Desk", addresses: [PlayerAddress(host: "192.0.2.10")])
+
+    func testChangingBetweenThisPhoneAndAComputerStopsNothingAndKeepsThePairing() async {
+        let memory = PlayerMemory(defaults: freshDefaults())
+        memory.save(desk)
+        let items = MemoryItems(tokens: ["p1": "secret"])
+        let kept = items.values
+        let transport = ScriptedTransport { request, _ in
+            request.target == "/v1/info" ? json(infoJSON(paired: isSigned(request))) : json(stateJSON())
+        }
+        let own = FakeOwn()
+        let link = PlayerLink(memory: memory, secrets: PlayerSecrets(items), own: OwnPlayer(calls: own), transport: transport,
+                              sleep: { _ in try await Task.sleep(for: .milliseconds(10)) })
+        link.choose(desk)
+        let atDesk = await eventually { link.phase == .connected }
+        XCTAssertTrue(atDesk)
+        XCTAssertFalse(link.isOwn)
+        let players = memory.players
+
+        link.choose(OwnPlayer(calls: own).player)
+        let atHome = await eventually { link.phase == .connected && link.state?.item?.title == "Own film" }
+        XCTAssertTrue(atHome)
+        XCTAssertTrue(link.isOwn)
+        XCTAssertNil(link.advice, "there is nobody to pair with")
+        XCTAssertFalse(link.controlsVolume)
+        XCTAssertFalse(link.controlsFullscreen)
+        XCTAssertEqual(memory.chosenID, "this-iphone")
+        // The computer is left alone from here on.
+        let asked = transport.requests.count
+        link.play(BrowseItem(id: "v", kind: .video, title: "Own film"))
+        var plays = 0
+        for _ in 0..<500 where plays == 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+            plays = await own.plays.count
+        }
+        XCTAssertEqual(plays, 1)
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(transport.requests.count, asked)
+
+        link.choose(desk)
+        let back = await eventually { link.phase == .connected && link.info?.id == "p1" }
+        XCTAssertTrue(back)
+        let commands = await own.commands
+        XCTAssertEqual(commands, [], "the film on the phone goes on")
+        XCTAssertFalse(transport.requests.contains { $0.request.method == "POST" }, "and nothing was asked of the computer")
+        XCTAssertEqual(items.values, kept)
+        XCTAssertEqual(memory.players, players, "this phone is not in the list of paired players")
+        link.suspend()
+    }
+
+    func testAnAnswerOfThisPhoneIsShownAsThatOfAnyPlayer() async throws {
+        let own = FakeOwn()
+        let link = PlayerLink(memory: PlayerMemory(defaults: freshDefaults()), secrets: PlayerSecrets(MemoryItems()), own: OwnPlayer(calls: own),
+                              transport: ScriptedTransport { _, _ in throw ConnectionFailure.refused },
+                              sleep: { _ in try await Task.sleep(for: .seconds(60)) })
+        link.choose(OwnPlayer(calls: own).player)
+        _ = await eventually { link.phase == .connected }
+        let page = try await link.browse(node: "jellyfin.movies")
+        XCTAssertEqual(page.title, "jellyfin.movies")
+        do {
+            _ = try await link.search(source: "jellyfin", text: "tide")
+            XCTFail("It was refused")
+        } catch { XCTAssertEqual(error as? RemoteProblem, .unavailable("Choose the libraries first.")) }
+        link.send(.stop)
+        let stopped = await eventually { link.state?.status == .idle }
+        XCTAssertTrue(stopped)
+        link.suspend()
+    }
+
+    func testAPhoneThatNeverHadItsOwnPlayerIsAsBefore() {
+        let link = PlayerLink(memory: PlayerMemory(defaults: freshDefaults()), secrets: PlayerSecrets(MemoryItems()))
+        link.choose(RememberedPlayer(id: "this-iphone", name: "x"))
+        XCTAssertFalse(link.isOwn)
+        link.suspend()
+    }
+}
+
+final class PhoneVideoTests: XCTestCase {
+    func testPictureInPictureDoesNotCloseTheVideoAndClosingItDoes() {
+        var video = VideoPresence()
+        XCTAssertFalse(video.isClosed(isShown: false, isMoving: false, isFloating: false), "it has not been there yet")
+        XCTAssertFalse(video.isClosed(isShown: false, isMoving: false, isFloating: false))
+        XCTAssertFalse(video.isClosed(isShown: true, isMoving: false, isFloating: false))
+        // To the Home Screen, with one look between the two.
+        XCTAssertFalse(video.isClosed(isShown: false, isMoving: false, isFloating: false))
+        for _ in 0..<100 { XCTAssertFalse(video.isClosed(isShown: false, isMoving: false, isFloating: true)) }
+        // Back into the app.
+        XCTAssertFalse(video.isClosed(isShown: false, isMoving: true, isFloating: false))
+        XCTAssertFalse(video.isClosed(isShown: true, isMoving: false, isFloating: false))
+        // Closed.
+        XCTAssertFalse(video.isClosed(isShown: false, isMoving: true, isFloating: false))
+        XCTAssertFalse(video.isClosed(isShown: false, isMoving: false, isFloating: false))
+        XCTAssertTrue(video.isClosed(isShown: false, isMoving: false, isFloating: false))
+    }
+
+    func testTheFloatingWindowThatIsClosedEndsTheVideo() {
+        var video = VideoPresence()
+        _ = video.isClosed(isShown: false, isMoving: false, isFloating: true)
+        _ = video.isClosed(isShown: false, isMoving: false, isFloating: false)
+        XCTAssertTrue(video.isClosed(isShown: false, isMoving: false, isFloating: false))
+    }
+
+    func testOnlyAPausedVideoOutOfSightGivesItsStreamBack() {
+        let start = Date(timeIntervalSince1970: 1000)
+        func due(after seconds: TimeInterval, background: Bool = true, floating: Bool = false, paused: Bool = true) -> Bool {
+            var rest = VideoRest()
+            _ = rest.isDue(inBackground: background, isFloating: floating, isPaused: paused, at: start)
+            return rest.isDue(inBackground: background, isFloating: floating, isPaused: paused, at: start + seconds)
+        }
+        XCTAssertFalse(due(after: 19))
+        XCTAssertTrue(due(after: 20))
+        XCTAssertFalse(due(after: 3600, paused: false), "behind the locked screen the sound goes on")
+        XCTAssertFalse(due(after: 3600, floating: true))
+        XCTAssertFalse(due(after: 3600, background: false))
+        // Play in between starts the time anew.
+        var rest = VideoRest()
+        _ = rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start)
+        _ = rest.isDue(inBackground: true, isFloating: false, isPaused: false, at: start + 15)
+        XCTAssertFalse(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 25))
+        XCTAssertFalse(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 44))
+        XCTAssertTrue(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 45))
+    }
+
+    private func card(series: String? = nil, position: Double = 60, playing: Bool = true, isPrivate: Bool = false) -> LockScreenCard {
+        LockScreenCard(title: "Arrival", series: series, season: series == nil ? nil : 1, episode: series == nil ? nil : 3, year: 2025,
+                       artwork: "/v1/artwork?id=jellyfin.1", position: position, duration: 5400, isPlaying: playing, isPrivate: isPrivate)
+    }
+
+    func testTheLockScreenOfAPrivateSessionNamesNothing() {
+        XCTAssertEqual(card().detail, "2025")
+        XCTAssertEqual(card(series: "Space").detail, "Space · S1 E3")
+        let hidden = card(series: "Space", isPrivate: true)
+        XCTAssertEqual(hidden.title, "OK Player")
+        XCTAssertNil(hidden.detail)
+        XCTAssertNil(hidden.artwork)
+        XCTAssertEqual(hidden.duration, 5400, "the buttons still need it")
+    }
+
+    func testTheLockScreenHearsOfChangesAndJumpsOnly() {
+        let shown = card()
+        XCTAssertTrue(shown.says(moreThan: nil, after: 0))
+        XCTAssertFalse(card(position: 70).says(moreThan: shown, after: 10))
+        XCTAssertTrue(card(position: 200).says(moreThan: shown, after: 10))
+        XCTAssertTrue(card(position: 60, playing: false).says(moreThan: shown, after: 0))
+        XCTAssertFalse(card(position: 60, playing: false).says(moreThan: card(position: 60, playing: false), after: 500))
+    }
+}

@@ -43,6 +43,9 @@ app asks once for the encoded one. The stream opens at the resume point
 (`EXT-X-START`), and the loopback proxy asks for the segment there before the MP4 header,
 so the server starts ffmpeg once.
 
+`App/VideoRunner.swift` plays the video, watches over it and gives its stream back. The iPhone app
+compiles that file, `App/Connection.swift` and most of `Session/` from here (`ios/project.yml`).
+
 ## Phone Remote
 
 Starting with 0.1.0 (5), a paired iPhone with OK Player Remote chooses films and

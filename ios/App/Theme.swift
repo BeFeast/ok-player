@@ -16,6 +16,7 @@ enum PlatformIcon {
     static func name(_ platform: String) -> String {
         switch platform {
         case "macos": return "laptopcomputer"
+        case "ios": return "iphone"
         case "tvos", "androidtv": return "tv"
         default: return "desktopcomputer"
         }
