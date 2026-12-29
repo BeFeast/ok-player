@@ -31,11 +31,12 @@ final class JellyfinDirectoryGridTests: XCTestCase {
     @MainActor
     private func render(_ host: NSView, _ what: String, file: StaticString = #filePath, line: UInt = #line,
                         seen: () -> Any? = { nil }, until done: () -> Bool) {
-        let deadline = Date().addingTimeInterval(30)
+        let began = Date()
         var layouts = 0
         while layouts < 3 || !done() {
-            guard Date() < deadline else {
-                XCTFail("\(what): not after \(layouts) layouts, but \(seen() ?? "nothing")", file: file, line: line)
+            guard Date().timeIntervalSince(began) < 30 else {
+                let waited = "\(Int(Date().timeIntervalSince(began))) s and \(layouts) layouts"
+                XCTFail("\(what): not after \(waited), but \(seen() ?? "nothing")", file: file, line: line)
                 return
             }
             host.layoutSubtreeIfNeeded()
