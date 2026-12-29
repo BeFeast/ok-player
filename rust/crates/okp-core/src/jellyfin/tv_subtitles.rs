@@ -13,14 +13,15 @@ use crate::{
 use serde_json::Value;
 use std::{
     collections::HashSet,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-/// Seconds of one part. Only a part whose text is there may be handed out, because AVPlayer
-/// never asks for it again.
+/// Seconds of one part.
 const PART: u32 = 60;
 const MAX_TRACKS: usize = 64;
+/// AVPlayer asks for all parts of a film at once. A server that refuses is asked once for them.
+const REFUSED: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Track {
@@ -37,9 +38,12 @@ pub(super) struct Report {
     /// Tracks that are pictures, which this player cannot show.
     pictures: usize,
     /// The text of a chosen track is on its way from the server.
-    loading: bool,
+    pub(super) loading: bool,
     /// The text of the track chosen last did not come.
     failed: bool,
+    /// Goes up when a text comes for a track that has been answered without it. AVPlayer keeps
+    /// the empty parts until the shell chooses nothing and then the same track again.
+    late: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,12 +59,15 @@ enum Text {
     Unasked,
     Asked,
     Here(Arc<Vec<srt::SrtCue>>),
-    Failed,
+    Failed(Instant),
 }
 
 #[derive(Default)]
 struct Loads {
     texts: Vec<Text>,
+    /// The tracks that have been answered without their text.
+    empty: HashSet<usize>,
+    late: u32,
     last: Option<usize>,
 }
 
@@ -73,7 +80,6 @@ pub(super) struct Subtitles {
     seconds: f64,
     clock: Clock,
     loads: Mutex<Loads>,
-    changed: Condvar,
 }
 
 /// What a local name of the player stands for.
@@ -101,8 +107,10 @@ impl Subtitles {
             pictures,
             seconds,
             clock,
-            loads: Mutex::new(Loads { texts, last: None }),
-            changed: Condvar::new(),
+            loads: Mutex::new(Loads {
+                texts,
+                ..Loads::default()
+            }),
         }
     }
 
@@ -117,7 +125,8 @@ impl Subtitles {
             tracks: self.tracks.len(),
             pictures: self.pictures,
             loading: matches!(last, Some(Text::Asked)),
-            failed: matches!(last, Some(Text::Failed)),
+            failed: matches!(last, Some(Text::Failed(_))),
+            late: loads.late,
         }
     }
 
@@ -181,12 +190,15 @@ impl Subtitles {
     }
 
     /// The server's path to read now, for the first who asks for this track. Whoever gets it
-    /// owes an answer to [`Self::arrived`]. A track that failed is asked for again.
+    /// owes an answer to [`Self::arrived`]. A track that failed is asked for again when it is chosen
+    /// again.
     pub(super) fn wanted(&self, item: uuid::Uuid, track: usize) -> Option<String> {
         let mut loads = self.loads.lock().unwrap();
         loads.last = Some(track);
-        if !matches!(loads.texts[track], Text::Unasked | Text::Failed) {
-            return None;
+        match loads.texts[track] {
+            Text::Unasked => (),
+            Text::Failed(at) if at.elapsed() >= REFUSED => (),
+            Text::Failed(_) | Text::Asked | Text::Here(_) => return None,
         }
         loads.texts[track] = Text::Asked;
         Some(format!(
@@ -209,46 +221,32 @@ impl Subtitles {
                     direct(&mut cues);
                     Text::Here(Arc::new(cues))
                 } else {
-                    Text::Failed
+                    Text::Failed(Instant::now())
                 }
             }
-            Err(_) => Text::Failed,
+            Err(_) => Text::Failed(Instant::now()),
         };
-        self.loads.lock().unwrap().texts[track] = text;
-        self.changed.notify_all();
+        let mut loads = self.loads.lock().unwrap();
+        if matches!(text, Text::Here(_)) && loads.empty.remove(&track) {
+            loads.late = loads.late.wrapping_add(1);
+        }
+        loads.texts[track] = text;
     }
 
-    /// One part, or None when the text did not come in time.
-    pub(super) fn part(
-        &self,
-        track: usize,
-        part: u32,
-        patience: Duration,
-        stopped: impl Fn() -> bool,
-    ) -> Option<String> {
-        let until = Instant::now() + patience;
+    /// One part, without a line as long as the text is not there. An answer that waits or
+    /// refuses would hold the film: AVPlayer shows no picture before it has the first part, and
+    /// stops later when the text falls behind.
+    pub(super) fn part(&self, track: usize, part: u32) -> String {
         let mut loads = self.loads.lock().unwrap();
-        loop {
-            match &loads.texts[track] {
-                Text::Here(cues) => {
-                    let cues = Arc::clone(cues);
-                    drop(loads);
-                    return Some(self.vtt(&cues, part));
-                }
-                Text::Failed => return None,
-                Text::Unasked | Text::Asked => (),
+        let cues = match &loads.texts[track] {
+            Text::Here(cues) => Arc::clone(cues),
+            Text::Unasked | Text::Asked | Text::Failed(_) => {
+                loads.empty.insert(track);
+                Arc::default()
             }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() || stopped() {
-                return None;
-            }
-            // Looks up now and then, because closing the film notifies nobody.
-            loads = self
-                .changed
-                .wait_timeout(loads, left.min(Duration::from_millis(250)))
-                .unwrap()
-                .0;
-        }
+        };
+        drop(loads);
+        self.vtt(&cues, part)
     }
 
     fn vtt(&self, cues: &[srt::SrtCue], part: u32) -> String {
@@ -398,8 +396,15 @@ mod tests {
         film
     }
 
-    fn part(film: &Subtitles, part: u32) -> Option<String> {
-        film.part(0, part, Duration::ZERO, || false)
+    /// The viewer comes back to a track some time after it failed.
+    fn later(film: &Subtitles) {
+        let mut loads = film.loads.lock().unwrap();
+        assert!(matches!(loads.texts[0], Text::Failed(_)));
+        loads.texts[0] = Text::Failed(Instant::now().checked_sub(REFUSED).unwrap());
+    }
+
+    fn part(film: &Subtitles, part: u32) -> String {
+        film.part(0, part)
     }
 
     #[test]
@@ -477,13 +482,13 @@ mod tests {
         }
         let across = "00:00:59.000 --> 00:01:01.000\ntwo &amp; three\n\n";
         assert_eq!(
-            part(&film, 0).unwrap(),
+            part(&film, 0),
             format!(
                 "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n00:00:01.500 --> 00:00:02.000\none\n\n{across}"
             )
         );
-        assert!(part(&film, 1).unwrap().ends_with(&format!("\n\n{across}")));
-        assert!(part(&film, 2).unwrap().contains("last"));
+        assert!(part(&film, 1).ends_with(&format!("\n\n{across}")));
+        assert!(part(&film, 2).contains("last"));
     }
 
     /// Where in the film a player shows the first line of a part. It lays the text on the
@@ -519,7 +524,7 @@ mod tests {
             film.arrived(0, Ok(srt.as_bytes().to_vec()));
             // The player asks for the part of the place where it is, and for no other.
             for said in [5430.125, 5.25, 1203.5] {
-                let part = part(&film, (said / f64::from(PART)) as u32).unwrap();
+                let part = part(&film, (said / f64::from(PART)) as u32);
                 let shown = shown_at(&part, ahead);
                 assert!((shown - said).abs() < 0.001, "{clock:?} {said} {shown}");
             }
@@ -531,7 +536,7 @@ mod tests {
         let film = one(
             "1\n00:00:01,000 --> 00:00:02,000\nDavid, איפה היית?\nOK.\n\n2\n00:00:03,000 --> 00:00:04,000\nלא יודע.\n",
         );
-        let text = part(&film, 0).unwrap();
+        let text = part(&film, 0);
         assert!(
             text.contains("\n\u{200f}David, איפה היית?\nOK.\n"),
             "{text}"
@@ -539,7 +544,7 @@ mod tests {
         let film = one(
             "1\n00:00:01,000 --> 00:00:02,000\n?איפה היית\n\n2\n00:00:03,000 --> 00:00:04,000\n.לא יודע\n",
         );
-        assert!(part(&film, 0).unwrap().contains("\n\u{200e}?איפה היית\n"));
+        assert!(part(&film, 0).contains("\n\u{200e}?איפה היית\n"));
     }
 
     #[test]
@@ -552,21 +557,24 @@ mod tests {
         );
         assert!(film.report().loading);
         assert_eq!(film.wanted(id, 0), None, "one request is enough");
-        assert_eq!(part(&film, 0), None);
-        assert_eq!(film.part(0, 0, Duration::from_secs(60), || true), None);
+        let empty = part(&film, 0);
+        assert!(empty.starts_with("WEBVTT") && !empty.contains("-->"));
         film.arrived(0, Ok(b"<html>no</html>".to_vec()));
         assert!(film.report().failed && !film.report().loading);
+        assert_eq!(film.wanted(id, 0), None, "not once for each part");
+        later(&film);
         assert!(film.wanted(id, 0).is_some());
         film.arrived(0, Err(Failure::Unavailable));
+        assert_eq!(film.report().late, 0, "nothing to read again");
+        later(&film);
         assert!(film.wanted(id, 0).is_some());
-        std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| film.part(0, 0, Duration::from_secs(60), || false));
-            film.arrived(0, Ok(b"1\n00:00:01,000 --> 00:00:02,000\nhere\n".to_vec()));
-            assert!(waiting.join().unwrap().unwrap().contains("here"));
-        });
+        film.arrived(0, Ok(b"1\n00:00:01,000 --> 00:00:02,000\nhere\n".to_vec()));
+        assert!(part(&film, 0).contains("here"));
         assert!(!film.report().failed && !film.report().loading);
+        assert_eq!(film.report().late, 1, "the player still has the empty part");
         // Nobody speaks in it. That is no failure.
         let silent = one("\n");
-        assert!(part(&silent, 0).unwrap().starts_with("WEBVTT"));
+        assert!(part(&silent, 0).starts_with("WEBVTT"));
+        assert_eq!(silent.report().late, 0, "nobody was answered without it");
     }
 }

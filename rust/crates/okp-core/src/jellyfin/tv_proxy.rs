@@ -23,8 +23,6 @@ use uuid::Uuid;
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MAX_ROUTES: usize = 32768;
 const MAX_SUBTITLES: u64 = 16 * 1024 * 1024;
-/// AVPlayer gives a request up after about a minute. Meanwhile the picture goes on.
-const TEXT_PATIENCE: Duration = Duration::from_secs(40);
 type Get = dyn Fn(&str, Option<&str>) -> Result<Response<ureq::Body>, Failure> + Send + Sync;
 
 /// Milliseconds the server took to answer, first request of each kind.
@@ -505,13 +503,7 @@ impl Session {
                 self.subtitles.playlist(&directory, track),
             ),
             Some(_) if head => ("text/vtt", String::new()),
-            Some(part) => {
-                let stopped = || self.done.load(Ordering::Acquire);
-                match self.subtitles.part(track, part, TEXT_PATIENCE, stopped) {
-                    Some(text) => ("text/vtt", text),
-                    None => return reject(&mut stream, "503 Service Unavailable"),
-                }
-            }
+            Some(part) => ("text/vtt", self.subtitles.part(track, part)),
         };
         write!(
             stream,
@@ -911,12 +903,22 @@ mod tests {
             load(&url, part.unwrap(), "")
         };
         assert!(!part(&lists[0], 0).contains("Привет"));
+        for _ in 0..200 {
+            if !proxy.subtitles().loading {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         let second = part(&lists[0], 1);
         assert!(
             second.ends_with("00:01:01.000 --> 00:01:02.500\nПривет\n\n"),
             "{second}"
         );
-        assert!(part(&lists[1], 0).starts_with("HTTP/1.1 503"));
+        let refused = part(&lists[1], 0);
+        assert!(
+            refused.starts_with("HTTP/1.1 200") && !refused.contains("-->"),
+            "{refused}"
+        );
         assert!(load(&url, master.lines().last().unwrap(), "").contains("#EXT-X-ENDLIST"));
         let asked = asked.lock().unwrap();
         let texts = asked.iter().filter(|path| path.contains("/Subtitles/2/"));
