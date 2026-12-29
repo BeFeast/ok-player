@@ -1458,6 +1458,35 @@ extension JellyfinViewingTests {
         XCTAssertEqual(lists, 1, "the shelves are read again, also when nothing new was written")
     }
 
+    /// The server hangs while the viewer seeks. Buffering looks like a pause then, which is told at once.
+    func testNothingIsToldOfAPlaceThatASeekHasNotReached() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        let next = MediaSource(kind: .url, location: "okpjellyfin://two/Jellyfin.mkv")
+        var places: [Double?] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe": places.append(request["position"] as? Double); reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        func shows(_ position: Double, seeking: Bool = false, buffering: Bool = false, of source: MediaSource? = nil, _ events: [Event] = []) {
+            var snapshot = SessionSnapshot(status: .playing, source: source, timePos: position, duration: 7200)
+            (snapshot.seeking, snapshot.buffering) = (seeking, buffering)
+            library.observePlayback(snapshot, privateSession: false, batch: EventBatch(schemaVersion: 1, events: events))
+        }
+        library.resumeViewing(title) { _, _ in }
+        shows(3150, of: source)
+        shows(5000, seeking: true, of: source)
+        shows(5000, seeking: true, buffering: true, of: source)
+        XCTAssertEqual(places, [3150])
+        // It broke, and the viewer has opened another film by the time that is told.
+        shows(1, of: next, [.filmCutShort(place: 3151)])
+        XCTAssertEqual(places.prefix(2), [3150, 3151])
+    }
+
     /// A round and the step to the next film can come in one batch.
     func testTheLastRoundOfAFilmIsNotGivenToTheNext() {
         let title = movie()

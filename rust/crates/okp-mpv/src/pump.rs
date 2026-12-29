@@ -127,11 +127,12 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     /// The clock as it may be told. When the stream breaks, libmpv puts itself at the target of a
-    /// seek or at the end of the file, and neither has been played.
+    /// seek or at the end of the file, and neither has been played. A film that never came to play
+    /// is nowhere.
     fn told(&self) -> PlaybackState {
         let mut playback = self.playback;
         if self.broke_off() {
-            playback.time_pos = playback.time_pos.map(|at| self.place.unwrap_or(at));
+            playback.time_pos = playback.time_pos.and(self.place);
         }
         playback
     }
@@ -1907,5 +1908,14 @@ mod tests {
         assert_eq!(seen(&mut snapshot, 100.0, false, 9).0, Some(20.1));
         okp_core::jellyfin::set_broke_off(location, false);
         assert_eq!(seen(&mut snapshot, 60.0, true, 10).0, Some(60.0));
+        // It broke before the first picture, and libmpv stands at the end.
+        let mut snapshot = Snapshot {
+            location: Some(location.to_owned()),
+            ..Snapshot::default()
+        };
+        assert_eq!(seen(&mut snapshot, 40.0, false, 11), (Some(40.0), None));
+        okp_core::jellyfin::set_broke_off(location, true);
+        assert_eq!(seen(&mut snapshot, 100.0, true, 12), (None, None));
+        okp_core::jellyfin::set_broke_off(location, false);
     }
 }

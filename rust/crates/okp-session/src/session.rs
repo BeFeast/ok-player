@@ -322,7 +322,7 @@ struct State {
     /// A film that repeats in its open stream.
     round: RepeatRound,
     /// Why the file that is about to end failed, when the engine does not know it.
-    end_failure: Option<(&'static str, f64)>,
+    end_failure: Option<(&'static str, Option<f64>)>,
     /// Timestamp when the most recent demuxer seek completed (`seeking` true->false or PlaybackRestart).
     last_seek_completed_at: Option<Instant>,
     /// Previous `observation.seeking` sample used to detect seek-completion transitions.
@@ -9957,7 +9957,7 @@ impl State {
                 self.pending_guest_resume = None;
                 self.end_failed = error.is_some();
                 self.failed_at = match end_failure {
-                    Some((_, place)) => Some(place),
+                    Some((_, place)) => place,
                     None if broke => engine.last_place().or_else(|| self.place_of_failure()),
                     None => self.end_failed.then(|| self.place_of_failure()).flatten(),
                 };
@@ -10163,12 +10163,9 @@ impl State {
             RoundStep::LetGo => self.hold_round(engine, false),
             RoundStep::Failed(message) => {
                 let place = match message {
-                    repeat_round::NOT_STARTED => 0.0,
+                    repeat_round::NOT_STARTED => Some(0.0),
                     // The engine itself can stand at the end of the film by now.
-                    _ => engine
-                        .last_place()
-                        .or(observation.playback.time_pos)
-                        .unwrap_or(0.0),
+                    _ => engine.last_place().or_else(|| self.place_of_failure()),
                 };
                 self.fail_round(engine, message, place);
             }
@@ -10178,14 +10175,14 @@ impl State {
                 }
                 if let Err(error) = engine.start_again() {
                     eprintln!("[okp-session] the film could not start again: {error}");
-                    self.fail_round(engine, repeat_round::NOT_STARTED, 0.0);
+                    self.fail_round(engine, repeat_round::NOT_STARTED, Some(0.0));
                 }
             }
         }
     }
 
-    /// End the open film with `message`. Retry goes on at `place`.
-    fn fail_round(&mut self, engine: &dyn Engine, message: &'static str, place: f64) {
+    /// End the open film with `message`. Retry goes on at `place`, if the film ever had one.
+    fn fail_round(&mut self, engine: &dyn Engine, message: &'static str, place: Option<f64>) {
         self.end_failure = Some((message, place));
         self.hold_round(engine, false);
         engine.stop_for_resolution();
@@ -10505,6 +10502,7 @@ impl State {
                             .as_ref()
                             .is_some_and(|active| active.preparing))),
             cache_ahead: observation.playback.cache_duration.filter(|_| loaded),
+            seeking: loaded && observation.seeking,
         }
     }
 }

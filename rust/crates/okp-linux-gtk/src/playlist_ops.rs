@@ -2809,7 +2809,14 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     let (report, jellyfin) = {
         let state = state.borrow();
         let source = current_history_source(&state);
-        let playback = state.mpv.as_ref().map(Mpv::observed_playback_state);
+        // One report: the place and whether it is one go together.
+        let (playback, seeking) = state
+            .mpv
+            .as_ref()
+            .map(Mpv::observed_playback_with_diagnostics)
+            .map(|(playback, diagnostics)| (playback, diagnostics.seeking))
+            .unzip();
+        let seeking = seeking == Some(true);
         let status = match (source.is_some(), state.media_load_state, &playback) {
             (false, _, _) => okp_core::player::PlaybackStatus::Idle,
             (true, network_media::MediaLoadState::Loading, _) => {
@@ -2836,8 +2843,9 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
             let playhead = match status {
                 okp_core::player::PlaybackStatus::Playing
                 | okp_core::player::PlaybackStatus::Paused => {
+                    // The target of a seek is no place yet: the server can hang, and then refuse it.
                     crate::jellyfin_viewing::Playhead::new(
-                        time_pos,
+                        time_pos.filter(|_| !seeking),
                         duration,
                         status == okp_core::player::PlaybackStatus::Playing,
                     )

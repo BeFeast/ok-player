@@ -334,6 +334,7 @@ fn the_snapshot_query_and_its_replies_match_their_fixtures() {
                     }),
                     buffering: false,
                     cache_ahead: Some(20.0),
+                    seeking: true,
                 },
             },
         },
@@ -570,6 +571,7 @@ fn change_name(change: &SnapshotChange) -> &'static str {
         SnapshotChange::Video { .. } => "video",
         SnapshotChange::Buffering { .. } => "buffering",
         SnapshotChange::CacheAhead { .. } => "cache_ahead",
+        SnapshotChange::Seeking { .. } => "seeking",
     }
 }
 
@@ -613,9 +615,10 @@ fn every_event_and_snapshot_change_matches_the_batch_fixture() {
         SnapshotChange::Video { value: None },
         SnapshotChange::Buffering { value: true },
         SnapshotChange::CacheAhead { value: Some(3.5) },
+        SnapshotChange::Seeking { value: true },
     ];
     let names: BTreeSet<_> = changes.iter().map(change_name).collect();
-    assert_eq!(names.len(), 15, "the batch fixture lists every change once");
+    assert_eq!(names.len(), 16, "the batch fixture lists every change once");
 
     golden(
         "events-batch.json",

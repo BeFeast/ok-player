@@ -76,6 +76,8 @@ struct Host {
     account: AtomicU8,
     /// Every answer is an error, or that the sign-in is no longer good.
     away: AtomicBool,
+    /// The film does not come: it hangs, and is refused after a while.
+    hangs: AtomicBool,
     expired: AtomicBool,
     /// The answer to "how can this be played" waits.
     slow: AtomicBool,
@@ -133,6 +135,7 @@ impl Server {
             other_media: Mutex::default(),
             account: AtomicU8::new(1),
             away: AtomicBool::new(false),
+            hangs: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             playback_status: AtomicUsize::new(0),
@@ -248,6 +251,9 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         let damaged = file.starts_with("2/");
         let text = if damaged { "<html>no</html>" } else { text };
         (200, String::new(), text.into())
+    } else if route.contains("/Videos/") && host.hangs.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_secs(3));
+        (503, String::new(), Vec::new())
     } else if route.contains("/Videos/") || route.contains("/Audio/") {
         let other = host.other_media.lock().unwrap();
         let other = other.as_ref().filter(|(id, _)| route.contains(id));
@@ -2492,12 +2498,13 @@ fn a_film_that_is_cut_short_says_so_and_stays_in_front() {
     on_gtk_thread(|| {
         // More than the engine and the system hold on the way.
         let media = matroska(1800, "eng");
-        for (mode, paused) in [
-            (RepeatMode::Off, false),
-            (RepeatMode::One, false),
-            (RepeatMode::One, true),
+        for (mode, paused, hangs) in [
+            (RepeatMode::Off, false, false),
+            (RepeatMode::Off, false, true),
+            (RepeatMode::One, false, false),
+            (RepeatMode::One, true, false),
         ] {
-            let what = format!("{mode:?}, paused {paused}");
+            let what = format!("{mode:?}, paused {paused}, hangs {hangs}");
             let films = vec![film(FILM, "One"), film(OTHER, "Two")];
             let server = Server::start_with(films, media.clone());
             let folder = tempfile::tempdir().unwrap();
@@ -2531,13 +2538,29 @@ fn a_film_that_is_cut_short_says_so_and_stays_in_front() {
                 let state = player.state.borrow();
                 state.mpv.as_ref().unwrap().set_paused(paused).unwrap();
             };
-            polls_for(Duration::from_millis(500));
+            // Long enough for the place of a look at the start to be another one.
+            polls_for(Duration::from_millis(1500));
             if paused {
                 pause(true);
                 polls_for(Duration::from_millis(300));
             }
-            server.host.away.store(true, Ordering::SeqCst);
+            if hangs {
+                server.host.hangs.store(true, Ordering::SeqCst);
+            } else {
+                server.host.away.store(true, Ordering::SeqCst);
+            }
             assert!(crate::playback::seek_absolute(&player.state, 1500.0));
+            if hangs {
+                // A pause is saved at once, and the server has not refused the seek yet.
+                for paused in [true, false] {
+                    polls_for(Duration::from_millis(500));
+                    assert_ne!(
+                        player.state.borrow().media_load_state,
+                        network_media::MediaLoadState::Failed
+                    );
+                    pause(paused);
+                }
+            }
             if paused {
                 let keeps_its_place = || {
                     polls_for(Duration::from_secs(2));
@@ -2574,11 +2597,17 @@ fn a_film_that_is_cut_short_says_so_and_stays_in_front() {
             assert_eq!(card.message, okp_session::repeat_round::BROKE_OFF, "{what}");
             assert_eq!(state.current_url.as_deref(), Some(stream.as_str()));
             assert_eq!(state.playlist.list().current_index(), Some(0));
+            let played = state.mpv.as_ref().and_then(okp_mpv::Mpv::last_place);
+            let played = played.expect("the place");
+            assert!(played > 0.6 && played < 60.0, "{what}: {played}");
             drop(state);
             // At once: the film can stay on its card, and the next open reads the place.
             player.settle();
             let (finished, place) = kept(folder.path());
-            assert!(!finished && place > 0.0 && place < 60.0, "{what}: {place}");
+            assert!(
+                !finished && (place - played).abs() < 0.2,
+                "{what}: {place}, not {played}"
+            );
         }
     });
 }

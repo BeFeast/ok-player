@@ -2660,6 +2660,12 @@ extension JellyfinLibrary {
             return false
         } == true
         let finished = snapshot.endReason == .eof && !failedEnd
+        // Before the next film, which can be in the same batch. Not where the player was last seen: that can be the target of a seek that never arrived.
+        for case .filmCutShort(let place) in batch?.events ?? [] {
+            guard let last = lastSample, place.isFinite, place >= 0 else { continue }
+            lastSample = ViewingSample(stream: last.stream, position: min(place, last.duration),
+                                       duration: last.duration, playing: last.playing)
+        }
         if let previous = lastSample, previous.stream != stream {
             if verifiedFile?.token == previous.stream { verifiedFile = nil }
             if armed == previous.stream { armed = nil }
@@ -2682,12 +2688,6 @@ extension JellyfinLibrary {
             lastSent = ProcessInfo.processInfo.systemUptime
             sendRounds(rounds, of: last)
         }
-        // Not where the player was last seen: that can be the target of a seek that never arrived.
-        for case .filmCutShort(let place) in batch?.events ?? [] {
-            guard let last = lastSample, place.isFinite, place >= 0 else { continue }
-            lastSample = ViewingSample(stream: last.stream, position: min(place, last.duration),
-                                       duration: last.duration, playing: last.playing)
-        }
         let ended = snapshot.status == .ended || snapshot.status == .idle
         if ended && failedEnd {
             if verifiedFile?.token == stream { verifiedFile = nil }
@@ -2698,8 +2698,10 @@ extension JellyfinLibrary {
             }
             return
         }
+        // Nothing is said while a seek is under way: the server can hang, and then refuse it.
+        if snapshot.seeking && !ended { return }
         let playing = snapshot.status == .playing && !snapshot.buffering
-        guard let position = snapshot.timePos ?? lastSample?.position,
+        guard let position = (snapshot.seeking ? nil : snapshot.timePos) ?? lastSample?.position,
               let duration = snapshot.duration ?? lastSample?.duration, duration > 0,
               position.isFinite, duration.isFinite, position >= 0 else { return }
         let sample = ViewingSample(stream: stream, position: position, duration: duration, playing: playing)
@@ -2731,7 +2733,7 @@ extension JellyfinLibrary {
                        to snapshot: SessionSnapshot) -> (sample: ViewingSample, moved: Bool, rounds: Int)? {
         guard followedStream(of: snapshot) == film.sample.stream,
               snapshot.status == .playing || snapshot.status == .paused else { return nil }
-        guard let position = snapshot.timePos, let duration = snapshot.duration, duration > 0,
+        guard !snapshot.seeking, let position = snapshot.timePos, let duration = snapshot.duration, duration > 0,
               position.isFinite, duration.isFinite, position >= 0 else { return film }
         let playing = snapshot.status == .playing && !snapshot.buffering
         return (ViewingSample(stream: film.sample.stream, position: position, duration: duration, playing: playing), true,
@@ -2753,7 +2755,7 @@ extension JellyfinLibrary {
             openFilmSettles = false
             _ = filmEvent(["event": "begins", "stream": open])
         }
-        if guest, let position = snapshot.timePos, position.isFinite, position >= 0 {
+        if guest, !snapshot.seeking, let position = snapshot.timePos, position.isFinite, position >= 0 {
             _ = filmEvent(["event": "private", "stream": open, "position": position,
                            "playing": snapshot.status == .playing])
         } else if !guest, privateSession {
