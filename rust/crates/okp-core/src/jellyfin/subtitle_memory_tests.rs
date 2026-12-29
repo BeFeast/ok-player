@@ -669,13 +669,23 @@ fn a_language_has_one_name_whatever_the_film_or_the_server_calls_it() {
         ("cze", "cs"),
         ("mac", "mkd"),
     ] {
-        assert!(name_of(Some(one)).is_some());
-        assert_eq!(name_of(Some(one)), name_of(Some(other)), "{one}");
+        assert!(Language::name_of_tag(Some(one)).is_some());
+        assert_eq!(
+            Language::name_of_tag(Some(one)),
+            Language::name_of_tag(Some(other)),
+            "{one}"
+        );
     }
-    assert_ne!(name_of(Some("ru")), name_of(Some("uk")));
-    assert_eq!(name_of(Some("x-klingon")).as_deref(), Some("x"));
+    assert_ne!(
+        Language::name_of_tag(Some("ru")),
+        Language::name_of_tag(Some("uk"))
+    );
+    assert_eq!(
+        Language::name_of_tag(Some("x-klingon")).as_deref(),
+        Some("x")
+    );
     for nothing in ["und", "", " ", "zxx", "mul"] {
-        assert_eq!(name_of(Some(nothing)), None);
+        assert_eq!(Language::name_of_tag(Some(nothing)), None);
     }
 }
 

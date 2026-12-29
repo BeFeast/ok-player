@@ -676,6 +676,7 @@ impl RawReader {
                     .unwrap_or(false),
                 forced: marks.forced,
                 hearing_impaired: marks.hearing_impaired,
+                visual_impaired: flag("visual-impaired")?,
                 title,
                 lang,
                 codec: self.get_string(&format!("{prefix}/codec"))?,
