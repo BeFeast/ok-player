@@ -1068,8 +1068,9 @@ mod tests {
             "main.m3u8#fragment",
         ] {
             assert!(
-                routes.rewrite(&format!("#EXTM3U\n{path}\n")).is_err(),
-                false
+                routes
+                    .rewrite(&format!("#EXTM3U\n{path}\n"), false)
+                    .is_err()
             );
             assert!(
                 routes
