@@ -565,3 +565,18 @@ fn a_show_of_a_library_that_was_just_hidden_is_not_found() {
     phone.library.keep_open(&mut shows);
     assert!(shows.found.is_empty());
 }
+
+/// The server still has the place of long ago, because nobody told it of the end.
+#[test]
+fn what_was_seen_to_its_end_here_is_not_offered_to_go_on_with() {
+    let folder = tempfile::tempdir().unwrap();
+    let old = "2020-01-01T00:00:00Z";
+    let film = begun(row(1, FILM, "Low Tide", "Movie"), 1200, old);
+    let server = Server::start(films(), vec![film]);
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    assert_eq!(titles(&phone.browse("jellyfin.continue")), ["Low Tide"]);
+    let film = phone.plays(FILM);
+    phone.watches(&film["place"], 6000.0, true, true);
+    assert!(titles(&phone.browse("jellyfin.continue")).is_empty());
+    assert_eq!(phone.plays(FILM)["start"], 0.0);
+}
