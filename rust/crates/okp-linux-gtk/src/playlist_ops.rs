@@ -332,6 +332,7 @@ pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     state.current_url = None;
     state.server_subtitles.clear();
     state.replay_engine_path = None;
+    state.replay_library_stream = None;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
     state.current_video_dimensions = None;
@@ -483,7 +484,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     }
     choose(state);
 
-    if !load_saved_copy(state, &split, false) {
+    if !load_library_copy(state, &split, false) && !load_saved_copy(state, &split, false) {
         let private = state.borrow().private_session;
         open_url_with_intent(
             state,
@@ -493,6 +494,59 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
             private,
         );
     }
+    true
+}
+
+fn load_library_copy(
+    state: &Rc<RefCell<PlayerState>>,
+    split: &UrlStart,
+    keeps_queue: bool,
+) -> bool {
+    let (video, stream) = {
+        let mut state = state.borrow_mut();
+        if names_nothing(&state)
+            || state.opening_from_private
+            || state.url_resolver.is_private()
+            || !state.settings.replay_cache_enabled()
+            || PlaylistPage::parse(&split.url).is_some()
+        {
+            return false;
+        }
+        let Some(playback) = state
+            .replay_cache
+            .session_cache()
+            .replay_library
+            .open(&split.url)
+        else {
+            return false;
+        };
+        playback
+    };
+    let source = PlaylistItem::Url(split.url.clone());
+    let start = prepare_history_open_at(state, &source, split.start)
+        .or(Some(video.position_ms as f64 / 1000.0));
+    let title = video.metadata.title.unwrap_or_else(|| "YouTube".to_owned());
+    let options = [
+        ("ytdl", "no".to_owned()),
+        ("force-media-title", title.clone()),
+    ];
+    let result = load_new_source(&state.borrow(), |mpv| {
+        mpv.load_with_file_options(stream.url(), &options)
+    });
+    let Some(Ok(entry)) = result else {
+        return false;
+    };
+    let intent = okp_core::history::HistoryOpenIntent::Explicit;
+    if keeps_queue {
+        remember_opened_url_source(state, split.url.clone(), start, split.start, intent, false);
+    } else {
+        remember_opened_url(state, split.url.clone(), start, split.start, intent);
+    }
+    let mut state = state.borrow_mut();
+    state.current_engine_entry = entry;
+    state.resolved_engine_url = Some(stream.url().to_owned());
+    state.resolved_url_title = Some(title);
+    state.replay_library_stream = Some(stream);
     true
 }
 
@@ -2591,6 +2645,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     reset_storyboard_state(state);
     state.presented_generation = None;
     state.replay_engine_path = None;
+    state.replay_library_stream = None;
     state.replay_cache_pin = None;
     state.replay_cache.source_changed();
     state.url_history_load_confirmed = false;
@@ -3424,6 +3479,37 @@ pub(crate) fn handle_interrupted_eof(
 
 /// Invalidate a cached local target that the engine rejected and immediately retry its
 /// original URL. A stale EndFile event for an older path cannot trigger this route.
+pub(crate) fn fallback_library_copy_to_url(
+    state: &Rc<RefCell<PlayerState>>,
+    ended_path: Option<&str>,
+) -> bool {
+    let Some(url) = ({
+        let mut state = state.borrow_mut();
+        if state
+            .replay_library_stream
+            .as_ref()
+            .is_none_or(|stream| ended_path.is_some_and(|path| path != stream.url()))
+        {
+            return false;
+        }
+        state.replay_library_stream = None;
+        state.current_url.clone()
+    }) else {
+        return false;
+    };
+    if !crate::queue_resume::goes_on_without_copy(state, &url) {
+        let private = names_nothing(&state.borrow());
+        open_url_with_intent(
+            state,
+            split_start_time(&url),
+            okp_core::history::HistoryOpenIntent::Automatic,
+            !private,
+            private,
+        );
+    }
+    true
+}
+
 pub(crate) fn fallback_cached_replay_to_url(
     state: &Rc<RefCell<PlayerState>>,
     ended_path: Option<&str>,

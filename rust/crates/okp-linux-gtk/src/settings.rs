@@ -34,7 +34,7 @@ impl DerefMut for SettingsStore {
     }
 }
 
-fn settings_path() -> PathBuf {
+pub(crate) fn settings_path() -> PathBuf {
     if let Some(config_home) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         return PathBuf::from(config_home).join("ok-player/settings.json");
     }

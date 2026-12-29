@@ -244,6 +244,7 @@ struct State {
     notify_signal: Arc<Signal>,
     /// Local replay-cache file path currently loaded by libmpv on behalf of `machine.source`.
     replay_engine_path: Option<PathBuf>,
+    replay_library_stream: Option<okp_core::replay_library::PlaybackStream>,
     /// Active pin protecting `replay_engine_path` from eviction or Clear while playing.
     replay_cache_pin: Option<ReplayCachePin>,
     /// Active candidate identity and quarantine version for post-commit fallback/quarantine.
@@ -726,6 +727,10 @@ impl Session {
             Some(config.cache_dir.clone()),
             mpv_options,
         );
+        lock(&session.shared.state)
+            .replay_cache
+            .replay_library
+            .load_settings(&config.config_dir);
         let prewarm = !okp_core::queue_resume::may_have_pending_queue(&config.config_dir);
         {
             let mut state = lock(&session.shared.state);
@@ -1002,6 +1007,7 @@ impl Session {
                 ),
                 notify_signal,
                 replay_engine_path: None,
+                replay_library_stream: None,
                 replay_cache_pin: None,
                 replay_active_candidate: None,
                 cached_playback_state: None,
@@ -1277,6 +1283,28 @@ impl Session {
                     };
                     self.shared.signal.notify();
                     if cancelled {
+                        DispatchResult::Applied {}
+                    } else {
+                        DispatchResult::NoOp {}
+                    }
+                }
+                ReplayCacheAction::SaveSharedCopy {} | ReplayCacheAction::DeleteSharedCopy {} => {
+                    let mut state = lock(&self.shared.state);
+                    let source = state.machine.machine().snapshot().source.clone();
+                    if let Some(PlaylistItem::Url(url)) = source
+                        && !state.is_replay_policy_isolated(Some(&url))
+                    {
+                        let operation = match action {
+                            ReplayCacheAction::SaveSharedCopy {} => {
+                                crate::replay_library::Action::Save
+                            }
+                            _ => crate::replay_library::Action::Delete,
+                        };
+                        state
+                            .replay_cache
+                            .replay_library
+                            .manage_copy(&url, operation);
+                        self.shared.signal.notify();
                         DispatchResult::Applied {}
                     } else {
                         DispatchResult::NoOp {}
@@ -5218,7 +5246,9 @@ impl State {
                             self.replay_cache.replay_library.remember_metadata(
                                 self.source_generation,
                                 &resolved,
-                                completion.format_selector.as_deref(),
+                                self.url_resolver
+                                    .replay_format_for(&completion.original_url)
+                                    .as_deref(),
                             );
                         }
                         self.active_resolved_meta = Some(ActiveResolvedMeta {
@@ -8277,6 +8307,7 @@ impl State {
         let mut pinned_open_replay: Option<PinnedOpenReplayCandidate> = None;
         let mut partial_open: Option<PartialReplay> = None;
         let mut replay_format_selector: Option<String> = None;
+        let mut library_open = None;
         // A fresh public Open replaces the old queue only *after* forwarding.
         // Navigation, retries and playlist expansion still belong to that queue.
         let is_private = self.history.is_private()
@@ -8338,6 +8369,33 @@ impl State {
                         || url_resolver.has_session_po_token()
                         || url_po_isolated;
 
+                    if !load_options.bypass_replay_cache
+                        && !paused
+                        && playlist.is_none()
+                        && !open_isolated
+                        && audio_track.is_none()
+                        && subtitle_track.is_none()
+                        && let Some((video, stream)) = replay_cache.replay_library.open(location)
+                        && let Ok(entry) = engine.forward(
+                            &Command::Open {
+                                source: MediaSource {
+                                    kind: SourceKind::Url,
+                                    location: stream.url().to_owned(),
+                                    path_bytes: None,
+                                },
+                                resume_from: resume_from
+                                    .or(Some(video.position_ms as f64 / 1000.0)),
+                                audio_track: None,
+                                subtitle_track: None,
+                            },
+                            request_id,
+                        )
+                    {
+                        url_resolver.cancel();
+                        load = entry;
+                        library_open = Some((video, stream));
+                        return Ok(());
+                    }
                     // Any open of a page saved before pins the saved copy and verifies its
                     // integrity asynchronously off-lock before loading it.
                     if !load_options.bypass_replay_cache
@@ -8789,6 +8847,7 @@ impl State {
             }
             self.replay_cache_pin = None;
             self.replay_engine_path = None;
+            self.replay_library_stream = None;
             self.partial_replay = None;
             self.partial_seek_target = None;
             self.partial_continuation = None;
@@ -8855,10 +8914,19 @@ impl State {
                 } else if let Some(video_id) = video_id
                     && pinned_open_replay.is_none()
                     && partial_open.is_none()
+                    && library_open.is_none()
                     && !self.url_resolver.account_open(&source.location)
                 {
                     self.url_resolver.lookup_title(video_id);
                 }
+            }
+            if engine_result.is_ok()
+                && let Some((video, stream)) = library_open.take()
+            {
+                self.resolved_engine_url = Some(stream.url().to_owned());
+                self.resolved_title = video.metadata.title;
+                self.resolved_resume_from = Some(video.position_ms as f64 / 1000.0);
+                self.replay_library_stream = Some(stream);
             }
             if engine_result.is_ok()
                 && let Some(partial) = partial_open.take()
@@ -9014,15 +9082,16 @@ impl State {
                         result_rx: rx,
                         handle,
                     });
-                } else if let Command::Open {
-                    source:
-                        MediaSource {
-                            kind: SourceKind::Url,
-                            location,
-                            path_bytes: None,
-                        },
-                    ..
-                } = &*command
+                } else if self.replay_library_stream.is_none()
+                    && let Command::Open {
+                        source:
+                            MediaSource {
+                                kind: SourceKind::Url,
+                                location,
+                                path_bytes: None,
+                            },
+                        ..
+                    } = &*command
                 {
                     if !load_options.disarm_replay_cache
                         && !self.is_open_policy_isolated(is_private, Some(location))
@@ -9920,6 +9989,14 @@ impl State {
                     if self.pending_partial_exit.is_none() {
                         self.pending_partial_exit = Some(exit);
                     }
+                    return false;
+                }
+                if error.is_some()
+                    && self.replay_library_stream.take().is_some()
+                    && let Some(PlaylistItem::Url(url)) =
+                        self.machine.machine().snapshot().source.clone()
+                {
+                    self.pending_stream_retry = Some(url);
                     return false;
                 }
                 let interrupted_cached = reason == EndFileReason::Eof

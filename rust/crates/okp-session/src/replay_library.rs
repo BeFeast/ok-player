@@ -38,6 +38,7 @@ struct Watching {
     eligible: bool,
     position: Option<u64>,
     last_sync: Option<Instant>,
+    synced_position: Option<u64>,
     playing: bool,
     metadata: Metadata,
     height: Option<u64>,
@@ -52,7 +53,8 @@ pub enum Action {
 
 enum Reply {
     Collection(Vec<Video>),
-    Video(Video),
+    Video(Video, u64, Option<u64>),
+    Saved(Video),
     Deleted(VideoId),
     Unavailable,
     Unchanged,
@@ -78,6 +80,36 @@ impl ReplayLibrary {
             this.configure(address, token);
         }
         this
+    }
+
+    pub fn load_settings(&mut self, config_dir: &std::path::Path) {
+        #[derive(serde::Deserialize)]
+        struct Connection {
+            address: String,
+            device_token: String,
+        }
+        let path = config_dir.join("replay-library.json");
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return;
+        };
+        if !metadata.is_file() || metadata.len() > 16 * 1024 {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return;
+            }
+        }
+        if let Ok(connection) =
+            serde_json::from_reader::<_, Connection>(std::io::Read::take(file, 16 * 1024))
+        {
+            self.configure(connection.address, connection.device_token);
+        }
     }
 
     pub fn configure(&mut self, address: String, token: String) {
@@ -147,6 +179,13 @@ impl ReplayLibrary {
         self.videos.iter().find(|video| video.id == id)
     }
 
+    pub fn open(&self, url: &str) -> Option<(Video, okp_core::replay_library::PlaybackStream)> {
+        let video = self.video(url)?;
+        let stream =
+            okp_core::replay_library::PlaybackStream::open(self.client.as_ref()?, video).ok()?;
+        Some((video.clone(), stream))
+    }
+
     pub fn manage_copy(&mut self, url: &str, action: Action) {
         if let Some(video) = self.video(url).filter(|video| video.state.playable()) {
             self.action = Some((video.id.clone(), action));
@@ -176,7 +215,18 @@ impl ReplayLibrary {
             self.worker = None;
             match reply {
                 Reply::Collection(videos) => self.videos = videos,
-                Reply::Video(video) => {
+                Reply::Video(video, generation, synced) => {
+                    let active = self
+                        .active
+                        .as_mut()
+                        .filter(|active| active.id == video.id && active.generation == generation);
+                    if let Some(active) = active {
+                        active.synced_position = synced.or(active.synced_position);
+                    }
+                    self.videos.retain(|other| other.id != video.id);
+                    self.videos.insert(0, video);
+                }
+                Reply::Saved(video) => {
                     self.videos.retain(|other| other.id != video.id);
                     self.videos.insert(0, video);
                 }
@@ -221,6 +271,7 @@ impl ReplayLibrary {
                 eligible: false,
                 position: None,
                 last_sync: None,
+                synced_position: None,
                 playing: false,
                 metadata: Metadata::default(),
                 height: None,
@@ -253,14 +304,20 @@ impl ReplayLibrary {
 
         if let Some((id, action)) = self.action.take() {
             self.spawn(move || match action {
-                Action::Save => handle(client.save(&id).map(Reply::Video)),
+                Action::Save => handle(client.save(&id).map(Reply::Saved)),
                 Action::Delete => handle(client.delete(&id).map(|()| Reply::Deleted(id))),
             });
         } else if let Some(active) = self.pending.take() {
             let cache = cache.cloned();
             self.spawn(move || synchronize(&client, &active, cache.as_ref()));
         } else if let Some(active) = self.active.as_mut().filter(|a| {
-            a.eligible
+            let unresolved = self
+                .videos
+                .iter()
+                .find(|video| video.id == a.id)
+                .is_none_or(|video| !video.state.playable());
+            (unresolved || a.position != a.synced_position)
+                && a.eligible
                 && a.last_sync
                     .is_none_or(|last| now.duration_since(last) >= RETRY_INTERVAL)
         }) {
@@ -302,7 +359,10 @@ fn synchronize(client: &Client, active: &Watching, cache: Option<&ReplayCache>) 
             Some(existing) => existing,
             None => client.request_copy(&active.id, active.height, &active.metadata)?,
         };
-        if let Some(position) = active.position {
+        let synced = active
+            .position
+            .filter(|position| Some(*position) != active.synced_position);
+        if let Some(position) = synced {
             client.progress(&active.id, position)?;
             video.position_ms = position;
         }
@@ -313,7 +373,7 @@ fn synchronize(client: &Client, active: &Watching, cache: Option<&ReplayCache>) 
         {
             video = uploaded;
         }
-        Ok(Reply::Video(video))
+        Ok(Reply::Video(video, active.generation, synced))
     })())
 }
 

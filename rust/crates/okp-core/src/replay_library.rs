@@ -483,3 +483,6 @@ impl<R: Read> Read for CancelReader<'_, R> {
 
 #[cfg(test)]
 mod tests;
+
+mod stream;
+pub use stream::PlaybackStream;

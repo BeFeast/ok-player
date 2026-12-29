@@ -51,13 +51,19 @@ use crate::replay_share::{
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReplayCacheAction {
     /// Turn replay caching on or off and persist the preference.
-    SetEnabled { enabled: bool },
+    SetEnabled {
+        enabled: bool,
+    },
     /// Set the replay cache byte budget, persist it, and evict excess unpinned entries.
-    SetLimit { max_bytes: u64 },
+    SetLimit {
+        max_bytes: u64,
+    },
     /// Cancel an active background replay download, if one is running.
     CancelDownload {},
     /// Remove all unpinned owned replay files and abandoned partials.
     Clear {},
+    SaveSharedCopy {},
+    DeleteSharedCopy {},
 }
 
 /// High-level replay-cache state projected to Settings → Integration.
@@ -126,6 +132,8 @@ pub struct ReplayCacheView {
     pub active_source_state: ReplayCacheSourceState,
     pub active_source_label: String,
     pub last_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_copy_state: Option<okp_core::replay_library::State>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1538,6 +1546,12 @@ impl SessionReplayCache {
             active_source_state,
             active_source_label: active_source_state.label().to_owned(),
             last_notice: self.last_notice.clone(),
+            shared_copy_state: match current_source {
+                Some(PlaylistItem::Url(url)) if !self.private_session && self.enabled => {
+                    self.replay_library.video(url).map(|video| video.state)
+                }
+                _ => None,
+            },
         }
     }
 

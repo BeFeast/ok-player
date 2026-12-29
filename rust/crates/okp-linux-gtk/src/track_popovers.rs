@@ -459,6 +459,11 @@ fn render_player_command_rows(
     focus_rows.borrow_mut().clear();
 
     if query.trim().is_empty() {
+        if menu_page.get().is_none() {
+            crate::replay_cache::append_library_actions(
+                rows_host, focus_rows, popover, parent, &state,
+            );
+        }
         if let Some(page) = menu_page.get() {
             let back = player_command_back_button(page);
             let back_page = Rc::clone(menu_page);
@@ -2520,6 +2525,11 @@ pub(crate) fn drain_mpv_events(
                     path.as_deref(),
                     &diagnostic_messages,
                 );
+                if failed
+                    && crate::playlist_ops::fallback_library_copy_to_url(state, path.as_deref())
+                {
+                    continue;
+                }
                 if failed && fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
                 } else if !failed
@@ -2558,6 +2568,9 @@ pub(crate) fn drain_mpv_events(
                 // too, with URL Retry disabled. The
                 // staleness guard (drop an error whose source was superseded) lives in
                 // `apply_endfile_error` so it is unit-testable without an engine.
+                if crate::playlist_ops::fallback_library_copy_to_url(state, path.as_deref()) {
+                    continue;
+                }
                 if fallback_cached_replay_to_url(state, path.as_deref()) {
                     status_toast.show("Cached replay was unavailable — streaming instead");
                 } else if !fallback_guest_or_kept_stream(state, path.as_deref())

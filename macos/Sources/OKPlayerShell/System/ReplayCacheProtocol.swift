@@ -8,6 +8,8 @@ enum ReplayCacheAction: Codable, Equatable {
     case setLimit(maxBytes: UInt64)
     case cancelDownload
     case clear
+    case saveSharedCopy
+    case deleteSharedCopy
 }
 
 enum ReplayCacheStatusKind: String, Codable, CaseIterable, Equatable {
@@ -63,6 +65,7 @@ struct ReplayCacheView: Codable, Equatable {
     var activeSourceState: ReplayCacheSourceState
     var activeSourceLabel: String
     var lastNotice: String?
+    var sharedCopyState: String?
 
     static let empty = ReplayCacheView(
         enabled: true,
