@@ -66,6 +66,8 @@ final class JellyfinSubtitleMemory {
         /// The track that is on, or Off, is the viewer's: the session carried it on from the row
         /// of the queue before.
         var carried = false
+        /// The rows of one queue have the same one: the language goes along them.
+        var run: UInt64 = 0
         /// The delay asked for, which the snapshot shows a moment later.
         var delay = 0.0
         var film: Film
@@ -85,6 +87,7 @@ final class JellyfinSubtitleMemory {
 
     private var location: String?
     private var opening: UInt64 = 0
+    private var run: UInt64 = 0
     /// The history was cleared while this film was open.
     private var cleared = false
     /// What to begin with is known: the choice on the film's page, the remembered one or the
@@ -172,7 +175,9 @@ final class JellyfinSubtitleMemory {
         opening = now.opening
         let before = following
         following = nil
-        habit = before?.location == source ? before?.habit : nil
+        // A step along the queue takes over the language, or Off, as the offer of an episode does.
+        if before?.location == source { habit = before?.habit } else if run != now.run { habit = nil }
+        run = now.run
         location = source
         cleared = false
         ready = false
@@ -448,7 +453,7 @@ extension PlayerApp {
         guard let client, let source = client.store.snapshot.source, source.isJellyfinStream,
               case .tracks(let tracks)? = client.query(.tracks),
               case .subtitleSettings(let settings)? = client.query(.subtitleSettings),
-              case .sceneSelection(let path, let track, let opening, let carried)? = client.query(.sceneSelection) else { return nil }
+              case .sceneSelection(let path, let track, let opening, let carried, let run)? = client.query(.sceneSelection) else { return nil }
         let selected = tracks.subtitles.first(where: \.selected)?.id
         let status = client.store.snapshot.status
         let listing = status != .playing && status != .paused ? nil
@@ -458,7 +463,7 @@ extension PlayerApp {
             snapshot: client.store.snapshot, opening: opening, selected: selected, selectedFile: track == selected ? path : nil,
             sidecars: jellyfinSubtitleFiles.sidecars(at: source.location), listing: listing,
             loads: settings.autoLoadExternal && !client.store.privateSession,
-            failed: jellyfinSubtitlePreloader.failed, carried: carried, delay: tracks.subtitleDelay.value,
+            failed: jellyfinSubtitlePreloader.failed, carried: carried, run: run, delay: tracks.subtitleDelay.value,
             film: client.store.privateSession ? .nobody : jellyfinLibrary.subtitleFilm(listing),
             preferred: settings.defaultLanguage
         )

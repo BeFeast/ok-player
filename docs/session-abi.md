@@ -532,6 +532,9 @@ it again after `subtitles_changed`. Send advanced actions through
   external SRT/LRC track. The last two fields are null without a supported
   absolute UTF-8 path. `subtitle_carried` is true when the session gave this
   source a subtitle, or Off, picked by hand in an earlier entry of the queue.
+  `subtitle_run` is a number that stays the same while the subtitle language, or
+  Off, may go on from one opening to the next: along the rows of one queue, and
+  never into or out of a private session.
   This query never reads subtitle contents. Check the
   generation and track again before applying an asynchronous result.
 - `subtitle_now {}` asks the engine itself for the primary subtitle and the

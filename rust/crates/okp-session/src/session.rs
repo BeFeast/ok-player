@@ -194,6 +194,8 @@ struct State {
     hand_picked: HandPickedTracks,
     /// The generation of the source that was given a subtitle, or Off, of those.
     subtitle_carried: Option<u64>,
+    /// See `QueryResult::SceneSelection`.
+    subtitle_run: u64,
     /// Selected external track, latest search hits and one-step sync undo.
     cue_sync: Option<subtitles::CueSync>,
     text_direction: TextDirection,
@@ -953,6 +955,7 @@ impl Session {
                 tracks: initial_tracks,
                 hand_picked: HandPickedTracks::default(),
                 subtitle_carried: None,
+                subtitle_run: 0,
                 cue_sync: None,
                 text_direction: TextDirection::new(Arc::new(move || direction_signal.notify())),
                 dialogue: dialogue::Dialogue::default(),
@@ -1910,6 +1913,7 @@ impl Session {
                     path,
                     source_generation: state.source_generation,
                     subtitle_carried: state.subtitle_carried == Some(state.source_generation),
+                    subtitle_run: state.subtitle_run,
                 }
             }),
             Query::SubtitleNow {} => QueryResult::SubtitleNow {
@@ -8707,6 +8711,7 @@ impl State {
             engine.started_again();
             if matches!(*command, Command::Close {}) {
                 self.hand_picked.closed();
+                self.subtitle_run += 1;
             } else {
                 // Everything but a new choice of the viewer's belongs to the queue in front: the
                 // first video of a page, and what the player opens by itself.
@@ -8722,6 +8727,10 @@ impl State {
                     Opens::NewQueue
                 };
                 self.hand_picked.opening(opens, is_private);
+                // The queue of a private session is private to its end, so it ends with a new one.
+                if opens == Opens::NewQueue || is_private {
+                    self.subtitle_run += 1;
+                }
             }
             self.video_click.cancel();
             self.click_undo = None;

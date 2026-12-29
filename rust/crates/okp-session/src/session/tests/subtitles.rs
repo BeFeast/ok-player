@@ -1160,6 +1160,7 @@ fn scene_selection_follows_the_primary_external_subtitle_and_generation() {
         track_id: Some(9),
         source_generation,
         subtitle_carried: false,
+        ..
     } = query()
     else {
         panic!("missing external track");
@@ -1178,6 +1179,7 @@ fn scene_selection_follows_the_primary_external_subtitle_and_generation() {
             track_id: None,
             source_generation: generation,
             subtitle_carried: false,
+            ..
         } if generation != source_generation
     ));
 }
@@ -1254,6 +1256,77 @@ fn subtitles_turned_off_stay_off_in_a_row_that_has_none_yet() {
         plays(&films[0]);
         assert!(!is_carried(), "private: {private}");
     }
+}
+
+/// #1765: a shell gives a film the language of the one before only within one run.
+#[test]
+fn a_subtitle_run_is_the_rows_of_one_queue_outside_a_private_session() {
+    let dir = unique_temp_dir("okp-subtitle-run");
+    let (session, fake) = session_with_profile(dir.path());
+    // Each in a folder of its own, which would come into the queue by itself.
+    let films = ["first", "second", "third"].map(|it| {
+        let film = dir.path().join(it).join("film.mkv");
+        fs::create_dir(film.parent().unwrap()).unwrap();
+        fs::write(&film, "film").unwrap();
+        film.to_str().unwrap().to_owned()
+    });
+    let plays = |film: &str| {
+        assert!(wait_for(|| {
+            let source = session.snapshot().source;
+            source.is_some_and(|source| source.location == film)
+        }));
+        fake.publish(
+            |observation| observation.playback.duration = Some(60.0),
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        match session.query(&Query::SceneSelection {}) {
+            QueryResult::SceneSelection { subtitle_run, .. } => subtitle_run,
+            other => panic!("{other:?}"),
+        }
+    };
+    let steps = |action| {
+        let _ = session.dispatch(&Command::Playlist { action });
+    };
+    let be_private = |enabled| {
+        session.dispatch(&Command::History {
+            action: HistoryAction::SetPrivate { enabled },
+        });
+    };
+    session.dispatch(&open(&films[0]));
+    let first = plays(&films[0]);
+    steps(PlaylistAction::Queue {
+        sources: films[1..]
+            .iter()
+            .map(|film| MediaSource::local(Path::new(film)))
+            .collect(),
+        mode: QueueMode::Append,
+    });
+    steps(PlaylistAction::Next {});
+    assert_eq!(plays(&films[1]), first, "Next");
+    steps(PlaylistAction::Previous {});
+    assert_eq!(plays(&films[0]), first, "Previous");
+    steps(PlaylistAction::Jump { index: 1 });
+    assert_eq!(plays(&films[1]), first, "a click on a row");
+    fake.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+    assert_eq!(plays(&films[2]), first, "the end of a row");
+
+    be_private(true);
+    steps(PlaylistAction::Previous {});
+    let private = plays(&films[1]);
+    assert_ne!(private, first, "into a private session");
+    be_private(false);
+    steps(PlaylistAction::Previous {});
+    let after = plays(&films[0]);
+    assert!(after != private && after != first, "out of it");
+
+    session.dispatch(&open(&films[2]));
+    let public = plays(&films[2]);
+    assert_ne!(public, after, "a queue after the private one");
+    session.dispatch(&open(&films[0]));
+    assert_ne!(plays(&films[0]), public, "a new queue");
 }
 
 #[test]

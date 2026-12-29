@@ -32,7 +32,7 @@ final class JellyfinSubtitlePreloader {
             stop()
             return
         }
-        guard case .sceneSelection(_, _, let generation, _)? = client.query(.sceneSelection) else { return }
+        guard case .sceneSelection(_, _, let generation, _, _)? = client.query(.sceneSelection) else { return }
         guard case .subtitleSettings(let settings)? = client.query(.subtitleSettings),
               settings.autoLoadExternal else {
             stop()
