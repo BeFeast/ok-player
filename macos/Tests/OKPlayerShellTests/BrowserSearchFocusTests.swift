@@ -155,4 +155,57 @@ final class BrowserSearchFocusTests: XCTestCase {
         XCTAssertFalse(chrome.searching)
         XCTAssertEqual(chrome.searchText, "")
     }
+
+    /// The search popover has results of its own (#1741).
+    @MainActor
+    func testTheOpenSearchIsSentAgainWhenOtherFoldersAreHidden() throws {
+        _ = NSApplication.shared
+        let chrome = BrowserChrome()
+        let link = HistorySessionLink(query: { _ in nil }, dispatch: { _ in .noOp })
+        let history = HistoryPageModel(session: link, open: { _, _ in }, reveal: { _ in })
+        let catalog = LocalCatalog(send: { _, reply in reply(LocalCatalogReply(folders: [], items: [])) })
+        var lookups: [String] = []
+        var hiddenSet = 0
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "resume", "recent": reply(JellyfinReply(items: []))
+            case "lookup":
+                lookups.append(request["query"] as? String ?? "")
+                reply(JellyfinReply(items: []))
+            case "folders":
+                reply(JellyfinReply(folders: hiddenSet == 0 ? "loading" : "ready", hiddenSet: hiddenSet))
+            default: reply(JellyfinReply())
+            }
+        }
+        library.asksForFolders = true
+        library.connect(password: "fixture")
+        chrome.presentSearch {
+            AnyView(LibrarySearch(chrome: chrome, library: library, catalog: catalog, history: history,
+                                  posters: HistoryPosters(canDecode: false), select: { _ in }, local: { _ in }))
+        }
+        chrome.searchText = "River"
+        let host = NSHostingView(rootView: try XCTUnwrap(chrome.searchView))
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 406, height: 310)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        func run(until done: () -> Bool, for seconds: TimeInterval = 30) {
+            let deadline = Date().addingTimeInterval(seconds)
+            while !done() && Date() < deadline {
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+        run(until: { !lookups.isEmpty })
+        XCTAssertEqual(lookups, ["River"])
+        hiddenSet = 1
+        run(until: { lookups.count > 1 })
+        run(until: { false }, for: 1)
+        XCTAssertEqual(lookups, ["River", "River"])
+        chrome.dismissSearch()
+    }
 }

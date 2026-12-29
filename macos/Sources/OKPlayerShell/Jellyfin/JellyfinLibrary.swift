@@ -764,8 +764,9 @@ final class JellyfinLibrary {
     @ObservationIgnored var asksForFolders = false
     @ObservationIgnored private var folderTurn = 0
     @ObservationIgnored private var askingFolders = false
-    /// The set of hidden folders that is applied to what is shown, and the one Recently Added was filled up for.
-    @ObservationIgnored private var hiddenSet = 0
+    /// The set of hidden folders that is applied to what is shown. An open search follows it.
+    private(set) var hiddenSet = 0
+    /// The one Recently Added was filled up for.
     @ObservationIgnored private var filledSet = 0
     private(set) var comparisonProblem: String?
     private(set) var comparisonProgress: Double?
@@ -2823,11 +2824,10 @@ extension JellyfinLibrary {
     }
 
     func queueNext(_ item: JellyfinTitle) {
-        // A later page may group a second file under an already open
-        // selection. Keep the original file's ID and its edition pin.
-        let selectedCopy = selection == item && copies(for: item).contains { $0.id == item.id }
+        // The page of a title queues it, whatever the shelves list by now: a folder can hide it, or
+        // a later page group a second file under it. The original file keeps its ID and edition pin.
         guard user != nil, !applyingVisibility, !previewing,
-              selectedCopy || containsResult(item) || offered.contains(item) || viewingHistory.contains(item) ||
+              selection == item || containsResult(item) || offered.contains(item) || viewingHistory.contains(item) ||
               containsLookup(item) || containsVideo(item) else { return }
         var request: [String: Any] = ["action": "enqueue", "id": item.id]
         if selection == item, let chosen, let pin = chosen.revision {

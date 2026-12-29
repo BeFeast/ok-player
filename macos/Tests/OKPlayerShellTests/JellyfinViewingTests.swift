@@ -94,6 +94,7 @@ final class JellyfinViewingTests: XCTestCase {
                 let known = reply(titles, #","folders":"\#(progress)","hiddenSet":\#(set)"# + (gaps ? #","refill":true"# : ""))
                 if holdsFolders { held = { done(known) } } else { done(known) }
             case "backdrop": done(JellyfinReply())
+            case "enqueue": done(JellyfinReply(queued: []))
             default: XCTFail("Unexpected request: \(action)")
             }
         }
@@ -213,6 +214,21 @@ final class JellyfinViewingTests: XCTestCase {
         core.know(["hidden"])
         wait(until: "it is signed out") { library.user == nil }
         XCTAssertEqual(library.problem, "Sign in again.")
+    }
+
+    func testAPageThatIsOpenStillQueuesItsTitleWhenAFolderHidesIt() throws {
+        let core = FolderCore()
+        let library = library(core)
+        let title = try XCTUnwrap(library.recent.last)
+        library.selection = title
+        core.know(["hidden"])
+        wait(until: "it is hidden") { !library.recent.contains(title) }
+        XCTAssertEqual(library.selection, title)
+        library.queueNext(title)
+        XCTAssertEqual(core.count("enqueue"), 1)
+        library.selection = nil
+        library.queueNext(title)
+        XCTAssertEqual(core.count("enqueue"), 1, "not from a menu of a card that is gone")
     }
 
     /// A folder can hide the title while its page is open.

@@ -262,6 +262,22 @@ impl World {
         } else if path.contains(FOLDERS) {
             let number = |name| query(name).unwrap().parse().unwrap();
             return self.folder_list(number("startIndex"), number("limit"));
+        } else if let Some((_, item)) = path
+            .strip_suffix("/Ancestors")
+            .and_then(|path| path.rsplit_once('/'))
+        {
+            // The library is told in the place of its directory.
+            let folders = self.folders.lock().unwrap();
+            let all = films();
+            let row = |id: &Value| folders.iter().chain(&all).find(|row| row["Id"] == *id);
+            let mut chain = Vec::new();
+            let mut at = row(&json!(item)).map(|row| &row["ParentId"]);
+            while let Some(folder) = at.filter(|id| **id != hex(FILMS_DISK)).and_then(row) {
+                chain.push(folder.clone());
+                at = Some(&folder["ParentId"]);
+            }
+            chain.push(library(LIBRARY, "Films", "movies"));
+            return (200, Value::Array(chain).to_string().into_bytes(), "");
         } else if path.ends_with("/PlaybackInfo") {
             let source = json!({"MediaSources":[{"Id":"cut","Protocol":"File",
                 "SupportsDirectPlay":true,"Container":"mkv","RunTimeTicks":72_000_000_000u64,
@@ -893,6 +909,37 @@ fn a_folder_that_is_no_longer_hidden_gives_its_videos_back() {
     assert_eq!(ids(&movies["items"]), everything);
     assert_eq!(fake.world.log.lock().unwrap().len(), 1, "only the folders");
     assert!(plays(&mut client, HIDDEN_FILM));
+}
+
+/// A search learns once what is above a folder. That is over when other folders hide.
+#[test]
+fn a_search_in_an_open_folder_follows_the_marks_of_the_folders_in_it() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.unmark_all();
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let library = json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0});
+    request(&mut client, library);
+    let find = |client: &mut Jellyfin| {
+        let found = request(
+            client,
+            json!({"action":"find","root":hex(LIBRARY),"parent":hex(LIBRARY),"query":"Film"}),
+        );
+        assert!(found["error"].is_null(), "{found}");
+        ids(&found["items"])
+    };
+    // Browsing hides the folder X, and so does a search.
+    let everything = [OPEN_FILM, HIDDEN_FILM];
+    assert_eq!(find(&mut client), everything);
+    let asked = fake.asked("/Ancestors");
+    assert_eq!(find(&mut client), everything);
+    assert_eq!(fake.asked("/Ancestors"), asked, "it is known");
+    for (hidden, expected) in [(true, &everything[..1]), (false, &everything)] {
+        fake.mark(BEACH, hidden);
+        time_passes(&client);
+        settled(&mut client);
+        assert_eq!(find(&mut client), expected);
+    }
 }
 
 #[test]

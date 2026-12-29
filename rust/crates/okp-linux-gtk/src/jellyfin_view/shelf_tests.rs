@@ -283,7 +283,17 @@ fn first_row(query: &str) -> usize {
 
 fn reply(host: &Host, route: &str, query: &str) -> Value {
     if route.ends_with("/Ancestors") {
-        return json!([{"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"}]);
+        // Its folder has no mark before the list of all folders tells of that.
+        let folders = host.all_folders.lock().unwrap();
+        let items = host.items.lock().unwrap();
+        let mut item = items
+            .iter()
+            .filter(|_| !host.slow_folders.load(Ordering::SeqCst));
+        let item = item.find(|item| route.contains(item["Id"].as_str().unwrap()));
+        let above = |row: &&Value| item.is_some_and(|item| row["Id"] == item["ParentId"]);
+        let mut chain: Vec<_> = folders.iter().filter(above).cloned().collect();
+        chain.push(json!({"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"}));
+        return Value::Array(chain);
     }
     let more = host.more_views.lock().unwrap();
     if route.ends_with("/UserViews") && !more.is_empty() {
@@ -377,6 +387,9 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
                 item
             })
             .collect()
+    } else if query.contains("searchTerm=Harbour") {
+        let named = |item: &Value| item["Name"].as_str().unwrap().contains("Harbour");
+        items.into_iter().filter(named).collect()
     } else if route.ends_with("/Items") && query.contains("DateCreated") {
         let listed = |item: &Value| item["Unlisted"] != true;
         items.into_iter().filter(listed).collect()
@@ -1996,6 +2009,80 @@ fn a_film_of_a_hidden_folder_leaves_home_also_after_the_history_was_cleared() {
         assert!(home().contains(&OTHER.to_owned()), "nobody knows yet");
         server.host.slow_folders.store(false, Ordering::SeqCst);
         player.until("the hidden one is gone", || home() == [FILM]);
+    });
+}
+
+/// A search on the overview is open when the folders are known.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_of_a_hidden_folder_leaves_the_open_search_too() {
+    on_gtk_thread(|| {
+        let mut hidden = reported(film(OTHER, "Harbour at Night"), 50.0);
+        hidden["ParentId"] = format!("{:032x}", 0x72).into();
+        let server = Server::start(vec![reported(film(FILM, "Old Harbour"), 60.0), hidden]);
+        *server.host.all_folders.lock().unwrap() = vec![json!({"Id":format!("{:032x}", 0x72),
+            "Name":"Beach","Type":"Folder","IsFolder":true,"Tags":["Adult"]})];
+        server.host.slow_folders.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let found = || {
+            let model = player.library.model.borrow();
+            let found = model.found.as_ref().filter(|found| !found.searching);
+            let mut ids: Vec<_> =
+                found.map_or_else(Vec::new, |found| found.ids().into_iter().collect());
+            ids.sort();
+            ids
+        };
+        player.library.toolbar.filter.set_text("Harbour");
+        let both = [FILM.to_owned(), OTHER.to_owned()];
+        player.until("both are found", || found() == both);
+        server.host.slow_folders.store(false, Ordering::SeqCst);
+        player.until("the hidden one is gone", || {
+            assert!(!found().is_empty(), "what was found stays until then");
+            found() == [FILM]
+        });
+        let lines = server.host.lines.lock().unwrap();
+        let searches = lines.iter().filter(|line| line.contains("searchTerm="));
+        assert_eq!(searches.count(), 2);
+    });
+}
+
+/// The client gives no cover of what a folder hides. The film can be back later.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_is_back_from_a_hidden_folder_asks_for_its_cover_again() {
+    on_gtk_thread(|| {
+        let mut other = reported(film(OTHER, "Harbour"), 50.0);
+        other["ImageTags"] = json!({"Primary":"cover"});
+        let server = Server::start(vec![reported(film(FILM, "A Night at Sea"), 60.0), other]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let asked = || {
+            let lines = server.host.lines.lock().unwrap();
+            let covers = lines.iter().filter(|line| line.contains("/Images/"));
+            covers.filter(|line| line.contains(OTHER)).count()
+        };
+        // This server has no picture to give.
+        player.until("the cover is asked for", || asked() > 0);
+        player.settle();
+        let before = asked();
+        let with = player.library.model.borrow().shelves.continuing.clone();
+        let without: Vec<_> = with
+            .iter()
+            .filter(|row| row["id"] != OTHER)
+            .cloned()
+            .collect();
+        let show = |rows: &[Value]| {
+            let turn = player.library.shelf_turn.get();
+            let reply = json!({"home":{"continuing":rows,"recent":[]}});
+            player.library.take_shelf(turn, &reply);
+            player.settle();
+        };
+        show(&with);
+        assert_eq!(asked(), before, "it is still listed");
+        show(&without);
+        show(&with);
+        assert!(asked() > before);
     });
 }
 
