@@ -708,7 +708,8 @@ struct Broken {
     location: String,
     /// Where in the file.
     offset: u64,
-    /// When it was asked for, and when it failed: a server can hang for seconds in between.
+    /// When it was asked for, and when it failed: a server can hang for seconds in between. libmpv
+    /// asks for it again by itself, and as long as nothing comes that is all one read.
     began: Instant,
     failed: Instant,
     /// The first and the last read that went well after it.
@@ -738,6 +739,10 @@ fn remember(location: &str, began: Instant, offset: u64, count: Option<usize>) {
     let now = Instant::now();
     let mut broken = broken();
     let Some(count) = count else {
+        let before = broken.iter().find(|it| it.location == location);
+        let began = before
+            .filter(|it| it.first_well.is_none())
+            .map_or(began, |it| it.began);
         broken.retain(|it| it.location != location);
         if broken.len() == MAX_BROKEN {
             broken.pop_front();

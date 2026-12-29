@@ -127,12 +127,22 @@ pub(crate) struct Snapshot {
     run: Option<(Instant, Instant, u32)>,
     /// The last seek that was asked for.
     sought: Option<Instant>,
+    /// When libmpv last came to an end that was none, because the stream had broken.
+    false_end: Option<Instant>,
 }
 
 /// A clock that shows the same for longer stands still.
 const STANDS: Duration = Duration::from_millis(500);
 
 impl Snapshot {
+    /// libmpv says whether the file stands at its end.
+    fn ends(&mut self, end: bool, now: Instant) {
+        self.end = end.then_some(now);
+        if end && self.broke_off() {
+            self.false_end = Some(now);
+        }
+    }
+
     /// The clock as it may be told. When the stream breaks, libmpv puts itself at the target of a
     /// seek or at the end of the file, and neither has been played. A film that never came to play
     /// is nowhere.
@@ -169,6 +179,11 @@ impl Snapshot {
                 let (since, _, steps) = self.run.unwrap_or((then, then, 0));
                 (since, now, steps + 1)
             });
+        }
+        // After a false end libmpv looks for a last picture, and can play the tail of the file from
+        // there. Nobody wanted that, so only a seek of the viewer leads on.
+        if self.false_end.is_some_and(|end| self.sought <= Some(end)) && self.broke_off() {
+            return;
         }
         if let Some(location) = &self.location {
             let plays = self.run.map(|(since, last, _)| (since, last));
@@ -209,6 +224,7 @@ impl Default for Snapshot {
             clock: None,
             run: None,
             sought: None,
+            false_end: None,
         }
     }
 }
@@ -897,6 +913,7 @@ fn drain_events(
                     snapshot.clock = None;
                     snapshot.run = None;
                     snapshot.sought = None;
+                    snapshot.false_end = None;
                 }
                 if let Some(start_file) =
                     unsafe { event.data.cast::<ffi::mpv_event_start_file>().as_ref() }
@@ -1045,7 +1062,7 @@ fn drain_events(
                         }
                         b"eof-reached" => {
                             let end = unsafe { property_flag(property) } == Some(true);
-                            lock(&shared.snapshot).end = end.then(Instant::now);
+                            lock(&shared.snapshot).ends(end, Instant::now());
                         }
                         b"audio-device-list" => {
                             if let Some(entries) = unsafe { audio_device_entries(property) } {
@@ -1901,6 +1918,39 @@ mod tests {
         assert!(!is_settled(true, Some("no")));
         assert!(!is_settled(false, Some("yes")));
         assert!(!is_settled(false, None));
+    }
+
+    /// The server refuses a seek and is back at once. libmpv says that this is the end, takes it
+    /// back, and plays the last second of the file.
+    #[test]
+    fn the_tail_after_a_false_end_is_not_the_film_going_on() {
+        use okp_core::jellyfin::stream_read;
+        let location = "okpjellyfin://pump-tail/Jellyfin.mkv";
+        let mut snapshot = Snapshot {
+            location: Some(location.to_owned()),
+            ..Snapshot::default()
+        };
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        snapshot.moves_to(Some(3.0), true, at(0));
+        snapshot.sought = Some(at(0));
+        stream_read(location, at(1), 5000, None);
+        snapshot.ends(true, at(10));
+        snapshot.ends(false, at(16));
+        stream_read(location, Instant::now(), 5000, Some(100));
+        for step in 0..10_u64 {
+            snapshot.moves_to(Some(44.0 + step as f64 * 0.1), true, at(100 + step * 100));
+        }
+        assert!(snapshot.broke_off());
+        assert_eq!(snapshot.place, Some(3.0));
+        // The viewer seeks again, and that leads on.
+        std::thread::sleep(Duration::from_millis(20));
+        snapshot.sought = Some(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+        stream_read(location, Instant::now(), 6000, Some(100));
+        snapshot.moves_to(Some(20.0), true, at(1200));
+        assert!(!snapshot.broke_off());
+        assert_eq!(snapshot.place, Some(20.0));
     }
 
     /// The pump passes several times between two steps of the clock, and a pause is no playing.

@@ -520,12 +520,32 @@ fn a_break_ends_with_a_later_seek_or_when_the_film_plays_on() {
     goes(Some(sought));
     assert!(!broke_off(location), "it plays from where the viewer went");
 
+    // libmpv asks twice more for what it waits for, before it goes where the viewer wants.
+    let sought = hangs();
+    read(3000, None);
+    read(3000, None);
+    read(6000, Some(100));
+    longer();
+    goes(Some(sought));
+    assert!(!broke_off(location), "three failures of one read");
+
     let before = later();
     hangs();
     read(6000, Some(100));
     longer();
     goes(Some(before));
     assert!(broke_off(location), "a seek from before the read");
+
+    // Something came between two failures, so the second one is a break of its own.
+    read(3000, None);
+    read(6000, Some(100));
+    let sought = later();
+    later();
+    read(8000, None);
+    read(9000, Some(100));
+    longer();
+    goes(Some(sought));
+    assert!(broke_off(location), "the seek was before the second one");
     let _ = DirectStream::open(location);
 }
 
