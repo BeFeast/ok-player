@@ -33,6 +33,9 @@ fake = pathlib.Path(os.environ["FAKE"])
 task = sys.argv[sys.argv.index("scripts/ci-rust-queue-task.sh") + 1]
 plan = json.loads((fake / "plan.json").read_text())[task]
 (fake / (task + ".call")).write_text(json.dumps([sys.argv[1:], dict(os.environ)]))
+part = fake / (task + ".part")
+part.write_text(str(os.getpid()))
+part.rename(fake / (task + ".pid"))
 def withdraw(number, frame):
     time.sleep(0.3)
     (fake / (task + ".withdrawn")).write_text("")
@@ -44,6 +47,14 @@ if plan.get("meet"):
     while len(list(fake.glob("*.here"))) < 2:
         if time.time() > limit:
             sys.exit(99)
+        time.sleep(0.02)
+if plan.get("after"):
+    # Until ci-rust-queue.py has seen the other client end: up to then its process id is taken.
+    limit = time.time() + 20
+    other = fake / (plan["after"] + ".pid")
+    while not other.exists() or pathlib.Path("/proc", other.read_text()).exists():
+        if time.time() > limit:
+            sys.exit(98)
         time.sleep(0.02)
 if plan.get("hang"):
     (fake / (task + ".hanging")).write_text("")
@@ -135,7 +146,10 @@ class Queue(Bench):
                       output.rsplit("::endgroup::", 1)[1])
 
     def test_failure_is_not_hidden_by_infrastructure_in_the_other_task(self):
-        self.assertEqual(self.play(clippy={"exit": 75}, tests=played("tests", 101))[0], 1)
+        # A task that has not failed yet when the other one is lost counts as not known (#1772).
+        code, output = self.play(clippy={"exit": 75, "after": "tests"},
+                                 tests={**played("tests", 101), "pause": 1})
+        self.assertEqual(code, 1, output)
 
     def verdict(self, plan):
         """The decision about one task alone, without starting a client."""
