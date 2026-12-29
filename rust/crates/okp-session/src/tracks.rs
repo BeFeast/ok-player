@@ -36,6 +36,8 @@ pub fn core_track(track: &okp_mpv::Track) -> okp_core::player::TrackInfo {
         selected: track.selected,
         external: track.external,
         default: track.default,
+        forced: track.forced,
+        hearing_impaired: track.hearing_impaired,
         title: track.title.clone(),
         lang: track.lang.clone(),
     }
@@ -447,6 +449,8 @@ mod tests {
             selected,
             external: false,
             default: false,
+            forced: false,
+            hearing_impaired: false,
             title: None,
             lang: None,
         }
@@ -460,6 +464,8 @@ mod tests {
             external: false,
             external_filename: None,
             default: false,
+            forced: false,
+            hearing_impaired: false,
             title: None,
             lang: None,
             codec: None,

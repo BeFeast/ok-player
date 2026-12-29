@@ -21,6 +21,8 @@
                   "selected": true,
                   "external": false,
                   "default": false,
+                  "forced": false,
+                  "hearing_impaired": false,
                   "title": null,
                   "lang": "deu"
                 }

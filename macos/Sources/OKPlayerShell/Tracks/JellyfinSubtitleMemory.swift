@@ -17,6 +17,8 @@ final class JellyfinSubtitleMemory {
 
     struct Choice: Codable, Equatable {
         var pick: Pick?
+        /// Of the track, as with the server's; nil for the full text, and when nothing is known.
+        var rank: Int?
         var delay = 0.0
         var used = Date()
     }
@@ -36,7 +38,7 @@ final class JellyfinSubtitleMemory {
     /// What the next episode takes over from this one. Never the delay.
     private enum Habit: Equatable {
         case off
-        case language(String, embedded: Bool)
+        case language(String, embedded: Bool, rank: Int)
     }
 
     /// What the viewer asked the player for.
@@ -80,6 +82,8 @@ final class JellyfinSubtitleMemory {
     }
 
     static let limit = 1000
+    /// The rank of a forced track.
+    private static let forced = 2
     static let largestFile = 1 << 20
     /// Where the choices are kept; nil keeps them until the player quits.
     var file: URL? { didSet { if file != oldValue { choices = nil } } }
@@ -102,6 +106,8 @@ final class JellyfinSubtitleMemory {
     private var languages: [String] = []
     /// The language of the episode before, which goes before that of Settings.
     private var inherited: (language: String, embedded: Bool)?
+    /// The rank of the track that is looked for, or that the viewer had in the episode before.
+    private var like = 0
     private var asked: Request?
     private var askedDelay: Double?
     private var habit: Habit?
@@ -168,6 +174,7 @@ final class JellyfinSubtitleMemory {
         wanted = nil
         languages = []
         inherited = nil
+        like = 0
     }
 
     private func begin(_ now: Playing, at source: String) {
@@ -212,17 +219,18 @@ final class JellyfinSubtitleMemory {
         languages = now.preferred?.split(separator: ",").compactMap { Self.language(String($0)) } ?? []
         if let pick = known?.pick {
             wanted = pick
+            like = known?.rank ?? 0
             habit = switch pick {
             case .off: .off
-            case .sidecar(_, let language): Self.language(language).map { .language($0, embedded: false) }
-            case .embedded(_, let language): Self.language(language).map { .language($0, embedded: true) }
+            case .sidecar(_, let language): Self.language(language).map { .language($0, embedded: false, rank: like) }
+            case .embedded(_, let language): Self.language(language).map { .language($0, embedded: true, rank: like) }
             }
             return
         }
         if now.carried { stopLooking(); return }
         switch habit {
         case .off?: wanted = .off
-        case .language(let language, let embedded)?: inherited = (language, embedded)
+        case .language(let language, let embedded, let rank)?: (inherited, like) = ((language, embedded), rank)
         case nil: break
         }
     }
@@ -238,13 +246,39 @@ final class JellyfinSubtitleMemory {
     }
 
     /// The best of the server's tracks in one of these languages. They arrive one by one, so it is
-    /// known before it is there. Without a list it is the best of those that are there.
-    private static func best(_ languages: [String], in now: Playing) -> JellyfinSubtitleTrack? {
+    /// known before it is there. Without a list, or when nothing loads them, it is the best of those
+    /// that are there.
+    private static func best(_ languages: [String], like: Int, in now: Playing) -> JellyfinSubtitleTrack? {
         let tracks = now.listing?.tracks ?? now.sidecars.map { JellyfinSubtitleTrack(index: $0.index, language: $0.language) }
-        // A forced one has no dialogue, so it does not replace a track that is on.
-        let last = now.selected == nil ? 2 : 1
-        return tracks.filter { language($0.language).map(languages.contains) == true && !now.failed.contains($0.index) && $0.rank <= last }
-            .min { ($0.rank, $0.index) < ($1.rank, $1.index) }
+        let there = Set(now.sidecars.map(\.index))
+        return tracks.filter { language($0.language).map(languages.contains) == true && !now.failed.contains($0.index) }
+            .filter { (now.loads || there.contains($0.index)) && suits($0.rank, like: like, now) }
+            .min { (order($0.rank, like: like), $0.index) < (order($1.rank, like: like), $1.index) }
+    }
+
+    /// The best of the film's own tracks in this language, the first of its kind.
+    private static func bestInside(_ language: String, like: Int, in now: Playing) -> Track? {
+        now.snapshot.tracks.filter { $0.kind == .subtitle && !$0.external && Self.language($0.lang) == language && suits($0.rank, like: like, now) }
+            .min { order($0.rank, like: like) < order($1.rank, like: like) }
+    }
+
+    /// Of the tracks of one language the lowest goes first: the kind that the viewer had, and then
+    /// the full text, the one for the hard of hearing and the forced one.
+    private static func order(_ rank: Int, like: Int) -> Int { rank == like ? 0 : rank + 1 }
+
+    /// A forced one has no dialogue, so it does not replace a track that is on. Who chose a forced
+    /// one gets no other.
+    private static func suits(_ rank: Int, like: Int, _ now: Playing) -> Bool {
+        like == forced ? rank == forced : rank < forced || now.selected == nil
+    }
+
+    /// The kind of the track that is on. The server knows it of its own files.
+    private static func rank(in now: Playing) -> Int {
+        guard let track = now.snapshot.tracks.first(where: { $0.kind == .subtitle && $0.id == now.selected }) else { return 0 }
+        guard track.external else { return track.rank }
+        var index = now.sidecars.first { $0.url.path == now.selectedFile }?.index
+        if case .file(let path, let chosen, _)? = now.listing?.chosen, path == now.selectedFile { index = chosen }
+        return now.listing?.tracks?.first { $0.index == index }?.rank ?? track.rank
     }
 
     private func restore(_ now: Playing, send: (Command) -> Bool) {
@@ -295,10 +329,21 @@ final class JellyfinSubtitleMemory {
             guard ready, inherited != nil || !languages.isEmpty else { return }
             let own = now.snapshot.tracks.first { $0.kind == .subtitle && $0.id == now.selected }.map { Self.language($0.lang) }
             if let (language, first) = inherited {
-                if own == language { stopLooking(); return }
-                let embedded = now.snapshot.tracks.first { $0.kind == .subtitle && !$0.external && Self.language($0.lang) == language }
-                let served = Self.best([language], in: now)
-                if let embedded, first || served == nil {
+                let like = self.like
+                let embedded = Self.bestInside(language, like: like, in: now)
+                let served = Self.best([language], like: like, in: now)
+                if own == language {
+                    // The player can have begun with one of another kind.
+                    let on = Self.rank(in: now)
+                    if [embedded?.rank, served?.rank].compactMap({ $0 }).allSatisfy({ Self.order($0, like: like) >= Self.order(on, like: like) }) {
+                        stopLooking()
+                        if like == Self.forced, on != Self.forced { _ = send(.subtitles(action: .restore(id: nil))) }
+                        return
+                    }
+                }
+                let inside = embedded.map { Self.order($0.rank, like: like) } ?? .max
+                let outside = served.map { Self.order($0.rank, like: like) } ?? .max
+                if let embedded, inside < outside || first && inside == outside {
                     stopLooking()
                     _ = send(.subtitles(action: .restore(id: embedded.id)))
                     return
@@ -308,10 +353,12 @@ final class JellyfinSubtitleMemory {
                     return
                 }
                 inherited = nil // this episode does not have it
+                // The full text of Settings is not what the viewer reads.
+                if like == Self.forced { stopLooking(); return }
             }
             // The film's own track gives way only when it is known to be in another language.
             if let own, own.map(languages.contains) != false { languages = []; return }
-            if let best = Self.best(languages, in: now), let there = now.sidecars.first(where: { $0.index == best.index }) { select(there) }
+            if let best = Self.best(languages, like: 0, in: now), let there = now.sidecars.first(where: { $0.index == best.index }) { select(there) }
         }
     }
 
@@ -329,8 +376,9 @@ final class JellyfinSubtitleMemory {
             if taken {
                 asked = nil
                 let track = now.snapshot.tracks.first { $0.kind == .subtitle && $0.id == now.selected }
-                habit = now.selected == nil ? .off : Self.language(track?.lang).map { .language($0, embedded: track?.external == false) }
-                if let pick = Self.pick(in: now) { keep(film) { $0.pick = pick } }
+                let rank = Self.rank(in: now)
+                habit = now.selected == nil ? .off : Self.language(track?.lang).map { .language($0, embedded: track?.external == false, rank: rank) }
+                if let pick = Self.pick(in: now) { keep(film) { ($0.pick, $0.rank) = (pick, rank == 0 ? nil : rank) } }
             }
             if let seconds = askedDelay, abs(now.snapshot.subtitleDelay - seconds) < 0.0005 {
                 askedDelay = nil
