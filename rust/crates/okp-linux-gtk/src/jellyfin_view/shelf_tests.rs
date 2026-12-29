@@ -113,13 +113,18 @@ struct Server {
 
 impl Server {
     fn start(items: Vec<Value>) -> Self {
+        Self::start_with(items, wav(LENGTH as u32))
+    }
+
+    /// Every film and song is `media`.
+    fn start_with(items: Vec<Value>, media: Vec<u8>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let host = Arc::new(Host {
             items: Mutex::new(items),
             lines: Mutex::default(),
-            media: wav(LENGTH as u32),
+            media,
             account: AtomicU8::new(1),
             away: AtomicBool::new(false),
             expired: AtomicBool::new(false),
@@ -933,11 +938,280 @@ fn subtitles_of(player: &Player) -> (Vec<String>, Option<String>) {
     )
 }
 
+/// A player of its own over libmpv, with the choices that are on the disk in `folder`.
+fn start_player(server: &Server, folder: &Path) -> Player {
+    use okp_core::jellyfin::{SubtitleChoices, SubtitleMemory};
+    let player = Player::start(server, folder);
+    let silent = [("ao".to_owned(), "null".to_owned())];
+    let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+    let per_file = okp_core::hand_picked_tracks::PER_FILE_OPTIONS;
+    mpv.reset_with_each_file(per_file).unwrap();
+    mpv.start_event_pump();
+    let choices = SubtitleChoices::at(folder.join("jellyfin-subtitles.json"));
+    let mut state = player.state.borrow_mut();
+    state.server_film.memory = SubtitleMemory::new(choices);
+    state.mpv = Some(mpv);
+    drop(state);
+    player
+}
+
+/// What the window does when the engine tells that the film has loaded.
+fn film_has_loaded(player: &Player) {
+    player.until("the film plays", || {
+        let state = player.state.borrow();
+        let playback = state.mpv.as_ref().unwrap().observed_playback_state();
+        playback.time_pos.is_some_and(|at| at > 0.0)
+    });
+    player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    // The engine can tell of it twice.
+    crate::playlist_ops::history_media_loaded(&player.state);
+    crate::playlist_ops::history_media_loaded(&player.state);
+    crate::playlist_ops::try_pending_playback_preferences(&player.state);
+}
+
+/// Open `films[0]` on its page. The others of its folder come into Up Next.
+fn open_on_page(player: &Player, films: &[&str]) {
+    let film = ChosenVideo {
+        id: films[0].to_owned(),
+        version: None,
+        folder: films.iter().map(|&film| film.to_owned()).collect(),
+    };
+    player
+        .library
+        .open_choice(film, VideoStart::Resume(0.0), None);
+    player.settle();
+}
+
+fn go_to_next_row(player: &Player) {
+    let before = player.stream();
+    assert!(crate::playlist_ops::advance_playlist_on_eof(&player.state));
+    player.settle();
+    player.until("the next row opens", || player.stream() != before);
+}
+
+fn subtitle_on(player: &Player) -> Option<i64> {
+    let tracks = crate::track_popovers::read_tracks(&player.state);
+    let mut on = tracks
+        .iter()
+        .filter(|it| it.kind == TrackKind::Subtitle && it.selected);
+    on.next().map(|track| track.id)
+}
+
+/// After some polls `done` holds, also a moment later.
+fn after_polls(player: &Player, what: &str, done: impl Fn() -> bool) {
+    player.until(what, || {
+        crate::playlist_ops::refresh_history(&player.state);
+        done()
+    });
+    let since = Instant::now();
+    player.until("a moment", || {
+        crate::playlist_ops::refresh_history(&player.state);
+        since.elapsed() > Duration::from_millis(300)
+    });
+    assert!(done(), "{what}, and then no more");
+}
+
+/// Sound and two subtitle tracks of one language: a forced one, and the full text.
+fn matroska(seconds: u32, language: &str) -> Vec<u8> {
+    fn element(id: &[u8], body: impl AsRef<[u8]>) -> Vec<u8> {
+        let body = body.as_ref();
+        let size = (1u64 << 56) | body.len() as u64;
+        [id, &size.to_be_bytes(), body].concat()
+    }
+    let track = |number: u8, kind: u8, codec: &str, more: Vec<u8>| {
+        let parts = [
+            element(&[0xD7], [number]),
+            element(&[0x73, 0xC5], [number]),
+            element(&[0x83], [kind]),
+            element(&[0x86], codec),
+            element(&[0x88], [0]),
+            more,
+        ];
+        element(&[0xAE], parts.concat())
+    };
+    let text = |name: &str, forced: u8| {
+        let parts = [
+            element(&[0x22, 0xB5, 0x9C], language),
+            element(&[0x53, 0x6E], name),
+            element(&[0x55, 0xAA], [forced]),
+        ];
+        parts.concat()
+    };
+    let sound = [
+        element(&[0xB5], 8000f64.to_be_bytes()),
+        element(&[0x9F], [1]),
+        element(&[0x62, 0x64], [16]),
+    ];
+    let tracks = [
+        track(1, 2, "A_PCM/INT/LIT", element(&[0xE1], sound.concat())),
+        track(2, 17, "S_TEXT/UTF8", text("Forced", 1)),
+        track(3, 17, "S_TEXT/UTF8", text("Full", 0)),
+    ];
+    let info = [
+        element(&[0x2A, 0xD7, 0xB1], [0x0F, 0x42, 0x40]),
+        element(&[0x44, 0x89], (f64::from(seconds) * 1000.0).to_be_bytes()),
+        element(&[0x4D, 0x80], "test"),
+        element(&[0x57, 0x41], "test"),
+    ];
+    let mut segment = element(&[0x15, 0x49, 0xA9, 0x66], info.concat());
+    segment.extend(element(&[0x16, 0x54, 0xAE, 0x6B], tracks.concat()));
+    for second in 0..seconds {
+        let mut cluster = element(&[0xE7], (second * 1000).to_be_bytes());
+        let mut block = vec![0x81, 0, 0, 0x80];
+        block.resize(4 + 16_000, 0);
+        cluster.extend(element(&[0xA3], block));
+        for track in [0x82, 0x83].into_iter().filter(|_| second == 0) {
+            let block = [&[track, 0, 0, 0][..], b"A line"].concat();
+            let group = [
+                element(&[0xA1], block),
+                element(&[0x9B], 50_000u32.to_be_bytes()),
+            ];
+            cluster.extend(element(&[0xA0], group.concat()));
+        }
+        segment.extend(element(&[0x1F, 0x43, 0xB6, 0x75], cluster));
+    }
+    let head = [
+        element(&[0x42, 0x82], "matroska"),
+        element(&[0x42, 0x87], [4]),
+        element(&[0x42, 0x85], [2]),
+    ];
+    let mut file = element(&[0x1A, 0x45, 0xDF, 0xA3], head.concat());
+    file.extend(element(&[0x18, 0x53, 0x80, 0x67], segment));
+    file
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_track_inside_the_film_that_is_remembered_is_that_of_the_next_row_too() {
+    use okp_core::hand_picked_tracks::TrackSlot;
+    on_gtk_thread(|| {
+        for language in ["rus", "und"] {
+            let films = vec![film(FILM, "One"), film(OTHER, "Two")];
+            let server = Server::start_with(films, matroska(LENGTH as u32, language));
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            player.open(FILM);
+            film_has_loaded(&player);
+            let full = Some(2);
+            let is_full = |player: &Player| subtitle_on(player) == full;
+            let pick = crate::file_choices::pick_track(&player.state, TrackSlot::Subtitle, full);
+            assert!(pick);
+            after_polls(&player, "the full text is on", || is_full(&player));
+            drop(player);
+
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM, OTHER]);
+            film_has_loaded(&player);
+            after_polls(&player, "it is remembered", || is_full(&player));
+            go_to_next_row(&player);
+            film_has_loaded(&player);
+            let what = format!("the next row has the same track, {language}");
+            after_polls(&player, &what, || is_full(&player));
+        }
+    });
+}
+
+/// The next film, a private session and the end of the player come before the next poll.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_subtitle_chosen_right_before_the_film_goes_is_kept() {
+    use okp_core::hand_picked_tracks::TrackSlot;
+    on_gtk_thread(|| {
+        let films = [FILM, OTHER, EPISODE].map(|id| {
+            let mut film = film(id, id);
+            film["MediaStreams"] = json!([(0, "heb"), (1, "rus")].map(|(index, language)| {
+                json!({"Type":"Subtitle","IsExternal":true,"IsTextSubtitleStream":true,
+                    "Codec":"subrip","Index":index,"Language":language})
+            }));
+            film
+        });
+        let server = Server::start(films.to_vec());
+        let folder = tempfile::tempdir().unwrap();
+        let shows = |player: &Player, expected: Option<&str>| {
+            let expected = expected.map(str::to_owned);
+            let both = vec!["heb".to_owned(), "rus".to_owned()];
+            let expected = (both, expected);
+            let what = format!("it has {expected:?}");
+            after_polls(player, &what, || subtitles_of(player) == expected);
+        };
+        let pick = |player: &Player, language: Option<&str>| {
+            let tracks = crate::track_popovers::read_tracks(&player.state);
+            let id = language.map(|language| {
+                let mut tracks = tracks.iter();
+                let track = tracks.find(|it| it.lang.as_deref() == Some(language));
+                track.unwrap().id
+            });
+            let slot = TrackSlot::Subtitle;
+            assert!(crate::file_choices::pick_track(&player.state, slot, id));
+        };
+        let kept = || {
+            let text = fs::read(folder.path().join("jellyfin-subtitles.json")).unwrap();
+            let films: Value = serde_json::from_slice(&text).unwrap();
+            let films = films.as_object().unwrap().values();
+            films
+                .map(|it| (it["pick"].clone(), it["delay"].as_f64().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let russian = json!({"sidecar":{"index":1,"language":"rus"}});
+        let off = json!({"off":{}});
+
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM, OTHER, EPISODE]);
+        film_has_loaded(&player);
+        shows(&player, None);
+        pick(&player, Some("rus"));
+        crate::playback::adjust_subtitle_delay(&player.state, -0.5);
+        go_to_next_row(&player);
+        assert_eq!(kept(), [(russian.clone(), -0.5)]);
+        film_has_loaded(&player);
+        shows(&player, Some("rus"));
+        // A private session begins right after the choice, which was made before it.
+        pick(&player, None);
+        crate::playback::adjust_subtitle_delay(&player.state, 1.0);
+        crate::playback::switch_private_session(&player.state);
+        crate::playlist_ops::refresh_history(&player.state);
+        assert!(kept().contains(&(off.clone(), 1.0)), "{:?}", kept());
+        crate::playback::switch_private_session(&player.state);
+
+        // The viewer opens another film by hand, and goes on before that one has loaded.
+        let languages = Some("he,heb");
+        let state = &player.state;
+        state
+            .borrow_mut()
+            .settings
+            .set_subtitle_default_language(languages);
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        shows(&player, Some("rus"));
+        pick(&player, None);
+        open_on_page(&player, &[OTHER, EPISODE]);
+        go_to_next_row(&player);
+        film_has_loaded(&player);
+        shows(&player, Some("heb"));
+
+        // The window closes.
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        shows(&player, None);
+        let app = crate::tests::test_application();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        window.present();
+        let state = Rc::clone(&player.state);
+        crate::keyboard::connect_progress_persistence(&app, &window, state, Rc::default());
+        pick(&player, Some("rus"));
+        crate::playback::adjust_subtitle_delay(&player.state, 0.25);
+        window.close();
+        let kept = kept();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains(&(russian, -0.25)), "{kept:?}");
+        settle_main_loop(20); // the shutdown ends
+    });
+}
+
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn the_subtitles_chosen_for_a_film_come_back_and_go_on_to_the_next_row() {
     use okp_core::hand_picked_tracks::TrackSlot;
-    use okp_core::jellyfin::{SubtitleChoices, SubtitleMemory};
     on_gtk_thread(|| {
         let films = [FILM, OTHER, EPISODE].map(|id| {
             let mut film = film(id, id);
@@ -951,32 +1225,8 @@ fn the_subtitles_chosen_for_a_film_come_back_and_go_on_to_the_next_row() {
         let server = Server::start(films.to_vec());
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("jellyfin-subtitles.json");
-        let started = || {
-            let player = Player::start(&server, folder.path());
-            let silent = [("ao".to_owned(), "null".to_owned())];
-            let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
-            let per_file = okp_core::hand_picked_tracks::PER_FILE_OPTIONS;
-            mpv.reset_with_each_file(per_file).unwrap();
-            mpv.start_event_pump();
-            let choices = SubtitleChoices::at(file.clone());
-            let mut state = player.state.borrow_mut();
-            state.server_film.memory = SubtitleMemory::new(choices);
-            state.mpv = Some(mpv);
-            drop(state);
-            player
-        };
-        let has_loaded = |player: &Player| {
-            player.until("the film plays", || {
-                let state = player.state.borrow();
-                let playback = state.mpv.as_ref().unwrap().observed_playback_state();
-                playback.time_pos.is_some_and(|at| at > 0.0)
-            });
-            player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
-            // The engine can tell of it twice.
-            crate::playlist_ops::history_media_loaded(&player.state);
-            crate::playlist_ops::history_media_loaded(&player.state);
-            crate::playlist_ops::try_pending_playback_preferences(&player.state);
-        };
+        let started = || start_player(&server, folder.path());
+        let has_loaded = |player: &Player| film_has_loaded(player);
         // Both files are there, and nothing changes any more.
         let on = |player: &Player, expected: Option<&str>| {
             let expected = (

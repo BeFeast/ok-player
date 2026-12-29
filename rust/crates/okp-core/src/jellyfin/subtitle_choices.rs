@@ -5,11 +5,14 @@
 //! file that this version does not understand is never written over: it may be that of a newer
 //! one. Every write reads the file again under a lock and changes only the films that were chosen
 //! for here, so a second player loses nothing.
+//!
+//! A choice that could not be written waits, and what another player has done since is newer: its
+//! choice for the same film stays, and so does a cleared history. The lock file says when that was.
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +22,8 @@ const LARGEST_FILE: u64 = 1 << 20;
 const EPOCH_OF_SWIFT: f64 = 978_307_200.0;
 /// How long another player may hold the lock. What is not written now goes with the next write.
 const LOCK_TRIES: u32 = 20;
+/// To clear them is not made up for later, so it waits longer.
+const LOCK_TRIES_TO_CLEAR: u32 = 200;
 const LOCK_PAUSE: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,11 +82,39 @@ pub struct Choice {
     pub delay: f64,
 }
 
-/// What was chosen here and is not in the file yet.
+/// What was chosen here and is not in the file yet, each with the time of the choice.
 #[derive(Clone, Debug, Default)]
 struct Change {
-    pick: Option<Pick>,
-    delay: Option<f64>,
+    pick: Option<(Pick, f64)>,
+    delay: Option<(f64, f64)>,
+}
+
+impl Change {
+    /// What still holds beside the entry of the film in the file, and after the history was
+    /// cleared at `cleared`.
+    fn holding(&self, entry: Option<&Value>, cleared: Option<f64>) -> Self {
+        let used = entry.and_then(|entry| entry["used"].as_f64());
+        let now = now();
+        // A time that is still to come was written by a clock that was wrong.
+        let latest = [used, cleared].into_iter().flatten();
+        let latest = latest.filter(|it| *it <= now).fold(f64::MIN, f64::max);
+        Self {
+            pick: self.pick.clone().filter(|(_, at)| *at >= latest),
+            delay: self.delay.filter(|(_, at)| *at >= latest),
+        }
+    }
+
+    fn latest(&self) -> Option<f64> {
+        let pick = self.pick.as_ref().map(|(_, at)| *at);
+        let times = pick.into_iter().chain(self.delay.map(|(_, at)| at));
+        times.reduce(f64::max)
+    }
+}
+
+/// As Swift counts it.
+fn now() -> f64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default().as_secs_f64() - EPOCH_OF_SWIFT
 }
 
 #[derive(Debug, Default)]
@@ -102,27 +135,30 @@ impl SubtitleChoices {
 
     #[must_use]
     pub fn choice(&self, film: &str) -> Option<Choice> {
-        let saved = self.file.as_deref().and_then(|file| read(file).ok());
-        let saved = saved.and_then(|films| {
-            let entry = films.get(film)?;
-            Some(Choice {
-                pick: Pick::from_json(&entry["pick"]),
-                delay: entry["delay"].as_f64().unwrap_or_default(),
-            })
+        let file = self.file.as_deref();
+        let films = file.and_then(|file| read(file).ok());
+        let entry = films.as_ref().and_then(|films| films.get(film));
+        let saved = entry.map(|entry| Choice {
+            pick: Pick::from_json(&entry["pick"]),
+            delay: entry["delay"].as_f64().unwrap_or_default(),
         });
         let Some(change) = self.unsaved.get(film) else {
             return saved;
         };
+        let change = change.holding(entry, file.and_then(cleared));
+        if change.latest().is_none() {
+            return saved;
+        }
         let mut choice = saved.unwrap_or_default();
-        choice.pick = change.pick.clone().or(choice.pick);
-        choice.delay = change.delay.unwrap_or(choice.delay);
+        choice.pick = change.pick.map(|(pick, _)| pick).or(choice.pick);
+        choice.delay = change.delay.map_or(choice.delay, |(delay, _)| delay);
         Some(choice)
     }
 
     pub(super) fn keep_pick(&mut self, film: &str, pick: Pick) {
         let known = self.choice(film).and_then(|it| it.pick);
         if known.as_ref() != Some(&pick) {
-            self.unsaved.entry(film.to_owned()).or_default().pick = Some(pick);
+            self.unsaved.entry(film.to_owned()).or_default().pick = Some((pick, now()));
             self.save();
         }
     }
@@ -130,30 +166,35 @@ impl SubtitleChoices {
     pub(super) fn keep_delay(&mut self, film: &str, delay: f64) {
         let known = self.choice(film).unwrap_or_default().delay;
         if delay.is_finite() && known.to_bits() != delay.to_bits() {
-            self.unsaved.entry(film.to_owned()).or_default().delay = Some(delay);
+            self.unsaved.entry(film.to_owned()).or_default().delay = Some((delay, now()));
             self.save();
         }
     }
 
-    /// They go with the history, also from a file that could not be understood.
+    /// They go with the history, also from a file that could not be understood. Only under the
+    /// lock: another player that has just read the file would put its films back.
     pub fn clear(&mut self) -> std::io::Result<()> {
         self.unsaved.clear();
         let Some(file) = self.file.as_deref() else {
             return Ok(());
         };
-        let removed = match lock(file) {
-            // Without the lock another player may put its films back, but the file goes.
-            Ok(_lock) => std::fs::remove_file(file),
-            Err(_) => std::fs::remove_file(file),
-        };
-        match removed {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
+        let mut lock = lock(file, LOCK_TRIES_TO_CLEAR)?;
+        match std::fs::remove_file(file) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
         }
+        // For the players that still have a choice to write.
+        lock.set_len(0)?;
+        lock.rewind()?;
+        lock.write_all(now().to_string().as_bytes())
     }
 
-    fn save(&mut self) {
-        let Some(file) = self.file.as_deref() else {
+    pub(super) fn has_unsaved(&self) -> bool {
+        self.file.is_some() && !self.unsaved.is_empty()
+    }
+
+    pub(super) fn save(&mut self) {
+        let Some(file) = self.file.as_deref().filter(|_| !self.unsaved.is_empty()) else {
             return;
         };
         match write(file, &self.unsaved) {
@@ -184,13 +225,27 @@ fn read(file: &Path) -> std::io::Result<Map<String, Value>> {
         return Ok(Map::new());
     }
     match serde_json::from_slice(&text) {
-        Ok(Value::Object(films)) if films.values().all(Value::is_object) => Ok(films),
+        Ok(Value::Object(films)) if films.values().all(is_entry) => Ok(films),
         _ => Err(unfamiliar("the file is not one of this version")),
     }
 }
 
+/// The Mac app reads no entry without these two. What it has beside them may be newer.
+fn is_entry(entry: &Value) -> bool {
+    entry.is_object() && entry["used"].is_number() && entry["delay"].is_number()
+}
+
+fn lock_file(file: &Path) -> PathBuf {
+    file.with_extension("json.lock")
+}
+
+/// When a player last cleared the history.
+fn cleared(file: &Path) -> Option<f64> {
+    std::fs::read_to_string(lock_file(file)).ok()?.parse().ok()
+}
+
 /// The file itself is replaced by each write, so the lock is one beside it.
-fn lock(file: &Path) -> std::io::Result<File> {
+fn lock(file: &Path, tries: u32) -> std::io::Result<File> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
     }
@@ -198,8 +253,8 @@ fn lock(file: &Path) -> std::io::Result<File> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(file.with_extension("json.lock"))?;
-    for _ in 0..LOCK_TRIES {
+        .open(lock_file(file))?;
+    for _ in 0..tries {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
             Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_PAUSE),
@@ -210,24 +265,30 @@ fn lock(file: &Path) -> std::io::Result<File> {
 }
 
 fn write(file: &Path, changes: &BTreeMap<String, Change>) -> std::io::Result<()> {
-    let _lock = lock(file)?;
+    let _lock = lock(file, LOCK_TRIES)?;
     let mut films = read(file)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let now = now.unwrap_or_default().as_secs_f64() - EPOCH_OF_SWIFT;
+    let cleared = cleared(file);
+    let mut changed = false;
     for (film, change) in changes {
+        let change = change.holding(films.get(film), cleared);
+        let Some(used) = change.latest() else {
+            continue;
+        };
+        changed = true;
         // What a newer version has written beside these stays.
-        let entry = films.entry(film.as_str()).or_insert_with(|| json!({}));
-        if let Some(pick) = &change.pick {
+        let entry = films
+            .entry(film.as_str())
+            .or_insert_with(|| json!({"delay": 0.0}));
+        if let Some((pick, _)) = &change.pick {
             entry["pick"] = pick.to_json();
         }
-        if let Some(delay) = change.delay {
+        if let Some((delay, _)) = change.delay {
             entry["delay"] = delay.into();
         }
-        // The Mac app reads no entry without it.
-        if !entry["delay"].is_number() {
-            entry["delay"] = 0.0.into();
-        }
-        entry["used"] = now.into();
+        entry["used"] = used.into();
+    }
+    if !changed {
+        return Ok(());
     }
     let used = |entry: &Value| entry["used"].as_f64().unwrap_or(f64::MIN);
     let mut text = serde_json::to_vec(&films)?;
@@ -309,12 +370,14 @@ mod tests {
         let file = folder.path().join("jellyfin-subtitles.json");
         let mut large = OF_THE_MAC.as_bytes().to_vec();
         large.resize(LARGEST_FILE as usize + 1, b' ');
-        let files: [&[u8]; 6] = [
+        let files: [&[u8]; 8] = [
             b"{\"a\":{\"delay\"",
             b"[]",
             b"null",
             b"\xff\xfe",
             br#"{"version":2,"films":{"a":{"pick":{"off":{}}}}}"#,
+            br#"{"metadata":{"version":2},"films":{"a":{"pick":{"off":{}}}}}"#,
+            br#"{"a":{"used":"yesterday","delay":0}}"#,
             &large,
         ];
         for text in files {
@@ -392,7 +455,7 @@ mod tests {
         let file = folder.path().join("jellyfin-subtitles.json");
         std::fs::write(&file, OF_THE_MAC).unwrap();
         let mut choices = SubtitleChoices::at(file.clone());
-        let other = lock(&file).unwrap();
+        let other = lock(&file, 1).unwrap();
         choices.keep_pick("mine", Pick::Off);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), OF_THE_MAC);
         assert_eq!(choices.choice("mine").unwrap().pick, Some(Pick::Off));
@@ -402,6 +465,74 @@ mod tests {
         assert_eq!(after["mine"]["pick"], json!({"off": {}}));
         assert_eq!(after["another"]["delay"], 1.0);
         assert_eq!(after.as_object().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn a_choice_that_waited_gives_way_to_what_another_player_did_since() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("jellyfin-subtitles.json");
+        let waiting = |films: [&str; 2]| {
+            let mut choices = SubtitleChoices::at(file.clone());
+            let held = lock(&file, 1).unwrap();
+            for film in films {
+                choices.keep_pick(film, Pick::Off);
+                choices.keep_delay(film, 1.0);
+            }
+            drop(held);
+            assert!(choices.has_unsaved());
+            choices
+        };
+        let mut first = waiting(["a", "b"]);
+        let chosen_at = first.unsaved["b"].latest().unwrap();
+        let mut second = SubtitleChoices::at(file.clone());
+        second.keep_pick("a", sidecar(4, "heb"));
+        assert_eq!(first.choice("a").unwrap().pick, Some(sidecar(4, "heb")));
+        first.save();
+        let after = on_disk(&file);
+        assert_eq!(after["a"]["pick"], sidecar(4, "heb").to_json());
+        assert_eq!(after["a"]["delay"], 0.0);
+        assert_eq!(after["b"]["pick"], json!({"off": {}}));
+        assert_eq!(after["b"]["used"], chosen_at, "the time of the choice");
+
+        // Another player clears the history, and one more film is chosen for afterwards.
+        let mut first = waiting(["c", "d"]);
+        second.clear().unwrap();
+        assert_eq!(first.choice("c"), None);
+        first.save();
+        assert!(!file.exists(), "nothing of it comes back");
+        let mut first = waiting(["c", "d"]);
+        second.clear().unwrap();
+        second.keep_pick("e", Pick::Off);
+        first.keep_pick("c", sidecar(7, "rus"));
+        let after = on_disk(&file);
+        assert_eq!(after.as_object().unwrap().len(), 2, "{after}");
+        assert_eq!(after["c"]["pick"], sidecar(7, "rus").to_json());
+        assert_eq!(after["c"]["delay"], 0.0);
+    }
+
+    #[test]
+    fn a_time_that_is_still_to_come_does_not_stop_the_keeping() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("jellyfin-subtitles.json");
+        let future = now() + 1e6;
+        std::fs::write(&file, json!({"a":{"used":future,"delay":0}}).to_string()).unwrap();
+        std::fs::write(lock_file(&file), future.to_string()).unwrap();
+        SubtitleChoices::at(file.clone()).keep_pick("a", Pick::Off);
+        assert_eq!(on_disk(&file)["a"]["pick"], json!({"off": {}}));
+    }
+
+    #[test]
+    fn while_another_player_writes_nothing_is_cleared() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("jellyfin-subtitles.json");
+        std::fs::write(&file, OF_THE_MAC).unwrap();
+        let mut choices = SubtitleChoices::at(file.clone());
+        let other = lock(&file, 1).unwrap();
+        assert!(choices.clear().is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), OF_THE_MAC);
+        drop(other);
+        choices.clear().unwrap();
+        assert!(!file.exists());
     }
 
     #[test]

@@ -171,7 +171,12 @@ pub(crate) fn opens(
     let step = queue_step && !state.lane_opening;
     let follows = step && before.is_some_and(okp_core::jellyfin::is_direct_play);
     let choices = &mut state.choices;
-    let opens = if std::mem::take(&mut choices.returns) || again {
+    let returns = std::mem::take(&mut choices.returns);
+    // A lane says itself what it opens: a song leaves the film under it as it is.
+    if !(returns || again || queue_step || state.lane_opening) {
+        state.server_film.memory.breaks_off();
+    }
+    let opens = if returns || again {
         Opens::Again
     } else if queue_step {
         Opens::InQueue
@@ -442,13 +447,17 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
     })
 }
 
-fn carry_out(state: &PlayerState, actions: Vec<SubtitleAction>) {
+fn carry_out(state: &mut PlayerState, actions: Vec<SubtitleAction>) {
+    let private = in_private(state);
     let Some(mpv) = state.mpv.as_ref() else {
         return;
     };
     for action in actions {
         let done = match action {
             SubtitleAction::Select(id) => mpv.select_subtitle(id),
+            SubtitleAction::Restore(id) => mpv.select_subtitle(id).inspect(|()| {
+                state.choices.hand_picked.remembered(id, private);
+            }),
             // A film that loads once more has its own already.
             SubtitleAction::Delay(_) if state.choices.file.chosen.subtitle_delay.is_some() => {
                 Ok(())
@@ -461,11 +470,31 @@ fn carry_out(state: &PlayerState, actions: Vec<SubtitleAction>) {
     }
 }
 
+/// [`playing`] right after a command: the next film can be there before the event pump has seen
+/// what the command did.
+fn playing_now(state: &mut PlayerState) -> Option<Playing> {
+    let mut now = playing(state)?;
+    // Without an answer in time the next poll tells.
+    if let Some((selected, delay)) = state.mpv.as_ref()?.subtitle_and_delay_now() {
+        (now.selected, now.delay) = (selected, delay);
+    }
+    Some(now)
+}
+
 /// The viewer asked for a subtitle or a delay, and the engine was told.
 fn asked_for(state: &mut PlayerState, request: SubtitleRequest) {
-    if let Some(now) = playing(state) {
+    if let Some(now) = playing_now(state) {
         let actions = state.server_film.memory.asked(request, &now);
         carry_out(state, actions);
+    }
+}
+
+/// The open film goes, the player quits, or a private session begins. What was chosen for the film
+/// is written down while the engine still has it.
+pub(crate) fn settle_server_film(state: &mut PlayerState) {
+    if state.server_film.memory.waits() {
+        let now = playing_now(state);
+        state.server_film.memory.settle(now.as_ref());
     }
 }
 

@@ -645,6 +645,7 @@ fn prepare_history_open_at(
     url_start: Option<f64>,
 ) -> Option<f64> {
     let mut state = state.borrow_mut();
+    crate::file_choices::settle_server_film(&mut state);
     crate::music_lane::note_external_open(&mut state);
     let start = state
         .next_launch_directives
@@ -2634,6 +2635,7 @@ pub(crate) fn speed_matches(left: f64, right: f64) -> bool {
 pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
     refresh_history(state);
     record_observed_progress(state);
+    crate::file_choices::settle_server_film(&mut state.borrow_mut());
     state.borrow_mut().history.save_progress();
 }
 

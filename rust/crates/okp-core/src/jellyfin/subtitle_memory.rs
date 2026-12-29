@@ -9,7 +9,8 @@
 //! the language of Settings, the track that the film turned on itself.
 //!
 //! Kept is what the viewer asked for, once the engine has it. Tracks and delays also change when a
-//! file ends or loads once more, which is nobody's choice.
+//! file ends or loads once more, which is nobody's choice. A delay is written once it rests: a key
+//! that is held moves it many times a second.
 //!
 //! There is no engine and no network here. A shell tells what plays with each poll and carries out
 //! what it gets back.
@@ -140,6 +141,10 @@ pub enum Request {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Select(Option<i64>),
+    /// The track, or Off, that is remembered for the film. It is sent whatever seems to be on: a
+    /// poll can still show what was there before a track came along the queue. The first film of a
+    /// queue hands it on.
+    Restore(Option<i64>),
     Delay(f64),
 }
 
@@ -328,6 +333,8 @@ struct Playback {
     /// A private session was on before the engine had it, so it is not written down.
     asked_in_private: bool,
     asked_delay: Option<f64>,
+    /// That delay is the time of a file added by hand, which is not there the next time.
+    delay_of_added: bool,
     habit: Option<Habit>,
     /// What the viewer chose for the film that is open, also in a private session.
     own: Option<Pick>,
@@ -335,14 +342,27 @@ struct Playback {
     owed: bool,
 }
 
+/// A delay that the engine has, on its way to the disk.
+#[derive(Debug)]
+struct Moved {
+    film: String,
+    delay: f64,
+    /// So often the engine was looked at since the viewer moved it.
+    looks: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct SubtitleMemory {
     pub choices: SubtitleChoices,
+    moved: Option<Moved>,
     playback: Option<Playback>,
     following: Option<(String, Option<Habit>)>,
 }
 
 impl SubtitleMemory {
+    /// A step of the delay looks once itself. With two polls after it no key is held any more.
+    const RESTS: u32 = 3;
+
     #[must_use]
     pub fn new(choices: SubtitleChoices) -> Self {
         Self {
@@ -357,9 +377,43 @@ impl SubtitleMemory {
         self.following = Some((location.to_owned(), habit));
     }
 
-    /// Something else is open than a film of a server.
-    pub fn left(&mut self) {
-        self.playback = None;
+    /// The viewer opens something else than the next row, so nothing goes on from here. This is not
+    /// known from the films that play: that one may never load.
+    pub fn breaks_off(&mut self) {
+        if let Some(playback) = &mut self.playback {
+            playback.habit = None;
+        }
+        self.following = None;
+    }
+
+    /// Whether something that the viewer chose is not on the disk yet.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        let of_film = |it: &Playback| it.asked.is_some() || it.asked_delay.is_some() || it.owed;
+        self.moved.is_some()
+            || self.choices.has_unsaved()
+            || self.playback.as_ref().is_some_and(of_film)
+    }
+
+    /// The film goes, the player quits, or a private session begins: what was chosen is written
+    /// now. `now` is what the engine itself says, not a poll from before the choice; None when it
+    /// does not play the film.
+    pub fn settle(&mut self, now: Option<&Playing>) {
+        if let Some(now) = now
+            && let Some(playback) = &self.playback
+            && playback.is_of(now)
+            && (now.selected.is_none() || now.track(now.selected).is_some())
+        {
+            self.confirm(now);
+        }
+        self.write_delay();
+        self.choices.save();
+    }
+
+    fn write_delay(&mut self) {
+        if let Some(Moved { film, delay, .. }) = self.moved.take() {
+            self.choices.keep_delay(&film, delay);
+        }
     }
 
     /// The film that is open goes on as it is, and is kept again once it is opened anew.
@@ -369,6 +423,7 @@ impl SubtitleMemory {
             playback.habit = None;
         }
         self.following = None;
+        self.moved = None;
         self.choices.clear()
     }
 
@@ -379,6 +434,10 @@ impl SubtitleMemory {
         if request == Request::Delay {
             playback.delayed = true;
             playback.asked_delay = Some(now.asked_delay);
+            playback.delay_of_added = now.track(now.selected).is_some() && now.pick().is_none();
+            if let Some(moved) = &mut self.moved {
+                moved.looks = 0;
+            }
         } else {
             playback.decided = true;
             playback.wish = Wish::default();
@@ -409,21 +468,31 @@ impl SubtitleMemory {
         self.prepare(now, &mut actions);
         self.restore(now, &mut actions);
         self.confirm(now);
+        if let Some(moved) = &mut self.moved {
+            moved.looks += 1;
+            if moved.looks >= Self::RESTS {
+                self.write_delay();
+            }
+        }
         actions
     }
 
     fn begin(&mut self, now: &Playing) -> &mut Playback {
-        let same = |it: &Playback| it.location == now.location && it.opening == now.opening;
         let before = self.playback.take();
         if let Some(playback) = before {
-            if same(&playback) {
+            if playback.is_of(now) {
                 return self.playback.insert(playback);
             }
+            self.write_delay();
+            let delay = playback.asked_delay;
+            let delay = delay.filter(|_| now.again && !playback.delay_of_added);
             let waits = playback.owed || playback.asked.is_some() && !playback.asked_in_private;
             let own = playback.own.filter(|_| now.again);
             let habit = playback.habit.filter(|_| now.again);
             self.playback = Some(Playback {
                 cleared: playback.cleared && now.again,
+                delayed: delay.is_some(),
+                asked_delay: delay,
                 owed: waits && own.is_some(),
                 own,
                 habit,
@@ -542,15 +611,14 @@ impl SubtitleMemory {
         match wish.pick.clone() {
             Some(Pick::Off) => {
                 *wish = Wish::default();
-                if now.selected.is_some() {
-                    actions.push(Action::Select(None));
-                }
+                actions.push(Action::Restore(None));
                 return;
             }
             Some(Pick::Embedded { id, language }) => {
                 let mut tracks = now.tracks.iter();
                 if tracks.any(|it| it.id == id && it.file.is_none() && it.language == language) {
-                    wish.select(id, now, actions);
+                    *wish = Wish::default();
+                    actions.push(Action::Restore(Some(id)));
                     return;
                 }
                 wish.lost(language.as_deref(), true);
@@ -631,7 +699,11 @@ impl SubtitleMemory {
             if let Some(film) = film
                 && now.pick().is_some()
             {
-                self.choices.keep_delay(film, delay);
+                self.moved = Some(Moved {
+                    film: film.to_owned(),
+                    delay,
+                    looks: 0,
+                });
             }
         }
         if now.film == Film::Nobody {
@@ -639,6 +711,12 @@ impl SubtitleMemory {
             (playback.asked_delay, playback.habit) = (None, None);
             playback.owed = false;
         }
+    }
+}
+
+impl Playback {
+    fn is_of(&self, now: &Playing) -> bool {
+        self.location == now.location && self.opening == now.opening
     }
 }
 

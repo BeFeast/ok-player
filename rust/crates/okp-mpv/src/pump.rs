@@ -196,6 +196,8 @@ struct PumpShared {
     subtitles_asked: Mutex<Vec<(u64, PathBuf)>>,
     /// The threads that look at those files once more. They use the handle.
     subtitle_loaders: Mutex<Vec<JoinHandle<()>>>,
+    /// The engine has not answered [`EventPump::ask`] yet.
+    asking: AtomicBool,
     is_utf_16: Mutex<fn(&Path) -> bool>,
     /// A-B loop writes this client has finished. See [`EventPump::note_ab_loop_write`].
     ab_loop_writes: AtomicU64,
@@ -267,6 +269,7 @@ impl EventPump {
             entry_floor: AtomicI64::new(0),
             subtitles_asked: Mutex::new(Vec::new()),
             subtitle_loaders: Mutex::new(Vec::new()),
+            asking: AtomicBool::new(false),
             is_utf_16: Mutex::new(crate::subtitle_charset::is_utf_16),
             ab_loop_writes: AtomicU64::new(0),
             onset: Mutex::new(OnsetTrace::default()),
@@ -424,6 +427,38 @@ impl EventPump {
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn read_subtitles_with(&self, is_utf_16: fn(&Path) -> bool) {
         *lock(&self.shared.is_utf_16) = is_utf_16;
+    }
+
+    /// Ask the engine itself, for what the snapshot shows only later, but wait no longer than
+    /// `patience`: its core can be busy, and the caller draws the window. None when it does not
+    /// answer in time, also while it still owes the answer before. The thread uses the handle, so
+    /// a shutdown leaves the handle until that is over.
+    pub(crate) fn ask<T: Send + 'static>(
+        &self,
+        patience: Duration,
+        ask: impl FnOnce(&RawReader) -> T + Send + 'static,
+    ) -> Option<T> {
+        if self.shared.asking.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let shared = Arc::clone(&self.shared);
+        let (tell, answer) = std::sync::mpsc::sync_channel(1);
+        let asks = thread::Builder::new()
+            .name("okp-mpv-ask".to_owned())
+            .spawn(move || {
+                let reply = ask(&shared.reader);
+                shared.asking.store(false, Ordering::Release);
+                let _ = tell.send(reply); // nobody may wait for it any more
+            });
+        let Ok(asks) = asks else {
+            self.shared.asking.store(false, Ordering::Release);
+            return None;
+        };
+        let mut threads = lock(&self.shared.subtitle_loaders);
+        threads.retain(|thread| !thread.is_finished());
+        threads.push(asks);
+        drop(threads);
+        answer.recv_timeout(patience).ok()
     }
 
     /// `path` is being added by the command `request_id`.

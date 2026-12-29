@@ -163,7 +163,7 @@ impl Player {
     fn answer(&mut self) {
         for action in std::mem::take(&mut self.waiting) {
             match action {
-                Action::Select(id) => self.now.selected = id,
+                Action::Select(id) | Action::Restore(id) => self.now.selected = id,
                 Action::Delay(seconds) => self.now.delay = seconds,
             }
         }
@@ -692,6 +692,7 @@ fn a_choice_of_a_track_that_is_not_reported_yet_is_kept_when_it_is() {
     player.now.tracks = tracks;
     player.look();
     assert_eq!(player.kept("film"), sidecar(RUSSIAN));
+    player.look();
     assert_eq!(player.kept_delay("film"), Some(-2.0));
     assert!(player.sent.is_empty());
 }
@@ -777,6 +778,153 @@ fn a_choice_right_before_the_film_loads_again_is_kept_too() {
         player.load(&["eng"], listing);
         player.arrive(HEBREW);
         assert_eq!((player.on(), player.kept("film")), (choice, kept));
+    }
+}
+
+/// The next film, the end of the player and a private session do not wait for a poll.
+#[test]
+fn a_choice_right_before_the_film_goes_is_kept_and_goes_on() {
+    for (choice, kept) in [(None, Some(Pick::Off)), (Some(3), sidecar(RUSSIAN))] {
+        let mut player = Player::new("");
+        player.open(&["eng"]);
+        player.arrive(HEBREW);
+        player.arrive(RUSSIAN);
+        player.choose(Some(2));
+        player.set_delay(1.0);
+        player.at_once = false;
+        player.choose(choice);
+        player.set_delay(-2.0);
+        assert_eq!(player.kept("film"), sidecar(HEBREW), "the polls are behind");
+        assert!(player.memory.waits());
+        player.answer();
+        player.memory.settle(Some(&player.now));
+        assert!(!player.memory.waits());
+        assert_eq!(player.kept("film"), kept);
+        assert_eq!(player.kept_delay("film"), Some(-2.0));
+        player.at_once = true;
+        player.next("two", &["eng"]);
+        player.arrive(HEBREW);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), choice);
+    }
+}
+
+#[test]
+fn a_choice_that_the_engine_refused_is_not_kept_when_the_film_goes() {
+    let mut player = Player::new("");
+    player.open(&["eng", "rus"]);
+    player.at_once = false;
+    player.choose(Some(2));
+    player.set_delay(-2.0);
+    player.memory.settle(Some(&player.now));
+    player.memory.settle(None);
+    assert_eq!(player.memory.choices.choice("film"), None);
+    // Nor is what the engine shows of the next film.
+    player.answer();
+    player.now.location = "okpjellyfin://next/Film.mkv".to_owned();
+    player.memory.settle(Some(&player.now));
+    assert_eq!(player.memory.choices.choice("film"), None);
+}
+
+#[test]
+fn a_delay_right_before_the_film_loads_again_is_kept_too() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    player.set_delay(1.0);
+    player.at_once = false;
+    player.set_delay(-2.0);
+    player.at_once = true;
+    player.now.opening = 1;
+    player.now.again = true;
+    let listing = Some(player.listing());
+    player.load(&[], listing.clone());
+    assert!(player.sent.is_empty(), "not the older one");
+    player.now.delay = -2.0; // the shell gives a film that loads again its delay
+    player.look();
+    player.look();
+    assert_eq!(player.kept_delay("film"), Some(-2.0));
+    // The time of a file added by hand is not that of the film.
+    player.add_file(MINE);
+    player.at_once = false;
+    player.set_delay(-3.0);
+    player.at_once = true;
+    player.now.opening = 2;
+    player.load(&[], listing);
+    player.now.delay = -3.0;
+    player.look();
+    player.look();
+    assert_eq!(player.kept_delay("film"), Some(-2.0));
+}
+
+#[test]
+fn a_delay_is_written_once_it_rests() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    for step in 1..20 {
+        player.now.asked_delay = f64::from(step);
+        player.now.delay = f64::from(step);
+        player.memory.asked(Request::Delay, &player.now);
+        if step % 3 == 0 {
+            player.memory.observe(&player.now); // a poll while the key is held
+        }
+        assert_eq!(player.kept_delay("film"), None);
+    }
+    player.look();
+    assert_eq!(player.kept_delay("film"), Some(19.0));
+    // The film goes before that, without a word.
+    player.now.asked_delay = 5.0;
+    player.now.delay = 5.0;
+    player.memory.asked(Request::Delay, &player.now);
+    player.film("another");
+    player.open(&[]);
+    assert_eq!(player.kept_delay("film"), Some(5.0));
+    assert_eq!(player.kept_delay("another"), None);
+    // The same film, opened anew at once, begins with it.
+    player.film("film");
+    player.open(&[]);
+    player.now.asked_delay = 6.0;
+    player.now.delay = 6.0;
+    player.memory.asked(Request::Delay, &player.now);
+    player.open(&[]);
+    assert_eq!(player.now.delay, 6.0);
+}
+
+/// A track comes along the queue, and the poll still shows what was on before that.
+#[test]
+fn a_remembered_choice_wins_over_a_track_that_the_poll_does_not_show_yet() {
+    for (choice, own, carried) in [(Some(1), Some(1), None), (None, None, Some(2))] {
+        let mut player = Player::new("");
+        player.open(&["eng", "rus"]);
+        player.choose(choice);
+        let listing = Some(player.listing());
+        player.now.carried = true;
+        player.now.opening += 1;
+        player.at_once = false;
+        player.now.selected = own;
+        player.now.listing = listing;
+        player.look();
+        assert_eq!(player.sent, [Action::Restore(choice)], "once");
+        player.now.selected = carried;
+        player.answer();
+        assert_eq!(player.on(), choice);
+    }
+}
+
+/// Z is left, the viewer opens another film by hand, and that one never plays.
+#[test]
+fn a_film_opened_by_hand_that_never_loads_hands_on_nothing_of_the_one_before() {
+    for broken in [true, false] {
+        let mut player = Player::new("ru,rus");
+        player.open(&["eng"]);
+        player.choose(None);
+        if broken {
+            player.memory.breaks_off();
+        }
+        // Without it a row was skipped that did not load, and the queue goes on.
+        player.next("two", &["eng"]);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), broken.then_some(2));
+        assert_eq!(player.kept("film"), Some(Pick::Off));
     }
 }
 
@@ -914,6 +1062,7 @@ fn the_delay_comes_back_and_can_be_taken_away() {
     for delay in [1.0, 1.5] {
         player.set_delay(delay);
         player.answer();
+        player.look();
         player.look();
         assert_eq!(player.kept_delay("film"), Some(delay));
     }

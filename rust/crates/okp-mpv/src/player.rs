@@ -427,6 +427,9 @@ pub fn error_description(code: c_int) -> String {
         .into_owned()
 }
 
+/// How long the window may wait for an answer of the engine.
+const ANSWER_PATIENCE: Duration = Duration::from_millis(100);
+
 /// A bare, non-owning handle over which every mpv property read is issued.
 ///
 /// It carries no debug guard, so it is safe to use from the background event
@@ -1910,6 +1913,17 @@ impl Mpv {
         if let Some(pump) = &self.pump {
             pump.note_ab_loop_write();
         }
+    }
+
+    /// The first subtitle that is on and the subtitle delay, asked of the engine itself: what the
+    /// event pump has observed is from before a command that has just returned. None when the
+    /// engine is busy: a window that hangs is worse than an answer that is a poll late.
+    pub fn subtitle_and_delay_now(&self) -> Option<(Option<i64>, f64)> {
+        let asks = |reader: &RawReader| {
+            let subtitle = reader.get_i64("sid").ok()?.filter(|id| *id > 0);
+            Some((subtitle, reader.subtitle_delay().ok()?))
+        };
+        self.pump.as_ref()?.ask(ANSWER_PATIENCE, asks)?
     }
 
     pub fn observed_subtitle_delay(&self) -> f64 {
@@ -5998,6 +6012,43 @@ mod tests {
         );
 
         // Dropping here exercises pump shutdown + terminate ordering.
+    }
+
+    #[test]
+    fn a_question_to_the_engine_is_answered_at_once_or_not_waited_for() {
+        if !enter_real_mpv_case(
+            "engine-question",
+            "player::tests::a_question_to_the_engine_is_answered_at_once_or_not_waited_for",
+        ) {
+            return;
+        }
+        let options = [("ao".to_owned(), "null".to_owned())];
+        let mut mpv = Mpv::new_headless_with_options(&options)
+            .expect("libmpv must be loadable for okp-mpv tests");
+        assert_eq!(mpv.subtitle_and_delay_now(), None, "there is no pump yet");
+        mpv.mark_ui_thread();
+        mpv.start_event_pump_without_audio_devices();
+        for delay in [0.5, -2.5, 0.0] {
+            mpv.set_subtitle_delay(delay).unwrap();
+            assert_eq!(mpv.subtitle_and_delay_now(), Some((None, delay)));
+        }
+        #[cfg(debug_assertions)]
+        assert_eq!(mpv.blocking_read_violations(), 0);
+
+        // The engine is busy. The window goes on, and asks nothing more meanwhile.
+        let (free, busy) = mpsc::channel::<()>();
+        let pump = mpv.pump.as_ref().unwrap();
+        let asked = Instant::now();
+        let answer = pump.ask(Duration::from_millis(20), move |_| busy.recv().is_ok());
+        assert_eq!(answer, None);
+        assert_eq!(mpv.subtitle_and_delay_now(), None);
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        free.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while mpv.subtitle_and_delay_now().is_none() {
+            assert!(Instant::now() < deadline, "it never answers again");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
