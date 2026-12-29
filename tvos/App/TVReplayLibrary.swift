@@ -139,6 +139,8 @@ struct TVReplayLibrary: View {
     @State private var player: AVPlayer?
     @State private var timeObserver: Any?
     @State private var pauseObserver: NSKeyValueObservation?
+    @State private var failureObserver: NSKeyValueObservation?
+    @State private var lastPosition: Double?
 
     var body: some View {
         Group {
@@ -284,28 +286,50 @@ struct TVReplayLibrary: View {
             player.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000),
                         toleranceBefore: .zero, toleranceAfter: .zero)
         }
-        let connection = connection
+        lastPosition = seconds
         active = video
         self.player = player
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 1),
                                                       queue: .main) { time in
-            connection.send("progress", id: video.id, position: time.seconds)
+            Task { @MainActor in
+                guard self.player === player, player.timeControlStatus == .playing else { return }
+                recordProgress(player: player, seconds: time.seconds)
+            }
         }
         pauseObserver = player.observe(\.timeControlStatus, options: [.new]) { observed, _ in
             if observed.timeControlStatus == .paused {
-                connection.send("progress", id: video.id, position: observed.currentTime().seconds)
+                Task { @MainActor in
+                    guard self.player === observed, observed.timeControlStatus == .paused else { return }
+                    recordProgress(player: observed, seconds: observed.currentTime().seconds)
+                }
+            }
+        }
+        failureObserver = player.currentItem?.observe(\.status, options: [.initial, .new]) { item, _ in
+            if item.status == .failed {
+                Task { @MainActor in
+                    guard self.player === player else { return }
+                    finish(player)
+                    problem = "Could not play the shared copy."
+                }
             }
         }
         player.play()
+    }
+
+    private func recordProgress(player: AVPlayer, seconds: Double) {
+        guard player.currentItem?.status == .readyToPlay, let active, seconds.isFinite,
+              seconds > 0, lastPosition != seconds else { return }
+        lastPosition = seconds
+        connection.send("progress", id: active.id, position: seconds)
     }
 
     private func finish(_ player: AVPlayer) {
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
         pauseObserver = nil
-        if let active {
-            connection.send("progress", id: active.id, position: player.currentTime().seconds)
-        }
+        failureObserver = nil
+        recordProgress(player: player, seconds: player.currentTime().seconds)
+        lastPosition = nil
         connection.send("close")
         player.pause()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
