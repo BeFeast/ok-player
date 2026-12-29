@@ -504,6 +504,31 @@ final class JellyfinSubtitleMemoryTests: XCTestCase {
         XCTAssertEqual(selected, 3, "the language of Settings")
     }
 
+    /// The session has brought the track itself where the rows have the same ones. With two of one
+    /// language that one stays, and not the first of its language.
+    func testAStepLeavesTheTrackThatTheSessionBroughtAlong() {
+        open(embedded: ["eng", "heb", "heb"])
+        choose(3)
+        for name in ["two", "three"] {
+            film = name
+            carried = true
+            open(embedded: ["eng", "heb", "heb"], listed: false, step: true)
+            pick(3)
+            listing = JellyfinSubtitleReply(tracks: server)
+            look()
+            arrive(hebrew)
+            XCTAssertEqual(selected, 3, name)
+            XCTAssertNil(memory.choice(for: name))
+        }
+        // The rows differ from here on, and the language goes along all the same.
+        film = "four"
+        carried = false
+        open(embedded: ["eng"], step: true)
+        arrive(russian)
+        arrive(hebrew)
+        XCTAssertEqual(selected, 3)
+    }
+
     func testAStepTakesNothingFromAPrivateSessionOrFromBeforeSomethingElseThatPlayed() {
         film = nil
         open(embedded: ["eng", "heb"])
