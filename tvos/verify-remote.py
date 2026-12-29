@@ -78,7 +78,16 @@ class Server:
              "Level": 120 if hevc else 40, "Width": 1920, "Height": 1080, "BitRate": self.rate,
              "VideoRangeType": "HDR10" if self.film == "hdr10" else "SDR"},
             {"Type": "Audio", "Index": 1, "Codec": "flac" if hevc else "ac3", "Channels": 2},
+            {"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "IsTextSubtitleStream": True},
+            {"Type": "Subtitle", "Index": 3, "Codec": "subrip", "Language": "heb", "IsTextSubtitleStream": True},
+            {"Type": "Subtitle", "Index": 4, "Codec": "PGSSUB", "Language": "eng", "IsTextSubtitleStream": False},
         ]
+
+    def text(self, index):
+        """A line for every second that says which second it is."""
+        said = "Second {}." if index == 2 else "שנייה {}, David."
+        return "\n".join(f"{n + 1}\n00:{n // 60:02}:{n % 60:02},000 --> 00:{n // 60:02}:{n % 60:02},900\n{said.format(n)}\n"
+                         for n in range(SECONDS))
 
     def copies(self, query):
         return self.codec in query["VideoCodec"].split(",") and (
@@ -168,7 +177,7 @@ class Server:
                       "RESOLUTION=1920x1080,FRAME-RATE=24", f"main.m3u8?{raw}",
                       encoded, f"main.m3u8?{raw}&AllowVideoStreamCopy=false"]
         else:
-            # A film with a text subtitle. The proxy leaves its playlist out.
+            # The server's own list of the subtitles. The proxy puts another in its place.
             lines += ['#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",DEFAULT=NO,FORCED=NO,AUTOSELECT=YES,'
                       f'URI="{fake.hover.EDITION}/Subtitles/2/subtitles.m3u8?SegmentLength=30&ApiKey=fixture",LANGUAGE="eng"',
                       '#EXT-X-STREAM-INF:BANDWIDTH=9640000,VIDEO-RANGE=SDR,CODECS="avc1.640028,ac-3",'
@@ -217,6 +226,10 @@ class Jellyfin(fake.Fixture):
             self.reply(film.master(query, uri.query).encode(), "application/vnd.apple.mpegurl")
         elif path == f"/Videos/{MOVIE}/main.m3u8":
             self.reply(film.playlist(query, uri.query).encode(), "application/vnd.apple.mpegurl")
+        elif match := re.fullmatch(rf"/Videos/{MOVIE}/{fake.hover.EDITION}/Subtitles/([23])/0/Stream\.srt", path):
+            # The first time it reads the whole film to take the text out of it.
+            time.sleep(self.server.text_delay)
+            self.reply(film.text(int(match[1])).encode(), "text/plain")
         elif match := re.fullmatch(rf"/Videos/{MOVIE}/hls1/main/(-?\d+)\.(ts|mp4)", path):
             asked = time.monotonic()
             try:
@@ -386,10 +399,12 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--film", choices=["hevc", "h264", "hdr10"], default="hevc")
     parser.add_argument("--slow", type=float, default=0)
+    parser.add_argument("--text-delay", type=float, default=0, help="seconds until the server has the subtitles")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder, \
             ThreadingHTTPServer(("127.0.0.1", args.server_port), Jellyfin) as server:
         server.film = Server(args.ffmpeg, Path(folder), args.film, args.slow)
+        server.text_delay = args.text_delay
         print("ready", flush=True)
         server.fixture = (fake.movie(SECONDS), {}, b"", b"")
         server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
