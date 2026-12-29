@@ -498,8 +498,11 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         try await signIn(try makeMedia(seconds: 120), seconds: 120)
         client.dispatch(.subtitles(action: .updateSettings(autoLoadExternal: false)))
         app.followSubtitleCommands(of: client)
-        app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", position: 0, fromStart: true, wanted: { true },
-                                       failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
+        // A row of a playlist keeps its address.
+        let item = try XCTUnwrap(UUID(uuidString: "c30fc5b6-3d8e-4a96-a5a9-30e70298a452"))
+        let film = SavedPlaylistSource.jellyfin(profile: try XCTUnwrap(app.jellyfinLibrary.playlistProfile), item: item,
+                                                edition: "911e248912bd4b6698692c0fc76d6bb8")
+        try await app.playSavedPlaylist(SavedPlaylist(id: UUID(), label: "Evening", content: .snapshot(entries: [.init(label: "Film", source: film)])))
         try await wait("the film plays") { client.store.snapshot.status == .playing && client.store.snapshot.duration != nil }
         let address = try XCTUnwrap(client.store.snapshot.source?.location)
         // As Get Subtitles does.
