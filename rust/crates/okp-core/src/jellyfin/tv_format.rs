@@ -79,6 +79,11 @@ impl Tv {
         }
     }
 
+    /// Only AVPlayer takes its copies in fragmented MP4.
+    pub(super) fn is_avplayer(&self) -> bool {
+        self.fmp4
+    }
+
     fn channels(&self, codec: &str) -> u64 {
         match codec {
             "aac" => self.aac,
@@ -94,6 +99,17 @@ pub(super) struct Format {
     /// The part of the query after the ids.
     pub(super) query: String,
     pub(super) copies_video: bool,
+}
+
+impl Format {
+    /// What the times of its segments count from.
+    pub(super) fn clock(&self) -> super::tv_subtitles::Clock {
+        if self.query.contains("SegmentContainer=mp4") {
+            super::tv_subtitles::Clock::Film
+        } else {
+            super::tv_subtitles::Clock::TransportStream
+        }
+    }
 }
 
 /// `safe`: a copy has failed before.

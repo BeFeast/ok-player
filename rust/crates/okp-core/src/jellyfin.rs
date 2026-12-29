@@ -41,6 +41,7 @@ mod transport;
 mod trickplay;
 mod tv_format;
 mod tv_proxy;
+mod tv_subtitles;
 mod viewing;
 mod visibility;
 
@@ -880,9 +881,10 @@ impl Jellyfin {
                         return Ok(reply);
                     }
                     Action::TvTimes => {
-                        return Ok(
-                            json!({"times":self.tv_stream.as_ref().map(|s| s.proxy.times())}),
-                        );
+                        return Ok(json!({
+                            "times":self.tv_stream.as_ref().map(|s| s.proxy.times()),
+                            "subtitles":self.tv_stream.as_ref().map(|s| s.proxy.subtitles()),
+                        }));
                     }
                     Action::TvStop => {
                         TvStream::end(&mut self.tv_stream, &self.viewing);

@@ -2,6 +2,7 @@
 //! No redirect or server-provided URL may move an authenticated request to
 //! another origin.
 
+use super::tv_subtitles::Subtitles;
 use super::visibility::Visibility;
 use serde_json::Value;
 use std::{
@@ -647,6 +648,12 @@ impl Server {
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
         let id = super::direct::file_source_id(source).ok_or(Failure::NoDirectPlay)?;
         let format = super::tv_format::choose(source, tv, safe);
+        // Media3 has a menu of its own to build first, so only AVPlayer is offered them.
+        let subtitles = if tv.is_avplayer() {
+            Subtitles::of(source, &id, format.clock())
+        } else {
+            Subtitles::default()
+        };
         let session = Uuid::new_v4().simple();
         let device = self.device_id;
         let master = format!(
@@ -661,6 +668,7 @@ impl Server {
             item,
             &master,
             start,
+            subtitles,
             move |path, range| reader.tv_resource(path, range),
             move || {
                 // Scope cancellation to this player even when a new session
@@ -685,6 +693,8 @@ impl Server {
         if self.stopped() {
             return Err(Failure::Expired);
         }
+        // Taking the text out of a large film reads all of it.
+        let text = path.contains("/Subtitles/");
         let mut get = self
             .agent()
             .get(format!("{}{path}", self.base))
@@ -695,7 +705,7 @@ impl Server {
         }
         let response = get
             .config()
-            .timeout_global(Some(Duration::from_secs(42)))
+            .timeout_global(Some(Duration::from_secs(if text { 900 } else { 42 })))
             .build()
             .call();
         Self::checked(path, response)

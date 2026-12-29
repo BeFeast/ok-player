@@ -70,6 +70,11 @@ pub fn is_reordered_for_left_to_right<'a>(texts: impl IntoIterator<Item = &'a st
     reordered > natural
 }
 
+#[must_use]
+pub fn has_right_to_left(text: &str) -> bool {
+    text.chars().any(is_right_to_left)
+}
+
 const fn is_right_to_left(c: char) -> bool {
     matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}')
 }

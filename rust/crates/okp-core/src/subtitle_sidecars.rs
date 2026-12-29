@@ -61,6 +61,27 @@ impl Language {
                 .any(|alias| alias.eq_ignore_ascii_case(code))
     }
 
+    /// The language of a code as a film or a server writes it, `pt-BR` included.
+    pub(crate) fn of_code(code: &str) -> Option<Self> {
+        let code = code.split(['-', '_']).next().unwrap_or_default();
+        Self::name_of_code(code)
+            .and_then(Self::from_tag)
+            .filter(|language| !matches!(language.alpha3, "und" | "mis" | "mul" | "zxx"))
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        self.name
+    }
+
+    /// The shortest code, as BCP 47 wants it.
+    pub(crate) fn tag(self) -> &'static str {
+        if self.alpha2.is_empty() {
+            self.alpha3
+        } else {
+            self.alpha2
+        }
+    }
+
     /// One name for `en`, `eng` and the older three-letter codes.
     pub(crate) fn name_of_code(code: &str) -> Option<&'static str> {
         let code = if code.eq_ignore_ascii_case("iw") {

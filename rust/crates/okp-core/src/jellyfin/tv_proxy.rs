@@ -1,7 +1,10 @@
 //! A per-playback loopback origin for AVPlayer. Only the master supplied by
 //! PlaybackInfo and resources referenced by its playlists have local routes.
 //! The authenticated transport, query strings and upstream errors stay here.
-use super::Failure;
+use super::{
+    Failure,
+    tv_subtitles::{Asked, Report, Subtitles},
+};
 use crate::sha256sums::sha256_hex;
 use std::{
     collections::HashMap,
@@ -19,6 +22,9 @@ use uuid::Uuid;
 
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MAX_ROUTES: usize = 32768;
+const MAX_SUBTITLES: u64 = 16 * 1024 * 1024;
+/// AVPlayer gives a request up after about a minute. Meanwhile the picture goes on.
+const TEXT_PATIENCE: Duration = Duration::from_secs(40);
 type Get = dyn Fn(&str, Option<&str>) -> Result<Response<ureq::Body>, Failure> + Send + Sync;
 
 /// Milliseconds the server took to answer, first request of each kind.
@@ -32,6 +38,7 @@ pub(super) struct Times {
 
 pub(super) struct Proxy {
     times: Arc<Mutex<Times>>,
+    subtitles: Arc<Subtitles>,
     url: String,
     done: Arc<AtomicBool>,
     listener: thread::Thread,
@@ -43,6 +50,7 @@ impl Proxy {
         item: Uuid,
         master: &str,
         start: f64,
+        subtitles: Subtitles,
         get: impl Fn(&str, Option<&str>) -> Result<Response<ureq::Body>, Failure>
         + Send
         + Sync
@@ -55,9 +63,11 @@ impl Proxy {
             .set_nonblocking(true)
             .map_err(|_| Failure::Unavailable)?;
         let local = socket.local_addr().map_err(|_| Failure::Unavailable)?;
+        let subtitles = Arc::new(subtitles);
         let mut routes = Routes {
             origin: origin.parse().map_err(|_| Failure::InvalidServer)?,
             item,
+            subtitles: Arc::clone(&subtitles),
             prefix: Uuid::new_v4(),
             bytes: 0,
             paths: HashMap::new(),
@@ -68,7 +78,7 @@ impl Proxy {
         let session = Arc::new(Session {
             routes: Mutex::new(routes),
             done: done.clone(),
-            get: Box::new(get),
+            get: Arc::new(get),
             start: if start.is_finite() {
                 start.max(0.0)
             } else {
@@ -76,6 +86,7 @@ impl Proxy {
             },
             first: Mutex::default(),
             times: Arc::default(),
+            subtitles: Arc::clone(&subtitles),
         });
         let times = Arc::clone(&session.times);
         let worker = thread::Builder::new()
@@ -107,6 +118,7 @@ impl Proxy {
             .map_err(|_| Failure::Unavailable)?;
         Ok(Self {
             times,
+            subtitles,
             url,
             done,
             listener: worker.thread().clone(),
@@ -120,6 +132,10 @@ impl Proxy {
     pub(super) fn times(&self) -> Times {
         *self.times.lock().unwrap()
     }
+
+    pub(super) fn subtitles(&self) -> Report {
+        self.subtitles.report()
+    }
 }
 
 impl Drop for Proxy {
@@ -130,6 +146,7 @@ impl Drop for Proxy {
 }
 
 struct Routes {
+    subtitles: Arc<Subtitles>,
     origin: Uri,
     item: Uuid,
     prefix: Uuid,
@@ -254,7 +271,11 @@ impl Routes {
         None
     }
 
-    fn rewrite(&mut self, input: &str) -> Result<String, Failure> {
+    fn directory(&self) -> String {
+        format!("/{}", self.prefix.simple())
+    }
+
+    fn rewrite(&mut self, input: &str, master: bool) -> Result<String, Failure> {
         // Jellyfin breaks lines with CRLF on some systems.
         let mut lines = input
             .lines()
@@ -265,6 +286,9 @@ impl Routes {
             return Err(Failure::InvalidReply);
         }
         let mut result = String::from("#EXTM3U\n");
+        if master {
+            result.push_str(&self.subtitles.media(&self.directory()));
+        }
         while let Some(line) = lines.next() {
             if !line.starts_with('#') {
                 result.push_str(&self.register(line, false)?);
@@ -280,23 +304,26 @@ impl Routes {
                 continue;
             } else if line.starts_with("#EXT-X-STREAM-INF:") {
                 // The base layer is played, so the Dolby Vision label has nothing to match.
-                // The subtitles that the other label names are left out below.
+                // The server's own subtitles are left out below: ours take their place.
                 let line = without(line, "SUPPLEMENTAL-CODECS")?;
                 let line = without(&line, "SUBTITLES")?;
                 if line.contains("URI=") {
                     return Err(Failure::InvalidReply);
                 }
                 result.push_str(&line);
+                if master && !self.subtitles.is_empty() {
+                    result.push_str(",SUBTITLES=\"subs\"");
+                }
             } else if !line.starts_with("#EXT")
                 || line.starts_with("#EXT-X-IMAGE-STREAM-INF:")
                 || line
                     .strip_prefix("#EXT-X-MEDIA:")
                     .is_some_and(|media| media.split(',').any(|part| part == "TYPE=SUBTITLES"))
             {
-                // Jellyfin advertises optional Trickplay thumbnails and text
-                // subtitles in the master. They have their own authenticated
-                // playlists outside the video routes. Omit them without
-                // granting access to them.
+                // Jellyfin advertises optional Trickplay thumbnails, and text
+                // subtitles when a request names a track. They have their own
+                // authenticated playlists outside the video routes. Omit them
+                // without granting access to them.
                 continue;
             } else if let Some((before, attr)) = line.split_once("URI=\"") {
                 let (uri, after) = attr.split_once('"').ok_or(Failure::InvalidReply)?;
@@ -358,9 +385,10 @@ struct Session {
     start: f64,
     first: Mutex<First>,
     times: Arc<Mutex<Times>>,
+    subtitles: Arc<Subtitles>,
     routes: Mutex<Routes>,
     done: Arc<AtomicBool>,
-    get: Box<Get>,
+    get: Arc<Get>,
 }
 
 fn reject(stream: &mut TcpStream, code: &str) -> io::Result<()> {
@@ -429,7 +457,74 @@ impl Session {
         response
     }
 
-    fn serve(&self, mut stream: TcpStream) -> io::Result<()> {
+    /// The viewer's track. Its text is read once, beside the requests for the picture: the
+    /// server may need minutes to take it out of a large film for the first time.
+    fn serve_text(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        head: bool,
+        asked: Asked,
+    ) -> io::Result<()> {
+        let (item, directory) = {
+            let routes = self.routes.lock().unwrap();
+            (routes.item, routes.directory())
+        };
+        let (track, part) = match asked {
+            Asked::Playlist(track) => (track, None),
+            Asked::Part(track, part) => (track, Some(part)),
+        };
+        if !head && let Some(path) = self.subtitles.wanted(item, track) {
+            // The text may outlast the film. It holds neither the listener nor a request.
+            let (session, subtitles) = (Arc::downgrade(self), Arc::clone(&self.subtitles));
+            let reading = Arc::clone(&self.get);
+            let spawned = thread::Builder::new()
+                .name("tv-hls-text".into())
+                .spawn(move || {
+                    let text = reading(&path, None).and_then(|response| {
+                        if response.status() != 200 {
+                            return Err(Failure::Unavailable);
+                        }
+                        let mut text = Vec::new();
+                        let mut body = response.into_body().into_reader().take(MAX_SUBTITLES + 1);
+                        body.read_to_end(&mut text)
+                            .map_err(|_| Failure::Unavailable)?;
+                        if text.len() as u64 > MAX_SUBTITLES || session.strong_count() == 0 {
+                            return Err(Failure::InvalidReply);
+                        }
+                        Ok(text)
+                    });
+                    subtitles.arrived(track, text);
+                });
+            if spawned.is_err() {
+                self.subtitles.arrived(track, Err(Failure::Unavailable));
+            }
+        }
+        let (mime, data) = match part {
+            None => (
+                "application/vnd.apple.mpegurl",
+                self.subtitles.playlist(&directory, track),
+            ),
+            Some(_) if head => ("text/vtt", String::new()),
+            Some(part) => {
+                let stopped = || self.done.load(Ordering::Acquire);
+                match self.subtitles.part(track, part, TEXT_PATIENCE, stopped) {
+                    Some(text) => ("text/vtt", text),
+                    None => return reject(&mut stream, "503 Service Unavailable"),
+                }
+            }
+        };
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            data.len()
+        )?;
+        if !head {
+            stream.write_all(data.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn serve(self: &Arc<Self>, mut stream: TcpStream) -> io::Result<()> {
         // Darwin can inherit O_NONBLOCK from the listening socket. The worker
         // reads the HTTP request with a timeout even when accept precedes GET.
         stream.set_nonblocking(false)?;
@@ -445,6 +540,19 @@ impl Session {
             _ => return reject(&mut stream, "405 Method Not Allowed"),
         };
         let name = words.next().unwrap_or_default();
+        let text = {
+            let routes = self.routes.lock().unwrap();
+            name.strip_prefix(&format!("{}/", routes.directory()))
+                .and_then(|name| self.subtitles.asked(name))
+        };
+        if let Some(asked) = text {
+            // Read what else the player says, or closing the connection resets it.
+            let mut header = String::new();
+            while reader.read_line(&mut header)? > 2 {
+                header.clear();
+            }
+            return self.serve_text(stream, head, asked);
+        }
         let Some(path) = self.routes.lock().unwrap().paths.get(name).cloned() else {
             return reject(&mut stream, "404 Not Found");
         };
@@ -491,7 +599,7 @@ impl Session {
                 return reject(&mut stream, "502 Bad Gateway");
             }
             let mut routes = self.routes.lock().unwrap();
-            let Ok(mut data) = routes.rewrite(&body) else {
+            let Ok(mut data) = routes.rewrite(&body, name.ends_with("/master.m3u8")) else {
                 drop(routes);
                 return reject(&mut stream, "502 Bad Gateway");
             };
@@ -587,7 +695,7 @@ mod tests {
         let (notify, stopped) = mpsc::channel();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let proxy = Proxy::start(ORIGIN, id, &master, 0.0, move |path, range| {
+        let proxy = Proxy::start(ORIGIN, id, &master, 0.0, Subtitles::default(), move |path, range| {
             seen.lock().unwrap().push((path.to_owned(), range.map(str::to_owned)));
             let reply = Response::builder().header("Set-Cookie", "secret");
             Ok(if path.contains("master.m3u8") {
@@ -666,6 +774,7 @@ mod tests {
             id,
             &format!("/Videos/{id}/master.m3u8"),
             0.0,
+            Subtitles::default(),
             move |path, _| {
                 sent.send(path.to_owned()).unwrap();
                 let data = if path.ends_with("master.m3u8") {
@@ -701,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn a_film_with_text_subtitles_plays_without_them() {
+    fn the_subtitles_that_the_server_lists_itself_are_left_out() {
         let id = Uuid::new_v4();
         let (sent, received) = mpsc::channel();
         let proxy = Proxy::start(
@@ -709,6 +818,7 @@ mod tests {
             id,
             &format!("/Videos/{id}/master.m3u8"),
             0.0,
+            Subtitles::default(),
             move |path, _| {
                 sent.send(path.to_owned()).unwrap();
                 let data = if path.ends_with("master.m3u8") {
@@ -753,6 +863,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_chosen_track_is_read_once_and_a_refused_one_leaves_the_film_playing() {
+        let id = Uuid::new_v4();
+        let asked = Asked::default();
+        let seen = Arc::clone(&asked);
+        let source = serde_json::json!({"RunTimeTicks": 1_300_000_000_u64, "MediaStreams": [
+            {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"rus"},
+            {"Type":"Subtitle","Index":5,"Codec":"subrip","Language":"heb"},
+        ]});
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            0.0,
+            Subtitles::of(&source, "edition", super::super::tv_subtitles::Clock::Film),
+            move |path, _| {
+                seen.lock().unwrap().push(path.to_owned());
+                if path.contains("/Subtitles/5/") {
+                    return Err(Failure::Unavailable);
+                }
+                let data = if path.contains("/Subtitles/2/") {
+                    "1\n00:01:01,000 --> 00:01:02,500\nПривет\n"
+                } else {
+                    film(path)
+                };
+                Ok(Response::new(ureq::Body::builder().data(data)))
+            },
+            || {},
+        )
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        let master = load(&url, url.path(), "");
+        assert!(master.contains("NAME=\"Russian\"") && master.contains("NAME=\"Hebrew\""));
+        let stream = master.lines().find(|l| l.starts_with("#EXT-X-STREAM-INF"));
+        assert!(stream.unwrap().ends_with(",SUBTITLES=\"subs\""), "{master}");
+        let lists: Vec<_> = master
+            .lines()
+            .filter_map(|l| l.strip_prefix("#EXT-X-MEDIA:")?.split("URI=\"").nth(1))
+            .map(|uri| uri.trim_end_matches('"').to_owned())
+            .collect();
+        assert_eq!(asked.lock().unwrap().len(), 1, "nobody chose a track yet");
+        let part = |list: &str, at: usize| {
+            let list = load(&url, list, "User-Agent: player\r\n");
+            assert!(list.starts_with("HTTP/1.1 200"), "{list}");
+            let part = list.lines().filter(|l| l.ends_with(".vtt")).nth(at);
+            load(&url, part.unwrap(), "")
+        };
+        assert!(!part(&lists[0], 0).contains("Привет"));
+        let second = part(&lists[0], 1);
+        assert!(
+            second.ends_with("00:01:01.000 --> 00:01:02.500\nПривет\n\n"),
+            "{second}"
+        );
+        assert!(part(&lists[1], 0).starts_with("HTTP/1.1 503"));
+        assert!(load(&url, master.lines().last().unwrap(), "").contains("#EXT-X-ENDLIST"));
+        let asked = asked.lock().unwrap();
+        let texts = asked.iter().filter(|path| path.contains("/Subtitles/2/"));
+        assert_eq!(
+            texts.collect::<Vec<_>>(),
+            [&format!(
+                "/Videos/{}/edition/Subtitles/2/0/Stream.srt",
+                id.simple()
+            )]
+        );
+        assert!(load(&url, &lists[0].replace("subtitles-0", "subtitles-9"), "").contains("404"));
+    }
+
     /// What Jellyfin 12.4 answers for a copied HDR film.
     fn film(path: &str) -> &'static str {
         if path.contains("master.m3u8") {
@@ -792,7 +969,8 @@ mod tests {
             seen.lock().unwrap().push(name.to_owned());
             Ok(Response::new(ureq::Body::builder().data(film(path))))
         };
-        let proxy = Proxy::start(ORIGIN, id, &master, start, get, || {}).unwrap();
+        let proxy =
+            Proxy::start(ORIGIN, id, &master, start, Subtitles::default(), get, || {}).unwrap();
         let url = proxy.url().parse().unwrap();
         (proxy, url, asked)
     }
@@ -860,6 +1038,7 @@ mod tests {
     fn playlists_cannot_expand_the_authenticated_origin_or_item() {
         let id = Uuid::new_v4();
         let mut routes = Routes {
+            subtitles: Arc::default(),
             origin: ORIGIN.parse().unwrap(),
             item: id,
             prefix: Uuid::new_v4(),
@@ -888,14 +1067,17 @@ mod tests {
             "/System/Info",
             "main.m3u8#fragment",
         ] {
-            assert!(routes.rewrite(&format!("#EXTM3U\n{path}\n")).is_err());
+            assert!(
+                routes.rewrite(&format!("#EXTM3U\n{path}\n")).is_err(),
+                false
+            );
             assert!(
                 routes
-                    .rewrite(&format!("#EXTM3U\n#EXT-X-MAP:URI=\"{path}\"\n"))
+                    .rewrite(&format!("#EXTM3U\n#EXT-X-MAP:URI=\"{path}\"\n"), false)
                     .is_err()
             );
             let sound = format!("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"{path}\"\n");
-            assert!(routes.rewrite(&sound).is_err());
+            assert!(routes.rewrite(&sound, false).is_err());
         }
         let other = Uuid::new_v4();
         assert!(
@@ -913,6 +1095,7 @@ mod tests {
             id,
             &format!("/Videos/{id}/master.m3u8"),
             0.0,
+            Subtitles::default(),
             |_, _| {
                 Ok(Response::builder()
                     .status(302)
