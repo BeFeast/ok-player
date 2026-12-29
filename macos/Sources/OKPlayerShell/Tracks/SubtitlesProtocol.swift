@@ -9,8 +9,9 @@ enum SubtitleCueStep: String, Codable, CaseIterable, Equatable {
 }
 
 enum SubtitleAction: Codable, Equatable {
-    /// `kept`: the viewer had it before the film opened again at the same address.
-    case preloadJellyfin(path: String, language: String, sourceGeneration: UInt64, kept: Bool = false)
+    /// `kept`: the viewer had it before the film opened again at the same address. `location` is the
+    /// address the file belongs to: another film can open before its generation is read.
+    case preloadJellyfin(path: String, language: String, sourceGeneration: UInt64, kept: Bool = false, location: String? = nil)
     /// The choice for this film: no pick of the viewer that goes on along the queue. Only what is
     /// remembered for the first film of a queue goes on.
     case restore(id: Int64? = nil, path: String? = nil, remembered: Bool = false)

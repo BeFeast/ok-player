@@ -2721,10 +2721,11 @@ extension JellyfinLibrary {
     /// The session brings a film back only after a launch, when nothing is kept out yet. A Retry keeps the source.
     private func noteOpenFilm(_ snapshot: SessionSnapshot, privateSession guest: Bool) {
         let open = snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
+        // Something else has opened. A film that only closes leaves the offer.
+        if let source = snapshot.source, source.location != openFilm { followingEpisode = nil }
         if open != openFilm {
             openFilm = open
             openFilmSettles = open != nil
-            if open != nil { followingEpisode = nil }
         }
         guard let open else { return }
         if openFilmSettles, snapshot.status == .playing || snapshot.status == .paused {

@@ -62,6 +62,10 @@ pub enum SubtitleAction {
         /// comes back also when files are not loaded by themselves.
         #[serde(default)]
         kept: bool,
+        /// The address that the file belongs to. The shell reads it and the generation one after
+        /// the other, and another film can open between the two.
+        #[serde(default)]
+        location: Option<String>,
     },
     /// The choice that a shell remembers for this film, or makes by the language of Settings: a
     /// track, Off, or the track from the file at `path`, once the player has it: before that nothing

@@ -2491,6 +2491,7 @@ impl Session {
                 language,
                 source_generation,
                 kept,
+                location,
             } => {
                 let mut state = lock(&self.shared.state);
                 state.refresh(engine, Instant::now());
@@ -2501,14 +2502,17 @@ impl Session {
                     || !snapshot.source.as_ref().is_some_and(|source| {
                         source.kind == SourceKind::Url
                             && okp_core::jellyfin::is_direct_play(&source.location)
+                            && location.as_ref().is_none_or(|it| *it == source.location)
                     })
                     || !kept
                         && lock(&self.settings)
                             .as_ref()
                             .is_some_and(|store| !store.subtitle_auto_load_external())
-                    || state.tracks.subtitle_from(path).is_some()
                 {
                     return DispatchResult::NoOp {};
+                }
+                if state.tracks.subtitle_from(path).is_some() {
+                    return DispatchResult::Applied {}; // the player has it already
                 }
                 let file = Path::new(path);
                 if !(2..=3).contains(&language.len())

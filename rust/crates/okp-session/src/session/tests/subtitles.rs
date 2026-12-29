@@ -14,16 +14,18 @@ fn jellyfin_preloads_are_scoped_to_the_playing_edition_and_do_not_change_selecti
     let (session, fake) = session_with_profile(dir.path());
     let file = tempfile::Builder::new().suffix(".srt").tempfile().unwrap();
     let path = file.path().to_str().unwrap();
-    let give = |generation, language: &str, kept| {
+    let give_at = |generation, language: &str, kept, location: Option<&str>| {
         session.dispatch(&Command::Subtitles {
             action: SubtitleAction::PreloadJellyfin {
                 path: path.to_owned(),
                 language: language.to_owned(),
                 source_generation: generation,
                 kept,
+                location: location.map(str::to_owned),
             },
         })
     };
+    let give = |generation, language: &str, kept| give_at(generation, language, kept, None);
     let load = |generation, language: &str| give(generation, language, false);
     let open_source = |source| {
         assert!(matches!(
@@ -58,6 +60,11 @@ fn jellyfin_preloads_are_scoped_to_the_playing_edition_and_do_not_change_selecti
     assert!(sub_settings(&session).primary_tracks[0].selected);
     let next = open_source(MediaSource::url("okpjellyfin://second/movie.mkv"));
     assert_eq!(load(generation, "rus"), DispatchResult::NoOp {});
+    // The number is that of the second film already, and the file that of the first one.
+    let first = Some("okpjellyfin://first/movie.mkv");
+    for kept in [false, true] {
+        assert_eq!(give_at(next, "rus", kept, first), DispatchResult::NoOp {});
+    }
     for enabled in [false, true] {
         session.dispatch(&Command::Subtitles {
             action: SubtitleAction::UpdateSettings {
@@ -74,10 +81,12 @@ fn jellyfin_preloads_are_scoped_to_the_playing_edition_and_do_not_change_selecti
             assert_eq!(load(next, "rus"), DispatchResult::NoOp {});
             // What the viewer had before the film opened again comes back all the same, once.
             assert_eq!(give(generation, "rus", true), DispatchResult::NoOp {});
-            assert_eq!(give(next, "rus", true), DispatchResult::Applied {});
+            let second = Some("okpjellyfin://second/movie.mkv");
+            let given = give_at(next, "rus", true, second);
+            assert_eq!(given, DispatchResult::Applied {});
             let track = mpv_sub(1, "rus", "subrip", true, Some(path), false);
             fake.publish(|observation| observation.tracks = vec![track], vec![]);
-            assert_eq!(give(next, "rus", true), DispatchResult::NoOp {});
+            assert_eq!(give(next, "rus", true), DispatchResult::Applied {});
             fake.publish(|observation| observation.tracks.clear(), vec![]);
         }
     }

@@ -1096,11 +1096,14 @@ extension JellyfinViewingTests {
             library.play(titles[2]) { _, _ in }
         }
         XCTAssertEqual(another.followed, [], "the viewer opened another episode")
-        let elsewhere = try opened { library in
-            let other = MediaSource(kind: .url, location: "okpjellyfin://playlist/movie.mp4")
-            library.observePlayback(SessionSnapshot(status: .opening, source: other), privateSession: false)
+        for other in [MediaSource(kind: .url, location: "okpjellyfin://playlist/movie.mp4"), MediaSource(kind: .local, location: "/clip.mkv")] {
+            let elsewhere = try opened { library in
+                library.observePlayback(SessionSnapshot(status: .opening, source: other), privateSession: false)
+            }
+            XCTAssertEqual(elsewhere.followed, [], "\(other.location) came from elsewhere")
         }
-        XCTAssertEqual(elsewhere.followed, [], "another film came from elsewhere")
+        let closed = try opened { $0.observePlayback(SessionSnapshot(), privateSession: false) }
+        XCTAssertEqual(closed.followed.count, 1, "the film before only closed")
     }
 
     func testLocalRelaunchCannotLosePendingOrConfirmedServerQueueEdits() throws {

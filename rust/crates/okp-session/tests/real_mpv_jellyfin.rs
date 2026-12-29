@@ -401,6 +401,7 @@ fn check_jellyfin_subtitle_selection(session: &Session, root: &Path) {
                     language: language.to_owned(),
                     source_generation,
                     kept: false,
+                    location: None,
                 },
             }),
             DispatchResult::Applied {}
