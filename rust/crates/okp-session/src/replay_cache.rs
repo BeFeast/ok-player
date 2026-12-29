@@ -62,8 +62,12 @@ pub enum ReplayCacheAction {
     CancelDownload {},
     /// Remove all unpinned owned replay files and abandoned partials.
     Clear {},
-    SaveSharedCopy {},
-    DeleteSharedCopy {},
+    SaveSharedCopy {
+        url: String,
+    },
+    DeleteSharedCopy {
+        url: String,
+    },
 }
 
 /// High-level replay-cache state projected to Settings → Integration.

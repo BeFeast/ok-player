@@ -133,6 +133,7 @@ struct TVReplayLibrary: View {
     @State private var videos: [ReplayVideo] = []
     @State private var problem: String?
     @State private var opening = false
+    @State private var visible = false
     @State private var removing: ReplayVideo?
     @State private var active: ReplayVideo?
     @State private var player: AVPlayer?
@@ -201,7 +202,11 @@ struct TVReplayLibrary: View {
         .onExitCommand {
             if let player { finish(player) } else { close() }
         }
-        .onDisappear { if let player { finish(player) } }
+        .onAppear { visible = true }
+        .onDisappear {
+            visible = false
+            if let player { finish(player) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
             if let player, let item = note.object as? AVPlayerItem, item === player.currentItem {
                 finish(player)
@@ -257,6 +262,10 @@ struct TVReplayLibrary: View {
         defer { opening = false }
         guard let reply = await connection.request("open", id: video.id), let url = reply.url else {
             problem = "Could not open the shared copy."
+            return
+        }
+        guard visible else {
+            connection.send("close")
             return
         }
         problem = nil

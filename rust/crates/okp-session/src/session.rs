@@ -1291,14 +1291,15 @@ impl Session {
                         DispatchResult::NoOp {}
                     }
                 }
-                ReplayCacheAction::SaveSharedCopy {} | ReplayCacheAction::DeleteSharedCopy {} => {
+                ReplayCacheAction::SaveSharedCopy { url }
+                | ReplayCacheAction::DeleteSharedCopy { url } => {
                     let mut state = lock(&self.shared.state);
                     let source = state.machine.machine().snapshot().source.clone();
-                    if let Some(PlaylistItem::Url(url)) = source
-                        && !state.is_replay_policy_isolated(Some(&url))
+                    if matches!(source, Some(PlaylistItem::Url(ref active)) if active == url)
+                        && !state.is_replay_policy_isolated(Some(url))
                     {
                         let operation = match action {
-                            ReplayCacheAction::SaveSharedCopy {} => {
+                            ReplayCacheAction::SaveSharedCopy { .. } => {
                                 crate::replay_library::Action::Save
                             }
                             _ => crate::replay_library::Action::Delete,
@@ -1306,7 +1307,7 @@ impl Session {
                         state
                             .replay_cache
                             .replay_library
-                            .manage_copy(&url, operation);
+                            .manage_copy(url, operation);
                         self.shared.signal.notify();
                         DispatchResult::Applied {}
                     } else {

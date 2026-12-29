@@ -8,8 +8,8 @@ enum ReplayCacheAction: Codable, Equatable {
     case setLimit(maxBytes: UInt64)
     case cancelDownload
     case clear
-    case saveSharedCopy
-    case deleteSharedCopy
+    case saveSharedCopy(url: String)
+    case deleteSharedCopy(url: String)
 }
 
 enum ReplayCacheStatusKind: String, Codable, CaseIterable, Equatable {
