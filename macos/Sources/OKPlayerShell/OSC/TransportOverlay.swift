@@ -518,6 +518,15 @@ final class TransportOverlay: NSView, NSMenuDelegate {
                     return true
                 }
             }
+            // Starting entry installs a field editor under the pointer. Keep
+            // the original press and release together across that change.
+            if event.type == .leftMouseDown, hit === volumeReadout || hit === volumeReadout.unit,
+               volumeReadout.currentEditor() == nil {
+                consumedPanelPress = true
+                noteActivity()
+                volumeReadout.beginEntry()
+                return true
+            }
             if takesInput(at: point, hit: hit) {
                 if event.type == .leftMouseDown, hit === focusReturn, surface?.hitTestable == false {
                     // Give the press to the uncovered video before revealing

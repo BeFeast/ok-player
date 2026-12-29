@@ -428,6 +428,8 @@ struct WelcomeView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .frame(width: width, alignment: .leading)
+            .background(WindowDragBackground())
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 16) {
                     ForEach(model.entries.dropFirst().prefix(12)) { entry in

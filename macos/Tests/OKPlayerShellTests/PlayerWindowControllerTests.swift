@@ -408,6 +408,10 @@ final class PlayerWindowControllerTests: XCTestCase {
         XCTAssertFalse(view.isHiddenOrHasHiddenAncestor, file: file, line: line)
         XCTAssertFalse(view.bounds.isEmpty, file: file, line: line)
         let margin = view.convert(NSPoint(x: x, y: view.bounds.midY), to: nil)
+        try checkBackgroundDrag(at: margin, file: file, line: line)
+    }
+
+    private func checkBackgroundDrag(at margin: NSPoint, file: StaticString = #filePath, line: UInt = #line) throws {
         let before = window.frame
         try drag(from: margin, through: [CGVector(dx: 2, dy: 1)], dispatchThroughWindow: true)
         XCTAssertEqual(window.frame, before, file: file, line: line)
@@ -434,6 +438,69 @@ final class PlayerWindowControllerTests: XCTestCase {
         history.present(.home)
         XCTAssertFalse(history.welcome.entries.isEmpty)
         try checkBackgroundDrag(history.shelfView)
+    }
+
+    @MainActor
+    func testSpaceBesideHomeHistoryMovesTheWindow() throws {
+        let first = try HistoryFixtures.localEntry()
+        var second = first
+        second.source.location = "Encore.mkv"
+        let link = HistorySessionLink(query: { _ in
+            .history(result: .welcomeShelf(privateSession: false, entries: [first, second]))
+        }, dispatch: { _ in .noOp })
+        let model = ContinueWatchingModel(session: link) { _, _ in XCTFail("Unexpected playback") }
+        model.onShowHistory = { XCTFail("Drag opened History") }
+        model.refresh()
+        let suite = "DragHome-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: Riviera.key)
+        var heading: CGRect?
+        let home = WelcomeView(model: model, posters: HistoryPosters(canDecode: false)) {
+            heading = $0["home-history"]?.frame
+        }
+        let root = try XCTUnwrap(window.contentView)
+        let host = FirstClickHostingView(rootView: home.defaultAppStorage(defaults))
+        host.sizingOptions = []
+        host.frame = root.bounds
+        root.addSubview(host)
+        window.setFrameOrigin(NSPoint(x: 100, y: 100))
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            root.layoutSubtreeIfNeeded()
+            root.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        } while heading == nil && Date() < deadline
+        let button = try XCTUnwrap(heading)
+        let y = host.isFlipped ? button.midY : host.bounds.height - button.midY
+        XCTAssertFalse(controller.isDraggableBackground(at: host.convert(NSPoint(x: button.midX, y: y), to: nil)))
+        try checkBackgroundDrag(at: host.convert(NSPoint(x: host.bounds.midX, y: y), to: nil))
+    }
+
+    @MainActor
+    func testSpaceBelowMusicInTheLibrarySidebarMovesTheWindow() throws {
+        let root = try XCTUnwrap(window.contentView)
+        let library = JellyfinLibrary()
+        let data = """
+        {"id":"music","title":"Music","kind":"CollectionFolder","folder":true,"collection":"music"}
+        """
+        library.navigator.setLibraries([try JSONDecoder().decode(JellyfinNode.self, from: Data(data.utf8))])
+        let layout = JellyfinSidebarLayout(width: root.bounds.width, height: root.bounds.height, count: 1)
+        let sidebar = JellyfinSidebar(library: library, layout: layout, close: { XCTFail("Drag chose a library") })
+        var controls: [String: HistoryControl] = [:]
+        let host = FirstClickHostingView(rootView: sidebar.coordinateSpace(name: "history-surface")
+            .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 })
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: layout.sidebarWidth, height: layout.height)
+        root.addSubview(host)
+        controller.setLibraryVisible(true)
+        try checkBackgroundDrag(host, x: host.bounds.midX)
+        for id in ["library.find", "root:music"] {
+            let frame = try XCTUnwrap(controls[id]?.frame)
+            XCTAssertLessThan(frame.maxY, host.bounds.midY)
+            let y = host.isFlipped ? frame.midY : host.bounds.height - frame.midY
+            XCTAssertFalse(controller.isDraggableBackground(at: host.convert(NSPoint(x: frame.midX, y: y), to: nil)))
+        }
     }
 
     func testHistoryMarginMovesTheWindowWhileBrowsing() throws {
