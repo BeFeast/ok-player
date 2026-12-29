@@ -128,7 +128,9 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
     let mut candidates = Vec::new();
     let mut audio_tracks = Vec::new();
     let generated = scribe_subtitles::generated_srt_sidecar_path(media_path);
-    let generated_name = generated.as_deref().and_then(Path::file_name);
+    let generated_stem = generated
+        .as_deref()
+        .and_then(|path| path.file_stem()?.to_str());
     for entry in entries.flatten() {
         let path = entry.path();
         let is_media = media_formats::is_media(&path);
@@ -166,11 +168,17 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
         } else if let Some(tags) = stem_suffix(stem, candidate_stem) {
             // Only the exact generated SRT name identifies Scribe. It is
             // neither a language nor a general-purpose suffix for other files.
-            let is_generated = generated_name
-                .zip(path.file_name())
-                .is_some_and(|(expected, name)| expected.eq_ignore_ascii_case(name));
+            let (exact, number) = further_copy(candidate_stem);
+            let is_generated = extension_is(&path, "srt")
+                && generated_stem.is_some_and(|expected| {
+                    expected.eq_ignore_ascii_case(candidate_stem)
+                        || (number.is_some() && expected.eq_ignore_ascii_case(exact))
+                });
             let (title, language) = if is_generated {
-                ("Scribe".to_owned(), None)
+                let number = number
+                    .map(|number| format!(" {number}"))
+                    .unwrap_or_default();
+                (format!("Scribe{number}"), None)
             } else if let Some((title, language)) = numbered_metadata(tags) {
                 // Without a language the file's own name says more than any word for it.
                 let own = path.file_name().filter(|_| language.is_none());
@@ -444,15 +452,27 @@ pub fn named(media: Option<&Path>, path: &Path) -> Option<(String, Language)> {
         })
 }
 
+/// The name without the number of a further copy, and that number.
+fn further_copy(name: &str) -> (&str, Option<&str>) {
+    let (rest, number) = name.rsplit_once('.').unwrap_or(("", name));
+    let copy = !number.starts_with(['0', '+'])
+        && number.parse::<u8>().is_ok_and(|n| (2..=100).contains(&n));
+    if copy {
+        (rest, Some(number))
+    } else {
+        (name, None)
+    }
+}
+
 /// Like [`metadata`], for a file that may be a further copy: a second download
 /// is saved as `Film.2.srt`, and a server can send `Film.en.2.srt`.
 fn numbered_metadata(tags: &str) -> Option<(String, Option<Language>)> {
     if let Some(found) = metadata(tags) {
         return Some(found);
     }
-    let (rest, number) = tags.rsplit_once('.').unwrap_or(("", tags));
-    let copy = number.parse::<u8>().is_ok_and(|n| (2..=100).contains(&n));
-    let (title, language) = metadata(rest).filter(|_| copy && !number.starts_with('0'))?;
+    let (rest, number) = further_copy(tags);
+    let number = number?;
+    let (title, language) = metadata(rest)?;
     Some((format!("{title} {number}"), language))
 }
 
@@ -587,6 +607,7 @@ mod tests {
                 "Film.2.srt = Film.2.srt",
                 "Film.en.3.srt = English 3",
                 "Film.en.srt = English",
+                "Film.scribe.2.srt = Scribe 2",
                 "Film.scribe.srt = Scribe",
             ]
         );
