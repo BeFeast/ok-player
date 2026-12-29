@@ -597,6 +597,7 @@ impl Libraries {
             if row["Type"] != "Series"
                 || self.folders.contains_key(&(series, series))
                 || !visibility.permits(row)
+                || visibility.folders().hides_row(row)
                 || (visibility.restricted() && visibility.proven_root(series) != Some(root))
             {
                 continue;

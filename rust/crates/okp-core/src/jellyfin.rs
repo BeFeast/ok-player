@@ -10,6 +10,7 @@ mod excerpt;
 mod faces;
 mod films;
 mod focus;
+mod hidden_folders;
 mod identity;
 pub(crate) mod lan;
 mod libraries;
@@ -63,10 +64,12 @@ pub use direct::{
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
+
 pub use films::{
     film_begins, film_event, film_in_private, film_in_public, keeps_place, places_cleared,
 };
 pub use focus::{ScenePermission, focus, focus_portrait};
+use hidden_folders::Progress;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
@@ -174,6 +177,11 @@ enum Action {
         id: Uuid,
     },
     Home,
+    /// Learn which folders are hidden, without waiting for the server. To be sent with the first
+    /// shelf, and again after the shelves for as long as `folders` is `loading`, or after `again`
+    /// seconds. `home` is there when something is hidden. After `refill` Recently Added is to be
+    /// read once more: it has gaps.
+    Folders,
     History,
     Following {
         id: String,
@@ -717,6 +725,8 @@ impl Jellyfin {
                         if libraries {
                             reply["libraries"] = self.libraries.load(&policy);
                         }
+                        self.catalogue = Catalogue::within(policy.folders());
+                        self.remote.catalogue = Catalogue::within(policy.folders());
                         server.set_visibility(policy)?;
                         if let Some(mut held) = self.held_queue.take() {
                             if let Err(error) = held.recheck(server) {
@@ -809,6 +819,26 @@ impl Jellyfin {
                     }
                     Action::Home => {
                         return Ok(json!({"home":self.catalogue.home(&self.viewing)}));
+                    }
+                    Action::Folders => {
+                        let folders = visibility.folders();
+                        if matches!(self.scope, Scope::Configured) {
+                            folders.start(server);
+                        }
+                        let mut reply = match folders.progress() {
+                            Progress::Loading => json!({"folders":"loading"}),
+                            Progress::Ready => json!({"folders":"ready"}),
+                            Progress::Later(wait) => {
+                                json!({"folders":"later","again":wait.as_secs() + 1})
+                            }
+                        };
+                        if folders.is_new() && self.catalogue.recent_has_gaps() {
+                            reply["refill"] = true.into();
+                        }
+                        if folders.hides_some() {
+                            reply["home"] = self.catalogue.home(&self.viewing);
+                        }
+                        return Ok(reply);
                     }
                     Action::History => (
                         Shelf::History,
@@ -1478,9 +1508,9 @@ fn field<'a>(object: &'a Value, key: &str) -> Result<&'a str, Failure> {
 
 fn fields(browse: bool) -> &'static str {
     if browse {
-        "CustomRating,Genres,MediaSourceCount,Overview,ProviderIds,Tags"
+        "CustomRating,Genres,MediaSourceCount,Overview,ParentId,ProviderIds,Tags"
     } else {
-        "Overview,Genres,Tags,CustomRating"
+        "Overview,Genres,Tags,CustomRating,ParentId"
     }
 }
 
@@ -1562,18 +1592,13 @@ fn catalogue(
 > {
     visibility.retry_absent();
     let limit = PAGE_SIZE.to_string();
-    let fields = if query.is_some() {
-        format!("{},ParentId", fields(browse))
-    } else {
-        fields(browse).to_owned()
-    };
     let mut params = vec![
         ("limit", limit.as_str()),
         (
             "enableUserData",
             if viewing.private { "false" } else { "true" },
         ),
-        ("fields", fields.as_str()),
+        ("fields", fields(browse)),
     ];
     let within = within.map(|root| root.simple().to_string());
     if let Some(root) = &within {
@@ -1615,7 +1640,7 @@ fn catalogue(
         }
         let permitted = |row: &&Value| match query {
             Some(_) => visibility.permits_found(row),
-            None => visibility.permits(row),
+            None => visibility.permits(row) && !visibility.folders().hides_row(row),
         };
         for row in listed.iter().filter(permitted) {
             if items.len() == PAGE_SIZE {

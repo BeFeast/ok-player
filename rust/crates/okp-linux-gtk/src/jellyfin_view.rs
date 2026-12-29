@@ -17,6 +17,8 @@ use std::rc::Weak;
 /// Covers fetched per `artworks` request; the core rejects larger batches.
 const ARTWORK_BATCH: usize = 6;
 /// Quick Connect status reads, the same cadence the macOS shell uses.
+/// How often the client is asked whether it knows the hidden folders. It asks nobody for that.
+const FOLDERS_POLL: Duration = Duration::from_millis(250);
 const QUICK_CONNECT_POLL: Duration = Duration::from_secs(5);
 const COVER_WIDTH: i32 = 154;
 const COVER_HEIGHT: i32 = 231;
@@ -2716,6 +2718,9 @@ impl LibrarySurface {
             (false, false) => &[ShelfReply::Resume, ShelfReply::Recent],
             (false, true) => &[ShelfReply::Resume, ShelfReply::Recent, ShelfReply::History],
         };
+        // The client reads the folders beside the shelves, so it mostly knows the hidden ones
+        // before the second shelf is there. The answer comes at once and says nothing yet.
+        self.send(json!({"action":"folders"}), |_, _| {});
         for &shelf in shelves {
             self.send(shelf.request(), move |me, reply| {
                 if me.shelf_turn.get() != turn {
@@ -2729,7 +2734,41 @@ impl LibrarySurface {
                 }
                 me.take_shelf(turn, &reply);
             });
+            if shelf == ShelfReply::Recent {
+                self.follow_folders(turn);
+            }
         }
+    }
+
+    /// Take the titles of hidden folders off the shelves once the client knows these folders. It
+    /// does not wait for them itself.
+    fn follow_folders(&self, turn: u64) {
+        self.send(json!({"action":"folders"}), move |me, reply| {
+            if me.shelf_turn.get() != turn || !reply["error"].is_null() {
+                return;
+            }
+            if reply["home"].is_object() {
+                me.take_shelf(turn, &reply);
+            }
+            if reply["refill"] == true {
+                me.send(ShelfReply::Recent.request(), move |me, reply| {
+                    if reply["error"].is_null() {
+                        me.take_shelf(turn, &reply);
+                    }
+                });
+            }
+            let wait = match reply["folders"].as_str() {
+                Some("loading") => FOLDERS_POLL,
+                Some("later") => Duration::from_secs(reply["again"].as_u64().unwrap_or(600)),
+                _ => return,
+            };
+            let me = Rc::downgrade(me);
+            glib::timeout_add_local_once(wait, move || {
+                if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
+                    me.follow_folders(turn);
+                }
+            });
+        });
     }
 
     /// A place was saved or forgotten: list what can be continued now. The shelves stay as

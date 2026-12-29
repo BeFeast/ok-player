@@ -1,0 +1,774 @@
+//! What is in a hidden folder is not on a shelf (#1741). The server answers by what it is asked, in
+//! any order and several at once, so that one answer can be late.
+
+use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, Condvar, Mutex};
+
+const LIBRARY: u128 = 0xa1;
+const SHOWS: u128 = 0xa2;
+/// `Trips` has `Beach`, which is marked, and that has three more inside each other.
+const TRIPS: u128 = 0x10;
+const BEACH: u128 = 0x11;
+const DEEP: u128 = 0x14;
+const LETTER: u128 = 0x15;
+const SHOW: u128 = 0x20;
+const SEASON: u128 = 0x21;
+const HIDDEN_SEASON: u128 = 0x22;
+const HIDDEN_SHOW: u128 = 0x23;
+
+const OPEN_FILM: u128 = 0x100;
+const HIDDEN_FILM: u128 = 0x101;
+const LETTER_FILM: u128 = 0x102;
+const WATCHED: u128 = 0x200;
+const HIDDEN_NEXT: u128 = 0x201;
+
+fn hex(n: u128) -> String {
+    format!("{n:032x}")
+}
+
+/// What the server does with the question for its folders.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum List {
+    Answers,
+    Fails,
+    /// It says that there are more, and has no more.
+    Breaks,
+    Garbles,
+    Waits,
+}
+
+struct World {
+    folders: Mutex<Vec<Value>>,
+    films: Mutex<Vec<Value>>,
+    episodes: Mutex<Vec<Value>>,
+    list: Mutex<List>,
+    changed: Condvar,
+    log: Mutex<Vec<String>>,
+    /// So many lists are on their way, with the folders as they were then.
+    told: AtomicUsize,
+    stop: AtomicBool,
+}
+
+struct Fake {
+    url: String,
+    world: Arc<World>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.world.stop.store(true, Ordering::SeqCst);
+        self.lists(List::Answers);
+    }
+}
+
+fn folder(n: u128, parent: u128, name: &str) -> Value {
+    json!({"Id":hex(n),"ParentId":hex(parent),"Name":name,"Type":"Folder","IsFolder":true})
+}
+
+fn film(n: u128, parent: u128) -> Value {
+    json!({"Id":hex(n),"ParentId":hex(parent),"Name":format!("Film {n:x}"),"Type":"Movie",
+        "RunTimeTicks":72_000_000_000u64,"ImageTags":{"Primary":"cover"},
+        "UserData":{"PlaybackPositionTicks":31_200_000_000u64,"Played":false,
+            "LastPlayedDate":"2026-01-01T00:00:00Z"}})
+}
+
+fn episode(n: u128, season: u128, series: u128, played: bool) -> Value {
+    let date = if played {
+        json!("2026-01-02T00:00:00Z")
+    } else {
+        Value::Null
+    };
+    json!({"Id":hex(n),"ParentId":hex(season),"SeasonId":hex(season),"SeriesId":hex(series),
+        "SeriesName":"A Show","Name":format!("Episode {n:x}"),"Type":"Episode",
+        "RunTimeTicks":72_000_000_000u64,"ImageTags":{"Primary":"still"},
+        "UserData":{"PlaybackPositionTicks":0,"Played":played,"LastPlayedDate":date}})
+}
+
+fn marked(mut folder: Value) -> Value {
+    folder["Tags"] = json!(["Adult"]);
+    folder
+}
+
+impl Fake {
+    fn new() -> Self {
+        let mut folders = vec![
+            folder(TRIPS, LIBRARY, "Trips"),
+            marked(folder(BEACH, TRIPS, "Beach")),
+            folder(0x12, BEACH, "One"),
+            folder(0x13, 0x12, "Two"),
+            folder(DEEP, 0x13, "Three"),
+            folder(LETTER, LIBRARY, "X"),
+        ];
+        for (n, parent, kind) in [
+            (SHOW, SHOWS, "Series"),
+            (SEASON, SHOW, "Season"),
+            (HIDDEN_SEASON, SHOW, "Season"),
+            (HIDDEN_SHOW, BEACH, "Series"),
+        ] {
+            let mut row = folder(n, parent, "Show");
+            row["Type"] = kind.into();
+            if n == HIDDEN_SEASON {
+                row = marked(row);
+            }
+            folders.push(row);
+        }
+        let films = vec![
+            film(OPEN_FILM, TRIPS),
+            film(HIDDEN_FILM, DEEP),
+            film(LETTER_FILM, LETTER),
+        ];
+        let episodes = vec![
+            episode(WATCHED, SEASON, SHOW, true),
+            episode(HIDDEN_NEXT, HIDDEN_SEASON, SHOW, false),
+        ];
+        let world = Arc::new(World {
+            folders: Mutex::new(folders),
+            films: Mutex::new(films),
+            episodes: Mutex::new(episodes),
+            list: Mutex::new(List::Answers),
+            changed: Condvar::new(),
+            log: Mutex::default(),
+            told: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::clone(&world);
+        thread::spawn(move || {
+            while !served.stop.load(Ordering::SeqCst) {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let world = Arc::clone(&served);
+                thread::spawn(move || world.answer(stream));
+            }
+        });
+        Self { url, world }
+    }
+
+    fn lists(&self, list: List) {
+        *self.world.list.lock().unwrap() = list;
+        self.world.changed.notify_all();
+    }
+
+    fn asked(&self, what: &str) -> usize {
+        let log = self.world.log.lock().unwrap();
+        log.iter().filter(|line| line.contains(what)).count()
+    }
+
+    fn mark(&self, n: u128, hidden: bool) {
+        for row in self.world.folders.lock().unwrap().iter_mut() {
+            if row["Id"] == hex(n) {
+                row["Tags"] = if hidden { json!(["Adult"]) } else { json!([]) };
+            }
+        }
+    }
+
+    fn unmark_all(&self) {
+        for n in [BEACH, HIDDEN_SEASON] {
+            self.mark(n, false);
+        }
+    }
+
+    /// Signed in, and adult content is off.
+    fn client(&self, dir: &tempfile::TempDir) -> Jellyfin {
+        let mut client = Jellyfin::default();
+        login(&mut client, &self.url);
+        policy(&mut client, dir, false, false);
+        client
+    }
+}
+
+fn policy(client: &mut Jellyfin, dir: &tempfile::TempDir, adult: bool, private: bool) {
+    let mut asked = json!({"action":"visibility","show_adult":adult,"private_libraries":[],
+        "libraries":true,"private_session":private});
+    if !private {
+        asked["viewing"] = json!({"directory":dir.path()});
+    }
+    let reply = request(client, asked);
+    assert!(reply["error"].is_null(), "{reply}");
+}
+
+const FOLDERS: &str = "includeItemTypes=Folder";
+
+impl World {
+    fn answer(&self, mut stream: TcpStream) {
+        let request = read_request(&stream);
+        let path = request.line.split_whitespace().nth(1).unwrap().to_owned();
+        let path = path.replace("%2C", ",");
+        self.log.lock().unwrap().push(path.clone());
+        let (status, body, headers) = self.reply(&path);
+        // The client may be gone by now.
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+            body.len()
+        )
+        .and_then(|()| stream.write_all(&body));
+    }
+
+    fn reply(&self, path: &str) -> (u16, Vec<u8>, &'static str) {
+        let query = |name: &str| {
+            let parts = path.split(['?', '&']);
+            let mut values = parts.filter_map(|part| part.strip_prefix(name)?.strip_prefix('='));
+            values.next().map(str::to_owned)
+        };
+        let library = |n: u128, name: &str, kind: &str| json!({"Id":hex(n),"Name":name,"Type":"CollectionFolder","CollectionType":kind});
+        let films = || self.films.lock().unwrap().clone();
+        let episodes = || self.episodes.lock().unwrap().clone();
+        let rows = if path == "/Users/AuthenticateByName" {
+            let user = json!({"User":{"Name":"Ada","Id":Uuid::from_u128(33)},
+                "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"});
+            return (200, user.to_string().into_bytes(), "");
+        } else if path == "/Users/Me" {
+            let user = json!({"Id":Uuid::from_u128(33),"Policy":{"EnableAllFolders":true}});
+            return (200, user.to_string().into_bytes(), "");
+        } else if path.starts_with("/UserViews") {
+            vec![
+                library(LIBRARY, "Films", "movies"),
+                library(SHOWS, "Shows", "tvshows"),
+            ]
+        } else if path.contains(FOLDERS) {
+            return self.folder_list(query("startIndex").unwrap().parse().unwrap());
+        } else if path.ends_with("/PlaybackInfo") {
+            let source = json!({"MediaSources":[{"Id":"cut","Protocol":"File",
+                "SupportsDirectPlay":true,"Container":"mkv","RunTimeTicks":72_000_000_000u64,
+                "Size":2_097_155}]});
+            return (200, source.to_string().into_bytes(), "");
+        } else if path.starts_with("/Videos/") {
+            let range = "Content-Range: bytes 0-0/2097155\r\nETag: \"one\"\r\n";
+            return (206, vec![0], range);
+        } else if path.contains("/Images/") {
+            let mut cover = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut cover)
+                .encode_image(&image::RgbImage::new(20, 30))
+                .unwrap();
+            return (200, cover, "Content-Type: image/jpeg\r\n");
+        } else if path.starts_with("/UserItems/Resume") {
+            // The films are in one library, and nothing is begun in the other.
+            let shows = query("parentId") == Some(hex(SHOWS));
+            if shows { Vec::new() } else { films() }
+        } else if path.starts_with("/Shows/NextUp") || path.contains("/Episodes?") {
+            let mut rows = episodes();
+            if path.contains("/NextUp") {
+                rows.remove(0);
+            }
+            rows
+        } else if path.contains("/Similar") {
+            films()
+        } else if let Some(ids) = query("ids") {
+            let all = films().into_iter().chain(episodes());
+            all.filter(|row| ids.contains(row["Id"].as_str().unwrap()))
+                .collect()
+        } else if query("includeItemTypes").as_deref() == Some("Series") {
+            let folders = self.folders.lock().unwrap();
+            folders
+                .iter()
+                .filter(|row| row["Type"] == "Series")
+                .cloned()
+                .collect()
+        } else if query("sortBy").as_deref() == Some("DatePlayed") {
+            let all = films().into_iter().chain(episodes().into_iter().take(1));
+            all.collect()
+        } else if path.starts_with("/Items?") && query("recursive").as_deref() == Some("true") {
+            films()
+        } else if path.starts_with("/Items?") {
+            // One folder, as browsing opens it.
+            let parent = query("parentId").unwrap_or_default();
+            let folders = self.folders.lock().unwrap().clone();
+            let all = folders.into_iter().chain(films());
+            all.filter(|row| row["ParentId"] == parent).collect()
+        } else {
+            return (404, Vec::new(), "");
+        };
+        let start: usize = query("startIndex").map_or(0, |n| n.parse().unwrap());
+        let limit: usize = query("limit").map_or(usize::MAX, |n| n.parse().unwrap());
+        let page: Vec<_> = rows.iter().skip(start).take(limit).collect();
+        let reply = json!({"Items":page,"TotalRecordCount":rows.len(),"StartIndex":start});
+        (200, reply.to_string().into_bytes(), "")
+    }
+
+    fn folder_list(&self, start: usize) -> (u16, Vec<u8>, &'static str) {
+        let rows = self.folders.lock().unwrap().clone();
+        self.told.fetch_add(1, Ordering::SeqCst);
+        let list = self.list.lock().unwrap();
+        let list = self
+            .changed
+            .wait_while(list, |list| *list == List::Waits)
+            .unwrap();
+        let total = rows.len() + usize::from(*list == List::Breaks);
+        match *list {
+            List::Fails => (500, Vec::new(), ""),
+            List::Garbles => (200, br#"{"Items":[{"Name":"Beach"}]"#.to_vec(), ""),
+            _ => {
+                let page: Vec<_> = rows.iter().skip(start).take(2000).collect();
+                let reply = json!({"Items":page,"TotalRecordCount":total});
+                (200, reply.to_string().into_bytes(), "")
+            }
+        }
+    }
+}
+
+fn folders(client: &mut Jellyfin) -> Value {
+    let reply = request(client, json!({"action":"folders"}));
+    assert!(reply["error"].is_null(), "{reply}");
+    reply
+}
+
+/// The reply once the server has answered, or failed to.
+fn settled(client: &mut Jellyfin) -> Value {
+    let deadline = Instant::now() + SERVER_WAIT;
+    loop {
+        let reply = folders(client);
+        if reply["folders"] != "loading" {
+            return reply;
+        }
+        assert!(Instant::now() < deadline, "the list never came");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The time to ask again has come.
+fn time_passes(client: &Jellyfin) {
+    let Session::Ready(server) = &client.session else {
+        panic!("nobody is signed in");
+    };
+    server.visibility().unwrap().folders().ask_now();
+}
+
+fn shelf(client: &mut Jellyfin, action: &str) -> Value {
+    let reply = request(client, json!({"action":action,"browse":true}));
+    assert!(reply["error"].is_null(), "{action}: {reply}");
+    reply
+}
+
+fn shelves(client: &mut Jellyfin) -> Value {
+    shelf(client, "resume");
+    shelf(client, "recent");
+    request(client, json!({"action":"history"}))["home"].clone()
+}
+
+fn ids(rows: &Value) -> Vec<u128> {
+    let rows = rows.as_array().unwrap_or_else(|| panic!("no rows: {rows}"));
+    let mut ids: Vec<_> = rows
+        .iter()
+        .map(|row| u128::from_str_radix(row["id"].as_str().unwrap(), 16).unwrap())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The titles of Home, on whichever of its two shelves they are.
+fn on_home(home: &Value) -> Vec<u128> {
+    let mut all = ids(&home["continuing"]);
+    all.extend(ids(&home["recent"]));
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+fn plays(client: &mut Jellyfin, n: u128) -> bool {
+    request(client, json!({"action":"play","id":hex(n)}))["stream"].is_string()
+}
+
+fn has_cover(client: &mut Jellyfin, n: u128) -> bool {
+    request(client, json!({"action":"artwork","id":hex(n)}))["image"].is_string()
+}
+
+const EVERYTHING: [u128; 3] = [OPEN_FILM, HIDDEN_FILM, LETTER_FILM];
+const THE_REST: [u128; 2] = [OPEN_FILM, LETTER_FILM];
+
+#[test]
+fn a_video_in_a_hidden_folder_is_on_no_shelf_and_is_not_opened_from_one() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    fake.lists(List::Waits);
+    folders(&mut client);
+    let before = shelves(&mut client);
+    assert_eq!(on_home(&before), EVERYTHING, "nothing is known yet");
+    let history = request(&mut client, json!({"action":"history"}));
+    let offered = ids(&history["items"]).contains(&HIDDEN_NEXT);
+    assert!(offered, "the next episode: {history}");
+    let movies = shelf(&mut client, "movies");
+    assert_eq!(movies["items"].as_array().unwrap().len(), 3);
+    assert!(plays(&mut client, HIDDEN_FILM));
+    assert!(has_cover(&mut client, HIDDEN_FILM));
+
+    fake.lists(List::Answers);
+    let reply = settled(&mut client);
+    assert_eq!(on_home(&reply["home"]), THE_REST);
+    for hidden in [HIDDEN_FILM, HIDDEN_NEXT] {
+        assert!(!plays(&mut client, hidden) && !has_cover(&mut client, hidden));
+    }
+    assert!(plays(&mut client, OPEN_FILM) && plays(&mut client, LETTER_FILM));
+    assert_eq!(
+        ids(&request(&mut client, json!({"action":"discover"}))["items"]),
+        THE_REST
+    );
+
+    // Read again, each says the same by itself.
+    for action in ["resume", "recent", "movies"] {
+        assert_eq!(
+            ids(&shelf(&mut client, action)["items"]),
+            THE_REST,
+            "{action}"
+        );
+    }
+    let history = request(&mut client, json!({"action":"history"}));
+    assert_eq!(ids(&history["items"]), [OPEN_FILM, LETTER_FILM, WATCHED]);
+    assert_eq!(on_home(&history["home"]), THE_REST);
+    let similar = request(&mut client, json!({"action":"similar","id":hex(OPEN_FILM)}));
+    assert_eq!(ids(&similar["items"]), [LETTER_FILM]);
+    // Nothing was asked for a single row or folder.
+    assert_eq!((fake.asked(FOLDERS), fake.asked("/Ancestors")), (1, 0));
+}
+
+#[test]
+fn a_hidden_season_hides_its_own_episodes_and_a_hidden_show_all_of_them() {
+    // The folder of an episode can be one that is not in the list. Its season and show still are.
+    let elsewhere = |n, season, show| {
+        let mut row = episode(n, season, show, false);
+        row["ParentId"] = hex(0x998).into();
+        row
+    };
+    for late in [false, true] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        *fake.world.films.lock().unwrap() = vec![
+            elsewhere(0x300, SEASON, SHOW),
+            elsewhere(0x301, HIDDEN_SEASON, SHOW),
+            elsewhere(0x302, 0x999, HIDDEN_SHOW),
+        ];
+        let mut client = fake.client(&dir);
+        if late {
+            let all = shelf(&mut client, "recent");
+            assert_eq!(ids(&all["items"]), [0x300, 0x301, 0x302]);
+            assert_eq!(on_home(&settled(&mut client)["home"]), [0x300]);
+        } else {
+            settled(&mut client);
+            assert_eq!(ids(&shelf(&mut client, "recent")["items"]), [0x300]);
+        }
+        assert!(plays(&mut client, 0x300) && !plays(&mut client, 0x301));
+    }
+}
+
+#[test]
+fn the_next_episode_is_not_offered_from_a_hidden_season() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    *fake.world.films.lock().unwrap() = vec![episode(WATCHED, SEASON, SHOW, true)];
+    for hidden in [false, true] {
+        let mut client = fake.client(&dir);
+        if hidden {
+            settled(&mut client);
+        }
+        shelves(&mut client);
+        assert!(plays(&mut client, WATCHED));
+        let play = request(&mut client, json!({"action":"play","id":hex(WATCHED)}));
+        for (at, stopped) in [(7190.0, false), (7200.0, true)] {
+            request(
+                &mut client,
+                json!({"action":"observe","stream":play["stream"],"position":at,
+                    "duration":7200.0,"playing":!stopped,"stopped":stopped,"finished":stopped}),
+            );
+        }
+        let offer = request(&mut client, json!({"action":"following","id":hex(WATCHED)}));
+        let expected: &[u128] = if hidden { &[] } else { &[HIDDEN_NEXT] };
+        assert_eq!(ids(&offer["items"]), expected, "{offer}");
+    }
+}
+
+#[test]
+fn a_phone_gets_nothing_from_a_hidden_folder() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    let shows = |client: &mut Jellyfin| client.remote_search_shows("Show").unwrap().found.len();
+    let films = |client: &mut Jellyfin| client.remote_movies(None, 0).unwrap().rows;
+    let continues = |client: &mut Jellyfin| client.remote_continue().unwrap().rows;
+    assert_eq!((shows(&mut client), films(&mut client).len()), (2, 3));
+    assert_eq!(continues(&mut client).len(), 3);
+    settled(&mut client);
+    let hidden = Uuid::from_u128(HIDDEN_FILM);
+    assert!(client.remote_adopt(hidden).is_err(), "it was listed before");
+    assert_eq!(shows(&mut client), 1);
+    for rows in [films(&mut client), continues(&mut client)] {
+        assert_eq!(ids(&Value::Array(rows)), THE_REST);
+    }
+    assert!(client.remote_adopt(Uuid::from_u128(OPEN_FILM)).is_ok());
+}
+
+/// Browsing hides a folder that is named X, and what is in it stays where it was listed.
+#[test]
+fn the_letter_x_hides_a_folder_from_browsing_and_not_its_films_from_shelves() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let library = request(
+        &mut client,
+        json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0}),
+    );
+    assert_eq!(ids(&library["entries"]), [TRIPS]);
+    assert!(ids(&shelf(&mut client, "recent")["items"]).contains(&LETTER_FILM));
+    // Any other name of the kind hides both, and so does X as a label.
+    let mut rename = |name: &str, tag: &str| {
+        let mut folders = fake.world.folders.lock().unwrap();
+        let row = folders.iter_mut().find(|row| row["Id"] == hex(LETTER));
+        let row = row.unwrap();
+        (row["Name"], row["Tags"]) = (name.into(), json!([tag]));
+        drop(folders);
+        time_passes(&client);
+        settled(&mut client);
+        ids(&shelf(&mut client, "recent")["items"])
+    };
+    assert_eq!(rename("XXX", ""), [OPEN_FILM]);
+    assert_eq!(rename(" x ", ""), THE_REST);
+    assert_eq!(rename("X", "x"), [OPEN_FILM]);
+    assert_eq!(rename("adult", ""), [OPEN_FILM]);
+}
+
+#[test]
+fn without_hidden_folders_nothing_changes_and_nothing_more_is_asked() {
+    let fake = Fake::new();
+    fake.unmark_all();
+    let mut seen = Vec::new();
+    for asks in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = fake.client(&dir);
+        fake.world.log.lock().unwrap().clear();
+        if asks {
+            let reply = settled(&mut client);
+            assert_eq!(reply, json!({"folders":"ready"}));
+        }
+        let home = shelves(&mut client);
+        let movies = shelf(&mut client, "movies");
+        if asks {
+            assert_eq!(settled(&mut client), json!({"folders":"ready"}));
+        }
+        let mut log = fake.world.log.lock().unwrap().clone();
+        log.retain(|line| !line.contains(FOLDERS));
+        seen.push((home, movies, log));
+        assert_eq!(fake.asked(FOLDERS), usize::from(asks));
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+#[test]
+fn no_shelf_and_no_film_waits_for_the_folders_and_neither_does_the_end() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Waits);
+    let mut client = fake.client(&dir);
+    let began = Instant::now();
+    assert_eq!(folders(&mut client)["folders"], "loading");
+    assert_eq!(on_home(&shelves(&mut client)), EVERYTHING);
+    assert!(plays(&mut client, HIDDEN_FILM));
+    assert_eq!(folders(&mut client), json!({"folders":"loading"}));
+    let deadline = Instant::now() + SERVER_WAIT;
+    while fake.asked(FOLDERS) == 0 {
+        assert!(Instant::now() < deadline, "it was never asked");
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(client);
+    // The server never answers, and a request gives up after 12 seconds.
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert_eq!(fake.asked(FOLDERS), 1);
+}
+
+#[test]
+fn a_list_that_does_not_come_takes_no_row_away() {
+    for list in [List::Fails, List::Breaks, List::Garbles] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        fake.lists(list);
+        let mut client = fake.client(&dir);
+        let reply = settled(&mut client);
+        assert_eq!(
+            (&reply["folders"], &reply["home"]),
+            (&json!("later"), &Value::Null)
+        );
+        assert!(
+            (1..=31).contains(&reply["again"].as_u64().unwrap()),
+            "{reply}"
+        );
+        assert_eq!(on_home(&shelves(&mut client)), EVERYTHING);
+        let asked = fake.asked(FOLDERS);
+        settled(&mut client);
+        assert_eq!(fake.asked(FOLDERS), asked, "not before it is time");
+
+        fake.lists(List::Answers);
+        time_passes(&client);
+        assert_eq!(on_home(&settled(&mut client)["home"]), THE_REST);
+        // The one it has stays good when the next one fails, and a folder can be opened again.
+        fake.lists(list);
+        time_passes(&client);
+        let reply = settled(&mut client);
+        assert_eq!(reply["folders"], "later");
+        assert_eq!(on_home(&reply["home"]), THE_REST);
+        fake.lists(List::Answers);
+        fake.unmark_all();
+        time_passes(&client);
+        settled(&mut client);
+        assert_eq!(on_home(&shelves(&mut client)), EVERYTHING);
+    }
+}
+
+#[test]
+fn an_answer_to_an_earlier_policy_hides_nothing() {
+    for (adult, private) in [(false, false), (true, false), (false, true)] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        fake.lists(List::Waits);
+        let mut client = fake.client(&dir);
+        folders(&mut client);
+        let deadline = Instant::now() + SERVER_WAIT;
+        while fake.world.told.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let Session::Ready(server) = &client.session else {
+            panic!("nobody is signed in");
+        };
+        let earlier = Arc::clone(server.visibility().unwrap().folders());
+        // The marks are gone for the next one, and the late answer still has them.
+        fake.unmark_all();
+        policy(&mut client, &dir, adult, private);
+        fake.lists(List::Answers);
+        while !earlier.hides_some() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let reply = settled(&mut client);
+        assert_eq!(reply, json!({"folders":"ready"}));
+        assert!(ids(&shelf(&mut client, "recent")["items"]).contains(&HIDDEN_FILM));
+        assert!(plays(&mut client, HIDDEN_FILM));
+        assert_eq!(fake.asked(FOLDERS), 1 + usize::from(!adult));
+    }
+}
+
+#[test]
+fn recently_added_is_filled_up_once_for_each_new_set() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let films = (0..80).map(|n| film(0x1000 + n, if n < 30 { DEEP } else { TRIPS }));
+    *fake.world.films.lock().unwrap() = films.collect();
+    fake.lists(List::Waits);
+    let mut client = fake.client(&dir);
+    folders(&mut client);
+    assert_eq!(
+        shelf(&mut client, "recent")["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        36
+    );
+    fake.lists(List::Answers);
+    let reply = settled(&mut client);
+    assert_eq!(reply["refill"], true);
+    assert_eq!(on_home(&reply["home"]).len(), 6);
+    assert!(folders(&mut client)["refill"].is_null(), "once");
+    assert_eq!(
+        shelf(&mut client, "recent")["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        36
+    );
+    assert!(folders(&mut client)["refill"].is_null());
+
+    // Nearly everything is hidden now. There is nothing to fill it with, and that is that.
+    fake.mark(TRIPS, true);
+    time_passes(&client);
+    assert_eq!(settled(&mut client)["refill"], true);
+    assert_eq!(shelf(&mut client, "recent")["items"], json!([]));
+    assert!(folders(&mut client)["refill"].is_null());
+}
+
+#[test]
+fn what_is_queued_or_was_opened_goes_on() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    shelves(&mut client);
+    let queued = request(
+        &mut client,
+        json!({"action":"enqueue","id":hex(HIDDEN_FILM)}),
+    );
+    assert_eq!(ids(&queued["queued"]), [HIDDEN_FILM]);
+    // It plays, and its folder is Up Next.
+    let play = request(
+        &mut client,
+        json!({"action":"play","id":hex(HIDDEN_FILM),"folder":[hex(HIDDEN_FILM),hex(OPEN_FILM)]}),
+    );
+    assert!(play["stream"].is_string(), "{play}");
+    settled(&mut client);
+    assert!(!plays(&mut client, HIDDEN_FILM), "not from its shelf");
+
+    let place = |position: f64| {
+        json!({"action":"observe","stream":play["stream"],"position":position,
+            "duration":7200.0,"playing":true,"stopped":false,"finished":false})
+    };
+    for position in [100.0, 110.0] {
+        let reply = request(&mut client, place(position));
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    let next = request(
+        &mut client,
+        json!({"action":"playqueued","id":hex(HIDDEN_FILM)}),
+    );
+    assert!(next["stream"].is_string(), "{next}");
+    // A film that plays goes on to be found by its id, as a saved queue does.
+    let again = request(
+        &mut client,
+        json!({"action":"play","id":hex(HIDDEN_FILM),"lookup":true,
+            "folder":[hex(OPEN_FILM),hex(HIDDEN_FILM)]}),
+    );
+    assert!(again["stream"].is_string(), "{again}");
+    assert_eq!(
+        again["playlistStreams"].as_array().map(Vec::len),
+        play["playlistStreams"].as_array().map(Vec::len)
+    );
+}
+
+/// The viewer stands in a folder that gets its mark now. What they see there they can open.
+#[test]
+fn a_folder_that_is_open_still_opens_its_films() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    shelves(&mut client);
+    for (parent, listed) in [(LIBRARY, TRIPS), (TRIPS, OPEN_FILM)] {
+        let page = request(
+            &mut client,
+            json!({"action":"children","root":hex(LIBRARY),"parent":hex(parent),"offset":0}),
+        );
+        assert!(ids(&page["entries"]).contains(&listed), "{page}");
+    }
+    fake.mark(TRIPS, true);
+    time_passes(&client);
+    let home = settled(&mut client)["home"].clone();
+    assert_eq!(on_home(&home), [LETTER_FILM]);
+    assert!(plays(&mut client, OPEN_FILM) && has_cover(&mut client, OPEN_FILM));
+    assert!(!plays(&mut client, HIDDEN_FILM));
+}
+
+#[test]
+fn with_adult_content_on_nobody_asks() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    policy(&mut client, &dir, true, false);
+    assert_eq!(folders(&mut client), json!({"folders":"ready"}));
+    assert_eq!(on_home(&shelves(&mut client)), EVERYTHING);
+    assert_eq!(fake.asked(FOLDERS), 0);
+}
+
+/// Many folders come on several pages, and only all of them count.
+#[test]
+fn a_long_list_is_read_to_its_end() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut all: Vec<_> = (0..4100)
+        .map(|n| folder(0x5000 + n, TRIPS, "Trip"))
+        .collect();
+    all.append(&mut fake.world.folders.lock().unwrap());
+    *fake.world.folders.lock().unwrap() = all;
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    assert_eq!(on_home(&shelves(&mut client)), THE_REST);
+    assert_eq!(fake.asked(FOLDERS), 3);
+}

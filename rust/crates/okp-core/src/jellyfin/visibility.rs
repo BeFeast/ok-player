@@ -1,10 +1,11 @@
 //! A visibility policy is scoped to a single authenticated catalogue. It is
 //! a convenience for browsing, never a substitute for Jellyfin parental controls.
+use super::hidden_folders::HiddenFolders;
 use super::{Failure, Server, end_turn, field, in_turn, turn_is_over, turn_left};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -32,6 +33,8 @@ pub(super) struct Visibility {
     confirmed: RwLock<Confirmed>,
     /// Whether browsing would get to what is in this place, when no whole library is hidden.
     places: RwLock<HashMap<Place, bool>>,
+    /// The same for what a shelf lists, which is asked about once and without waiting.
+    folders: Arc<HiddenFolders>,
 }
 
 /// Where a search found something: in this folder, or somewhere above this title.
@@ -82,6 +85,16 @@ fn labelled(row: &Value) -> bool {
         .any(|key| row[*key].as_str().is_some_and(explicit))
 }
 
+/// Whether a folder hides the titles in it from shelves and searches. Browsing also hides a folder
+/// that is named just X. That is a letter as well, and the films kept under it were always listed,
+/// so the name alone does not hide them.
+pub(super) fn hides_inside(folder: &Value) -> bool {
+    labelled(folder)
+        || folder["Name"]
+            .as_str()
+            .is_some_and(|name| explicit(name) && !name.trim().eq_ignore_ascii_case("x"))
+}
+
 fn id(row: &Value) -> Result<Uuid, Failure> {
     Uuid::parse_str(field(row, "Id")?)
         .ok()
@@ -117,6 +130,7 @@ impl Visibility {
         let mut policy = Self {
             show_adult,
             filter_movie_posters: !show_adult,
+            folders: HiddenFolders::filtering(!show_adult),
             ..Self::default()
         };
         for raw in private_libraries {
@@ -191,6 +205,10 @@ impl Visibility {
             }));
         }
         Ok(policy)
+    }
+
+    pub(super) fn folders(&self) -> &Arc<HiddenFolders> {
+        &self.folders
     }
 
     pub(super) fn roots(&self) -> &[Value] {

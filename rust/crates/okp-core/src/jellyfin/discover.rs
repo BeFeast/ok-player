@@ -1,13 +1,14 @@
 //! Session-local shelves. Only rows projected from a server response can
 //! authorize playback. Discovery never sends the filters to the server.
 
-use super::{Failure, item, libraries::Reader, viewing::Viewing};
+use super::{Failure, hidden_folders::HiddenFolders, item, libraries::Reader, viewing::Viewing};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 pub(super) const MAX_MOVIES: usize = 8192;
 const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
@@ -79,7 +80,7 @@ impl Source {
     ) -> bool {
         self.folders.retain(|folder| !closed.contains(folder));
         if self.folder_only && self.folders.is_empty() {
-            if catalogue.row(id).is_err() {
+            if catalogue.listed(id, |_| true).is_err() {
                 return false;
             }
             *self = catalogue.source(id);
@@ -215,6 +216,8 @@ pub(super) struct Catalogue {
     /// Where the rows of [`Shelf::Opened`] and [`Shelf::Offered`] come from: a copy opens a title
     /// only as long as what listed it does.
     copies: HashMap<String, Source>,
+    /// What is in one of these stays on its shelf, and is neither shown nor opened from there.
+    folders: Arc<HiddenFolders>,
 }
 
 #[derive(Default, Deserialize)]
@@ -260,6 +263,7 @@ pub(super) fn project_with_identity(
     visibility: &super::Visibility,
 ) -> Option<(Value, Option<MovieIdentity>)> {
     let mut result = item(row)?;
+    visibility.folders().place(row);
     let mut identity = None;
     if !visibility.permits_poster(row) {
         result["posterHidden"] = true.into();
@@ -465,6 +469,26 @@ pub(super) fn dismissed(hides: &crate::watch_activity::RemoteDismissals, row: &V
 }
 
 impl Catalogue {
+    /// Empty, for the policy that these folders belong to.
+    pub(super) fn within(folders: &Arc<HiddenFolders>) -> Self {
+        Self {
+            folders: Arc::clone(folders),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the title is in a folder that hides it.
+    pub(super) fn is_hidden(&self, row: &Value) -> bool {
+        row["id"].as_str().is_some_and(|id| self.folders.hides(id))
+    }
+
+    /// Whether Recently Added has gaps, because what it listed is hidden by now.
+    pub(super) fn recent_has_gaps(&self) -> bool {
+        self.rows(Shelf::Recent)
+            .iter()
+            .any(|row| self.is_hidden(row))
+    }
+
     pub(super) fn update(
         &mut self,
         shelf: Shelf,
@@ -559,6 +583,19 @@ impl Catalogue {
         {
             reply["items"] = items;
         }
+        // An open folder shows itself what is in it.
+        if !matches!(
+            shelf,
+            Shelf::Children(..)
+                | Shelf::Found(..)
+                | Shelf::Music(..)
+                | Shelf::Tracks(..)
+                | Shelf::Opened
+                | Shelf::Offered
+        ) && let Some(items) = reply["items"].as_array_mut()
+        {
+            items.retain(|row| !self.is_hidden(row));
+        }
         if matches!(shelf, Shelf::History | Shelf::Resume | Shelf::Recent) {
             reply["home"] = self.home(viewing);
         }
@@ -584,7 +621,11 @@ impl Catalogue {
             let Some(key) = key.map(str::to_owned) else {
                 continue;
             };
-            if row["id"] == id || Some(&key) == own.as_ref() || !seen.insert(key) {
+            if row["id"] == id
+                || Some(&key) == own.as_ref()
+                || self.is_hidden(&row)
+                || !seen.insert(key)
+            {
                 continue;
             }
             if let (Some(identity), Some(id)) = (identity, row["id"].as_str()) {
@@ -745,6 +786,7 @@ impl Catalogue {
                     && (row["multiple"] != true || kept_here(row) || row["played"] == true)
             })
             .chain(self.rows(Shelf::Resume))
+            .filter(|row| !self.is_hidden(row))
             .collect();
         candidates.sort_by_key(|row| Reverse(row["lastPlayed"].as_u64()));
         let mut latest = HashMap::new();
@@ -803,7 +845,7 @@ impl Catalogue {
         let recent: Vec<_> = self
             .rows(Shelf::Recent)
             .iter()
-            .filter(|row| !shown.contains(&row["id"]))
+            .filter(|row| !shown.contains(&row["id"]) && !self.is_hidden(row))
             .filter_map(|row| {
                 let badge = latest
                     .get(&row["id"])
@@ -837,7 +879,8 @@ impl Catalogue {
             .iter()
             .map(|(id, identity)| (id.as_str(), identity))
             .collect();
-        let rows = page.rows.iter().map(|row| {
+        let rows = page.rows.iter().filter(|row| !self.is_hidden(row));
+        let rows = rows.map(|row| {
             let badge = history.and_then(|page| {
                 page.rows.iter().find(|item| {
                     item["id"] == row["id"]
@@ -869,10 +912,26 @@ impl Catalogue {
         }
     }
 
+    /// The row of a title that may be opened. What a hidden folder has is not opened from a shelf or
+    /// a search. A folder that is open, and a page that was opened before, still open it.
     pub(super) fn row(&self, id: &str) -> Result<&Value, Failure> {
+        if !self.folders.hides(id) {
+            return self.listed(id, |_| true);
+        }
+        self.listed(id, |shelf| {
+            matches!(
+                shelf,
+                Shelf::Children(..) | Shelf::Found(..) | Shelf::Opened
+            )
+        })
+    }
+
+    /// The row of a title on a shelf that is `wanted`, hidden or not.
+    fn listed(&self, id: &str, wanted: impl Fn(Shelf) -> bool) -> Result<&Value, Failure> {
         // Play the same point Home displays when another client advanced
         // the server's item after the last history query.
-        if let Some(resume) = self.rows(Shelf::Resume).iter().find(|row| row["id"] == id)
+        if wanted(Shelf::Resume)
+            && let Some(resume) = self.rows(Shelf::Resume).iter().find(|row| row["id"] == id)
             && let Some(history) = self.rows(Shelf::History).iter().find(|row| row["id"] == id)
             && (history["nextEpisode"] == true
                 || resume["lastPlayed"].as_u64() > history["lastPlayed"].as_u64())
@@ -882,6 +941,7 @@ impl Catalogue {
         self.pages
             .iter()
             .filter(|(key, _)| !matches!(key, Shelf::Music(..) | Shelf::Tracks(..)))
+            .filter(|(key, _)| wanted(**key))
             .flat_map(|(_, page)| &page.rows)
             // Folders and photos only grant access to the displayed image.
             .find(|row| row["id"] == id && row["folder"] != true && row["kind"] != "Photo")
@@ -898,7 +958,8 @@ impl Catalogue {
         self.title(id).is_ok()
             || self.series_poster(id).is_some()
             || self.pages.iter().any(|(shelf, page)| {
-                (matches!(shelf, Shelf::Children(..) | Shelf::Offered)
+                (matches!(shelf, Shelf::Children(..))
+                    || matches!(shelf, Shelf::Offered) && !self.folders.hides(id)
                     || matches!(shelf, Shelf::Music(r, p, ..) if r == p))
                     && page
                         .rows
@@ -987,7 +1048,8 @@ impl Catalogue {
         self.pages
             .values()
             .filter_map(|page| {
-                let mut posters = page.rows.iter().map(|row| &row["seriesPoster"]);
+                let rows = page.rows.iter().filter(|row| !self.is_hidden(row));
+                let mut posters = rows.map(|row| &row["seriesPoster"]);
                 Some((page.generation, posters.find(|poster| poster["id"] == id)?))
             })
             .max_by_key(|(generation, _)| *generation)
@@ -1131,7 +1193,7 @@ impl Catalogue {
             .iter()
             .filter(|(key, _)| matches!(key, Shelf::Movies(_)))
             .flat_map(|(_, page)| &page.rows)
-            .filter(|&row| seen.insert(&row["id"]))
+            .filter(|&row| !self.is_hidden(row) && seen.insert(&row["id"]))
             .map(|row| with_badge(row, badges.get(&row["id"]).copied()));
         grouped_cards(rows, Some(options), &identities)
     }

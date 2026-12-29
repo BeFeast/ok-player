@@ -106,6 +106,10 @@ struct JellyfinReply: Decodable {
     var closed: [JellyfinClosedFolder]?
     var items: [JellyfinTitle]?
     var home: JellyfinHome?
+    /// How far the list of hidden folders is: `loading`, `ready`, or `later` with the seconds until then.
+    var folders: String?
+    var again: Double?
+    var refill: Bool?
     var searchItems: [JellyfinTitle]?
     var images: [String: Data]?
     var details: MovieDetails?
@@ -750,6 +754,9 @@ final class JellyfinLibrary {
     }
     private(set) var continueRemoval: ContinueRemoval?
     @ObservationIgnored private var homeEdit = 0
+    /// The player asks its core for the hidden folders. A test does that only when it is about them.
+    @ObservationIgnored var asksForFolders = false
+    @ObservationIgnored private var folderTurn = 0
     private(set) var comparisonProblem: String?
     private(set) var comparisonProgress: Double?
     @ObservationIgnored private var comparisonRequest = 0
@@ -762,7 +769,10 @@ final class JellyfinLibrary {
         didSet { episodePromptChanged(nextEpisode != nil) }
     }
 
-    convenience init() { self.init(connection: JellyfinConnection(), defaults: .standard) }
+    convenience init() {
+        self.init(connection: JellyfinConnection(), defaults: .standard)
+        asksForFolders = true
+    }
 
     /// The whole wiring to the core and to what this Mac remembers.
     convenience init(connection: some JellyfinClient, defaults: UserDefaults) {
@@ -1803,6 +1813,7 @@ final class JellyfinLibrary {
               !applyingVisibility, !previewing, !privateSession else { return }
         if viewingAvailable {
             refreshViewingHistory()
+            followFolders()
         } else if !loading {
             loadHome()
         }
@@ -1867,7 +1878,33 @@ final class JellyfinLibrary {
         }
     }
 
+    /// Take the titles of hidden folders off Home once the core knows these folders. It answers at
+    /// once and reads them on a thread of its own.
+    private func followFolders() {
+        guard asksForFolders else { return }
+        folderTurn += 1
+        send(["action": "folders"]) { [weak self, epoch = account, turn = folderTurn] reply in
+            guard let self, epoch == account, turn == folderTurn, !applyingVisibility, reply.error == nil else { return }
+            if let home = reply.home { applyHome(home) }
+            if reply.refill == true {
+                send(["action": "recent", "browse": true]) { [weak self] reply in
+                    guard let self, epoch == account, turn == folderTurn, !applyingVisibility,
+                          let home = reply.home else { return }
+                    applyHome(home)
+                }
+            }
+            let wait = reply.folders == "loading" ? 0.25 : reply.folders == "later" ? reply.again : nil
+            guard let wait else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self, epoch == account, turn == folderTurn, user != nil, !applyingVisibility else { return }
+                followFolders()
+            }
+        }
+    }
+
     private func loadHome() {
+        // Read beside the shelves, the hidden folders are mostly known before the second one is there.
+        if asksForFolders { send(["action": "folders"]) { _ in } }
         fetch(["action": "resume"]) { library, reply in
             library.applyHome(reply.home ?? JellyfinHome(continuing: reply.items ?? [], recent: []))
             library.fetch(["action": "recent"]) { model, reply in
@@ -1879,6 +1916,7 @@ final class JellyfinLibrary {
                     let recent = (reply.items ?? []).filter { !seen.contains($0.id) }
                     model.applyHome(JellyfinHome(continuing: model.continuing, recent: recent))
                 }
+                model.followFolders()
             }
         }
     }

@@ -42,6 +42,53 @@ final class JellyfinViewingTests: XCTestCase {
         return library
     }
 
+    /// The core knows the hidden folders a moment after the shelves (#1741).
+    func testHomeLosesTheTitlesOfHiddenFoldersOnceTheCoreKnowsThemAndIsFilledUpOnce() throws {
+        let title = { (id: String) in
+            #"{"id":"\#(id)","title":"\#(id)","kind":"Movie","duration":7200,"position":0,"progress":0,"artwork":false}"#
+        }
+        let shelves = { (ids: [String], more: String) throws -> JellyfinReply in
+            let rows = ids.map(title).joined(separator: ",")
+            return try JSONDecoder().decode(JellyfinReply.self, from: Data(
+                #"{"items":[\#(rows)],"home":{"continuing":[],"recent":[\#(rows)]}\#(more)}"#.utf8))
+        }
+        let before = try shelves(["open", "hidden"], "")
+        let hidden = try shelves(["open"], #","folders":"ready","refill":true"#)
+        let filled = try shelves(["open", "older"], "")
+        var asked: [String] = []
+        var known = false
+        let library = JellyfinLibrary { request, reply in
+            let action = request["action"] as? String ?? ""
+            asked.append(action)
+            switch action {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply())
+            case "resume": reply(JellyfinReply(items: []))
+            case "recent": reply(known ? filled : before)
+            case "folders":
+                guard asked.filter({ $0 == "folders" }).count > 2 else {
+                    reply(JellyfinReply(folders: "loading"))
+                    return
+                }
+                known = true
+                reply(hidden)
+            case "backdrop": reply(JellyfinReply())
+            default: XCTFail("Unexpected request: \(action)")
+            }
+        }
+        library.asksForFolders = true
+        library.connect(password: "fixture")
+        XCTAssertEqual(library.recent.map(\.id), ["open", "hidden"], "no shelf waits")
+        XCTAssertEqual(asked.filter { $0 != "backdrop" },
+                       ["login", "visibility", "folders", "resume", "recent", "folders"])
+        let done = expectation(description: "the folders are known")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { done.fulfill() }
+        wait(for: [done], timeout: 30)
+        XCTAssertEqual(library.recent.map(\.id), ["open", "older"])
+        XCTAssertEqual(asked.filter { $0 == "recent" }.count, 2, "filled up once")
+        XCTAssertEqual(asked.filter { $0 == "folders" }.count, 3)
+    }
+
     func testHomeMovesToTheLatestSavedTitleAndUpdatesAgainWhenReturningWithSyncOff() throws {
         let old = #"{"id":"old","title":"Earlier","kind":"Movie","duration":7200,"position":900,"progress":0.125,"artwork":false}"#
         let new = #"{"id":"new","title":"Later","kind":"Movie","duration":3600,"position":720,"progress":0.2,"artwork":false,"backdrop":true}"#

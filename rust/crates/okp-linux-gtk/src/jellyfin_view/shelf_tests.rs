@@ -92,6 +92,9 @@ struct Host {
     /// More libraries, and what is in these folders.
     more_views: Mutex<Vec<Value>>,
     folders: Mutex<HashMap<String, Vec<Value>>>,
+    /// All its folders, as it tells them in one list, and whether that list is on its way for long.
+    all_folders: Mutex<Vec<Value>>,
+    slow_folders: AtomicBool,
     /// It has a library of music with one album and one song.
     music: AtomicBool,
     stop: AtomicBool,
@@ -133,6 +136,8 @@ impl Server {
             no_views: AtomicBool::new(false),
             more_views: Mutex::default(),
             folders: Mutex::default(),
+            all_folders: Mutex::default(),
+            slow_folders: AtomicBool::new(false),
             music: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
@@ -181,6 +186,8 @@ impl Drop for Server {
         let _ = self.thread.take().unwrap().join();
     }
 }
+
+const FOLDER_LIST: &str = "includeItemTypes=Folder";
 
 fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     stream.set_read_timeout(Some(WAIT))?;
@@ -241,6 +248,13 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
             host.media.len()
         );
         (206, headers, host.media[from..=to].to_vec())
+    } else if query.contains(FOLDER_LIST) {
+        while host.slow_folders.load(Ordering::SeqCst) && !host.stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let rows = host.all_folders.lock().unwrap();
+        let reply = json!({"TotalRecordCount":rows.len(),"Items":*rows});
+        (200, String::new(), reply.to_string().into_bytes())
     } else {
         while route.ends_with("/PlaybackInfo") && host.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
@@ -1417,6 +1431,126 @@ fn a_private_session_and_the_content_policy_keep_places_off_the_shelves() {
 }
 
 /// #1531 for the films of the library: a place that is saved changes its card and nothing else.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
+    on_gtk_thread(|| {
+        let inside = |id: &str, folder: &str, seconds: f64| {
+            let mut film = reported(film(id, id), seconds);
+            film["ParentId"] = folder.into();
+            film
+        };
+        let (trips, beach) = (format!("{:032x}", 0x71), format!("{:032x}", 0x72));
+        let films = vec![
+            inside(FILM, &trips, 60.0),
+            inside(OTHER, &beach, 50.0),
+            inside(EPISODE, &beach, 0.0),
+        ];
+        let server = Server::start(films);
+        *server.host.all_folders.lock().unwrap() = vec![
+            json!({"Id":trips,"Name":"Trips","Type":"Folder","IsFolder":true}),
+            json!({"Id":beach,"ParentId":trips,"Name":"Beach","Type":"Folder","IsFolder":true,
+                "Tags":["Adult"]}),
+        ];
+        server.host.slow_folders.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let shown = || {
+            let model = player.library.model.borrow();
+            let ids = |rows: &[Value]| -> Vec<String> {
+                let ids = rows.iter().filter_map(|row| row["id"].as_str());
+                ids.map(str::to_owned).collect()
+            };
+            let home = model.home_movies.iter().map(|film| film.id.clone());
+            (
+                ids(&model.shelves.continuing),
+                ids(&model.shelves.recent),
+                home.collect::<Vec<_>>(),
+            )
+        };
+        let list = |ids: &[&str]| ids.iter().map(|&id| id.to_owned()).collect::<Vec<_>>();
+        let asked = |what: &str| {
+            let lines = server.host.lines.lock().unwrap();
+            lines.iter().filter(|line| line.contains(what)).count()
+        };
+        // The shelves are there, and nobody waits.
+        assert_eq!(
+            shown(),
+            (
+                list(&[FILM, OTHER]),
+                list(&[EPISODE]),
+                list(&[FILM, OTHER, EPISODE])
+            )
+        );
+        let film = ChosenVideo {
+            id: FILM.to_owned(),
+            version: None,
+            folder: vec![FILM.to_owned(), OTHER.to_owned()],
+        };
+        let start = VideoStart::Resume(0.0);
+        player.library.open_choice(film, start, None);
+        player.settle();
+        let (first, before) = (player.stream(), asked("sortBy=DateCreated"));
+
+        server.host.slow_folders.store(false, Ordering::SeqCst);
+        let rest = (list(&[FILM]), list(&[]), list(&[FILM]));
+        player.until("Home has only the open one", || shown() == rest);
+        player.settle();
+        let since = Instant::now();
+        player.until("a while", || since.elapsed() > Duration::from_secs(1));
+        assert_eq!(shown(), rest);
+        assert_eq!(asked("sortBy=DateCreated"), before + 1, "filled up once");
+        assert_eq!(asked(FOLDER_LIST), 1);
+
+        // The film that is open goes on, and so does the hidden one that is its next row.
+        assert_eq!(player.stream(), first);
+        assert_eq!(player.state.borrow().playlist.list().items().len(), 2);
+        assert!(crate::playlist_ops::advance_playlist_on_eof(&player.state));
+        player.settle();
+        player.until("the next row opens", || player.stream() != first);
+        let row = okp_core::jellyfin::resume_pin(&player.stream());
+        let (_, item, _) = row.expect("it is a row of the server");
+        assert_eq!(item.simple().to_string(), OTHER);
+        assert_ne!(
+            player.state.borrow().media_load_state,
+            network_media::MediaLoadState::Failed
+        );
+    });
+}
+
+/// Recently Added never listed it, so there is nothing to read again.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_is_only_continued_leaves_home_with_its_hidden_folder() {
+    on_gtk_thread(|| {
+        let mut hidden = reported(film(OTHER, "Harbour"), 50.0);
+        hidden["ParentId"] = format!("{:032x}", 0x72).into();
+        hidden["Unlisted"] = true.into();
+        let server = Server::start(vec![reported(film(FILM, "A Night at Sea"), 60.0), hidden]);
+        *server.host.all_folders.lock().unwrap() = vec![json!({"Id":format!("{:032x}", 0x72),
+            "Name":"Beach","Type":"Folder","IsFolder":true,"Tags":["Adult"]})];
+        server.host.slow_folders.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let home = || {
+            let model = player.library.model.borrow();
+            let films = model.home_movies.iter();
+            films.map(|film| film.id.clone()).collect::<Vec<_>>()
+        };
+        let asked = || {
+            let lines = server.host.lines.lock().unwrap();
+            let shelves = lines.iter().filter(|line| !line.contains("/Images/"));
+            shelves.count()
+        };
+        assert_eq!(home(), [FILM, OTHER]);
+        let before = asked();
+        server.host.slow_folders.store(false, Ordering::SeqCst);
+        player.until("the hidden one is gone", || home() == [FILM]);
+        player.settle();
+        assert_eq!(asked(), before, "nobody was asked for that");
+    });
+}
+
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_new_place_changes_home_in_place() {
