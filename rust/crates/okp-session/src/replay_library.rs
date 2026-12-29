@@ -1,5 +1,6 @@
 //! Background coordination shared by the native engine session and the Linux shell.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
@@ -12,6 +13,8 @@ use okp_core::url_resolver::ResolvedUrlStream;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(12);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const PENDING_LIMIT: usize = 12;
+const PENDING_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 pub struct ReplayLibrary {
@@ -23,7 +26,7 @@ pub struct ReplayLibrary {
     videos: Vec<Video>,
     refresh_at: Option<Instant>,
     active: Option<Watching>,
-    pending: Option<Watching>,
+    pending: VecDeque<Watching>,
     private_generation: Option<u64>,
     action: Option<(VideoId, Action)>,
     resolved: Option<(u64, VideoId, Metadata, Option<u64>, Option<String>)>,
@@ -117,7 +120,7 @@ impl ReplayLibrary {
         self.cancelled.store(true, Ordering::Release);
         self.worker = None;
         self.active = None;
-        self.pending = None;
+        self.pending.clear();
         self.videos.clear();
         self.refresh_at = None;
         self.action = None;
@@ -145,7 +148,7 @@ impl ReplayLibrary {
             self.cancelled.store(true, Ordering::Release);
             self.worker = None;
             self.active = None;
-            self.pending = None;
+            self.pending.clear();
             self.videos.clear();
             self.action = None;
             self.refresh_at = None;
@@ -197,7 +200,11 @@ impl ReplayLibrary {
         if let Some(active) = self.active.take().filter(|active| {
             active.eligible || (active.has_played && self.videos.iter().any(|v| v.id == active.id))
         }) {
-            self.pending = Some(active);
+            self.pending.retain(|pending| pending.id != active.id);
+            if self.pending.len() >= PENDING_LIMIT {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(active);
         }
     }
 
@@ -226,6 +233,27 @@ impl ReplayLibrary {
                     if let Some(active) = active {
                         active.synced_position = synced.or(active.synced_position);
                     }
+                    if video.state.playable()
+                        || video
+                            .error
+                            .as_ref()
+                            .is_some_and(|e| e.code == "live_unsupported")
+                    {
+                        self.pending.retain(|pending| {
+                            pending.id != video.id
+                                || pending.generation != generation
+                                || pending
+                                    .position
+                                    .is_some_and(|p| Some(p) != synced.or(pending.synced_position))
+                        });
+                    }
+                    if let Some(pending) = self
+                        .pending
+                        .iter_mut()
+                        .find(|p| p.id == video.id && p.generation == generation)
+                    {
+                        pending.synced_position = synced.or(pending.synced_position);
+                    }
                     self.videos.retain(|other| other.id != video.id);
                     self.videos.insert(0, video);
                 }
@@ -235,12 +263,9 @@ impl ReplayLibrary {
                 }
                 Reply::Deleted(id) => {
                     self.videos.retain(|other| other.id != id);
-                    for watching in [&mut self.active, &mut self.pending].into_iter().flatten() {
-                        if watching.id == id {
-                            // Do not immediately recreate an explicitly deleted copy.
-                            watching.eligible = false;
-                            self.private_generation = Some(watching.generation);
-                        }
+                    self.pending.retain(|pending| pending.id != id);
+                    if let Some(watching) = self.active.take_if(|watching| watching.id == id) {
+                        self.private_generation = Some(watching.generation);
                     }
                 }
                 Reply::Unavailable => self.videos.clear(),
@@ -307,14 +332,22 @@ impl ReplayLibrary {
             return;
         }
 
+        self.pending
+            .retain(|pending| now.duration_since(pending.sampled_at) < PENDING_TIMEOUT);
         if let Some((id, action)) = self.action.take() {
             self.spawn(move || match action {
                 Action::Save => handle(client.save(&id).map(Reply::Saved)),
                 Action::Delete => handle(client.delete(&id).map(|()| Reply::Deleted(id))),
             });
-        } else if let Some(active) = self.pending.take() {
+        } else if let Some(pending) = self.pending.iter_mut().find(|pending| {
+            pending
+                .last_sync
+                .is_none_or(|last| now.duration_since(last) >= RETRY_INTERVAL)
+        }) {
+            pending.last_sync = Some(now);
+            let watched = pending.clone();
             let cache = cache.cloned();
-            self.spawn(move || synchronize(&client, &active, cache.as_ref()));
+            self.spawn(move || synchronize(&client, &watched, cache.as_ref()));
         } else if let Some(active) = self.active.as_mut().filter(|a| {
             let unresolved = self
                 .videos
@@ -338,7 +371,11 @@ impl ReplayLibrary {
 
     pub(crate) fn next_wake(&self, now: Instant) -> Option<Instant> {
         self.client.as_ref()?;
-        if self.worker.is_some() || self.active.as_ref().is_some_and(|active| active.playing) {
+        if self.worker.is_some()
+            || !self.pending.is_empty()
+            || self.action.is_some()
+            || self.active.as_ref().is_some_and(|active| active.playing)
+        {
             Some(now + Duration::from_millis(250))
         } else {
             self.refresh_at

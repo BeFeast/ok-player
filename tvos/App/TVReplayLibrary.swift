@@ -20,7 +20,7 @@ private struct ReplayConnectionSettings: Codable {
     ]
 
     static func load() -> Self? {
-        var query = query
+        var query = Self.query
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var value: CFTypeRef?
@@ -31,7 +31,7 @@ private struct ReplayConnectionSettings: Codable {
 
     func save() -> Bool {
         guard let data = try? JSONEncoder().encode(self) else { return false }
-        let change = [kSecValueData as String: data]
+        let change: [String: Any] = [kSecValueData as String: data]
         let status = SecItemUpdate(Self.query as CFDictionary, change as CFDictionary)
         if status == errSecItemNotFound {
             let item = Self.query.merging(change) { _, new in new }
@@ -260,6 +260,15 @@ struct TVReplayLibrary: View {
             return
         }
         problem = nil
+        let audio = AVAudioSession.sharedInstance()
+        do {
+            try audio.setCategory(.playback, mode: .moviePlayback)
+            try audio.setActive(true)
+        } catch {
+            connection.send("close")
+            problem = "Could not start audio playback."
+            return
+        }
         let player = AVPlayer(url: url)
         let seconds = Double(reply.positionMs ?? video.positionMs) / 1000
         if seconds > 0 {
@@ -290,6 +299,7 @@ struct TVReplayLibrary: View {
         }
         connection.send("close")
         player.pause()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         self.player = nil
         active = nil
     }
