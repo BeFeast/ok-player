@@ -218,7 +218,7 @@ fn read(server: &Server, asks: &Arc<HiddenFolders>) -> Result<HashSet<Uuid>, Fai
         if server.stopped() || !Arc::ptr_eq(server.visibility()?.folders(), asks) {
             return Err(Failure::InvalidRequest); // nobody would use it
         }
-        let reply = server.get_bytes(
+        let reply = server.get_short(
             "/Items",
             &[
                 ("recursive", "true"),
@@ -231,13 +231,13 @@ fn read(server: &Server, asks: &Arc<HiddenFolders>) -> Result<HashSet<Uuid>, Fai
                 ("startIndex", &start.to_string()),
                 ("limit", &page.to_string()),
             ],
-        );
-        let reply = match reply {
-            Err(Failure::InvalidReply) if page / 2 >= SMALLEST_PAGE => {
-                page /= 2; // it was too long
-                continue;
+        )?;
+        let Some(reply) = reply else {
+            page /= 2;
+            if page < SMALLEST_PAGE {
+                return Err(Failure::InvalidReply);
             }
-            reply => reply?,
+            continue;
         };
         let reply: Value = serde_json::from_slice(&reply).map_err(|_| Failure::InvalidReply)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;

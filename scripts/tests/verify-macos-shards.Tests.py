@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests for sharded macOS 2x verification planning, execution, and aggregation."""
+from collections import Counter
 from contextlib import redirect_stdout
 import ctypes
 import functools
@@ -16,6 +17,7 @@ import re
 import shlex
 import shutil
 import runpy
+import socket
 import stat
 import string
 import struct
@@ -23,10 +25,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 import zipfile
 import zlib
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 if sys.platform == "darwin":
     # A test gives the scripts an SDKROOT that is not there. The python3 in /usr/bin of a Mac then
@@ -345,6 +349,7 @@ def exercise_loopback(name, video, port):
     fixture = runpy.run_path(str(ROOT / "scripts/verify-jellyfin-history.py"))
     movie, edition = fixture["hover"].MOVIE, fixture["hover"].EDITION
     auth = 'Token="fixture"'
+    folders = "Items?" + urlencode(fixture["hover"].FOLDER_LIST)
 
     def request(path, data=None, **headers):
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
@@ -356,6 +361,8 @@ def exercise_loopback(name, video, port):
         finally:
             connection.close()
 
+    if name != "unified-libraries":
+        request(folders)
     if name == "unified-jellyfin-tools":
         request(f"Videos/{movie}/Trickplay/160/0.jpg?mediaSourceId={edition}")
         for track in (0, 1):
@@ -383,6 +390,7 @@ def exercise_loopback(name, video, port):
             request("Users/AuthenticateByName", json.dumps({"Username": viewer, "Pw": "fixture"}))
             auth = f'Token="{lib.accounts[viewer][1]}"'
             request(views)
+            request(folders)
             if viewer == "Viewer":
                 page(lib.vinyl)
                 request(ancestry)
@@ -2437,6 +2445,56 @@ class FeedbackReceiverTests(unittest.TestCase):
 
     def test_an_unknown_field_is_refused(self):
         self.assertEqual(self.send(build="2037.1671", file_name="holiday.mkv"), (400, 0))
+
+
+class JellyfinFixtureTests(unittest.TestCase):
+    """What the synthetic servers say to the list of all folders (#1741)."""
+
+    def test_the_list_of_all_folders_is_answered_for_exactly_its_question(self):
+        hover = runpy.run_path(str(ROOT / "scripts/verify-jellyfin-hover.py"))
+        history = runpy.run_path(str(ROOT / "scripts/verify-jellyfin-history.py"))
+        serve = runpy.run_path(str(ROOT / "scripts/tests/serve-fake-jellyfin.py"))
+
+        def ask(handler, server, token, **changed):
+            query = urlencode({**hover["FOLDER_LIST"], **changed})
+            client, peer = socket.socketpair()
+            with client, peer:
+                client.settimeout(2)
+                client.sendall(f"GET /Items?{query} HTTP/1.1\r\nAuthorization: Token=\"{token}\"\r\n\r\n".encode("ascii"))
+                client.shutdown(socket.SHUT_WR)
+                handler(peer, ("127.0.0.1", 0), server)
+                with http.client.HTTPResponse(client) as response:
+                    response.begin()
+                    return response.status, response.read()
+
+        servers = [(hover["Fixture"], "fixture"), (serve["Fixture"], "fixture"), (history["History"], "fixture"),
+                   (history["Series"], "fixture"), (history["Libraries"], "viewer-fixture")]
+        for handler, token in servers:
+            with self.subTest(handler=handler.__name__):
+                server = SimpleNamespace(fixture=({"RunTimeTicks": 300_000_000}, {}, b"", b""), copies=False,
+                                         account="Viewer", events=[], http_errors=Counter())
+                status, body = ask(handler, server, token)
+                reply = json.loads(body)
+                self.assertEqual((status, reply["TotalRecordCount"]), (200, len(reply["Items"])))
+                listed = {row["Id"] for row in reply["Items"]}
+                self.assertEqual(len(listed), len(reply["Items"]))
+                self.assertTrue(all(row["Type"] in ("Folder", "Series", "Season") for row in reply["Items"]))
+                # What browsing shows is not in a folder that could hide it by its name.
+                adult = [row for row in reply["Items"] if row["Name"] == "Adult"]
+                self.assertFalse(any(row["ParentId"] in listed for row in adult))
+                self.assertEqual(ask(handler, server, token, limit="250")[0], 400)
+
+    def test_each_policy_reads_the_list_of_all_folders_at_most_once(self):
+        ordered = runpy.run_path(str(ROOT / "scripts/verify-jellyfin-history.py"))["Libraries"].ordered
+        events = [f"Viewer/{action}" for action in (
+            "login", "views", "folders", "Vinyl", "studio-ancestry", "Studio", "Night Shift@0", "Night Shift@36",
+            "Live Sessions", "On Stage", "Cinema", "edition", "details", "similar", "renamed", "folders",
+            "private-Vinyl", "studio-ancestry", "logout")]
+        events += [f"Guest/{action}" for action in ("login", "views", "folders", "Cinema", "logout")]
+        self.assertTrue(ordered(events))
+        self.assertFalse(ordered([event for event in events if event != "Guest/folders"]))
+        self.assertFalse(ordered(["Viewer/folders", *events]))
+        self.assertFalse(ordered([*events[:4], "Viewer/unexpected-get", *events[4:]]))
 
 
 if __name__ == "__main__":

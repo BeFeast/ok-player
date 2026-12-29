@@ -36,6 +36,8 @@ fn hex(n: u128) -> String {
 enum List {
     Answers,
     Fails,
+    /// It does not know this question.
+    Missing,
     /// It says that there are more, and has no more.
     Breaks,
     Garbles,
@@ -359,6 +361,7 @@ impl World {
         };
         match *list {
             List::Fails => (500, Vec::new(), ""),
+            List::Missing => (404, Vec::new(), ""),
             List::Garbles => (200, br#"{"Items":[{"Name":"Beach"}]"#.to_vec(), ""),
             List::Swells if limit > 100 => (200, vec![b' '; 2 * 1024 * 1024 + 1], ""),
             _ => {
@@ -640,6 +643,7 @@ fn no_shelf_and_no_film_waits_for_the_folders_and_neither_does_the_end() {
 fn a_list_that_does_not_come_takes_no_row_away() {
     for list in [
         List::Fails,
+        List::Missing,
         List::Breaks,
         List::Garbles,
         List::Repeats,
@@ -858,6 +862,18 @@ fn a_reply_that_is_too_long_is_asked_for_in_parts() {
     assert_eq!(on_home(&shelves(&mut client)), THE_REST);
     let sizes = [500, 250, 125, 62].map(|n| fake.asked(&format!("startIndex=0&limit={n}")));
     assert_eq!((sizes, fake.asked(FOLDERS)), ([1; 4], 5));
+}
+
+/// Only a reply that is too long is asked for in parts. Any other failure waits for its time.
+#[test]
+fn a_server_that_refuses_the_list_is_asked_once() {
+    for list in [List::Missing, List::Fails, List::Garbles] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        fake.lists(list);
+        let mut client = fake.client(&dir);
+        assert_eq!(settled(&mut client)["folders"], "later");
+        assert_eq!(fake.asked(FOLDERS), 1);
+    }
 }
 
 /// The library has a name of its own, and browsing shows it. Its directory on the server may be called
