@@ -2436,6 +2436,52 @@ fn a_film_that_repeats_goes_on_in_its_open_stream_and_was_watched() {
     });
 }
 
+/// With a real engine and the polls of the window: a seek to the end ends the file before it has
+/// arrived, and the film was watched all the same.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_film_that_is_moved_to_its_end_was_watched() {
+    on_gtk_thread(|| {
+        let media = matroska(LENGTH as u32, "eng");
+        let server = Server::start_with(vec![film(FILM, "One")], media);
+        for beyond in [0.0, 5.0] {
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            let toast = crate::StatusToast::new();
+            let polled = Cell::new(Instant::now());
+            // Five times a second.
+            let look = || {
+                if polled.get().elapsed() < Duration::from_millis(200) {
+                    return;
+                }
+                polled.set(Instant::now());
+                crate::track_popovers::drain_mpv_events(&player.state, &toast);
+                crate::playlist_ops::refresh_history(&player.state);
+                crate::playlist_ops::poll_playlist(&player.state);
+                crate::playlist_ops::sync_round(&player.state, Instant::now());
+            };
+            let since = Instant::now();
+            player.until("it plays", || {
+                look();
+                since.elapsed() > Duration::from_secs(1)
+            });
+            assert!(player.library.viewing.followed().is_some());
+            assert!(crate::playback::seek_absolute(
+                &player.state,
+                LENGTH + beyond
+            ));
+            player.until("it ends", || {
+                look();
+                player.library.viewing.followed().is_none()
+            });
+            player.settle();
+            assert_eq!(kept(folder.path()), (true, 0.0), "{beyond} s beyond");
+        }
+    });
+}
+
 /// #1760: a private session sends nothing of a round and keeps nothing.
 #[test]
 #[ignore = "requires GTK on Wayland or X11"]
