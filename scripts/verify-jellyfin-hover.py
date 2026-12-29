@@ -97,7 +97,35 @@ def chaptered_copy(source, folder, duration, ffmpeg="ffmpeg"):
     return target
 
 
+# The player asks once for every folder of the server, to learn which ones are hidden.
+FOLDER_LIST = {
+    "recursive": "true", "includeItemTypes": "Folder,Series,Season,PhotoAlbum",
+    "fields": "Tags,Genres,CustomRating,ParentId", "collapseBoxSetItems": "false", "enableImages": "false",
+    "enableUserData": "false", "sortBy": "SortName", "startIndex": "0", "limit": "500",
+}
+
+
+def folder_row(key, name, parent, kind="Folder"):
+    return {"Id": key, "Name": name, "Type": kind, "ParentId": parent, "IsFolder": True}
+
+
+# A library has its storage directory in that list. What is above it is not listed.
+DISKS = "d0000000000000000000000000000000"
+STORAGE = "d0000000000000000000000000000001"
+
+
+def asks_for_folders(uri):
+    return uri.path == "/Items" and parse_qs(uri.query).get("includeItemTypes") == [FOLDER_LIST["includeItemTypes"]]
+
+
 class Fixture(BaseHTTPRequestHandler):
+    def reply_folders(self, uri, *rows):
+        """All folders on one page, for exactly this question."""
+        if parse_qs(uri.query, keep_blank_values=True) == {key: [value] for key, value in FOLDER_LIST.items()}:
+            self.reply({"Items": list(rows), "TotalRecordCount": len(rows)})
+        else:
+            self.send_error(400)
+
     def log_message(self, *_):
         pass
 
@@ -134,7 +162,9 @@ class Fixture(BaseHTTPRequestHandler):
         uri = urlsplit(self.path)
         params = parse_qs(uri.query)
         movie, grid, sheet, portrait = self.server.fixture
-        if uri.path == "/QuickConnect/Connect":
+        if asks_for_folders(uri):
+            self.reply_folders(uri, folder_row(STORAGE, "movies", DISKS))
+        elif uri.path == "/QuickConnect/Connect":
             self.reply({"Authenticated": False})
         elif uri.path == "/UserViews":
             self.reply({"Items": [{

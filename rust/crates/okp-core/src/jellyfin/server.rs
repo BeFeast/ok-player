@@ -416,6 +416,15 @@ impl Server {
         path: &str,
         params: &[(&str, &str)],
     ) -> Result<Vec<u8>, Failure> {
+        self.get_short(path, params)?.ok_or(Failure::InvalidReply)
+    }
+
+    /// The same, or nothing when the reply is longer than this client reads.
+    pub(super) fn get_short(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Option<Vec<u8>>, Failure> {
         let reply = self
             .agent()
             .get(format!("{}{path}", self.base))
@@ -425,7 +434,7 @@ impl Server {
         if response.status() != 200 {
             return Err(Failure::InvalidReply);
         }
-        Self::read_body(response, MAX_BODY)
+        Self::read_short(response, MAX_BODY)
     }
 
     pub(super) fn post(&self, path: &str, payload: Option<Value>) -> Result<Value, Failure> {
@@ -885,6 +894,11 @@ impl Server {
     }
 
     fn read_body(response: Response<ureq::Body>, limit: u64) -> Result<Vec<u8>, Failure> {
+        Self::read_short(response, limit)?.ok_or(Failure::InvalidReply)
+    }
+
+    /// Nothing when it is longer than `limit`.
+    fn read_short(response: Response<ureq::Body>, limit: u64) -> Result<Option<Vec<u8>>, Failure> {
         let mut bytes = Vec::new();
         response
             .into_body()
@@ -898,10 +912,7 @@ impl Server {
                 }
                 Failure::Unavailable
             })?;
-        if bytes.len() as u64 > limit {
-            return Err(Failure::InvalidReply);
-        }
-        Ok(bytes)
+        Ok((bytes.len() as u64 <= limit).then_some(bytes))
     }
 }
 

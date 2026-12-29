@@ -5,6 +5,7 @@ mod credential;
 mod disc;
 mod discover;
 mod focus;
+mod hidden_folders;
 mod identity;
 mod libraries;
 mod music;

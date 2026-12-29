@@ -220,7 +220,14 @@ struct LibrarySearch: View {
     var opensLink: (String) -> Bool = { _ in false }
     var openLink: (String) -> Void = { _ in }
 
+    /// What the server is asked for: again when other folders hide their titles.
+    private struct Lookup: Equatable {
+        let text: String
+        let hiddenSet: Int
+    }
+
     @State private var results: [JellyfinTitle] = []
+    @State private var typed = ""
     private var cards: [LibrarySearchCard] {
         var watched: [HistoryEntry] = []
         if !chrome.isPrivate, case .sections(let sections) = history.content {
@@ -296,10 +303,13 @@ struct LibrarySearch: View {
         .onChange(of: library.viewingHistory) { _, _ in
             if chrome.searching && !chrome.isPrivate { history.refresh() }
         }
-        .task(id: chrome.searchText) {
+        .task(id: Lookup(text: chrome.searchText, hiddenSet: library.hiddenSet)) {
             let text = chrome.searchText
-            results = []
-            if !chrome.isPrivate { history.setSearch(text) }
+            if text != typed {
+                typed = text
+                results = []
+                if !chrome.isPrivate { history.setSearch(text) }
+            }
             guard !text.isEmpty, library.user != nil else { return }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             library.searchCatalogue(text) { entries in
