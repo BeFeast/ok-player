@@ -22,10 +22,11 @@ impl Selection {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Initial {
     pub(super) options: Vec<(&'static str, String)>,
-    pub(super) file: Option<tempfile::NamedTempFile>,
+    /// Shared with the film, which can open again.
+    pub(super) file: Option<Arc<tempfile::NamedTempFile>>,
     pub(super) subtitle: Option<i32>,
     pub(super) chosen: Option<subtitles::Chosen>,
 }
@@ -270,7 +271,7 @@ pub(super) fn resolve(
                 "sid",
                 (1 + tracks.iter().filter(|t| t["external"] == false).count()).to_string(),
             ));
-            initial.file = Some(file);
+            initial.file = Some(Arc::new(file));
             initial.subtitle = Some(index);
             initial.chosen = Some(subtitles::Chosen::File {
                 path,

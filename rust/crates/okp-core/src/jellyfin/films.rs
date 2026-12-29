@@ -82,6 +82,7 @@ pub fn film_in_private(stream: &str, position: f64, playing: bool) -> bool {
 /// `stream` is open and no private session is on. If it was only shown in the last one, it is a
 /// film like any other.
 pub fn film_in_public(stream: &str) {
+    super::direct::again::leaves_private(stream);
     let films = &mut *films();
     if let Some(film) = films.addresses.get(stream) {
         films.shown.remove(film);

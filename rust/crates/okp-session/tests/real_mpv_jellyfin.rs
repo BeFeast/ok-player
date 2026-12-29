@@ -1019,3 +1019,139 @@ fn check_external_audio(session: &Session) {
     select(audio()[1].id);
     assert!(wait_for(|| audio().len() == 2 && audio()[1].selected));
 }
+
+/// #1760: the row of a library film opens again, by each way there is.
+#[test]
+fn a_library_film_opens_again_from_its_row_after_its_end() {
+    use okp_session::playlist::{PlaylistAction, QueueMode, RepeatMode};
+    use okp_session::protocol::EndReason;
+    let _lock = engine_lock();
+    let root = unique_temp_dir("okp-jellyfin-again");
+    let Some(mut film) = LibraryFilm::plays(root.path(), false, 4.0) else {
+        return;
+    };
+    let source = film.session.snapshot().source.unwrap();
+    let at = |film: &LibraryFilm| film.session.snapshot().time_pos;
+    let ended = |film: &LibraryFilm| film.session.snapshot().status == Status::Ended;
+    film.until("its end", ended);
+    let playlist = |film: &LibraryFilm, action| {
+        film.session.dispatch(&Command::Playlist { action });
+    };
+    for way in ["a click", "Retry", "Previous", "Repeat All"] {
+        match way {
+            "a click" => playlist(&film, PlaylistAction::Jump { index: 0 }),
+            "Retry" => {
+                film.session.dispatch(&Command::Open {
+                    source: source.clone(),
+                    resume_from: None,
+                    audio_track: None,
+                    subtitle_track: None,
+                });
+            }
+            "Previous" => {
+                write_media_fixture(root.path());
+                let tone = MediaSource::local(&tone_fixture(root.path()));
+                let sources = vec![tone];
+                let mode = QueueMode::Append;
+                playlist(&film, PlaylistAction::Queue { sources, mode });
+                playlist(&film, PlaylistAction::Jump { index: 1 });
+                film.until("another one plays", |film| {
+                    let snapshot = film.session.snapshot();
+                    snapshot.source.as_ref() != Some(&source)
+                        && snapshot.time_pos.is_some_and(|at| at > 0.1)
+                });
+                playlist(&film, PlaylistAction::Previous {});
+            }
+            _ => {
+                playlist(&film, PlaylistAction::Remove { index: 1 });
+                let mode = RepeatMode::All;
+                playlist(&film, PlaylistAction::SetRepeat { mode });
+                film.session.dispatch(&Command::Seek {
+                    seconds: 5.0,
+                    mode: SeekMode::Absolute,
+                    precision: SeekPrecision::Exact,
+                });
+                film.until("it comes near its end", |film| {
+                    at(film).is_some_and(|at| at > 4.5)
+                });
+            }
+        }
+        film.until(way, |film| {
+            let snapshot = film.session.snapshot();
+            snapshot.source.as_ref() == Some(&source)
+                && snapshot.status == Status::Playing
+                && snapshot.time_pos.is_some_and(|at| at > 0.05 && at < 3.0)
+        });
+        assert_eq!(film.failures, Vec::<String>::new(), "{way}");
+        if way != "Previous" && way != "Repeat All" {
+            film.until("its end again", ended);
+            assert_eq!(film.session.snapshot().end_reason, Some(EndReason::Eof));
+        }
+    }
+    drop(film);
+    root.close().unwrap();
+}
+
+/// Retry goes on where the connection broke. As long as the server is away there is a card, and
+/// the queue does not go round and round.
+#[test]
+fn a_library_film_goes_on_where_it_broke_off() {
+    use okp_session::playlist::{PlaylistAction, RepeatMode};
+    use std::sync::atomic::Ordering;
+    let _lock = engine_lock();
+    for mode in [RepeatMode::Off, RepeatMode::All] {
+        let root = unique_temp_dir("okp-jellyfin-goes-on");
+        let Some(mut film) = LibraryFilm::plays(root.path(), false, 2.0) else {
+            return;
+        };
+        let action = PlaylistAction::SetRepeat { mode };
+        film.session.dispatch(&Command::Playlist { action });
+        let source = film.session.snapshot().source.unwrap();
+        film.until("it plays", |film| {
+            film.session.snapshot().time_pos.is_some_and(|at| at > 2.3)
+        });
+        film.away.store(true, Ordering::SeqCst);
+        let mut place = None;
+        assert!(wait_for(|| {
+            for event in film.session.drain_events() {
+                if let Event::FilmCutShort { place: at } = event {
+                    place = Some(at);
+                }
+            }
+            place.is_some()
+        }));
+        let place = place.unwrap();
+        assert!(place > 2.2, "{place}");
+        let retry = Command::Open {
+            source,
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        };
+        film.failures.clear();
+        for tries in 1..=2 {
+            film.session.dispatch(&retry);
+            film.until("another card", |film| film.failures.len() >= tries);
+            std::thread::sleep(Duration::from_millis(400));
+            film.look();
+            assert_eq!(film.failures.len(), tries, "{mode:?}: {:?}", film.failures);
+            assert_eq!(film.session.snapshot().status, Status::Ended);
+        }
+        film.away.store(false, Ordering::SeqCst);
+        film.session.dispatch(&retry);
+        let mut first = None;
+        assert!(wait_for(|| {
+            let snapshot = film.session.snapshot();
+            let plays = snapshot.status == Status::Playing;
+            first = first.or(snapshot.time_pos.filter(|at| plays && *at > 0.0));
+            first.is_some()
+        }));
+        let first = first.unwrap();
+        assert!(
+            (first - place).abs() < 0.6,
+            "{mode:?}: {first}, not {place}"
+        );
+        drop(film);
+        root.close().unwrap();
+    }
+}

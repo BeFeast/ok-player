@@ -192,6 +192,10 @@ impl Snapshot {
         // One step can also be the last picture that libmpv looks for at a false end.
         if !self.broke_off() || self.run.is_some_and(|(_, _, steps)| steps > 1) {
             self.place = Some(at);
+            if let Some(location) = &self.location {
+                let second = self.secondary_subtitle_id;
+                okp_core::jellyfin::played(location, at, &self.tracks, second);
+            }
         }
     }
 }
