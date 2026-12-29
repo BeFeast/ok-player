@@ -2675,7 +2675,7 @@ fn a_film_without_its_folder_opens_again_from_its_row() {
 
 fn opens_again_from_its_row(server: &Server, alone: bool) {
     use crate::playlist_ops as queue;
-    use network_media::MediaLoadState::Failed;
+    use network_media::MediaLoadState::{Failed, Playing};
     let folder = tempfile::tempdir().unwrap();
     let player = start_player(server, folder.path());
     let small = [
@@ -2702,15 +2702,19 @@ fn opens_again_from_its_row(server: &Server, alone: bool) {
         mpv.observed_playback_state().time_pos
     };
     let failed = || player.state.borrow().media_load_state == Failed;
+    // Until the next one is loaded, the engine still tells the clock of the one before it.
+    let loaded = || player.state.borrow().media_load_state == Playing;
     let plays_at = |what: &str, from: f64, to: f64| {
         player.until(what, || {
             look();
             assert!(!failed(), "{what}");
             let on = player.state.borrow().current_url.as_deref() == Some(stream.as_str());
-            on && place().is_some_and(|at| at > from && at < to)
+            let followed = player.library.viewing.followed().as_ref() == Some(&stream);
+            on && loaded() && followed && place().is_some_and(|at| at > from && at < to)
         });
         player.settle();
-        assert_eq!(player.library.viewing.followed(), Some(stream.clone()));
+        let followed = player.library.viewing.followed();
+        assert_eq!(followed.as_ref(), Some(&stream), "{what}");
     };
     plays_at("it plays", 0.3, 60.0);
     if !alone {
@@ -2728,6 +2732,7 @@ fn opens_again_from_its_row(server: &Server, alone: bool) {
             player.until(what, || {
                 look();
                 player.state.borrow().current_file.as_ref() == Some(&song)
+                    && loaded()
                     && place().is_some_and(|at| at > 0.2 && at < 30.0)
             });
             player.settle();
@@ -2744,6 +2749,9 @@ fn opens_again_from_its_row(server: &Server, alone: bool) {
         assert!(kept(folder.path()).0);
     }
 
+    // Far enough from the beginning, so that a Retry from there is noticed.
+    assert!(crate::playback::seek_absolute(&player.state, 20.0));
+    plays_at("further on", 19.5, 60.0);
     server.host.away.store(true, Ordering::SeqCst);
     assert!(crate::playback::seek_absolute(&player.state, 1500.0));
     let card = |what: &str| {
@@ -2757,6 +2765,7 @@ fn opens_again_from_its_row(server: &Server, alone: bool) {
     card("the card");
     let state = player.state.borrow();
     let played = state.mpv.as_ref().unwrap().last_place().unwrap();
+    assert!(played > 19.5 && played < 60.0, "{played}");
     drop(state);
     queue::retry_failed_media(&player.state);
     assert!(!failed());
