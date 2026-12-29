@@ -5736,7 +5736,8 @@ mod tests {
                     Some(compat)
                 );
             }
-            assert_eq!(read(&mpv, "sub-ass-force-style").as_deref(), Some(style));
+            let set = read(&mpv, "options/sub-ass-force-style").unwrap_or_default();
+            assert_eq!(set, style, "libmpv reads an empty list as nothing");
         }
         let own = [("sub-vsfilter-bidi-compat".to_owned(), "yes".to_owned())];
         if by_itself {
