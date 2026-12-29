@@ -947,6 +947,7 @@ fn start_player(server: &Server, folder: &Path) -> Player {
     let per_file = okp_core::hand_picked_tracks::PER_FILE_OPTIONS;
     mpv.reset_with_each_file(per_file).unwrap();
     mpv.start_event_pump();
+    mpv.wait_for_answers(Duration::from_secs(20)); // the machine of the tests can be busy
     let choices = SubtitleChoices::at(folder.join("jellyfin-subtitles.json"));
     let mut state = player.state.borrow_mut();
     state.server_film.memory = SubtitleMemory::new(choices);
@@ -1152,6 +1153,12 @@ fn a_subtitle_chosen_right_before_the_film_goes_is_kept() {
                 .map(|it| (it["pick"].clone(), it["delay"].as_f64().unwrap()))
                 .collect::<Vec<_>>()
         };
+        let has_delay = |player: &Player, delay: f64| {
+            player.until("the delay is back", || {
+                let state = player.state.borrow();
+                state.mpv.as_ref().unwrap().observed_subtitle_delay() == delay
+            });
+        };
         let russian = json!({"sidecar":{"index":1,"language":"rus"}});
         let off = json!({"off":{}});
 
@@ -1189,10 +1196,23 @@ fn a_subtitle_chosen_right_before_the_film_goes_is_kept() {
         film_has_loaded(&player);
         shows(&player, Some("heb"));
 
-        // The window closes.
+        // The last film of the queue ends, and the window stays.
         open_on_page(&player, &[FILM]);
         film_has_loaded(&player);
         shows(&player, None);
+        has_delay(&player, -0.5);
+        pick(&player, Some("heb"));
+        crate::playback::adjust_subtitle_delay(&player.state, 0.25);
+        crate::playlist_ops::advance_playlist_on_eof(&player.state);
+        assert!(player.state.borrow().current_url.is_none());
+        let hebrew = json!({"sidecar":{"index":0,"language":"heb"}});
+        assert!(kept().contains(&(hebrew, -0.25)), "{:?}", kept());
+
+        // The window closes.
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        shows(&player, Some("heb"));
+        has_delay(&player, -0.25);
         let app = crate::tests::test_application();
         let window = gtk::ApplicationWindow::builder().application(&app).build();
         window.present();
@@ -1203,7 +1223,7 @@ fn a_subtitle_chosen_right_before_the_film_goes_is_kept() {
         window.close();
         let kept = kept();
         assert_eq!(kept.len(), 2);
-        assert!(kept.contains(&(russian, -0.25)), "{kept:?}");
+        assert!(kept.contains(&(russian, 0.0)), "{kept:?}");
         settle_main_loop(20); // the shutdown ends
     });
 }

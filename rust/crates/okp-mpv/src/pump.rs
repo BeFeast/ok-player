@@ -206,6 +206,15 @@ struct PumpShared {
     onset: Mutex<OnsetTrace>,
 }
 
+/// The engine owes an answer until this is dropped, also when the question panics.
+struct Asking(Arc<PumpShared>);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.0.asking.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) struct EventPump {
     handle: NonNull<ffi::mpv_handle>,
     shared: Arc<PumpShared>,
@@ -441,19 +450,17 @@ impl EventPump {
         if self.shared.asking.swap(true, Ordering::AcqRel) {
             return None;
         }
-        let shared = Arc::clone(&self.shared);
+        // Without a thread it is dropped with the question.
+        let asking = Asking(Arc::clone(&self.shared));
         let (tell, answer) = std::sync::mpsc::sync_channel(1);
         let asks = thread::Builder::new()
             .name("okp-mpv-ask".to_owned())
             .spawn(move || {
-                let reply = ask(&shared.reader);
-                shared.asking.store(false, Ordering::Release);
+                let reply = ask(&asking.0.reader);
+                drop(asking);
                 let _ = tell.send(reply); // nobody may wait for it any more
             });
-        let Ok(asks) = asks else {
-            self.shared.asking.store(false, Ordering::Release);
-            return None;
-        };
+        let asks = asks.ok()?;
         let mut threads = lock(&self.shared.subtitle_loaders);
         threads.retain(|thread| !thread.is_finished());
         threads.push(asks);

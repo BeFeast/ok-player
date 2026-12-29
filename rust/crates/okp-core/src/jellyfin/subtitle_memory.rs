@@ -15,7 +15,7 @@
 //! There is no engine and no network here. A shell tells what plays with each poll and carries out
 //! what it gets back.
 
-use super::subtitle_choices::{Pick, SubtitleChoices};
+use super::subtitle_choices::{LockToClear, Pick, SubtitleChoices, now as time};
 use crate::subtitle_sidecars::Language;
 use serde_json::Value;
 
@@ -332,7 +332,8 @@ struct Playback {
     asked: Option<Request>,
     /// A private session was on before the engine had it, so it is not written down.
     asked_in_private: bool,
-    asked_delay: Option<f64>,
+    /// With the time at which the viewer asked for it.
+    asked_delay: Option<(f64, f64)>,
     /// That delay is the time of a file added by hand, which is not there the next time.
     delay_of_added: bool,
     habit: Option<Habit>,
@@ -347,6 +348,8 @@ struct Playback {
 struct Moved {
     film: String,
     delay: f64,
+    /// When the viewer moved it, which is not when it is written.
+    at: f64,
     /// So often the engine was looked at since the viewer moved it.
     looks: u32,
 }
@@ -411,20 +414,28 @@ impl SubtitleMemory {
     }
 
     fn write_delay(&mut self) {
-        if let Some(Moved { film, delay, .. }) = self.moved.take() {
-            self.choices.keep_delay(&film, delay);
+        if let Some(Moved {
+            film, delay, at, ..
+        }) = self.moved.take()
+        {
+            self.choices.keep_delay(&film, delay, at);
         }
     }
 
+    /// To be taken before the history is cleared. Without it nothing is to be cleared.
+    pub fn lock_to_clear(&self) -> std::io::Result<LockToClear> {
+        self.choices.lock_to_clear()
+    }
+
     /// The film that is open goes on as it is, and is kept again once it is opened anew.
-    pub fn clear(&mut self) -> std::io::Result<()> {
+    pub fn clear(&mut self, lock: LockToClear) -> std::io::Result<()> {
         if let Some(playback) = &mut self.playback {
             playback.cleared = true;
             playback.habit = None;
         }
         self.following = None;
         self.moved = None;
-        self.choices.clear()
+        self.choices.clear(lock)
     }
 
     /// The viewer asked for something, and the engine was told. Subtitles end the wait for the
@@ -433,7 +444,7 @@ impl SubtitleMemory {
         let playback = self.begin(now);
         if request == Request::Delay {
             playback.delayed = true;
-            playback.asked_delay = Some(now.asked_delay);
+            playback.asked_delay = Some((now.asked_delay, time()));
             playback.delay_of_added = now.track(now.selected).is_some() && now.pick().is_none();
             if let Some(moved) = &mut self.moved {
                 moved.looks = 0;
@@ -691,17 +702,20 @@ impl SubtitleMemory {
             playback.owed = false;
             self.choices.keep_pick(film, own);
         }
-        if let Some(delay) = playback.asked_delay
+        if let Some((delay, at)) = playback.asked_delay
             && (now.delay - delay).abs() < 0.0005
         {
             playback.asked_delay = None;
             // The time of a file added by hand is not that of the track which comes back instead.
+            // At the end of the film its track is not on any more.
             if let Some(film) = film
                 && now.pick().is_some()
+                && !playback.delay_of_added
             {
                 self.moved = Some(Moved {
                     film: film.to_owned(),
                     delay,
+                    at,
                     looks: 0,
                 });
             }

@@ -91,9 +91,12 @@ struct Change {
 
 impl Change {
     /// What still holds beside the entry of the film in the file, and after the history was
-    /// cleared at `cleared`.
-    fn holding(&self, entry: Option<&Value>, cleared: Option<f64>) -> Self {
+    /// cleared at `cleared`. `own`: the time in that entry when it was written from here. A delay
+    /// that rested meanwhile is older than that, and still the one that the viewer wants.
+    fn holding(&self, entry: Option<&Value>, own: Option<&f64>, cleared: Option<f64>) -> Self {
         let used = entry.and_then(|entry| entry["used"].as_f64());
+        // JSON gives a number back but for its last bit.
+        let used = used.filter(|used| own.is_none_or(|own| (used - own).abs() > 1e-6));
         let now = now();
         // A time that is still to come was written by a clock that was wrong.
         let latest = [used, cleared].into_iter().flatten();
@@ -112,7 +115,7 @@ impl Change {
 }
 
 /// As Swift counts it.
-fn now() -> f64 {
+pub(super) fn now() -> f64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     now.unwrap_or_default().as_secs_f64() - EPOCH_OF_SWIFT
 }
@@ -122,7 +125,13 @@ pub struct SubtitleChoices {
     /// None keeps them until the player quits.
     file: Option<PathBuf>,
     unsaved: BTreeMap<String, Change>,
+    /// The time that each film has in the file since it was last written from here.
+    written: BTreeMap<String, f64>,
 }
+
+/// No other player writes while this is held.
+#[derive(Debug)]
+pub struct LockToClear(Option<File>);
 
 impl SubtitleChoices {
     #[must_use]
@@ -145,7 +154,7 @@ impl SubtitleChoices {
         let Some(change) = self.unsaved.get(film) else {
             return saved;
         };
-        let change = change.holding(entry, file.and_then(cleared));
+        let change = change.holding(entry, self.written.get(film), file.and_then(cleared));
         if change.latest().is_none() {
             return saved;
         }
@@ -163,22 +172,38 @@ impl SubtitleChoices {
         }
     }
 
-    pub(super) fn keep_delay(&mut self, film: &str, delay: f64) {
+    /// `at`: when the viewer moved it.
+    pub(super) fn keep_delay(&mut self, film: &str, delay: f64, at: f64) {
         let known = self.choice(film).unwrap_or_default().delay;
         if delay.is_finite() && known.to_bits() != delay.to_bits() {
-            self.unsaved.entry(film.to_owned()).or_default().delay = Some((delay, now()));
+            self.unsaved.entry(film.to_owned()).or_default().delay = Some((delay, at));
             self.save();
         }
     }
 
-    /// They go with the history, also from a file that could not be understood. Only under the
-    /// lock: another player that has just read the file would put its films back.
-    pub fn clear(&mut self) -> std::io::Result<()> {
-        self.unsaved.clear();
+    /// The choices go only under the lock: another player that has just read the file would put its
+    /// films back. It is taken before anything of the history is gone.
+    pub(super) fn lock_to_clear(&self) -> std::io::Result<LockToClear> {
         let Some(file) = self.file.as_deref() else {
+            return Ok(LockToClear(None));
+        };
+        match lock(file, LOCK_TRIES_TO_CLEAR) {
+            Ok(lock) => Ok(LockToClear(Some(lock))),
+            // Where files cannot be locked none was ever written.
+            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock && !file.exists() => {
+                Ok(LockToClear(None))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// They go with the history, also from a file that could not be understood.
+    pub(super) fn clear(&mut self, lock: LockToClear) -> std::io::Result<()> {
+        self.unsaved.clear();
+        self.written.clear();
+        let (Some(file), Some(mut lock)) = (self.file.as_deref(), lock.0) else {
             return Ok(());
         };
-        let mut lock = lock(file, LOCK_TRIES_TO_CLEAR)?;
         match std::fs::remove_file(file) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             other => other?,
@@ -197,7 +222,7 @@ impl SubtitleChoices {
         let Some(file) = self.file.as_deref().filter(|_| !self.unsaved.is_empty()) else {
             return;
         };
-        match write(file, &self.unsaved) {
+        match write(file, &self.unsaved, &mut self.written) {
             Ok(()) => self.unsaved.clear(),
             // They hold until the player quits, and the next write tries again.
             Err(error) => eprintln!("The chosen subtitles were not saved: {error}"),
@@ -264,17 +289,27 @@ fn lock(file: &Path, tries: u32) -> std::io::Result<File> {
     Err(std::io::ErrorKind::WouldBlock.into())
 }
 
-fn write(file: &Path, changes: &BTreeMap<String, Change>) -> std::io::Result<()> {
+fn write(
+    file: &Path,
+    changes: &BTreeMap<String, Change>,
+    written: &mut BTreeMap<String, f64>,
+) -> std::io::Result<()> {
     let _lock = lock(file, LOCK_TRIES)?;
     let mut films = read(file)?;
     let cleared = cleared(file);
-    let mut changed = false;
+    let mut times = Vec::new();
     for (film, change) in changes {
-        let change = change.holding(films.get(film), cleared);
+        let before = films.get(film);
+        let change = change.holding(before, written.get(film), cleared);
         let Some(used) = change.latest() else {
             continue;
         };
-        changed = true;
+        // The newest choice of the film says how old the entry is, whatever is written last.
+        let before = before.and_then(|entry| entry["used"].as_f64());
+        let used = before
+            .filter(|it| *it <= now())
+            .map_or(used, |it| it.max(used));
+        times.push((film.clone(), used));
         // What a newer version has written beside these stays.
         let entry = films
             .entry(film.as_str())
@@ -287,7 +322,7 @@ fn write(file: &Path, changes: &BTreeMap<String, Change>) -> std::io::Result<()>
         }
         entry["used"] = used.into();
     }
-    if !changed {
+    if times.is_empty() {
         return Ok(());
     }
     let used = |entry: &Value| entry["used"].as_f64().unwrap_or(f64::MIN);
@@ -307,6 +342,7 @@ fn write(file: &Path, changes: &BTreeMap<String, Change>) -> std::io::Result<()>
     staged.write_all(&text)?;
     staged.as_file().sync_all()?;
     staged.persist(file).map_err(|error| error.error)?;
+    written.extend(times);
     Ok(())
 }
 
@@ -385,12 +421,15 @@ mod tests {
             let mut choices = SubtitleChoices::at(file.clone());
             assert_eq!(choices.choice("a"), None);
             choices.keep_pick("a", Pick::Off);
-            choices.keep_delay("a", 1.0);
+            choices.keep_delay("a", 1.0, now());
             assert_eq!(choices.choice("a").unwrap().pick, Some(Pick::Off));
             assert_eq!(choices.choice("a").unwrap().delay, 1.0);
             assert_eq!(std::fs::read(&file).unwrap(), text);
             // It goes with the history all the same.
-            choices.clear().unwrap();
+            choices
+                .lock_to_clear()
+                .and_then(|lock| choices.clear(lock))
+                .unwrap();
             assert!(!file.exists());
             assert_eq!(choices.choice("a"), None);
         }
@@ -460,7 +499,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), OF_THE_MAC);
         assert_eq!(choices.choice("mine").unwrap().pick, Some(Pick::Off));
         drop(other);
-        choices.keep_delay("another", 1.0);
+        choices.keep_delay("another", 1.0, now());
         let after = on_disk(&file);
         assert_eq!(after["mine"]["pick"], json!({"off": {}}));
         assert_eq!(after["another"]["delay"], 1.0);
@@ -476,7 +515,7 @@ mod tests {
             let held = lock(&file, 1).unwrap();
             for film in films {
                 choices.keep_pick(film, Pick::Off);
-                choices.keep_delay(film, 1.0);
+                choices.keep_delay(film, 1.0, now());
             }
             drop(held);
             assert!(choices.has_unsaved());
@@ -496,12 +535,18 @@ mod tests {
 
         // Another player clears the history, and one more film is chosen for afterwards.
         let mut first = waiting(["c", "d"]);
-        second.clear().unwrap();
+        second
+            .lock_to_clear()
+            .and_then(|lock| second.clear(lock))
+            .unwrap();
         assert_eq!(first.choice("c"), None);
         first.save();
         assert!(!file.exists(), "nothing of it comes back");
         let mut first = waiting(["c", "d"]);
-        second.clear().unwrap();
+        second
+            .lock_to_clear()
+            .and_then(|lock| second.clear(lock))
+            .unwrap();
         second.keep_pick("e", Pick::Off);
         first.keep_pick("c", sidecar(7, "rus"));
         let after = on_disk(&file);
@@ -528,10 +573,18 @@ mod tests {
         std::fs::write(&file, OF_THE_MAC).unwrap();
         let mut choices = SubtitleChoices::at(file.clone());
         let other = lock(&file, 1).unwrap();
-        assert!(choices.clear().is_err());
+        assert!(
+            choices
+                .lock_to_clear()
+                .and_then(|lock| choices.clear(lock))
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), OF_THE_MAC);
         drop(other);
-        choices.clear().unwrap();
+        choices
+            .lock_to_clear()
+            .and_then(|lock| choices.clear(lock))
+            .unwrap();
         assert!(!file.exists());
     }
 

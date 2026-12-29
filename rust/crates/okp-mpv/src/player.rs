@@ -1452,6 +1452,7 @@ pub struct Mpv {
     render_context_native_wayland_display: Option<NativeWaylandDisplay>,
     wayland_dmabuf_target: Option<WaylandDmabufTarget>,
     pump: Option<EventPump>,
+    answer_patience: Duration,
     next_request_id: AtomicU64,
     loadfile_has_index: bool,
     default_video_aspect: String,
@@ -1632,6 +1633,7 @@ impl Mpv {
             render_context_native_wayland_display: None,
             wayland_dmabuf_target: None,
             pump: None,
+            answer_patience: ANSWER_PATIENCE,
             next_request_id: AtomicU64::new(1),
             loadfile_has_index: true,
             default_video_aspect: "no".to_owned(),
@@ -1923,7 +1925,13 @@ impl Mpv {
             let subtitle = reader.get_i64("sid").ok()?.filter(|id| *id > 0);
             Some((subtitle, reader.subtitle_delay().ok()?))
         };
-        self.pump.as_ref()?.ask(ANSWER_PATIENCE, asks)?
+        self.pump.as_ref()?.ask(self.answer_patience, asks)?
+    }
+
+    /// Wait so long for an answer of the engine. For tests: a machine that is busy with others
+    /// says nothing about the player.
+    pub fn wait_for_answers(&mut self, patience: Duration) {
+        self.answer_patience = patience;
     }
 
     pub fn observed_subtitle_delay(&self) -> f64 {
@@ -6028,6 +6036,7 @@ mod tests {
         assert_eq!(mpv.subtitle_and_delay_now(), None, "there is no pump yet");
         mpv.mark_ui_thread();
         mpv.start_event_pump_without_audio_devices();
+        mpv.wait_for_answers(Duration::from_secs(20));
         for delay in [0.5, -2.5, 0.0] {
             mpv.set_subtitle_delay(delay).unwrap();
             assert_eq!(mpv.subtitle_and_delay_now(), Some((None, delay)));
@@ -6044,11 +6053,20 @@ mod tests {
         assert_eq!(mpv.subtitle_and_delay_now(), None);
         assert!(asked.elapsed() < Duration::from_secs(5));
         free.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while mpv.subtitle_and_delay_now().is_none() {
-            assert!(Instant::now() < deadline, "it never answers again");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let answers_again = || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while mpv.subtitle_and_delay_now().is_none() {
+                assert!(Instant::now() < deadline, "it never answers again");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        answers_again();
+        // Nor does a question that panics end them.
+        let answer = pump.ask(Duration::from_secs(20), |_| -> bool {
+            panic!("the panic of a test")
+        });
+        assert_eq!(answer, None);
+        answers_again();
     }
 
     #[test]

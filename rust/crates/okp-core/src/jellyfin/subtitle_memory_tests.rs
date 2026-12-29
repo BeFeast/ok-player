@@ -210,6 +210,11 @@ impl Player {
         self.open(languages);
     }
 
+    fn clear(&mut self) {
+        let lock = self.memory.lock_to_clear().unwrap();
+        self.memory.clear(lock).unwrap();
+    }
+
     fn on(&self) -> Option<i64> {
         self.now.selected
     }
@@ -635,7 +640,7 @@ fn the_next_episode_takes_nothing_from_a_private_session_or_a_cleared_history() 
     player.film("film");
     player.open(&["eng", "heb"]);
     player.choose(Some(2));
-    player.memory.clear().unwrap();
+    player.clear();
     player.next("three", &["eng", "heb"]);
     assert_eq!(player.on(), Some(1));
 }
@@ -887,6 +892,62 @@ fn a_delay_is_written_once_it_rests() {
     player.memory.asked(Request::Delay, &player.now);
     player.open(&[]);
     assert_eq!(player.now.delay, 6.0);
+}
+
+/// A delay is written some polls after the viewer moved it. What another player does meanwhile is
+/// the newer one.
+#[test]
+fn a_delay_is_as_old_as_the_key_that_moved_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("jellyfin-subtitles.json");
+    let moved = |delay: f64| {
+        let mut player = Player::new("");
+        player.memory = SubtitleMemory::new(SubtitleChoices::at(file.clone()));
+        player.open(&["eng"]);
+        player.now.asked_delay = delay;
+        player.now.delay = delay;
+        player.memory.asked(Request::Delay, &player.now);
+        player
+    };
+    let mut other = SubtitleMemory::new(SubtitleChoices::at(file.clone()));
+
+    let mut player = moved(1.0);
+    let lock = other.lock_to_clear().unwrap();
+    other.clear(lock).unwrap();
+    player.look();
+    assert!(!file.exists(), "the history was cleared after that");
+
+    let mut player = moved(1.0);
+    other.choices.keep_delay("film", 3.0, time());
+    player.look();
+    assert_eq!(player.kept_delay("film"), Some(3.0));
+
+    // A track that was chosen here in the meantime does not make it older.
+    let mut player = moved(2.0);
+    player.now.selected = None;
+    player.memory.asked(Request::Track(None), &player.now);
+    assert_eq!(player.kept("film"), Some(Pick::Off));
+    player.look();
+    assert_eq!(player.kept_delay("film"), Some(2.0));
+    assert_eq!(player.kept("film"), Some(Pick::Off));
+}
+
+/// The engine has let go of the tracks by then, and still has the delay.
+#[test]
+fn a_delay_right_before_the_end_of_the_film_is_kept_but_not_that_of_an_added_file() {
+    for added in [false, true] {
+        let mut player = Player::new("");
+        player.open(&["eng"]);
+        if added {
+            player.add_file(MINE);
+        }
+        player.at_once = false;
+        player.set_delay(-2.0);
+        (player.now.tracks, player.now.selected) = (vec![], None);
+        player.answer();
+        player.memory.settle(Some(&player.now));
+        assert_eq!(player.kept_delay("film"), (!added).then_some(-2.0));
+    }
 }
 
 /// A track comes along the queue, and the poll still shows what was on before that.
@@ -1187,7 +1248,7 @@ fn choices_are_on_disk_and_go_with_the_history() {
     player.open(&[]);
     player.arrive(RUSSIAN);
     assert_eq!(player.on(), Some(1), "after a restart");
-    player.memory.clear().unwrap();
+    player.clear();
     assert!(!file.exists());
     player.choose(None);
     assert!(
