@@ -234,6 +234,12 @@ enum Action {
         version: Option<String>,
         selection: Option<direct::options::Selection>,
     },
+    /// Play Next: a row for the queue of the session (#1827).
+    QueueRow {
+        id: String,
+        version: Option<String>,
+        selection: Option<direct::options::Selection>,
+    },
     Unqueue {
         id: String,
     },
@@ -723,10 +729,11 @@ impl Jellyfin {
                         if self.viewing.private != private_session {
                             self.held_queue = None;
                             self.queue = queue::Queue::default();
+                            self.saved = direct::saved::Playlists::default();
                         }
                         self.viewing.hold(private_session);
                         let prior = std::mem::take(&mut self.queue);
-                        self.saved = direct::saved::Playlists::default();
+                        self.saved.hold_added();
                         self.rows = Default::default();
                         self.comparison = None;
                         self.catalogue = Catalogue::default();
@@ -771,7 +778,14 @@ impl Jellyfin {
                         }
                         self.catalogue = Catalogue::within(policy.folders());
                         self.remote.catalogue = Catalogue::within(policy.folders());
+                        let profile = self.viewing.playlist_profile(&policy);
                         server.set_visibility(policy)?;
+                        if let Err(error) = self.saved.recheck(server, profile.as_deref()) {
+                            self.policy_refused = matches!(error, Failure::AccountClosed);
+                            self.held_queue.get_or_insert(prior);
+                            server.set_visibility(Visibility::closed())?;
+                            return Err(error);
+                        }
                         if let Some(mut held) = self.held_queue.take() {
                             if let Err(error) = held.recheck(server) {
                                 self.policy_refused = matches!(error, Failure::AccountClosed);
@@ -1014,6 +1028,24 @@ impl Jellyfin {
                         return self
                             .queue
                             .insert(server, &self.catalogue, id, version, selection);
+                    }
+                    Action::QueueRow {
+                        id,
+                        version,
+                        selection,
+                    } => {
+                        self.catalogue.row(&id)?;
+                        let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
+                        let profile = self.viewing.playlist_profile(visibility);
+                        let account = self.viewing.account().unwrap_or_default().to_owned();
+                        return self.saved.add(
+                            server,
+                            &self.viewing.places,
+                            &account,
+                            profile.as_deref(),
+                            item,
+                            (version, selection),
+                        );
                     }
                     Action::Unqueue { id } => return Ok(json!({"queued":self.queue.remove(&id)})),
                     Action::CapturePlaylist {

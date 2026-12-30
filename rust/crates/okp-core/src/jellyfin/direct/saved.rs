@@ -117,6 +117,19 @@ pub(super) fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid
     Ok(result)
 }
 
+/// [`visible_rows`] without the titles that the server has no more. A closed one reads the same.
+fn listed_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, Failure> {
+    let mut rows = visible_rows(server, ids).map_err(|error| match error {
+        Failure::Denied => Failure::NotListed,
+        other => other,
+    })?;
+    let missing = server
+        .visibility()?
+        .confirm_titles(server, rows.keys().copied())?;
+    rows.retain(|id, _| !missing.contains(id));
+    Ok(rows)
+}
+
 /// Whether the content policy in force lets the account see `item`.
 pub(in crate::jellyfin) fn allows(server: &Server, item: Uuid) -> Result<bool, Failure> {
     match visible_rows(server, &[item]) {
@@ -284,8 +297,19 @@ struct Ticket {
     open_error: Option<OpenError>,
     /// Who has the place in this film, as the list of the server described its file.
     place: Option<PlaceOf>,
+    /// The tracks that were chosen on the page of the film. They are kept here and written nowhere.
+    chosen: Option<Chosen>,
+    /// A new content policy has not looked at it yet. Until then it is nobody's row.
+    held: bool,
     server: Weak<Server>,
     scope: Weak<()>,
+}
+
+#[derive(Clone)]
+struct Chosen {
+    selection: options::Selection,
+    /// A subtitle file that it names lives as long as this.
+    initial: Arc<options::Initial>,
 }
 
 fn registry() -> MutexGuard<'static, HashMap<String, Ticket>> {
@@ -295,7 +319,8 @@ fn registry() -> MutexGuard<'static, HashMap<String, Ticket>> {
 
 fn ticket(location: &str) -> Option<Ticket> {
     let ticket = registry().get(location).cloned()?;
-    (ticket.scope.strong_count() > 0 && !ticket.server.upgrade()?.stopped()).then_some(ticket)
+    let lives = !ticket.held && ticket.scope.strong_count() > 0;
+    (lives && !ticket.server.upgrade()?.stopped()).then_some(ticket)
 }
 
 pub fn is_saved_playlist_stream(location: &str) -> bool {
@@ -381,9 +406,16 @@ pub fn unavailable_title(location: &str) -> Option<String> {
         .filter(|title| !title.is_empty())
 }
 
+/// None for a row of a private session too, which has no profile: nothing of it is written down.
 pub(super) fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
-    let entry = ticket(location)?;
+    let entry = ticket(location).filter(|entry| !entry.profile.is_empty())?;
     Some((entry.profile, entry.pin.item, entry.pin.edition))
+}
+
+/// How the engine loads a row whose tracks were chosen on the page of the film.
+pub(super) fn chosen_tracks(location: &str) -> Option<Vec<(&'static str, String)>> {
+    let chosen = ticket(location)?.chosen?;
+    Some(chosen.initial.options.clone())
 }
 
 pub(in crate::jellyfin) fn is_music(location: &str) -> bool {
@@ -472,6 +504,73 @@ struct Batch {
     streams: Vec<String>,
 }
 
+impl Batch {
+    /// A row for each pin, and how many of them are discs. What `rows` does not list has a row that
+    /// opens nothing.
+    fn of(
+        server: &Arc<Server>,
+        owner: &Owner<'_>,
+        rows: &HashMap<Uuid, Value>,
+        pins: Vec<(Uuid, &String)>,
+    ) -> Result<(Self, usize), Failure> {
+        let mut batch = Self {
+            id: Uuid::new_v4(),
+            scope: Arc::new(()),
+            streams: Vec::new(),
+        };
+        let mut artwork = HashMap::new();
+        let mut discs = 0;
+        for (item, edition) in pins {
+            let found = match resolve(rows.get(&item), edition) {
+                // Automatic advance skips a disc; the other rows still play.
+                Err(Failure::DiscImage) => {
+                    discs += 1;
+                    None
+                }
+                other => other?,
+            };
+            let (title, music, suffix, state) = match found {
+                Some(m) => (m.title, m.music, m.suffix, State::Ready),
+                None => ("", false, "Unavailable".to_owned(), State::Unavailable),
+            };
+            let location = format!("{PREFIX}{}/{suffix}", Uuid::new_v4().simple());
+            let ticket = Ticket {
+                profile: owner.profile.to_owned(),
+                pin: Pin::new(item, edition, title),
+                artwork: if state == State::Ready && !music {
+                    artwork
+                        .entry(item)
+                        .or_insert_with(|| video_artwork(rows.get(&item)))
+                        .clone()
+                } else {
+                    None
+                },
+                music,
+                state,
+                open_error: None,
+                place: if state == State::Ready && !music {
+                    rows.get(&item)
+                        .and_then(|row| same_file(row, edition))
+                        .zip(owner.places)
+                        .map(|(file, places)| places.place_of(item, file))
+                } else {
+                    None
+                },
+                chosen: None,
+                held: false,
+                server: Arc::downgrade(server),
+                scope: Arc::downgrade(&batch.scope),
+            };
+            registry().insert(location.clone(), ticket);
+            if owner.places.is_some() {
+                crate::jellyfin::films::given_out(&location, owner.account, item);
+            }
+            batch.streams.push(location);
+        }
+        Ok((batch, discs))
+    }
+}
+
 impl Drop for Batch {
     fn drop(&mut self) {
         let mut map = registry();
@@ -487,9 +586,120 @@ impl Drop for Batch {
 pub(in crate::jellyfin) struct Playlists {
     current: Option<Batch>,
     staged: Option<Batch>,
+    /// The films of Play Next (#1827), each a batch of one row. A replacement of the queue does not
+    /// take them back: the ones that still wait follow it.
+    added: Vec<Batch>,
+}
+
+/// What a row of a film is made of, beside the film.
+struct Owner<'a> {
+    /// Empty for a row that must not be written down.
+    profile: &'a str,
+    account: &'a str,
+    /// None keeps no place in the film.
+    places: Option<&'a Places>,
 }
 
 impl Playlists {
+    /// A row for the queue in front: this film in this edition, with the tracks chosen on its page.
+    /// `profile`: None for a private session, or while there is none to keep a queue for.
+    pub(in crate::jellyfin) fn add(
+        &mut self,
+        server: &Arc<Server>,
+        places: &Places,
+        account: &str,
+        profile: Option<&str>,
+        item: Uuid,
+        (version, selection): (Option<String>, Option<options::Selection>),
+    ) -> Result<Value, Failure> {
+        if self.added.len() >= MAX_ENTRIES {
+            return Err(Failure::InvalidRequest);
+        }
+        let rows = listed_rows(server, &[item])?;
+        let edition = match version {
+            Some(version) => version,
+            None => field(&options::only_edition(server, item)?, "id")?.to_owned(),
+        };
+        let video = resolve(rows.get(&item), &edition)?;
+        if rows.is_empty() {
+            return Err(Failure::NotListed);
+        }
+        if video.is_none_or(|video| video.music) {
+            return Err(Failure::NoDirectPlay);
+        }
+        let chosen = selection
+            .map(|selection| {
+                let initial = options::chosen(server, item, &edition, &selection)?;
+                Ok(Chosen {
+                    selection,
+                    initial: Arc::new(initial),
+                })
+            })
+            .transpose()?;
+        let owner = Owner {
+            profile: profile.unwrap_or_default(),
+            account,
+            places: profile.map(|_| places),
+        };
+        let (batch, _) = Batch::of(server, &owner, &rows, vec![(item, &edition)])?;
+        let stream = batch.streams[0].clone();
+        if let Some(ticket) = registry().get_mut(&stream) {
+            ticket.chosen = chosen;
+        }
+        self.added.push(batch);
+        Ok(json!({"queueStream":stream}))
+    }
+
+    /// A new content policy comes. Only the films of Play Next go through it, and none of them is
+    /// anybody's row before [`Self::recheck`] has seen it.
+    pub(in crate::jellyfin) fn hold_added(&mut self) {
+        let added = std::mem::take(&mut self.added);
+        *self = Self {
+            added,
+            ..Self::default()
+        };
+        let mut map = registry();
+        for location in self.added.iter().flat_map(|batch| &batch.streams) {
+            if let Some(ticket) = map.get_mut(location) {
+                ticket.held = true;
+            }
+        }
+    }
+
+    /// The policy in force allows a film, or its row says nothing about what it was. An error leaves
+    /// them held for the next policy.
+    pub(in crate::jellyfin) fn recheck(
+        &mut self,
+        server: &Arc<Server>,
+        profile: Option<&str>,
+    ) -> Result<(), Failure> {
+        for location in self.added.iter().flat_map(|batch| &batch.streams) {
+            let Some(item) = registry().get(location).map(|entry| entry.pin.item) else {
+                continue;
+            };
+            let found = match listed_rows(server, &[item]) {
+                Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
+                other => other,
+            };
+            let mut map = registry();
+            let Some(ticket) = map.get_mut(location) else {
+                continue;
+            };
+            ticket.held = false;
+            ticket.profile = profile.unwrap_or_default().to_owned();
+            let row = found.as_ref().ok().and_then(|rows| rows.get(&item));
+            if row.is_some() {
+                ticket.artwork = video_artwork(row);
+                continue;
+            }
+            ticket.withdraw();
+            ticket.pin.title.clear();
+            ticket.open_error = matches!(found, Err(Failure::Unavailable | Failure::RateLimited))
+                .then_some(OpenError::Away);
+        }
+        Ok(())
+    }
+
     pub(in crate::jellyfin) fn prepare(
         &mut self,
         server: &Arc<Server>,
@@ -517,63 +727,13 @@ impl Playlists {
             pins.push((*item, edition));
         }
         let ids = pins.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-        let mut rows = visible_rows(server, &ids).map_err(|error| match error {
-            Failure::Denied => Failure::NotListed,
-            other => other,
-        })?;
-        let missing = server
-            .visibility()?
-            .confirm_titles(server, rows.keys().copied())?;
-        rows.retain(|id, _| !missing.contains(id));
-        let mut batch = Batch {
-            id: Uuid::new_v4(),
-            scope: Arc::new(()),
-            streams: Vec::new(),
+        let rows = listed_rows(server, &ids)?;
+        let owner = Owner {
+            profile,
+            account,
+            places: Some(places),
         };
-        let mut artwork = HashMap::new();
-        let mut discs = 0;
-        for (item, edition) in pins {
-            let found = match resolve(rows.get(&item), edition) {
-                // Automatic advance skips a disc; the other rows still play.
-                Err(Failure::DiscImage) => {
-                    discs += 1;
-                    None
-                }
-                other => other?,
-            };
-            let (title, music, suffix, state) = match found {
-                Some(m) => (m.title, m.music, m.suffix, State::Ready),
-                None => ("", false, "Unavailable".to_owned(), State::Unavailable),
-            };
-            let location = format!("{PREFIX}{}/{suffix}", Uuid::new_v4().simple());
-            let ticket = Ticket {
-                profile: profile.to_owned(),
-                pin: Pin::new(item, edition, title),
-                artwork: if state == State::Ready && !music {
-                    artwork
-                        .entry(item)
-                        .or_insert_with(|| video_artwork(rows.get(&item)))
-                        .clone()
-                } else {
-                    None
-                },
-                music,
-                state,
-                open_error: None,
-                place: if state == State::Ready && !music {
-                    rows.get(&item)
-                        .and_then(|row| same_file(row, edition))
-                        .map(|file| places.place_of(item, file))
-                } else {
-                    None
-                },
-                server: Arc::downgrade(server),
-                scope: Arc::downgrade(&batch.scope),
-            };
-            registry().insert(location.clone(), ticket);
-            crate::jellyfin::films::given_out(&location, account, item);
-            batch.streams.push(location);
-        }
+        let (batch, discs) = Batch::of(server, &owner, &rows, pins)?;
         if discs == sources.len() {
             return Err(Failure::DiscImage);
         }
@@ -641,8 +801,9 @@ impl Playlists {
     // A row in a saved file is not an artwork grant. Match this batch,
     // account and exact live decoder occurrence, including on cache hits.
     fn current_artwork(&self, server: &Arc<Server>, location: &str) -> Option<(Uuid, Arc<Value>)> {
-        let batch = self.current.as_ref()?;
         let entry = ticket(location)?;
+        let mut batches = self.current.iter().chain(&self.added);
+        let batch = batches.find(|batch| entry.scope.ptr_eq(&Arc::downgrade(&batch.scope)))?;
         let (reader, item) = subtitles::subtitle_source(location)?;
         if !entry.scope.ptr_eq(&Arc::downgrade(&batch.scope))
             || !entry.server.ptr_eq(&Arc::downgrade(server))
@@ -834,7 +995,7 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
             &pin.item.simple().to_string(),
             &row,
             Wanted::Version(&pin.edition),
-            None,
+            ticket.chosen.as_ref().map(|chosen| &chosen.selection),
             &mut handoff,
             &mut Default::default(),
         )?

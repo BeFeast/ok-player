@@ -801,3 +801,123 @@ fn a_row_of_a_server_that_was_away_tells_nothing_once_the_film_is_hidden() {
         assert_eq!(shown(&new), general, "{case}: signed out");
     }
 }
+
+/// A row that Play Next puts into the queue of the session.
+fn queue_row(client: &mut Jellyfin, selection: Option<Value>) -> String {
+    // A private session has no shelf of what was begun, but it can search.
+    request(client, json!({"action":"lookup","query":"Night"}));
+    let mut ask = json!({"action":"queuerow","id":ID,"version":CUT});
+    if let Some(mut selection) = selection {
+        selection["revision"] = revision(&sources()[0], false).into();
+        ask["selection"] = selection;
+    }
+    let reply = request(client, ask);
+    let stream = reply["queueStream"].as_str();
+    stream.unwrap_or_else(|| panic!("{reply}")).to_owned()
+}
+
+/// #1827: a film of Play Next is a row like the others, and none of them takes another one back.
+#[test]
+fn a_film_of_play_next_waits_beside_the_rows_of_the_queue() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let opens = |stream: &str| DirectStream::open(stream).is_some();
+    let first = queue_row(&mut client, None);
+    let second = queue_row(&mut client, None);
+    assert_ne!(first, second);
+    assert_eq!(direct_play_title(&first).as_deref(), Some("A Night at Sea"));
+    // What a saved queue writes down: the profile, the film and the edition.
+    let (profile, item, edition) = resume_pin(&first).unwrap();
+    assert_eq!((item, &*edition), (Uuid::parse_str(ID).unwrap(), CUT));
+
+    // The viewer opens another queue, and then one more.
+    let row = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":CUT});
+    let mut replace = || {
+        let ask = json!({"action":"prepareplaylist","sources":[row]});
+        let reply = request(&mut client, ask);
+        let batch = json!({"action":"activateplaylist","batch":reply["playlistBatch"]});
+        assert!(request(&mut client, batch)["error"].is_null());
+        reply["playlistStreams"][0].as_str().unwrap().to_owned()
+    };
+    let queue = replace();
+    assert!(opens(&queue) && opens(&first) && opens(&second));
+    let next = replace();
+    assert!(resume_pin(&queue).is_none(), "the queue before is gone");
+    assert!(opens(&next) && opens(&first) && opens(&second));
+    // A song or a disc is no film, and what is not on the page is not queued.
+    let unknown = json!({"action":"queuerow","id":Uuid::from_u128(5).simple().to_string()});
+    assert!(!request(&mut client, unknown)["error"].is_null());
+
+    drop(client);
+    assert!(!opens(&first) && resume_pin(&first).is_none(), "signed out");
+}
+
+/// The tracks of the page go with the row, before it is opened and each time that it is.
+#[test]
+fn a_film_of_play_next_has_the_tracks_that_were_chosen_on_its_page() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let plain = queue_row(&mut client, None);
+    let chosen = queue_row(&mut client, Some(json!({"audio":2,"subtitle":-1})));
+    let has = |stream: &str, name: &str| {
+        let options = load_options(stream, None);
+        let mut found = options.into_iter().filter(|(option, _)| *option == name);
+        found.next().map(|(_, value)| value)
+    };
+    for time in ["the first time", "once more"] {
+        assert_eq!(has(&chosen, "aid").as_deref(), Some("2"), "{time}");
+        assert_eq!(has(&chosen, "sid").as_deref(), Some("no"), "{time}");
+        assert_eq!((has(&plain, "aid"), has(&plain, "sid")), (None, None));
+        assert!(DirectStream::open(&chosen).is_some(), "{time}");
+    }
+    // Nothing of that is written down.
+    let written = format!("{:?}", resume_pin(&chosen).unwrap());
+    assert_eq!(written, format!("{:?}", resume_pin(&plain).unwrap()));
+}
+
+/// A private session has no profile to keep a queue for. Its rows end with it, and those of before do
+/// not go into it.
+#[test]
+fn a_film_of_play_next_in_a_private_session_is_written_nowhere() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let opens = |stream: &str| DirectStream::open(stream).is_some();
+    let public = queue_row(&mut client, None);
+    policy(&mut client, &dir, true);
+    assert!(!opens(&public) && direct_play_title(&public).is_none());
+    let private = queue_row(&mut client, None);
+    assert!(opens(&private));
+    assert!(resume_pin(&private).is_none(), "nothing to write down");
+    policy(&mut client, &dir, false);
+    assert!(!opens(&private) && direct_play_title(&private).is_none());
+    assert!(resume_pin(&private).is_none());
+}
+
+/// The viewer changes what the library shows. A film that is still there keeps its row, and one that
+/// is hidden now says nothing about what it was.
+#[test]
+fn a_film_of_play_next_goes_through_a_new_policy_only_when_it_is_allowed() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let row = queue_row(&mut client, None);
+    policy(&mut client, &dir, false);
+    assert_eq!(direct_play_title(&row).as_deref(), Some("A Night at Sea"));
+    assert!(resume_pin(&row).is_some());
+    assert!(DirectStream::open(&row).is_some());
+
+    host.hidden.store(true, Ordering::SeqCst);
+    policy(&mut client, &dir, false);
+    assert!(is_unavailable_playlist_stream(&row), "its row stays");
+    assert_eq!(direct_play_title(&row), None);
+    assert_eq!(unavailable_title(&row), None);
+    assert_eq!(unavailable_reason(&row), "Jellyfin item unavailable");
+    assert!(DirectStream::open(&row).is_none());
+    // It is allowed again, and Retry proves that.
+    host.hidden.store(false, Ordering::SeqCst);
+    policy(&mut client, &dir, false);
+    assert!(DirectStream::open(&row).is_some());
+}

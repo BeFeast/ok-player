@@ -134,9 +134,11 @@ pub fn initial_tracks(location: &str) -> Vec<(&'static str, String)> {
     if saved::is_music(location) || music::song(location).is_some() {
         return vec![("vid", "no".into())];
     }
-    pending()
+    let waiting = pending()
         .get(location)
-        .map(|entry| entry.initial.options.clone())
+        .map(|entry| entry.initial.options.clone());
+    waiting
+        .or_else(|| saved::chosen_tracks(location))
         .unwrap_or_default()
 }
 
