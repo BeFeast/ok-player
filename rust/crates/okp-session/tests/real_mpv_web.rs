@@ -366,6 +366,70 @@ fn an_address_that_breaks_off_keeps_its_title() {
     assert_ne!(title(&web).as_deref(), Some("The Long One"));
 }
 
+/// The title of the window, and the one of the first row in Up Next.
+fn names(session: &Session) -> (Option<String>, String) {
+    let QueryResult::QueueView { view } = session.query(&Query::QueueView {}) else {
+        panic!("no queue view");
+    };
+    (session.snapshot().title, view.rows[0].title.clone())
+}
+
+/// #1833: without a title in the file the name comes from the address, and it stays as well.
+#[test]
+fn an_address_without_a_title_that_breaks_off_keeps_its_name() {
+    let _lock = engine_lock();
+    let mut web = Web::plays(vec![breaks_at(200, 60)], RepeatMode::Off);
+    web.seek(57.0);
+    web.until("it plays", |web| web.at() > 57.4);
+    let playing = names(&web.session);
+    assert!(playing.1.starts_with('0'), "{playing:?}");
+    web.until("a card", |web| {
+        assert_eq!(names(&web.session), playing);
+        !web.failures.is_empty() && web.ended()
+    });
+    // The player has unloaded it by now.
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(names(&web.session), playing);
+    }
+}
+
+/// #1833: a file on the disk that played to its end has the names that it played with.
+#[test]
+fn a_file_that_played_to_its_end_keeps_its_name() {
+    let _lock = engine_lock();
+    for (page, name) in [
+        (titled(whole(3), "The Short One"), "The Short One"),
+        (whole(3), "plain"),
+    ] {
+        let mut web = Web::plays(vec![whole(30)], RepeatMode::Off);
+        let file = web.dir.path().join("plain.wav");
+        std::fs::write(&file, page.body).unwrap();
+        web.sources = vec![MediaSource::local(&file)];
+        let action = PlaylistAction::Open {
+            sources: web.sources.clone(),
+            subtitles: Default::default(),
+        };
+        web.session.dispatch(&Command::Playlist { action });
+        web.session.dispatch(&Command::SetPaused { paused: false });
+        web.until("it plays", |web| {
+            let source = web.session.snapshot().source;
+            source.as_ref() == Some(&web.sources[0]) && web.at() > 0.5
+        });
+        let playing = names(&web.session);
+        assert!(playing.1.starts_with(name), "{playing:?}");
+        web.until("the end", |web| {
+            assert_eq!(names(&web.session), playing);
+            web.ended()
+        });
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(names(&web.session), playing);
+        }
+        assert_eq!(web.failures, [] as [&str; 0]);
+    }
+}
+
 #[test]
 fn an_address_that_breaks_off_says_so_and_goes_on_there() {
     let _lock = engine_lock();
