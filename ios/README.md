@@ -27,6 +27,8 @@ OKP_IOS_TEAM_ID=<team> ./build.sh device     # tests, then a signed Release buil
 
 `UITests/verify-home.py DEVICE PROGRAM` goes from the library of the phone to a player and back in a Simulator, against a made-up server and the same test player.
 
+`UITests/verify-subtitles.py DEVICE` plays a film with three subtitle tracks and reads the words of each in a picture of the screen.
+
 CI builds neither this app nor the Apple TV app.
 
 ## Screens
