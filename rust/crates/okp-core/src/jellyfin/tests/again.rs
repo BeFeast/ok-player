@@ -665,3 +665,56 @@ fn a_row_that_failed_to_open_keeps_its_title_until_the_title_is_hidden() {
     client.logout();
     assert_eq!(unavailable_title(stream), None);
 }
+
+/// #1801: the player was started again, and nothing in Up Next was open yet.
+#[test]
+fn a_row_that_was_not_opened_yet_has_the_place_of_another_day() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let stream = play(&mut client, None);
+    for (position, stopped) in [(2399.0, false), (2400.0, true)] {
+        let ask = json!({"action":"observe","stream":stream,"position":position,"duration":7200.0,
+            "playing":!stopped,"stopped":stopped,"finished":false});
+        assert!(request(&mut client, ask)["error"].is_null());
+    }
+    drop(client);
+    assert_eq!(place_kept(&stream), None, "who had it is gone");
+
+    let mut client = host.client(&dir, false);
+    let ask = json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false});
+    let profile = request(&mut client, ask)["playlistProfile"].clone();
+    let mut row = |edition: &str| {
+        let row = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":edition});
+        let ask = json!({"action":"prepareplaylist","sources":[row]});
+        let reply = request(&mut client, ask);
+        let stream = reply["playlistStreams"][0].as_str();
+        stream.unwrap_or_else(|| panic!("{reply}")).to_owned()
+    };
+    assert_eq!(place_kept(&row("another")), None, "it cannot play");
+    let stream = row(CUT);
+    assert_eq!(place_left(&stream), None, "it was not open here");
+    assert_eq!(place_kept(&stream), Some(2400.0));
+    film_in_private(&stream, 9.0, true);
+    assert_eq!(place_kept(&stream), None, "a private session has seen it");
+    film_begins(&stream);
+    // The server is away when the viewer goes there, and Retry names no place.
+    let start = |start: Option<f64>| option(&load_options(&stream, start), "start");
+    assert_eq!(start(Some(2400.0)), None, "the shell says it itself");
+    host.away.store(true, Ordering::SeqCst);
+    assert!(DirectStream::open(&stream).is_none());
+    assert_eq!(place_kept(&stream), Some(2400.0), "by way of another row");
+    assert_eq!(start(None).as_deref(), Some("2400.000"));
+    assert!(DirectStream::open(&stream).is_none());
+    assert_eq!(
+        start(None).as_deref(),
+        Some("2400.000"),
+        "nor the second time"
+    );
+    assert!(places_cleared(Some(dir.path().to_owned()), &[], true));
+    assert_eq!(start(None), None, "the history was cleared");
+    host.away.store(false, Ordering::SeqCst);
+    let stream = row(CUT);
+    assert_eq!(place_kept(&stream), None);
+}
