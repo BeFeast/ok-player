@@ -3,7 +3,7 @@
 //! It has one setting for both subtitles. An ASS file keeps the direction of its own styles, and
 //! text files typed for a layout from the left get that one. The answer can depend on the text of
 //! a file, and a volume that does not respond holds its reader for minutes: the session never reads
-//! here. Until an answer comes the lines follow their text, which is right for most files.
+//! here. Until an answer comes the layout of the tracks before stays.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,6 +24,8 @@ pub struct TextDirection {
     /// What the engine has, which begins with following, and what it should have.
     layout: SubtitleLayout,
     wanted: SubtitleLayout,
+    /// What the shown tracks need when none of their files turns out to be for the left.
+    otherwise: SubtitleLayout,
     reading: Option<Answer>,
     wake: Waker,
     read: fn(&Path) -> bool,
@@ -38,6 +40,7 @@ impl TextDirection {
             shown: Vec::new(),
             layout: SubtitleLayout::FollowText,
             wanted: SubtitleLayout::FollowText,
+            otherwise: SubtitleLayout::FollowText,
             reading: None,
             wake,
             read: is_reordered_file,
@@ -55,13 +58,19 @@ impl TextDirection {
             // An answer for other tracks finds nobody waiting.
             self.reading = None;
             let is_text = |track: &&ShownSubtitle| follows_by_format(track.codec.as_deref());
-            self.wanted = if shown.iter().all(|track| is_text(&track)) {
+            self.otherwise = if shown.iter().all(|track| is_text(&track)) {
                 SubtitleLayout::FollowText
             } else {
                 SubtitleLayout::KeepAuthored
             };
             let text = shown.iter().filter(is_text);
             self.begin_reading(text.filter_map(|track| track.file.clone()).collect());
+            // Each change builds the tracks anew, and after two of them libmpv shows nothing in a
+            // pause. So a layout that does an ASS file no harm stays until the files have been
+            // read, and there is at most one change for a choice.
+            if self.reading.is_none() || self.layout == SubtitleLayout::FollowText {
+                self.wanted = self.otherwise;
+            }
             self.generation = generation;
             self.shown = shown;
         } else if let Some(reordered) = self
@@ -70,9 +79,11 @@ impl TextDirection {
             .and_then(|answer| *answer.lock().unwrap_or_else(PoisonError::into_inner))
         {
             self.reading = None;
-            if reordered {
-                self.wanted = SubtitleLayout::FromTheLeft;
-            }
+            self.wanted = if reordered {
+                SubtitleLayout::FromTheLeft
+            } else {
+                self.otherwise
+            };
         }
         if self.wanted != self.layout && set(self.wanted).is_ok() {
             self.layout = self.wanted;
@@ -210,6 +221,50 @@ mod tests {
             });
         }
         assert_eq!(sent, [SubtitleLayout::KeepAuthored]);
+    }
+
+    #[test]
+    fn a_choice_changes_the_layout_at_most_once() {
+        let (woken, wakes) = mpsc::channel();
+        let mut direction = TextDirection::new(Arc::new(move || woken.send(()).unwrap()));
+        direction.read = |path| path.to_string_lossy().contains("typed");
+        let mut choose = |generation, files: &[&str]| {
+            let shown = || {
+                let tracks = (1..).zip(files).map(|(id, file)| match *file {
+                    "ass" => track(id, "ass", Some("/a.ass")),
+                    "embedded" => track(id, "subrip", None),
+                    file => track(id, "subrip", Some(file)),
+                });
+                tracks.collect::<Vec<_>>()
+            };
+            let mut sent = Vec::new();
+            for _ in 0..3 {
+                direction.update(generation, shown(), |layout| {
+                    sent.push(layout);
+                    Ok(())
+                });
+                if direction.reading.is_some() {
+                    wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+            sent
+        };
+        use SubtitleLayout::{FollowText, FromTheLeft, KeepAuthored};
+        for (generation, files, sent) in [
+            (1, &["/typed-1.srt"][..], &[FromTheLeft][..]),
+            (1, &["/typed-2.srt"], &[]),
+            (1, &["/typed-2.srt", "/plain.srt"], &[]),
+            (1, &["/typed-2.srt", "ass"], &[]),
+            (1, &["/typed-2.srt"], &[]),
+            (2, &["/typed-1.srt"], &[]),
+            (2, &["/plain.srt"], &[FollowText]),
+            (2, &["/typed-1.srt"], &[FromTheLeft]),
+            (2, &["/plain.srt", "ass"], &[KeepAuthored]),
+            (2, &["/typed-1.srt"], &[FromTheLeft]),
+            (2, &["embedded"], &[FollowText]),
+        ] {
+            assert_eq!(choose(generation, files), sent, "{generation} {files:?}");
+        }
     }
 
     #[test]
