@@ -2,6 +2,11 @@
 //! After the start they go on waiting as if nobody had quit.
 use super::*;
 
+fn fail(session: &Session, engine: &FakeState) {
+    engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+}
+
 const MARKS: &str = "queue-resume-play-next.json";
 
 fn act(session: &Session, action: PlaylistAction) -> DispatchResult {
@@ -137,4 +142,44 @@ fn the_marks_of_the_films_go_with_the_queue() {
     assert!(!marks.exists());
     quits(session);
     assert!(!marks.exists());
+}
+
+/// A film that has played stands in a queue that waits, with one of Play Next in front of it. After a
+/// start it is still one that has played.
+#[test]
+fn a_film_that_has_played_does_not_wait_after_a_start_either() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.adds(&session, SECOND);
+    player.adds(&session, FILM);
+    session.dispatch(&Command::TogglePause {});
+    report_loaded(&session, &engine);
+    act(&session, PlaylistAction::Next {});
+    // The second one has not come to play, and the player quits.
+    fail(&session, &engine);
+    let marked = |session: &Session| {
+        let state = lock(&session.shared.state);
+        let rows = state.playlist.list().items().to_vec();
+        rows.iter().filter(|it| state.playlist.waits(it)).count()
+    };
+    assert_eq!(marked(&session), 1);
+    let queue = {
+        let state = lock(&session.shared.state);
+        let list = state.playlist.list().clone();
+        okp_core::queue_resume::ResumeQueue::capture_for_play(&list, 0.0).unwrap()
+    };
+    drop(session);
+    let root = player.root.path();
+    assert_eq!(queue.index, 1);
+    let queue = queue.with_play_next(&[1]);
+    let slot = okp_core::queue_resume::Slot::YouTube;
+    okp_core::queue_resume::clear(root).unwrap();
+    okp_core::queue_resume::prepare_in(root, slot, &queue)
+        .unwrap()
+        .commit()
+        .unwrap();
+    queue.save_play_next(root).unwrap();
+    let (session, _) = player.starts(true);
+    assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+    assert_eq!(marked(&session), 1);
 }

@@ -1458,7 +1458,7 @@ impl Session {
                 if may_read {
                     state.relaunch.gives_way();
                 } else if opens {
-                    state.relaunch.replaced(public);
+                    state.replaced(public);
                 }
                 if opens || steps {
                     state.user_open_serial = state.user_open_serial.wrapping_add(1);
@@ -1471,7 +1471,7 @@ impl Session {
                         DispatchResult::Accepted { .. } | DispatchResult::Failed { .. }
                     )
                 {
-                    state.relaunch.replaced(public);
+                    state.has_replaced(public);
                 }
                 if steps {
                     state.step_replaces_queue(from, &result);
@@ -3347,7 +3347,7 @@ impl State {
             self.user_open_serial = self.user_open_serial.wrapping_add(1);
             if matches!(command, Command::Open { .. }) {
                 let again = self.retries_restored(command);
-                self.relaunch.replaced(!private);
+                self.replaced(!private);
                 self.retry_restored(again);
             } else if quitting {
                 self.relaunch.cancel();
@@ -7977,7 +7977,7 @@ impl State {
                 if let Some(place) = self.page_to_play(&command) {
                     return self.play_page(engine, place);
                 }
-                self.relaunch.replaced(!self.history.is_private());
+                self.replaced(!self.history.is_private());
                 let result = self.forward(engine, &command);
                 if matches!(result, DispatchResult::Accepted { .. }) {
                     if parsed.audio == Some(TrackSelection::Off) {
@@ -8059,7 +8059,7 @@ impl State {
                     if let Some(place) = self.page_to_play(&command) {
                         self.play_page(engine, place);
                     } else {
-                        self.relaunch.replaced(!self.history.is_private());
+                        self.replaced(!self.history.is_private());
                         let result = self.forward(engine, &command);
                         self.playlist.follow(&command, &result);
                         self.new_queue_open(&result);
@@ -9442,7 +9442,7 @@ impl State {
                     if open.opens_new_queue() {
                         // Whose open it is does not depend on what was forgotten since.
                         let own = fresh || !self.playlist.is_guest();
-                        self.relaunch.replaced(own && !self.history.is_private());
+                        self.replaced(own && !self.history.is_private());
                     }
                     self.retry_restored(None); // another row, also of the same film
                     let result = self.open_planned(engine, open, fresh);
