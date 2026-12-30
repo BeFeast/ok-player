@@ -105,6 +105,12 @@ impl AlbumQueue {
         self.decoder_position = 0;
     }
 
+    /// The decoder has the current song and nothing else, at slot zero.
+    pub fn reloaded(&mut self) {
+        self.decoder_position = 0;
+        self.prepared = None;
+    }
+
     pub fn finished(&self) -> bool {
         self.cursor + 1 == self.order.len()
     }
@@ -176,6 +182,21 @@ mod tests {
         queue.observe(1);
         assert_eq!(queue.current(), 3);
         assert!(queue.finished());
+    }
+
+    #[test]
+    fn a_song_that_loads_again_is_the_only_one_of_the_decoder() {
+        let mut queue = AlbumQueue::new(0, 3).unwrap();
+        assert!(queue.submitted(1));
+        queue.observe(1);
+        assert!(queue.submitted(2));
+        queue.reloaded();
+        assert_eq!((queue.current(), queue.prepared()), (1, None));
+        assert!(queue.submitted(2));
+        queue.observe(0);
+        assert_eq!(queue.current(), 1);
+        queue.observe(1);
+        assert_eq!(queue.current(), 2);
     }
 
     #[test]

@@ -1194,6 +1194,10 @@ def subtitle_extended_fixtures(ffmpeg, temporary, provenance):
         encoding="utf-8",
     )
     provenance["subtitles-extended/authored-native.ass"] = digest(native_ass)
+
+    unsearched = folder / "unsearched-external.vtt"
+    unsearched.write_text("WEBVTT\n\n00:01.000 --> 00:22.000\nWEBVTT LINE\n", encoding="utf-8")
+    provenance["subtitles-extended/unsearched-external.vtt"] = digest(unsearched)
     return dual
 
 

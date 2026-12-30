@@ -41,7 +41,7 @@
         "search": {
           "available": true,
           "reason": "available",
-          "message": "Search the selected external SRT/LRC subtitle track"
+          "message": "Search the selected external SRT, ASS or LRC subtitle track"
         },
         "scribe": {
           "label": "Generate subtitles…",

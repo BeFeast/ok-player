@@ -94,21 +94,23 @@ pub fn subtitle_track_label(
     external: bool,
     default: bool,
 ) -> String {
+    let format = subtitle_format::preset_format(codec, external_filename);
+    let styled = matches!(
+        format,
+        SubtitlePresetFormat::Ass | SubtitlePresetFormat::Ssa
+    );
     if title == Some(crate::jellyfin::SUBTITLE_TITLE)
         && external
-        && matches!(
-            subtitle_format::preset_format(codec, external_filename),
-            SubtitlePresetFormat::SubRip
-        )
+        && (styled || format == SubtitlePresetFormat::SubRip)
     {
-        let code = lang.unwrap_or("und");
-        if matches!(code, "und" | "") {
-            return format!("Track {id} · Jellyfin");
-        }
-        let name = language_name(code)
-            .map(str::to_owned)
-            .unwrap_or_else(|| code.to_ascii_uppercase());
-        return format!("{name} · Jellyfin");
+        let name = match lang.unwrap_or("und") {
+            "und" | "" => format!("Track {id}"),
+            code => language_name(code).map_or_else(|| code.to_ascii_uppercase(), str::to_owned),
+        };
+        // It has a look of its own: the style and the font of Settings do not reach it.
+        let kind = format.label().filter(|_| styled);
+        let kind = kind.map(|kind| format!(" · {kind}")).unwrap_or_default();
+        return format!("{name} · Jellyfin{kind}");
     }
     let mut parts = vec![primary_track_name(id, title, lang)];
     // Releases often title their tracks by variant only (`Full`, `Forced`,
@@ -118,7 +120,6 @@ pub fn subtitle_track_label(
         parts.push(tag);
     }
 
-    let format = subtitle_format::preset_format(codec, external_filename);
     if let Some(label) = format.label() {
         parts.push(label.to_owned());
     } else if let Some(codec) = clean(codec) {
@@ -130,10 +131,7 @@ pub fn subtitle_track_label(
             parts.push("Image".to_owned());
         }
     }
-    if matches!(
-        format,
-        SubtitlePresetFormat::Ass | SubtitlePresetFormat::Ssa
-    ) {
+    if styled {
         parts.push("Native style".to_owned());
     }
     if external {
@@ -432,6 +430,22 @@ mod tests {
             [Some("#3".to_owned()), None, Some("#5".to_owned()), None]
         );
         assert_eq!(duplicate_label_suffixes(&[]), Vec::<Option<String>>::new());
+    }
+
+    #[test]
+    fn a_styled_file_of_the_server_is_named_like_the_others_and_says_so() {
+        let label = |lang, file, codec| {
+            let title = Some(crate::jellyfin::SUBTITLE_TITLE);
+            subtitle_track_label(7, title, lang, Some(codec), Some(file), true, false)
+        };
+        let eng = Some("eng");
+        assert_eq!(label(eng, "/t/a.srt", "subrip"), "English · Jellyfin");
+        assert_eq!(label(eng, "/t/a.ass", "ass"), "English · Jellyfin · ASS");
+        assert_eq!(label(None, "/t/a.ass", "ass"), "Track 7 · Jellyfin · ASS");
+        assert_eq!(
+            label(Some("pol"), "/t/a.ass", "ass"),
+            "POL · Jellyfin · ASS"
+        );
     }
 
     #[test]

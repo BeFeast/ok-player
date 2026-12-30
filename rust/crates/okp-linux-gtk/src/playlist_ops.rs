@@ -2353,11 +2353,10 @@ pub(crate) fn film_broke_off(
     entry: Option<i64>,
     path: Option<&str>,
 ) -> bool {
-    use okp_session::repeat_round::{BROKE_OFF, broke_off};
-    let broke = current_history_source(&state.borrow()).is_some_and(|source| broke_off(&source));
-    let card = broke
-        .then(|| okp_session::repeat_round::failure(BROKE_OFF))
-        .flatten();
+    use okp_session::repeat_round::{broke_off, failure, reason};
+    let card = current_history_source(&state.borrow())
+        .filter(broke_off)
+        .and_then(|source| failure(reason(&source)));
     if !card.is_some_and(|card| apply_endfile_diagnostic(state, entry, path, card)) {
         return false;
     }
