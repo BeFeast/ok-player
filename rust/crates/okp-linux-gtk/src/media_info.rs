@@ -206,16 +206,10 @@ pub(crate) fn open_media_info_window(
         let Some(mpv) = state.mpv.as_ref() else {
             return;
         };
-        let loads = state.media_load_state != network_media::MediaLoadState::Failed;
         let item = current_history_source(&state);
-        // What is still loading has nothing to show yet: see `LiveInfo::look`.
-        let info = mpv.observed_media_info().or_else(|| {
-            (loads && item.is_some()).then(|| MediaInfo {
-                title: String::new(),
-                path: None,
-                sections: Vec::new(),
-                tracks: Vec::new(),
-            })
+        // An engine that is still loading tells of itself only.
+        let info = mpv.observed_media_info().filter(|info| {
+            !info.tracks.is_empty() || info.sections.iter().any(|it| it.title != "Playback")
         });
         info.map(|info| (item, ShownInfo::of(&state, info)))
     };
@@ -249,10 +243,6 @@ struct ShownInfo {
     length: Option<f64>,
 }
 
-fn is_numbers(section: &InfoSection) -> bool {
-    section.title == "Playback"
-}
-
 impl ShownInfo {
     fn of(state: &PlayerState, media_info: MediaInfo) -> Self {
         shown_info(state, media_info)
@@ -268,21 +258,12 @@ impl ShownInfo {
         sheet
     }
 
-    /// The window was opened before the item had loaded.
-    fn is_empty(&self) -> bool {
-        self.info.tracks.is_empty() && self.info.sections.iter().all(is_numbers)
-    }
-
-    /// Only the numbers are new. The rest stays as the window has told it, also when a private
-    /// session has begun or ended meanwhile.
-    fn take_numbers(&mut self, newer: Self) {
-        if self.is_empty() {
-            *self = newer;
-            return;
-        }
-        self.info.sections.retain(|section| !is_numbers(section));
-        let numbers = newer.info.sections.into_iter().filter(is_numbers);
-        self.info.sections.extend(numbers);
+    /// All that the engine tells is of the stream that plays now, which can be another one of the same
+    /// item. The title and the address stay as the window has told them, also when a private session
+    /// has begun or ended meanwhile.
+    fn follow(&mut self, newer: Self) {
+        self.info.sections = newer.info.sections;
+        self.info.tracks = newer.info.tracks;
     }
 }
 
@@ -582,10 +563,9 @@ fn show_media_info(
             shown: RefCell::new(shown),
             tab: Rc::clone(&current_tab),
             asked: Cell::new(None),
+            taken: RefCell::default(),
             statistics,
             streams: streams_scroller.clone(),
-            title: subtitle,
-            path: path_label,
         })
     });
     if let Some(live) = &live {
@@ -1223,12 +1203,12 @@ struct LiveInfo {
     item: PlaylistItem,
     shown: RefCell<ShownInfo>,
     tab: Rc<Cell<MediaInfoTab>>,
-    /// The engine was asked for numbers then, and they were not taken yet if so.
-    asked: Cell<Option<(Instant, bool)>>,
+    /// The engine was asked for numbers then.
+    asked: Cell<Option<Instant>>,
+    /// What the engine had told at the last look.
+    taken: RefCell<Option<MediaInfo>>,
     statistics: StatisticsView,
     streams: gtk::ScrolledWindow,
-    title: gtk::Label,
-    path: gtk::Label,
 }
 
 impl LiveInfo {
@@ -1277,47 +1257,50 @@ impl LiveInfo {
             && let Some(mpv) = &state.borrow().mpv
         {
             let _ = mpv.inspect_media_info();
-            self.asked.set(Some((Instant::now(), true)));
+            self.asked.set(Some(Instant::now()));
         }
     }
 
     fn look(&self) {
         let ours = self.is_of_the_open_item();
         self.statistics.stopped.set_visible(!ours);
-        // The other tabs do not change, once the item has loaded.
-        let wanted = self.tab.get() == MediaInfoTab::Stats || self.shown.borrow().is_empty();
-        if !ours || !wanted || self.is_inspecting() {
+        if !ours {
             return;
         }
-        match self.asked.get() {
-            Some((_, true)) => self.take(),
-            Some((at, false)) if at.elapsed() < Self::PAUSE => {}
-            _ => self.ask(),
+        self.take();
+        // Only the numbers have to be asked for. The engine tells of new streams by itself.
+        let due = self
+            .asked
+            .get()
+            .is_none_or(|at| at.elapsed() >= Self::PAUSE);
+        if self.tab.get() == MediaInfoTab::Stats && due && !self.is_inspecting() {
+            self.ask();
         }
     }
 
-    /// Show the sample that was asked for.
+    /// Show what the engine has told last. It is all of one stream.
     fn take(&self) {
-        self.asked.set(self.asked.get().map(|(at, _)| (at, false)));
         let Some(state) = self.state.upgrade() else {
             return;
         };
-        let state_now = state.borrow();
-        let sample = state_now.mpv.as_ref().and_then(Mpv::inspected_media_info);
-        let Some((entry, info)) = sample else { return };
-        if crate::playlist_ops::is_stale_engine_entry(&state, Some(entry)) {
-            return; // it is still of what was open before
+        let told = state
+            .borrow()
+            .mpv
+            .as_ref()
+            .and_then(Mpv::inspected_media_info);
+        let Some((entry, info)) = told else { return };
+        // An older one is still of what was open before.
+        if crate::playlist_ops::is_stale_engine_entry(&state, Some(entry))
+            || matches!(&*self.taken.borrow(), Some(taken) if *taken == info)
+        {
+            return;
         }
-        let newer = ShownInfo::of(&state_now, info);
-        drop(state_now);
-        let first = self.shown.borrow().is_empty();
-        self.shown.borrow_mut().take_numbers(newer);
+        self.taken.replace(Some(info.clone()));
+        let newer = ShownInfo::of(&state.borrow(), info);
+        let before = self.shown.borrow().sheet();
+        self.shown.borrow_mut().follow(newer);
         let sheet = self.shown.borrow().sheet();
-        if first {
-            self.title.set_text(&sheet.title);
-            self.path
-                .set_text(sheet.path.as_deref().unwrap_or_default());
-            self.path.set_tooltip_text(sheet.path.as_deref());
+        if (&sheet.streams, &sheet.track_groups) != (&before.streams, &before.track_groups) {
             self.streams
                 .set_child(Some(&media_info_streams_content(&sheet)));
         }
@@ -1329,7 +1312,7 @@ impl LiveInfo {
     fn with_the_latest(self: &Rc<Self>, done: impl Fn(&str) + 'static) {
         let live = Rc::clone(self);
         let finish = move || {
-            if live.is_of_the_open_item() && !live.is_inspecting() {
+            if live.is_of_the_open_item() {
                 live.take();
             }
             done(&live.shown.borrow().sheet().clipboard_text);
