@@ -1,8 +1,8 @@
 //! Cuts timed words into short subtitle cues: at most two rows, at most seven
 //! seconds, broken where a phrase ends, where the speaker pauses, or at
 //! punctuation. The words can come from any source; whoever has them supplies
-//! the text with its own spacing. No time is ever invented: a cue starts and
-//! ends with the spoken words in it.
+//! the text with its own spacing. A cue starts with its first word and may
+//! linger for a second so the viewer has time to read it.
 
 use std::fmt::Write;
 
@@ -88,34 +88,46 @@ pub fn cut(words: &[TimedWord]) -> Result<Vec<Cue>, CueError> {
         }
         from = to;
     }
-    for i in 0..cues.len() {
-        let limit = cues.get(i + 1).map_or(f64::INFINITY, |next| next.start);
-        let cue = &mut cues[i];
-        // Two people can speak at once: the later cue wins. A word held for longer
-        // than a cue may stay does not keep it up.
-        cue.end = cue
-            .end
-            .clamp(cue.start + READABLE_SECONDS, cue.start + MAX_SECONDS)
-            .min(limit);
-    }
-    // Two words can share one start, and a cue without any length is never shown.
+    // Adjacent voices can start just milliseconds apart. Share a cue where
+    // both fit, otherwise let the two cues be visible together.
     let mut shown: Vec<Cue> = Vec::with_capacity(cues.len());
-    let mut carried: Option<String> = None;
-    for mut cue in cues {
-        if let Some(text) = carried.take() {
-            cue.text = format!("{text}\n{}", cue.text);
+    for mut next in cues {
+        next.end = next
+            .end
+            .clamp(next.start + READABLE_SECONDS, next.start + MAX_SECONDS);
+        if let Some(last) = shown.last_mut() {
+            if next.start >= last.start + READABLE_SECONDS {
+                last.end = last.end.min(next.start);
+            } else if next.end <= last.start + MAX_SECONDS && join_lines(last, &next) {
+                last.end = last.end.max(next.end);
+                continue;
+            }
         }
-        if millis(cue.end) > millis(cue.start) {
-            shown.push(cue);
-        } else {
-            carried = Some(cue.text);
-        }
+        shown.push(next);
     }
     Ok(shown)
 }
 
-fn millis(seconds: f64) -> i64 {
-    (seconds * 1000.0).round() as i64
+fn join_lines(last: &mut Cue, next: &Cue) -> bool {
+    if next.text.contains('\n') {
+        return false;
+    }
+    let dash = next.text.starts_with("- ") && !last.text.starts_with("- ");
+    let separator = if last.text.contains('\n') {
+        let tail = last.text.lines().last().unwrap_or_default();
+        if tail.chars().count() + 1 + next.text.chars().count() > ROW_CHARS {
+            return false;
+        }
+        ' '
+    } else {
+        '\n'
+    };
+    if dash {
+        last.text.insert_str(0, "- ");
+    }
+    last.text.push(separator);
+    last.text.push_str(&next.text);
+    true
 }
 
 fn units(words: &[TimedWord]) -> Result<Vec<Unit>, CueError> {
@@ -126,14 +138,14 @@ fn units(words: &[TimedWord]) -> Result<Vec<Unit>, CueError> {
     let mut speaker: Option<&str> = None;
     let mut turn = false;
     for word in words {
+        if word.kind == TokenKind::Event {
+            event_before = true;
+            continue;
+        }
         if let Some((start, end)) = word.time
             && !(start.is_finite() && end.is_finite() && start >= 0.0 && end >= start)
         {
             return Err(CueError::InvalidTime);
-        }
-        if word.kind == TokenKind::Event {
-            event_before = true;
-            continue;
         }
         let text = word.text.trim();
         if text.is_empty() {
@@ -489,6 +501,17 @@ mod tests {
             },
         ]);
         assert_eq!(cues.unwrap()[0].text, "你好世界");
+    }
+
+    #[test]
+    fn nearly_simultaneous_speakers_are_readable_for_a_second() {
+        let mut words = [word("Yes", 1.0, 1.4), word("No", 1.005, 1.8)];
+        words[0].speaker = Some("Ada".into());
+        words[1].speaker = Some("Ben".into());
+        let cues = cut(&words).unwrap();
+        assert!(cues.iter().all(|c| c.end - c.start >= 1.0), "{cues:?}");
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "- Yes\n- No");
     }
 
     #[test]

@@ -1026,13 +1026,17 @@ struct SpokenWord {
 }
 
 impl Segment {
-    fn has_word_times(&self) -> bool {
-        self.words.iter().flatten().any(|word| {
-            word.kind.as_deref() != Some("audio_event")
-                && !word.text.trim().is_empty()
-                && word.start.is_some()
-                && word.end.is_some()
-        })
+    // Scribe restarts the chunk counter independently of the speaker number.
+    fn speaker_id(&self) -> Option<&str> {
+        let name = self.speaker.as_deref()?;
+        if let Some((chunk, speaker)) = name.strip_prefix('c').and_then(|s| s.split_once('_'))
+            && !chunk.is_empty()
+            && chunk.bytes().all(|b| b.is_ascii_digit())
+            && speaker.starts_with("speaker_")
+        {
+            return Some(speaker);
+        }
+        Some(name)
     }
 
     /// The words of this paragraph for the cutter. The spaces between them are
@@ -1060,7 +1064,7 @@ impl Segment {
                         .start
                         .zip(word.end)
                         .map(|(start, end)| (start + offset, end + offset)),
-                    speaker: self.speaker.clone(),
+                    speaker: self.speaker_id().map(str::to_owned),
                     kind: if word.kind.as_deref() == Some("audio_event") {
                         TokenKind::Event
                     } else {
@@ -1089,19 +1093,55 @@ impl Segment {
 }
 
 /// Short cues where the words have times, whole paragraphs where they do not.
-fn cues(segments: &[Segment], offset: f64) -> Vec<cue_lines::Cue> {
+fn cues(segments: &[Segment], offset: f64) -> Result<Vec<cue_lines::Cue>> {
     let mut cues = Vec::new();
-    for run in segments.chunk_by(|a, b| a.has_word_times() == b.has_word_times()) {
-        let words: Vec<_> = run.iter().flat_map(|s| s.timed_words(offset)).collect();
-        match cue_lines::cut(&words) {
-            Ok(short) if !short.is_empty() && short.iter().all(|cue| cue.end < 359_999.999_5) => {
-                cues.extend(short)
+    let mut run = Vec::new();
+    let flush = |run: &mut Vec<TimedWord>, cues: &mut Vec<cue_lines::Cue>| -> Result<()> {
+        cues.extend(cue_lines::cut(run).map_err(|_| TIMING)?);
+        run.clear();
+        Ok(())
+    };
+    let mut last_start = None;
+    for segment in segments {
+        let words = segment.timed_words(offset);
+        let mut speech = 0;
+        let mut timed = 0;
+        let mut previous = last_start;
+        let mut ordered = true;
+        for word in &words {
+            if word.kind == TokenKind::Event || word.text.is_empty() {
+                continue;
             }
-            // Unusable word times: the paragraphs still have theirs.
-            _ => cues.extend(run.iter().filter_map(|s| s.paragraph(offset))),
+            speech += 1;
+            if let Some((start, end)) = word.time {
+                ordered &= start >= previous.unwrap_or(offset)
+                    && end >= start
+                    && end.max(start + 1.0) < 359_999.999_5;
+                previous = Some(start);
+                timed += 1;
+            }
+        }
+        if speech == 0 && words.iter().any(|w| w.kind == TokenKind::Event) {
+            continue;
+        }
+        // Some exports omit untimed words altogether. A minority of anchors
+        // cannot represent the timing of the whole paragraph.
+        let total = speech.max(segment.text.split_whitespace().count());
+        if ordered && timed > 0 && timed * 2 >= total {
+            run.extend(
+                words
+                    .into_iter()
+                    .filter(|word| word.kind == TokenKind::Event || !word.text.is_empty()),
+            );
+            last_start = previous;
+        } else {
+            flush(&mut run, &mut cues)?;
+            cues.extend(segment.paragraph(offset));
+            last_start = None;
         }
     }
-    cues
+    flush(&mut run, &mut cues)?;
+    Ok(cues)
 }
 
 fn stamp(seconds: f64) -> String {
@@ -1142,7 +1182,7 @@ fn convert(bytes: &[u8], expected: Option<u64>, offset: f64) -> Result<String> {
     }
     let mut output = String::new();
     let mut count = 0;
-    for cue in cues(&transcript.segments, offset) {
+    for cue in cues(&transcript.segments, offset)? {
         count += 1;
         let _ = writeln!(
             output,
@@ -2077,6 +2117,74 @@ mod tests {
         assert_eq!(srt::parse(Some(&track))[0].text, "שלום, ‹b› OK 123");
     }
 
+    fn spoken(start: f64, text: &str, speaker: &str) -> Value {
+        json!({"start":start, "end":start+0.4, "text":text, "speaker":speaker,
+            "words":[{"start":start,"end":start+0.4,"text":text}]})
+    }
+
+    fn transcript_track(segments: Value) -> String {
+        let export = json!({"transcript_id":7,"segments":segments});
+        convert(export.to_string().as_bytes(), Some(7), 0.0).unwrap()
+    }
+
+    #[test]
+    fn only_the_disordered_paragraph_loses_word_timing() {
+        let track = transcript_track(json!([
+            spoken(0.0,"Before","a"),
+            {"start":2.0,"end":13.0,"speaker":"b","text":"bad order","words":[
+                {"start":3.0,"end":3.4,"text":"bad"},
+                {"start":2.0,"end":2.4,"text":"order"}]},
+            spoken(14.0,"After","c")
+        ]));
+        let cues = srt::parse(Some(&track));
+        assert_eq!(
+            cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["Before", "b: bad order", "After"]
+        );
+        assert_eq!((cues[1].start_seconds, cues[1].end_seconds), (2.0, 13.0));
+    }
+
+    #[test]
+    fn a_sound_only_segment_neither_appears_nor_breaks_the_sentence() {
+        let track = transcript_track(json!([
+            spoken(0.0,"Hello","speaker_0"),
+            {"start":0.5,"end":1.0,"text":"[music]","speaker":"speaker_0",
+             "words":[{"start":0.5,"end":1.0,"type":"audio_event","text":"[music]"}]},
+            spoken(1.2,"world","speaker_0")
+        ]));
+        let cues = srt::parse(Some(&track));
+        assert_eq!(cues.len(), 1, "{track}");
+        assert_eq!(cues[0].text, "Hello world");
+    }
+
+    #[test]
+    fn chunk_numbers_do_not_change_the_speaker() {
+        let track = transcript_track(json!([
+            spoken(0.0, "See", "c1_speaker_0"),
+            spoken(1.2, "you", "c2_speaker_0"),
+            spoken(2.4, "Bye", "c2_speaker_1")
+        ]));
+        let cues = srt::parse(Some(&track));
+        assert_eq!(
+            cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["See you", "- Bye"]
+        );
+    }
+
+    #[test]
+    fn sparse_word_times_keep_the_full_paragraph_and_its_span() {
+        for words in [
+            json!([{"start":8.0,"end":8.2,"text":"one"},{"text":"two"},{"text":"three"},{"text":"four"}]),
+            json!([{"start":8.0,"end":8.2,"text":"one"}]),
+        ] {
+            let track = transcript_track(json!([with_words(words, "one two three four")]));
+            let cues = srt::parse(Some(&track));
+            assert_eq!(cues.len(), 1);
+            assert_eq!((cues[0].start_seconds, cues[0].end_seconds), (1.2, 30.0));
+            assert_eq!(cues[0].text, "speaker_0: one two three four");
+        }
+    }
+
     #[test]
     fn an_event_time_cannot_replace_untimed_speech() {
         let words = json!([
@@ -2745,6 +2853,27 @@ mod youtube_transcription_tests {
         let mut private = prepare(&scribe.origin);
         private["private"] = json!(true);
         assert_eq!(send(&mut open(), private), json!({"error":PROTECTED}));
+    }
+
+    #[test]
+    fn scribe_preview_requests_word_timing() {
+        let scribe = FakeScribe::answering(
+            "200 OK",
+            r#"{"transcript_id":9,"segments":[{"start":1.0,"end":2.0,"text":"Hello"}]}"#,
+            || {},
+        );
+        let request = json!({"action":"fetch","jellyfin":true,"private":false,
+            "server":scribe.origin,"token":"fixture","reference":"9"});
+        PLAIN_HTTP.with(|allowed| allowed.set(true));
+        let reply = SubtitleServices::default().request(request.to_string().as_bytes());
+        PLAIN_HTTP.with(|allowed| allowed.set(false));
+        assert_eq!(reply["count"], 1, "{reply}");
+        let received = scribe.received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            received[0].line,
+            "GET /transcripts/9/segments.json?include=words HTTP/1.1"
+        );
     }
 
     #[test]
