@@ -2191,9 +2191,17 @@ impl Session {
             Query::OpenUrlState {} => QueryResult::OpenUrlState {
                 state: lock(&self.shared.state).url_resolver.open_url_state(),
             },
-            Query::PlanOpenUrl { text } => QueryResult::OpenUrlPlan {
-                plan: lock(&self.shared.state).url_resolver.plan_open_url(text),
-            },
+            Query::PlanOpenUrl { text } => {
+                let state = lock(&self.shared.state);
+                let plan = state.url_resolver.plan_open_url(text);
+                let plan = if !state.is_open_policy_isolated(state.history.is_private(), Some(text))
+                {
+                    state.replay_cache.replay_library.open_plan(plan)
+                } else {
+                    plan
+                };
+                QueryResult::OpenUrlPlan { plan }
+            }
             Query::RepeatingShortcuts {} => QueryResult::RepeatingShortcuts {
                 actions: lock(&self.commands).repeating_shortcuts(),
             },

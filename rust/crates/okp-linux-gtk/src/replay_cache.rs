@@ -62,6 +62,13 @@ impl ReplayCacheRuntime {
         self.cache.set_private(private_session);
     }
 
+    pub(crate) fn open_library_plan(
+        &self,
+        plan: okp_core::url_resolver::OpenUrlPlan,
+    ) -> okp_core::url_resolver::OpenUrlPlan {
+        self.cache.replay_library.open_plan(plan)
+    }
+
     pub(crate) fn status_label(&self) -> String {
         self.cache.status_label()
     }

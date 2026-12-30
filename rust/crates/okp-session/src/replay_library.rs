@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use okp_core::replay_cache::ReplayCache;
 use okp_core::replay_library::{Client, Error, Metadata, Video, VideoId, WatchTime, milliseconds};
-use okp_core::url_resolver::ResolvedUrlStream;
+use okp_core::url_resolver::{OpenUrlPlan, ResolvedUrlStream};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(12);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -189,6 +189,17 @@ impl ReplayLibrary {
     pub fn video(&self, url: &str) -> Option<&Video> {
         let id = VideoId::from_url(url)?;
         self.videos.iter().find(|video| video.id == id)
+    }
+
+    pub fn open_plan(&self, plan: OpenUrlPlan) -> OpenUrlPlan {
+        match plan {
+            OpenUrlPlan::ToolingMissing { url, .. }
+                if self.video(&url).is_some_and(|video| video.state.playable()) =>
+            {
+                OpenUrlPlan::PlayDirect { url }
+            }
+            plan => plan,
+        }
     }
 
     pub fn open(&self, url: &str) -> Option<(Video, okp_core::replay_library::PlaybackStream)> {

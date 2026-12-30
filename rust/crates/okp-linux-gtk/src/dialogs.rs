@@ -223,7 +223,15 @@ pub(crate) fn route_open_url_text(
         dispatch_link_text(state, &text, LinkOrigin::OpenUrl);
         return None;
     }
-    let plan = state.borrow().url_resolver.plan_open_url(&text);
+    let plan = {
+        let state = state.borrow();
+        let plan = state.url_resolver.plan_open_url(&text);
+        if crate::playlist_ops::names_nothing(&state) || !state.settings.replay_cache_enabled() {
+            plan
+        } else {
+            state.replay_cache.open_library_plan(plan)
+        }
+    };
     if env::var_os("OKP_DEBUG_INTERACTIONS").is_some()
         && let Ok(json) = serde_json::to_string(&plan)
     {
