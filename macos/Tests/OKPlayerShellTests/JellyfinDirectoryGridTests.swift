@@ -432,6 +432,38 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         }
     }
 
+    /// ok-player#1761
+    @MainActor
+    func testALongNameLeavesTheFilterRoomForAShortText() throws {
+        _ = NSApplication.shared
+        let (_, clips) = try recordings()
+        let name = "Family Recordings from the Summer Holiday 2024"
+        let library = signedIn(try decode(#"{"id":"root","kind":"CollectionFolder","title":"\#(name)","folder":true}"#), clips)
+        try XCTUnwrap(library.directory).filter = "Shot"
+        let playlists = SavedPlaylistsModel()
+        playlists.isPrivate = false
+        var controls: [String: HistoryControl] = [:]
+        let host = NSHostingView(rootView: Browser(library: library, playlists: playlists)
+            .coordinateSpace(name: "history-surface")
+            .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 })
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 720),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        for width in [480, 900] {
+            window.setContentSize(CGSize(width: width, height: 720))
+            render(host, "\(width): the list", seen: { controls.mapValues(\.frame) }) {
+                controls["directory.pick"] != nil
+                    && controls["directory.list"].map { abs($0.frame.maxX - CGFloat(width)) <= 30 } ?? false
+            }
+            let field = try XCTUnwrap(controls["directory.filter"]?.frame)
+            XCTAssertGreaterThanOrEqual(field.width, 110, "\(width): a short text can be read")
+            XCTAssertFalse(field.intersects(try XCTUnwrap(controls["directory.title"]?.frame)))
+        }
+    }
+
     /// ok-player#1746
     @MainActor
     func testEscapeEndsTheChoiceBeforeItLeavesTheFolder() throws {

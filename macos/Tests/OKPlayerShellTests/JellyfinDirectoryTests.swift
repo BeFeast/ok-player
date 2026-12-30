@@ -235,7 +235,7 @@ final class JellyfinDirectoryTests: XCTestCase {
         try deliver(JellyfinReply(items: [try title("adult", "Sea")]))
         hide(JellyfinReply(folders: "ready", hiddenSet: 1)) { self.finds().count == 2 }
         try deliver(JellyfinReply(error: "Offline"))
-        XCTAssertEqual(page.shown.map(\.id), ["film"])
+        XCTAssertEqual(page.shown.map(\.id), ["below", "film"])
         XCTAssertEqual(page.currentFound?.error, "Offline")
     }
 
