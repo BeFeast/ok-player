@@ -1187,14 +1187,22 @@ impl SessionHistory {
     /// [`Self::save_progress`] when the viewer leaves the current media: closes it, opens another or
     /// quits. The clock can be ahead of the picture then.
     fn save_on_leaving(&mut self, queue: &mut Coalescer, now: Instant) {
+        let mut played = None;
         if let Some(current) = self.current.as_mut()
-            && let Some((seek, position, duration)) = current.target.take()
+            && let Some((seek, position, duration)) = current.target
             && seek.is_place_on_leaving(now)
         {
+            played = Some((current.sample, current.preview.clone()));
             current.preview.observe(now, position, false);
             current.sample = Some((position, duration));
         }
         self.save_progress(queue, now);
+        // A window that was to close can stay, and then the server can turn out to be gone.
+        if let Some(current) = self.current.as_mut()
+            && let Some((sample, preview)) = played
+        {
+            (current.sample, current.preview) = (sample, preview);
+        }
     }
 
     /// Record where the current media is, if it has loaded and has not ended,

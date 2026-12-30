@@ -878,8 +878,14 @@ mod tests {
                     "window" => history.save_progress(),
                     _ => drop(history.prepare(&local("/media/other.mkv"), None)),
                 }
-                let kept = history.store().resume_position_for_source(&film);
-                assert_eq!(kept, Some(place), "{leaves} {waited:?}");
+                let kept =
+                    |history: &ShellHistory| history.store().resume_position_for_source(&film);
+                assert_eq!(kept(&history), Some(place), "{leaves} {waited:?}");
+                if leaves == "window" {
+                    // It stays open after all, and the connection breaks.
+                    history.cut_short(600.0);
+                    assert_eq!(kept(&history), Some(600.0), "{waited:?}");
+                }
             }
         }
     }
