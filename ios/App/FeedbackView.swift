@@ -44,6 +44,8 @@ final class FeedbackDraft {
     var kind = FeedbackReport.Kind.bug
     var name = ""
     var picture: Data?
+    /// The screen behind the form. It can show titles and addresses, so only the viewer attaches it.
+    let screen: Data?
     var includesDiagnostics = true
     private(set) var privacy = ""
     private(set) var sendLabel = "Send"
@@ -55,11 +57,13 @@ final class FeedbackDraft {
     private(set) var isUnavailable = false
 
     @ObservationIgnored private var token: String?
-    @ObservationIgnored private var meta: FeedbackReport.Metadata
-    @ObservationIgnored private var diagnostics: FeedbackReport.Diagnostics?
+    /// Both are shown in the form as they are sent.
+    private(set) var meta: FeedbackReport.Metadata
+    private(set) var diagnostics: FeedbackReport.Diagnostics
     @ObservationIgnored private let client: FeedbackClient
 
-    init(picture: Data?, client: FeedbackClient, meta: FeedbackReport.Metadata, diagnostics: FeedbackReport.Diagnostics) {
+    init(screen: Data?, client: FeedbackClient, meta: FeedbackReport.Metadata, diagnostics: FeedbackReport.Diagnostics) {
+        self.screen = screen
         self.client = client
         self.meta = meta
         self.diagnostics = diagnostics
@@ -68,8 +72,7 @@ final class FeedbackDraft {
             privacy = form.privacy
             name = form.reporterName
             sendLabel = form.sendLabel
-            guard let draft = form.draft else { self.picture = picture; return }
-            take(draft)
+            if let draft = form.draft { take(draft) }
         } catch {
             isUnavailable = true
             message = error.localizedDescription
@@ -82,7 +85,7 @@ final class FeedbackDraft {
         text = draft.report.text
         kind = draft.report.kind
         name = draft.report.reporterName
-        self.picture = draft.report.screenshot
+        picture = draft.report.screenshot
         includesDiagnostics = draft.report.diagnostics != nil
         // The service compares every field, so a repeated report says the same again.
         meta = draft.report.meta
@@ -134,7 +137,7 @@ final class FeedbackDraft {
 struct FeedbackView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    var picture: Data?
+    var screen: Data?
     @State private var draft: FeedbackDraft?
 
     var body: some View {
@@ -149,7 +152,7 @@ struct FeedbackView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .tint(Color(.link))
-        .onAppear { if draft == nil { draft = model.feedbackDraft(picture: picture) } }
+        .onAppear { if draft == nil { draft = model.feedbackDraft(screen: screen) } }
     }
 
     private func sent(_ issue: FeedbackIssue) -> some View {
@@ -187,15 +190,23 @@ private struct FeedbackFields: View {
                         .accessibilityLabel("Attached screenshot").accessibilityIdentifier("feedback-picture")
                     Button("Remove Screenshot", systemImage: "trash", role: .destructive) { draft.picture = nil }
                 }
+                if let screen = draft.screen, draft.picture != screen {
+                    Button("Add a Screenshot of This Screen", systemImage: "camera.viewfinder") { draft.picture = screen }
+                        .accessibilityIdentifier("feedback-add-screen")
+                }
                 PhotosPicker(selection: $chosen, matching: .images) {
                     Label(draft.picture == nil ? "Choose a Picture" : "Choose Another Picture", systemImage: "photo")
                 }
             }
             .listRowBackground(Color(.surface))
             Section {
+                ForEach(draft.meta.lines, id: \.name) { LabeledContent($0.name, value: $0.value) }
                 TextField("Name or GitHub (optional)", text: $draft.name).textInputAutocapitalization(.never).autocorrectionDisabled()
                 Toggle("Include private diagnostics", isOn: $draft.includesDiagnostics)
-            } footer: { Text(draft.privacy) }
+                if draft.includesDiagnostics {
+                    ForEach(draft.diagnostics.lines, id: \.name) { LabeledContent($0.name, value: $0.value) }
+                }
+            } header: { Text("Sent with your report") } footer: { Text(draft.privacy) }
             .listRowBackground(Color(.surface))
             if draft.isKept {
                 Section {
@@ -239,8 +250,22 @@ private struct FeedbackFields: View {
     private var hasUnsavedText: Bool { !draft.isKept && !draft.text.isEmpty }
 }
 
+/// What the form shows is read from the report itself, so nothing else goes along.
+private extension Encodable {
+    var lines: [(name: String, value: String)] {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        guard let data = try? encoder.encode(self), let sent = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        return sent.sorted { $0.key < $1.key }.map { name, value in
+            let words = ["arch": "architecture", "os": "OS", "os_version": "OS version"][name] ?? name.replacingOccurrences(of: "_", with: " ")
+            let text = (value as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() ? ($0.boolValue ? "yes" : "no") : $0.stringValue }
+            return (words.prefix(1).uppercased() + words.dropFirst(), text ?? "\(value)")
+        }
+    }
+}
+
 extension AppModel {
-    func feedbackDraft(picture: Data?) -> FeedbackDraft {
+    func feedbackDraft(screen: Data?) -> FeedbackDraft {
         let info = Bundle.main.infoDictionary ?? [:]
         let text = { (key: String) in info[key] as? String ?? "unknown" }
         let system = ProcessInfo.processInfo.operatingSystemVersion
@@ -263,7 +288,7 @@ extension AppModel {
         }
         let diagnostics = FeedbackReport.Diagnostics(playback: status, fullscreen: false, width: Int(size.width), height: Int(size.height))
         let directory = URL.applicationSupportDirectory.appending(path: "Feedback", directoryHint: .isDirectory)
-        return FeedbackDraft(picture: picture, client: FeedbackClient(directory: directory.path, testPort: Self.feedbackTestPort),
+        return FeedbackDraft(screen: screen, client: FeedbackClient(directory: directory.path, testPort: Self.feedbackTestPort),
                              meta: meta, diagnostics: diagnostics)
     }
 

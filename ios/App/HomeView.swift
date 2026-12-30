@@ -19,9 +19,10 @@ struct HomeView: View {
         NavigationStack(path: $model.homePath) {
             List {
                 ownSection
+                if model.link.isOwn { otherLibraries }
                 runningSection
                 if !model.missing.isEmpty { missingSection }
-                otherLibraries
+                if !model.link.isOwn { otherLibraries }
                 Section {
                     Button(action: model.openFeedback) { Label("Send Feedback", systemImage: "exclamationmark.bubble") }
                         .accessibilityIdentifier("home-feedback")
@@ -41,7 +42,7 @@ struct HomeView: View {
                 }
             }
             .navigationDestination(for: BrowseItem.self) { item in
-                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
+                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline).toolbar { FeedbackButton() }
                     // Another player was chosen, or other libraries. This folder belongs to those before.
                     .onChange(of: model.root.items.isEmpty) { _, isGone in if isGone { model.homePath = NavigationPath() } }
             }
@@ -155,7 +156,7 @@ struct HomeView: View {
 
     @ViewBuilder private var otherLibraries: some View {
         if !model.otherFolders.isEmpty {
-            Section("More on \(model.link.player?.name ?? "the player")") {
+            Section("More on \(model.chosenName)") {
                 ForEach(model.otherFolders) { folder in
                     NavigationLink(value: folder) { Label(folder.title, systemImage: "folder") }
                 }

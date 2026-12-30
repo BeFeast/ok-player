@@ -26,7 +26,7 @@ final class AppModel {
     var tab = Tab.home
     var homePath = NavigationPath()
     /// The screen from which the viewer opened the feedback form.
-    @ObservationIgnored private(set) var feedbackPicture: Data?
+    @ObservationIgnored private(set) var feedbackScreen: Data?
 
     @ObservationIgnored let memory: PlayerMemory
     @ObservationIgnored let secrets: PlayerSecrets
@@ -62,6 +62,9 @@ final class AppModel {
         // Home says how the library of this phone is doing, whatever is chosen.
         Task { await own.session.start() }
     }
+
+    /// What is chosen, inside a sentence.
+    var chosenName: String { link.isOwn ? "this iPhone" : link.player?.name ?? "the player" }
 
     var tabs: [CatalogTab] { Catalog.tabs(root.items) }
     /// Folders without a tab of their own. Home lists them.
@@ -156,8 +159,8 @@ final class AppModel {
     func pairAgain() { goHome(link.player.map { .pair(id: $0.id) }) }
 
     func openFeedback() {
-        // Before the form covers it. What is watched in a private session is not in a report by itself.
-        feedbackPicture = link.isOwn && own.session.privateSession ? nil : FeedbackPicture.ofScreen()
+        // Before the form covers it. The viewer decides whether it goes along; a private session offers it not at all.
+        feedbackScreen = link.isOwn && own.session.privateSession ? nil : FeedbackPicture.ofScreen()
         sheet = .feedback
     }
 

@@ -105,18 +105,20 @@ struct PlayerLabel: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: PlatformIcon.name(model.link.player?.platform ?? ""))
-            Text(model.link.player?.name ?? "Choose a player").fontWeight(.semibold)
+            Image(systemName: model.link.player.map { PlatformIcon.name($0.platform) } ?? "house")
+            Text(model.link.player?.name ?? "Nothing chosen yet").fontWeight(.semibold)
             if let status { Text(status).foregroundStyle(Color(.textMuted)) }
             if model.link.isOwn, model.own.session.privateSession {
                 Image(systemName: "eye.slash").foregroundStyle(Color(.textMuted)).accessibilityLabel("Private Session")
             }
             Spacer(minLength: 0)
-            Text("Change").foregroundStyle(Color(.link))
+            Text(model.link.player == nil ? "Choose" : "Change").foregroundStyle(Color(.link))
         }
         .font(.subheadline)
         .lineLimit(1)
         .foregroundStyle(Color(model.link.phase == .connected ? .link : .text))
+        // One line like the tabs below it. Larger, it would lose the name.
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
 
     private var status: String? {

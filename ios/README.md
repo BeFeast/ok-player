@@ -6,6 +6,7 @@ An iPhone app that finds the OK Players in the network, shows what one of them c
 RemoteKit/   the logic: protocol models, HTTP and TLS over NWConnection, discovery, pairing, reconnecting (Swift package)
 Tests/       its tests; FakePlayerTests runs the real transport against tools/fake-player.py
 App/         the SwiftUI screens, and the player of this phone (Own*.swift, LockScreen.swift)
+UITests/     the way between the phone's library and a player, in a Simulator
 tools/       the fake player and the icon generator
 ```
 
@@ -24,13 +25,15 @@ OKP_IOS_TEAM_ID=<team> ./build.sh device     # tests, then a signed Release buil
 
 `CheckPlayerTests` runs the phone against `okp-remote-check player`, which can also cheat. Build it with `cargo build -p okp-remote-check` in `rust/` and name the program in `OKP_REMOTE_CHECK`; otherwise these tests are skipped.
 
+`UITests/verify-home.py DEVICE PROGRAM` goes from the library of the phone to a player and back in a Simulator, against a made-up server and the same test player.
+
 CI builds neither this app nor the Apple TV app.
 
 ## Screens
 
 - The tabs are always there: Home, Movies, TV Shows and Search, and YouTube when the player has it. A tab without a library shows the sign-in, the problem or the wait, so Home stays one tap away.
 - **Home** has this phone, its choice of libraries and its server, the players in the network, and every library without a tab. The line above the other tabs names what is chosen and leads there.
-- **Send Feedback** is in the corner of every list and on Home. The form uses the outbox of `okp-core`, as on macOS and Linux (`FeedbackClient.swift` is the Mac's file). A Debug build sends to a made-up tracker on the Mac with `-OKPFeedbackPort <port>`.
+- **Send Feedback** is in the corner of every list and on Home. A picture of the screen can show titles and addresses, so it goes along only when the viewer adds it, and the form shows everything else that is sent. The form uses the outbox of `okp-core`, as on macOS and Linux (`FeedbackClient.swift` is the Mac's file). A Debug build sends to a made-up tracker on the Mac with `-OKPFeedbackPort <port>`.
 
 ## This iPhone
 

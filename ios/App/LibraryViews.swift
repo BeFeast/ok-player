@@ -18,7 +18,7 @@ struct LibraryTab: View {
             .navigationTitle(tab.title)
             .toolbar { FeedbackButton() }
             .navigationDestination(for: BrowseItem.self) { item in
-                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
+                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline).toolbar { FeedbackButton() }
             }
         }
     }
@@ -44,7 +44,7 @@ struct FolderView: View {
             VStack(alignment: .leading, spacing: 16) {
                 if let shelf { ShelfView(folder: shelf) }
                 if choices.count > 1 { picker }
-                if let list { PagedItems(list: list) }
+                if let list { PagedItems(list: list, empty: empty) }
             }
             .padding(.vertical, 8)
         }
@@ -57,6 +57,11 @@ struct FolderView: View {
             self.list = list
             await list.loadIfNeeded()
         }
+    }
+
+    /// A tab of this iPhone is also empty when no library of its kind was chosen.
+    private var empty: String {
+        model.link.isOwn && !choices.isEmpty ? "Nothing here. More libraries can be chosen on Home." : "Nothing here yet"
     }
 
     private var picker: some View {
@@ -130,7 +135,8 @@ struct PagedItems: View {
         } else if let problem = list.problem {
             ProblemView(problem: problem) { Task { await list.reload() } }.padding(.top, 40)
         } else if list.isLoaded {
-            Text(empty).foregroundStyle(Color(.textMuted)).frame(maxWidth: .infinity).padding(.top, 80)
+            Text(empty).foregroundStyle(Color(.textMuted)).multilineTextAlignment(.center).padding(.horizontal, 32)
+                .frame(maxWidth: .infinity).padding(.top, 80)
         } else {
             ProgressView().controlSize(.large).frame(maxWidth: .infinity).padding(.top, 120)
         }
@@ -293,7 +299,7 @@ struct SearchTab: View {
                     if let list, !query.text.isEmpty {
                         PagedItems(list: list, empty: "Nothing found")
                     } else {
-                        Text("Search what \(model.link.player?.name ?? "the player") can play.")
+                        Text("Search what \(model.chosenName) can play.")
                             .foregroundStyle(Color(.textMuted)).frame(maxWidth: .infinity).padding(.top, 80)
                     }
                 }
@@ -306,7 +312,7 @@ struct SearchTab: View {
             .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Title")
             .autocorrectionDisabled()
             .navigationDestination(for: BrowseItem.self) { item in
-                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
+                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline).toolbar { FeedbackButton() }
             }
         }
         .onAppear { if source.isEmpty { source = sources.first?.id ?? "" } }

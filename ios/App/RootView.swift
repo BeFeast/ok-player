@@ -22,7 +22,7 @@ struct RootView: View {
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
             case .nowPlaying: NowPlayingView()
-            case .feedback: FeedbackView(picture: model.feedbackPicture)
+            case .feedback: FeedbackView(screen: model.feedbackScreen)
             }
         }
         .task(id: model.link.connections) {
@@ -45,7 +45,7 @@ struct RootView: View {
         if !isReady {
             LibraryGate().modifier(TabChrome())
         } else if let tab = model.tabs.first(where: { $0.kind == kind }) {
-            LibraryTab(tab: tab).modifier(TabChrome())
+            LibraryTab(tab: tab).id(model.link.player?.id).modifier(TabChrome())
         } else {
             LibraryGate(isEmpty: true).modifier(TabChrome())
         }
@@ -53,7 +53,7 @@ struct RootView: View {
 
     @ViewBuilder private var search: some View {
         if isReady, !model.searchSources.isEmpty {
-            SearchTab(sources: model.searchSources).modifier(TabChrome())
+            SearchTab(sources: model.searchSources).id(model.link.player?.id).modifier(TabChrome())
         } else {
             LibraryGate(isEmpty: isReady).modifier(TabChrome())
         }
@@ -123,7 +123,7 @@ struct StartView: View {
         } else {
             VStack(spacing: 16) {
                 ProgressView().controlSize(.large)
-                Text("Connecting to \(model.link.player?.name ?? "the player")…").foregroundStyle(Color(.textMuted))
+                Text("Connecting to \(model.chosenName)…").foregroundStyle(Color(.textMuted))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }

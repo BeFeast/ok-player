@@ -80,6 +80,7 @@ private struct SignInForm: View {
 private struct LibraryChoice: View {
     let session: TVSession
     var action: String
+    var saved: () -> Void = {}
     @State private var chosen: Set<String> = []
 
     private var shown: Set<String> { Set(session.choices.filter(\.shown).map(\.id)) }
@@ -98,7 +99,12 @@ private struct LibraryChoice: View {
             }
             .listRowBackground(Color(.surface))
             Section {
-                Button(action) { Task { await session.show(session.choices.map(\.id).filter(chosen.contains)) } }
+                Button(action) {
+                    Task {
+                        await session.show(session.choices.map(\.id).filter(chosen.contains))
+                        if session.error == nil { saved() }
+                    }
+                }
                     .disabled(chosen.isEmpty || (session.isOpen && chosen == shown))
                     .accessibilityIdentifier("show-libraries")
             }
@@ -122,7 +128,7 @@ struct OwnLibraries: View {
                     Button("Try again") { Task { await session.refresh() } }.buttonStyle(FilledButton())
                 }
             } else {
-                LibraryChoice(session: session, action: "Save").disabled(session.status != nil)
+                LibraryChoice(session: session, action: "Save") { model.homePath = NavigationPath() }.disabled(session.status != nil)
             }
         }
         .background(Color(.canvas).ignoresSafeArea())
