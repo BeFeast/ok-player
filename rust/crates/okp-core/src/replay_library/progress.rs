@@ -1,4 +1,4 @@
-use super::{Video, VideoId};
+use super::{Video, VideoId, resume_position};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{self, Read};
@@ -6,6 +6,97 @@ use std::path::PathBuf;
 
 const CAPACITY: usize = 128;
 
+// mpv and AVPlayer can start on a neighboring frame or report the first sample
+// a little late. This tolerance applies to choosing a write baseline, never to
+// acknowledging a PUT, whose exact integer position is part of the contract.
+const START_TOLERANCE_MS: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayWrite {
+    None,
+    Immediate(ProgressCursor),
+    Deferred {
+        revision: u64,
+        server_position_ms: u64,
+    },
+}
+
+impl ReplayWrite {
+    pub fn cursor_after_viewing(
+        self,
+        last_played_ms: Option<u64>,
+        preview: &crate::watch_activity::PreviewGuard,
+    ) -> Option<ProgressCursor> {
+        let last_played_ms = last_played_ms?;
+        match self {
+            Self::Immediate(cursor) => Some(cursor),
+            Self::Deferred {
+                revision,
+                server_position_ms,
+            } if last_played_ms > server_position_ms || !preview.keeps_the_end() => {
+                Some(ProgressCursor::new(revision))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayStart {
+    pub position_ms: Option<u64>,
+    pub write: ReplayWrite,
+}
+
+impl ReplayStart {
+    pub fn seconds(self) -> Option<f64> {
+        self.position_ms.map(|position| position as f64 / 1000.0)
+    }
+}
+
+pub fn select_replay_start(
+    video: Option<&Video>,
+    pending: Option<&SavedProgress>,
+    history_ms: Option<u64>,
+    explicit_ms: Option<u64>,
+    automatic_resume: bool,
+) -> ReplayStart {
+    let local = explicit_ms.or(if automatic_resume { history_ms } else { None });
+    let Some((video, revision)) = video.and_then(|video| Some((video, video.progress_revision?)))
+    else {
+        return ReplayStart {
+            position_ms: local,
+            write: ReplayWrite::None,
+        };
+    };
+    let pending = pending.and_then(|saved| {
+        let mut cursor = saved.cursor;
+        (saved.id == video.id && cursor.reconcile(video)).then_some((saved.position, cursor))
+    });
+    let blank = revision == 0 && video.position_ms == 0;
+    let (preferred, cursor) = pending.unwrap_or((video.position_ms, ProgressCursor::new(revision)));
+    let preferred = resume_position(preferred, video.metadata.duration_ms);
+    let position = explicit_ms.unwrap_or_else(|| {
+        if !automatic_resume {
+            0
+        } else if blank && pending.is_none() {
+            history_ms.unwrap_or(0)
+        } else {
+            preferred
+        }
+    });
+    let write = if blank || position.abs_diff(preferred) <= START_TOLERANCE_MS {
+        ReplayWrite::Immediate(cursor)
+    } else {
+        ReplayWrite::Deferred {
+            revision,
+            server_position_ms: video.position_ms,
+        }
+    };
+    ReplayStart {
+        position_ms: Some(position),
+        write,
+    }
+}
 /// The revision this device watched and the last write whose reply it has not seen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressCursor {
@@ -102,13 +193,24 @@ impl ProgressJournal {
         if self.positions.len() > CAPACITY {
             self.positions.pop_front();
         }
-        let _ = self.persist();
+        self.save();
     }
 
     pub fn forget(&mut self, id: &VideoId) {
         if self.get(id).is_some() {
             self.positions.retain(|old| &old.id != id);
-            let _ = self.persist();
+            self.save();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.positions.clear();
+        self.save();
+    }
+
+    fn save(&self) {
+        if self.persist().is_err() {
+            eprintln!("Could not persist replay positions");
         }
     }
 

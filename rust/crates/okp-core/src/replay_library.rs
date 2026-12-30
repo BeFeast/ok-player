@@ -95,7 +95,9 @@ pub fn resume_position(position_ms: u64, duration_ms: Option<u64>) -> u64 {
 }
 
 mod progress;
-pub use progress::{ProgressCursor, ProgressJournal, SavedProgress};
+pub use progress::{
+    ProgressCursor, ProgressJournal, ReplayStart, ReplayWrite, SavedProgress, select_replay_start,
+};
 
 impl Metadata {
     pub fn from_stream(stream: &ResolvedUrlStream) -> Self {

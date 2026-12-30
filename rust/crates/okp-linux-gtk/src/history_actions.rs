@@ -68,6 +68,14 @@ fn record_trash_answer(
 fn forget_history_source(state: &mut PlayerState, source: &PlaylistItem) -> std::io::Result<bool> {
     let active = current_history_source(state).as_ref() == Some(source);
     let removed = state.history.remove_source_persisted(source, active)?;
+    if let PlaylistItem::Url(url) = source {
+        let generation = active.then_some(state.source_generation);
+        state
+            .replay_cache
+            .session_cache()
+            .replay_library
+            .forget_history(url, generation);
+    }
     if removed && active {
         state.pending_resume = None;
         state.pending_preferences = None;

@@ -3841,10 +3841,23 @@ impl State {
         let result = self.history.act(action, &mut self.queue);
         if !matches!(result, HistoryActionResult::Failed { .. }) {
             match action {
-                HistoryAction::Remove { source } => self
-                    .url_posters
-                    .source_removed(&source.to_item(), self.history.store()),
-                HistoryAction::Clear {} => self.url_posters.history_cleared(),
+                HistoryAction::Remove { source } => {
+                    let item = source.to_item();
+                    self.url_posters.source_removed(&item, self.history.store());
+                    if let PlaylistItem::Url(url) = &item {
+                        let active =
+                            self.machine.machine().snapshot().source.as_ref() == Some(&item);
+                        self.replay_cache
+                            .replay_library
+                            .forget_history(url, active.then_some(self.source_generation));
+                    }
+                }
+                HistoryAction::Clear {} => {
+                    self.url_posters.history_cleared();
+                    self.replay_cache
+                        .replay_library
+                        .clear_history(self.source_generation);
+                }
                 _ => {}
             }
         }
@@ -4570,6 +4583,16 @@ impl State {
         let private = self.history.is_private() || self.playlist.is_guest();
         if private {
             self.handle_policy_flip(engine, "private session enabled");
+            if self.replay_library_stream.take().is_some()
+                && let Some(PlaylistItem::Url(url)) =
+                    self.machine.machine().snapshot().source.clone()
+            {
+                let position = engine
+                    .live_handoff_position()
+                    .or_else(|| self.replay_cache.replay_library.last_position(&url))
+                    .or(self.last_vod_position);
+                self.pending_library_retry = Some((url, position));
+            }
         }
         self.sync_url_privacy();
     }
@@ -8372,6 +8395,7 @@ impl State {
         let mut partial_open: Option<PartialReplay> = None;
         let mut replay_format_selector: Option<String> = None;
         let mut library_open = None;
+        let mut replay_start = None;
         // A fresh public Open replaces the old queue only *after* forwarding.
         // Navigation, retries and playlist expansion still belong to that queue.
         let is_private = self.history.is_private()
@@ -8433,6 +8457,26 @@ impl State {
                         || url_resolver.has_session_po_token()
                         || url_po_isolated;
 
+                    let history_resume = *resume_from;
+                    let decision = (!open_isolated
+                        && playlist.is_none()
+                        && needs_extractor
+                        && replay_cache.is_enabled())
+                    .then(|| {
+                        replay_cache.replay_library.select_start(
+                            location,
+                            history_resume,
+                            explicit_resume,
+                            automatic_resume,
+                        )
+                    });
+                    let selected_resume = decision
+                        .and_then(|choice| choice.seconds())
+                        .or(history_resume);
+                    if let Some(decision) = decision {
+                        replay_start = Some((location.clone(), decision));
+                    }
+
                     if !load_options.bypass_replay_cache
                         && !load_options.bypass_replay_library
                         && !paused
@@ -8442,13 +8486,6 @@ impl State {
                         && subtitle_track.is_none()
                         && let Some((video, stream)) = replay_cache.replay_library.open(location)
                     {
-                        let start = explicit_resume
-                            .or_else(|| {
-                                automatic_resume
-                                    .then(|| replay_cache.replay_library.resume_seconds(&video))
-                                    .flatten()
-                            })
-                            .or(*resume_from);
                         if let Ok(entry) = engine.forward(
                             &Command::Open {
                                 source: MediaSource {
@@ -8456,7 +8493,7 @@ impl State {
                                     location: stream.url().to_owned(),
                                     path_bytes: None,
                                 },
-                                resume_from: start,
+                                resume_from: selected_resume,
                                 audio_track: None,
                                 subtitle_track: None,
                             },
@@ -8464,7 +8501,7 @@ impl State {
                         ) {
                             url_resolver.cancel();
                             load = entry;
-                            library_open = Some((video, stream, start));
+                            library_open = Some((video, stream, selected_resume));
                             return Ok(());
                         }
                     }
@@ -8480,7 +8517,7 @@ impl State {
                         pinned_open_replay = Some(PinnedOpenReplayCandidate {
                             candidate,
                             location: location.clone(),
-                            resume_from: *resume_from,
+                            resume_from: selected_resume,
                             req_id: playlist_request_id.unwrap_or(request_id),
                             selector: selector.clone(),
                             audio_track: *audio_track,
@@ -8504,7 +8541,7 @@ impl State {
                             replay_cache.continue_partial_replay(
                                 location,
                                 selector.as_deref(),
-                                resume_from.unwrap_or(0.0),
+                                selected_resume.unwrap_or(0.0),
                             )
                         } else {
                             replay_cache.open_partial_replay(
@@ -8516,7 +8553,7 @@ impl State {
                         && let Ok(entry) = engine.forward_partial_replay(
                             &partial.video,
                             &partial.audio,
-                            *resume_from,
+                            selected_resume,
                             partial.boundary.engine_end(),
                         )
                     {
@@ -8546,7 +8583,7 @@ impl State {
                         // Keep Cancel valid through the first track's stream lookup.
                         url_resolver.start_when_ready(
                             location.clone(),
-                            *resume_from,
+                            selected_resume,
                             playlist_request_id.unwrap_or(request_id),
                         );
                         if overlap {
@@ -8993,13 +9030,20 @@ impl State {
                 }
             }
             if engine_result.is_ok()
+                && let Some((url, start)) = replay_start.take()
+            {
+                self.replay_cache.replay_library.note_opened(
+                    self.source_generation,
+                    &url,
+                    start,
+                    intent == HistoryOpenIntent::Explicit,
+                );
+            }
+            if engine_result.is_ok()
                 && let Some((video, stream, start)) = library_open.take()
             {
                 self.resolved_engine_url = Some(stream.url().to_owned());
                 self.resolved_resume_from = start;
-                self.replay_cache
-                    .replay_library
-                    .note_opened(self.source_generation, &video);
                 self.resolved_title = video.metadata.title;
                 self.replay_library_stream = Some(stream);
             }
@@ -10071,7 +10115,12 @@ impl State {
                         || (reason == EndFileReason::Eof
                             && (self.interrupted_youtube_vod(last_duration)
                                 || (stream.interrupted()
-                                    && self.last_vod_position.zip(last_duration).is_none())))
+                                    && (self.last_vod_position.zip(last_duration).is_none()
+                                        || premature_vod_end(
+                                            self.last_vod_position,
+                                            last_duration,
+                                            None,
+                                        )))))
                 }) && let Some(PlaylistItem::Url(url)) =
                     self.machine.machine().snapshot().source.clone()
                 {

@@ -23,7 +23,7 @@ private struct ReplayConnectionSettings: Codable {
     }
 
     static var progressURL: URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("OKPlayerReplayPositions.json")
     }
 
@@ -82,14 +82,20 @@ private struct ReplayConnectionSettings: Codable {
 
 final class AccountStore: TVStore {
     private let keychain = TVKeychain()
+    private var hadAccount = false
 
     var source: TVGrantSource { keychain.source }
 
-    func load() throws -> TVGrant? { try keychain.load() }
+    func load() throws -> TVGrant? {
+        let grant = try keychain.load()
+        if grant != nil { hadAccount = true }
+        return grant
+    }
 
     func save(_ grant: TVGrant?) throws {
         try keychain.save(grant)
-        if grant == nil { ReplayConnectionSettings.forget() }
+        if grant == nil && hadAccount { ReplayConnectionSettings.forget() }
+        hadAccount = grant != nil
     }
 }
 

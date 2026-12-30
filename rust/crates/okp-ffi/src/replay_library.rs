@@ -7,6 +7,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use okp_core::replay_library::{
     Client, Error, PlaybackStream, ProgressCursor, ProgressJournal, SavedProgress, VideoId,
+    select_replay_start,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -108,15 +109,25 @@ impl OkpReplayLibrary {
             Operation::Open { id } => {
                 let mut video = self.client.get(&id).ok()??;
                 let stream = PlaybackStream::open(&self.client, &video).ok()?;
-                let mut position_ms = video.position_ms;
+                let mut position_ms = select_replay_start(
+                    Some(&video),
+                    self.journal.get(&id),
+                    Some(video.position_ms),
+                    None,
+                    true,
+                )
+                .position_ms
+                .unwrap_or(0);
                 if let Some(mut saved) = self.journal.get(&id).cloned() {
                     if !saved.cursor.reconcile(&video) || saved.position == video.position_ms {
                         self.journal.forget(&id);
                     } else {
-                        position_ms = saved.position;
-                        let revision = saved.cursor.attempt(position_ms);
+                        let revision = saved.cursor.attempt(saved.position);
                         self.journal.remember(saved.clone());
-                        match self.client.conditional_progress(&id, position_ms, revision) {
+                        match self
+                            .client
+                            .conditional_progress(&id, saved.position, revision)
+                        {
                             Ok(updated) => {
                                 self.journal.forget(&id);
                                 video = updated;
