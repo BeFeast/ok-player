@@ -111,12 +111,15 @@ fn spoken(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     let mut drawing = false;
     let mut rest = text;
-    // Asked once more only as long as there is one: a long line of open braces stays cheap.
+    // Once nothing closes a brace, nothing closes a later one: it is not looked for again, or a
+    // long line of open braces would take the square of its length.
     let mut closes = true;
     while let Some(next) = rest.chars().next() {
         // An opening brace that nothing closes is a brace.
         let block = (closes && next == '{').then(|| rest.find('}'));
-        closes = block != Some(None);
+        if block == Some(None) {
+            closes = false;
+        }
         if let Some(Some(end)) = block {
             for tag in rest[1..end].split('\\').skip(1) {
                 // `\p1` begins a drawing and `\p0` ends it; `\pos` and `\pbo` are others.
@@ -251,6 +254,15 @@ mod tests {
             + &line("0:00:01.00", "0:00:02.00", "Glow")
             + &line("0:00:03.00", "0:00:04.00", "Glow");
         assert_eq!(texts(&layers), ["Glow", "Other", "Glow"]);
+    }
+
+    #[test]
+    fn a_long_line_of_open_braces_is_read_at_once() {
+        let braces = "{".repeat(1_000_000);
+        let begun = std::time::Instant::now();
+        let said = said(&format!("{{\\i1}}{braces}end"));
+        assert_eq!(said, [format!("{braces}end")]);
+        assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
     }
 
     #[test]
