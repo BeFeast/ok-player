@@ -29,22 +29,3 @@ enum TVReplayPosition {
         return seconds
     }
 }
-
-enum TVReplayResume {
-    struct BackgroundTime {
-        private let awake = SuspendingClock.now
-        private let elapsed = ContinuousClock.now
-
-        func durations() -> (elapsed: Duration, awake: Duration) {
-            let elapsed = self.elapsed.duration(to: .now)
-            let awake = self.awake.duration(to: .now)
-            return (elapsed, awake)
-        }
-    }
-
-    static func shouldPlay(wasPlaying: Bool, elapsed: Duration, awake: Duration) -> Bool {
-        // Both clocks advance while the app is suspended with the device awake.
-        // Only the continuous clock advances during system sleep.
-        wasPlaying && elapsed - awake < .seconds(1)
-    }
-}

@@ -1,6 +1,5 @@
 import AVFoundation
 import AVKit
-import os
 import Security
 import SwiftUI
 
@@ -191,8 +190,6 @@ private final class ReplayConnection: @unchecked Sendable {
 
 @MainActor
 struct TVReplayLibrary: View {
-    private static let log = Logger(subsystem: "com.befeast.okplayer.tv", category: "ReplayPlayback")
-
     let account: String
     let close: () -> Void
 
@@ -203,9 +200,7 @@ struct TVReplayLibrary: View {
     @State private var foreground = true
     @State private var openingEpoch: UInt64 = 0
     @State private var openingVideo: ReplayVideo?
-    @State private var suspended: (video: ReplayVideo, seconds: Double?, wasPlaying: Bool)?
-    @State private var backgroundTime: TVReplayResume.BackgroundTime?
-    @State private var intendsToPlay = false
+    @State private var suspended: (video: ReplayVideo, seconds: Double?)?
     @State private var connection = ReplayConnection()
     @State private var address = ""
     @State private var token = ""
@@ -305,7 +300,9 @@ struct TVReplayLibrary: View {
                     if !editingConnection {
                         Button("Refresh") { Task { await refresh() } }.systemLabel()
                         if suspended != nil {
-                            Button("Resume Playback") { Task { await reopenSuspended() } }.systemLabel()
+                            Button("Resume Playback") {
+                                Task { await reopenSuspended(shouldPlay: true) }
+                            }.systemLabel()
                         }
                         Button("Connection Settings") { editingConnection = true }.systemLabel()
                     }
@@ -331,47 +328,20 @@ struct TVReplayLibrary: View {
             switch phase {
             case .background:
                 foreground = false
-                backgroundTime = TVReplayResume.BackgroundTime()
                 openingEpoch &+= 1
                 if let player, let active {
                     let position = player.currentTime().seconds
-                    Self.log.debug("Background: player rate \(player.rate), playback intent \(intendsToPlay)")
-                    suspended = (active, position.isFinite ? position : (lastPosition ?? 0), intendsToPlay)
+                    suspended = (active, position.isFinite ? position : (lastPosition ?? 0))
                     finish(player)
                 } else if let openingVideo, suspended == nil {
-                    suspended = (openingVideo, nil, true)
+                    suspended = (openingVideo, nil)
                 }
             case .active:
                 foreground = true
-                if let backgroundTime, let suspended {
-                    let (elapsed, awake) = backgroundTime.durations()
-                    let shouldPlay = TVReplayResume.shouldPlay(
-                        wasPlaying: suspended.wasPlaying, elapsed: elapsed, awake: awake
-                    )
-                    Self.log.notice(
-                        "Foreground replay: elapsed \(String(describing: elapsed), privacy: .public), awake \(String(describing: awake), privacy: .public), play \(shouldPlay, privacy: .public)"
-                    )
-                    self.suspended = (suspended.video, suspended.seconds, shouldPlay)
-                }
-                backgroundTime = nil
-                Task { await reopenSuspended() }
+                Task { await reopenSuspended(shouldPlay: false) }
             default: break
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVPlayer.rateDidChangeNotification)
-            .compactMap { note -> (AVPlayer, AVPlayer.RateDidChangeReason, Float)? in
-                guard let player = note.object as? AVPlayer,
-                      let reason = note.userInfo?[AVPlayer.rateDidChangeReasonKey] as? String else { return nil }
-                return (player, .init(rawValue: reason), player.rate)
-            }
-            .receive(on: DispatchQueue.main)) { change in
-                let (player, reason, rate) = change
-                guard self.player === player else { return }
-                Self.log.debug("Rate change: \(reason.rawValue, privacy: .public), rate \(rate)")
-                if phase == .active && reason == .setRateCalled {
-                    intendsToPlay = rate != 0
-                }
-            }
         .onAppear { visible = true }
         .onDisappear {
             visible = false
@@ -429,13 +399,12 @@ struct TVReplayLibrary: View {
         await refresh()
     }
 
-    private func reopenSuspended() async {
+    private func reopenSuspended(shouldPlay: Bool) async {
         guard let suspended else { return }
-        Self.log.debug("Reopening shared playback: play \(suspended.wasPlaying)")
-        await play(suspended.video, resumeAfterSleep: suspended.seconds, shouldPlay: suspended.wasPlaying)
+        await play(suspended.video, suspendedPosition: suspended.seconds, shouldPlay: shouldPlay)
     }
 
-    private func play(_ video: ReplayVideo, resumeAfterSleep: Double? = nil, shouldPlay: Bool = true) async {
+    private func play(_ video: ReplayVideo, suspendedPosition: Double? = nil, shouldPlay: Bool = true) async {
         guard foreground, !opening, player == nil else { return }
         opening = true
         openingVideo = video
@@ -444,7 +413,7 @@ struct TVReplayLibrary: View {
             opening = false
             openingVideo = nil
             if epoch != openingEpoch && foreground && visible {
-                Task { await reopenSuspended() }
+                Task { await reopenSuspended(shouldPlay: false) }
             }
         }
         guard let reply = await connection.request("open", id: video.id), let url = reply.url else {
@@ -459,7 +428,7 @@ struct TVReplayLibrary: View {
         let player = AVPlayer(url: url)
         let remotePosition = Double(reply.positionMs ?? video.positionMs) / 1000
         var duration = reply.durationMs.map { Double($0) / 1000 }
-        let start = reply.progressRevision == nil ? (resumeAfterSleep ?? remotePosition) : remotePosition
+        let start = reply.progressRevision == nil ? (suspendedPosition ?? remotePosition) : remotePosition
         if duration == nil, start > 0, let item = player.currentItem,
            let measured = try? await item.asset.load(.duration) {
             duration = measured.seconds
@@ -485,7 +454,6 @@ struct TVReplayLibrary: View {
         lastPosition = seconds
         active = video
         lastPlayed = video.id
-        intendsToPlay = shouldPlay
         self.player = player
         suspended = nil
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 1),
