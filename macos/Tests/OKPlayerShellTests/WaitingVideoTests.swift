@@ -37,6 +37,14 @@ final class WaitingVideoTests: XCTestCase {
         XCTAssertFalse(queue(waitingAt: nil).canRemoveWaiting)
     }
 
+    /// Nothing is open while films wait, and a phone is told of what is open only.
+    func testAPhoneIsNotToldWhatWaits() {
+        let state = RemoteHostState(snapshot: SessionSnapshot(), display: .clear, title: "The Sea")
+        XCTAssertEqual(state.status, .idle)
+        XCTAssertNil(state.title)
+        XCTAssertNil(state.media)
+    }
+
     func testAQuitTellsTheSessionWhetherItsQueueIsTheWholeOne() {
         XCTAssertEqual(PlayerApp.quitCommand(queueComplete: true), .closeForQuit())
         XCTAssertEqual(PlayerApp.quitCommand(queueComplete: false), .closeForQuit(queueIncomplete: true))

@@ -25,6 +25,8 @@ struct Host {
     log: Arc<Mutex<Vec<String>>>,
     away: Arc<AtomicBool>,
     hidden: Arc<AtomicBool>,
+    /// It answers nothing but 403, as outside the hours of an account.
+    closed: Arc<AtomicBool>,
 }
 
 impl Host {
@@ -36,9 +38,11 @@ impl Host {
             log: Arc::default(),
             away: Arc::default(),
             hidden: Arc::default(),
+            closed: Arc::default(),
         };
         let (log, away) = (host.log.clone(), host.away.clone());
         let hidden = host.hidden.clone();
+        let closed = host.closed.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -46,6 +50,7 @@ impl Host {
                     continue;
                 }
                 let (log, hidden) = (log.clone(), hidden.clone());
+                let closed = closed.load(Ordering::SeqCst);
                 // An open film that nobody reads on holds its answer up, and only its own.
                 thread::spawn(move || {
                     let request = read_request(&stream);
@@ -81,6 +86,12 @@ impl Host {
                         json!({"Items":rows,"TotalRecordCount":1})
                             .to_string()
                             .into_bytes()
+                    };
+                    let body = if closed {
+                        status = 403;
+                        Vec::new()
+                    } else {
+                        body
                     };
                     // The reader may be gone by now.
                     let _ = write!(
@@ -920,4 +931,25 @@ fn a_film_of_play_next_goes_through_a_new_policy_only_when_it_is_allowed() {
     host.hidden.store(false, Ordering::SeqCst);
     policy(&mut client, &dir, false);
     assert!(DirectStream::open(&row).is_some());
+}
+
+/// The server lets the account in only at some hours, and a new policy comes outside of them. The film
+/// says nothing meanwhile. When the account is let in again its row is as it was (#1667, #1827).
+#[test]
+fn a_film_of_play_next_waits_while_the_account_is_not_let_in() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let row = queue_row(&mut client, None);
+    host.closed.store(true, Ordering::SeqCst);
+    let ask = json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false});
+    let reply = request(&mut client, ask);
+    assert!(!reply["error"].is_null(), "{reply}");
+    assert!(direct_play_title(&row).is_none() && resume_pin(&row).is_none());
+    assert!(DirectStream::open(&row).is_none());
+    host.closed.store(false, Ordering::SeqCst);
+    policy(&mut client, &dir, false);
+    assert_eq!(direct_play_title(&row).as_deref(), Some("A Night at Sea"));
+    assert!(resume_pin(&row).is_some() && DirectStream::open(&row).is_some());
 }

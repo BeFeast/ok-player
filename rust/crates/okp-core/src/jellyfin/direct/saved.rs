@@ -931,7 +931,8 @@ pub(super) fn open(location: &str) -> Option<Pending> {
         Ok(entry) => return Some(entry),
         Err(error) => error,
     };
-    if let Some(entry) = registry().get_mut(location) {
+    // A row that a new policy has not looked at yet keeps what it is until then.
+    if let Some(entry) = registry().get_mut(location).filter(|entry| !entry.held) {
         entry.open_error = match error {
             Failure::AccountClosed => Some(OpenError::Closed),
             _ => {

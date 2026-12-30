@@ -1442,10 +1442,21 @@ including across sign-out. Its next visibility configuration retries the
 opt-out. A failed disk write cannot guarantee revocation after relaunch.
 
 `lookup {query}` searches the catalogue on an independent shelf.
-`enqueue {id, version?, selection?}` pins a verified version for Play Next.
-The in-memory queue holds at most 100 entries. `playqueued {id}` requires
-the current head and obtains a fresh decoder handoff. `unqueue {id}`
-removes a choice. Queue replies include `queued` in playback order.
+`queuerow {id, version?, selection?}` is Play Next. It checks the version and
+answers `queueStream`, the address of a row. Give that to the session with the
+`queue` action and `play_next`: it stands right after what plays, and moves when
+the same film is added again. With nothing open it waits for Play, as a YouTube
+page does (`waiting_at`), and a quit keeps it so. An address like this comes only
+from the library in the same process. A link or a phone cannot name one.
+
+The row opens again and again, and each time the server is asked for the film
+anew. It ends with the sign-in and with a private session. A new content policy
+looks at it first: a film that is hidden keeps its row and loses its title. The
+tracks of `selection` are kept in memory with the row and written nowhere.
+
+`enqueue`, `unqueue` and `playqueued` are the older list of the library itself,
+at most 100 films in memory. No app uses it any more, and it is going away
+(#1830).
 
 To compare one user-selected file, send `verify` with `id`, `version`,
 `revision`, local `path`, `confirmed: true` and a separate `report` opt-in.
