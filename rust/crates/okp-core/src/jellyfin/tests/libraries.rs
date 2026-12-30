@@ -1347,6 +1347,7 @@ fn a_tv_stream_ends_only_with_the_folder_it_came_from() {
                 "Container":"mov","MediaStreams":[{"Type":"Video","Codec":"prores"}]}]})
             .to_string(),
         ),
+        (503, vec![]),
         refusal(),
         refusal(),
     ]);
@@ -1356,7 +1357,15 @@ fn a_tv_stream_ends_only_with_the_folder_it_came_from() {
     children(&mut client, 1, 1, 0);
     let play = json!({"action":"tvplay","id":format!("{:032x}", 2)});
     let reply = request(&mut client, play);
-    assert!(reply["stream"].is_string(), "{reply}");
+    let stream = reply["stream"].as_str().expect("missing stream");
+    // Let tv-hls-prime consume its master.m3u8 mock reply before issuing folder requests.
+    let _ = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+        .get(stream)
+        .call();
     assert_eq!(children(&mut client, 8, 8, 0)["accessDenied"], true);
     assert!(client.tv_stream.is_some());
     assert_eq!(children(&mut client, 1, 1, 0)["accessDenied"], true);
