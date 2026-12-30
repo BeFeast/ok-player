@@ -22,14 +22,20 @@ pub fn is_web_address(location: &str) -> bool {
 }
 
 /// Whether this line of the log says that a read from the server failed. ffmpeg writes it up to
-/// mpv 0.41, and curl since.
+/// mpv 0.41, and curl since. A server that answers after that with an error leaves only the first line
+/// of a try behind.
 #[must_use]
 pub fn is_lost_connection(line: &str) -> bool {
     let line = line.to_ascii_lowercase();
     (line.contains("http") || line.contains("curl"))
-        && ["ends prematurely", "will reconnect", "transfer failed"]
-            .iter()
-            .any(|sign| line.contains(sign))
+        && [
+            "ends prematurely",
+            "will reconnect",
+            "transfer failed",
+            ", retrying (#",
+        ]
+        .iter()
+        .any(|sign| line.contains(sign))
 }
 
 /// What was last seen of a file before it was unloaded.
@@ -176,12 +182,14 @@ mod tests {
             "ffmpeg: http: Stream ends prematurely at 84363, should be 166064",
             "ffmpeg: http: Will reconnect at 84363 in 1 second(s), error=End of file.",
             "curl: transfer failed: Failure when receiving data from the peer",
+            "curl: Failure when receiving data from the peer, retrying (#1) from 84363",
         ] {
             assert!(is_lost_connection(line), "{line}");
         }
         for line in [
             "ffmpeg/audio: flac: invalid residual",
             "curl: HTTP error 416",
+            "curl: HTTP error 502",
             "ffmpeg/demuxer: matroska,webm: File ended prematurely at pos. 1000",
         ] {
             assert!(!is_lost_connection(line), "{line}");

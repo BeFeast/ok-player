@@ -44,6 +44,8 @@ pub(crate) struct Observation {
     pub(crate) buffering: bool,
     /// Whether libmpv currently reports an active demuxer/seek transition.
     pub(crate) seeking: bool,
+    /// The position is no place: the target of a seek that has not arrived, or never did.
+    pub(crate) arriving: bool,
     /// Playback can be pending without a cache pause during a demuxer seek.
     pub(crate) waiting_for_playback: bool,
     /// How far the cache has refilled towards resuming, in percent, when the
@@ -2280,6 +2282,7 @@ impl Engine for MpvEngine {
             secondary_subtitle_id,
             buffering: diagnostics.paused_for_cache,
             seeking: diagnostics.seeking,
+            arriving: diagnostics.arriving(),
             waiting_for_playback: diagnostics.seeking || diagnostics.core_idle,
             buffering_percent: diagnostics.cache_buffering_state,
             tracks,

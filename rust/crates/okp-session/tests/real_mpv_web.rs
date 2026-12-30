@@ -495,6 +495,101 @@ fn a_song_of_a_wrong_size_gets_a_card() {
     assert_eq!(web.failures.len(), 1);
 }
 
+/// Longer than two minutes ahead, and for longer than History waits between two saves: a target that
+/// was never reached must not become the place, not by Pause either.
+#[test]
+fn history_never_gets_a_place_that_a_seek_did_not_reach() {
+    let _lock = engine_lock();
+    for pauses in [false, true] {
+        let mut web = Web::plays(vec![breaks_at(900, 60)], RepeatMode::Off);
+        web.seek(57.0);
+        web.until("it plays", |web| web.at() > 57.4);
+        web.seek(800.0);
+        web.until("the seek waits", |web| web.at() > 700.0);
+        if pauses {
+            web.session.dispatch(&Command::SetPaused { paused: true });
+        }
+        web.until("a card", |web| !web.failures.is_empty() && web.ended());
+        let kept = || web.history(0).filter(|(_, at)| (56.0..61.0).contains(at));
+        assert!(
+            wait_for(|| kept().is_some()),
+            "{pauses}: {:?}",
+            web.history(0)
+        );
+        // Retry goes there.
+        web.host.lock().unwrap().pages[0].wall = None;
+        web.failures.clear();
+        let action = PlaylistAction::Jump { index: 0 };
+        web.session.dispatch(&Command::Playlist { action });
+        web.until("it is open again", |web| {
+            let shown = web.session.snapshot();
+            let open = matches!(shown.status, Status::Playing | Status::Paused);
+            open && web.at() > 50.0
+        });
+        // The pause of the listener outlives the break.
+        web.session.dispatch(&Command::SetPaused { paused: false });
+        web.until("it goes on", |web| {
+            web.session.snapshot().status == Status::Playing
+        });
+        assert!(web.at() < 70.0, "{pauses}: {}", web.at());
+        // One that arrives is a place, also while it is paused.
+        web.session.dispatch(&Command::SetPaused { paused: true });
+        web.seek(700.0);
+        web.until("it is there", |web| (web.at() - 700.0).abs() < 1.0);
+        web.session.dispatch(&Command::SetPaused { paused: false });
+        web.until("it plays", |web| web.at() > 700.2);
+        web.session.dispatch(&Command::SetPaused { paused: true });
+        assert!(wait_for(|| web
+            .history(0)
+            .is_some_and(|(_, at)| at > 699.0)));
+    }
+}
+
+/// Close right after the seek has arrived, playing or paused.
+#[test]
+fn a_seek_that_arrives_is_a_place_when_the_address_is_closed_at_once() {
+    let _lock = engine_lock();
+    for paused in [false, true] {
+        let mut web = Web::plays(vec![whole(900)], RepeatMode::Off);
+        web.until("it plays", |web| web.at() > 0.3);
+        web.session.dispatch(&Command::SetPaused { paused });
+        web.seek(500.0);
+        web.until("it is there", |web| {
+            !web.session.snapshot().seeking && (web.at() - 500.0).abs() < 1.0
+        });
+        web.session.dispatch(&Command::Close {});
+        let there = || {
+            web.history(0)
+                .is_some_and(|(_, at)| (at - 500.0).abs() < 2.0)
+        };
+        assert!(wait_for(there), "paused {paused}: {:?}", web.history(0));
+    }
+}
+
+/// What was seen of one address says nothing of the next. That one names no size, so nothing of it
+/// would take the place of what is left over, and its header names more than it has.
+#[test]
+fn a_break_is_not_told_of_the_address_after_it() {
+    let _lock = engine_lock();
+    let next = Page {
+        body: wav(60)[..44 + 4 * SECOND].to_vec(),
+        chunked: true,
+        ..Page::default()
+    };
+    let mut web = Web::plays(vec![breaks_at(200, 60), next], RepeatMode::Off);
+    web.seek(57.0);
+    web.until("a card", |web| !web.failures.is_empty() && web.ended());
+    assert_eq!((web.row(), web.failures.len()), (0, 1));
+    let action = PlaylistAction::Next {};
+    web.session.dispatch(&Command::Playlist { action });
+    web.until("the next one plays", |web| web.row() == 1 && web.at() > 2.0);
+    web.until("its end", Web::ended);
+    std::thread::sleep(Duration::from_millis(300));
+    web.until("nothing more", |_| true);
+    assert_eq!(web.failures, [WEB_BROKE_OFF]);
+    assert_eq!(web.session.snapshot().end_reason, Some(EndReason::Eof));
+}
+
 /// With no size there is nothing to tell a break by, so it stays an end.
 #[test]
 fn an_address_without_a_size_ends_where_it_breaks_off() {

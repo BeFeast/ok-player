@@ -3686,8 +3686,8 @@ fn a_web_address_that_is_cut_short_says_so_and_goes_on_there() {
     use crate::playlist_ops as queue;
     use network_media::MediaLoadState::{Failed, Playing};
     on_gtk_thread(|| {
-        let media = Arc::new(wav(200));
-        let share = media.len() / 200;
+        let media = Arc::new(wav(900));
+        let share = media.len() / 900;
         // Nothing comes from there on, however often it is asked for.
         let wall = Arc::new(AtomicUsize::new(60 * share));
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -3751,8 +3751,14 @@ fn a_web_address_that_is_cut_short_says_so_and_goes_on_there() {
             look();
             place().is_some_and(|at| at > 57.3)
         });
-        // Behind the break, where nothing ever comes.
-        assert!(crate::playback::seek_absolute(&player.state, 150.0));
+        // Behind the break, where nothing ever comes. The window saves while it waits.
+        assert!(crate::playback::seek_absolute(&player.state, 800.0));
+        player.until("the seek waits", || {
+            look();
+            place().is_some_and(|at| at > 700.0)
+        });
+        look();
+        queue::save_current_progress(&player.state);
         let since = Instant::now();
         while load() != Failed {
             look();
@@ -3773,7 +3779,7 @@ fn a_web_address_that_is_cut_short_says_so_and_goes_on_there() {
         let at = place().unwrap();
         assert!(at < kept + 3.0, "{at}, not {kept}");
         // To its honest end, with a connection that was lost before.
-        assert!(crate::playback::seek_absolute(&player.state, 199.0));
+        assert!(crate::playback::seek_absolute(&player.state, 899.0));
         player.until("the next row", || {
             look();
             assert_ne!(load(), Failed);

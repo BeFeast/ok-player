@@ -1398,6 +1398,13 @@ fn is_settled(seeking: bool, eof_reached: Option<&str>) -> bool {
     !seeking && eof_reached == Some("no")
 }
 
+/// Whether the file closes before its last seek has arrived. `arriving`: the seek was under way at the
+/// look before this one. A seek that had arrived by then leaves the clock at a real place, and so does
+/// a file that is closed while it plays. No seek at all is left once a file answers again.
+fn never_arrived(arriving: bool, eof_reached: Option<&str>) -> bool {
+    arriving && eof_reached.is_none()
+}
+
 /// Read the current values off the background thread and publish them. Scalars
 /// are cheap and refreshed on every wakeup; the heavier lists are only re-read
 /// when a change flagged them, so playback ticks stay lightweight.
@@ -1463,7 +1470,9 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
         }
         snapshot.playback = playback;
         snapshot.moves_to(playback.time_pos, settled, Instant::now());
+        let before = snapshot.playback_diagnostics.arriving();
         snapshot.playback_diagnostics = playback_diagnostics;
+        snapshot.playback_diagnostics.never_arrived = never_arrived(before, at_end.as_deref());
         snapshot.avsync = avsync;
         snapshot.ab_loop = ab_loop;
         snapshot.ab_loop_writes = ab_loop_writes;
@@ -1968,6 +1977,35 @@ mod tests {
         assert!(!is_settled(true, Some("no")));
         assert!(!is_settled(false, Some("yes")));
         assert!(!is_settled(false, None));
+    }
+
+    /// While it closes, the engine is not seeking any more and its clock is still at the target.
+    #[test]
+    fn a_file_that_closes_in_the_middle_of_a_seek_never_got_there() {
+        let mut arriving = false;
+        let mut look = |seeking: bool, eof: Option<&str>| {
+            let now = PlaybackDiagnostics {
+                seeking,
+                never_arrived: never_arrived(arriving, eof),
+                ..PlaybackDiagnostics::default()
+            };
+            arriving = now.arriving();
+            arriving
+        };
+        assert!(!look(false, Some("no")), "it plays");
+        assert!(look(true, Some("no")), "the seek waits");
+        assert!(look(false, None), "and the file closes");
+        assert!(look(false, None), "however often one looks");
+        assert!(!look(false, Some("no")), "the next file plays");
+        assert!(!look(false, None), "closed while it plays");
+        look(false, Some("no"));
+        assert!(look(true, Some("no")));
+        assert!(!look(false, Some("no")), "this one arrives");
+        assert!(!look(false, None), "and is closed at once");
+        look(false, Some("no"));
+        look(true, Some("no"));
+        assert!(!look(false, Some("yes")), "a seek to the end arrives there");
+        assert!(!look(false, None));
     }
 
     /// The server refuses a seek and is back at once. libmpv says that this is the end, takes it

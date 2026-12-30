@@ -3484,6 +3484,7 @@ impl State {
             Report {
                 loaded,
                 end_failed: self.end_failed,
+                arriving: observation.arriving,
                 title: history_title,
             },
             self.machine.machine(),

@@ -2942,7 +2942,7 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
             .mpv
             .as_ref()
             .map(Mpv::observed_playback_with_diagnostics)
-            .map(|(playback, diagnostics)| (playback, diagnostics.seeking))
+            .map(|(playback, it)| (playback, it.arriving()))
             .unzip();
         let seeking = seeking == Some(true);
         let status = match (source.is_some(), state.media_load_state, &playback) {
@@ -2990,6 +2990,7 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
         let report = EngineReport {
             status,
             time_pos,
+            arriving: seeking,
             duration,
             title: source
                 .as_ref()
