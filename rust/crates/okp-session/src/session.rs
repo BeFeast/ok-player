@@ -102,7 +102,7 @@ use crate::seek_details::{
 use crate::settings::{self, PlaybackSettingsView, SettingsView};
 use crate::status::{self, StatusState, TimedUrlStep, UrlOpenStep};
 use crate::subtitles::{self, SubtitleAction, SubtitleActionResult, SubtitleCueStep};
-use crate::text_direction::TextDirection;
+use crate::text_direction::{Choice, TextDirection};
 use crate::tracks::{self, TrackState};
 use crate::transport::{TransportView, VolumeTarget};
 use crate::url_resolve::{SessionUrlResolver, StreamRecovery, UrlOpenUpdate};
@@ -7185,6 +7185,7 @@ impl State {
                         self.explicit_audio_off = id.is_none();
                     }
                     let cmd = Command::SelectTrack { kind, id };
+                    self.before_subtitle(engine, &cmd);
                     match engine.forward(&cmd, request_id) {
                         Ok(_) => {
                             self.tracks.forwarded(&cmd);
@@ -7218,6 +7219,7 @@ impl State {
                 }
                 PendingSwitchAction::AddSubtitle { path, request_id } => {
                     let cmd = Command::AddSubtitle { path };
+                    self.before_subtitle(engine, &cmd);
                     if let Err(err) = engine.forward(&cmd, request_id) {
                         Self::emit_switch_action_err(
                             &mut self.queue,
@@ -8131,6 +8133,7 @@ impl State {
         intent: HistoryOpenIntent,
         playlist_request_id: Option<u64>,
     ) -> DispatchResult {
+        self.before_subtitle(engine, command);
         self.forward_load_with_options(
             engine,
             command,
@@ -8139,6 +8142,39 @@ impl State {
             ForwardLoadOptions::default(),
             None,
         )
+    }
+
+    /// An ASS file needs its layout before the engine has it, see [`TextDirection::before`].
+    fn before_subtitle(&mut self, engine: &dyn Engine, command: &Command) {
+        if !engine.offers_subtitle_text_direction() {
+            return;
+        }
+        let track = |id| {
+            let codec = self.tracks.subtitle_codec(id).map(str::to_owned);
+            Choice::Track { id, codec }
+        };
+        let choice = match command {
+            Command::SelectTrack {
+                kind: TrackKind::Subtitle,
+                id,
+            } => id.map(track),
+            Command::AddSubtitle { path } => Some(
+                self.tracks
+                    .subtitle_from(path)
+                    .map_or_else(|| Choice::File(path.into()), track),
+            ),
+            _ => return,
+        };
+        let second = self
+            .tracks
+            .effective_secondary_subtitle_id(self.queue.published());
+        let beside = second.is_some_and(
+            |second| !matches!(&choice, Some(Choice::Track { id, .. }) if *id == second),
+        );
+        self.text_direction
+            .before(self.source_generation, choice, beside, |layout| {
+                engine.set_subtitle_layout(layout)
+            });
     }
 
     fn forward_load(
@@ -9409,7 +9445,9 @@ impl State {
             (TrackKind::Subtitle, picked.subtitle),
         ] {
             let Some(id) = pick else { continue };
-            if let Err(message) = engine.forward(&Command::SelectTrack { kind, id }, 0) {
+            let select = Command::SelectTrack { kind, id };
+            self.before_subtitle(engine, &select);
+            if let Err(message) = engine.forward(&select, 0) {
                 failed = Some(message);
                 continue;
             }
@@ -9460,6 +9498,7 @@ impl State {
                 }
             }
             let select = Command::SelectTrack { kind, id };
+            self.before_subtitle(engine, &select);
             match engine.forward(&select, 0) {
                 Ok(_) => {
                     if kind == TrackKind::Audio {

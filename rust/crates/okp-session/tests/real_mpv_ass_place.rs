@@ -4,11 +4,15 @@
 mod common;
 
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::engine_lock;
 use okp_mpv::{Mpv, MpvEvent};
+use okp_session::ShownSubtitle;
+use okp_session::text_direction::{Choice, TextDirection};
 use okp_test_fixtures::unique_temp_dir;
 
 const WIDTH: usize = 640;
@@ -89,17 +93,87 @@ fn place(picture: &[u8], colour: usize) -> Option<[usize; 4]> {
     found
 }
 
+/// A dark film.
+fn film(folder: &Path, rate: usize, frames: usize) -> PathBuf {
+    let media = folder.join("Film.y4m");
+    let mut film =
+        format!("YUV4MPEG2 W{WIDTH} H{HEIGHT} F{rate}:1 Ip A1:1 C420jpeg\n").into_bytes();
+    let mut frame = b"FRAME\n".to_vec();
+    frame.resize(frame.len() + WIDTH * HEIGHT, 0x20);
+    frame.resize(frame.len() + WIDTH * HEIGHT / 2, 0x80);
+    film.extend(frame.repeat(frames));
+    fs::write(&media, film).unwrap();
+    media
+}
+
+/// #1806: a change of the layout after the choice makes libmpv read the file again, and the lines
+/// that begin with the film, but for the last of them, are gone.
+#[test]
+fn an_ass_file_chosen_after_a_text_has_all_the_lines_it_begins_with() {
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-ass-choice");
+    let media = film(root.path(), 5, 100);
+    let text = root.path().join("Jellyfin-1.eng.srt");
+    fs::write(&text, "1\n00:00:00,000 --> 00:01:00,000\nA text\n").unwrap();
+    let script = root.path().join("Jellyfin-2.eng.ass");
+    fs::write(&script, SCRIPT).unwrap();
+
+    let seen = |before: bool| {
+        let options = [("vo", "null"), ("ao", "null"), ("sub-auto", "no")]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&media).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = picture(&mpv) {
+            if Instant::now() >= deadline {
+                eprintln!("skipped: this libmpv takes no picture without a window: {error}");
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let subtitles = || {
+            let mut tracks = mpv.observed_tracks();
+            tracks.retain(|track| track.kind == okp_mpv::TrackKind::Subtitle);
+            tracks
+        };
+        for (count, file) in [&text, &script].into_iter().enumerate() {
+            mpv.add_server_subtitle(file.to_str().unwrap(), "eng")
+                .unwrap();
+            while subtitles().len() <= count {
+                assert!(Instant::now() < deadline, "the file was not added");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let mut direction = TextDirection::new(Arc::new(|| {}));
+        let set = |layout| mpv.set_subtitle_layout(layout).map_err(|it| it.to_string());
+        for track in subtitles() {
+            let (id, codec) = (track.id, track.codec.clone());
+            if before {
+                direction.before(1, Some(Choice::Track { id, codec }), false, set);
+            }
+            mpv.select_subtitle(Some(id)).unwrap();
+            // As the player does with every poll, long enough to have read a file.
+            for _ in 0..60 {
+                direction.update(1, ShownSubtitle::among(&mpv.observed_tracks()), set);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let picture = picture(&mpv).unwrap();
+        Some([2, 0, 1].map(|colour| place(&picture, colour).is_some()))
+    };
+    let Some(late) = seen(false) else { return };
+    eprintln!("with the layout after the choice: red, blue and green are there: {late:?}");
+    let early = seen(true).unwrap();
+    eprintln!("with the layout before the choice: {early:?}");
+    assert_eq!(early, [true; 3]);
+}
+
 #[test]
 fn a_line_with_a_place_of_its_own_stays_there() {
     let _engine = engine_lock();
     let root = unique_temp_dir("okp-session-ass-place");
-    let media = root.path().join("Film.y4m");
-    let mut film = format!("YUV4MPEG2 W{WIDTH} H{HEIGHT} F25:1 Ip A1:1 C420jpeg\n").into_bytes();
-    let mut frame = b"FRAME\n".to_vec();
-    frame.resize(frame.len() + WIDTH * HEIGHT, 0x20);
-    frame.resize(frame.len() + WIDTH * HEIGHT / 2, 0x80);
-    film.extend(frame.repeat(50));
-    fs::write(&media, film).unwrap();
+    let media = film(root.path(), 25, 50);
     let script = root.path().join("Film.ass");
     fs::write(&script, SCRIPT).unwrap();
 

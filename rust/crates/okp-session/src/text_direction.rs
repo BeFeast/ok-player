@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use okp_mpv::SubtitleLayout;
 
@@ -15,6 +16,33 @@ use crate::tracks::ShownSubtitle;
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 type Answer = Arc<Mutex<Option<bool>>>;
+
+/// How long the engine may take to show a track that was asked for.
+const TAKES: Duration = Duration::from_secs(2);
+
+/// A track that the engine is asked to show.
+#[derive(Clone, Debug)]
+pub enum Choice {
+    Track { id: i64, codec: Option<String> },
+    File(PathBuf),
+}
+
+impl Choice {
+    fn is_styled(&self) -> bool {
+        let format = match self {
+            Self::Track { codec, .. } => codec.as_deref(),
+            Self::File(path) => path.extension().and_then(|it| it.to_str()),
+        };
+        format.is_some() && !follows_by_format(format)
+    }
+
+    fn is(&self, shown: &ShownSubtitle) -> bool {
+        match self {
+            Self::Track { id, .. } => *id == shown.id,
+            Self::File(path) => shown.file.as_ref() == Some(path),
+        }
+    }
+}
 
 /// Follows the subtitles on the screen for one engine.
 pub struct TextDirection {
@@ -27,6 +55,8 @@ pub struct TextDirection {
     /// What the shown tracks need when none of their files turns out to be for the left.
     otherwise: SubtitleLayout,
     reading: Option<Answer>,
+    /// The engine has the layout for this ASS file already, and does not show it yet.
+    coming: Option<(Choice, Instant)>,
     wake: Waker,
     read: fn(&Path) -> bool,
 }
@@ -42,8 +72,45 @@ impl TextDirection {
             wanted: SubtitleLayout::FollowText,
             otherwise: SubtitleLayout::FollowText,
             reading: None,
+            coming: None,
             wake,
             read: is_reordered_file,
+        }
+    }
+
+    /// To be called before the engine gets `choice`; None for Off. `beside`: another subtitle stays
+    /// on the screen.
+    ///
+    /// A change of the layout builds the track on the screen anew, and an ASS file that is built
+    /// anew loses lines: libmpv reads it again from its last line at the time 0, so the ones before
+    /// it with the same time are gone. So the layout for such a file is there before the file.
+    pub fn before(
+        &mut self,
+        generation: u64,
+        choice: Option<Choice>,
+        beside: bool,
+        set: impl FnOnce(SubtitleLayout) -> Result<(), String>,
+    ) {
+        if self.coming.take().is_some() || generation != self.generation {
+            self.shown.clear(); // what is shown is looked at anew
+        }
+        self.generation = generation;
+        let Some(choice) = choice.filter(Choice::is_styled) else {
+            return;
+        };
+        // A text file beside it may need its layout from the left, which does ASS no harm.
+        let is_ready = match self.layout {
+            SubtitleLayout::KeepAuthored => true,
+            SubtitleLayout::FromTheLeft => beside,
+            SubtitleLayout::FollowText => false,
+        };
+        if is_ready || set(SubtitleLayout::KeepAuthored).is_ok() {
+            if !is_ready {
+                self.layout = SubtitleLayout::KeepAuthored;
+            }
+            self.wanted = self.layout;
+            self.reading = None;
+            self.coming = Some((choice, Instant::now()));
         }
     }
 
@@ -54,6 +121,14 @@ impl TextDirection {
         shown: Vec<ShownSubtitle>,
         set: impl FnOnce(SubtitleLayout) -> Result<(), String>,
     ) {
+        if let Some((choice, since)) = &self.coming {
+            let here = shown.iter().any(|track| choice.is(track));
+            if !here && generation == self.generation && since.elapsed() < TAKES {
+                return; // the track before is still there, and needs nothing any more
+            }
+            self.coming = None;
+            self.shown.clear();
+        }
         if !shown.is_empty() && (generation, &shown) != (self.generation, &self.shown) {
             // An answer for other tracks finds nobody waiting.
             self.reading = None;
@@ -163,6 +238,55 @@ mod tests {
             Ok(())
         });
         assert_eq!(sent, [SubtitleLayout::FromTheLeft]);
+    }
+
+    #[test]
+    fn an_ass_file_finds_its_layout_there_and_nothing_changes_once_it_is_shown() {
+        use SubtitleLayout::{FollowText, KeepAuthored};
+        let (woken, wakes) = mpsc::channel();
+        let mut direction = TextDirection::new(Arc::new(move || woken.send(()).unwrap()));
+        direction.read = |_| false;
+        let sent = std::cell::RefCell::new(Vec::new());
+        let set = |layout| {
+            sent.borrow_mut().push(layout);
+            Ok(())
+        };
+        let srt = || vec![track(1, "subrip", Some("/a.srt"))];
+        let ass = || vec![track(2, "ass", Some("/b.ass"))];
+        let styled = || {
+            let (id, codec) = (2, Some("ass".to_owned()));
+            Some(Choice::Track { id, codec })
+        };
+        direction.update(1, srt(), set);
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+        direction.update(1, srt(), set);
+        assert_eq!(*sent.borrow(), []);
+
+        direction.before(1, styled(), false, set);
+        assert_eq!(*sent.borrow(), [KeepAuthored], "before the engine has it");
+        // The engine still shows the text file for a moment.
+        for shown in [srt(), srt(), ass(), ass()] {
+            direction.update(1, shown, set);
+        }
+        assert_eq!(*sent.borrow(), [KeepAuthored], "and nothing after that");
+
+        // The viewer goes back to the text before the engine has shown another ASS file.
+        direction.before(1, None, false, set);
+        direction.update(1, srt(), set);
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+        direction.update(1, srt(), set);
+        assert_eq!(*sent.borrow(), [KeepAuthored, FollowText]);
+        let file = Choice::File(PathBuf::from("/c.ass"));
+        direction.before(1, Some(file), false, set);
+        direction.before(1, Some(Choice::File(PathBuf::from("/a.srt"))), false, set);
+        direction.update(1, srt(), set);
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+        direction.update(1, srt(), set);
+        assert_eq!(
+            *sent.borrow(),
+            [KeepAuthored, FollowText, KeepAuthored, FollowText],
+            "the text file has its own layout again"
+        );
     }
 
     #[test]
