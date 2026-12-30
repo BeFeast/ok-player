@@ -82,26 +82,47 @@ fn follow_place(state: &mut PlayerState) {
     if plays_live_page(state) {
         return; // its place means nothing later
     }
-    let time = |mpv: &Mpv| mpv.observed_playback_state().time_pos;
+    let time = |mpv: &Mpv| {
+        // One report: the place and whether it is one go together.
+        let (playback, it) = mpv.observed_playback_with_diagnostics();
+        playback.time_pos.filter(|_| !it.arriving())
+    };
     let Some(position) = state.mpv.as_ref().and_then(time).filter(|at| *at > 0.0) else {
         return;
     };
     if state.queue_resume.place_of(&row).is_some() {
-        // Paused after a private session, it does not play on.
-        let paused = |mpv: &Mpv| mpv.observed_playback_state().paused;
-        if !state.private_session
-            && state.queue_resume.is_private_place(&row)
-            && state.mpv.as_ref().is_some_and(paused)
-        {
-            return;
-        }
-        state.queue_resume.plays(&row, position);
-        note_public_place(state, &row, position);
+        moves_to(state, &row, position);
     } else if has_opened(state) {
         // A later title of the queue.
         state.queue_resume.restoring(row, position);
     } else if is_video(&row) {
         state.queue_resume.opens(row, position);
+    }
+}
+
+/// `row`, whose place the queue keeps, is `position` seconds in.
+fn moves_to(state: &mut PlayerState, row: &PlaylistItem, position: f64) {
+    // Paused after a private session, it does not play on.
+    let paused = |mpv: &Mpv| mpv.observed_playback_state().paused;
+    if !state.private_session
+        && state.queue_resume.is_private_place(row)
+        && state.mpv.as_ref().is_some_and(paused)
+    {
+        return;
+    }
+    state.queue_resume.plays(row, position);
+    note_public_place(state, row, position);
+}
+
+/// The connection of the open title broke, and it was last played at `position`: Retry goes on
+/// there, also when that was after the last look of [`follow_place`].
+pub(crate) fn broke_off_at(state: &mut PlayerState, position: f64) {
+    if position > 0.0
+        && state.pending_resume.is_none()
+        && let Some(row) = current_history_source(state)
+        && state.queue_resume.place_of(&row).is_some()
+    {
+        moves_to(state, &row, position);
     }
 }
 

@@ -2369,6 +2369,7 @@ fn keep_the_place(state: &Rc<RefCell<PlayerState>>) {
         let place = state.mpv.as_ref().and_then(Mpv::last_place);
         if let Some(place) = place {
             state.history.cut_short(place);
+            crate::queue_resume::broke_off_at(&mut state, place);
         }
         (state.current_url.clone(), place, state.library.upgrade())
     };
