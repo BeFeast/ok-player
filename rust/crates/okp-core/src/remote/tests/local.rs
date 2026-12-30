@@ -1109,6 +1109,36 @@ fn collections_are_listed_only_while_nothing_is_hidden() {
     assert!(!remote.plays(OTHER_FILM));
 }
 
+/// A collection can also lie in a library itself, and gather films from the others.
+#[test]
+fn a_collection_among_home_videos_leaves_out_a_film_that_nothing_proves() {
+    let within = |mut film: Value| {
+        film["In"] = hex(70).into();
+        film
+    };
+    let mut saga = row(4, 70, "Saga", "BoxSet");
+    saga["IsFolder"] = true.into();
+    let mut libraries = with_home_videos();
+    libraries.push(root(2, "Lectures", "movies"));
+    let server = Server::start(
+        libraries,
+        vec![
+            saga,
+            within(row(1, FILM, "Low Tide", "Movie")),
+            // In a folder of its library, which the server does not lead back to it.
+            within(row(90, OTHER_FILM, "Lecture", "Movie")),
+        ],
+    );
+    let remote = Remote::new(&server, &[], false);
+    assert_eq!(remote.opens(4, 4).unwrap(), ["Saga"]);
+    assert_eq!(remote.opens(4, 70).unwrap(), ["Low Tide", "Lecture"]);
+
+    remote.shows(&[2], false);
+    assert_eq!(remote.opens(4, 4).unwrap(), ["Saga"]);
+    assert_eq!(remote.opens(4, 70).unwrap(), ["Low Tide"]);
+    assert!(!remote.plays(OTHER_FILM) && remote.plays(FILM));
+}
+
 #[test]
 fn a_library_of_home_videos_that_the_server_refuses_is_closed_and_the_films_are_not() {
     let mut summer = row(4, 50, "Summer", "Folder");
