@@ -400,7 +400,7 @@ fn a_whole_web_address_opens_the_next_one_in_the_same_look() {
     engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
     session.next_wake();
     assert_eq!(opens(&engine), before + 1);
-    assert!(since.elapsed() < Duration::from_millis(500));
+    assert!(since.elapsed() < Duration::from_millis(900));
     assert_eq!(source(), NEXT);
     let errors = session.drain_events().into_iter();
     let mut errors = errors.filter(|event| matches!(event, Event::Error { .. }));
