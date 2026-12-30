@@ -41,9 +41,21 @@ const TEXT_DIRECTION_OPTIONS: [&str; 2] = ["sub-ass-force-style", "sub-ass-style
 const FOLLOW_TEXT_DIRECTION: &str = "Encoding=-1";
 /// Later libmpv follows the text by itself, and this lays the lines out from the left again.
 const FROM_THE_LEFT_OPTION: &str = "sub-vsfilter-bidi-compat";
-/// The layout from the left, as a style. libmpv builds a track anew only when a style changes, and
-/// a track that has been on the screen keeps its direction until then.
-const FROM_THE_LEFT: &str = "Encoding=1";
+/// A style for a name that no file has, so it changes nothing. libmpv builds a track anew only when
+/// the list of styles changes, and one that has been on the screen keeps its direction until then.
+/// A style without a name would also replace the direction that an ASS file has set for itself.
+const BUILD_ANEW: &str = "ok-player-from-the-left.Encoding=1";
+
+/// Which way the lines of the subtitles on the screen are laid out. Both subtitles share it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitleLayout {
+    /// Each line takes the direction of its own text.
+    FollowText,
+    /// The same, with an ASS file on the screen, which must keep what its styles say.
+    KeepAuthored,
+    /// Text files that were typed for a layout from the left. ASS files keep theirs here too.
+    FromTheLeft,
+}
 const DEFERRED_TERMINATE_TIMEOUT: Duration = Duration::from_millis(250);
 const WAYLAND_EMBED_DISPLAY_OPTION: &str = "wayland-embed-display";
 const WAYLAND_EMBED_PARENT_OPTION: &str = "wayland-embed-parent";
@@ -2866,20 +2878,21 @@ impl Mpv {
         cfg!(any(target_os = "macos", target_os = "linux")) && !self.viewer_chose_direction
     }
 
-    /// Take the direction of each subtitle line from its text, or lay all of them out from the
-    /// left. Without the offer above nothing changes.
-    pub fn follow_subtitle_text_direction(&self, follow: bool) -> Result<(), MpvError> {
+    /// Without the offer above nothing changes.
+    pub fn set_subtitle_layout(&self, layout: SubtitleLayout) -> Result<(), MpvError> {
         if !self.offers_subtitle_text_direction() {
             return Ok(());
         }
-        let from_the_left = if follow { "no" } else { "yes" };
+        let is_from_the_left = layout == SubtitleLayout::FromTheLeft;
+        let from_the_left = if is_from_the_left { "yes" } else { "no" };
         let follows_by_itself = self
             .set_string_property(&format!("options/{FROM_THE_LEFT_OPTION}"), from_the_left)
             .is_ok();
-        let style = match (follows_by_itself, follow) {
-            (true, true) | (false, false) => "",
-            (true, false) => FROM_THE_LEFT,
-            (false, true) => FOLLOW_TEXT_DIRECTION,
+        let style = match (follows_by_itself, layout) {
+            (true, SubtitleLayout::FromTheLeft) => BUILD_ANEW,
+            // An older libmpv has only the style, and it reaches ASS files too.
+            (false, SubtitleLayout::FollowText) => FOLLOW_TEXT_DIRECTION,
+            _ => "",
         };
         self.command(&["set", TEXT_DIRECTION_OPTIONS[0], style])
     }
@@ -5783,9 +5796,10 @@ mod tests {
         };
         let mpv = test_mpv();
         assert_eq!(style(&mpv), "Encoding=-1");
-        mpv.follow_subtitle_text_direction(false).unwrap();
+        mpv.set_subtitle_layout(SubtitleLayout::KeepAuthored)
+            .unwrap();
         assert_eq!(style(&mpv), "");
-        mpv.follow_subtitle_text_direction(true).unwrap();
+        mpv.set_subtitle_layout(SubtitleLayout::FollowText).unwrap();
         assert_eq!(style(&mpv), "Encoding=-1");
     }
 
@@ -5802,11 +5816,20 @@ mod tests {
         let mpv = test_mpv();
         let by_itself = read(&mpv, "options/sub-vsfilter-bidi-compat").is_some();
         assert!(mpv.offers_subtitle_text_direction());
-        for (follow, compat, style) in [
-            (false, "yes", if by_itself { "Encoding=1" } else { "" }),
-            (true, "no", if by_itself { "" } else { "Encoding=-1" }),
+        for (layout, compat, style) in [
+            (
+                SubtitleLayout::FromTheLeft,
+                "yes",
+                if by_itself { BUILD_ANEW } else { "" },
+            ),
+            (SubtitleLayout::KeepAuthored, "no", ""),
+            (
+                SubtitleLayout::FollowText,
+                "no",
+                if by_itself { "" } else { "Encoding=-1" },
+            ),
         ] {
-            mpv.follow_subtitle_text_direction(follow).unwrap();
+            mpv.set_subtitle_layout(layout).unwrap();
             if by_itself {
                 assert_eq!(
                     read(&mpv, "options/sub-vsfilter-bidi-compat").as_deref(),
@@ -5820,6 +5843,126 @@ mod tests {
         if by_itself {
             let mpv = Mpv::new_with_options("no", &own).unwrap();
             assert!(!mpv.offers_subtitle_text_direction(), "the viewer decides");
+        }
+    }
+
+    /// What the viewer sees, as the bytes of a picture: libmpv draws the same one for the same text.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ass_file_is_drawn_as_its_own_styles_say_in_every_layout() {
+        if !enter_real_mpv_case(
+            "authored-direction",
+            "player::tests::an_ass_file_is_drawn_as_its_own_styles_say_in_every_layout",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-authored-direction");
+        let media = root.path().join("Film.ppm");
+        write_picture(&media, 640, 360);
+        let line = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}.";
+        let ass = |name: &str, encoding: i32, align: u8| {
+            let path = root.path().join(name);
+            let script = format!(
+                "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n[V4+ Styles]\n\
+                 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, \
+                 BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, \
+                 BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+                 Style: Default,sans-serif,60,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,\
+                 100,100,0,0,1,2,0,{align},10,10,10,{encoding}\n\n[Events]\n\
+                 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                 Dialogue: 0,0:00:00.00,0:01:00.00,Default,,0,0,0,,{line}\n"
+            );
+            fs::write(&path, script).unwrap();
+            path
+        };
+        let by_text = ass("by-text.ass", -1, 8);
+        let from_left = ass("from-left.ass", 1, 8);
+        let srt = root.path().join("typed.srt");
+        fs::write(&srt, format!("1\n00:00:00,000 --> 00:01:00,000\n{line}\n")).unwrap();
+
+        // A new engine for each picture: what it draws after going through `layouts`.
+        let draw =
+            |files: [Option<&Path>; 2], options: &[(&str, &str)], layouts: &[SubtitleLayout]| {
+                let options: Vec<_> = [("vo", "null"), ("ao", "null"), ("pause", "yes")]
+                    .iter()
+                    .chain([("image-display-duration", "inf"), ("sub-auto", "no")].iter())
+                    .chain(options)
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect();
+                let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+                mpv.start_event_pump_without_audio_devices();
+                mpv.load_file(&media).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !mpv
+                    .take_lifecycle_events()
+                    .iter()
+                    .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+                {
+                    assert!(Instant::now() < deadline, "film failed to open");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                for (number, file) in (1..).zip(files.into_iter().flatten()) {
+                    let path = file.to_str().unwrap();
+                    mpv.command(&["sub-add", path, "auto"]).unwrap();
+                    let slot = if number == 1 { "sid" } else { "secondary-sid" };
+                    mpv.command(&["set", slot, &number.to_string()]).unwrap();
+                }
+                let picture = root.path().join("shown.png");
+                let shot = || {
+                    mpv.command(&["screenshot-to-file", picture.to_str().unwrap(), "subtitles"])
+                        .unwrap();
+                    fs::read(&picture).unwrap()
+                };
+                let mut shown = shot();
+                for layout in layouts {
+                    mpv.set_subtitle_layout(*layout).unwrap();
+                    shown = shot();
+                }
+                shown
+            };
+        use SubtitleLayout::{FollowText, FromTheLeft, KeepAuthored};
+        let alone = |file, layouts: &[_]| draw([Some(file), None], &[], layouts);
+
+        let authored = alone(&by_text, &[]);
+        assert!(
+            authored != draw([None, None], &[], &[]),
+            "nothing was drawn"
+        );
+        assert!(
+            authored != alone(&from_left, &[]),
+            "the picture does not tell the direction"
+        );
+        assert!(authored == alone(&by_text, &[KeepAuthored]));
+
+        let probe = Mpv::new_with_options("no", &[]).unwrap();
+        let compat = "sub-vsfilter-bidi-compat";
+        if !matches!(
+            probe.reader().get_string(&format!("options/{compat}")),
+            Ok(Some(_))
+        ) {
+            eprintln!("{SKIPPED}layouts beside an ASS file: this libmpv has one style for all");
+            return;
+        }
+        for layouts in [
+            &[FollowText][..],
+            &[FromTheLeft],
+            &[FromTheLeft, KeepAuthored],
+        ] {
+            assert!(authored == alone(&by_text, layouts), "{layouts:?}");
+        }
+        // A text file does change, on the screen and back.
+        let left = draw([Some(&srt), None], &[(compat, "yes")], &[]);
+        let follows = draw([Some(&srt), None], &[(compat, "no")], &[]);
+        assert!(left != follows);
+        assert!(left == alone(&srt, &[FromTheLeft]));
+        assert!(left == alone(&srt, &[FollowText, FromTheLeft]));
+        assert!(follows == alone(&srt, &[FromTheLeft, FollowText]));
+        // Together: the ASS file keeps its direction beside a text file laid out from the left.
+        for pair in [[&srt, &by_text], [&by_text, &srt]] {
+            let pair = pair.map(|path| Some(path.as_path()));
+            let both = draw(pair, &[(compat, "yes")], &[]);
+            assert!(both == draw(pair, &[], &[KeepAuthored, FromTheLeft]));
+            assert!(both != draw(pair, &[], &[KeepAuthored]));
         }
     }
 

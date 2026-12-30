@@ -409,8 +409,8 @@ pub(crate) fn follow_text_direction(state: &mut PlayerState) {
             // The next poll takes the answer.
             okp_session::text_direction::TextDirection::new(std::sync::Arc::new(|| {}))
         })
-        .update(generation, shown, |follow| {
-            mpv.follow_subtitle_text_direction(follow)
+        .update(generation, shown, |layout| {
+            mpv.set_subtitle_layout(layout)
                 .map_err(|error| error.to_string())
         });
 }
