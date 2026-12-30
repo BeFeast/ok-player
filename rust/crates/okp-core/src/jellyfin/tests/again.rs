@@ -136,6 +136,7 @@ fn track(kind: TrackKind, id: i64, selected: bool, file: Option<&str>) -> Engine
         default: false,
         forced: false,
         hearing_impaired: false,
+        visual_impaired: false,
         title: None,
         lang: None,
         codec: None,

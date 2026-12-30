@@ -143,6 +143,7 @@ fn mpv_sub(
         default: id == 1,
         forced: false,
         hearing_impaired: false,
+        visual_impaired: false,
         title: None,
         lang: Some(lang.to_owned()),
         codec: Some(codec.to_owned()),

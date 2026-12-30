@@ -245,7 +245,7 @@ impl Playing {
             served.collect()
         });
         let fits = |track: &&Listed| {
-            name_of(Some(&track.language)).is_some_and(|it| languages.contains(&it))
+            Language::name_of_tag(Some(&track.language)).is_some_and(|it| languages.contains(&it))
                 && !self.failed.contains(&track.index)
                 && (self.loads || self.file_of(track.index).is_some())
                 && self.suits(track.rank, like)
@@ -261,7 +261,7 @@ impl Playing {
         let fitting = self.tracks.iter().filter(|track| {
             track.file.is_none()
                 && self.suits(track.rank, like)
-                && name_of(track.language.as_deref()).as_deref() == Some(language)
+                && Language::name_of_tag(track.language.as_deref()).as_deref() == Some(language)
         });
         fitting.min_by_key(|track| order(track.rank, like))
     }
@@ -340,16 +340,6 @@ impl Playing {
     }
 }
 
-/// One name for `en-US`, `en` and `eng`; None when no language is named.
-fn name_of(tag: Option<&str>) -> Option<String> {
-    let tag = tag?.trim().to_ascii_lowercase();
-    let code = tag.split(['-', '_']).find(|part| !part.is_empty())?;
-    if ["und", "zxx", "mis", "mul", "qaa"].contains(&code) {
-        return None;
-    }
-    Some(Language::name_of_code(code).unwrap_or(code).to_owned())
-}
-
 /// What the next episode takes over from this one. Never the delay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Habit {
@@ -363,7 +353,7 @@ enum Habit {
 
 impl Habit {
     fn language(tag: Option<&str>, embedded: bool, rank: u8) -> Option<Self> {
-        name_of(tag).map(|name| Self::Language {
+        Language::name_of_tag(tag).map(|name| Self::Language {
             name,
             embedded,
             rank,
@@ -642,7 +632,9 @@ impl SubtitleMemory {
         let own = playback.own.clone().map(|pick| (pick, playback.own_rank));
         let known = own.or_else(saved);
         let preferred = now.preferred.as_deref().unwrap_or_default().split(',');
-        let languages = preferred.filter_map(|it| name_of(Some(it))).collect();
+        let languages = preferred
+            .filter_map(|it| Language::name_of_tag(Some(it)))
+            .collect();
         playback.wish = Wish {
             languages,
             ..Wish::default()
@@ -835,14 +827,14 @@ impl Wish {
     /// What was remembered is not there any more: its language, and then those of Settings.
     fn lost(&mut self, language: Option<&str>, embedded: bool) {
         self.pick = None;
-        self.inherited = name_of(language).map(|name| (name, embedded));
+        self.inherited = Language::name_of_tag(language).map(|name| (name, embedded));
     }
 
     fn by_language(&mut self, now: &Playing, actions: &mut Vec<Action>) {
         // None when nothing is on, and Some(None) when its language is not known.
         let own = now
             .track(now.selected)
-            .map(|track| name_of(track.language.as_deref()));
+            .map(|track| Language::name_of_tag(track.language.as_deref()));
         if let Some((name, first)) = self.inherited.clone() {
             let like = self.like;
             let served = now.best(std::slice::from_ref(&name), like);

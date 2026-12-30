@@ -217,9 +217,17 @@ impl RemoteCatalogue {
         match source {
             "jellyfin" => {
                 let (shows, films) = in_turn(TURN, || {
-                    let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
-                    let films = self.films(host, query)?;
-                    Ok::<_, ApiError>((shows, films))
+                    // The client is free between the two questions and after them. When something
+                    // was hidden or refused meanwhile, both answers may still name it.
+                    for _ in 0..2 {
+                        let shows =
+                            self.jellyfin(host, |client| client.remote_search_shows(query))?;
+                        let films = self.films(host, query)?;
+                        if shows.may_be_shown() {
+                            return Ok((shows, films));
+                        }
+                    }
+                    Err(unavailable("The libraries have changed. Search again."))
                 })?;
                 let mut missing = shows.missing;
                 let films = films.unwrap_or_else(|why| {
@@ -364,7 +372,10 @@ impl RemoteCatalogue {
         let result = in_turn(TURN, || {
             let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
             let result = match client.lock() {
-                Ok(mut client) => work(&mut client),
+                Ok(mut client) => {
+                    client.lists_own_places(host.is_this_device());
+                    work(&mut client)
+                }
                 Err(_) => return Err(unavailable("Jellyfin is unavailable.")),
             };
             // The lock is not fair. Give a waiting window the time to take it.

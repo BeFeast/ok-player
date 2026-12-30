@@ -154,6 +154,9 @@ enum Action {
     Visibility {
         show_adult: bool,
         private_libraries: Vec<String>,
+        /// Show these libraries only. The reply then has `choices`, every library to choose from
+        /// and whether it is `shown`. One that nobody was asked about is not.
+        allowed_libraries: Option<Vec<String>>,
         #[serde(default)]
         private_session: bool,
         viewing: Option<viewing::Config>,
@@ -167,7 +170,10 @@ enum Action {
         ids: Vec<Uuid>,
     },
     /// `tv`: what this TV plays. An Apple TV names only `hdr`, whether its screen shows
-    /// HDR. `safe`: copying this video has failed.
+    /// HDR, and an iPhone also says that it is one. `safe`: copying this video has failed.
+    /// A shell that named a directory in `viewing` gets a `place` in the reply, to be given
+    /// as the `stream` of `observe`. With `resume` its video opens where that place was kept,
+    /// and `start` in the reply says where.
     TvPlay {
         id: String,
         #[serde(default)]
@@ -177,6 +183,10 @@ enum Action {
         #[serde(default)]
         safe: bool,
         tv: Option<tv_format::Tv>,
+        #[serde(default)]
+        iphone: bool,
+        #[serde(default)]
+        resume: bool,
     },
     /// How long the server took for each part of the open TV stream.
     TvTimes,
@@ -455,6 +465,9 @@ pub struct Jellyfin {
     session: Session,
     handoff: Option<direct::Handoff>,
     tv_stream: Option<TvStream>,
+    /// What the place of the last one is kept under, on a device that keeps places. A new content
+    /// policy or a refused folder ends the stream, but the player has its last word after that.
+    tv_place: Option<String>,
     music: direct::Music,
     catalogue: Catalogue,
     scope: Scope,
@@ -697,6 +710,7 @@ impl Jellyfin {
                     Action::Visibility {
                         show_adult,
                         private_libraries,
+                        allowed_libraries,
                         private_session,
                         viewing,
                         libraries,
@@ -729,6 +743,7 @@ impl Jellyfin {
                             server,
                             show_adult,
                             private_libraries,
+                            allowed_libraries,
                             libraries,
                         ) {
                             Err(Failure::AccountClosed) => {
@@ -747,6 +762,9 @@ impl Jellyfin {
                         }
                         if libraries {
                             reply["libraries"] = self.libraries.load(&policy);
+                        }
+                        if let Some(choices) = policy.choices() {
+                            reply["choices"] = choices.into();
                         }
                         self.catalogue = Catalogue::within(policy.folders());
                         self.remote.catalogue = Catalogue::within(policy.folders());
@@ -798,17 +816,71 @@ impl Jellyfin {
                         hdr,
                         safe,
                         tv,
+                        iphone,
+                        resume,
                     } => {
                         self.catalogue.title(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
                         self.tv_stream = None;
-                        let (stream, copied) = server.tv_stream(item, start, hdr, tv, safe)?;
-                        let reply = json!({"stream":stream.url(),"copied":copied});
+                        self.viewing.forget_streams(self.tv_place.take());
+                        let info = server.playback_info(item)?;
+                        // A TV names no directory for places, and a private session has none.
+                        let keeps = self.viewing.settled();
+                        let edition = keeps.then(|| self.viewing.kept_edition(item)).flatten();
+                        let (source, multiple, edition) = server::tv_source(&info, edition)?;
+                        let mut start = start;
+                        let mut place = None;
+                        if keeps {
+                            // The loopback address is another one each time and ends with it.
+                            let key = format!("okptv://{}", Uuid::new_v4().simple());
+                            // No server is told of this place, whatever the viewer has agreed to
+                            // for Direct Play.
+                            let mut kept = json!({"stream":key, "canReport":false});
+                            let original = viewing::Original {
+                                item,
+                                row: self.catalogue.row(&id)?,
+                                source,
+                                multiple,
+                                length: 0,
+                            };
+                            let own = viewing::Own { edition };
+                            self.viewing
+                                .open_for(Some(own), server, original, &mut kept)?;
+                            if resume {
+                                start = kept["resumeAt"].as_f64().unwrap_or(0.0);
+                            }
+                            place = Some(key);
+                        }
+                        let tv = tv.unwrap_or_else(|| match iphone {
+                            true => tv_format::Tv::iphone(hdr),
+                            false => tv_format::Tv::apple(hdr),
+                        });
+                        let opened = server.tv_stream(item, source, start, &tv, safe);
+                        if opened.is_err() {
+                            self.viewing.forget_streams(place.take());
+                        }
+                        let (stream, copied) = opened?;
+                        let mut reply = json!({"stream":stream.url(),"copied":copied});
+                        if let Some(place) = &place {
+                            reply["place"] = place.as_str().into();
+                            reply["start"] = start.into();
+                        }
+                        if iphone {
+                            // It plays the first sound and no subtitles, and says so.
+                            let count = |kind| {
+                                let streams = source["MediaStreams"].as_array();
+                                let of_kind = streams.into_iter().flatten();
+                                of_kind.filter(|stream| stream["Type"] == kind).count()
+                            };
+                            reply["subtitles"] = count("Subtitle").into();
+                            reply["sounds"] = count("Audio").into();
+                        }
                         self.tv_stream = Some(TvStream {
                             proxy: stream,
                             source: self.catalogue.source(&id),
                             id,
                         });
+                        self.tv_place = place;
                         return Ok(reply);
                     }
                     Action::TvTimes => {
@@ -818,6 +890,7 @@ impl Jellyfin {
                     }
                     Action::TvStop => {
                         self.tv_stream = None;
+                        self.viewing.forget_streams(self.tv_place.take());
                         return Ok(json!({}));
                     }
                     Action::PlayMusic { root, parent, id } => {
@@ -1487,6 +1560,7 @@ impl Jellyfin {
         self.scout = None;
         self.handoff = None;
         self.tv_stream = None;
+        self.tv_place = None;
         self.music = direct::Music::default();
         self.catalogue = Catalogue::default();
         self.libraries = libraries::Libraries::default();
@@ -1528,6 +1602,7 @@ impl Jellyfin {
         self.music.close(&self.libraries.gone(&closed));
         self.queue.revoke_folders(&closed, &titles, &self.catalogue);
         self.remote.refused = true;
+        self.remote.withdraw_answers();
         closed
     }
 

@@ -66,6 +66,16 @@ impl Language {
                 .any(|alias| alias.eq_ignore_ascii_case(code))
     }
 
+    /// One name for `en-US`, `en` and `eng`; None when no language is named.
+    pub(crate) fn name_of_tag(tag: Option<&str>) -> Option<String> {
+        let tag = tag?.trim().to_ascii_lowercase();
+        let code = tag.split(['-', '_']).find(|part| !part.is_empty())?;
+        if ["und", "zxx", "mis", "mul", "qaa"].contains(&code) {
+            return None;
+        }
+        Some(Self::name_of_code(code).unwrap_or(code).to_owned())
+    }
+
     /// One name for `en`, `eng` and the older three-letter codes.
     pub(crate) fn name_of_code(code: &str) -> Option<&'static str> {
         let code = if code.eq_ignore_ascii_case("iw") {

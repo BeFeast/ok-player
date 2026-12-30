@@ -693,6 +693,7 @@ impl RawReader {
                     .unwrap_or(false),
                 forced: marks.forced,
                 hearing_impaired: marks.hearing_impaired,
+                visual_impaired: flag("visual-impaired")?,
                 title,
                 lang,
                 codec: self.get_string(&format!("{prefix}/codec"))?,
@@ -5880,12 +5881,29 @@ mod tests {
         let srt = root.path().join("typed.srt");
         fs::write(&srt, format!("1\n00:00:00,000 --> 00:01:00,000\n{line}\n")).unwrap();
 
-        // A new engine for each picture: what it draws after going through `layouts`.
+        // A new engine for each picture: what it draws after going through `layouts`. The files come
+        // with the film, because libmpv 0.37 draws none that is added to a picture standing still.
         let draw =
             |files: [Option<&Path>; 2], options: &[(&str, &str)], layouts: &[SubtitleLayout]| {
+                let paths: Vec<_> = files
+                    .into_iter()
+                    .flatten()
+                    .map(|path| path.to_str().unwrap())
+                    .collect();
+                let shown = files.iter().flatten().count();
+                let slot = |number: usize| {
+                    if shown < number {
+                        "no".to_owned()
+                    } else {
+                        number.to_string()
+                    }
+                };
+                let (paths, first, second) = (paths.join(":"), slot(1), slot(2));
                 let options: Vec<_> = [("vo", "null"), ("ao", "null"), ("pause", "yes")]
                     .iter()
                     .chain([("image-display-duration", "inf"), ("sub-auto", "no")].iter())
+                    .chain([("sub-files", paths.as_str()), ("sid", &first)].iter())
+                    .chain([("secondary-sid", second.as_str())].iter())
                     .chain(options)
                     .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                     .collect();
@@ -5901,37 +5919,45 @@ mod tests {
                     assert!(Instant::now() < deadline, "film failed to open");
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                for (number, file) in (1..).zip(files.into_iter().flatten()) {
-                    let path = file.to_str().unwrap();
-                    mpv.command(&["sub-add", path, "auto"]).unwrap();
-                    let slot = if number == 1 { "sid" } else { "secondary-sid" };
-                    mpv.command(&["set", slot, &number.to_string()]).unwrap();
-                }
-                // With only one file libmpv 0.41 shows nothing in a pause once it has built that track
-                // anew twice, until the film plays or a track is chosen.
-                mpv.command(&["sub-add", from_left.to_str().unwrap(), "auto"])
-                    .unwrap();
                 let picture = root.path().join("shown.png");
+                // There is no picture at first, and a change takes a moment: one that stays counts.
                 let shot = || {
-                    mpv.command(&["screenshot-to-file", picture.to_str().unwrap(), "subtitles"])
-                        .unwrap();
-                    fs::read(&picture).unwrap()
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let (mut last, mut same) = (Vec::new(), 0);
+                    while same < 3 {
+                        assert!(Instant::now() < deadline, "no picture stays");
+                        std::thread::sleep(Duration::from_millis(50));
+                        let path = picture.to_str().unwrap();
+                        if mpv
+                            .command(&["screenshot-to-file", path, "subtitles"])
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let now = fs::read(&picture).unwrap();
+                        same = if now == last { same + 1 } else { 0 };
+                        last = now;
+                    }
+                    last
                 };
                 let mut shown = shot();
                 for layout in layouts {
                     mpv.set_subtitle_layout(*layout).unwrap();
+                    // In a pause libmpv can show nothing after a second change, until it seeks,
+                    // plays or gets a track chosen.
+                    mpv.command(&["seek", "0", "absolute+exact"]).unwrap();
                     shown = shot();
                 }
                 shown
             };
         use SubtitleLayout::{FollowText, FromTheLeft, KeepAuthored};
-        let alone = |file, layouts: &[_]| draw([Some(file), None], &[], layouts);
-
+        let empty = draw([None, None], &[], &[]);
+        let alone = |file, layouts: &[_]| {
+            let shown = draw([Some(file), None], &[], layouts);
+            assert!(shown != empty, "nothing is drawn after {layouts:?}");
+            shown
+        };
         let authored = alone(&by_text, &[]);
-        assert!(
-            authored != draw([None, None], &[], &[]),
-            "nothing was drawn"
-        );
         assert!(
             authored != alone(&from_left, &[]),
             "the picture does not tell the direction"
