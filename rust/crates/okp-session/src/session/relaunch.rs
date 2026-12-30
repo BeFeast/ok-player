@@ -364,7 +364,7 @@ impl State {
                             row.clone_from(front);
                         }
                         self.relaunch.public_queue = Some(queue);
-                    } else if self.relaunch.page.is_none() {
+                    } else {
                         self.films_wait_aside();
                     }
                     self.relaunch.cancel_but_page();
@@ -796,13 +796,16 @@ impl State {
         }
         self.playlist.show_waiting();
         self.waits_in_front();
+        // They may come from before a private session, and an open that was refused.
+        self.relaunch.asks_again |= self.playlist.awaits_account();
     }
 
     /// A private session begins, and something is open. What plays may stay or close: the films of Play
-    /// Next behind it wait for the end of that session, and then for Play.
+    /// Next behind it wait for the end of that session, and then for Play. Some may wait already, from
+    /// an earlier private session that what plays has outlasted.
     fn films_wait_aside(&mut self) {
         // The saved queue that waits for its account has them, and it stays on the disk.
-        if self.playlist.is_guest() || self.relaunch.waiting.is_some() {
+        if self.relaunch.waiting.is_some() {
             return;
         }
         let open = self.machine.machine().snapshot().source.clone();
@@ -811,8 +814,16 @@ impl State {
         };
         let place = self.place_of(&front);
         let first = films.list().current().cloned();
-        self.relaunch.page = first.map(|row| (row, place));
-        self.relaunch.public_queue = Some(films);
+        let queue = if let Some(mut queue) = self.relaunch.public_queue.take() {
+            queue.add_first(films.films());
+            queue
+        } else {
+            films
+        };
+        if queue.list().current() == first.as_ref() {
+            self.relaunch.page = first.map(|row| (row, place));
+        }
+        self.relaunch.public_queue = Some(queue);
     }
 
     /// The file that played, or that waited in front, is in the Trash. `next`: the film of Play Next whose
@@ -847,12 +858,42 @@ impl State {
 
     /// The private session is over, and so are the films that it left waiting.
     fn private_films_end(&mut self) {
+        let open = self.machine.machine().snapshot().source.clone();
         if self.playlist.is_guest()
             && self.relaunch.page.is_some()
             && self.relaunch.public_queue.is_none()
         {
             self.relaunch.page = None;
-            self.playlist.forget_waiting();
+            if open.is_none() && !self.playlist.is_opening() {
+                self.playlist.forget_waiting();
+                return;
+            }
+        }
+        // What was opened there stays a guest until something is opened in public. The rows of a saved
+        // queue that waits for its account are from before.
+        if self.relaunch.waiting.is_none() {
+            self.playlist.private_films_leave(open.as_ref());
+        }
+    }
+
+    /// The viewer has added a film again that was put aside for a private session. It waits once, and
+    /// when it has played, no copy of it is left.
+    pub(super) fn added_again(&mut self) {
+        if self.history.is_private() {
+            return;
+        }
+        let Some(queue) = &mut self.relaunch.public_queue else {
+            return;
+        };
+        if !queue.forget_films(&self.playlist.films_named()) {
+            self.relaunch.public_queue = None;
+            self.relaunch.page = None;
+            self.relaunch.clear(&SLOTS);
+            return;
+        }
+        let front = queue.list().current().cloned();
+        if front.as_ref() != self.relaunch.page.as_ref().map(|(row, _)| row) {
+            self.relaunch.page = front.map(|row| (row.clone(), self.place_of(&row)));
         }
     }
 
