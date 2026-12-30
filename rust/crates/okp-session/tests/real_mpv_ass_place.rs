@@ -150,7 +150,8 @@ fn a_line_with_a_place_of_its_own_stays_there() {
     // The setting of the viewer, and the lift over the controls, come this way.
     for position in [80.0, 55.0, 100.0] {
         mpv.set_subtitle_position_async(position).unwrap();
-        let wanted = HEIGHT as f64 * (100.0 - position) / 100.0;
+        // The engine counts from the lower margin of the script, 20 rows above the edge.
+        let wanted = (HEIGHT - 20) as f64 * (100.0 - position) / 100.0;
         let moved = until("the spoken line has moved", &|[_, _, now]| {
             (green[0] as f64 - now[0] as f64 - wanted).abs() < 6.0
         });
