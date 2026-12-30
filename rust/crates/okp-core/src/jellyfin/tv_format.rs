@@ -112,6 +112,15 @@ impl Format {
     }
 }
 
+/// The encoded film with a track of pictures drawn into it. A copy cannot have that.
+pub(super) fn draw(source: &Value, tv: &Tv, track: u32) -> Format {
+    let mut format = choose(source, tv, true);
+    format.query.push_str(&format!(
+        "&SubtitleStreamIndex={track}&SubtitleMethod=Encode"
+    ));
+    format
+}
+
 /// `safe`: a copy has failed before.
 pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
     let video = first(source, "Video", |_| true);

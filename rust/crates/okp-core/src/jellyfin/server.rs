@@ -652,7 +652,8 @@ impl Server {
 
     /// Request a finite HLS presentation, and tell whether the picture should
     /// come as it is. The server has the last word and encodes if it must.
-    /// `source` is one that [`tv_source`] found.
+    /// `source` is one that [`tv_source`] found. `drawn`: the track of pictures that the server
+    /// is to draw into the film.
     pub(super) fn tv_stream(
         self: &Arc<Self>,
         item: Uuid,
@@ -660,12 +661,17 @@ impl Server {
         start: f64,
         tv: &super::tv_format::Tv,
         safe: bool,
+        drawn: Option<u32>,
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
         let id = super::direct::file_source_id(source).ok_or(Failure::NoDirectPlay)?;
-        let format = super::tv_format::choose(source, tv, safe);
+        let drawn = super::tv_subtitles::drawable(source, drawn);
+        let format = match drawn {
+            Some(track) => super::tv_format::draw(source, tv, track),
+            None => super::tv_format::choose(source, tv, safe),
+        };
         // Media3 has a menu of its own to build first, so only AVPlayer is offered them.
         let subtitles = if tv.is_avplayer() {
-            Subtitles::of(source, id, format.clock())
+            Subtitles::of(source, id, format.clock(), drawn.is_some())
         } else {
             Subtitles::default()
         };

@@ -732,6 +732,7 @@ extension TVSession {
         var play: [String: Any] = [
             "action": "tvplay", "id": video.id, "start": place, "hdr": showsHDR(), "safe": safe,
         ]
+        if case .picture(let index) = subtitles(of: request) { play["picture"] = index }
         if device.own != nil {
             play["iphone"] = true
             play["resume"] = request.resumes && !resumed

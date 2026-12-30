@@ -44,6 +44,15 @@ final class CaptionTests: XCTestCase {
                            + "This iPhone plays only the first audio track yet.")
     }
 
+    func testPicturesAreOfferedOnlyWhereTheFilmHasNoText() throws {
+        let reply = #"{"captions":{"tracks":0,"pictures":2,"pictureTracks":[{"index":5,"name":"English"}],"loading":false,"failed":false,"late":0}}"#
+        var captions = try XCTUnwrap(JSONDecoder().decode(TVReply.self, from: Data(reply.utf8)).captions)
+        XCTAssertEqual(captions.drawable, [TVPictureTrack(index: 5, name: "English")])
+        captions.tracks = 1
+        XCTAssertEqual(captions.drawable, [])
+        XCTAssertEqual(TVCaptions(pictures: 1).drawable, [])
+    }
+
     func testTwoTracksOfALanguageNeedAMenuOfTheirOwn() {
         func isOwn(_ languages: String?..., forced: String...) -> Bool {
             TVCaptionMenu.isOwn(languages.map { ($0, false) } + forced.map { ($0, true) })

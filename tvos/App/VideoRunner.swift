@@ -338,11 +338,31 @@ final class VideoRunner {
         #if os(tvOS)
         guard let absence = captions.absence else { return }
         guard controller.transportBarCustomMenuItems.isEmpty else { return }
-        let line = UIAction(title: absence, attributes: .disabled) { _ in }
         let image = UIImage(systemName: "captions.bubble")
+        guard captions.drawable.isEmpty else {
+            let chosen = session.subtitles(of: request)
+            let isDrawn = captions.drawable.contains { chosen == .picture($0.index) }
+            var rows = [drawing("Off", .off, isOn: !isDrawn)]
+            rows += captions.drawable.map { drawing($0.name, .picture($0.index), isOn: chosen == .picture($0.index)) }
+            controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, options: .singleSelection, children: rows)]
+            return
+        }
+        let line = UIAction(title: absence, attributes: .disabled) { _ in }
         controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, children: [line])]
         #endif
     }
+
+    #if os(tvOS)
+    /// The server draws the subtitles into the film, so another choice is another stream. It opens
+    /// at the same place.
+    private func drawing(_ title: String, _ choice: TVSubtitleChoice, isOn: Bool) -> UIAction {
+        UIAction(title: title, state: isOn ? .on : .off) { [weak self] _ in
+            guard let self, !isOn, controller.player != nil else { return }
+            session.keepSubtitles(choice, of: request)
+            reopen()
+        }
+    }
+    #endif
 
     /// A player screen remembers how much of it the transport bar covered. A film that opens again
     /// paused has no bar, and its subtitles would stay above the place of the last one. A phone
@@ -356,7 +376,8 @@ final class VideoRunner {
         #endif
     }
 
-    /// The core's server is gone, because the app was suspended. The core starts another one.
+    /// The core's server is gone, because the app was suspended, or the film is to come with other
+    /// subtitles in its picture. The core starts another one.
     private func reopen() {
         session.lostStream(request)
         releasePlayer()

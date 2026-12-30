@@ -875,7 +875,12 @@ mod tests {
                 id,
                 &format!("/Videos/{id}/master.m3u8"),
                 22.0,
-                Subtitles::of(&source, "edition", super::super::tv_subtitles::Clock::Film),
+                Subtitles::of(
+                    &source,
+                    "edition",
+                    super::super::tv_subtitles::Clock::Film,
+                    false,
+                ),
                 move |_, _| Ok(Response::new(ureq::Body::builder().data(list))),
                 || {},
             )
@@ -950,7 +955,12 @@ mod tests {
             id,
             &format!("/Videos/{id}/master.m3u8"),
             0.0,
-            Subtitles::of(&source, "edition", super::super::tv_subtitles::Clock::Film),
+            Subtitles::of(
+                &source,
+                "edition",
+                super::super::tv_subtitles::Clock::Film,
+                false,
+            ),
             move |path, _| {
                 seen.lock().unwrap().push(path.to_owned());
                 if path.contains("/Subtitles/5/") {

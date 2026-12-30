@@ -1101,6 +1101,66 @@ fn tv_plays_granted_camera_video_with_hls_and_stops_only_that_session() {
 }
 
 #[test]
+fn the_server_draws_a_track_of_pictures_into_the_film_when_it_is_chosen() {
+    let item = format!("{:032x}", 2);
+    let film = json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+        "RunTimeTicks":1_250_000_000_u64,
+        "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Profile":"High","Level":40,
+            "Width":1920,"Height":1080,"VideoRangeType":"SDR"},
+            {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"eng"},
+            {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng"}]}]})
+    .to_string();
+    // The number of a text track, or of none, changes nothing.
+    for (picture, drawn) in [
+        (None, false),
+        (Some(2), false),
+        (Some(9), false),
+        (Some(3), true),
+    ] {
+        let (origin, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Clips", "homevideos")]),
+            page(vec![child(1, 2, "Clip", "Video")]),
+            body(&film),
+            body("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?x=1\n"),
+            (204, vec![]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &origin);
+        configure(&mut client, false);
+        children(&mut client, 1, 1, 0);
+        let play = json!({"action":"tvplay","id":item,"picture":picture});
+        let reply = request(&mut client, play);
+        assert_eq!(reply["copied"], !drawn, "{picture:?}: {reply}");
+        let master = ureq::Agent::config_builder()
+            .proxy(None)
+            .build()
+            .new_agent()
+            .get(reply["stream"].as_str().unwrap())
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        // The text of another track does not stand over the drawn one.
+        assert_eq!(master.contains("TYPE=SUBTITLES"), !drawn, "{master}");
+        let captions = &request(&mut client, json!({"action":"tvtimes"}))["captions"];
+        assert_eq!(
+            captions["pictureTracks"],
+            json!([{"index":3,"name":"English"}])
+        );
+        request(&mut client, json!({"action":"tvstop"}));
+        let asked = &calls.join().unwrap()[4].line;
+        assert_eq!(
+            asked.contains("&SubtitleStreamIndex=3&SubtitleMethod=Encode"),
+            drawn,
+            "{asked}"
+        );
+        assert_eq!(asked.contains("Subtitle"), drawn, "{asked}");
+    }
+}
+
+#[test]
 fn a_tv_gets_a_copy_of_what_it_names_and_an_apple_tv_names_nothing() {
     let item = format!("{:032x}", 2);
     let film = json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
