@@ -2,7 +2,7 @@
 //! YouTube manager's read-only client. Ids are opaque to the phone.
 use super::http::ApiError;
 use super::{PlayMedia, RemoteHost, YoutubeAccount};
-use crate::jellyfin::remote::{RemoteFailure, RemotePage};
+use crate::jellyfin::remote::{RemoteFailure, RemoteLibraries, RemotePage};
 use crate::jellyfin::{Jellyfin, in_turn, turn_is_over};
 use crate::youtube_access::WebCookie;
 use crate::youtube_browse::{
@@ -19,6 +19,9 @@ use uuid::Uuid;
 const MAX_KNOWN: usize = 4096;
 const MAX_QUERY: usize = 200;
 const MAX_CURSORS: usize = 256;
+
+/// Pages of photos that are read for one page of a phone.
+const MAX_PAGES_WITHOUT_ITEMS: usize = 40;
 
 pub(super) enum Node {
     Top,
@@ -138,7 +141,7 @@ impl RemoteCatalogue {
             // Signed out or not, every source keeps its folder.
             Node::Top => Ok(self.top(
                 &self
-                    .jellyfin(host, Jellyfin::remote_movie_libraries)
+                    .jellyfin(host, Jellyfin::remote_libraries)
                     .unwrap_or_default(),
                 host.features().youtube,
             )),
@@ -167,8 +170,10 @@ impl RemoteCatalogue {
     }
 
     /// The main film library keeps one id whatever the server calls it. Others
-    /// stand beside it, never mixed into it.
-    fn top(&self, films: &[Value], youtube: bool) -> Value {
+    /// stand beside it, never mixed into it. A library that is neither for films
+    /// nor for shows is a folder with its own name.
+    fn top(&self, libraries: &RemoteLibraries, youtube: bool) -> Value {
+        let films = &libraries.films;
         let folder = |id: &str, source: &str, role: &str, title: &str| json!({"id":id,"type":"folder","source":source,"role":role,"title":title});
         let mut items = vec![folder(
             "jellyfin.continue",
@@ -192,6 +197,11 @@ impl RemoteCatalogue {
             ))
         }));
         items.push(folder("jellyfin.shows", "jellyfin", "shows", "TV shows"));
+        items.extend(libraries.others.iter().filter_map(|library| {
+            let root = Uuid::try_parse(library["id"].as_str()?).ok()?;
+            let title = library["title"].as_str()?;
+            Some(folder(&folder_id(root, root), "jellyfin", "library", title))
+        }));
         if youtube {
             items.push(folder(
                 "youtube.subscriptions",
@@ -435,20 +445,29 @@ impl RemoteCatalogue {
         cursor: Option<&str>,
     ) -> Result<Value, ApiError> {
         let offset = offset(cursor)?;
-        let page = self.jellyfin(host, |client| client.remote_children(root, parent, offset))?;
+        // Photos count towards a page and are not offered. A phone takes a page without any item for
+        // the end of the list, so the next one is read for it.
+        let page = in_turn(TURN, || {
+            let mut page =
+                self.jellyfin(host, |client| client.remote_children(root, parent, offset))?;
+            for _ in 0..MAX_PAGES_WITHOUT_ITEMS {
+                let Some(next) = page.next else { break };
+                if turn_is_over() || page.rows.iter().any(is_offered) {
+                    break;
+                }
+                page = self.jellyfin(host, |client| client.remote_children(root, parent, next))?;
+            }
+            Ok::<_, ApiError>(page)
+        })?;
         let mut episodes = false;
         let items = page
             .rows
             .iter()
+            .filter(|entry| is_offered(entry))
             .filter_map(|entry| {
                 if entry["folder"] == true {
                     let child = Uuid::try_parse(entry["id"].as_str()?).ok()?;
-                    // Music has its own rules in the player and is not offered.
-                    return matches!(
-                        entry["kind"].as_str(),
-                        Some("Series" | "Season" | "Folder" | "BoxSet")
-                    )
-                    .then(|| folder(entry, root, child));
+                    return Some(folder(entry, root, child));
                 }
                 episodes |= entry["video"]["kind"] == "Episode";
                 video(&entry["video"], false)
@@ -587,6 +606,19 @@ fn offset(cursor: Option<&str>) -> Result<u32, ApiError> {
 
 pub(super) fn library_artwork(item: Uuid) -> String {
     format!("/v1/artwork?id=jellyfin.{}", item.simple())
+}
+
+/// What a phone gets of a folder: videos, and folders that can hold some. Jellyfin calls a directory
+/// with a photo in it a photo album, also when videos lie beside it. Music has its own rules in the
+/// player and is not offered.
+fn is_offered(entry: &Value) -> bool {
+    if entry["folder"] == true {
+        return matches!(
+            entry["kind"].as_str(),
+            Some("Series" | "Season" | "Folder" | "BoxSet" | "PhotoAlbum")
+        );
+    }
+    entry["video"].is_object()
 }
 
 fn folder(entry: &Value, root: Uuid, id: Uuid) -> Value {

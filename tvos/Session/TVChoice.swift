@@ -64,7 +64,7 @@ extension TVSession {
                     wanted: () -> Bool, failed: (String) -> Void) async {
         guard user != nil else { failed("Sign in to Jellyfin on the \(device.name)."); return }
         let before = opens
-        let asked = ContinuousClock.now
+        let asked = clock()
         let reply = await send(["action": "row", "id": id])
         guard wanted(), before == opens, user != nil else { failed(replaced); return }
         guard reply.error == nil, let row = reply.items?.first else {

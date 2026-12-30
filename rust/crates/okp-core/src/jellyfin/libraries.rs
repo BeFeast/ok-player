@@ -208,6 +208,23 @@ fn gathered_folder(row: &Value) -> bool {
     }
 }
 
+/// Whether a phone can play what is in a library of this collection type. One without a type is
+/// mixed. A type that is not known here is left out, and so are the views `folders` and `playlists`,
+/// which gather from all the others.
+pub(super) fn holds_videos(collection: Option<&str>) -> bool {
+    const WITH: [&str; 8] = [
+        "movies",
+        "tvshows",
+        "homevideos",
+        "musicvideos",
+        "trailers",
+        "boxsets",
+        "mixed",
+        "unknown",
+    ];
+    collection.is_none_or(|kind| WITH.iter().any(|it| kind.eq_ignore_ascii_case(it)))
+}
+
 fn ordered_folder(row: &Value) -> bool {
     matches!(
         row["Type"].as_str(),
@@ -804,6 +821,12 @@ impl Libraries {
             .roots()
             .iter()
             .any(|row| id(row) == Some(root) && row["CollectionType"] == "movies");
+        // A collection gathers titles from everywhere. While adult content is off, one of them can lie
+        // in a folder that browsing hides, and its row does not say so.
+        let gathers = reader == Reader::Phone && scope.virtual_parent && !visibility.restricted();
+        if gathers {
+            visibility.prepare_found(server, rows)?;
+        }
         let mut entries = Vec::new();
         let mut catalogue_rows = Vec::new();
         let mut page_identities = HashMap::new();
@@ -816,6 +839,7 @@ impl Libraries {
             if child == parent
                 || child == root
                 || !visibility.permits_child(row)
+                || (gathers && !visibility.permits_found(row))
                 || !in_scope(row)
                 || (needs_proof(row)
                     && !visibility
