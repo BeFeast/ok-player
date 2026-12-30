@@ -3461,3 +3461,50 @@ fn what_was_chosen_for_a_waiting_page_outlives_an_open_that_was_refused() {
     history.open_dispatched(other.clone(), false, Explicit);
     assert_eq!(history.open_dispatched(other, true, Explicit), None);
 }
+
+/// #1809: what the viewer chose for a film that waited for Play is stored nowhere, and comes with its
+/// open. So it is told before the load, also when the open of another film was refused in between.
+#[test]
+fn what_was_chosen_while_a_film_waited_is_told_before_its_load() {
+    use okp_core::history::HistoryOpenIntent::Explicit;
+    let root = unique_temp_dir("okp-history-will-give");
+    let mut history = SessionHistory::open(root.path());
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    let other = PlaylistItem::Local("/media/other.mkv".into());
+    let tracks = [1, 2].map(|id| okp_mpv::Track {
+        id,
+        kind: okp_mpv::TrackKind::Subtitle,
+        selected: false,
+        external: false,
+        external_filename: None,
+        default: id == 1,
+        forced: false,
+        hearing_impaired: false,
+        visual_impaired: false,
+        title: None,
+        lang: None,
+        codec: None,
+        audio_channels: None,
+    });
+    let given = |history: &SessionHistory, of: &PlaylistItem| {
+        history.will_give(of, HandPickedTracks::default())(&tracks)
+    };
+    let both = [Some(Some(1)), Some(Some(2))];
+    history.open_dispatched(film.clone(), true, Explicit);
+    history.defer_restored_open();
+    let chosen = PickedTracks {
+        audio: None,
+        subtitle: Some(Some(1)),
+        secondary_subtitle: Some(Some(2)),
+    };
+    history.record_choice(chosen.into(), Instant::now());
+    assert_eq!(given(&history, &film), both, "it waited");
+    assert_eq!(given(&history, &other), [None, None], "another film");
+    history.open_dispatched(other.clone(), false, Explicit);
+    assert_eq!(given(&history, &film), both, "another one was refused");
+    assert_eq!(given(&history, &other), [None, None]);
+    // And that is what the open itself finds.
+    let found = history.open_dispatched(film, true, Explicit).unwrap();
+    let found = (found.subtitle_track_id, found.secondary_subtitle_track_id);
+    assert_eq!(found, (Some(1), Some(2)));
+}

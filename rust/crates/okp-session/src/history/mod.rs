@@ -578,7 +578,7 @@ impl SessionHistory {
     pub(crate) fn will_give(
         &self,
         source: &PlaylistItem,
-        mut hand_picked: HandPickedTracks,
+        hand_picked: HandPickedTracks,
     ) -> okp_mpv::AskGiven {
         let waited = self.current.as_ref();
         let waited = waited
@@ -603,7 +603,7 @@ impl SessionHistory {
             let own = self.store.playback_preferences_for_source(source);
             own.unwrap_or_default()
         });
-        Box::new(move |tracks| {
+        std::sync::Arc::new(move |tracks| {
             let tracks: Vec<_> = tracks.iter().map(crate::tracks::core_track).collect();
             let of_file = |choices: &Preferences| {
                 FileChoices::for_loaded_file(choices, |kind, id| {
@@ -611,15 +611,16 @@ impl SessionHistory {
                     tracks.any(|track| track.kind == kind && track.id == id)
                 })
             };
-            let own = own.map(|own| {
-                let own = of_file(&own);
+            let own = own.as_ref().map(|own| {
+                let own = of_file(own);
                 PickedTracks {
                     audio: own.audio,
                     subtitle: own.subtitle,
                     secondary_subtitle: own.secondary_subtitle,
                 }
             });
-            let picked = hand_picked.loaded(&tracks, own).fitting(&tracks);
+            let picked = hand_picked.clone().loaded(&tracks, own);
+            let picked = picked.fitting(&tracks);
             let choices = of_file(&choices);
             [
                 picked.subtitle.or(choices.subtitle),

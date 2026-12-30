@@ -7,7 +7,7 @@ mod sidecar_subtitles;
 mod subtitle_charset;
 mod subtitle_layout;
 
-pub use subtitle_layout::{AskGiven, GivenSubtitles, StayingSubtitle};
+pub use subtitle_layout::{AskGiven, GivenSubtitles, SubtitlePlace};
 
 pub use player::{
     AbLoopState, AlbumPlayer, AlbumState, AudioDevice, AudioMetadata, AudioOutput, Chapter,

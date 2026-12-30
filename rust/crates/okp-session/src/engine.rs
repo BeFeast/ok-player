@@ -377,7 +377,8 @@ pub(crate) trait Engine: Send + Sync {
     fn set_subtitle_layout_beside(
         &self,
         layout: SubtitleLayout,
-        _staying: okp_mpv::StayingSubtitle,
+        _staying: okp_mpv::SubtitlePlace,
+        _choosing: Option<i64>,
     ) -> Result<(), String> {
         self.set_subtitle_layout(layout)
     }
@@ -2211,10 +2212,11 @@ impl Engine for MpvEngine {
     fn set_subtitle_layout_beside(
         &self,
         layout: SubtitleLayout,
-        staying: okp_mpv::StayingSubtitle,
+        staying: okp_mpv::SubtitlePlace,
+        choosing: Option<i64>,
     ) -> Result<(), String> {
         self.mpv
-            .set_subtitle_layout_beside(layout, staying)
+            .set_subtitle_layout_beside(layout, staying, choosing)
             .map_err(|error| error.to_string())
     }
 

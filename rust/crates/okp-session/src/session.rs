@@ -109,7 +109,7 @@ use crate::url_resolve::{SessionUrlResolver, StreamRecovery, UrlOpenUpdate};
 use crate::video::{self, DecoderPolicy, VideoSignal};
 use crate::window;
 use okp_core::youtube_stream::{GuestStart, premature_vod_end};
-use okp_mpv::StayingSubtitle;
+use okp_mpv::SubtitlePlace;
 
 /// Called from the session's event thread when a new batch of events is ready.
 /// It should only schedule a drain on the shell's own thread.
@@ -8202,14 +8202,14 @@ impl State {
         let second = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
-        self.before_choice(engine, choice, second.map(StayingSubtitle::Second));
+        self.before_choice(engine, choice, second, SubtitlePlace::Second);
     }
 
     /// The same for the second subtitle, which shares the layout with the first.
     fn before_second_subtitle(&mut self, engine: &dyn Engine, id: Option<i64>) {
         let choice = id.map(|id| self.subtitle_choice(id));
         let first = subtitles::primary_track_id(&self.tracks, self.queue.published());
-        self.before_choice(engine, choice, first.map(StayingSubtitle::First));
+        self.before_choice(engine, choice, first, SubtitlePlace::First);
     }
 
     /// Both at once, for a film that gets back what was chosen: one change of the layout is enough.
@@ -8241,14 +8241,15 @@ impl State {
         Choice::Track { id, codec }
     }
 
-    /// `other` is the subtitle in the other place, first or second. It keeps its lines when the layout
-    /// changes for the new one. That is between the engine and this place only: neither History nor
+    /// `other` is the subtitle in the `staying` place as it was last seen. The one that the engine has
+    /// there now keeps its lines when the layout changes for the new one. That is between the engine and this place only: neither History nor
     /// what goes along the queue hears of it, for the viewer has not touched that subtitle.
     fn before_choice(
         &mut self,
         engine: &dyn Engine,
         choice: Option<Choice>,
-        other: Option<StayingSubtitle>,
+        other: Option<i64>,
+        staying: SubtitlePlace,
     ) {
         if !engine.offers_subtitle_text_direction() {
             return;
@@ -8257,24 +8258,15 @@ impl State {
             Some(Choice::Track { id, .. }) => Some(*id),
             _ => None,
         };
-        // One track is not both.
-        let staying = other.filter(|other| {
-            let (StayingSubtitle::First(id) | StayingSubtitle::Second(id)) = other;
-            Some(*id) != taken
-        });
+        let beside = other.is_some() && other != taken; // one track is not both
         let mut failed = None;
         self.text_direction.engine_has(engine.subtitle_layout());
-        self.text_direction.before(
-            self.source_generation,
-            choice,
-            staying.is_some(),
-            |layout| match staying {
-                Some(staying) => engine
-                    .set_subtitle_layout_beside(layout, staying)
-                    .inspect_err(|message| failed = Some(message.clone())),
-                None => engine.set_subtitle_layout(layout),
-            },
-        );
+        self.text_direction
+            .before(self.source_generation, choice, beside, |layout| {
+                engine
+                    .set_subtitle_layout_beside(layout, staying, taken)
+                    .inspect_err(|message| failed = Some(message.clone()))
+            });
         // It may be off now, and the viewer did not ask for that.
         if let Some(message) = failed {
             self.queue.push(Event::Error {
@@ -8440,15 +8432,15 @@ impl State {
         } else {
             Opens::NewQueue
         };
-        // The address of a page is resolved first, and that load comes from somewhere else. What the
-        // open itself names is not told either: the layout changes for it later, as it always did.
+        // What the open itself names is not told: the layout changes for it later, as it always did.
+        // So it does for the address of a page that is resolved first: that load comes later, from
+        // somewhere else, and the word is taken back below.
         if let Command::Open {
             source,
             subtitle_track: None,
             ..
         } = &*command
             && engine.offers_subtitle_text_direction()
-            && (source.kind != SourceKind::Url || !url_resolver::needs_yt_dlp(&source.location))
         {
             let mut hand_picked = self.hand_picked.clone();
             hand_picked.opening(opens, is_private);
@@ -10959,7 +10951,10 @@ mod tests {
         /// What the engine has, also when a film that loaded has set it.
         layout_now: Mutex<Option<okp_mpv::SubtitleLayout>>,
         /// The subtitles that stayed on the screen while the layout changed.
-        stayed: Mutex<Vec<StayingSubtitle>>,
+        stayed: Mutex<Vec<(SubtitlePlace, i64)>>,
+        /// The first subtitle that this engine was asked for since it opened the film. What it reports
+        /// is only what a test publishes, and that can be older.
+        asked_first: Mutex<Option<Option<i64>>>,
         refuse_layout: AtomicBool,
         /// What the engine takes for the next film before anybody looks again.
         guess_at_open: Mutex<Option<okp_mpv::SubtitleLayout>>,
@@ -11099,6 +11094,14 @@ mod tests {
             }
             if matches!(command, Command::Open { .. }) {
                 *lock(&self.0.expected) = lock(&self.0.expects).take();
+                *lock(&self.0.asked_first) = None;
+            }
+            if let Command::SelectTrack {
+                kind: TrackKind::Subtitle,
+                id,
+            } = command
+            {
+                *lock(&self.0.asked_first) = Some(*id);
             }
             if matches!(command, Command::Open { .. })
                 && let Some(guess) = lock(&self.0.guess_at_open).take()
@@ -11288,9 +11291,27 @@ mod tests {
         fn set_subtitle_layout_beside(
             &self,
             layout: okp_mpv::SubtitleLayout,
-            staying: StayingSubtitle,
+            staying: SubtitlePlace,
+            choosing: Option<i64>,
         ) -> Result<(), String> {
-            lock(&self.0.stayed).push(staying);
+            let on = {
+                let seen = lock(&self.0.observation);
+                let second = seen.secondary_subtitle_id;
+                let first = || {
+                    let mut shown = seen
+                        .tracks
+                        .iter()
+                        .filter(|it| it.kind == okp_mpv::TrackKind::Subtitle && it.selected);
+                    shown.find(|it| Some(it.id) != second).map(|it| it.id)
+                };
+                match staying {
+                    SubtitlePlace::First => lock(&self.0.asked_first).unwrap_or_else(first),
+                    SubtitlePlace::Second => second,
+                }
+            };
+            if let Some(id) = on.filter(|id| Some(*id) != choosing) {
+                lock(&self.0.stayed).push((staying, id));
+            }
             self.set_subtitle_layout(layout)
         }
 

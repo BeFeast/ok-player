@@ -553,7 +553,7 @@ fn both_subtitles_that_a_film_gets_back_have_all_their_lines() {
                 [text, styled]
             }
         };
-        mpv.expect_subtitles(Some(Box::new(move |tracks| {
+        mpv.expect_subtitles(Some(Arc::new(move |tracks| {
             wanted(numbers(tracks)).map(|id| Some(Some(id)))
         })));
         mpv.load_file(&path).unwrap();
@@ -627,7 +627,7 @@ fn both_subtitles_that_a_film_gets_back_have_all_their_lines() {
 /// the Mac app the text lost them when the layout changed for the ASS.
 #[test]
 fn a_subtitle_keeps_its_lines_when_the_viewer_adds_another() {
-    use okp_mpv::{StayingSubtitle, SubtitleLayout::FollowText};
+    use okp_mpv::{SubtitleLayout::FollowText, SubtitlePlace};
     let _engine = engine_lock();
     let root = unique_temp_dir("okp-session-layout-added");
     let path = root.path().join("Film.mkv");
@@ -673,8 +673,7 @@ fn a_subtitle_keeps_its_lines_when_the_viewer_adds_another() {
         let codec = Some("ass".to_owned());
         let choice = Choice::Track { id: styled, codec };
         direction.before(1, Some(choice), true, |layout| {
-            let staying = StayingSubtitle::First(text);
-            let set = mpv.set_subtitle_layout_beside(layout, staying);
+            let set = mpv.set_subtitle_layout_beside(layout, SubtitlePlace::First, Some(styled));
             set.map_err(|it| it.to_string())
         });
         mpv.select_secondary_subtitle(Some(styled)).unwrap();
