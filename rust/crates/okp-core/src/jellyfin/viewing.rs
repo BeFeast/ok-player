@@ -425,7 +425,11 @@ impl Viewing {
             ],
         )?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-        visibility.prepare_rows(server, rows.iter().take(PAGE))?;
+        if visibility.folders().needs_proof() {
+            visibility.prove_short(server, &rows[..rows.len().min(PAGE)])?;
+        } else {
+            visibility.prepare_rows(server, rows.iter().take(PAGE))?;
+        }
         let begun: HashSet<_> = begun.iter().map(|mark| mark.item).collect();
         Ok(rows
             .iter()

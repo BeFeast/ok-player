@@ -415,6 +415,20 @@ impl Visibility {
         Self::probe(&pending, |item| self.check(server, item))
     }
 
+    /// When the server cannot list its folders, a short shelf can still prove each place.
+    pub(super) fn prove_short(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {
+        match self.prepare_found(server, rows) {
+            Ok(()) | Err(Failure::Unavailable | Failure::RateLimited) => {}
+            Err(error) => return Err(error),
+        }
+        for row in rows.iter().filter(|row| self.permits_found(row)) {
+            if let Ok(item) = id(row) {
+                self.folders.prove(item);
+            }
+        }
+        Ok(())
+    }
+
     /// A search looks into every folder, also into one that browsing hides, and its rows do not say
     /// so. Learn what is above them, once for each folder. Ask [`Self::permits_found`] then.
     pub(super) fn prepare_found(&self, server: &Server, rows: &[Value]) -> Result<(), Failure> {

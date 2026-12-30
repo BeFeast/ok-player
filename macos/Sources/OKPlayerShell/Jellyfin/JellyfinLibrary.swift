@@ -114,6 +114,7 @@ struct JellyfinReply: Decodable {
     var home: JellyfinHome?
     /// How far the list of hidden folders is: `loading`, `ready`, or `later` with the seconds until then.
     var folders: String?
+    var missing: String?
     var again: Double?
     /// The number of the set of hidden folders. With another one, all that is shown is asked for again.
     var hiddenSet: Int?
@@ -1976,8 +1977,12 @@ final class JellyfinLibrary {
             guard let self, epoch == account else { return }
             askingFolders = false
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
-            guard reply.error == nil else { return }
+            guard reply.error == nil else { folderStatus = "later"; return }
             folderStatus = reply.hiddenSet == 0 && reply.folders != "ready" ? reply.folders : nil
+            if folderStatus == "later" {
+                if let home = reply.home { applyHome(home) }
+                if !searchTerm.isEmpty { searchAgain() }
+            }
             if let set = reply.hiddenSet { applyHidden(set, reply) }
             let wait = reply.folders == "loading" ? 0.25 : reply.folders == "later" ? reply.again : nil
             guard let wait else { return }
@@ -1995,7 +2000,9 @@ final class JellyfinLibrary {
             if let home = reply.home { applyHome(home) }
             refreshViewingHistory()
             cachedFilter = nil // the movies as they were
-            if searchTerm.isEmpty { project() } else { searchAgain() }
+            if onMovieShelf && !indexed && !fetchingMovies {
+                loadMovies()
+            } else if searchTerm.isEmpty { project() } else { searchAgain() }
             findAgain()
         }
         guard reply.refill == true, filledSet != set else { return }
@@ -2043,6 +2050,11 @@ final class JellyfinLibrary {
             guard let self, epoch == account else { return }
             fetchingMovies = false
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            if reply.missing != nil {
+                folderStatus = "later"
+                if onMovieShelf { loading = false }
+                return
+            }
             guard reply.error == nil, let rows = reply.items, let received = reply.page,
                   received.offset == offset,
                   received.next.map({ $0 > offset && received.last > offset }) ?? true else {

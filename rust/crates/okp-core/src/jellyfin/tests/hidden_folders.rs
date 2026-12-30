@@ -669,7 +669,7 @@ fn a_failed_first_list_keeps_shelves_private_until_retry() {
             (1..=31).contains(&reply["again"].as_u64().unwrap()),
             "{reply}"
         );
-        assert!(on_home(&shelves(&mut client)).is_empty());
+        assert_eq!(on_home(&shelves(&mut client)), [OPEN_FILM]);
         assert!(!plays(&mut client, HIDDEN_FILM) && !has_cover(&mut client, HIDDEN_FILM));
         let asked = fake.asked(FOLDERS);
         settled(&mut client);
@@ -1099,4 +1099,53 @@ fn lookup_checks_one_title_while_the_list_is_pending_and_after_it_arrives() {
         );
         assert!(hidden["stream"].is_null());
     }
+}
+
+#[test]
+fn failed_folder_read_still_allows_proven_short_shelves_and_search() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    fake.lists(List::Fails);
+    assert_eq!(settled(&mut client)["folders"], "later");
+    let all = shelf(&mut client, "movies");
+    assert!(all["missing"].is_string(), "{all}");
+    assert!(matches!(client.remote_movies(None, 0),
+        Err(remote::RemoteFailure::Unavailable(why)) if Some(why) == all["missing"].as_str()));
+    for action in ["resume", "recent"] {
+        let rows = shelf(&mut client, action);
+        assert!(ids(&rows["items"]).contains(&OPEN_FILM), "{rows}");
+        assert!(!ids(&rows["items"]).contains(&HIDDEN_FILM));
+    }
+    let search = request(
+        &mut client,
+        json!({"action":"search","query":"Film","browse":true}),
+    );
+    assert!(ids(&search["items"]).contains(&OPEN_FILM), "{search}");
+    assert!(!ids(&search["items"]).contains(&HIDDEN_FILM));
+    assert!(has_cover(&mut client, OPEN_FILM) && plays(&mut client, OPEN_FILM));
+    assert!(!has_cover(&mut client, HIDDEN_FILM) && !plays(&mut client, HIDDEN_FILM));
+    let rows = client.remote_continue().unwrap().rows;
+    assert!(rows.iter().any(|row| row["id"] == hex(OPEN_FILM)));
+    assert!(!rows.iter().any(|row| row["id"] == hex(HIDDEN_FILM)));
+    fake.lists(List::Answers);
+    let checked = client.remote_movies(None, 0).unwrap();
+    assert_eq!(ids(&Value::Array(checked.rows)), THE_REST);
+    assert_eq!(fake.asked(FOLDERS), 2);
+}
+
+#[test]
+fn a_late_folder_failure_proves_cached_home_without_another_shelf_request() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    fake.lists(List::Waits);
+    folders(&mut client);
+    assert!(on_home(&shelves(&mut client)).is_empty());
+    let recent = fake.asked("sortBy=DateCreated");
+    fake.lists(List::Fails);
+    let reply = settled(&mut client);
+    assert_eq!(reply["folders"], "later");
+    assert_eq!(on_home(&reply["home"]), [OPEN_FILM]);
+    assert_eq!(fake.asked("sortBy=DateCreated"), recent);
+    assert!(plays(&mut client, OPEN_FILM));
+    assert!(!plays(&mut client, HIDDEN_FILM));
 }

@@ -43,6 +43,8 @@ pub(super) struct HiddenFolders {
 #[derive(Default)]
 struct State {
     hidden: Arc<HashSet<Uuid>>,
+    /// Short shelves and searches can prove individual titles when the first list failed.
+    proven: HashSet<Uuid>,
     asks: bool,
     failures: usize,
     /// Not before this is the server asked again.
@@ -96,6 +98,7 @@ impl State {
             self.hidden = Arc::new(hidden);
             self.set += 1;
         }
+        self.proven.clear();
         (self.asks, self.failures) = (false, 0);
         self.due = Some(Instant::now() + FRESH);
     }
@@ -142,6 +145,49 @@ impl HiddenFolders {
 
     pub(super) fn waiting(&self) -> bool {
         self.state().waiting()
+    }
+
+    pub(super) fn needs_proof(&self) -> bool {
+        let state = self.state();
+        state.set == 0 && state.failures > 0
+    }
+
+    pub(super) fn prove(&self, item: Uuid) {
+        let mut state = self.state();
+        if state.set == 0 && state.failures > 0 && state.proven.len() < MAX_TITLES {
+            state.proven.insert(item);
+        }
+    }
+
+    /// Where this title was when the shelf was read, before the folder request failed.
+    pub(super) fn location(&self, id: &str) -> Option<Value> {
+        let item = Uuid::parse_str(id).ok()?;
+        let parent = self
+            .above
+            .read()
+            .ok()?
+            .get(&item)
+            .and_then(|above| above[0]);
+        Some(serde_json::json!({"Id":item,"ParentId":parent}))
+    }
+
+    /// The phone retries by requesting the same page. Finish the check in that
+    /// request's bounded turn so a successful retry can return the page itself.
+    pub(super) fn retry_in_turn(self: &Arc<Self>, server: &Server) -> Result<(), Failure> {
+        {
+            let mut state = self.state();
+            if state.asks || state.failures == 0 || state.set != 0 {
+                return Ok(());
+            }
+            state.asks = true;
+        }
+        let asking = Asking(Some(Arc::clone(self)));
+        match read(server, self) {
+            Ok(hidden) => asking.learned(hidden),
+            Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     pub(super) fn retry(&self) {
@@ -204,7 +250,7 @@ impl HiddenFolders {
     pub(super) fn hides_row(&self, row: &Value) -> bool {
         let state = self.state();
         if state.waiting() {
-            return true;
+            return !uuid(row, "Id").is_some_and(|id| state.proven.contains(&id));
         }
         let hidden = Arc::clone(&state.hidden);
         drop(state);
@@ -218,7 +264,7 @@ impl HiddenFolders {
     pub(super) fn hides(&self, id: &str) -> bool {
         let state = self.state();
         if state.waiting() {
-            return true;
+            return !Uuid::parse_str(id).is_ok_and(|item| state.proven.contains(&item));
         }
         let hidden = Arc::clone(&state.hidden);
         drop(state);

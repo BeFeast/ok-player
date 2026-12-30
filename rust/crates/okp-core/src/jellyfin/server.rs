@@ -90,6 +90,7 @@ pub(super) enum Failure {
     /// the content policy hides it. Which one is not said.
     NotListed,
     Hidden,
+    FoldersUnavailable,
 }
 
 impl Failure {
@@ -135,6 +136,9 @@ impl Failure {
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
             Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
             Self::NotKept => super::NOT_KEPT,
+            Self::FoldersUnavailable => {
+                "Jellyfin could not list the folders. Try again to load all movies."
+            }
             Self::Hidden => "This title is hidden by your Jellyfin folder settings.",
             Self::NotListed => "This title is not in your Jellyfin library now.",
             Self::HistoryStore => "Could not save this profile’s Jellyfin history or preference.",

@@ -484,6 +484,15 @@ impl Catalogue {
         row["id"].as_str().is_some_and(|id| self.folders.hides(id))
     }
 
+    /// A first folder check may fail after these two shelves have arrived.
+    pub(super) fn home_locations(&self) -> Vec<Value> {
+        [Shelf::Resume, Shelf::Recent]
+            .into_iter()
+            .flat_map(|shelf| self.rows(shelf).iter().take(super::PAGE_SIZE))
+            .filter_map(|row| self.folders.location(row["id"].as_str()?))
+            .collect()
+    }
+
     /// Recently Added is read, and lists enough that this set does not hide.
     pub(super) fn fills_recent(&mut self, set: u64) {
         self.recent_for = set;

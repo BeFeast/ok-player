@@ -614,7 +614,7 @@ impl Shelves {
     }
 
     /// Home's rail: what to continue, then films to pick from. Only the first have a place.
-    fn home(&self, private: bool) -> Vec<HomeMovieItem> {
+    fn home(&self, private: bool, include_movies: bool) -> Vec<HomeMovieItem> {
         let continuing: &[Value] = if private { &[] } else { &self.continuing };
         let mut rail: Vec<HomeMovieItem> = continuing
             .iter()
@@ -625,6 +625,7 @@ impl Shelves {
         let films = self
             .movies
             .iter()
+            .filter(|_| include_movies)
             .chain(self.recent.iter().filter(|row| row["kind"] == "Movie"));
         for film in films.filter_map(|row| home_item(row, false)) {
             if others == HOME_MOVIE_LIMIT {
@@ -723,7 +724,7 @@ impl Found {
 const SEARCH_PAUSE: Duration = Duration::from_millis(300);
 const LOADING_FOLDERS: &str = "Loading Jellyfin folders…";
 const RETRY_FOLDERS: &str =
-    "Could not check Jellyfin folders. Titles are hidden until the check succeeds.";
+    "Jellyfin could not list the folders. Only individually checked titles are shown.";
 const SEARCHING: &str = "Searching…";
 const NO_MATCH: &str = "Nothing here matches the filter.";
 
@@ -793,7 +794,9 @@ impl Model {
                 folder.id.clone(),
                 json!({"action":"find","root":folder.root,"parent":folder.id}),
             ),
-            None if self.overview.is_empty() => return None,
+            None if self.overview.is_empty() && self.folder_status != Some(RETRY_FOLDERS) => {
+                return None;
+            }
             None => (String::new(), overview_request("search")),
         };
         request["query"] = query.into();
@@ -2896,11 +2899,7 @@ impl LibrarySurface {
         let (overview, home, artwork, bare) = {
             let mut model = self.model.borrow_mut();
             let overview = model.shelves.overview(private);
-            let home = if model.folder_status.is_some() {
-                Vec::new()
-            } else {
-                model.shelves.home(private)
-            };
+            let home = model.shelves.home(private, model.folder_status.is_none());
             let artwork: Vec<String> = home
                 .iter()
                 .filter_map(|movie| movie.cover.clone())
@@ -3451,7 +3450,10 @@ impl LibrarySurface {
         };
         // The answer of the server replaces "Searching…"; other news of the page stay.
         let replaceable = matches!(self.status.text().as_str(), SEARCHING | NO_MATCH);
-        if entries.is_empty() && (replaceable || !self.status.is_visible()) {
+        if retry {
+            self.status.set_text(RETRY_FOLDERS);
+            self.status.set_visible(true);
+        } else if entries.is_empty() && (replaceable || !self.status.is_visible()) {
             self.status.set_text(if let Some(text) = folder_status {
                 text
             } else if let Some(text) = &about_filter {
@@ -5861,7 +5863,7 @@ mod tests {
             assert_eq!(found.len(), 2, "{name}");
         }
 
-        let home = shelves.home(false);
+        let home = shelves.home(false, true);
         let covers: Vec<_> = home.iter().map(|movie| movie.cover.as_deref()).collect();
         assert_eq!(covers, [Some("s"), Some("b")]);
         assert_eq!(home[0].id, "e");

@@ -955,7 +955,13 @@ impl Jellyfin {
                         if self.catalogue.recent_has_gaps(set) {
                             reply["refill"] = true.into();
                         }
-                        if set > 0 {
+                        if folders.needs_proof() {
+                            let locations = self.catalogue.home_locations();
+                            if !locations.is_empty() {
+                                visibility.prove_short(server, &locations)?;
+                                reply["home"] = self.catalogue.home(&self.viewing);
+                            }
+                        } else if set > 0 {
                             reply["home"] = self.catalogue.home(&self.viewing);
                         }
                         return Ok(reply);
@@ -1252,6 +1258,11 @@ impl Jellyfin {
                         (Shelf::Recent, browse, page, identities)
                     }
                     Action::Movies { offset, browse } => {
+                        if visibility.folders().needs_proof() {
+                            return Ok(
+                                json!({"items":[], "missing":Failure::FoldersUnavailable.message()}),
+                            );
+                        }
                         let (page, identities) = movies(
                             server,
                             visibility,
@@ -1298,7 +1309,14 @@ impl Jellyfin {
                         )?;
                         (Shelf::Found(root, parent), true, page, identities)
                     }
-                    Action::Discover(options) => return Ok(self.catalogue.discover(options)),
+                    Action::Discover(options) => {
+                        if visibility.folders().needs_proof() {
+                            return Ok(
+                                json!({"items":[], "missing":Failure::FoldersUnavailable.message()}),
+                            );
+                        }
+                        return Ok(self.catalogue.discover(options));
+                    }
                     Action::VideoThumbnail { id } => {
                         if self.viewing.private {
                             return Ok(json!({"images":{}}));
@@ -1830,7 +1848,9 @@ fn catalogue(
         let reply = server.get(path, &page_params)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let listed = &rows[..rows.len().min(PAGE_SIZE)];
-        if query.is_some() {
+        if visibility.folders().needs_proof() {
+            visibility.prove_short(server, listed)?;
+        } else if query.is_some() {
             visibility.prepare_found(server, listed)?;
         } else {
             visibility.prepare(server, listed)?;

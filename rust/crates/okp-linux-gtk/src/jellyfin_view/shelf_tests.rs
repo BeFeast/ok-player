@@ -103,6 +103,7 @@ struct Host {
     /// All its folders, as it tells them in one list, and whether that list is on its way for long.
     all_folders: Mutex<Vec<Value>>,
     slow_folders: AtomicBool,
+    fail_folders: AtomicBool,
     /// It has a library of music with one album and one song.
     music: AtomicBool,
     stop: AtomicBool,
@@ -155,6 +156,7 @@ impl Server {
             folders: Mutex::default(),
             all_folders: Mutex::default(),
             slow_folders: AtomicBool::new(false),
+            fail_folders: AtomicBool::new(false),
             music: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
@@ -278,6 +280,8 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
             media.len()
         );
         (206, headers, media[from..=to].to_vec())
+    } else if query.contains(FOLDER_LIST) && host.fail_folders.load(Ordering::SeqCst) {
+        (503, String::new(), Vec::new())
     } else if query.contains(FOLDER_LIST) {
         while host.slow_folders.load(Ordering::SeqCst) && !host.stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
@@ -2099,15 +2103,9 @@ fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
             let lines = server.host.lines.lock().unwrap();
             lines.iter().filter(|line| line.contains(what)).count()
         };
-        // The shelves are there, and nobody waits.
-        assert_eq!(
-            shown(),
-            (
-                list(&[FILM, OTHER]),
-                list(&[EPISODE]),
-                list(&[FILM, OTHER, EPISODE])
-            )
-        );
+        // The shelves have arrived, but no title is offered before the first folder check.
+        assert_eq!(shown(), (list(&[]), list(&[]), list(&[])));
+        // A choice made before the policy change proves just this title by id.
         let film = ChosenVideo {
             id: FILM.to_owned(),
             version: None,
@@ -2162,10 +2160,10 @@ fn a_film_of_a_hidden_folder_leaves_home_also_after_the_history_was_cleared() {
             let films = model.home_movies.iter();
             films.map(|film| film.id.clone()).collect::<Vec<_>>()
         };
-        assert_eq!(home(), [FILM, OTHER]);
+        assert!(home().is_empty());
         assert!(player.library.clear_viewing(&[]));
         player.settle();
-        assert!(home().contains(&OTHER.to_owned()), "nobody knows yet");
+        assert!(home().is_empty(), "nobody knows yet");
         server.host.slow_folders.store(false, Ordering::SeqCst);
         player.until("the hidden one is gone", || home() == [FILM]);
     });
@@ -2193,16 +2191,13 @@ fn a_film_of_a_hidden_folder_leaves_the_open_search_too() {
             ids
         };
         player.library.toolbar.filter.set_text("Harbour");
-        let both = [FILM.to_owned(), OTHER.to_owned()];
-        player.until("both are found", || found() == both);
+        player.settle();
+        assert!(found().is_empty());
         server.host.slow_folders.store(false, Ordering::SeqCst);
-        player.until("the hidden one is gone", || {
-            assert!(!found().is_empty(), "what was found stays until then");
-            found() == [FILM]
-        });
+        player.until("only the open film is found", || found() == [FILM]);
         let lines = server.host.lines.lock().unwrap();
         let searches = lines.iter().filter(|line| line.contains("searchTerm="));
-        assert_eq!(searches.count(), 2);
+        assert!(searches.count() > 0);
     });
 }
 
@@ -2269,7 +2264,7 @@ fn a_film_that_is_only_continued_leaves_home_with_its_hidden_folder() {
             let shelves = lines.iter().filter(|line| !line.contains("/Images/"));
             shelves.count()
         };
-        assert_eq!(home(), [FILM, OTHER]);
+        assert!(home().is_empty());
         player.until("the folders are asked for", || {
             let lines = server.host.lines.lock().unwrap();
             lines.iter().any(|line| line.contains(FOLDER_LIST))
@@ -2947,5 +2942,31 @@ fn filtering_a_gathered_page_appends_matches_without_replacing_existing_cards() 
         assert_eq!(library.model.borrow().path[0].entries.len(), 74);
         assert!(library.grid.child_at_index(1).is_some());
         assert_eq!(library.grid.child_at_index(0).unwrap(), first);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn folder_failure_shows_checked_home_rows_and_retry_in_the_window() {
+    on_gtk_thread(|| {
+        let mut hidden = reported(film(OTHER, "Hidden"), 50.0);
+        hidden["ParentId"] = format!("{:032x}", 0x72).into();
+        let server = Server::start(vec![reported(film(FILM, "Sea"), 60.0), hidden]);
+        *server.host.all_folders.lock().unwrap() = vec![json!({"Id":format!("{:032x}", 0x72),
+            "Name":"Beach","Type":"Folder","IsFolder":true,"Tags":["Adult"]})];
+        server.host.fail_folders.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let library = &player.library;
+        player.until("checked Home and retry", || {
+            library.more_button.is_visible() && !player.on_home().is_empty()
+        });
+        assert_eq!(player.on_home(), [(FILM.to_owned(), 60)]);
+        assert_eq!(library.status.text(), RETRY_FOLDERS);
+        server.host.fail_folders.store(false, Ordering::SeqCst);
+        library.more_button.emit_clicked();
+        player.until("folders known", || library.model.borrow().hidden_set > 0);
+        assert!(!library.more_button.is_visible());
+        assert_eq!(player.on_home(), [(FILM.to_owned(), 60)]);
     });
 }

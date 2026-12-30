@@ -703,7 +703,11 @@ impl Libraries {
         visibility.retry_absent();
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let rows = &rows[..rows.len().min(MAX_SERIES)];
-        visibility.prepare(server, rows)?;
+        if visibility.folders().needs_proof() {
+            visibility.prove_short(server, rows)?;
+        } else {
+            visibility.prepare(server, rows)?;
+        }
         let mut found = Vec::new();
         for row in rows {
             let (Some(series), Some(mut node)) = (id(row), entry(row, true)) else {
