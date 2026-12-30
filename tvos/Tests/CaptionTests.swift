@@ -44,6 +44,19 @@ final class CaptionTests: XCTestCase {
                            + "This iPhone plays only the first audio track yet.")
     }
 
+    func testTwoTracksOfALanguageNeedAMenuOfTheirOwn() {
+        func isOwn(_ languages: String?..., forced: String...) -> Bool {
+            TVCaptionMenu.isOwn(languages.map { ($0, false) } + forced.map { ($0, true) })
+        }
+        XCTAssertFalse(isOwn())
+        XCTAssertFalse(isOwn("en", "ru", "he", nil))
+        XCTAssertTrue(isOwn("ru", "en", "en"))
+        XCTAssertTrue(isOwn("en", "en-US"))
+        XCTAssertTrue(isOwn(nil, nil))
+        XCTAssertTrue(isOwn(nil, "und"))
+        XCTAssertFalse(isOwn("en", forced: "en"))
+    }
+
     func testTheReplyOfTheCoreIsRead() throws {
         let reply = #"{"times":{"master":3},"captions":{"tracks":2,"pictures":1,"loading":true,"failed":false,"late":4}}"#
         let read = try JSONDecoder().decode(TVReply.self, from: Data(reply.utf8))

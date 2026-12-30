@@ -19,6 +19,26 @@ struct TVCaptions: Decodable, Equatable {
     }
 }
 
+/// What the viewer chose for a film.
+enum TVSubtitleChoice: Equatable {
+    case off
+    /// By the name of the core.
+    case track(String)
+}
+
+/// The menu of AVKit has one row for each language and shows the first track of it. The others,
+/// such as commentary or SDH, cannot be chosen there.
+enum TVCaptionMenu {
+    /// Whether the video needs a menu of its own, with a row for each track.
+    static func isOwn(_ tracks: [(language: String?, isForced: Bool)]) -> Bool {
+        let languages = tracks.filter { !$0.isForced }.map { track -> String in
+            let code = track.language?.split(separator: "-").first?.lowercased() ?? ""
+            return code == "und" ? "" : code
+        }
+        return Set(languages).count < languages.count
+    }
+}
+
 /// Decides, a few times in a second, what to tell the viewer and when to choose the track again.
 struct TVCaptionWatch {
     static let loading = "Loading subtitles…"

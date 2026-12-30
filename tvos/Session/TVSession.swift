@@ -165,7 +165,7 @@ final class TVSession {
     private(set) var lacks = TVLacks()
     @ObservationIgnored private var stopping: Task<Void, Never>?
     /// Only in memory: until the app ends, somebody signs out or a private session begins or ends.
-    @ObservationIgnored private var chosenSubtitles: [String: String] = [:]
+    @ObservationIgnored private var chosenSubtitles: [String: TVSubtitleChoice] = [:]
     var address: String
     var allowHTTP = false
 
@@ -617,14 +617,13 @@ extension TVSession {
         return presentation?.id == request.id ? captions : nil
     }
 
-    /// The subtitles that the viewer chose for this film, by the name the core gave the track.
+    /// The subtitles that the viewer chose for this film. Nil: the settings of the device decide.
     /// They come back with the next stream of it, after sleep or when it is opened again.
-    func subtitles(of request: TVPresentation) -> String? { chosenSubtitles[request.item.id] }
+    func subtitles(of request: TVPresentation) -> TVSubtitleChoice? { chosenSubtitles[request.item.id] }
 
-    /// Nil: the viewer has none on.
-    func keepSubtitles(_ name: String?, of request: TVPresentation) {
+    func keepSubtitles(_ choice: TVSubtitleChoice?, of request: TVPresentation) {
         guard presentation?.id == request.id else { return }
-        chosenSubtitles[request.item.id] = name
+        chosenSubtitles[request.item.id] = choice
     }
 
     /// Called while the video plays. A player that has failed no longer knows its position,
