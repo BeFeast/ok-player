@@ -135,6 +135,25 @@ final class PhoneTests: XCTestCase {
         XCTAssertNil(session.lacks.captions)
     }
 
+    func testTheChosenSubtitlesComeBackWithTheSameFilmAndOnlyWithIt() async throws {
+        let (session, first, _) = try await playing()
+        XCTAssertNil(session.subtitles(of: first))
+        session.keepSubtitles("English · Commentary", of: first)
+        XCTAssertTrue(session.stop())
+        // A late answer of the player that has gone.
+        session.keepSubtitles(nil, of: first)
+        let (again, _) = try await film(session)
+        XCTAssertNotEqual(again.id, first.id)
+        XCTAssertEqual(session.subtitles(of: again), "English · Commentary")
+        let other = TVPresentation(item: TVItem(id: "another", title: "Another", kind: "Movie", folder: false, collection: nil))
+        XCTAssertNil(session.subtitles(of: other))
+        session.keepSubtitles(nil, of: again)
+        XCTAssertNil(session.subtitles(of: again), "switched off stays off")
+        session.keepSubtitles("English", of: again)
+        await session.setPrivate(true)
+        XCTAssertNil(session.subtitles(of: again))
+    }
+
     /// The core forgets a stream with `tvstop` and refuses a place that comes after it.
     func testTheLastPlaceIsKeptBeforeTheStreamIsGivenBackHoweverAFilmEnds() async throws {
         let ends: [(String, @MainActor (TVSession, TVPresentation) async -> Void)] = [

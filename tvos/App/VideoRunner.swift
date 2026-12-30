@@ -65,8 +65,6 @@ final class VideoRunner {
     private(set) var attempt = 0
     /// What to tell about the subtitles. The film goes on under it.
     private(set) var note: String?
-    /// The track that the viewer had when the stream was given back. The next one goes on with it.
-    @ObservationIgnored private var track: String?
     @ObservationIgnored private var audioActive = false
     /// Copying this video has failed. The server encodes it instead.
     @ObservationIgnored private var safe = false
@@ -201,16 +199,20 @@ final class VideoRunner {
             if let captions = await session.captions(request), !Task.isCancelled { tellAbsence(captions) }
             return
         }
-        if let track, let option = group.options.first(where: { $0.displayName == track }) {
-            item.select(option, in: group)
+        var names: [String] = []
+        for option in group.options { names.append(await Self.name(of: option)) }
+        guard !Task.isCancelled else { return }
+        if let kept = session.subtitles(of: request), let at = names.firstIndex(of: kept) {
+            item.select(group.options[at], in: group)
         }
         var watch = TVCaptionWatch()
         while !Task.isCancelled, controller.player === player {
-            if let captions = await session.captions(request), !Task.isCancelled {
+            if let captions = await session.captions(request), !Task.isCancelled, controller.player === player {
                 tellAbsence(captions)
                 let option = item.currentMediaSelection.selectedMediaOption(in: group)
                 let chosen = option.map { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) } ?? false
-                track = chosen ? option?.displayName : nil
+                let at = chosen ? option.flatMap { group.options.firstIndex(of: $0) } : nil
+                session.keepSubtitles(at.map { names[$0] }, of: request)
                 let (note, again) = watch.look(captions, chosen: chosen, shown: session.opening.picture != nil)
                 if again, let option {
                     item.select(nil, in: group)
@@ -220,6 +222,15 @@ final class VideoRunner {
             }
             do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
         }
+    }
+
+    /// The name that the core gave the track. No two of a film are equal. `displayName` is made of
+    /// the language alone, so it is the same for two English tracks, and other in another language
+    /// of the device.
+    private static func name(of option: AVMediaSelectionOption) async -> String {
+        let titles = AVMetadataItem.metadataItems(from: option.commonMetadata, filteredByIdentifier: .commonIdentifierTitle)
+        let title = try? await titles.first?.load(.stringValue)
+        return title ?? option.displayName
     }
 
     /// AVKit has no menu for a video without subtitles. The viewer who looks for it finds why.
