@@ -118,11 +118,8 @@ impl GuestPlayer {
         control: &ResolveControl,
         visionos_replied: &AtomicBool,
     ) -> Option<ResolvedUrlStream> {
-        Self::with_origin(self.inner.origin.clone()).resolve_recording_reply(
-            url,
-            control,
-            visionos_replied,
-        )
+        self.fresh()
+            .resolve_recording_reply(url, control, visionos_replied)
     }
 
     /// The page of a video as a guest sees it. It comes too when the video itself is refused.
@@ -130,27 +127,32 @@ impl GuestPlayer {
         self.inner.watch_page(id, Duration::from_secs(15))
     }
 
-    /// The sound that playback would take, for the page that [`Self::watch_page`] gave.
+    /// Without the guest and the connections of this one.
+    pub(crate) fn fresh(&self) -> Self {
+        Self::with_origin(self.inner.origin.clone())
+    }
+
+    /// The guest that YouTube made up for a page.
+    pub(crate) fn guest_of(page: &str) -> Option<String> {
+        visitor_data(page)
+    }
+
+    /// Another guest, from the small bootstrap.
+    pub(crate) fn new_guest(&self) -> Option<String> {
+        self.inner.service_worker_visitor()
+    }
+
+    /// The sound that playback would take, for one guest.
     pub(crate) fn sound(
         &self,
         id: &str,
         url: &str,
-        page: &str,
+        guest: &str,
     ) -> Option<crate::youtube_audio::Sound> {
         let control = ResolveControl::new();
-        let of_page = visitor_data(page).and_then(|visitor| {
-            match self.inner.probe_player(id, &visitor, url, &control) {
-                ProbeOutcome::Stream(stream) => Some(*stream),
-                ProbeOutcome::LoginRequired | ProbeOutcome::Terminal | ProbeOutcome::Transient => {
-                    None
-                }
-            }
-        });
-        // YouTube may take the identity of the small bootstrap when it refuses that of the page.
-        let stream = of_page.or_else(|| {
-            let refused = std::sync::atomic::AtomicBool::new(false);
-            self.resolve_ephemeral(url, &control, &refused)
-        })?;
+        let ProbeOutcome::Stream(stream) = self.inner.probe_player(id, guest, url, &control) else {
+            return None;
+        };
         Some(crate::youtube_audio::Sound {
             url: stream.audio_url?,
             length: stream.audio_content_length?,

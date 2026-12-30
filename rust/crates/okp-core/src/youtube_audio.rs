@@ -19,6 +19,10 @@ use std::{
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// YouTube slows down a request for more than about ten megabytes.
 const PIECE: u64 = 8 * 1024 * 1024;
+/// YouTube tells about three guests in ten where the sound is and then answers 403 for it. That
+/// stays so for this guest, and another one gets the sound at once (measured on 2026-12-30). One
+/// more is asked, as playback does after a refusal.
+const GUESTS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoAudio {
@@ -57,19 +61,68 @@ fn fetch_with(
     if !is_public(&html, &id)? {
         return Err(NoAudio::NotPublic);
     }
-    let sound = guest.sound(&id, page, &html).ok_or(NoAudio::Refused)?;
-    go_on()?;
-    let extension = match sound.extension.as_str() {
-        "m4a" => "m4a",
-        "webm" => "webm",
-        _ => return Err(NoAudio::Refused),
-    };
-    let path = folder.join(format!("audio.{extension}"));
-    let saved = save(&sound, &path, cancel);
-    if saved.is_err() {
-        let _ = std::fs::remove_file(&path);
+    let other = guest.fresh();
+    with_guests(
+        |number| match number {
+            0 => GuestPlayer::guest_of(&html),
+            _ => other.new_guest(),
+        },
+        |number, visitor| {
+            let player = if number == 0 { guest } else { &other };
+            player.sound(&id, page, visitor)
+        },
+        folder,
+        cancel,
+    )
+}
+
+/// Ask as one guest after another until one gets the sound.
+fn with_guests(
+    guests: impl Fn(usize) -> Option<String>,
+    sound: impl Fn(usize, &str) -> Option<Sound>,
+    folder: &Path,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, NoAudio> {
+    let mut asked = Vec::new();
+    for number in 0..GUESTS {
+        if cancel.load(Ordering::Acquire) {
+            return Err(NoAudio::Canceled);
+        }
+        let Some(guest) = guests(number).filter(|guest| !asked.contains(guest)) else {
+            continue;
+        };
+        let found = sound(number, &guest);
+        asked.push(guest);
+        let Some(sound) = found else {
+            continue;
+        };
+        let extension = match sound.extension.as_str() {
+            "m4a" => "m4a",
+            "webm" => "webm",
+            _ => return Err(NoAudio::Refused),
+        };
+        let path = folder.join(format!("audio.{extension}"));
+        let saved = save(&sound, &path, cancel);
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        match saved {
+            Ok(()) => return Ok(path),
+            Err(Fault::Canceled) => return Err(NoAudio::Canceled),
+            Err(Fault::Forbidden) => (),
+            Err(Fault::Broken) => return Err(NoAudio::Refused),
+        }
     }
-    saved.map(|()| path)
+    Err(NoAudio::Refused)
+}
+
+/// Why a download ended early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Canceled,
+    /// Not for this guest.
+    Forbidden,
+    Broken,
 }
 
 fn is_public(html: &str, id: &str) -> Result<bool, NoAudio> {
@@ -89,9 +142,9 @@ pub(crate) struct Sound {
     pub(crate) agent: String,
 }
 
-fn save(sound: &Sound, path: &Path, cancel: &AtomicBool) -> Result<(), NoAudio> {
+fn save(sound: &Sound, path: &Path, cancel: &AtomicBool) -> Result<(), Fault> {
     if !(1..=MAX_BYTES).contains(&sound.length) {
-        return Err(NoAudio::Refused);
+        return Err(Fault::Broken);
     }
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -100,13 +153,13 @@ fn save(sound: &Sound, path: &Path, cancel: &AtomicBool) -> Result<(), NoAudio> 
             .max_redirects(0)
             .build(),
     );
-    let mut file = File::create(path).map_err(|_| NoAudio::Refused)?;
+    let mut file = File::create(path).map_err(|_| Fault::Broken)?;
     let (mut at, mut failures) = (0, 0);
     while at < sound.length {
         let before = at;
         match piece(&agent, sound, &mut file, &mut at, cancel) {
             Ok(()) => (),
-            Err(NoAudio::Canceled) => return Err(NoAudio::Canceled),
+            Err(fault @ (Fault::Canceled | Fault::Forbidden)) => return Err(fault),
             // What came before the connection broke stays. The next request goes on from there.
             Err(error) => {
                 failures = if at > before { 1 } else { failures + 1 };
@@ -116,7 +169,7 @@ fn save(sound: &Sound, path: &Path, cancel: &AtomicBool) -> Result<(), NoAudio> 
             }
         }
     }
-    file.flush().map_err(|_| NoAudio::Refused)
+    file.flush().map_err(|_| Fault::Broken)
 }
 
 fn piece(
@@ -125,10 +178,10 @@ fn piece(
     file: &mut File,
     at: &mut u64,
     cancel: &AtomicBool,
-) -> Result<(), NoAudio> {
+) -> Result<(), Fault> {
     let end = (*at + PIECE).min(sound.length);
     if cancel.load(Ordering::Acquire) {
-        return Err(NoAudio::Canceled);
+        return Err(Fault::Canceled);
     }
     let reply = agent
         .get(&sound.url)
@@ -136,7 +189,10 @@ fn piece(
         .header("Accept-Encoding", "identity")
         .header("Range", format!("bytes={at}-{}", end - 1))
         .call()
-        .map_err(|_| NoAudio::Refused)?;
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(403) => Fault::Forbidden,
+            _ => Fault::Broken,
+        })?;
     let expected = format!("bytes {at}-{}/{}", end - 1, sound.length);
     if reply.status() != 206
         || reply
@@ -144,20 +200,19 @@ fn piece(
             .get("Content-Range")
             .is_none_or(|range| range.as_bytes() != expected.as_bytes())
     {
-        return Err(NoAudio::Refused);
+        return Err(Fault::Broken);
     }
     let mut body = reply.into_body().into_reader().take(end - *at);
     let mut buffer = [0; 64 * 1024];
     while *at < end {
         if cancel.load(Ordering::Acquire) {
-            return Err(NoAudio::Canceled);
+            return Err(Fault::Canceled);
         }
-        let read = body.read(&mut buffer).map_err(|_| NoAudio::Refused)?;
+        let read = body.read(&mut buffer).map_err(|_| Fault::Broken)?;
         if read == 0 {
-            return Err(NoAudio::Refused);
+            return Err(Fault::Broken);
         }
-        file.write_all(&buffer[..read])
-            .map_err(|_| NoAudio::Refused)?;
+        file.write_all(&buffer[..read]).map_err(|_| Fault::Broken)?;
         *at += read as u64;
     }
     Ok(())
@@ -230,6 +285,13 @@ mod tests {
                 };
                 let part = &body[from..=to];
                 let mut socket = reader.into_inner();
+                if head.starts_with("GET /forbidden") {
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
                 let _ = write!(
                     socket,
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -281,16 +343,94 @@ mod tests {
         let stopped = AtomicBool::new(true);
         assert_eq!(
             save(&sound(url.clone(), 100), &path, &stopped),
-            Err(NoAudio::Canceled)
+            Err(Fault::Canceled)
         );
         assert!(requests.lock().unwrap().is_empty());
         let go = AtomicBool::new(false);
         // Another length than the one that was announced is another file.
-        assert_eq!(save(&sound(url, 90), &path, &go), Err(NoAudio::Refused));
+        assert_eq!(save(&sound(url, 90), &path, &go), Err(Fault::Broken));
         assert_eq!(requests.lock().unwrap().len(), 3);
         for length in [0, MAX_BYTES + 1] {
             let refused = save(&sound("http://127.0.0.1:9/".to_owned(), length), &path, &go);
-            assert_eq!(refused, Err(NoAudio::Refused));
+            assert_eq!(refused, Err(Fault::Broken));
         }
+    }
+
+    /// Runs over the guests named here. `403`: the sound is forbidden for this one, `no`: its
+    /// request for the player is refused, `-`: no such guest came.
+    fn over(
+        guests: &[&str],
+        cancel: &AtomicBool,
+    ) -> (Result<Vec<u8>, NoAudio>, Vec<String>, usize) {
+        let (url, requests) = media(vec![7; 100], None);
+        let origin = url.strip_suffix("/videoplayback").unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let asked = Mutex::new(Vec::new());
+        let result = with_guests(
+            |number| {
+                let guest = guests.get(number)?;
+                (*guest != "-").then(|| (*guest).to_owned())
+            },
+            |_, guest| {
+                asked.lock().unwrap().push(guest.to_owned());
+                match guest {
+                    _ if guest.starts_with("no") => None,
+                    _ if guest.starts_with("403") => {
+                        Some(sound(format!("{origin}/forbidden"), 100))
+                    }
+                    _ => Some(sound(url.clone(), 100)),
+                }
+            },
+            folder.path(),
+            cancel,
+        );
+        let result = result.map(|path| std::fs::read(path).unwrap());
+        if result.is_err() {
+            assert_eq!(
+                folder.path().read_dir().unwrap().count(),
+                0,
+                "nothing stays"
+            );
+        }
+        let requests = requests.lock().unwrap().len();
+        (result, asked.into_inner().unwrap(), requests)
+    }
+
+    #[test]
+    fn a_guest_that_gets_no_sound_makes_room_for_another_one_at_once() {
+        let go = AtomicBool::new(false);
+        let whole = || Ok(vec![7; 100]);
+        // One request for a forbidden guest: asking again as the same one does not help.
+        for (guests, asked, requests) in [
+            (&["good"][..], &["good"][..], 1),
+            (&["403a", "good"], &["403a", "good"], 2),
+            (&["-", "good"], &["good"], 1),
+            (&["no", "good"], &["no", "good"], 1),
+        ] {
+            let (result, by, made) = over(guests, &go);
+            assert_eq!(result, whole(), "{guests:?}");
+            assert_eq!(
+                (by, made),
+                (asked.iter().map(|s| (*s).to_owned()).collect(), requests)
+            );
+        }
+    }
+
+    #[test]
+    fn the_search_for_a_guest_ends() {
+        let go = AtomicBool::new(false);
+        for (guests, asked, requests) in [
+            (&["403a", "403b", "good"], 2, 2),
+            (&["403a", "403a", "good"], 1, 1),
+            (&["no1", "no2", "good"], 2, 0),
+        ] {
+            let (result, by, made) = over(guests, &go);
+            assert_eq!(
+                (result, by.len(), made),
+                (Err(NoAudio::Refused), asked, requests)
+            );
+        }
+        let (result, asked, _) = over(&["good"], &AtomicBool::new(true));
+        assert_eq!((result, asked.len()), (Err(NoAudio::Canceled), 0));
     }
 }

@@ -33,8 +33,8 @@ const NO_TOOL: &str =
 const NOT_PUBLIC: &str = "Only a public YouTube video can be sent for transcription.";
 const UNKNOWN: &str =
     "Could not read the page of this video on YouTube. Nothing was sent. Check the connection.";
-const FAILED: &str = "YouTube did not give the audio of this video. It may want a sign-in, which is not \
-     used for this. Nothing was sent.";
+const FAILED: &str = "YouTube did not give the audio of this video. Nothing was sent to Scribe. \
+     Try again later.";
 const NO_AUDIO: &str = "This video has no audio stream to send for transcription.";
 
 /// The first step: the sound of a public video, or why it did not come.
@@ -81,7 +81,13 @@ impl TranscriptionAudioTools {
                 Err(NoAudio::Refused) => (),
             }
         }
-        let executable = self.yt_dlp.clone().ok_or(NO_TOOL)?;
+        // Without the spare the refusal is the reason, not the missing tool.
+        let absent = if self.direct.is_some() {
+            FAILED
+        } else {
+            NO_TOOL
+        };
+        let executable = self.yt_dlp.clone().ok_or(absent)?;
         let target = DownloadTarget::new(staging, "audio").map_err(|_| FAILED)?;
         let mut request = MediaDownloadRequest::public_vod(
             page,
@@ -262,6 +268,14 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.webm""#,
         ] {
             assert_eq!(fetch(Err(answer)), (Err(told), false), "{answer:?}");
         }
+        let alone = TranscriptionAudioTools {
+            direct: Some(Arc::new(|_, _, _| Err(NoAudio::Refused))),
+            ..TranscriptionAudioTools::default()
+        };
+        assert_eq!(
+            alone.fetch(PAGE, root.path(), &AtomicBool::new(false)),
+            Err(FAILED)
+        );
         let spare = fetch(Err(NoAudio::Refused));
         assert_eq!(spare, (Ok("spare".to_owned()), true));
     }
