@@ -144,7 +144,7 @@ fn every_subtitles_document_matches_its_fixture() {
                     language_options: vec![
                         SubtitleLanguageChoice {
                             value: None,
-                            label: "Auto (file default)".to_owned(),
+                            label: "Last chosen language".to_owned(),
                         },
                         SubtitleLanguageChoice {
                             value: Some("en,eng".to_owned()),

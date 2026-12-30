@@ -123,10 +123,12 @@ of a private session stay in its queue.
 A file that neither its History entry nor the queue says anything about gets its
 first subtitles by the language of the last `select_track` for a subtitle, in
 whatever file that was, or none after `null`. The settings keep it as
-`subtitles.last_choice`, so it holds after a restart. Until there is one, and
-after a change of the default language, that language counts. Of one language the
+`subtitles.last_choice`, so it holds after a restart; a change of the default
+language ends it. After it the default languages count. Of one language the
 full text goes first, then the one for the hard of hearing, and a forced one only
-when there is nothing else. A file without that language keeps libmpv's choice.
+when there is nothing else. A file with none of these languages shows no
+subtitles from the inside, not even those it marks as default or forced; a
+subtitle file beside it comes on as before.
 What a file got this way is no choice of its own, `scene_selection` does not call it
 carried, and the next choice counts for it too. `add_subtitle` ends a `null`. A
 private session uses the last choice and does not change it.

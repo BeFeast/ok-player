@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::gapless::{GaplessPlaybackCapability, effective_gapless_enabled};
-use crate::hand_picked_tracks::LastSubtitle;
+use crate::hand_picked_tracks::SubtitleWish;
 use crate::hwdec_policy::{self, HwdecPlan};
 use crate::settings::{
     AppearancePalette, AppearanceTheme, HistoryRetention, ResolvedAppearance, ResolvedPalette,
@@ -527,8 +527,8 @@ impl SettingsStore {
     }
 
     /// The subtitles for a file that says nothing itself.
-    pub fn last_subtitle(&self) -> Option<LastSubtitle> {
-        LastSubtitle::from_settings(
+    pub fn subtitle_wish(&self) -> SubtitleWish {
+        SubtitleWish::new(
             self.data.subtitles.last_choice.as_deref(),
             self.subtitle_default_language().as_deref(),
         )
@@ -3254,15 +3254,16 @@ mod tests {
             last_choice: Some(last.to_owned()),
             ..SubtitleSettingsPatch::default()
         };
-        assert_eq!(store.last_subtitle().unwrap().key(), "ru");
+        let wish = |last| SubtitleWish::new(last, Some("ru,rus"));
+        assert_eq!(store.subtitle_wish(), wish(None));
         let (chosen, changed) =
             SettingsStore::edit_subtitles_at(path.clone(), choose("he")).unwrap();
-        assert!(changed && chosen.last_subtitle().unwrap().key() == "he");
+        assert!(changed && chosen.subtitle_wish() == wish(Some("he")));
         let (off, _) = SettingsStore::edit_subtitles_at(path.clone(), choose("off")).unwrap();
-        assert_eq!(off.last_subtitle(), Some(LastSubtitle::Off));
+        assert_eq!(off.subtitle_wish(), wish(Some("off")));
         assert_eq!(
-            SettingsStore::open_at(path.clone()).last_subtitle(),
-            Some(LastSubtitle::Off)
+            SettingsStore::open_at(path.clone()).subtitle_wish(),
+            wish(Some("off"))
         );
 
         // Clearing default_language removes the key and returns Auto (None).
@@ -3276,7 +3277,7 @@ mod tests {
         .unwrap();
         assert!(cleared_changed);
         assert_eq!(cleared.subtitle_default_language(), None);
-        assert_eq!(cleared.last_subtitle(), None);
+        assert_eq!(cleared.subtitle_wish(), SubtitleWish::default());
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(saved["subtitles"].get("default_language").is_none());
 

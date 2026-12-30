@@ -122,7 +122,7 @@ struct SubtitleSettingsView: Codable, Equatable {
         defaultLanguage: nil,
         autoLoadExternal: true,
         languageOptions: [
-            SubtitleLanguageChoice(value: nil, label: "Auto (file default)"),
+            SubtitleLanguageChoice(value: nil, label: "Last chosen language"),
             SubtitleLanguageChoice(value: "en,eng", label: "English"),
             SubtitleLanguageChoice(value: "ru,rus", label: "Russian"),
         ],

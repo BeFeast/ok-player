@@ -18,8 +18,9 @@
 //!
 //! Where neither the queue nor History says anything, a file gets the subtitles in the language
 //! that the viewer chose last, in whatever file that was, or none if they were turned off (#1848).
-//! Until there is such a choice, the language of the settings counts. Of one language the full text
-//! goes first and the forced one last. A file without that language keeps its own choice.
+//! Then the languages of the settings count. Of one language the full text goes first and the forced
+//! one last. A file with none of them shows no subtitles from the inside, not even those it marks as
+//! its default (#1770); a file of subtitles beside it comes on as before.
 
 use crate::history::Preferences;
 use crate::player::{TrackInfo, TrackKind};
@@ -193,8 +194,8 @@ impl PickedTracks {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LastSubtitle {
     Off,
-    /// Codes of languages, the first one that a file has goes first.
-    In(Vec<String>),
+    /// The code of its language.
+    In(String),
 }
 
 impl LastSubtitle {
@@ -207,54 +208,78 @@ impl LastSubtitle {
             return Some(Self::Off);
         };
         let language = Language::of_code(track.lang.as_deref()?.trim())?;
-        Some(Self::In(vec![language.tag().to_owned()]))
-    }
-
-    /// From the settings: the last choice, and before there is one the languages set there.
-    #[must_use]
-    pub fn from_settings(last: Option<&str>, languages: Option<&str>) -> Option<Self> {
-        match last.map(str::trim).filter(|last| !last.is_empty()) {
-            Some(Self::OFF) => Some(Self::Off),
-            Some(code) => Some(Self::In(vec![code.to_owned()])),
-            None => {
-                let codes = languages?.split(',').map(str::trim);
-                let codes: Vec<_> = codes.filter(|c| !c.is_empty()).map(str::to_owned).collect();
-                (!codes.is_empty()).then_some(Self::In(codes))
-            }
-        }
+        Some(Self::In(language.tag().to_owned()))
     }
 
     /// As the settings keep it.
-    #[must_use]
-    pub fn key(&self) -> &str {
+    fn key(&self) -> &str {
         match self {
             Self::Off => Self::OFF,
-            Self::In(codes) => codes.first().map_or("", String::as_str),
+            Self::In(code) => code,
+        }
+    }
+}
+
+/// The subtitles for a file that nothing else is known of.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubtitleWish {
+    last: Option<LastSubtitle>,
+    /// Those of the settings, the first one that a file has goes first.
+    languages: Vec<String>,
+}
+
+impl SubtitleWish {
+    /// As the settings have them: `languages` with commas between them.
+    #[must_use]
+    pub fn new(last: Option<&str>, languages: Option<&str>) -> Self {
+        let last = last.map(str::trim).filter(|last| !last.is_empty());
+        let languages = languages.unwrap_or_default().split(',').map(str::trim);
+        Self {
+            last: last.map(|last| match last {
+                LastSubtitle::OFF => LastSubtitle::Off,
+                code => LastSubtitle::In(code.to_owned()),
+            }),
+            languages: languages
+                .filter(|code| !code.is_empty())
+                .map(str::to_owned)
+                .collect(),
         }
     }
 
-    /// What a file with `tracks` gets of it. `None`: the file keeps its own.
+    /// What a file with `tracks` gets. Without a track in one of the languages none that is inside
+    /// the file comes on, whatever the file marks (#1770); one in a file of its own stays. `None`:
+    /// nothing is to be done.
     fn in_file(&self, tracks: &[TrackInfo]) -> Option<Option<i64>> {
         let subtitles = || tracks.iter().filter(|t| t.kind == TrackKind::Subtitle);
-        let Self::In(codes) = self else {
-            return subtitles().next().map(|_| None);
+        let last = match &self.last {
+            Some(LastSubtitle::Off) => return subtitles().next().map(|_| None),
+            Some(LastSubtitle::In(code)) => Some(code),
+            None => None,
         };
-        codes.iter().find_map(|code| {
+        let best = last.into_iter().chain(&self.languages).find_map(|code| {
             let wanted = Language::of_code(code)?;
             let fits = subtitles().filter(|track| {
                 let own = track.lang.as_deref().map(str::trim);
                 own.and_then(Language::of_code)
                     .is_some_and(|own| own.tag() == wanted.tag())
             });
-            let best = fits.min_by_key(|track| {
+            fits.min_by_key(|track| {
                 let kind = SubtitleKind {
                     forced: track.forced,
                     hearing_impaired: track.hearing_impaired,
                 };
                 (kind.rank(), !track.selected, track.id)
-            });
-            best.map(|track| Some(track.id))
-        })
+            })
+        });
+        if let Some(track) = best {
+            return Some(Some(track.id));
+        }
+        // Before the engine has chosen, only a file with nothing beside it is sure to get none.
+        let inside = match subtitles().find(|track| track.selected) {
+            Some(own) => !own.external,
+            None => subtitles().next().is_some() && subtitles().all(|track| !track.external),
+        };
+        inside.then_some(None)
     }
 }
 
@@ -288,11 +313,12 @@ pub struct HandPickedTracks {
     picks: PickedTracks,
     /// One of them was made in a private session, or in a queue of one.
     private: bool,
-    /// It outlives the queue.
-    last: Option<LastSubtitle>,
+    /// It outlives the queue. None in a shell that has not said what its settings have: there a
+    /// file keeps its own choice.
+    wish: Option<SubtitleWish>,
     /// The settings do not have it yet.
     unsaved: bool,
-    /// The open file has its subtitles from `last`.
+    /// The open file has its subtitles from `wish`.
     gave_last: bool,
 }
 
@@ -324,35 +350,37 @@ impl HandPickedTracks {
     /// Without anything of the queue.
     fn beginning(&mut self) -> Self {
         Self {
-            last: self.last.take(),
+            wish: self.wish.take(),
             unsaved: self.unsaved,
             ..Self::default()
         }
     }
 
     /// What the settings say.
-    pub fn set_last(&mut self, last: Option<LastSubtitle>) {
-        self.last = last;
+    pub fn set_wish(&mut self, wish: SubtitleWish) {
+        self.wish = Some(wish);
         self.unsaved = false;
     }
 
     /// The viewer chose `track`, or turned the subtitles off. Not for a choice of a private session.
     pub fn chose(&mut self, track: Option<&TrackInfo>) {
-        if let Some(last) = LastSubtitle::of(track)
-            && self.last.as_ref() != Some(&last)
+        if let Some(wish) = &mut self.wish
+            && let Some(last) = LastSubtitle::of(track)
+            && wish.last.as_ref() != Some(&last)
         {
-            self.last = Some(last);
+            wish.last = Some(last);
             self.unsaved = true;
         }
     }
 
     /// The last choice for the settings, once after each change. Empty when there is none any more.
     pub fn take_unsaved(&mut self) -> Option<String> {
-        let last = || self.last.as_ref().map_or("", LastSubtitle::key).to_owned();
-        std::mem::take(&mut self.unsaved).then(last)
+        let last = self.wish.as_ref().and_then(|wish| wish.last.as_ref());
+        std::mem::take(&mut self.unsaved).then(|| last.map_or("", LastSubtitle::key).to_owned())
     }
 
-    /// Whether the open file has its subtitles from the last choice. They are not its own then, and
+    /// Whether the open file has its subtitles from the last choice or the settings, or none for want
+    /// of both. They are not its own then, and
     /// the next choice counts for it as well.
     #[must_use]
     pub fn gave_last(&self) -> bool {
@@ -367,13 +395,13 @@ impl HandPickedTracks {
         let own = known.and_then(|own| own.subtitle);
         let mut gets = self.loaded_in_queue(tracks, known);
         if !loads_again {
-            let last = self
-                .last
+            let wish = self
+                .wish
                 .as_ref()
                 .filter(|_| own.or(gets.subtitle).is_none());
-            let last = last.and_then(|last| last.in_file(tracks));
-            self.gave_last = last.is_some();
-            gets.subtitle = gets.subtitle.or(last);
+            let wish = wish.and_then(|wish| wish.in_file(tracks));
+            self.gave_last = wish.is_some();
+            gets.subtitle = gets.subtitle.or(wish);
         }
         gets
     }
@@ -469,8 +497,11 @@ impl HandPickedTracks {
     /// The viewer added a file of subtitles, which is selected with that. No other file has it.
     pub fn subtitle_added(&mut self, private: bool) {
         // Whoever adds a file wants subtitles again. Its language is often not known.
-        if !private && self.last == Some(LastSubtitle::Off) {
-            self.last = None;
+        if !private
+            && let Some(wish) = &mut self.wish
+            && wish.last == Some(LastSubtitle::Off)
+        {
+            wish.last = None;
             self.unsaved = true;
         }
         self.pick(TrackSlot::Subtitle, private, |_| None);
@@ -565,12 +596,19 @@ mod tests {
         }
     }
 
+    fn in_its_own_file(track: TrackInfo) -> TrackInfo {
+        TrackInfo {
+            external: true,
+            ..track
+        }
+    }
+
     #[test]
     fn a_new_film_has_the_subtitles_that_were_chosen_last() {
         // Files beside the film come on by their names: Hebrew before Russian.
         let beside = [
-            subtitle(1, "heb", false, true),
-            subtitle(2, "ru-RU", false, false),
+            in_its_own_file(subtitle(1, "heb", false, true)),
+            in_its_own_file(subtitle(2, "ru-RU", false, false)),
         ];
         // The one that the file marks is forced.
         let inside = [
@@ -580,6 +618,10 @@ mod tests {
         ];
         let only_forced = [subtitle(1, "rus", true, false)];
         let other = [subtitle(1, "fre", false, true)];
+        let other_beside = [
+            subtitle(1, "fre", false, false),
+            in_its_own_file(subtitle(2, "ger", false, true)),
+        ];
         let opens = |last: &HandPickedTracks, tracks: &[TrackInfo], known| {
             let mut film = last.clone();
             film.opening(Opens::NewQueue, false);
@@ -588,6 +630,8 @@ mod tests {
             gets.subtitle
         };
         let mut tracks = HandPickedTracks::default();
+        assert_eq!(opens(&tracks, &inside, None), None, "no settings here");
+        tracks.set_wish(SubtitleWish::default());
         assert_eq!(
             opens(&tracks, &beside, None),
             None,
@@ -601,7 +645,8 @@ mod tests {
         assert_eq!(opens(&tracks, &beside, None), Some(Some(2)));
         assert_eq!(opens(&tracks, &inside, None), Some(Some(3)), "the full one");
         assert_eq!(opens(&tracks, &only_forced, None), Some(Some(1)));
-        assert_eq!(opens(&tracks, &other, None), None, "it keeps its own");
+        assert_eq!(opens(&tracks, &other, None), Some(None), "none of it");
+        assert_eq!(opens(&tracks, &other_beside, None), None, "beside it");
         assert_eq!(opens(&tracks, &[], None), None);
 
         // What History has for the file goes first. An entry that says nothing is no choice.
@@ -638,25 +683,51 @@ mod tests {
             subtitle(2, "rus", false, false),
         ];
         let mut tracks = HandPickedTracks::default();
-        tracks.set_last(LastSubtitle::from_settings(Some("ru"), None));
+        tracks.set_wish(SubtitleWish::new(Some("ru"), None));
         tracks.opening(Opens::NewQueue, false);
         assert_eq!(tracks.loaded(&film, None).subtitle, Some(Some(2)));
         assert_eq!(tracks.loaded(&film, None).subtitle, None);
     }
 
     #[test]
-    fn the_language_of_the_settings_counts_until_there_is_a_choice() {
-        let of = |last, languages| LastSubtitle::from_settings(last, languages);
-        assert_eq!(of(None, None), None);
-        assert_eq!(of(None, Some(" , ")), None);
-        assert_eq!(of(Some("off"), Some("ru")), Some(LastSubtitle::Off));
-        assert_eq!(of(Some("he"), Some("ru")).unwrap().key(), "he");
-        let languages = of(None, Some("uk,ru,rus")).unwrap();
+    fn the_languages_of_the_settings_count_after_the_last_choice() {
         let film = [
             subtitle(1, "eng", false, true),
             subtitle(2, "rus", false, false),
+            subtitle(3, "heb", false, false),
         ];
-        assert_eq!(languages.in_file(&film), Some(Some(2)));
+        let gets = |last, languages| SubtitleWish::new(last, languages).in_file(&film);
+        assert_eq!(gets(None, Some("uk,ru,rus")), Some(Some(2)));
+        assert_eq!(gets(Some("he"), Some("ru")), Some(Some(3)));
+        assert_eq!(gets(Some("fr"), Some("ru")), Some(Some(2)));
+        assert_eq!(gets(Some("off"), Some("ru")), Some(None));
+        assert_eq!(gets(Some("fr"), Some(" , ")), Some(None));
+    }
+
+    /// #1770: the first film ever opened came with its forced subtitles, which show a few lines only.
+    #[test]
+    fn without_a_choice_and_a_language_nothing_inside_the_file_comes_on() {
+        let nothing = SubtitleWish::default();
+        let film = |selected| {
+            [
+                subtitle(1, "rus", true, selected),
+                subtitle(2, "rus", false, false),
+            ]
+        };
+        assert_eq!(nothing.in_file(&film(true)), Some(None));
+        assert_eq!(nothing.in_file(&film(false)), Some(None), "not chosen yet");
+        assert_eq!(nothing.in_file(&[]), None);
+        assert_eq!(
+            nothing.in_file(&[track(TrackKind::Audio, 1, "rus", "")]),
+            None
+        );
+
+        // The file beside it comes on, and what the engine will take of the two is not known before.
+        for selected in [true, false] {
+            let [inside, _] = film(false);
+            let beside = in_its_own_file(subtitle(3, "", false, selected));
+            assert_eq!(nothing.in_file(&[inside, beside]), None);
+        }
     }
 
     /// An episode whose Russian subtitles are in a file named after it.

@@ -345,7 +345,7 @@ fn the_row_for_the_subtitle_language_shows_and_saves_the_choice() {
         };
         let on_disk = || settings::SettingsStore::open_at(path.clone()).subtitle_default_language();
         let list = row(None);
-        assert_eq!(shown(&list), "Auto (file default)");
+        assert_eq!(shown(&list), "Last chosen language");
         list.set_selected(3);
         assert_eq!(shown(&list), "Hebrew");
         assert_eq!(on_disk().as_deref(), Some("he,heb"));

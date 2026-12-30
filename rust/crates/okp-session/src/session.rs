@@ -12,7 +12,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use okp_core::ab_loop::{self, AbLoopPoints};
-use okp_core::hand_picked_tracks::{HandPickedTracks, Opens, PickedTracks, TrackSlot};
+use okp_core::hand_picked_tracks::{
+    HandPickedTracks, Opens, PickedTracks, SubtitleWish, TrackSlot,
+};
 use okp_core::history::{HistoryOpenIntent, trash_unloads_current_source};
 use okp_core::integration::evaluate_integration_status;
 use okp_core::launch_args::{self, TrackSelection};
@@ -909,11 +911,15 @@ impl Session {
             let _ = engine.set_subtitle_style(store.subtitle_style().options);
             let explicit_slang = mpv_options
                 .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("slang"));
-            if !explicit_slang && let Some(languages) = store.subtitle_default_language() {
-                let _ = engine.set_subtitle_language_preference(&languages);
+                .rfind(|(name, _)| name.eq_ignore_ascii_case("slang"));
+            if let Some((_, languages)) = explicit_slang {
+                hand_picked.set_wish(SubtitleWish::new(None, Some(languages)));
+            } else {
+                if let Some(languages) = store.subtitle_default_language() {
+                    let _ = engine.set_subtitle_language_preference(&languages);
+                }
+                hand_picked.set_wish(store.subtitle_wish());
             }
-            hand_picked.set_last(store.last_subtitle());
             let _ = engine.set_external_subtitle_autoload(store.subtitle_auto_load_external());
         }
         let audio = AudioState::new(settings.as_ref(), &*engine);
@@ -2791,10 +2797,10 @@ impl Session {
                     apply_error = apply_error.or(Some(error));
                 }
                 if default_language.is_some() || *clear_default_language {
-                    let last = lock(&self.settings)
-                        .as_ref()
-                        .and_then(SettingsStore::last_subtitle);
-                    state.hand_picked.set_last(last);
+                    let settings = lock(&self.settings);
+                    let wish = settings.as_ref().map(SettingsStore::subtitle_wish);
+                    drop(settings);
+                    state.hand_picked.set_wish(wish.unwrap_or_default());
                 }
                 if auto_load_external.is_some()
                     && let Err(error) = engine.set_external_subtitle_autoload(saved_autoload)

@@ -191,7 +191,7 @@ pub struct SubtitleSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
     /// Preferred subtitle language(s) passed to mpv `slang` (comma-separated ISO codes);
-    /// absent means Auto (file default).
+    /// absent means that only the last choice counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_language: Option<String>,
     /// The language of the subtitles that the viewer chose last, or `off`
