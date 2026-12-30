@@ -506,6 +506,10 @@ pub(crate) fn load_saved_copy(
     keeps_queue: bool,
 ) -> bool {
     let url = &split.url;
+    // The copy is of the track that the player takes by itself.
+    if crate::av1_choice::wanted(&state.borrow(), url) {
+        return false;
+    }
     let cached = {
         let mut state = state.borrow_mut();
         let selector = configured_url_load_options(&state.settings, url)
@@ -1533,6 +1537,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         }
     }
     let url = completion.original_url.clone();
+    let av1_notice = crate::av1_choice::resolved(&mut state.borrow_mut(), &mut completion);
     let load = match &completion.outcome {
         Ok(_) => {
             let mut state = state.borrow_mut();
@@ -1626,7 +1631,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         }
     }
     apply_guest_metadata(state);
-    None
+    av1_notice
 }
 
 fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
@@ -1970,7 +1975,7 @@ fn forget_replay_on_reach_outside(marked: &mut HashSet<String>, playlist: &[Play
 pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: String) {
     let mut state = state.borrow_mut();
     let generation = state.source_generation;
-    let enabled = state.settings.replay_cache_enabled();
+    let enabled = state.settings.replay_cache_enabled() && !crate::av1_choice::wanted(&state, &url);
     let format_selector = configured_url_load_options(&state.settings, &url)
         .ytdl_format()
         .map(str::to_owned);
@@ -3273,13 +3278,18 @@ pub(crate) fn current_engine_path_matches(
     )
 }
 
-fn reopen_url_for_retry(player: &mut PlayerState, url: String) {
-    player.resolved_playback.clear();
+pub(crate) fn reopen_url_for_retry(player: &mut PlayerState, url: String) {
     let resume_from = player
         .mpv
         .as_ref()
         .and_then(|mpv| mpv.observed_playback_state().time_pos)
         .filter(|position| *position > 1.0);
+    reopen_url_from(player, url, resume_from);
+}
+
+/// Load the open page once more from `resume_from`. What was chosen for it stays.
+pub(crate) fn reopen_url_from(player: &mut PlayerState, url: String, resume_from: Option<f64>) {
+    player.resolved_playback.clear();
     if let Some(mpv) = &player.mpv {
         let _ = mpv.stop();
     }
@@ -3304,6 +3314,9 @@ pub(crate) fn fallback_guest_or_kept_stream(
 ) -> bool {
     if engine_path.is_some_and(|path| !current_engine_path_matches(state, path)) {
         return false;
+    }
+    if crate::av1_choice::give_up(state) {
+        return true;
     }
     let url = {
         let state = state.borrow();
