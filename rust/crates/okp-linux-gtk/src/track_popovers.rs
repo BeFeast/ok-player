@@ -485,6 +485,19 @@ fn render_player_command_rows(
                     surface,
                 );
             }
+            if page == PlayerCommandMenuPage::Video
+                && let Some((label, on)) = crate::av1_choice::row(&state.borrow())
+            {
+                let button = command_row_button(&label, true, on, None);
+                let (popover, state) = (popover.clone(), Rc::clone(&state));
+                let status_toast = Rc::clone(&status_toast);
+                button.connect_clicked(move |_| {
+                    popover.popdown();
+                    crate::av1_choice::toggle(&state, &status_toast);
+                });
+                rows_host.append(&button);
+                focus_rows.borrow_mut().push(button);
+            }
             if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                 eprintln!(
                     "interaction: player-command-page surface={surface:?} page={page:?} commands={}",
@@ -697,26 +710,40 @@ fn player_command_group_title(group: PlayerCommandGroup) -> gtk::Label {
 }
 
 fn player_command_button(command: &ResolvedPlayerCommand) -> gtk::Button {
+    command_row_button(
+        &command.label,
+        command.enabled,
+        command.checked,
+        command.shortcut.as_deref(),
+    )
+}
+
+fn command_row_button(
+    text: &str,
+    enabled: bool,
+    checked: bool,
+    shortcut: Option<&str>,
+) -> gtk::Button {
     let button = gtk::Button::new();
     button.add_css_class("okp-command-row");
-    button.set_sensitive(command.enabled);
-    if command.checked {
+    button.set_sensitive(enabled);
+    if checked {
         button.add_css_class("is-selected");
     }
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let check = selection_check_icon();
-    check.set_opacity(if command.checked { 1.0 } else { 0.0 });
+    check.set_opacity(if checked { 1.0 } else { 0.0 });
     row.append(&check);
 
-    let label = gtk::Label::new(Some(&command.label));
+    let label = gtk::Label::new(Some(text));
     label.add_css_class("okp-command-row-label");
     label.set_xalign(0.0);
     label.set_hexpand(true);
     label.set_ellipsize(pango::EllipsizeMode::End);
     row.append(&label);
 
-    if let Some(shortcut) = &command.shortcut {
+    if let Some(shortcut) = shortcut {
         let shortcut = gtk::Label::new(Some(shortcut));
         shortcut.add_css_class("okp-command-shortcut");
         shortcut.set_xalign(1.0);
@@ -724,7 +751,7 @@ fn player_command_button(command: &ResolvedPlayerCommand) -> gtk::Button {
     }
 
     button.set_child(Some(&row));
-    button.update_property(&[gtk::accessible::Property::Label(&command.label)]);
+    button.update_property(&[gtk::accessible::Property::Label(text)]);
     button
 }
 

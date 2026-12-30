@@ -1339,6 +1339,7 @@ mod tests {
                     zoom: 1.5,
                     ..VideoGeometry::default()
                 }),
+                av1: None,
             },
         };
         let mut history = History::default();

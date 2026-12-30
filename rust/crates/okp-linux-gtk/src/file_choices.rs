@@ -108,6 +108,11 @@ impl ServerFilm {
 }
 
 impl ViewerChoices {
+    /// Whether AV1 was chosen for the open video, or H.264 again.
+    pub(crate) fn av1(&self) -> Option<bool> {
+        self.file.chosen.av1
+    }
+
     /// For a queue that is brought back: its picks go with it. What was chosen for its file is
     /// given back once that is open.
     /// `same_file`: it is the one that was open there.
@@ -140,6 +145,7 @@ fn per_file(choices: &Preferences) -> Preferences {
         secondary_subtitle_track_id: choices.secondary_subtitle_track_id,
         subtitle_delay: choices.subtitle_delay,
         audio_delay: choices.audio_delay,
+        av1: choices.av1,
         ..Preferences::default()
     }
 }
@@ -166,6 +172,7 @@ pub(crate) fn opens(
         || state.media_load_state == network_media::MediaLoadState::Failed)
         && current_history_source(state)
             .is_some_and(|open| crate::queue_resume::same_title(&open, source));
+    crate::av1_choice::opens(state);
     let queue_step = state.queue_step;
     let before = state.current_url.as_deref();
     // A film that the viewer opens in the Library loads as a row of its new queue too.

@@ -98,6 +98,20 @@ pub struct ResolveCompletion {
     pub(crate) probed_tracks: Option<okp_core::youtube_stream::ProbedVodTracks>,
 }
 
+impl ResolveCompletion {
+    /// Play the AV1 track in the place of the H.264 one. False without one.
+    pub fn choose_av1(&mut self) -> bool {
+        let chosen = self
+            .outcome
+            .as_mut()
+            .is_ok_and(ResolvedUrlStream::choose_av1);
+        if chosen {
+            self.probed_tracks = None; // the first bytes are of the other track
+        }
+        chosen
+    }
+}
+
 struct ActiveResolution {
     generation: u64,
     executable: PathBuf,
