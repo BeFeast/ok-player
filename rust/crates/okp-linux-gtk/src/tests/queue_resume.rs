@@ -3122,6 +3122,59 @@ fn the_waiting_video_that_a_session_tried_under_a_song_comes_back_with_its_publi
 }
 
 #[test]
+fn switching_to_private_reopens_the_shared_video_in_the_same_queue_row() {
+    use okp_core::replay_library::{Client, Metadata, PlaybackStream, State, Video, VideoId};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    let copy = run.save_a_copy(&folder);
+    toggle_play_pause(&run.state);
+    run.plays_the_copy(&copy);
+    run.answer_with(&folder, NEVER);
+
+    let id = VideoId::from_url(PAGE).unwrap();
+    let file_url = "/v1/videos/SameVideo01/file".to_owned();
+    let video = Video {
+        id,
+        state: State::Ready,
+        metadata: Metadata::default(),
+        progress_revision: Some(4),
+        position_ms: 77_000,
+        error: None,
+        file_url: Some(file_url),
+    };
+    let client = Client::new(
+        "https://example.invalid",
+        "synthetic-token",
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let stream = PlaybackStream::open(&client, &video).unwrap();
+    {
+        let mut state = run.state.borrow_mut();
+        state.replay_engine_path = None;
+        state.resolved_engine_url = Some(stream.url().to_owned());
+        state.replay_library_stream = Some(stream);
+    }
+    let rows = run.items();
+    let index = run.index();
+    run.private(true);
+    let state = run.state.borrow();
+    assert!(state.replay_library_stream.is_none());
+    assert!(state.resolved_engine_url.is_none());
+    assert_eq!(state.current_url.as_deref(), Some(PAGE));
+    assert_eq!(
+        state.media_load_state,
+        network_media::MediaLoadState::Loading
+    );
+    assert_eq!(state.playlist.list().items(), rows.as_slice());
+    assert_eq!(state.playlist.list().current_index(), index);
+}
+
+#[test]
 fn a_private_video_that_is_tried_again_after_the_session_plays_no_saved_copy() {
     for private in [true, false] {
         let folder = Folder::new();

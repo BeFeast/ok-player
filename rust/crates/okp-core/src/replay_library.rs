@@ -85,15 +85,13 @@ pub fn milliseconds(seconds: f64) -> Option<u64> {
 }
 
 pub fn resume_position(position_ms: u64, duration_ms: Option<u64>) -> u64 {
-    match duration_ms {
-        Some(duration)
-            if duration > 0
-                && position_ms >= duration.saturating_sub((duration / 20).min(30_000)) =>
-        {
-            0
-        }
-        _ => position_ms,
+    if let Some(duration) = duration_ms.filter(|duration| *duration > 0)
+        && position_ms as f64
+            >= crate::recents_shelf::completion_start(duration as f64 / 1000.0) * 1000.0
+    {
+        return 0;
     }
+    position_ms
 }
 
 mod progress;

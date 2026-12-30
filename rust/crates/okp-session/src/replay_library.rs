@@ -1,6 +1,6 @@
 //! Background coordination shared by the native engine session and the Linux shell.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +40,8 @@ pub struct ReplayLibrary {
     opened: Option<(u64, VideoId, u64)>,
     progress_file: Option<PathBuf>,
     retained: ProgressJournal,
-    deleted: std::collections::HashSet<VideoId>,
+    deleted: HashSet<VideoId>,
+    refused: HashSet<VideoId>,
     resolved: Option<ResolvedMetadata>,
 }
 
@@ -65,7 +66,6 @@ struct Watching {
     synced_position: Option<u64>,
     cursor: Option<ProgressCursor>,
     superseded: bool,
-    refused: bool,
     completed: bool,
     playing: bool,
     metadata: Metadata,
@@ -218,6 +218,7 @@ impl ReplayLibrary {
         self.enabled = Some((address, token));
         self.retained = ProgressJournal::default();
         self.deleted.clear();
+        self.refused.clear();
         if !self.private {
             self.restore_progress();
         }
@@ -422,7 +423,10 @@ impl ReplayLibrary {
         .flatten()
         {
             match reply {
-                Reply::Collection(videos) => self.videos = videos,
+                Reply::Collection(mut videos) => {
+                    videos.retain(|video| !self.deleted.contains(&video.id));
+                    self.videos = videos;
+                }
                 Reply::Video(video, generation, synced, cursor, superseded) => {
                     if self.deleted.contains(&video.id) {
                         continue;
@@ -469,13 +473,7 @@ impl ReplayLibrary {
                 Reply::Refused(id, generation) => {
                     self.pending
                         .retain(|watching| watching.id != id || watching.generation != generation);
-                    if let Some(active) = self
-                        .active
-                        .as_mut()
-                        .filter(|watching| watching.id == id && watching.generation == generation)
-                    {
-                        active.refused = true;
-                    }
+                    self.refused.insert(id);
                 }
                 Reply::Saved(video) => self.upsert(video),
                 Reply::Deleted(id) => {
@@ -500,7 +498,9 @@ impl ReplayLibrary {
                 .entry(id)
                 .or_default()
                 .finished(now, &result);
-            if let Ok(Some(video)) = result {
+            if let Ok(Some(video)) = result
+                && !self.deleted.contains(&video.id)
+            {
                 self.upsert(video);
             }
         }
@@ -551,7 +551,6 @@ impl ReplayLibrary {
                 synced_position: None,
                 cursor,
                 superseded: false,
-                refused: false,
                 completed: false,
                 playing: false,
                 metadata: Metadata::default(),
@@ -598,8 +597,11 @@ impl ReplayLibrary {
             }
         }
 
-        self.pending
-            .retain(|pending| now.duration_since(pending.sampled_at) < PENDING_TIMEOUT);
+        self.pending.retain(|pending| {
+            !self.deleted.contains(&pending.id)
+                && !self.refused.contains(&pending.id)
+                && now.duration_since(pending.sampled_at) < PENDING_TIMEOUT
+        });
         if self.upload_worker.is_none()
             && let Some(cache) = cache
         {
@@ -609,6 +611,8 @@ impl ReplayLibrary {
                 .chain(self.pending.iter())
                 .find(|watching| {
                     watching.eligible
+                        && !self.deleted.contains(&watching.id)
+                        && !self.refused.contains(&watching.id)
                         && self
                             .videos
                             .iter()
@@ -643,7 +647,7 @@ impl ReplayLibrary {
             self.checkpoint_write(&watched);
             self.worker = spawn(move || synchronize(&client, &watched));
         } else if let Some(active) = self.active.as_mut().filter(|a| {
-            if a.refused || self.deleted.contains(&a.id) {
+            if self.refused.contains(&a.id) || self.deleted.contains(&a.id) {
                 return false;
             }
             let unresolved = self

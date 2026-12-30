@@ -628,6 +628,12 @@ pub(crate) fn load_saved_copy(
     let result = {
         let state = state.borrow();
         let mut options = vec![("ytdl", "no".to_owned())];
+        if let Some(seconds) = split
+            .start
+            .filter(|start| start.is_finite() && *start >= 0.0)
+        {
+            options.push(("start", format!("{seconds:.3}")));
+        }
         if let Some(title) = replay_title
             .as_deref()
             .map(str::trim)
