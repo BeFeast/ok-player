@@ -84,7 +84,11 @@ pub fn select_replay_start(
             preferred
         }
     });
-    let write = if blank || position.abs_diff(preferred) <= START_TOLERANCE_MS {
+    let server_start = resume_position(video.position_ms, video.metadata.duration_ms);
+    let write = if blank
+        || position.abs_diff(preferred) <= START_TOLERANCE_MS
+        || position.abs_diff(server_start) <= START_TOLERANCE_MS
+    {
         ReplayWrite::Immediate(cursor)
     } else {
         ReplayWrite::Deferred {

@@ -485,6 +485,7 @@ impl ReplayLibrary {
                             if watching.generation == generation {
                                 watching.synced_position = synced.or(watching.synced_position);
                                 watching.cursor = cursor;
+                                watching.deferred &= cursor.is_none();
                                 watching.superseded |= superseded;
                             } else if !watching.deferred
                                 && let Some(new) = cursor

@@ -2197,7 +2197,10 @@ pub(crate) fn load_chosen_item(
             if let Some(page) = page {
                 split.url = page.into_url();
             }
-            let loaded = load_media_url_source(state, &split, intent, None, private);
+            let can_open_now = !crate::queue_resume::opens_later(state, &split.url);
+            let loaded =
+                (!private && can_open_now && load_library_copy(state, &split, intent, true))
+                    || load_media_url_source(state, &split, intent, None, private);
             // A page URL an `ok-player:` link queued arms the replay cache when it is reached,
             // exactly as it would have had the link opened it.
             // Nothing of a private queue is left on the disk.
