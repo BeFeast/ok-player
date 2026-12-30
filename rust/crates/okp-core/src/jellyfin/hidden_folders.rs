@@ -173,7 +173,6 @@ impl HiddenFolders {
         self.state().due = None;
     }
 
-    #[cfg(test)]
     pub(super) fn hides_some(&self) -> bool {
         !self.state().hidden.is_empty()
     }

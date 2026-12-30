@@ -78,6 +78,15 @@ pub(super) fn add_date(projected: &mut Value, row: &Value) {
 }
 
 impl Viewing {
+    /// Only playback actually observed under this policy can continue through a folder refresh.
+    pub(super) fn is_playing(&self, item: Uuid) -> bool {
+        self.places.with(|kept| {
+            kept.active
+                .iter()
+                .any(|open| open.item == item && open.observed_playing && !open.unproven)
+        })
+    }
+
     pub(super) fn account(&self) -> Option<&str> {
         self.identity.as_deref()
     }

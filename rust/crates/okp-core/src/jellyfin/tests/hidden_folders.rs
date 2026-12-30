@@ -488,8 +488,8 @@ fn a_video_in_a_hidden_folder_is_on_no_shelf_and_is_not_opened_from_one() {
     assert_eq!(on_home(&history["home"]), THE_REST);
     let similar = request(&mut client, json!({"action":"similar","id":hex(OPEN_FILM)}));
     assert_eq!(ids(&similar["items"]), [LETTER_FILM]);
-    // Nothing was asked for a single row or folder.
-    assert_eq!((fake.asked(FOLDERS), fake.asked("/Ancestors")), (1, 0));
+    // Only the explicit lookup needed ancestry while the list was in flight.
+    assert_eq!((fake.asked(FOLDERS), fake.asked("/Ancestors")), (1, 1));
 }
 
 #[test]
@@ -1069,4 +1069,34 @@ fn first_empty_folder_list_releases_home_without_another_shelf_request() {
     assert_eq!(on_home(&reply["home"]), EVERYTHING);
     assert!(reply["refill"].is_null());
     assert_eq!(fake.asked(FOLDERS), 1);
+}
+
+#[test]
+fn lookup_checks_one_title_while_the_list_is_pending_and_after_it_arrives() {
+    for pending in [true, false] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        let mut client = fake.client(&dir);
+        if pending {
+            fake.lists(List::Waits);
+            folders(&mut client);
+        } else {
+            settled(&mut client);
+        }
+        let lookup = |client: &mut Jellyfin, n| {
+            request(
+                client,
+                json!({
+                    "action":"play","lookup":true,"id":hex(n)
+                }),
+            )
+        };
+        let public = lookup(&mut client, OPEN_FILM);
+        assert!(public["stream"].is_string(), "{public}");
+        let hidden = lookup(&mut client, HIDDEN_FILM);
+        assert_eq!(
+            hidden["error"], "This title is hidden by your Jellyfin folder settings.",
+            "{hidden}"
+        );
+        assert!(hidden["stream"].is_null());
+    }
 }

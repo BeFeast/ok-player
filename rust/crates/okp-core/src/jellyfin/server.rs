@@ -89,6 +89,7 @@ pub(super) enum Failure {
     /// A title asked for by its id is not there, or it is in a library that is closed to the account, or
     /// the content policy hides it. Which one is not said.
     NotListed,
+    Hidden,
 }
 
 impl Failure {
@@ -134,6 +135,7 @@ impl Failure {
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
             Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
             Self::NotKept => super::NOT_KEPT,
+            Self::Hidden => "This title is hidden by your Jellyfin folder settings.",
             Self::NotListed => "This title is not in your Jellyfin library now.",
             Self::HistoryStore => "Could not save this profile’s Jellyfin history or preference.",
             Self::InvalidRange => {

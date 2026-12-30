@@ -1433,7 +1433,7 @@ impl Jellyfin {
                         let found;
                         let mut edition = edition;
                         let row = match self.catalogue.row(&id) {
-                            Err(_) if lookup && !visibility.folders().waiting() => {
+                            Err(_) if lookup => {
                                 match self.scope {
                                     Scope::Configured => {}
                                     // The policy did not get through.
@@ -1442,7 +1442,7 @@ impl Jellyfin {
                                 }
                                 let item =
                                     Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
-                                found = title(server, visibility, item, self.viewing.private)?;
+                                found = title(server, visibility, item, &self.viewing)?;
                                 &found
                             }
                             listed => listed?,
@@ -1690,14 +1690,17 @@ fn title(
     server: &Server,
     visibility: &Visibility,
     item: Uuid,
-    private: bool,
+    viewing: &viewing::Viewing,
 ) -> Result<Value, Failure> {
     visibility.retry_absent();
     let reply = server.get(
         "/Items",
         &[
             ("ids", &item.simple().to_string()),
-            ("enableUserData", if private { "false" } else { "true" }),
+            (
+                "enableUserData",
+                if viewing.private { "false" } else { "true" },
+            ),
             ("fields", fields(true)),
             ("collapseBoxSetItems", "false"),
             ("limit", "1"),
@@ -1706,7 +1709,25 @@ fn title(
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
     match rows.as_slice() {
         [] => Err(Failure::NotListed),
-        [row] => allowed(server, visibility, item, row),
+        [row] => {
+            let title = allowed(server, visibility, item, row)?;
+            let folders = visibility.folders();
+            if !viewing.is_playing(item) {
+                if folders.waiting() || folders.hides_some() {
+                    visibility.prepare_found(server, rows)?;
+                    if !visibility.permits_found(row) {
+                        return Err(Failure::Hidden);
+                    }
+                }
+                // The complete list may have arrived while the ancestry was in flight.
+                if !folders.waiting()
+                    && (folders.hides_row(row) || folders.hides(&item.simple().to_string()))
+                {
+                    return Err(Failure::Hidden);
+                }
+            }
+            Ok(title)
+        }
         _ => Err(Failure::InvalidReply),
     }
 }
