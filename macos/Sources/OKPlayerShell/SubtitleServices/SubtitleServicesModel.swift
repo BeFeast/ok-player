@@ -54,10 +54,11 @@ final class SubtitleServicesModel {
                 job = ""
                 reference = ""
                 confirmation = nil
+                unsent = nil
             }
         }
     }
-    var token = ""
+    var token = "" { didSet { if oldValue != token { unsent = nil } } }
     var reference = ""
     var job = ""
     var offset = "0"
@@ -65,6 +66,9 @@ final class SubtitleServicesModel {
     var end: String
     var selectedTrack = 0
     var confirmation: Confirmation?
+    /// Confirmed, but YouTube did not give the sound, so nothing was sent. It can be tried again
+    /// without another confirmation.
+    private(set) var unsent: Confirmation?
     private(set) var tracks: [SubtitleAudio.Choice] = []
     private(set) var serverTracks: [JellyfinSubtitleTrack] = []
     /// The one chosen on the page of the film.
@@ -156,6 +160,7 @@ final class SubtitleServicesModel {
         stopWatching()
         cancelExtraction()
         confirmation = nil
+        unsent = nil
         wyzieKey = ""
         token = ""
         releases = nil
@@ -367,19 +372,32 @@ final class SubtitleServicesModel {
         }
     }
 
-    func prepare() async {
-        guard active, !privateSession else { return }
+    func prepare() async { confirmation = await checkedPlan() }
+
+    func tryAgain() async {
+        guard let agreed = unsent else { return }
+        guard let plan = await checkedPlan() else { return }
+        // The viewer agreed to this server and this interval, and to nothing else.
+        if plan.origin == agreed.origin, plan.start == agreed.start, plan.end == agreed.end {
+            await generate(plan)
+        } else {
+            confirmation = plan
+        }
+    }
+
+    private func checkedPlan() async -> Confirmation? {
+        guard active, !privateSession else { return nil }
         guard configured else {
             problem = Self.notConfigured
-            return
+            return nil
         }
         let choice = tracks.first(where: { $0.id == selectedTrack })
         guard isStream || choice != nil,
               let reply = await perform("prepare", isYouTube ? "Checking the video…" : "Checking the interval…",
                                         ["server": server, "token": token, "start": start, "end": end,
                                          "duration": duration], online: true),
-              let origin = reply.origin, let start = reply.start, let end = reply.end else { return }
-        confirmation = Confirmation(origin: origin, choice: choice, start: start, end: end, youtube: isYouTube)
+              let origin = reply.origin, let start = reply.start, let end = reply.end else { return nil }
+        return Confirmation(origin: origin, choice: choice, start: start, end: end, youtube: isYouTube)
     }
 
     /// No upload until the user has reviewed the origin, audio and archive policy.
@@ -387,6 +405,7 @@ final class SubtitleServicesModel {
     func generate(_ plan: Confirmation) async {
         confirmation = nil
         guard active, !privateSession, !busy, !Task.isCancelled else { return }
+        unsent = nil
         extracting = true
         var clip: SubtitleAudio.Clip?
         defer { clip?.remove(); extracting = false }
@@ -394,6 +413,7 @@ final class SubtitleServicesModel {
             let reply = await perform("extract", isYouTube ? "Fetching the audio of this video…" : "Preparing audio on Jellyfin…",
                                       online: true)
             guard reply?.ready == true, extracting, active, !privateSession, !Task.isCancelled else {
+                if isYouTube, active, !privateSession, let problem, problem != Self.canceled { unsent = plan }
                 if let bytes = try? JSONSerialization.data(withJSONObject: [
                     "action": "discard", (isYouTube ? "youtube" : "jellyfin"): true, "private": true
                 ] as [String: Any]) { _ = await send(bytes) }

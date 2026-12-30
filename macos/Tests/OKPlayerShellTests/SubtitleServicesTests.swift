@@ -670,6 +670,56 @@ extension SubtitleServicesTests {
     }
 
     @MainActor
+    func testARefusedSoundIsTriedAgainWithoutAnotherConfirmationAsLongAsNothingWasSent() async throws {
+        var actions: [String] = []
+        var refuses = true
+        var end = 754.0
+        let model = youtubeModel { data in
+            let request = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let action = request["action"] as? String ?? ""
+            actions.append(action)
+            switch action {
+            case "prepare": return .init(origin: "https://scribe.example.invalid", start: 0, end: end)
+            case "extract": return refuses ? .init(error: "YouTube did not give the audio.") : .init(ready: true)
+            case "discard": return .init()
+            case "upload": return .init(error: "The connection broke.")
+            default: XCTFail(action); return .init()
+            }
+        }
+        model.server = "https://scribe.example.invalid"
+        model.token = "fixture"
+        await model.tryAgain()
+        XCTAssertTrue(actions.isEmpty, "nothing was confirmed yet")
+        await model.prepare()
+        await model.generate(try XCTUnwrap(model.confirmation))
+        XCTAssertEqual(model.problem, "YouTube did not give the audio.")
+        XCTAssertNotNil(model.unsent)
+        XCTAssertNil(model.note)
+
+        // Another length is not what the viewer agreed to.
+        end = 900
+        await model.tryAgain()
+        XCTAssertEqual(model.confirmation?.end, 900)
+        XCTAssertEqual(actions, ["prepare", "extract", "discard", "prepare"])
+
+        model.confirmation = nil
+        end = 754
+        refuses = false
+        actions = []
+        await model.tryAgain()
+        XCTAssertNil(model.confirmation)
+        XCTAssertEqual(actions, ["prepare", "extract", "upload"])
+        XCTAssertNil(model.unsent, "Scribe may have the audio now: the next time is confirmed again")
+
+        refuses = true
+        await model.prepare()
+        await model.generate(try XCTUnwrap(model.confirmation))
+        XCTAssertNotNil(model.unsent)
+        model.token = "another account"
+        XCTAssertNil(model.unsent)
+    }
+
+    @MainActor
     func testYouTubeTranscriptionInAPrivateSessionSendsNothing() async {
         var requests = 0
         let model = youtubeModel(privacy: { true }) { _ in requests += 1; return .init() }

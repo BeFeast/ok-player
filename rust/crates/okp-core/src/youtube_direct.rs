@@ -1028,4 +1028,68 @@ mod tests {
         );
         stop.store(true, Ordering::Release);
     }
+
+    /// The guest of the video that plays stays its guest while its sound is fetched for Scribe.
+    #[test]
+    fn a_download_neither_uses_nor_replaces_the_guest_that_plays() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let visitors = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&visitors);
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                while !head.ends_with("\r\n\r\n") {
+                    let from = head.len();
+                    if reader.read_line(&mut head).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some((name, value)) = head[from..].split_once(':') {
+                        match name.to_ascii_lowercase().as_str() {
+                            "content-length" => length = value.trim().parse().unwrap(),
+                            "x-goog-visitor-id" => {
+                                seen.lock().unwrap().push(value.trim().to_owned());
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let body = if head.starts_with("GET /sw.js_data") {
+                    r#")]}'
+[["yt.sw.adr",null,[[["en","IL",null,"203.0.113.1",null,null,null,null,null,null,null,"","","vis_other"]]]]]"#
+                } else if head.starts_with("POST ") {
+                    // Playable, but without a stream. The guest is kept before that is known.
+                    r#"{"playabilityStatus":{"status":"OK"}}"#
+                } else {
+                    r#"{"VISITOR_DATA":"vis_page"}{"videoPrimaryInfoRenderer":{"videoId":"fixture0005"}}"#
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let playing = GuestPlayer::with_origin(origin);
+        assert!(
+            playing
+                .inner
+                .store_visitor("vis_playing", &ResolveControl::new())
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let result = crate::youtube_audio::fetch_with(
+            &playing,
+            "https://www.youtube.com/watch?v=fixture0005",
+            folder.path(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(result, Err(crate::youtube_audio::NoAudio::Refused));
+        assert_eq!(*visitors.lock().unwrap(), ["vis_page", "vis_other"]);
+        let pool = playing.inner.visitors.lock().unwrap();
+        assert_eq!(pool.visitor.as_ref().unwrap().0, "vis_playing");
+    }
 }

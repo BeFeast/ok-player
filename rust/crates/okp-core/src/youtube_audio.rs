@@ -20,9 +20,11 @@ const MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// YouTube slows down a request for more than about ten megabytes.
 const PIECE: u64 = 8 * 1024 * 1024;
 /// YouTube tells about three guests in ten where the sound is and then answers 403 for it. That
-/// stays so for this guest, and another one gets the sound at once (measured on 2026-12-30). One
-/// more is asked, as playback does after a refusal.
-const GUESTS: usize = 2;
+/// stays so for this guest, and another one gets the sound at once (measured on 2026-12-30). More
+/// requests from one address could cost the viewer the playback of YouTube.
+const GUESTS: usize = 3;
+/// Guests that YouTube refuses the player itself, for example until they sign in.
+const REFUSALS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoAudio {
@@ -40,8 +42,9 @@ pub fn fetch(page: &str, folder: &Path, cancel: &AtomicBool) -> Result<PathBuf, 
     fetch_with(&GuestPlayer::default(), page, folder, cancel)
 }
 
-fn fetch_with(
-    guest: &GuestPlayer,
+/// `playing` lends its address only: its guest and its connections belong to the video that plays.
+pub(crate) fn fetch_with(
+    playing: &GuestPlayer,
     page: &str,
     folder: &Path,
     cancel: &AtomicBool,
@@ -54,23 +57,20 @@ fn fetch_with(
         }
     };
     go_on()?;
+    let own = playing.fresh();
     let id = youtube_video_id(page).ok_or(NoAudio::Unknown)?;
-    let html = guest.watch_page(&id);
+    let html = own.watch_page(&id);
     go_on()?;
     let html = html.ok_or(NoAudio::Unknown)?;
     if !is_public(&html, &id)? {
         return Err(NoAudio::NotPublic);
     }
-    let other = guest.fresh();
     with_guests(
         |number| match number {
             0 => GuestPlayer::guest_of(&html),
-            _ => other.new_guest(),
+            _ => own.new_guest(),
         },
-        |number, visitor| {
-            let player = if number == 0 { guest } else { &other };
-            player.sound(&id, page, visitor)
-        },
+        |visitor| own.sound(&id, page, visitor),
         folder,
         cancel,
     )
@@ -79,11 +79,11 @@ fn fetch_with(
 /// Ask as one guest after another until one gets the sound.
 fn with_guests(
     guests: impl Fn(usize) -> Option<String>,
-    sound: impl Fn(usize, &str) -> Option<Sound>,
+    sound: impl Fn(&str) -> Option<Sound>,
     folder: &Path,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, NoAudio> {
-    let mut asked = Vec::new();
+    let (mut asked, mut refusals) = (Vec::new(), 0);
     for number in 0..GUESTS {
         if cancel.load(Ordering::Acquire) {
             return Err(NoAudio::Canceled);
@@ -91,9 +91,13 @@ fn with_guests(
         let Some(guest) = guests(number).filter(|guest| !asked.contains(guest)) else {
             continue;
         };
-        let found = sound(number, &guest);
+        let found = sound(&guest);
         asked.push(guest);
         let Some(sound) = found else {
+            refusals += 1;
+            if refusals == REFUSALS {
+                break;
+            }
             continue;
         };
         let extension = match sound.extension.as_str() {
@@ -371,7 +375,7 @@ mod tests {
                 let guest = guests.get(number)?;
                 (*guest != "-").then(|| (*guest).to_owned())
             },
-            |_, guest| {
+            |guest| {
                 asked.lock().unwrap().push(guest.to_owned());
                 match guest {
                     _ if guest.starts_with("no") => None,
@@ -404,6 +408,8 @@ mod tests {
         for (guests, asked, requests) in [
             (&["good"][..], &["good"][..], 1),
             (&["403a", "good"], &["403a", "good"], 2),
+            (&["403a", "403b", "good"], &["403a", "403b", "good"], 3),
+            (&["403a", "403a", "good"], &["403a", "good"], 2),
             (&["-", "good"], &["good"], 1),
             (&["no", "good"], &["no", "good"], 1),
         ] {
@@ -420,8 +426,8 @@ mod tests {
     fn the_search_for_a_guest_ends() {
         let go = AtomicBool::new(false);
         for (guests, asked, requests) in [
-            (&["403a", "403b", "good"], 2, 2),
-            (&["403a", "403a", "good"], 1, 1),
+            (&["403a", "403b", "403c", "good"], 3, 3),
+            (&["403a", "403a", "403a", "good"], 1, 1),
             (&["no1", "no2", "good"], 2, 0),
         ] {
             let (result, by, made) = over(guests, &go);
@@ -432,5 +438,26 @@ mod tests {
         }
         let (result, asked, _) = over(&["good"], &AtomicBool::new(true));
         assert_eq!((result, asked.len()), (Err(NoAudio::Canceled), 0));
+    }
+
+    #[test]
+    fn a_cancel_between_two_guests_ends_the_search() {
+        let folder = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let asked = Mutex::new(0);
+        let result = with_guests(
+            |number| Some(number.to_string()),
+            |_| {
+                *asked.lock().unwrap() += 1;
+                cancel.store(true, Ordering::Release);
+                None
+            },
+            folder.path(),
+            &cancel,
+        );
+        assert_eq!(
+            (result, *asked.lock().unwrap()),
+            (Err(NoAudio::Canceled), 1)
+        );
     }
 }
