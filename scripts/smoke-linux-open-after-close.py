@@ -32,6 +32,16 @@ def wait_for(description, condition, timeout=20):
 SLOW_DISK_SECONDS = 0.3
 
 
+def free_directory(output):
+    """`output`, or one beside it. ci-check.sh runs the same command again after status 75, and what the
+    first try has left there tells how slow the machine was."""
+    directory, number = output, 1
+    while directory.exists():
+        number += 1
+        directory = output.with_name(f"{output.name}-{number}")
+    return directory
+
+
 def disk_took(log, ended):
     """How long the real flush of the queue took, or how long it had when the player ended. None when
     the player did not even wait for it to begin."""
@@ -270,6 +280,7 @@ if __name__ == "__main__":
     if session:
         run(str(binary), output)
     else:
+        output = free_directory(output)
         command = ["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                    "--session", str(binary), str(output)]
         if not os.environ.get("DISPLAY"):
