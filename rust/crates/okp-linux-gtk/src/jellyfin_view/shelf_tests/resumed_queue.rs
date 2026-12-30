@@ -12,7 +12,7 @@ const DOCUMENT: &str = "queue-resume-jellyfin.json";
 
 impl Player {
     /// A start of the player that nobody signed in yet, with its engine.
-    fn plain_start(folder: &Path) -> Self {
+    pub(super) fn plain_start(folder: &Path) -> Self {
         let state = Rc::new(RefCell::new(PlayerState {
             settings: settings::SettingsStore::open_at(folder.join("settings.json")),
             history: history::HistoryStore::open_test(folder.join("history.json")),
@@ -29,7 +29,7 @@ impl Player {
     }
 
     /// The film of the last start is on screen and waits.
-    fn shows_the_film(&self) -> String {
+    pub(super) fn shows_the_film(&self) -> String {
         self.until("the queue is shown", || {
             poll_queue_resume(&self.state);
             self.state.borrow().current_url.is_some()
@@ -51,7 +51,7 @@ impl Player {
         state.mpv.as_ref().unwrap().observed_playback_state()
     }
 
-    fn paused_at(&self, place: f64) -> bool {
+    pub(super) fn paused_at(&self, place: f64) -> bool {
         let playback = self.playback();
         playback.paused
             && playback
@@ -64,7 +64,7 @@ impl Player {
         self.folder.join(DOCUMENT)
     }
 
-    fn close(self) {
+    pub(super) fn close(self) {
         if let Some(writer) = save_queue_for_next_start(&self.state, WAIT) {
             writer.join().unwrap();
         }

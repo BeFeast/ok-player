@@ -458,28 +458,120 @@ fn a_parked_film_keeps_its_files_when_the_sign_in_expires_but_not_after_sign_out
     });
 }
 
-/// #1753 and #1762 together, with a real engine and the polls of the window. The server goes away while
-/// the viewer seeks. Retry goes on where the film was played, with the subtitles that it had.
+/// The server goes away while the viewer seeks. Retry goes on where the film was played, with the
+/// subtitles that it had, and so does the way back from a `song` that starts while the seek still waits
+/// (#1825). With a real engine and the polls of the window.
+fn breaks_off_and_goes_on(
+    (player, server): (&Player, &Server),
+    second: Option<&str>,
+    private: bool,
+    song: bool,
+    what: &str,
+) {
+    use network_media::MediaLoadState::{Failed, Playing};
+    let toast = crate::StatusToast::new();
+    let look = || polls_of_the_window(player, &toast);
+    let load = || player.state.borrow().media_load_state;
+    if private {
+        crate::playback::switch_private_session(&player.state);
+    }
+    assert!(crate::playback::seek_absolute(&player.state, 40.0));
+    player.until("further on", || {
+        look();
+        place(player).is_some_and(|at| (40.3..60.0).contains(&at))
+    });
+    let (stream, before) = (player.stream(), asked(server));
+    let gone = if song {
+        &server.host.hangs
+    } else {
+        &server.host.away
+    };
+    gone.store(true, Ordering::SeqCst);
+    assert!(crate::playback::seek_absolute(&player.state, 1500.0));
+    let played = if song {
+        player.until("the seek waits", || {
+            look();
+            place(player).is_some_and(|at| at > 1000.0)
+        });
+        crate::music_lane::sync_loaded(&player.state, true); // as the window does
+        player.play_song("over.wav");
+        let parked = crate::music_lane::parked_summary(&player.state.borrow());
+        parked.expect("the film waits under the song").2
+    } else {
+        player.until("the card", || {
+            look();
+            load() == Failed
+        });
+        let state = player.state.borrow();
+        let card = state.last_load_diagnostic.as_ref().unwrap();
+        assert_eq!(card.message, okp_session::repeat_round::BROKE_OFF, "{what}");
+        state.mpv.as_ref().unwrap().last_place().unwrap()
+    };
+    assert!((40.0..70.0).contains(&played), "{what}: {played}");
+    gone.store(false, Ordering::SeqCst);
+    if song {
+        player.return_to_film();
+        player.settle();
+    } else {
+        crate::playlist_ops::retry_failed_media(&player.state);
+    }
+    player.until("it goes on", || {
+        look();
+        player.state.borrow().current_url.as_deref() == Some(stream.as_str())
+            && load() == Playing
+            && place(player).is_some_and(|at| at > played - 1.5)
+    });
+    let at = place(player).unwrap();
+    assert!((at - played).abs() < 3.0, "{what}: {at}, not {played}");
+    has(player, Some("rus"), second, what);
+    if private {
+        assert_eq!(asked(server), before, "nothing is asked for in one");
+    }
+}
+
+fn polls_of_the_window(player: &Player, toast: &crate::StatusToast) {
+    crate::track_popovers::drain_mpv_events(&player.state, toast);
+    crate::playlist_ops::refresh_history(&player.state);
+    crate::playlist_ops::poll_playlist(&player.state);
+    crate::playlist_ops::sync_round(&player.state, Instant::now());
+    crate::queue_resume::poll_queue_resume(&player.state);
+}
+
+fn place(player: &Player) -> Option<f64> {
+    let state = player.state.borrow();
+    let mpv = state.mpv.as_ref().unwrap();
+    mpv.observed_playback_state().time_pos
+}
+
+/// The engine holds less than what is left of the film.
+fn with_a_small_cache(player: Player) -> Player {
+    let small = [
+        ("demuxer-max-bytes".to_owned(), "65536".to_owned()),
+        ("demuxer-max-back-bytes".to_owned(), "0".to_owned()),
+    ];
+    let state = player.state.borrow();
+    state.mpv.as_ref().unwrap().apply_options(&small).unwrap();
+    drop(state);
+    player
+}
+
+const WAYS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+/// #1753 and #1762 together, in a film that was opened now.
 #[test]
 #[ignore = "requires GTK on Wayland or X11"]
 fn a_film_that_breaks_off_during_a_seek_goes_on_there_with_its_subtitles() {
-    use network_media::MediaLoadState::{Failed, Playing};
     on_gtk_thread(|| {
-        // More than the engine and the system hold on the way.
         let media = matroska(1800, "eng");
-        for (private, by_itself) in [(false, false), (false, true), (true, false), (true, true)] {
-            let what = format!("private {private}, on by itself {by_itself}");
+        for (by_itself, (private, song)) in [false, true]
+            .into_iter()
+            .flat_map(|by_itself| WAYS.map(|way| (by_itself, way)))
+        {
+            let what = format!("private {private}, on by itself {by_itself}, song {song}");
             let films = [FILM, OTHER].map(|id| with_files(id, &[HEBREW, RUSSIAN]));
             let server = Server::start_with(films.to_vec(), media.clone());
             let folder = tempfile::tempdir().unwrap();
-            let player = start_player(&server, folder.path());
-            let small = [
-                ("demuxer-max-bytes".to_owned(), "65536".to_owned()),
-                ("demuxer-max-back-bytes".to_owned(), "0".to_owned()),
-            ];
-            let state = player.state.borrow();
-            state.mpv.as_ref().unwrap().apply_options(&small).unwrap();
-            drop(state);
+            let player = with_a_small_cache(start_player(&server, folder.path()));
             open_on_page(&player, &[FILM, OTHER]);
             film_has_loaded(&player);
             there(&player, &["heb", "rus"]);
@@ -494,55 +586,65 @@ fn a_film_that_breaks_off_during_a_seek_goes_on_there_with_its_subtitles() {
                 pick(&player, TrackSlot::SecondarySubtitle, "heb");
             }
             has(&player, Some("rus"), second, "before the break");
+            breaks_off_and_goes_on((&player, &server), second, private, song, &what);
+        }
+    });
+}
+
+/// The same with the film of the last start, whose place the queue keeps too, and Retry asks the queue
+/// first.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_film_of_the_last_start_that_breaks_off_goes_on_there_with_its_subtitles() {
+    use okp_core::jellyfin::{SubtitleChoices, SubtitleMemory};
+    let start = |folder: &Path| {
+        let player = Player::plain_start(folder);
+        let choices = SubtitleChoices::at(folder.join("jellyfin-subtitles.json"));
+        player.state.borrow_mut().server_film.memory = SubtitleMemory::new(choices);
+        with_a_small_cache(player)
+    };
+    on_gtk_thread(move || {
+        let media = matroska(1800, "eng");
+        for (private, song) in WAYS {
+            let what = format!("of the last start, private {private}, song {song}");
+            let films = vec![with_files(FILM, &[HEBREW, RUSSIAN])];
+            let server = Server::start_with(films, media.clone());
+            let folder = tempfile::tempdir().unwrap();
+            let player = start(folder.path());
+            player.sign_in(&server);
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            there(&player, &["heb", "rus"]);
+            pick(&player, TrackSlot::Subtitle, "rus");
+            has(&player, Some("rus"), None, "it is on");
+            assert!(crate::playback::seek_absolute(&player.state, 30.0));
             let toast = crate::StatusToast::new();
-            let look = || {
-                crate::track_popovers::drain_mpv_events(&player.state, &toast);
-                crate::playlist_ops::refresh_history(&player.state);
-                crate::playlist_ops::poll_playlist(&player.state);
-                crate::playlist_ops::sync_round(&player.state, Instant::now());
-                crate::queue_resume::poll_queue_resume(&player.state);
-            };
-            let load = || player.state.borrow().media_load_state;
-            let place = || {
+            player.until("further on", || {
+                polls_of_the_window(&player, &toast);
+                place(&player).is_some_and(|at| (30.2..60.0).contains(&at))
+            });
+            assert!(crate::playback::play_or_pause(&player.state));
+            player.until("it is paused", || {
+                polls_of_the_window(&player, &toast);
                 let state = player.state.borrow();
                 let mpv = state.mpv.as_ref().unwrap();
-                mpv.observed_playback_state().time_pos
-            };
-            if private {
-                crate::playback::switch_private_session(&player.state);
-            }
-            assert!(crate::playback::seek_absolute(&player.state, 20.0));
-            player.until("further on", || {
-                look();
-                place().is_some_and(|at| (20.3..60.0).contains(&at))
+                mpv.observed_playback_state().paused
             });
-            let (stream, before) = (player.stream(), asked(&server));
-            server.host.away.store(true, Ordering::SeqCst);
-            assert!(crate::playback::seek_absolute(&player.state, 1500.0));
-            player.until("the card", || {
-                look();
-                load() == Failed
+            let left = place(&player).unwrap();
+            player.close();
+
+            let player = start(folder.path());
+            player.shows_the_film();
+            player.sign_in(&server);
+            player.until("it is back at its place", || {
+                polls_of_the_window(&player, &toast);
+                let loaded = network_media::MediaLoadState::Playing;
+                player.state.borrow().media_load_state == loaded && player.paused_at(left)
             });
-            let played = {
-                let state = player.state.borrow();
-                let card = state.last_load_diagnostic.as_ref().unwrap();
-                assert_eq!(card.message, okp_session::repeat_round::BROKE_OFF, "{what}");
-                state.mpv.as_ref().unwrap().last_place().unwrap()
-            };
-            assert!((20.0..60.0).contains(&played), "{what}: {played}");
-            server.host.away.store(false, Ordering::SeqCst);
-            crate::playlist_ops::retry_failed_media(&player.state);
-            player.until("it goes on", || {
-                look();
-                load() == Playing && place().is_some_and(|at| at > played - 1.5)
-            });
-            let at = place().unwrap();
-            assert!((at - played).abs() < 3.0, "{what}: {at}, not {played}");
-            assert_eq!(player.stream(), stream, "{what}");
-            has(&player, Some("rus"), second, &what);
-            if private {
-                assert_eq!(asked(&server), before, "nothing is asked for in one");
-            }
+            there(&player, &["heb", "rus"]);
+            has(&player, Some("rus"), None, "it is remembered");
+            assert!(crate::playback::play_or_pause(&player.state));
+            breaks_off_and_goes_on((&player, &server), None, private, song, &what);
         }
     });
 }
