@@ -29,7 +29,8 @@ impl Selection {
 pub(super) struct PageSubtitle {
     pub(super) index: i32,
     pub(super) language: String,
-    pub(super) srt: Arc<str>,
+    pub(super) text: Arc<str>,
+    pub(super) format: &'static str,
 }
 
 impl PageSubtitle {
@@ -277,21 +278,20 @@ pub(super) fn resolve(
                 (1 + tracks.iter().filter(|t| t["external"] == false).count()).to_string(),
             ));
         } else {
-            let language = subtitles::tracks(&source["MediaStreams"])
+            let track = subtitles::tracks(&source["MediaStreams"])
                 .into_iter()
                 .find(|track| track.index == index)
-                .map(|track| track.language)
                 .ok_or(Failure::InvalidRequest)?;
             let version = source["Id"].as_str().ok_or(Failure::InvalidRequest)?;
-            let path = format!(
-                "/Videos/{}/{version}/Subtitles/{index}/0/Stream.srt",
-                item.simple()
-            );
-            let text = match server.get_bytes(&path, &[]).map(String::from_utf8) {
-                Ok(Ok(text)) if subtitles::valid_srt(&text) => text,
-                Err(failure @ (Failure::Expired | Failure::Denied)) => return Err(failure),
+            let result = track.read(server, item, version, Some(&|| !server.stopped()));
+            let language = track.language;
+            let (format, text) = match result {
+                Ok(file) => file,
+                Err(error @ (Failure::Expired | Failure::Denied | Failure::AccountClosed)) => {
+                    return Err(error);
+                }
                 // The film is worth more than its subtitle.
-                _ => {
+                Err(_) => {
                     initial.chosen = Some(subtitles::Chosen::Missing { index, language });
                     continue;
                 }
@@ -299,10 +299,11 @@ pub(super) fn resolve(
             let page = PageSubtitle {
                 index,
                 language,
-                srt: crate::srt::without_reversed_cues(&text).into(),
+                text: text.into(),
+                format,
             };
-            let path = subtitles::page_file(&page.language).ok_or(Failure::Unavailable)?;
-            let file = SubtitleFile::write(Path::new(&path), &page.srt);
+            let path = subtitles::page_file(&page.language, format).ok_or(Failure::Unavailable)?;
+            let file = SubtitleFile::write(Path::new(&path), &page.text);
             initial.file = Some(file.map_err(|_| Failure::Unavailable)?);
             initial.options.push(("sub-file", path.clone()));
             initial.options.push((
