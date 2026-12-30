@@ -1641,6 +1641,12 @@ impl Library {
         self.client.request(ask.to_string().as_bytes());
     }
 
+    /// The server is away, or back, and the library has not heard of it.
+    pub(crate) fn is_away(&self, away: bool) {
+        let status = if away { 503 } else { 0 };
+        self.fails.store(status, Ordering::SeqCst);
+    }
+
     /// A new policy, which does not allow this film.
     pub(crate) fn hides(&mut self, film: &str) {
         film.clone_into(&mut self.hidden.lock().unwrap());

@@ -138,3 +138,49 @@ fn the_marks_of_the_films_go_with_the_queue() {
     quits(session);
     assert!(!marks.exists());
 }
+
+/// The server goes away while a film plays, Retry finds it still away, and the player quits beside the
+/// card. With a queue of this start and with one of the last.
+#[test]
+fn a_retry_while_the_server_is_away_loses_no_queue() {
+    for restored in [false, true] {
+        let said = format!("restored: {restored}");
+        let player = Player::new();
+        let (mut session, mut engine) = player.starts(true);
+        player.adds(&session, SECOND);
+        player.adds(&session, FILM);
+        session.dispatch(&Command::TogglePause {});
+        report_loaded(&session, &engine);
+        if restored {
+            quits(session);
+            (session, engine) = player.starts(true);
+            assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+            report_loaded(&session, &engine);
+        }
+        player.library.lock().unwrap().is_away(true);
+        fail(&session, &engine);
+        let retry = act(&session, PlaylistAction::Jump { index: 0 });
+        assert!(matches!(retry, DispatchResult::Accepted { .. }), "{said}");
+        // What the engine does with the address.
+        let film = |session: &Session| playlist(session).items[0].source.location.clone();
+        let opened_with = film(&session);
+        assert!(okp_core::jellyfin::DirectStream::open(&opened_with).is_none());
+        assert!(okp_core::jellyfin::server_unavailable(&opened_with).is_some());
+        fail(&session, &engine);
+        quits(session);
+
+        // The next start does not reach the server either.
+        assert!(shared(player.root.path()).exists(), "{said}");
+        let (session, engine) = player.starts(true);
+        assert!(wait_for(|| lock(&session.shared.state).relaunch.holding()));
+        assert!(!opened(&engine), "{said}");
+        quits(session);
+
+        player.library.lock().unwrap().is_away(false);
+        let (session, engine) = player.starts(true);
+        assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+        report_loaded(&session, &engine);
+        session.dispatch(&Command::Close {});
+        assert_eq!(titles(&session), ["Second"], "{said}");
+    }
+}

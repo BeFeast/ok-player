@@ -1398,7 +1398,10 @@ impl State {
         position: f64,
     ) -> Option<ResumeQueue> {
         self.capture_as(list, self.playlist.added(), |named| {
-            if named.current() == list.current() {
+            // Nor does one open whose server was away when the viewer pressed Retry.
+            let away = matches!(named.current(), Some(PlaylistItem::Url(url))
+                if okp_core::jellyfin::is_unavailable_playlist_stream(url));
+            if named.current() == list.current() && !away {
                 ResumeQueue::capture(named, position)
             } else {
                 // What plays is a film that now waits like a title that did not open.
