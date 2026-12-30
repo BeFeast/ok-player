@@ -8393,11 +8393,14 @@ impl State {
             && !paused
             && !load_options.same_page
             && !load_options.replaces_copy
-            && self.page_place().is_none()
             && let Command::Open { source, .. } = &resolved
+            && !self.page_waits_for(&source.to_item())
             && source.kind == SourceKind::Url
             && self.replay_cache.is_enabled()
-            && !self.is_open_policy_isolated(self.history.is_private(), Some(&source.location))
+            && !self.history.is_private()
+            && !self.webview_cookies_isolated
+            && !self.url_resolver.account_open(&source.location)
+            && !self.is_url_po_token_isolated(&source.location)
             && !(self.end_failed
                 && self.machine.machine().snapshot().source.as_ref() == Some(&source.to_item()))
         {
@@ -8965,7 +8968,12 @@ impl State {
             self.partial_continuation = None;
             self.pending_replay_fallback = None;
             self.pending_stream_retry = None;
-            self.replay_cache.source_changed();
+            if same_page && let Command::Open { source, .. } = &*command {
+                self.replay_cache
+                    .continue_source(&source.location, self.source_generation);
+            } else {
+                self.replay_cache.source_changed();
+            }
             self.end_failed = false;
             self.pending_subtitles = None;
             if !load_options.same_page {

@@ -788,6 +788,13 @@ impl State {
         result
     }
 
+    pub(super) fn page_waits_for(&self, source: &PlaylistItem) -> bool {
+        self.relaunch
+            .page
+            .as_ref()
+            .is_some_and(|(row, _)| row == source)
+    }
+
     pub(super) fn page_place(&self) -> Option<f64> {
         self.relaunch.page.as_ref().map(|(_, place)| *place)
     }

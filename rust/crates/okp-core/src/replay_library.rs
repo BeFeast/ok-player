@@ -84,20 +84,8 @@ pub fn milliseconds(seconds: f64) -> Option<u64> {
     (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 1000.0).round() as u64)
 }
 
-pub fn resume_position(position_ms: u64, duration_ms: Option<u64>) -> u64 {
-    if let Some(duration) = duration_ms.filter(|duration| *duration > 0)
-        && position_ms as f64
-            >= crate::recents_shelf::completion_start(duration as f64 / 1000.0) * 1000.0
-    {
-        return 0;
-    }
-    position_ms
-}
-
 mod progress;
-pub use progress::{
-    ProgressCursor, ProgressJournal, ReplayStart, ReplayWrite, SavedProgress, select_replay_start,
-};
+pub use progress::{ProgressCursor, ProgressJournal, SavedProgress};
 
 impl Metadata {
     pub fn from_stream(stream: &ResolvedUrlStream) -> Self {
@@ -179,10 +167,6 @@ pub struct Video {
 }
 
 impl Video {
-    pub fn resume_seconds(&self) -> f64 {
-        resume_position(self.position_ms, self.metadata.duration_ms) as f64 / 1000.0
-    }
-
     pub fn needs_upload(&self) -> bool {
         self.state == State::NeedsUpload
             && !self
@@ -235,6 +219,14 @@ impl Client {
     #[cfg(feature = "loopback-fixtures")]
     pub fn for_loopback_fixture(address: &str, token: &str) -> Result<Self, Error> {
         Self::connect(address, token, Arc::new(AtomicBool::new(false)), true)
+    }
+
+    /// Give an individual replay operation an independent cancellation flag.
+    pub fn with_cancellation(&self, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            ..self.clone()
+        }
     }
 
     fn connect(
@@ -411,17 +403,6 @@ impl Client {
         .map(|_| ())
     }
 
-    /// Project only playable records and only the expected same-origin file route.
-    /// Keep the authorization out of the URL and out of persistent playback history.
-    fn playback_url(&self, video: &Video) -> Option<String> {
-        self.check_allowed().ok()?;
-        let expected = video.id.file_path();
-        if !video.state.playable() || video.file_url.as_deref() != Some(expected.as_str()) {
-            return None;
-        }
-        Some(format!("{}{expected}", self.base))
-    }
-
     pub fn upload_cached(
         &self,
         id: &VideoId,
@@ -450,6 +431,9 @@ impl Client {
         let mut file = cache
             .open_pinned_for_read(&candidate)
             .map_err(|_| Error::File)?;
+        let candidate_bytes = candidate.bytes;
+        // Keep the opened file alive without pinning the directory entry during network I/O.
+        drop(candidate);
         // Replay Cache's fingerprint includes the length as a prefix. The service
         // verifies the raw upload bytes, so compute its checksum on the pinned FD.
         let mut hash = Sha256::new();
@@ -467,7 +451,7 @@ impl Client {
             bytes += read as u64;
             hash.update(&buffer[..read]);
         }
-        if bytes != candidate.bytes {
+        if bytes != candidate_bytes {
             return Err(Error::File);
         }
         file.rewind().map_err(|_| Error::File)?;
@@ -554,6 +538,3 @@ impl<R: Read> Read for CancelReader<'_, R> {
 
 #[cfg(test)]
 mod tests;
-
-mod stream;
-pub use stream::PlaybackStream;

@@ -132,12 +132,84 @@ fn interrupted_transfer_can_be_replayed_with_the_same_id_and_checksum() {
             .upload(&id(), "video/mp4", 7, &hash, &body[..])
             .unwrap();
         assert_eq!(record.position_ms, 70321);
-        let url = client.playback_url(&record).unwrap();
-        assert!(url.ends_with("/v1/videos/abcdefghijk/file"));
-        let mut malicious = record;
-        malicious.file_url = Some("//another.example/file".to_owned());
-        assert!(client.playback_url(&malicious).is_none());
+        assert_eq!(
+            record.file_url.as_deref(),
+            Some("/v1/videos/abcdefghijk/file")
+        );
     }
+    worker.join().unwrap();
+}
+
+#[test]
+fn only_a_public_download_can_be_uploaded_even_with_public_video_metadata() {
+    use crate::media_download::{DownloadJobId, DownloadedMedia};
+    use crate::replay_handoff::{CachedMediaMetadata, compute_content_fingerprint};
+
+    let folder = tempfile::tempdir().unwrap();
+    let video = id();
+    let url = video.watch_url();
+    let bytes = concat!(
+        "\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomiso2",
+        "\x00\x00\x00\x20moov\x00\x00\x00\x18mvhd",
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        "\x00\x00\x00\x0fmdatsamples",
+    )
+    .as_bytes();
+    let make_copy = |public| {
+        let name = if public { "public" } else { "isolated" };
+        let cache = ReplayCache::open(folder.path().join(name), 1024).unwrap();
+        let mut stage = cache.begin_download(&url, DownloadJobId(1)).unwrap();
+        stage.record_public_download(public);
+        let path = stage.download_target().staging_directory.join("media.mp4");
+        std::fs::write(&path, bytes).unwrap();
+        let fingerprint = compute_content_fingerprint(&path).unwrap();
+        cache
+            .complete_download_with_metadata(
+                stage,
+                DownloadedMedia::new(path, bytes.len() as u64).unwrap(),
+                1,
+                Some(fingerprint),
+                Some(CachedMediaMetadata {
+                    availability: Some("public".to_owned()),
+                    video_id: Some("abcdefghijk".to_owned()),
+                    container_verified: true,
+                    verified_duration_ms: Some(8_000),
+                    has_video: Some(true),
+                    has_audio: Some(false),
+                    ..CachedMediaMetadata::default()
+                }),
+            )
+            .unwrap();
+        cache
+    };
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = test_client(&server, Arc::new(AtomicBool::new(false)));
+    let isolated_cache = make_copy(false);
+    assert_eq!(
+        client.upload_cached(&video, &isolated_cache, None),
+        Ok(None)
+    );
+    server.set_nonblocking(true).unwrap();
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    server.set_nonblocking(false).unwrap();
+
+    let public_cache = make_copy(true);
+    let worker = thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        let (header, payload) = request(&mut stream);
+        assert!(header.starts_with("put /v1/videos/abcdefghijk/file "));
+        assert_eq!(payload, bytes);
+        reply(&mut stream, r#"{"id":"abcdefghijk","state":"ready"}"#);
+    });
+    assert!(
+        client
+            .upload_cached(&video, &public_cache, None)
+            .unwrap()
+            .is_some()
+    );
     worker.join().unwrap();
 }
 
@@ -224,14 +296,10 @@ fn replay_service_roundtrip() {
     let collection = television.list().unwrap();
     assert_eq!(collection.len(), 1);
     assert_eq!(collection[0].position_ms, 1_000);
-    let stream = PlaybackStream::open(&television, &collection[0]).unwrap();
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build(),
-    );
-    let mut reply = agent
-        .get(stream.url())
+    let mut reply = television
+        .agent
+        .get(format!("{endpoint}{}", id.file_path()))
+        .header("Authorization", television.authorization.clone())
         .header("Range", "bytes=0-15")
         .call()
         .unwrap();
@@ -242,8 +310,7 @@ fn replay_service_roundtrip() {
         .as_reader()
         .read_to_end(&mut prefix)
         .unwrap();
-    assert_eq!(prefix.len(), 16);
-    assert_eq!(&prefix[4..8], b"ftyp");
+    assert_eq!(&prefix, &fixture[..16]);
     let television_revision = collection[0].progress_revision.unwrap();
     television
         .conditional_progress(&id, 1_750, television_revision)
@@ -258,14 +325,6 @@ fn replay_service_roundtrip() {
     desktop.delete(&id).unwrap();
     desktop.delete(&id).unwrap();
     assert!(television.list().unwrap().is_empty());
-}
-
-#[test]
-fn completed_positions_restart_without_resetting_short_video_progress() {
-    assert_eq!(resume_position(70_000, Some(100_000)), 70_000);
-    assert_eq!(resume_position(99_000, Some(100_000)), 0);
-    assert_eq!(resume_position(1_000, Some(2_000)), 1_000);
-    assert_eq!(resume_position(99_000, None), 99_000);
 }
 
 #[test]
@@ -305,53 +364,6 @@ fn a_position_write_carries_its_expected_revision_and_detects_conflicts() {
         client.conditional_progress(&id(), 70_000, 5),
         Err(Error::Status(409))
     );
-    worker.join().unwrap();
-}
-
-#[test]
-fn a_complete_new_range_clears_an_earlier_interruption() {
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = test_client(&server, Arc::new(AtomicBool::new(false)));
-    let worker = thread::spawn(move || {
-        let (mut socket, _) = server.accept().unwrap();
-        let (headers, _) = request(&mut socket);
-        assert!(headers.contains("range: bytes=0-15"));
-        socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 16\r\nContent-Range: bytes 0-15/64\r\nConnection: close\r\n\r\npart").unwrap();
-        drop(socket);
-
-        let (mut socket, _) = server.accept().unwrap();
-        let (headers, _) = request(&mut socket);
-        assert!(headers.contains("range: bytes=16-19"));
-        socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 16-19/64\r\nConnection: close\r\n\r\nnext").unwrap();
-    });
-    let video = Video {
-        id: id(),
-        state: State::Ready,
-        metadata: Metadata::default(),
-        position_ms: 0,
-        file_url: Some(id().file_path()),
-        error: None,
-        progress_revision: Some(0),
-    };
-    let stream = PlaybackStream::open(&client, &video).unwrap();
-    let mut reply = ureq::get(stream.url())
-        .header("Range", "bytes=0-15")
-        .call()
-        .unwrap();
-    let _ = reply.body_mut().as_reader().read_to_end(&mut Vec::new());
-    assert!(stream.interrupted());
-    let mut reply = ureq::get(stream.url())
-        .header("Range", "bytes=16-19")
-        .call()
-        .unwrap();
-    let mut bytes = Vec::new();
-    reply
-        .body_mut()
-        .as_reader()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    assert_eq!(bytes, b"next");
-    assert!(!stream.interrupted());
     worker.join().unwrap();
 }
 

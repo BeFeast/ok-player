@@ -2167,7 +2167,7 @@ pub(crate) fn connect_state_poll(
         if let Some(message) = poll_url_resolution(&state) {
             status_toast.show(&message);
         }
-        poll_replay_cache(&state, &status_toast);
+        poll_replay_cache(&state, |notice| status_toast.show(notice));
         if !save_due_settings(&mut state.borrow_mut(), Instant::now()) {
             status_toast.show("Could not save settings");
         }

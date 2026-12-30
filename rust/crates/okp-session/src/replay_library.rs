@@ -27,6 +27,8 @@ pub struct ReplayLibrary {
     cancelled: Arc<AtomicBool>,
     private: bool,
     worker: Option<Receiver<Reply>>,
+    worker_video: Option<VideoId>,
+    worker_cancel: Option<Arc<AtomicBool>>,
     videos: Vec<Video>,
     refresh_at: Option<Instant>,
     journal_retry_at: Option<Instant>,
@@ -36,9 +38,11 @@ pub struct ReplayLibrary {
     actions: VecDeque<(VideoId, Action)>,
     action_worker: Option<Receiver<Reply>>,
     deleting: Option<VideoId>,
-    upload_worker: Option<Receiver<UploadReply>>,
+    upload_worker: Option<UploadWork>,
     upload_retry: HashMap<VideoId, UploadRetry>,
     notice: Option<&'static str>,
+    delete_marker: Option<PathBuf>,
+    interrupted_delete: bool,
     progress_file: Option<PathBuf>,
     retained: ProgressJournal,
     deleted: HashSet<VideoId>,
@@ -59,6 +63,7 @@ struct ResolvedMetadata {
 struct Watching {
     id: VideoId,
     generation: u64,
+    origin_generation: u64,
     cancelled: Arc<AtomicBool>,
     clock: WatchTime,
     sampled_at: Instant,
@@ -115,9 +120,10 @@ enum Reply {
     Unchanged,
 }
 
-struct UploadReply {
+struct UploadWork {
     id: VideoId,
-    result: Result<Option<Video>, Error>,
+    cancel: Arc<AtomicBool>,
+    reply: Option<Receiver<Result<Option<Video>, Error>>>,
 }
 
 #[derive(Default)]
@@ -189,6 +195,9 @@ impl ReplayLibrary {
             device_token: String,
         }
         self.progress_file = Some(config_dir.join("replay-library-positions.json"));
+        let delete_marker = config_dir.join("replay-library-delete-pending");
+        self.interrupted_delete = std::fs::remove_file(&delete_marker).is_ok();
+        self.delete_marker = Some(delete_marker);
         if !self.private {
             self.restore_progress();
         }
@@ -219,6 +228,11 @@ impl ReplayLibrary {
     pub fn configure(&mut self, address: String, token: String) {
         self.cancelled.store(true, Ordering::Release);
         self.worker = None;
+        self.worker_video = None;
+        if let Some(cancel) = self.worker_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.cancel_upload();
         self.active = None;
         self.pending.clear();
         self.videos.clear();
@@ -301,7 +315,10 @@ impl ReplayLibrary {
         token: String,
     ) -> Result<(), Error> {
         self.configure(address.clone(), token.clone());
-        self.client = Some(Client::for_loopback_fixture(&address, &token)?);
+        self.client = Some(
+            Client::for_loopback_fixture(&address, &token)?
+                .with_cancellation(self.cancelled.clone()),
+        );
         Ok(())
     }
 
@@ -324,6 +341,11 @@ impl ReplayLibrary {
             self.resolved = None;
             self.cancelled.store(true, Ordering::Release);
             self.worker = None;
+            self.worker_video = None;
+            if let Some(cancel) = self.worker_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            self.cancel_upload();
             self.active = None;
             self.pending.clear();
             self.videos.clear();
@@ -338,6 +360,14 @@ impl ReplayLibrary {
         } else {
             self.reconnect();
         }
+    }
+
+    #[cfg(feature = "loopback-fixtures")]
+    pub fn fixture_watches(&self, url: &str) -> bool {
+        let id = VideoId::from_url(url);
+        self.active
+            .as_ref()
+            .is_some_and(|active| Some(&active.id) == id.as_ref())
     }
 
     pub fn remember_metadata(
@@ -378,6 +408,10 @@ impl ReplayLibrary {
     }
 
     pub fn clear_history(&mut self, generation: u64, current_url: Option<&str>) {
+        self.cancel_upload();
+        if let Some(cancel) = &self.worker_cancel {
+            cancel.store(true, Ordering::Release);
+        }
         if let Some(id) = current_url.and_then(VideoId::from_url) {
             self.cleared.insert(id);
         }
@@ -397,22 +431,41 @@ impl ReplayLibrary {
     }
 
     pub fn forget_history(&mut self, url: &str, current_generation: Option<u64>) {
-        if let Some(id) = VideoId::from_url(url) {
-            self.retained.forget(&id);
-            for watch in self
-                .active
-                .iter()
-                .chain(self.pending.iter())
-                .filter(|watch| watch.id == id)
-            {
-                watch.cancelled.store(true, Ordering::Release);
-            }
-            self.pending.retain(|watch| watch.id != id);
-            self.cleared.insert(id);
-            if let Some(generation) = current_generation {
-                self.private_generation = Some(generation);
-                self.active = None;
-            }
+        let Some(id) = VideoId::from_url(url) else {
+            return;
+        };
+        self.retained.forget_from_disk(&id);
+        for watch in self
+            .active
+            .iter()
+            .chain(self.pending.iter())
+            .filter(|watch| watch.id == id)
+        {
+            watch.cancelled.store(true, Ordering::Release);
+        }
+        if self
+            .upload_worker
+            .as_ref()
+            .is_some_and(|upload| upload.id == id)
+        {
+            self.cancel_upload();
+        }
+        if self.worker_video.as_ref() == Some(&id)
+            && let Some(cancel) = &self.worker_cancel
+        {
+            cancel.store(true, Ordering::Release);
+        }
+        self.pending.retain(|watch| watch.id != id);
+        self.cleared.insert(id.clone());
+        if let Some(generation) = current_generation {
+            self.private_generation = Some(generation);
+        }
+        let _ = self.active.take_if(|watch| watch.id == id);
+    }
+
+    pub fn cancel_upload(&mut self) {
+        if let Some(upload) = &self.upload_worker {
+            upload.cancel.store(true, Ordering::Release);
         }
     }
 
@@ -452,7 +505,10 @@ impl ReplayLibrary {
     }
 
     pub fn take_notice(&mut self) -> Option<&'static str> {
-        self.notice.take()
+        self.notice.take().or_else(|| {
+            std::mem::take(&mut self.interrupted_delete)
+                .then_some("A replay deletion may not have finished before the last exit.")
+        })
     }
 
     pub fn manage_copy(&mut self, url: &str, action: Action) {
@@ -462,6 +518,12 @@ impl ReplayLibrary {
             } else {
                 let id = video.id.clone();
                 if matches!(action, Action::Delete) {
+                    if let Some(path) = &self.delete_marker {
+                        let _ = std::fs::File::options()
+                            .write(true)
+                            .create_new(true)
+                            .open(path);
+                    }
                     self.deleted.insert(id.clone());
                     self.retained.forget(&id);
                     self.pending.retain(|pending| pending.id != id);
@@ -490,6 +552,21 @@ impl ReplayLibrary {
         }
     }
 
+    /// An internal reopen continues the same watch, including any reply still in flight.
+    pub fn continue_source(&mut self, url: &str, generation: u64) {
+        let id = VideoId::from_url(url);
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| Some(&active.id) == id.as_ref())
+        {
+            active.generation = generation;
+            active.playing = false;
+        } else {
+            self.source_changed();
+        }
+    }
+
     pub fn poll(&mut self, sample: Sample<'_>, cache: Option<&ReplayCache>) {
         self.poll_at(sample, cache, Instant::now());
     }
@@ -499,12 +576,29 @@ impl ReplayLibrary {
             return;
         };
         let action = take_reply(&mut self.action_worker);
-        if self.action_worker.is_none() {
-            self.deleting = None;
+        if self.action_worker.is_none()
+            && self.deleting.take().is_some()
+            && action.is_some()
+            && !self
+                .actions
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Delete))
+            && let Some(path) = &self.delete_marker
+        {
+            let _ = std::fs::remove_file(path);
         }
-        for reply in [take_reply(&mut self.worker), action].into_iter().flatten() {
+        let reply = take_reply(&mut self.worker);
+        if self.worker.is_none() {
+            self.worker_video = None;
+            self.worker_cancel = None;
+        }
+        for reply in [reply, action].into_iter().flatten() {
             match reply {
-                Reply::Collection(videos) => {
+                Reply::Collection(mut videos) => {
+                    videos.retain(|video| {
+                        !self.deleted.contains(&video.id)
+                            || self.videos.iter().any(|known| known.id == video.id)
+                    });
                     for video in &videos {
                         self.refused.remove(&video.id);
                     }
@@ -529,7 +623,7 @@ impl ReplayLibrary {
                             .iter_mut()
                             .chain(self.pending.iter_mut())
                             .find(|watching| {
-                                watching.id == video.id && watching.generation == generation
+                                watching.id == video.id && watching.origin_generation == generation
                             });
                     if let Some(watching) = matching {
                         watching.synced_position = synced.or(watching.synced_position);
@@ -554,7 +648,7 @@ impl ReplayLibrary {
                     {
                         self.pending.retain(|pending| {
                             pending.id != video.id
-                                || pending.generation != generation
+                                || pending.origin_generation != generation
                                 || (pending.cursor.is_some()
                                     && pending.position != pending.synced_position)
                         });
@@ -566,18 +660,21 @@ impl ReplayLibrary {
                     self.videos.retain(|video| video.id != id);
                     self.upload_retry.remove(&id);
                     self.pending.retain(|watching| {
-                        watching.id != id || watching.generation != generation || watching.eligible
+                        watching.id != id
+                            || watching.origin_generation != generation
+                            || watching.eligible
                     });
                     for watching in self.active.iter_mut().chain(self.pending.iter_mut()) {
-                        if watching.id == id && watching.generation == generation {
+                        if watching.id == id && watching.origin_generation == generation {
                             watching.cursor = None;
                             watching.deferred = false;
                         }
                     }
                 }
                 Reply::Refused(id, generation) => {
-                    self.pending
-                        .retain(|watching| watching.id != id || watching.generation != generation);
+                    self.pending.retain(|watching| {
+                        watching.id != id || watching.origin_generation != generation
+                    });
                     self.refused.insert(id);
                 }
                 Reply::Saved(video) => self.upsert(video),
@@ -598,15 +695,24 @@ impl ReplayLibrary {
                 Reply::Unchanged => {}
             }
         }
-        if let Some(UploadReply { id, result }) = take_reply(&mut self.upload_worker) {
-            self.upload_retry
-                .entry(id)
-                .or_default()
-                .finished(now, &result);
-            if let Ok(Some(video)) = result
-                && !self.deleted.contains(&video.id)
-            {
-                self.upsert(video);
+        if let Some(upload) = self.upload_worker.as_mut() {
+            let result = take_reply(&mut upload.reply);
+            if upload.reply.is_none() {
+                let id = upload.id.clone();
+                let cancelled = upload.cancel.load(Ordering::Acquire);
+                self.upload_worker = None;
+                if let Some(result) = result.filter(|_| !cancelled) {
+                    self.upload_retry
+                        .entry(id)
+                        .or_default()
+                        .finished(now, &result);
+                    if let Ok(Some(video)) = result
+                        && !self.deleted.contains(&video.id)
+                        && !self.cleared.contains(&video.id)
+                    {
+                        self.upsert(video);
+                    }
+                }
             }
         }
 
@@ -639,6 +745,7 @@ impl ReplayLibrary {
             let active = self.active.get_or_insert_with(|| Watching {
                 id,
                 generation: sample.generation,
+                origin_generation: sample.generation,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 clock: WatchTime::default(),
                 sampled_at: now,
@@ -703,9 +810,15 @@ impl ReplayLibrary {
             }
         }
         if self.action_worker.is_none()
-            && self.worker.is_none()
-            && self.upload_worker.is_none()
-            && let Some((id, action)) = self.actions.pop_front()
+            && let Some(index) = self.actions.iter().position(|(id, action)| {
+                !matches!(action, Action::Delete)
+                    || (self.worker_video.as_ref() != Some(id)
+                        && self
+                            .upload_worker
+                            .as_ref()
+                            .is_none_or(|upload| &upload.id != id))
+            })
+            && let Some((id, action)) = self.actions.remove(index)
         {
             let client = client.clone();
             if matches!(action, Action::Delete) {
@@ -731,10 +844,6 @@ impl ReplayLibrary {
                 self.notice = Some("The replay server could not update this copy.");
             }
         }
-        if self.action_worker.is_some() || !self.actions.is_empty() {
-            return;
-        }
-
         self.pending.retain(|pending| {
             !self.deleted.contains(&pending.id)
                 && !self.cleared.contains(&pending.id)
@@ -762,14 +871,15 @@ impl ReplayLibrary {
                             .is_none_or(|retry| retry.allowed(now))
                 });
             if let Some(watching) = candidate {
-                let client = client.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let client = client.with_cancellation(cancel.clone());
                 let cache = cache.clone();
                 let id = watching.id.clone();
                 let format = watching.format.clone();
-                self.upload_worker = spawn(move || {
-                    let result = client.upload_cached(&id, &cache, format.as_deref());
-                    UploadReply { id, result }
-                });
+                let upload_id = id.clone();
+                let reply =
+                    spawn(move || client.upload_cached(&upload_id, &cache, format.as_deref()));
+                self.upload_worker = Some(UploadWork { id, cancel, reply });
             }
         }
 
@@ -784,6 +894,8 @@ impl ReplayLibrary {
             pending.last_sync = Some(now);
             let watched = pending.clone();
             self.checkpoint_write(&watched);
+            self.worker_video = Some(watched.id.clone());
+            self.worker_cancel = Some(watched.cancelled.clone());
             self.worker = spawn(move || synchronize(&client, &watched));
         } else if let Some(active) = self.active.as_mut().filter(|a| {
             if self.refused.contains(&a.id) || self.deleted.contains(&a.id) {
@@ -804,6 +916,8 @@ impl ReplayLibrary {
             active.last_sync = Some(now);
             let active = active.clone();
             self.checkpoint_write(&active);
+            self.worker_video = Some(active.id.clone());
+            self.worker_cancel = Some(active.cancelled.clone());
             self.worker = spawn(move || synchronize(&client, &active));
         } else if self.journal_retry_at.is_none_or(|at| now >= at)
             && let Some((saved, video)) = self.videos.iter().find_map(|video| {
@@ -812,7 +926,8 @@ impl ReplayLibrary {
                     .iter()
                     .chain(self.pending.iter())
                     .any(|watching| watching.id == video.id)
-                    && !self.deleted.contains(&video.id))
+                    && !self.deleted.contains(&video.id)
+                    && !self.cleared.contains(&video.id))
                 .then(|| Some((self.retained.get(&video.id)?.clone(), video.clone())))
                 .flatten()
             })
@@ -826,6 +941,10 @@ impl ReplayLibrary {
                 let revision = cursor.attempt(saved.position);
                 saved.cursor = cursor;
                 self.retained.remember(saved.clone());
+                self.worker_video = Some(saved.id.clone());
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.worker_cancel = Some(cancel.clone());
+                let client = client.with_cancellation(cancel);
                 self.worker = spawn(move || {
                     match client.conditional_progress(&saved.id, saved.position, revision) {
                         Ok(video) => Reply::Journal(saved, Some(video)),
@@ -893,13 +1012,17 @@ impl ReplayLibrary {
 fn synchronize(client: &Client, active: &Watching) -> Reply {
     let result: Result<Reply, Error> = (|| {
         let mut cursor = active.cursor;
-        let mut video = match client.get(&active.id)? {
+        let current = client.get(&active.id)?;
+        if active.cancelled.load(Ordering::Acquire) {
+            return Ok(Reply::Unchanged);
+        }
+        let mut video = match current {
             Some(existing) => existing,
             None if active.eligible && !active.cancelled.load(Ordering::Acquire) => {
                 cursor = None;
                 client.request_copy(&active.id, active.height, &active.metadata)?
             }
-            None => return Ok(Reply::Missing(active.id.clone(), active.generation)),
+            None => return Ok(Reply::Missing(active.id.clone(), active.origin_generation)),
         };
         if cursor.is_none() && active.has_played {
             cursor = video
@@ -910,7 +1033,13 @@ fn synchronize(client: &Client, active: &Watching) -> Reply {
                         || !active.preview.keeps_the_end()
                 })
                 .map(ProgressCursor::new);
-            return Ok(Reply::Video(video, active.generation, None, cursor, false));
+            return Ok(Reply::Video(
+                video,
+                active.origin_generation,
+                None,
+                cursor,
+                false,
+            ));
         }
         let mut superseded = false;
         let mut synced = None;
@@ -960,7 +1089,7 @@ fn synchronize(client: &Client, active: &Watching) -> Reply {
         }
         Ok(Reply::Video(
             video,
-            active.generation,
+            active.origin_generation,
             synced,
             cursor,
             superseded,
@@ -969,7 +1098,7 @@ fn synchronize(client: &Client, active: &Watching) -> Reply {
     match result {
         Ok(reply) => reply,
         Err(Error::Configuration | Error::Status(400..=428 | 430..=499 | 507)) => {
-            Reply::Refused(active.id.clone(), active.generation)
+            Reply::Refused(active.id.clone(), active.origin_generation)
         }
         Err(_) => Reply::Unchanged,
     }
@@ -1042,8 +1171,8 @@ mod tests {
             );
         }
 
-        fn answer(&self, request: &str, status: &str, body: serde_json::Value) -> String {
-            use std::io::{BufRead, BufReader, Read, Write};
+        fn request(&self, request: &str) -> (std::net::TcpStream, String) {
+            use std::io::{BufRead, BufReader, Read};
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut socket = loop {
                 match self.listener.accept() {
@@ -1077,9 +1206,19 @@ mod tests {
             }
             let mut payload = vec![0; size];
             reader.read_exact(&mut payload).unwrap();
+            (socket, String::from_utf8(payload).unwrap())
+        }
+
+        fn reply(mut socket: std::net::TcpStream, status: &str, body: serde_json::Value) {
+            use std::io::Write;
             let body = body.to_string();
             write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            String::from_utf8(payload).unwrap()
+        }
+
+        fn answer(&self, request: &str, status: &str, body: serde_json::Value) -> String {
+            let (socket, payload) = self.request(request);
+            Self::reply(socket, status, body);
+            payload
         }
 
         fn video(&self, position_ms: u64, revision: u64) {
@@ -1182,6 +1321,126 @@ mod tests {
         fixture.video(35_000, 8);
         fixture.until(2, 1.0, |library| library.worker.is_none());
         assert_eq!(fixture.cursor(), None);
+    }
+
+    #[test]
+    fn privacy_and_history_changes_stop_mutations_waiting_for_a_service_read() {
+        for action in ["private", "clear", "remove alias"] {
+            for existing in [false, true] {
+                let mut fixture = ReplayFixture::new();
+                let video = playable(30_000, 7);
+                fixture.library.videos = vec![video.clone()];
+                fixture.library.refresh_at = Some(fixture.now + Duration::from_secs(3600));
+                fixture.poll(1, 30.0);
+                fixture.video(30_000, 7);
+                fixture.until(1, 30.0, |library| library.worker.is_none());
+
+                let active = fixture.library.active.as_mut().unwrap();
+                for _ in 0..60 {
+                    active.clock.sample(Duration::from_secs(1), true);
+                }
+                fixture.now += RETRY_INTERVAL;
+                fixture.poll(1, 35.0);
+                let (read, _) = fixture.request("GET /v1/videos/abcdefghijk ");
+                let finished = fixture.library.worker.take().unwrap();
+                let public_position = fixture.library.retained.get(&video.id).cloned();
+                match action {
+                    "private" => fixture.library.set_private(true, 1),
+                    "clear" => fixture.library.clear_history(1, Some(URL)),
+                    _ => fixture
+                        .library
+                        .forget_history("https://www.youtube.com/watch?v=abcdefghijk&t=10", None),
+                }
+                if existing {
+                    ReplayFixture::reply(read, "200 OK", serde_json::json!(video));
+                } else {
+                    ReplayFixture::reply(read, "404 Not Found", serde_json::json!({}));
+                }
+                let reply = finished.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(
+                    matches!(reply, Reply::Unchanged | Reply::Missing(..)),
+                    "{action}"
+                );
+                assert!(
+                    fixture.listener.accept().is_err(),
+                    "{action} issued a mutation"
+                );
+                assert!(fixture.library.active.is_none());
+                if action == "private" {
+                    assert_eq!(
+                        fixture.library.retained.get(&video.id),
+                        public_position.as_ref()
+                    );
+                } else {
+                    assert!(fixture.library.retained.get(&video.id).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_same_page_continuation_keeps_its_progress_cursor() {
+        let mut fixture = ReplayFixture::new();
+        fixture.library.videos = vec![playable(30_000, 7)];
+        fixture.library.refresh_at = Some(fixture.now + Duration::from_secs(3600));
+        fixture.poll(1, 30.0);
+        let (read, _) = fixture.request("GET /v1/videos/abcdefghijk ");
+        fixture.library.continue_source(URL, 2);
+        ReplayFixture::reply(read, "200 OK", serde_json::json!(playable(30_000, 7)));
+        fixture.until(2, 100.0, |library| library.worker.is_none());
+        assert_eq!(fixture.cursor(), Some(7));
+        assert!(fixture.library.pending.is_empty());
+    }
+
+    #[test]
+    fn delete_can_run_while_another_video_is_uploading() {
+        let mut fixture = ReplayFixture::new();
+        let video = playable(30_000, 7);
+        let (_hold, receiver) = sync_channel(1);
+        fixture.library.upload_worker = Some(UploadWork {
+            id: VideoId::from_url("https://youtu.be/ABCDEFGHIJK").unwrap(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            reply: Some(receiver),
+        });
+        fixture.library.videos = vec![video];
+        fixture.library.refresh_at = Some(fixture.now + Duration::from_secs(3600));
+        fixture.library.manage_copy(URL, Action::Delete);
+        fixture.poll(1, 30.0);
+        fixture.answer(
+            "DELETE /v1/videos/abcdefghijk ",
+            "404 Not Found",
+            serde_json::json!({}),
+        );
+        fixture.until(1, 30.0, |library| library.action_worker.is_none());
+        assert!(fixture.library.video(URL).is_none());
+        assert!(fixture.library.upload_worker.is_some());
+    }
+
+    #[test]
+    fn history_removal_preserves_other_entries_at_a_previous_service_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay-library-positions.json");
+        let old_address = "https://old.example.invalid";
+        let target = VideoId::from_url(URL).unwrap();
+        let other = VideoId::from_url("https://youtu.be/ABCDEFGHIJK").unwrap();
+        let mut journal = ProgressJournal::open(Some(path.clone()), old_address);
+        for id in [target.clone(), other.clone()] {
+            journal.remember(SavedProgress {
+                id,
+                cursor: ProgressCursor::new(7),
+                position: 32_000,
+            });
+        }
+        let mut library = ReplayLibrary::default();
+        library.load_settings(dir.path());
+        library.configure(
+            "https://new.example.invalid".to_owned(),
+            "synthetic-token".to_owned(),
+        );
+        library.forget_history("https://www.youtube.com/watch?v=abcdefghijk&t=10", None);
+        let restored = ProgressJournal::open(Some(path), old_address);
+        assert!(restored.get(&target).is_none());
+        assert!(restored.get(&other).is_some());
     }
 
     #[test]

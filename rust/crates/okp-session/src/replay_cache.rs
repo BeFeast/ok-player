@@ -448,6 +448,7 @@ impl SessionReplayCache {
             }
             self.last_notice = Some("Replay cache on".to_owned());
         } else {
+            self.replay_library.cancel_upload();
             self.candidate = None;
             self.resumable = None;
             self.ready_for_handoff = None;
@@ -523,6 +524,15 @@ impl SessionReplayCache {
     /// Called when the active media source is replaced or closed.
     pub fn source_changed(&mut self) {
         self.replay_library.source_changed();
+        self.reset_source();
+    }
+
+    pub(crate) fn continue_source(&mut self, url: &str, generation: u64) {
+        self.replay_library.continue_source(url, generation);
+        self.reset_source();
+    }
+
+    fn reset_source(&mut self) {
         self.candidate = None;
         self.ineligible_generation = None;
         self.disarmed_generation = None;
@@ -1294,6 +1304,7 @@ impl SessionReplayCache {
         &mut self,
         clear: impl Fn(&ReplayCache) -> std::io::Result<ReplayCacheClear>,
     ) -> Result<String, String> {
+        self.replay_library.cancel_upload();
         let had_resumable = self.resumable.take().is_some();
         self.ready_for_handoff = None;
         self.temporarily_rejected_versions.clear();

@@ -1,4 +1,4 @@
-use super::{Video, VideoId, resume_position};
+use super::{Video, VideoId};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{self, Read};
@@ -6,101 +6,6 @@ use std::path::PathBuf;
 
 const CAPACITY: usize = 128;
 
-// mpv and AVPlayer can start on a neighboring frame or report the first sample
-// a little late. This tolerance applies to choosing a write baseline, never to
-// acknowledging a PUT, whose exact integer position is part of the contract.
-const START_TOLERANCE_MS: u64 = 1_000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplayWrite {
-    None,
-    Immediate(ProgressCursor),
-    Deferred {
-        revision: u64,
-        server_position_ms: u64,
-    },
-}
-
-impl ReplayWrite {
-    pub fn cursor_after_viewing(
-        self,
-        last_played_ms: Option<u64>,
-        preview: &crate::watch_activity::PreviewGuard,
-    ) -> Option<ProgressCursor> {
-        let last_played_ms = last_played_ms?;
-        match self {
-            Self::Immediate(cursor) => Some(cursor),
-            Self::Deferred {
-                revision,
-                server_position_ms,
-            } if last_played_ms > server_position_ms || !preview.keeps_the_end() => {
-                Some(ProgressCursor::new(revision))
-            }
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReplayStart {
-    pub position_ms: Option<u64>,
-    pub write: ReplayWrite,
-}
-
-impl ReplayStart {
-    pub fn seconds(self) -> Option<f64> {
-        self.position_ms.map(|position| position as f64 / 1000.0)
-    }
-}
-
-pub fn select_replay_start(
-    video: Option<&Video>,
-    pending: Option<&SavedProgress>,
-    history_ms: Option<u64>,
-    explicit_ms: Option<u64>,
-    automatic_resume: bool,
-) -> ReplayStart {
-    let local = explicit_ms.or(if automatic_resume { history_ms } else { None });
-    let Some((video, revision)) = video.and_then(|video| Some((video, video.progress_revision?)))
-    else {
-        return ReplayStart {
-            position_ms: local,
-            write: ReplayWrite::None,
-        };
-    };
-    let pending = pending.and_then(|saved| {
-        let mut cursor = saved.cursor;
-        (saved.id == video.id && cursor.reconcile(video)).then_some((saved.position, cursor))
-    });
-    let blank = revision == 0 && video.position_ms == 0;
-    let (preferred, cursor) = pending.unwrap_or((video.position_ms, ProgressCursor::new(revision)));
-    let preferred = resume_position(preferred, video.metadata.duration_ms);
-    let position = explicit_ms.unwrap_or_else(|| {
-        if !automatic_resume {
-            0
-        } else if blank && pending.is_none() {
-            history_ms.unwrap_or(0)
-        } else {
-            preferred
-        }
-    });
-    let server_start = resume_position(video.position_ms, video.metadata.duration_ms);
-    let write = if blank
-        || position.abs_diff(preferred) <= START_TOLERANCE_MS
-        || position.abs_diff(server_start) <= START_TOLERANCE_MS
-    {
-        ReplayWrite::Immediate(cursor)
-    } else {
-        ReplayWrite::Deferred {
-            revision,
-            server_position_ms: video.position_ms,
-        }
-    };
-    ReplayStart {
-        position_ms: Some(position),
-        write,
-    }
-}
 /// The revision this device watched and the last write whose reply it has not seen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressCursor {
@@ -170,12 +75,9 @@ pub struct ProgressJournal {
 impl ProgressJournal {
     pub fn open(path: Option<PathBuf>, address: &str) -> Self {
         let positions = path
-            .as_ref()
-            .and_then(|path| std::fs::File::open(path).ok())
-            .and_then(|file| {
-                serde_json::from_reader::<_, StoredPositions>(file.take(64 * 1024)).ok()
-            })
-            .filter(|stored| stored.address == address && stored.positions.len() <= CAPACITY)
+            .as_deref()
+            .and_then(Self::read)
+            .filter(|stored| stored.address == address)
             .map_or_else(VecDeque::new, |stored| stored.positions);
         Self {
             path,
@@ -205,6 +107,31 @@ impl ProgressJournal {
             self.positions.retain(|old| &old.id != id);
             self.save();
         }
+    }
+
+    /// History is shared by all configurations, including a previously connected server.
+    pub fn forget_from_disk(&mut self, id: &VideoId) {
+        self.positions.retain(|old| &old.id != id);
+        let Some(mut stored) = self.path.as_deref().and_then(Self::read) else {
+            return;
+        };
+        let count = stored.positions.len();
+        stored.positions.retain(|old| &old.id != id);
+        if stored.positions.len() != count {
+            Self {
+                path: self.path.clone(),
+                address: stored.address,
+                positions: stored.positions,
+            }
+            .save();
+        }
+    }
+
+    fn read(path: &std::path::Path) -> Option<StoredPositions> {
+        let file = std::fs::File::open(path).ok()?;
+        serde_json::from_reader::<_, StoredPositions>(file.take(64 * 1024))
+            .ok()
+            .filter(|stored| stored.positions.len() <= CAPACITY)
     }
 
     pub fn clear(&mut self) {
@@ -237,143 +164,5 @@ impl ProgressJournal {
         )?;
         temp.persist(path)?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::replay_library::{Metadata, State};
-    use std::time::{Duration, Instant};
-
-    fn video(position_ms: u64, progress_revision: Option<u64>) -> Video {
-        Video {
-            id: VideoId::from_url("https://youtu.be/abcdefghijk").unwrap(),
-            state: State::Ready,
-            metadata: Metadata::default(),
-            position_ms,
-            progress_revision,
-            file_url: None,
-            error: None,
-        }
-    }
-
-    #[test]
-    fn starts_from_one_baseline_and_does_not_adopt_an_unrelated_revision() {
-        use ReplayWrite::{Deferred, Immediate, None as NoWrite};
-        let latest = video(900_000, Some(7));
-        let old = video(76_033, Some(0));
-        let blank = video(0, Some(0));
-        let legacy = video(80_000, None);
-        let history = Some(420_000);
-        let cursor = ProgressCursor::new(7);
-        let delayed = Deferred {
-            revision: 7,
-            server_position_ms: 900_000,
-        };
-        let table = [
-            (
-                "Up Next after Apple TV",
-                Some(&latest),
-                None,
-                true,
-                900_000,
-                Immediate(cursor),
-            ),
-            (
-                "explicit beginning",
-                Some(&latest),
-                Some(0),
-                true,
-                0,
-                delayed,
-            ),
-            ("resume disabled", Some(&latest), None, false, 0, delayed),
-            (
-                "late list matches a neighboring frame",
-                Some(&latest),
-                Some(900_400),
-                true,
-                900_400,
-                Immediate(cursor),
-            ),
-            (
-                "late list disagrees with the actual start",
-                Some(&latest),
-                Some(31_000),
-                true,
-                31_000,
-                delayed,
-            ),
-            (
-                "old record with revision zero and a real place",
-                Some(&old),
-                None,
-                true,
-                76_033,
-                Immediate(ProgressCursor::new(0)),
-            ),
-            (
-                "untouched record uses History",
-                Some(&blank),
-                None,
-                true,
-                420_000,
-                Immediate(ProgressCursor::new(0)),
-            ),
-            (
-                "legacy service uses History",
-                Some(&legacy),
-                None,
-                true,
-                420_000,
-                NoWrite,
-            ),
-            (
-                "missing server record uses History",
-                None,
-                None,
-                true,
-                420_000,
-                NoWrite,
-            ),
-        ];
-        for (name, video, explicit, automatic, position, write) in table {
-            assert_eq!(
-                select_replay_start(video, None, history, explicit, automatic),
-                ReplayStart {
-                    position_ms: Some(position),
-                    write,
-                },
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_short_preview_and_an_unplayed_open_cannot_move_shared_progress() {
-        let video = video(900_000, Some(7));
-        let start = select_replay_start(Some(&video), None, None, Some(0), true);
-        let mut preview = crate::watch_activity::PreviewGuard::after_the_end();
-        let now = Instant::now();
-        assert_eq!(start.write.cursor_after_viewing(None, &preview), None);
-        for elapsed in 0..=60 {
-            preview.observe(now + Duration::from_secs(elapsed), elapsed as f64, true);
-        }
-        assert_eq!(
-            start.write.cursor_after_viewing(Some(60_000), &preview),
-            None
-        );
-        assert_eq!(
-            start.write.cursor_after_viewing(Some(901_000), &preview),
-            Some(ProgressCursor::new(7))
-        );
-        for elapsed in 61..=300 {
-            preview.observe(now + Duration::from_secs(elapsed), elapsed as f64, true);
-        }
-        assert_eq!(
-            start.write.cursor_after_viewing(Some(300_000), &preview),
-            Some(ProgressCursor::new(7))
-        );
     }
 }

@@ -813,6 +813,10 @@ fn the_card_of_the_waiting_video_in_history_keeps_its_queue_and_a_cleared_histor
 impl Run {
     /// A saved copy of the video, two minutes long, and no way to reach YouTube.
     fn save_a_copy(&self, folder: &Folder) -> PathBuf {
+        self.save_copy_with_public_download(folder, false)
+    }
+
+    fn save_copy_with_public_download(&self, folder: &Folder, public: bool) -> PathBuf {
         use okp_core::media_download::{DownloadJobId, DownloadedMedia};
         use okp_core::replay_handoff::{
             CachedMediaMetadata, TrackDescriptor, compute_content_fingerprint,
@@ -825,9 +829,10 @@ impl Run {
         let copy = {
             let files = root.join("replay-cache");
             let cache = okp_core::replay_cache::ReplayCache::open(files, 16 * 1024 * 1024).unwrap();
-            let staging = cache
+            let mut staging = cache
                 .begin_download_for_format(PAGE, DownloadJobId(1), format.as_deref())
                 .unwrap();
+            staging.record_public_download(public);
             let media = staging
                 .download_target()
                 .staging_directory
@@ -3732,14 +3737,26 @@ fn pictures_stay_on_the_disk_only_for_a_file_that_history_may_name() {
 fn clearing_history_suppresses_replay_reporting_for_the_video_under_a_song() {
     let folder = Folder::new();
     let run = folder.start();
-    run.watches_the_copy(&folder);
+    run.save_copy_with_public_download(&folder, true);
+    assert!(load_history_url(&run.state, PAGE.to_owned()));
+    run.until_loaded();
+    load_replay_service_record(&run);
+    crate::replay_cache::poll_replay_cache(&run.state, |_| {});
+    let watching = |run: &Run| {
+        run.state
+            .borrow_mut()
+            .replay_cache
+            .session_cache()
+            .replay_library
+            .fixture_watches(PAGE)
+    };
+    assert!(watching(&run));
     run.play_a_song(&folder);
     crate::playback::clear_history_state(&mut run.state.borrow_mut()).unwrap();
     let _ = crate::music_lane::swap_lanes(&run.state);
     assert_eq!(run.state.borrow().current_url.as_deref(), Some(PAGE));
-    assert!(crate::replay_cache::replay_history_suppressed(
-        &run.state.borrow()
-    ));
+    crate::replay_cache::poll_replay_cache(&run.state, |_| {});
+    assert!(!watching(&run));
 }
 
 /// #1641

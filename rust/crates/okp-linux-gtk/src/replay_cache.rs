@@ -202,7 +202,7 @@ pub(crate) fn replay_history_suppressed(state: &PlayerState) -> bool {
         .is_some_and(|source| state.history.is_source_suppressed(&source))
 }
 
-pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
+pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, show_notice: impl Fn(&str)) {
     {
         let mut st = state.borrow_mut();
         let yt_dlp = st
@@ -280,7 +280,7 @@ pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: 
         .replay_library
         .take_notice()
     {
-        status_toast.show(notice);
+        show_notice(notice);
     }
     report_replay_cache_status(state);
     if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
@@ -289,7 +289,7 @@ pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: 
         }
     }
     for notice in notices {
-        status_toast.show(&notice);
+        show_notice(&notice);
     }
 }
 
