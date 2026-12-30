@@ -169,6 +169,10 @@ impl Proxy {
         *self.times.lock().unwrap()
     }
 
+    pub(super) fn ask_again_for_subtitles(&self) {
+        self.subtitles.ask_again();
+    }
+
     pub(super) fn subtitles(&self) -> Report {
         self.subtitles.report()
     }
@@ -1447,7 +1451,11 @@ mod tests {
             .map(|uri| uri.trim_end_matches('"').to_owned())
             .collect();
         assert!(
-            !asked.lock().unwrap().iter().any(|p| p.contains("/Subtitles/")),
+            !asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("/Subtitles/")),
             "nobody chose a track yet"
         );
         let part = |list: &str, at: usize| {
@@ -1785,7 +1793,10 @@ mod tests {
             Subtitles::default(),
             move |path, _| {
                 let _ = in_get_tx.send(());
-                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
                 Ok(Response::new(ureq::Body::builder().data(film(path))))
             },
             move || {
@@ -1801,7 +1812,11 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(stops.load(Ordering::SeqCst), 1, "listener calls stop immediately");
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "listener calls stop immediately"
+        );
         let _ = release_tx.send(());
         for _ in 0..200 {
             if stops.load(Ordering::SeqCst) >= 2 {
@@ -1883,7 +1898,10 @@ mod tests {
         let log = order.lock().unwrap();
         let seg_pos = log.iter().position(|(n, _)| n == "1.mp4").unwrap();
         let init_pos = log.iter().position(|(n, _)| n == "-1.mp4").unwrap();
-        assert!(seg_pos < init_pos, "segment must precede ranged init: {log:?}");
+        assert!(
+            seg_pos < init_pos,
+            "segment must precede ranged init: {log:?}"
+        );
     }
 
     #[test]
@@ -2056,7 +2074,10 @@ mod tests {
         );
         // A later retry goes to upstream normally and succeeds.
         let retry = load(&url, &init, "");
-        assert!(retry.starts_with("HTTP/1.1 200") && retry.ends_with("init-recovered"), "{retry}");
+        assert!(
+            retry.starts_with("HTTP/1.1 200") && retry.ends_with("init-recovered"),
+            "{retry}"
+        );
     }
 
     #[test]
@@ -2075,10 +2096,13 @@ mod tests {
         let session = Arc::clone(&proxy.session);
         {
             let mut prime = session.prime.lock().unwrap();
-            prime.playlists.insert("/fake/master.m3u8".into(), Slot::Pending);
+            prime
+                .playlists
+                .insert("/fake/master.m3u8".into(), Slot::Pending);
         }
         let waiter_session = Arc::clone(&session);
-        let waiter = thread::spawn(move || waiter_session.take_primed_playlist("/fake/master.m3u8"));
+        let waiter =
+            thread::spawn(move || waiter_session.take_primed_playlist("/fake/master.m3u8"));
         thread::sleep(Duration::from_millis(30));
         session.shutdown();
         assert!(session.done.load(Ordering::Acquire));

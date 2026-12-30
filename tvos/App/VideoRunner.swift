@@ -306,12 +306,18 @@ final class VideoRunner {
         var watch = TVCaptionWatch()
         var memory = TVCaptionMemory()
         while !Task.isCancelled, controller.player === player {
-            if let captions = await session.captions(request), !Task.isCancelled, controller.player === player {
+            if var captions = await session.captions(request), !Task.isCancelled, controller.player === player {
                 tellAbsence(captions)
                 menu?.look()
                 if menu == nil, session.opening.picture != nil {
                     // Not before the picture, see `CaptionMenu.look`.
-                    if asked != nil { item.select(nil, in: group) }
+                    if asked != nil {
+                        await session.askAgainForCaptions(request)
+                        guard !Task.isCancelled, controller.player === player else { break }
+                        // What failed was the choice before.
+                        captions.failed = false
+                        item.select(nil, in: group)
+                    }
                     if let choice = asked ?? kept {
                         memory.applied(choice)
                         switch choice {
@@ -322,8 +328,10 @@ final class VideoRunner {
                     (asked, kept) = (nil, nil)
                 }
                 let option = item.currentMediaSelection.selectedMediaOption(in: group)
-                let chosen = option.map { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) } ?? false
-                let at = chosen ? option.flatMap { group.options.firstIndex(of: $0) } : nil
+                let on = option.flatMap { group.options.firstIndex(of: $0) }
+                let isForced = option?.hasMediaCharacteristic(.containsOnlyForcedSubtitles) ?? false
+                let at = on.flatMap { !isForced || memory.isAskedFor(names[$0]) ? $0 : nil }
+                let chosen = at != nil
                 if menu == nil, session.opening.picture != nil { session.keepSubtitles(memory.keep(at.map { names[$0] }), of: request) }
                 let (note, again) = watch.look(captions, chosen: chosen, shown: session.opening.picture != nil)
                 if again, let option {
@@ -334,9 +342,9 @@ final class VideoRunner {
                 #if !os(tvOS)
                 // A choice that came meanwhile is already in the menu, and the next round takes it.
                 if asked == nil, session.opening.picture != nil {
-                    let offered = zip(names, group.options).filter { !$0.1.hasMediaCharacteristic(.containsOnlyForcedSubtitles) }.map(\.0)
-                    let rows = offered.isEmpty ? nil : TVCaptionRows(names: offered, chosen: at.map { names[$0] },
-                                                                     failed: captions.failed, pictures: captions.pictures)
+                    // Also a track with only the foreign lines, and the check mark is on it when the system shows it.
+                    let rows = names.isEmpty ? nil : TVCaptionRows(names: names, chosen: on.map { names[$0] },
+                                                                   failed: captions.failed, pictures: captions.pictures)
                     if captionRows != rows { captionRows = rows }
                 }
                 #endif

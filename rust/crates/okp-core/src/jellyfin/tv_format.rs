@@ -167,18 +167,20 @@ pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
 }
 
 /// True when the source is Matroska (MKV), where Jellyfin builds keyframe-aligned HLS playlists.
+/// It decides by the name of the file, whatever is in it.
 fn is_mkv(source: &Value) -> bool {
-    if let Some(container) = source["Container"].as_str()
-        && container
-            .split(',')
-            .any(|part| matches!(part.trim().to_ascii_lowercase().as_str(), "mkv" | "matroska"))
-    {
-        return true;
+    if let Some(path) = source["Path"].as_str().filter(|path| !path.is_empty()) {
+        return path
+            .rsplit_once('.')
+            .is_some_and(|(_, end)| end.eq_ignore_ascii_case("mkv"));
     }
-    source["Path"].as_str().is_some_and(|path| {
-        path.rsplit('.')
-            .next()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"))
+    source["Container"].as_str().is_some_and(|container| {
+        container.split(',').any(|part| {
+            matches!(
+                part.trim().to_ascii_lowercase().as_str(),
+                "mkv" | "matroska"
+            )
+        })
     })
 }
 
@@ -356,13 +358,43 @@ mod tests {
     fn only_mkv_copies_use_short_segments_while_other_containers_keep_six_seconds() {
         let iphone = Tv::iphone(true);
         let mkv = json!({"Container": "mkv", "MediaStreams": [h264(), audio("aac", 2)]});
-        let mkv_path = json!({"Path": "/media/film.MKV", "MediaStreams": [hevc("SDR"), audio("eac3", 6)]});
+        let mkv_path =
+            json!({"Path": "/media/film.MKV", "MediaStreams": [hevc("SDR"), audio("eac3", 6)]});
         let mp4 = json!({"Container": "mov,mp4,m4a,3gp,3g2,mj2", "MediaStreams": [h264(), audio("aac", 2)]});
         let ts = json!({"Container": "mpegts", "MediaStreams": [h264(), audio("ac3", 6)]});
-        assert!(choose(&mkv, &iphone, false).query.contains("SegmentLength=2"));
-        assert!(choose(&mkv_path, &iphone, false).query.contains("SegmentLength=2"));
-        assert!(choose(&mp4, &iphone, false).query.contains("SegmentLength=6"));
-        assert!(choose(&ts, &iphone, false).query.contains("SegmentLength=6"));
+        assert!(
+            choose(&mkv, &iphone, false)
+                .query
+                .contains("SegmentLength=2")
+        );
+        assert!(
+            choose(&mkv_path, &iphone, false)
+                .query
+                .contains("SegmentLength=2")
+        );
+        assert!(
+            choose(&mp4, &iphone, false)
+                .query
+                .contains("SegmentLength=6")
+        );
+        assert!(
+            choose(&ts, &iphone, false)
+                .query
+                .contains("SegmentLength=6")
+        );
+        // The server looks at the name of the file.
+        let misnamed = json!({"Container": "mkv", "Path": "/media/film.mp4", "MediaStreams": [h264(), audio("aac", 2)]});
+        assert!(
+            choose(&misnamed, &iphone, false)
+                .query
+                .contains("SegmentLength=6")
+        );
+        let named = json!({"Container": "mp4", "Path": "/media/film.mkv", "MediaStreams": [h264(), audio("aac", 2)]});
+        assert!(
+            choose(&named, &iphone, false)
+                .query
+                .contains("SegmentLength=2")
+        );
     }
 
     #[test]

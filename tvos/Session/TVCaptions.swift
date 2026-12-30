@@ -11,6 +11,8 @@ struct TVCaptions: Decodable, Equatable {
     /// Goes up when a text came after the player had been answered without it. The player keeps
     /// the empty parts until the track is chosen again.
     var late = 0
+    /// Tracks with only the foreign lines of a film.
+    var forced: Int?
 
     /// What the menu says when there is nothing to choose.
     var absence: String? {
@@ -93,13 +95,17 @@ struct TVCaptionRows: Equatable {
 /// What to keep for a film. Off in the menu of AVKit changes the settings of the device and needs no
 /// memory. Off in the menu of the app does: the device would choose a track again for the next stream.
 struct TVCaptionMemory {
-    private var isOff = false
+    private var last: TVSubtitleChoice?
 
-    mutating func applied(_ choice: TVSubtitleChoice) { isOff = choice == .off }
+    mutating func applied(_ choice: TVSubtitleChoice) { last = choice }
+
+    /// Whether the viewer asked for this track in the menu of the app. The system shows one with only the
+    /// foreign lines by itself, and that is no choice.
+    func isAskedFor(_ name: String) -> Bool { last == .track(name) }
 
     /// `chosen`: the track that is on now, whichever menu has chosen it.
     mutating func keep(_ chosen: String?) -> TVSubtitleChoice? {
-        if chosen != nil { isOff = false }
-        return chosen.map(TVSubtitleChoice.track) ?? (isOff ? .off : nil)
+        if let chosen, last != .track(chosen) { last = nil }
+        return chosen.map(TVSubtitleChoice.track) ?? (last == .off ? .off : nil)
     }
 }
