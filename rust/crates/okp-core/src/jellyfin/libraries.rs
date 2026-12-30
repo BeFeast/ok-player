@@ -204,6 +204,10 @@ fn virtual_folder(row: &Value) -> bool {
 fn gathered_folder(row: &Value) -> bool {
     match row["Type"].as_str() {
         Some("BoxSet" | "Playlist" | "Season") => true,
+        Some("CollectionFolder") => matches!(
+            row["CollectionType"].as_str(),
+            Some("boxsets" | "playlists")
+        ),
         Some("UserView") => !matches!(row["CollectionType"].as_str(), Some("movies" | "tvshows")),
         _ => false,
     }
@@ -1029,6 +1033,11 @@ impl Libraries {
                 ..scope
             },
         );
-        Ok(json!({"entries":entries, "nextOffset":next, "sortable":!(songs || scope.ordered)}))
+        let mut reply =
+            json!({"entries":entries, "nextOffset":next, "sortable":!(songs || scope.ordered)});
+        if scope.gathered && !music {
+            reply["filterLocally"] = true.into();
+        }
+        Ok(reply)
     }
 }

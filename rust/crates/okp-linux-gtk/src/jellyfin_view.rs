@@ -376,6 +376,8 @@ struct Folder {
     music: bool,
     entries: Vec<Value>,
     next: Option<u64>,
+    /// The server ignores a search here. Filter all pages on this device.
+    filter_locally: bool,
     /// The page at `next` is on its way.
     loading: bool,
     /// The text of the filter here, kept while a folder inside covers this page. That of the page
@@ -750,6 +752,13 @@ impl Model {
         self.requested_art.retain(|id| !gone.contains(id));
     }
 
+    fn filtering_pages(&self) -> bool {
+        !self.filter.trim().is_empty()
+            && self.path.last().is_some_and(|folder| {
+                folder.filter_locally && folder.next.is_some_and(|next| next > 0)
+            })
+    }
+
     fn searches(&self, turn: u64) -> bool {
         self.found.as_ref().is_some_and(|found| found.turn == turn)
     }
@@ -762,7 +771,9 @@ impl Model {
             return None;
         }
         let (page, mut request) = match self.path.last() {
-            Some(folder) if folder.music || folder.next == Some(0) => return None,
+            Some(folder) if folder.music || folder.filter_locally || folder.next == Some(0) => {
+                return None;
+            }
             Some(folder) => (
                 folder.id.clone(),
                 json!({"action":"find","root":folder.root,"parent":folder.id}),
@@ -2661,6 +2672,7 @@ impl LibrarySurface {
             music: is_music_collection(root),
             entries: Vec::new(),
             next: Some(0),
+            filter_locally: false,
             loading: false,
             filter: String::new(),
         }];
@@ -3019,6 +3031,7 @@ impl LibrarySurface {
                 folder.loading = false;
                 if reply["error"].is_null() {
                     let entries = reply["entries"].as_array().cloned().unwrap_or_default();
+                    folder.filter_locally = reply["filterLocally"] == true;
                     folder.entries.extend(entries);
                     folder.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
                 }
@@ -3213,6 +3226,7 @@ impl LibrarySurface {
             music: parent.music,
             entries: Vec::new(),
             next: Some(0),
+            filter_locally: false,
             loading: false,
             filter: String::new(),
         };
@@ -3340,6 +3354,15 @@ impl LibrarySurface {
     }
 
     fn render_grid(&self) {
+        let read_next = {
+            let model = self.model.borrow();
+            model.filtering_pages() && model.path.last().is_some_and(|folder| !folder.loading)
+        };
+        if read_next && !self.policy_owed.get() && !self.showing_computer.get() {
+            // load_more marks the page in flight before drawing the matches so far.
+            self.load_more();
+            return;
+        }
         self.search_inside();
         self.clear_grid();
         let (entries, heading, in_album, in_folder, more, view) = {
@@ -3349,7 +3372,7 @@ impl LibrarySurface {
                     folder.entries.as_slice(),
                     folder.title.clone(),
                     folder.music && model.path.len() > 1,
-                    folder.next.is_some() && !folder.entries.is_empty(),
+                    folder.next.is_some(),
                 ),
                 None => (
                     model.overview.as_slice(),
@@ -3406,7 +3429,9 @@ impl LibrarySurface {
             let found = model.found.as_ref();
             (!model.filter.trim().is_empty()).then(|| match &search_error {
                 Some(error) => error.clone(),
-                None if found.is_some_and(|found| found.searching) => SEARCHING.to_owned(),
+                None if model.filtering_pages() || found.is_some_and(|found| found.searching) => {
+                    SEARCHING.to_owned()
+                }
                 None => NO_MATCH.to_owned(),
             })
         };
@@ -5958,6 +5983,33 @@ mod tests {
     }
 
     #[test]
+    fn a_local_filter_continues_beyond_the_queue_limit_until_the_final_page() {
+        let mut model = Model {
+            filter: "river".to_owned(),
+            ..Model::default()
+        };
+        model.path.push(Folder {
+            root: "r".to_owned(),
+            id: "set".to_owned(),
+            title: "Water".to_owned(),
+            music: false,
+            entries: vec![json!({"id":"1","title":"Sea"})],
+            next: Some(FOLDER_READ_AHEAD + 1),
+            filter_locally: true,
+            loading: false,
+            filter: String::new(),
+        });
+        assert!(model.filtering_pages());
+        assert!(model.wanted_search().is_none());
+        model.filter.clear();
+        assert!(!model.filtering_pages());
+        model.filter = "r".to_owned();
+        assert!(model.filtering_pages());
+        model.path[0].next = None;
+        assert!(!model.filtering_pages());
+    }
+
+    #[test]
     fn a_filter_searches_inside_the_open_folder_once_that_is_listed() {
         let mut model = Model {
             filter: " gtr-osmo ".to_owned(),
@@ -5971,6 +6023,7 @@ mod tests {
             music: false,
             entries: Vec::new(),
             next: Some(0),
+            filter_locally: false,
             loading: true,
             filter: String::new(),
         });

@@ -1914,3 +1914,30 @@ fn a_folder_says_how_much_of_it_the_viewer_can_open() {
     let calls = calls.join().unwrap();
     assert!(calls[2].line.contains("RecursiveItemCount"));
 }
+
+#[test]
+fn gathered_filter_needs_every_page_before_reporting_no_match() {
+    for (kind, collection) in [("BoxSet", "boxsets"), ("Playlist", "playlists")] {
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Gathered", collection)]),
+            page(vec![child(1, 2, "Water", kind)]),
+            body(&json!({"Items":[node(3,"Sea","Movie")],"TotalRecordCount":2}).to_string()),
+            body(
+                &json!({"Items":[node(4,"River","Movie")],"StartIndex":1,"TotalRecordCount":2})
+                    .to_string(),
+            ),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        everything(&mut client);
+        assert_eq!(children(&mut client, 1, 1, 0)["filterLocally"], true);
+        let first = children(&mut client, 1, 2, 0);
+        assert_eq!(first["filterLocally"], true);
+        let next = first["nextOffset"].as_u64().unwrap();
+        let last = children(&mut client, 1, 2, next as u32);
+        assert_eq!(last["entries"][0]["title"], "River");
+        assert!(last["nextOffset"].is_null());
+        calls.join().unwrap();
+    }
+}
