@@ -13,7 +13,7 @@ case "${1:-}" in
     ;;
   tests)
     # Everything except real_mpv_local_handoff: that one binary plays real files for a
-    # third of the test time and runs in "Linux smokes". The list comes from Cargo, so a
+    # third of the test time and runs in "Linux packaging and playback". The list comes from Cargo, so a
     # new test target is included without an edit here.
     targets="$(cargo metadata --locked --no-deps --format-version 1 |
       jq -r '.packages[].targets[] | select(.kind == ["test"]) | .name')"

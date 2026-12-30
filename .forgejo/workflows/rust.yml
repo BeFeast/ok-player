@@ -1,9 +1,10 @@
 name: Rust
 
-# Two jobs. "Rust workspace (Linux)" is the check branch protection requires: repository
+# Three jobs. "Rust workspace (Linux)" is the check branch protection requires: repository
 # gates, rustfmt, Clippy and the workspace tests, and nothing slower. "Linux smokes" runs
-# everything that needs a virtual display, a packaging tool or minutes of real playback;
-# it runs on main, and on a pull request that touches what it covers.
+# everything that needs a virtual display, "Linux packaging and playback" what needs a
+# packaging tool or minutes of real playback. These two run side by side on main, and on a
+# pull request that touches what they cover.
 #
 # Native workspace gate; Debian container provisioning and Windows stay in
 # GitHub CI until their isolated Forgejo runner surfaces are available.
@@ -151,7 +152,7 @@ jobs:
           >>"$GITHUB_OUTPUT"
           && cat "$GITHUB_OUTPUT"
 
-      # The whole rule for "Linux smokes" on a pull request: scripts and packaging, the
+      # The whole rule for the two smoke jobs on a pull request: scripts and packaging, the
       # signed updater, the whole Linux shell, and the geometry of the core. Any file of the
       # shell can change what a scene draws, and a list of them was missing some (#739).
       # Other changes get their smokes on main. A title or body edit changes nothing they
@@ -417,13 +418,14 @@ jobs:
     #   - No `continue-on-error` on a check: a red step keeps the job red by itself.
     #   - ci-check.sh records each result and time for the last step, and does not start a
     #     check whose precondition (--needs) failed: that one is "not run", not failed.
-    # A new check is one more step like its neighbours.
+    # A new check is one more step like its neighbours: here if it needs the player's window,
+    # in the job below if not.
     steps:
       - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      # The merge rule of the job above, for this job's own check.
+      # The merge rule of the job "Rust workspace (Linux)", for this job's own check.
       - name: Reuse source evidence for the same tree
         id: source-evidence
         if: github.event_name == 'push'
@@ -442,127 +444,6 @@ jobs:
           ./scripts/ci-check.sh --provides packages ./scripts/ci-linux-deps.sh
           # act images may put a separate Python before the distro interpreter.
           echo "/usr/bin" >> "$GITHUB_PATH"
-
-      - name: Every check runs policy tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages /usr/bin/python3 -B scripts/tests/linux-smokes-workflow.Tests.py
-
-      - name: AppImage publication and managed install policy
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        env:
-          PYTHONDONTWRITEBYTECODE: 1
-        run: ./scripts/ci-check.sh --needs packages python3 scripts/tests/linux-appimage.Tests.py
-
-      - name: Candidate gate split tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/candidate-gate-split.Tests.sh
-
-      - name: Scene harness tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/linux-scenes.Tests.py
-
-      - name: A process left after a display check is named
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/linux-child-subreaper.Tests.py
-
-      - name: Night GUI QA driver policy tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/ok-player-night-gui-qa.Tests.sh
-
-      - name: Linux window regression smoke runner policy tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/linux-window-regression-smokes.Tests.sh
-
-      - name: Window-geometry compact verdict waits for a settled record
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/window-geometry-compact-settle.Tests.sh
-
-      - name: Painted-window capture wait recovers only from a late first paint
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/x11-painted-window-wait.Tests.sh
-
-      - name: Linux package version scheme tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/linux-package-version.Tests.sh
-
-      - name: AppImage entry point runs under any PATH
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/appimage-apprun.Tests.sh
-
-      - name: Debian APT provisioning tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/deb-apt-provisioning.Tests.sh
-
-      # verify-apt-source-instructions.sh requires a nested container runtime.
-      # It remains mandatory in the matching-head GitHub Rust workflow.
-
-      - name: APT repository generator policy tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/apt-repo-generator.Tests.sh
-
-      - name: Signed APT archive carry-over tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/mirror-apt-archive.Tests.sh
-
-      - name: Candidate GTK binary resolution stays correct
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/candidate-gtk-binary.Tests.sh
-
-      - name: Candidate packaging-mode boundary stays container+required
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/candidate-packaging-mode.Tests.sh
-
-      # container-fixup-ownership.Tests.sh exercises real user namespaces;
-      # it stays mandatory on the matching-head GitHub Rust runner too.
-
-      - name: Bundled-runtime platform policy keeps host integration out
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/bundled-runtime-policy.Tests.sh
-
-      - name: Wayland aiming harness delivers or refuses
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/wayland-aim-harness.Tests.sh
-
-      # The packaging recipes are the only place the licence obligation is
-      # discharged, and a pull request builds no real package. This pair is
-      # cheap and static: the checker reads every lane, and the policy tests
-      # take one document away from one lane at a time and require the checker
-      # to go red for it.
-      - name: Every packaging lane ships the licence documents
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages python3 scripts/check-packaging-licenses.py --root .
-
-      - name: The licence-document gate goes red when a lane drops one
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/packaging-licenses.Tests.sh
-
-      # The rpm half needs rpmbuild, which these machines do not have; it runs on GitHub.
-      - name: The packed AppImage carries the licence documents
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/packaging-license-artifacts.Tests.sh appimage
-
-      # Named one by one rather than globbed: a suite CI never reaches looks exactly like
-      # a suite with nothing to say (#720). It runs after the dependency step because it
-      # resolves connection ownership on a real session bus rather than faking the answer.
-      - name: GNOME/Wayland acceptance harness judges rows the way the contract says
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/gnome-wayland-acceptance.Tests.sh
-
-      - name: AppStream MetaInfo validation smoke
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages ./scripts/smoke-linux-appstream.sh
-
-      - name: Playback timing probe verdicts
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/presentation-playback-probe.Tests.py
-
-      - name: Playback quality gate verdicts
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/playback-quality.Tests.py
-
-      - name: Click timing probe verdicts
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/measure-linux-video-click.Tests.py
 
       # pipefail: a failed download would otherwise count as an installed toolchain.
       - name: Install Rust toolchain
@@ -590,44 +471,6 @@ jobs:
         run: >-
           ./scripts/ci-check.sh --provides player --needs toolchain
           cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk
-
-      - name: Build the signed updater
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: >-
-          ./scripts/ci-check.sh --provides updater --needs toolchain
-          cargo build --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
-
-      - name: Signed updater unit tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: >-
-          ./scripts/ci-check.sh --needs toolchain
-          cargo test --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
-
-      - name: Signed AppImage updater transaction tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: >-
-          ./scripts/ci-check.sh --needs updater
-          python3 -B scripts/tests/signed-updater.Tests.py rust/target/debug/okp-updater
-
-      - uses: https://github.com/actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        # Without it the Velopack CLI below fails, and that one is on the list.
-        continue-on-error: true
-        with:
-          dotnet-version: '9.0.x'
-
-      - name: Install Velopack CLI
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        run: |
-          ./scripts/ci-check.sh --provides velopack --needs toolchain dotnet tool install -g vpk --version 1.2.0
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-
-      - name: Velopack pack resolves the candidate channel artifacts
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
-        working-directory: rust
-        env:
-          OKP_RUN_VELOPACK_PACK_TEST: 1
-        run: ../scripts/ci-check.sh --needs velopack cargo test -p okp-linux-gtk real_velopack_pack_resolves_candidate_channel_artifact_identities
 
       - name: Native file dialog result smoke
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
@@ -783,6 +626,225 @@ jobs:
       - name: Save video downloads through the session worker
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-save-video-session.sh
+
+      - name: What failed, what did not run and how long each check took
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --report
+
+  # The checks that open no window of the player: the rules of the scripts and packages, the
+  # signed updater, and the long playback test. They are a job of their own because a runner
+  # stops a job after an hour, and one job for everything needed more than that on a busy
+  # machine. Everything said about "Linux smokes" above holds here too.
+  smokes-packaging:
+    name: Linux packaging and playback
+    needs: rust
+    if: github.event_name == 'push' || needs.rust.outputs.smokes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CC: /usr/bin/cc
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      # The merge rule of the job "Rust workspace (Linux)", for this job's own check.
+      - name: Reuse source evidence for the same tree
+        id: source-evidence
+        if: github.event_name == 'push'
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORGEJO_API_URL: ${{ github.api_url }}
+          HEAD_SHA: ${{ github.sha }}
+        run: >-
+          ./scripts/ci-head-already-passed.py --merged "$HEAD_SHA"
+          "Rust / Linux packaging and playback (pull_request)" >>"$GITHUB_OUTPUT"
+          && cat "$GITHUB_OUTPUT"
+
+      - name: Install Linux dependencies
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: |
+          ./scripts/ci-check.sh --provides packages ./scripts/ci-linux-deps.sh
+          # act images may put a separate Python before the distro interpreter.
+          echo "/usr/bin" >> "$GITHUB_PATH"
+
+      - name: Every check runs policy tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages /usr/bin/python3 -B scripts/tests/linux-smokes-workflow.Tests.py
+
+      - name: AppImage publication and managed install policy
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        env:
+          PYTHONDONTWRITEBYTECODE: 1
+        run: ./scripts/ci-check.sh --needs packages python3 scripts/tests/linux-appimage.Tests.py
+
+      - name: Candidate gate split tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/candidate-gate-split.Tests.sh
+
+      - name: Scene harness tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/linux-scenes.Tests.py
+
+      - name: A process left after a display check is named
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/linux-child-subreaper.Tests.py
+
+      - name: Night GUI QA driver policy tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/ok-player-night-gui-qa.Tests.sh
+
+      - name: Linux window regression smoke runner policy tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/linux-window-regression-smokes.Tests.sh
+
+      - name: Window-geometry compact verdict waits for a settled record
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/window-geometry-compact-settle.Tests.sh
+
+      - name: Painted-window capture wait recovers only from a late first paint
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/x11-painted-window-wait.Tests.sh
+
+      - name: Linux package version scheme tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/linux-package-version.Tests.sh
+
+      - name: AppImage entry point runs under any PATH
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/appimage-apprun.Tests.sh
+
+      - name: Debian APT provisioning tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/deb-apt-provisioning.Tests.sh
+
+      # verify-apt-source-instructions.sh requires a nested container runtime.
+      # It remains mandatory in the matching-head GitHub Rust workflow.
+      - name: APT repository generator policy tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/apt-repo-generator.Tests.sh
+
+      - name: Signed APT archive carry-over tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/mirror-apt-archive.Tests.sh
+
+      - name: Candidate GTK binary resolution stays correct
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/candidate-gtk-binary.Tests.sh
+
+      - name: Candidate packaging-mode boundary stays container+required
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/candidate-packaging-mode.Tests.sh
+
+      # container-fixup-ownership.Tests.sh exercises real user namespaces;
+      # it stays mandatory on the matching-head GitHub Rust runner too.
+      - name: Bundled-runtime platform policy keeps host integration out
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/bundled-runtime-policy.Tests.sh
+
+      - name: Wayland aiming harness delivers or refuses
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/wayland-aim-harness.Tests.sh
+
+      # The packaging recipes are the only place the licence obligation is
+      # discharged, and a pull request builds no real package. This pair is
+      # cheap and static: the checker reads every lane, and the policy tests
+      # take one document away from one lane at a time and require the checker
+      # to go red for it.
+      - name: Every packaging lane ships the licence documents
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages python3 scripts/check-packaging-licenses.py --root .
+
+      - name: The licence-document gate goes red when a lane drops one
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/packaging-licenses.Tests.sh
+
+      # The rpm half needs rpmbuild, which these machines do not have; it runs on GitHub.
+      - name: The packed AppImage carries the licence documents
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/packaging-license-artifacts.Tests.sh appimage
+
+      # Named one by one rather than globbed: a suite CI never reaches looks exactly like
+      # a suite with nothing to say (#720). It runs after the dependency step because it
+      # resolves connection ownership on a real session bus rather than faking the answer.
+      - name: GNOME/Wayland acceptance harness judges rows the way the contract says
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/tests/gnome-wayland-acceptance.Tests.sh
+
+      - name: AppStream MetaInfo validation smoke
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages ./scripts/smoke-linux-appstream.sh
+
+      - name: Playback timing probe verdicts
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/presentation-playback-probe.Tests.py
+
+      - name: Playback quality gate verdicts
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/playback-quality.Tests.py
+
+      - name: Click timing probe verdicts
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/measure-linux-video-click.Tests.py
+
+      # pipefail: a failed download would otherwise count as an installed toolchain.
+      - name: Install Rust toolchain
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: |
+          ./scripts/ci-check.sh --provides toolchain --needs packages bash -eo pipefail -c '
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.1'
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Restore Cargo dependencies and build outputs
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        # Without the cache Cargo builds everything: slower, but no check is lost.
+        continue-on-error: true
+        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ runner.os }}-ok-player-cargo-1.98.1-main-deps-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
+
+      - name: Build the signed updater
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: >-
+          ./scripts/ci-check.sh --provides updater --needs toolchain
+          cargo build --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
+
+      - name: Signed updater unit tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: >-
+          ./scripts/ci-check.sh --needs toolchain
+          cargo test --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
+
+      - name: Signed AppImage updater transaction tests
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: >-
+          ./scripts/ci-check.sh --needs updater
+          python3 -B scripts/tests/signed-updater.Tests.py rust/target/debug/okp-updater
+
+      - uses: https://github.com/actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        # Without it the Velopack CLI below fails, and that one is on the list.
+        continue-on-error: true
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Install Velopack CLI
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: |
+          ./scripts/ci-check.sh --provides velopack --needs toolchain dotnet tool install -g vpk --version 1.2.0
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Velopack pack resolves the candidate channel artifacts
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        working-directory: rust
+        env:
+          OKP_RUN_VELOPACK_PACK_TEST: 1
+        run: ../scripts/ci-check.sh --needs velopack cargo test -p okp-linux-gtk real_velopack_pack_resolves_candidate_channel_artifact_identities
 
       - name: Real playback hands off from the stream to the saved file
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
