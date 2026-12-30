@@ -709,3 +709,40 @@ fn a_seek_counts_only_on_leaving_the_film_while_the_server_can_still_answer() {
         assert_eq!(again.play(false).1, expected, "{leave}");
     }
 }
+
+#[test]
+fn a_hung_request_cannot_cost_the_place_at_quit() {
+    let server = Server::start();
+    for (earlier, closed) in [(false, false), (true, false), (true, true)] {
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        if earlier {
+            player.poll(Some(&stream), 1800.0, true, false);
+        }
+        let hangs = player.client.lock().unwrap();
+        let worker = player.on_loop(|| {
+            player.viewing.follow(
+                Some(&stream),
+                Playhead::new(Some(1900.0), Some(7200.0), true),
+                false,
+            );
+            if closed {
+                player.viewing.stop(false);
+            }
+            player.viewing.finish().unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let finished = worker.is_finished();
+        let fresh = Player::start(&server, folder.path(), false);
+        let place = fresh.play(false).1;
+        drop(hangs);
+        worker.join().unwrap();
+        player.settle();
+        assert_eq!(place, 1900.0, "earlier checkpoint: {earlier}");
+        assert!(finished, "closing waited for the network");
+    }
+}

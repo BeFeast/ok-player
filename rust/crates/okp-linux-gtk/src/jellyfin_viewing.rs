@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -38,9 +38,60 @@ pub(crate) fn exchange(client: &Client, request: &[u8]) -> Value {
     }
 }
 
+/// The disk and network each see the requests in submission order. The disk thread
+/// takes a handle to the places once, before this client's first network request.
+struct Writer {
+    client: std::sync::Weak<Mutex<Jellyfin>>,
+    work: mpsc::Sender<(Value, mpsc::Sender<Prepared>)>,
+    thread: JoinHandle<()>,
+}
+
+enum Prepared {
+    Answer(Value),
+    Send(Vec<u8>),
+}
+
+impl Writer {
+    fn new(client: &Client) -> Self {
+        let (work, requests) = mpsc::channel::<(Value, mpsc::Sender<Prepared>)>();
+        let owner = Arc::clone(client);
+        let thread = std::thread::spawn(move || {
+            let Ok(places) = owner.lock().map(|client| client.places()) else {
+                return;
+            };
+            drop(owner);
+            for (mut request, reply) in requests {
+                let bytes = request.to_string().into_bytes();
+                let prepared = match places.ahead(&bytes) {
+                    None => Prepared::Send(bytes),
+                    Some(answer) if answer["ask"].is_null() => Prepared::Answer(answer),
+                    Some(answer) => {
+                        request["ask"] = answer["ask"].clone();
+                        Prepared::Send(request.to_string().into_bytes())
+                    }
+                };
+                let _ = reply.send(prepared);
+            }
+        });
+        Self {
+            client: Arc::downgrade(client),
+            work,
+            thread,
+        }
+    }
+}
+
+fn complete(client: &Client, prepared: mpsc::Receiver<Prepared>) -> Value {
+    match prepared.recv() {
+        Ok(Prepared::Answer(answer)) => answer,
+        Ok(Prepared::Send(request)) => exchange(client, &request),
+        Err(_) => unavailable(),
+    }
+}
+
 struct Job {
     client: Client,
-    request: Vec<u8>,
+    prepared: mpsc::Receiver<Prepared>,
     /// Changes what is kept on this computer, so it is sent even when its account is left.
     saves: bool,
     wanted: Box<dyn Fn() -> bool>,
@@ -53,10 +104,26 @@ struct Job {
 #[derive(Default)]
 pub(crate) struct RequestQueue {
     jobs: RefCell<VecDeque<Job>>,
+    writer: RefCell<Option<Writer>>,
     running: Cell<bool>,
 }
 
 impl RequestQueue {
+    fn prepare(&self, client: &Client, request: Value) -> mpsc::Receiver<Prepared> {
+        let mut writer = self.writer.borrow_mut();
+        // A new account must not wait for the old client's logout.
+        if writer
+            .as_ref()
+            .is_some_and(|w| !w.client.ptr_eq(&Arc::downgrade(client)))
+        {
+            *writer = None;
+        }
+        let writer = writer.get_or_insert_with(|| Writer::new(client));
+        let (send, reply) = mpsc::channel();
+        let _ = writer.work.send((request, send));
+        reply
+    }
+
     /// Queue `request` for `client`. `wanted` is asked just before it is sent: a request
     /// that is no longer wanted is dropped unsent and `done` never runs.
     pub(crate) fn push(
@@ -67,8 +134,8 @@ impl RequestQueue {
         done: impl FnOnce(Value) + 'static,
     ) {
         self.start(Job {
+            prepared: self.prepare(&client, request.clone()),
             client,
-            request: request.to_string().into_bytes(),
             saves: matches!(
                 request["action"].as_str(),
                 Some("observe" | "clearviewing" | "retainviewing")
@@ -86,8 +153,8 @@ impl RequestQueue {
             .borrow_mut()
             .retain(|job| job.saves || !Arc::ptr_eq(&job.client, &client));
         self.start(Job {
+            prepared: self.prepare(&client, json!({"action":"logout"})),
             client,
-            request: json!({"action":"logout"}).to_string().into_bytes(),
             saves: false,
             wanted: Box::new(|| true),
             done: None,
@@ -109,11 +176,11 @@ impl RequestQueue {
                 }
                 let Job {
                     client,
-                    request,
+                    prepared,
                     done,
                     ..
                 } = job;
-                let reply = gio::spawn_blocking(move || exchange(&client, &request));
+                let reply = gio::spawn_blocking(move || complete(&client, prepared));
                 let Some(done) = done else { continue };
                 done(reply.await.unwrap_or_else(|_| unavailable()));
             }
@@ -528,20 +595,29 @@ impl Viewing {
     }
 
     /// The player closes: save the last place on a thread of its own, which the caller may
-    /// wait for a little. Requests still queued are dropped.
+    /// wait for a little. Pending local writes precede it even if their replies are dropped.
     pub(crate) fn finish(&self) -> Option<JoinHandle<()>> {
         self.epoch.set(self.epoch.get() + 1);
-        let tracking = self.tracking.borrow_mut().take()?;
+        let tracking = self.tracking.borrow_mut().take();
         if self.private.get() {
             return None;
         }
-        let last = tracking.on_leaving()?;
-        let request = observe(&tracking.stream, last, true, false)
-            .to_string()
-            .into_bytes();
+        let Some((tracking, last)) = tracking.and_then(|t| t.on_leaving().map(|last| (t, last)))
+        else {
+            // The film may have closed just before quit. Drain its queued disk writes
+            // without waiting for the main loop or for the server.
+            return self
+                .queue
+                .running
+                .get()
+                .then(|| self.queue.writer.take().map(|w| w.thread))
+                .flatten();
+        };
+        let request = observe(&tracking.stream, last, true, false);
         let client = tracking.client;
+        let prepared = self.queue.prepare(&client, request);
         Some(std::thread::spawn(move || {
-            if let Some(error) = exchange(&client, &request)["error"].as_str() {
+            if let Some(error) = complete(&client, prepared)["error"].as_str() {
                 eprintln!("jellyfin: the last place was not saved: {error}");
             }
         }))
