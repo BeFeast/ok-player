@@ -13,8 +13,8 @@ use std::thread;
 use std::time::Duration;
 
 use okp_core::media_download::{
-    DownloadContainer, DownloadJobId, DownloadPurpose, DownloadTarget, MediaDownloadEvent,
-    MediaDownloadOutcome, MediaDownloadRequest,
+    DownloadContainer, DownloadJobId, DownloadPurpose, DownloadRejection, DownloadTarget,
+    MediaDownloadEvent, MediaDownloadOutcome, MediaDownloadRequest,
 };
 use okp_core::youtube_access::{ExternalCookies, YoutubeVideo};
 use okp_core::youtube_audio::NoAudio;
@@ -35,6 +35,8 @@ const UNKNOWN: &str =
     "Could not read the page of this video on YouTube. Nothing was sent. Check the connection.";
 const FAILED: &str = "YouTube did not give the audio of this video. Nothing was sent to Scribe. \
      Try again later.";
+const LIVE: &str = "This is a live stream, or one that has just ended. Try again when YouTube has the \
+     whole video. Nothing was sent.";
 const NO_AUDIO: &str = "This video has no audio stream to send for transcription.";
 
 /// The first step: the sound of a public video, or why it did not come.
@@ -121,6 +123,7 @@ impl TranscriptionAudioTools {
                         }
                         MediaDownloadOutcome::Completed(_) => Err(NO_AUDIO),
                         MediaDownloadOutcome::Cancelled => Err(AUDIO_CANCELED),
+                        MediaDownloadOutcome::Rejected(DownloadRejection::LiveStream) => Err(LIVE),
                         MediaDownloadOutcome::Rejected(_) => Err(NOT_PUBLIC),
                         MediaDownloadOutcome::Failed { .. } => Err(FAILED),
                     };
@@ -278,6 +281,32 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.webm""#,
         );
         let spare = fetch(Err(NoAudio::Refused));
         assert_eq!(spare, (Ok("spare".to_owned()), true));
+    }
+
+    #[test]
+    fn a_public_live_stream_is_not_called_private() {
+        for status in ["is_live", "post_live"] {
+            let root = TempDir::new().unwrap();
+            let staging = root.path().join("staging");
+            fs::create_dir(&staging).unwrap();
+            let live = root.path().join("live");
+            okp_test_fixtures::write_executable(
+                &live,
+                format!(
+                    r#"#!/usr/bin/env bash
+printf '%s\n' '{{"_type":"video","id":"dQw4w9WgXcQ","availability":"public","is_live":{},"live_status":"{status}"}}'
+"#,
+                    status == "is_live"
+                ),
+            );
+            let tools = TranscriptionAudioTools {
+                direct: Some(Arc::new(|_, _, _| Err(NoAudio::Refused))),
+                yt_dlp: Some(live),
+                ..TranscriptionAudioTools::default()
+            };
+            let result = tools.fetch(PAGE, &staging, &AtomicBool::new(false));
+            assert_eq!(result, Err(LIVE), "{status}");
+        }
     }
 
     /// YouTube's bot check: nothing answers without the cookies.

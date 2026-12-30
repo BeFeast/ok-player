@@ -158,6 +158,7 @@ impl GuestPlayer {
             length: stream.audio_content_length?,
             extension: stream.audio_ext?,
             agent: stream.user_agent?,
+            trusts: |url| direct_url(url, "googlevideo.com").is_some(),
         })
     }
 

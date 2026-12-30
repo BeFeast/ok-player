@@ -11,7 +11,12 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
     time::Duration,
 };
 
@@ -19,6 +24,9 @@ use std::{
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// YouTube slows down a request for more than about ten megabytes.
 const PIECE: u64 = 8 * 1024 * 1024;
+/// For one request. What came until then stays, and the next request goes on from there.
+const PATIENCE: Duration = Duration::from_secs(20);
+const MAX_REDIRECTS: usize = 5;
 /// YouTube tells about three guests in ten where the sound is and then answers 403 for it. That
 /// stays so for this guest, and another one gets the sound at once (measured on 2026-12-30). More
 /// requests from one address could cost the viewer the playback of YouTube.
@@ -39,7 +47,35 @@ pub enum NoAudio {
 
 /// Write the sound into `folder`: `audio.m4a` or `audio.webm`, as YouTube has it.
 pub fn fetch(page: &str, folder: &Path, cancel: &AtomicBool) -> Result<PathBuf, NoAudio> {
-    fetch_with(&GuestPlayer::default(), page, folder, cancel)
+    let (page, folder) = (page.to_owned(), folder.to_owned());
+    apart(cancel, move |cancel| {
+        fetch_with(&GuestPlayer::default(), &page, &folder, cancel)
+    })
+}
+
+/// Run `work` on its own thread, so that a cancel counts at once and not when a silent server
+/// gives up. The thread sees the cancel at its next step. The caller removes the folder.
+fn apart(
+    cancel: &AtomicBool,
+    work: impl FnOnce(&AtomicBool) -> Result<PathBuf, NoAudio> + Send + 'static,
+) -> Result<PathBuf, NoAudio> {
+    let stopped = Arc::new(AtomicBool::new(cancel.load(Ordering::Acquire)));
+    let seen = Arc::clone(&stopped);
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(work(&seen));
+    });
+    loop {
+        match result.recv_timeout(Duration::from_millis(50)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(NoAudio::Refused),
+            Err(mpsc::RecvTimeoutError::Timeout) if cancel.load(Ordering::Acquire) => {
+                stopped.store(true, Ordering::Release);
+                return Err(NoAudio::Canceled);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+        }
+    }
 }
 
 /// `playing` lends its address only: its guest and its connections belong to the video that plays.
@@ -144,6 +180,8 @@ pub(crate) struct Sound {
     pub(crate) length: u64,
     pub(crate) extension: String,
     pub(crate) agent: String,
+    /// Where a redirect may lead.
+    pub(crate) trusts: fn(&str) -> bool,
 }
 
 fn save(sound: &Sound, path: &Path, cancel: &AtomicBool) -> Result<(), Fault> {
@@ -152,16 +190,17 @@ fn save(sound: &Sound, path: &Path, cancel: &AtomicBool) -> Result<(), Fault> {
     }
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(90)))
+            .timeout_global(Some(PATIENCE))
             .timeout_connect(Some(Duration::from_secs(8)))
             .max_redirects(0)
             .build(),
     );
     let mut file = File::create(path).map_err(|_| Fault::Broken)?;
+    let mut url = sound.url.clone();
     let (mut at, mut failures) = (0, 0);
     while at < sound.length {
         let before = at;
-        match piece(&agent, sound, &mut file, &mut at, cancel) {
+        match piece(&agent, sound, &mut url, &mut file, &mut at, cancel) {
             Ok(()) => (),
             Err(fault @ (Fault::Canceled | Fault::Forbidden)) => return Err(fault),
             // What came before the connection broke stays. The next request goes on from there.
@@ -179,24 +218,41 @@ fn save(sound: &Sound, path: &Path, cancel: &AtomicBool) -> Result<(), Fault> {
 fn piece(
     agent: &ureq::Agent,
     sound: &Sound,
+    url: &mut String,
     file: &mut File,
     at: &mut u64,
     cancel: &AtomicBool,
 ) -> Result<(), Fault> {
     let end = (*at + PIECE).min(sound.length);
-    if cancel.load(Ordering::Acquire) {
-        return Err(Fault::Canceled);
-    }
-    let reply = agent
-        .get(&sound.url)
-        .header("User-Agent", &sound.agent)
-        .header("Accept-Encoding", "identity")
-        .header("Range", format!("bytes={at}-{}", end - 1))
-        .call()
-        .map_err(|error| match error {
-            ureq::Error::StatusCode(403) => Fault::Forbidden,
-            _ => Fault::Broken,
-        })?;
+    let mut redirects = 0;
+    let reply = loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Fault::Canceled);
+        }
+        let reply = agent
+            .get(url.as_str())
+            .header("User-Agent", &sound.agent)
+            .header("Accept-Encoding", "identity")
+            .header("Range", format!("bytes={at}-{}", end - 1))
+            .call()
+            .map_err(|error| match error {
+                ureq::Error::StatusCode(403) => Fault::Forbidden,
+                _ => Fault::Broken,
+            })?;
+        if !matches!(reply.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break reply;
+        }
+        // As in playback: to another server of YouTube and nowhere else.
+        redirects += 1;
+        let target = reply.headers().get("Location");
+        let target = target.and_then(|target| target.to_str().ok());
+        match target.map(str::trim) {
+            Some(target) if redirects <= MAX_REDIRECTS && (sound.trusts)(target) => {
+                *url = target.to_owned();
+            }
+            _ => return Err(Fault::Forbidden),
+        }
+    };
     let expected = format!("bytes {at}-{}/{}", end - 1, sound.length);
     if reply.status() != 206
         || reply
@@ -228,8 +284,7 @@ mod tests {
     use std::{
         io::{BufRead, BufReader},
         net::TcpListener,
-        sync::{Arc, Mutex},
-        thread,
+        sync::Mutex,
     };
 
     const ID: &str = "fixture0001";
@@ -289,6 +344,15 @@ mod tests {
                 };
                 let part = &body[from..=to];
                 let mut socket = reader.into_inner();
+                if let Some(target) = head.strip_prefix("GET /to/") {
+                    // `/to/HOST/PATH` leads to `http://HOST/PATH`.
+                    let target = target.split(' ').next().unwrap();
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 302 Found\r\nLocation: http://{target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
                 if head.starts_with("GET /forbidden") {
                     let _ = write!(
                         socket,
@@ -318,6 +382,7 @@ mod tests {
             length,
             extension: "webm".to_owned(),
             agent: "player".to_owned(),
+            trusts: |url| url.starts_with("http://127.0.0.1:"),
         }
     }
 
@@ -459,5 +524,63 @@ mod tests {
             (result, *asked.lock().unwrap()),
             (Err(NoAudio::Canceled), 1)
         );
+    }
+
+    #[test]
+    fn a_redirect_is_followed_to_a_trusted_server_only() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("audio.webm");
+        let go = AtomicBool::new(false);
+        let body = vec![9; PIECE as usize + 10];
+        let (there, asked) = media(body.clone(), None);
+        let (here, first) = media(body.clone(), None);
+        let here = here.strip_suffix("/videoplayback").unwrap();
+        let target = there.strip_prefix("http://").unwrap();
+        let length = body.len() as u64;
+        save(&sound(format!("{here}/to/{target}"), length), &path, &go).unwrap();
+        assert!(std::fs::read(&path).unwrap() == body);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        assert_eq!(
+            first.lock().unwrap().len(),
+            1,
+            "the next piece goes there at once"
+        );
+
+        let elsewhere = sound(format!("{here}/to/localhost:9/videoplayback"), length);
+        assert_eq!(save(&elsewhere, &path, &go), Err(Fault::Forbidden));
+        // A circle ends.
+        let circle = here.strip_prefix("http://").unwrap();
+        let circle = format!(
+            "{here}/to/{circle}/to/{circle}/to/{circle}/to/{circle}/to/{circle}/to/{target}"
+        );
+        assert_eq!(
+            save(&sound(circle, length), &path, &go),
+            Err(Fault::Forbidden)
+        );
+    }
+
+    #[test]
+    fn a_cancel_does_not_wait_for_a_silent_server() {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/videoplayback", silent.local_addr().unwrap());
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("audio.webm");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let viewer = Arc::clone(&cancel);
+        // The request has reached the server, which never answers.
+        thread::spawn(move || {
+            let connection = silent.accept().unwrap();
+            viewer.store(true, Ordering::Release);
+            thread::sleep(PATIENCE);
+            drop(connection);
+        });
+        let started = std::time::Instant::now();
+        let result = apart(&cancel, move |cancel| {
+            save(&sound(url, 100), &path, cancel)
+                .map(|()| path)
+                .map_err(|_| NoAudio::Refused)
+        });
+        assert_eq!(result, Err(NoAudio::Canceled));
+        assert!(started.elapsed() < PATIENCE / 4, "{:?}", started.elapsed());
     }
 }
