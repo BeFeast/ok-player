@@ -19,6 +19,8 @@ pub(super) struct Jobs {
     pub(super) tokens: HashMap<String, String>,
     /// Something was sent, or may still be on its way from an earlier run.
     pub(super) waiting: bool,
+    /// Servers that did not take the token, in small letters.
+    denied: std::collections::HashSet<String>,
     directory: Option<PathBuf>,
     /// The video that is open, and whether its text has been looked for and added.
     open: Option<Opening>,
@@ -34,6 +36,7 @@ impl Jobs {
     /// runs.
     pub(super) fn follow_with(&mut self, access: &Access) {
         self.waiting = true;
+        self.denied.remove(&access.server.to_ascii_lowercase());
         if !access.token.is_empty() {
             self.tokens
                 .insert(access.server.clone(), access.token.clone());
@@ -100,6 +103,42 @@ pub(super) fn has_text(state: &PlayerState) -> bool {
     jobs.added && jobs.open.is_some() && jobs.open == opening(state)
 }
 
+/// What the core knows of one video at one server.
+pub(super) async fn look(
+    state: &Rc<RefCell<PlayerState>>,
+    directory: &Path,
+    page: &str,
+    server: &str,
+) -> Value {
+    let of = json!({"action": "of", "video": page, "server": server});
+    ask(state, directory, of).await
+}
+
+/// A server did not take the token. It is not shown to it again.
+pub(super) fn deny(state: &mut PlayerState, server: &str) {
+    let jobs = &mut state.scribe_send.jobs;
+    jobs.tokens
+        .retain(|known, _| !known.eq_ignore_ascii_case(server));
+    jobs.denied.insert(server.to_ascii_lowercase());
+}
+
+/// Whether the token of this server was refused since the last attempt.
+pub(super) fn take_denied(state: &Rc<RefCell<PlayerState>>, server: &str) -> bool {
+    let denied = &mut state.borrow_mut().scribe_send.jobs.denied;
+    denied.remove(&server.to_ascii_lowercase())
+}
+
+/// Add a text to the video that is open.
+pub(super) fn add(state: &Rc<RefCell<PlayerState>>, text: PathBuf) -> bool {
+    let added = load_subtitle_path(state, text);
+    let mut state = state.borrow_mut();
+    let open = opening(&state);
+    let jobs = &mut state.scribe_send.jobs;
+    jobs.open(open);
+    (jobs.added, jobs.looked) = (added, added);
+    added
+}
+
 /// Remove what is known of one video, and its text.
 pub(super) async fn forget(
     state: &Rc<RefCell<PlayerState>>,
@@ -132,11 +171,15 @@ async fn follow(state: &Rc<RefCell<PlayerState>>, directory: &Path, toast: &Stat
         "trusted_ip": ip.map(|ip| ip.to_string()),
     });
     let reply = ask(state, directory, request).await;
-    // The window of a video tells it better, when there is one.
+    for server in reply["denied"].as_array().into_iter().flatten() {
+        deny(&mut state.borrow_mut(), server.as_str().unwrap_or_default());
+    }
+    // The window of a video looks at its job itself, and tells it.
     for ended in reply["ended"].as_array().into_iter().flatten() {
         let page = ended["video"].as_str().unwrap_or_default();
         let message = ended["message"].as_str().unwrap_or_default();
-        if state.borrow().scribe_send.dialog(page).is_none() {
+        let dialog = state.borrow().scribe_send.dialog(page);
+        if dialog.is_none_or(|dialog| !dialog.watching.get()) {
             toast.show(message);
         }
     }

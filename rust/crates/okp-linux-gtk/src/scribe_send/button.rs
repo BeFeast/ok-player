@@ -14,6 +14,8 @@ enum Stage {
     Sending,
     Working,
     Ready,
+    /// Scribe may have it, or made no transcript of it. The window asks before it is sent.
+    Doubt,
     /// Scribe took the audio but gave no transcript.
     Finished,
     NotSent,
@@ -28,6 +30,8 @@ impl Stage {
             Self::Sending
         } else if dialog.watching.get() {
             Self::Working
+        } else if dialog.again.get() {
+            Self::Doubt
         } else if dialog.transcript.get().is_some() {
             Self::Ready
         } else if dialog.link.borrow().is_some() {
@@ -45,6 +49,7 @@ impl Stage {
             Self::Sending => "Sending…",
             Self::Working => "Transcribing…",
             Self::Ready => "Transcript ready",
+            Self::Doubt => "Check Scribe",
             Self::Finished => "Open in Scribe",
             Self::NotSent => "Not sent",
         }
@@ -133,7 +138,12 @@ impl ScribeButton {
             return;
         };
         let dialog = self.dialog();
-        if Stage::of(dialog.as_deref()) == Stage::Idle {
+        let stage = Stage::of(dialog.as_deref());
+        if let (Stage::Doubt, Some(dialog)) = (stage, &dialog) {
+            dialog.window.present();
+            return;
+        }
+        if stage == Stage::Idle {
             match dialog.filter(|dialog| dialog.canceled.get()) {
                 // The user stopped this one: the next press sends it again.
                 Some(dialog) => dialog.send.emit_clicked(),
@@ -196,9 +206,11 @@ impl ScribeButton {
         let busy = matches!(stage, Stage::Sending | Stage::Working);
         self.spinner.set_visible(busy);
         self.spinner.set_spinning(busy);
-        self.dot
-            .set_visible(matches!(stage, Stage::Ready | Stage::NotSent));
-        if stage == Stage::NotSent {
+        self.dot.set_visible(matches!(
+            stage,
+            Stage::Ready | Stage::NotSent | Stage::Doubt
+        ));
+        if matches!(stage, Stage::NotSent | Stage::Doubt) {
             self.dot.add_css_class("is-failed");
         } else {
             self.dot.remove_css_class("is-failed");
@@ -216,7 +228,7 @@ impl ScribeButton {
         };
         let stage = Stage::of(Some(&dialog));
         let (title, detail) = match stage {
-            Stage::Idle => return self.popover.popdown(),
+            Stage::Idle | Stage::Doubt => return self.popover.popdown(),
             Stage::Sending => (
                 "Sending to Scribe".to_owned(),
                 dialog.progress.text().to_string(),
@@ -261,7 +273,7 @@ impl ScribeButton {
             move |_: &Rc<ScribeSendDialog>| button.emit_clicked()
         };
         match stage {
-            Stage::Idle => {}
+            Stage::Idle | Stage::Doubt => {}
             Stage::Sending => self.row(&body, "Cancel Sending", &dialog, press(&dialog.stop)),
             Stage::NotSent => {
                 self.row(&body, "Try Again", &dialog, press(&dialog.send));
