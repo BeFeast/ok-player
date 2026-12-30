@@ -334,7 +334,7 @@ fn in_subtitle_folders(
                     .filter(|_| belongs_to_movie(file_stem))
                     .and_then(numbered_metadata);
                 let known = tagged.or_else(|| all.then(|| loose_metadata(file_stem)).flatten());
-                // `Brazilian.por.srt`: the language is clear, and what else it says is not.
+                // `Brazilian.por.srt`: the menu shows its whole name.
                 let is_variant = known.is_none();
                 let Some((title, language)) = known.or_else(|| {
                     let language = all.then(|| variant_language(file_stem)).flatten()?;
@@ -369,8 +369,8 @@ fn in_subtitle_folders(
     found
 }
 
-/// Of one language the full text goes first, then the one for the hard of hearing, then one whose
-/// name says more than we understand, and the forced one last.
+/// Of one language the full text goes first, then the one for the hard of hearing, then a variant
+/// such as `Brazilian.por`, and the forced one last.
 fn order_in_folder(title: &str, is_variant: bool) -> u8 {
     match kind_of(SubtitleKind::default(), Some(title)).rank() {
         2 => 3,
@@ -401,22 +401,62 @@ pub fn prefer_language(sidecars: &mut [Sidecar], preferred: &str) {
     }
 }
 
+/// What `Brazilian.por.srt` says besides its language.
+const VARIANTS: [&str; 20] = [
+    "american",
+    "argentinian",
+    "australian",
+    "austrian",
+    "belgian",
+    "brazilian",
+    "british",
+    "canadian",
+    "cantonese",
+    "castilian",
+    "european",
+    "iberian",
+    "latin",
+    "mandarin",
+    "mexican",
+    "parisian",
+    "simplified",
+    "swiss",
+    "taiwanese",
+    "traditional",
+];
+
+/// The language of `Brazilian.por`, `Latin American.spa` and `3_Simplified.chi.forced`. Every other
+/// word is refused: `Show.S01E01.eng` beside another episode is in English too, but not of this film.
 fn variant_language(stem: &str) -> Option<Language> {
-    let mut tags = stem.rsplit('.').map(str::to_lowercase);
-    let language = tags.find(|tag| !["forced", "sdh", "cc", "hi"].contains(&tag.as_str()))?;
-    // The rest of the name must say something, or it was no variant.
-    tags.next()?;
-    (language.len() > 2)
-        .then(|| Language::from_tag(&language))
-        .flatten()
+    let words = stem.to_lowercase();
+    let mut words: Vec<_> = without_number(&words)
+        .split(['.', ' ', '_', '-', '(', ')', '[', ']'])
+        .filter(|word| !word.is_empty())
+        .collect();
+    while words
+        .pop_if(|word| ["forced", "sdh", "cc", "hi"].contains(word))
+        .is_some()
+    {}
+    let language = Language::from_tag(words.pop().filter(|word| word.len() > 2)?)?;
+    let is_language =
+        |word: &str| Language::from_tag(word).is_some_and(|it| it.alpha3 == language.alpha3);
+    (words.iter().any(|word| VARIANTS.contains(word))
+        && words
+            .iter()
+            .all(|word| VARIANTS.contains(word) || is_language(word)))
+    .then_some(language)
+}
+
+/// The number in front of `2_English` says nothing about the text.
+fn without_number(stem: &str) -> &str {
+    stem.split_once(['_', '-', '.', ' '])
+        .filter(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(stem, |(_, name)| name)
 }
 
 /// A name without the film in it: `English`, `2_English`, `eng.forced`, `3_Hebrew SDH`.
 fn loose_metadata(stem: &str) -> Option<(String, Option<Language>)> {
-    let name = stem
-        .split_once(['_', '-', '.', ' '])
-        .filter(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(stem, |(_, name)| name);
+    let name = without_number(stem);
     // `Brazilian Portuguese` is one name; `English SDH` is a language and a flag.
     [
         name.to_owned(),
@@ -839,6 +879,52 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn the_only_episode_in_a_folder_does_not_take_the_text_of_the_others() {
+        let subs = [
+            "Subs/Show.S01E01.eng.srt",
+            "Subs/Show.S01E02.eng.srt",
+            "Subs/Show.S01E03.eng.srt",
+            "Subs/Show.S01E03.eng.forced.srt",
+            "Subs/Show S01E01 English.srt",
+            "Subs/S01E01.eng.srt",
+            "Subs/Other Film.eng.srt",
+            "Subs/The Brazilian.por.srt",
+        ];
+        // The name in `Subs` is shorter than that of the film: nothing tells which one it is for.
+        let long = library(&[&["Show.S01E02.1080p.mkv"], subs.as_slice()].concat());
+        assert!(found(&long, "Show.S01E02.1080p.mkv").is_empty());
+        let exact = library(&[&["Show.S01E02.mkv"], subs.as_slice()].concat());
+        assert_eq!(
+            found(&exact, "Show.S01E02.mkv"),
+            ["Subs/Show.S01E02.eng.srt = English"]
+        );
+        // The neighbour in another language stays on, whatever Settings prefer.
+        let beside = ["Show.S01E02.1080p.mkv", "Show.S01E02.1080p.ru.srt"];
+        let beside = library(&[beside.as_slice(), &subs].concat());
+        let mut sidecars = discover(&beside.path().join("Show.S01E02.1080p.mkv"));
+        prefer_language(&mut sidecars, "en,eng");
+        assert_eq!(sidecars.len(), 1);
+        assert!(!sidecars[0].offered_only);
+    }
+
+    #[test]
+    fn a_variant_of_a_language_is_offered_under_the_name_of_its_file() {
+        for name in [
+            "Brazilian.por",
+            "Latin American.spa",
+            "3_Traditional.chi",
+            "Castilian.spa.sdh",
+            "Portuguese (Brazilian).por",
+        ] {
+            let root = library(&["Film.mkv", &format!("Subs/{name}.srt")]);
+            assert_eq!(
+                found(&root, "Film.mkv"),
+                [format!("Subs/{name}.srt = {name}.srt")]
+            );
+        }
     }
 
     #[test]

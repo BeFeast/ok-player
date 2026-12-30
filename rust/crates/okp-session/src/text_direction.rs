@@ -1,12 +1,14 @@
 //! Whether libmpv takes the direction of the subtitle lines on the screen from their text.
 //!
-//! It has one setting for both subtitles, so what one of them must not have the other goes
-//! without. The answer can depend on the text of a file, and a volume that does not respond holds
-//! its reader for minutes: the session never reads here. Until an answer comes the lines follow
-//! their text, which is right for most files.
+//! It has one setting for both subtitles. An ASS file keeps the direction of its own styles, and
+//! text files typed for a layout from the left get that one. The answer can depend on the text of
+//! a file, and a volume that does not respond holds its reader for minutes: the session never reads
+//! here. Until an answer comes the lines follow their text, which is right for most files.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+
+use okp_mpv::SubtitleLayout;
 
 use crate::subtitles::is_reordered_file;
 use crate::tracks::ShownSubtitle;
@@ -14,25 +16,28 @@ use crate::tracks::ShownSubtitle;
 type Waker = Arc<dyn Fn() + Send + Sync>;
 type Answer = Arc<Mutex<Option<bool>>>;
 
-pub(crate) struct TextDirection {
+/// Follows the subtitles on the screen for one engine.
+pub struct TextDirection {
     /// The opening they are shown in: the file behind the same path may be another by the next.
     generation: u64,
     shown: Vec<ShownSubtitle>,
     /// What the engine has, which begins with following, and what it should have.
-    follows: bool,
-    wanted: bool,
+    layout: SubtitleLayout,
+    wanted: SubtitleLayout,
     reading: Option<Answer>,
     wake: Waker,
     read: fn(&Path) -> bool,
 }
 
 impl TextDirection {
-    pub(crate) fn new(wake: Waker) -> Self {
+    /// `wake` is called from another thread when a file has been read.
+    #[must_use]
+    pub fn new(wake: Waker) -> Self {
         Self {
             generation: 0,
             shown: Vec::new(),
-            follows: true,
-            wanted: true,
+            layout: SubtitleLayout::FollowText,
+            wanted: SubtitleLayout::FollowText,
             reading: None,
             wake,
             read: is_reordered_file,
@@ -40,26 +45,23 @@ impl TextDirection {
     }
 
     /// Tell the engine through `set` when the subtitles on the screen need the other setting.
-    pub(crate) fn update(
+    pub fn update(
         &mut self,
         generation: u64,
         shown: Vec<ShownSubtitle>,
-        set: impl FnOnce(bool) -> Result<(), String>,
+        set: impl FnOnce(SubtitleLayout) -> Result<(), String>,
     ) {
         if !shown.is_empty() && (generation, &shown) != (self.generation, &self.shown) {
             // An answer for other tracks finds nobody waiting.
             self.reading = None;
-            self.wanted = shown
-                .iter()
-                .all(|track| follows_by_format(track.codec.as_deref()));
-            if self.wanted {
-                self.begin_reading(
-                    shown
-                        .iter()
-                        .filter_map(|track| track.file.clone())
-                        .collect(),
-                );
-            }
+            let is_text = |track: &&ShownSubtitle| follows_by_format(track.codec.as_deref());
+            self.wanted = if shown.iter().all(|track| is_text(&track)) {
+                SubtitleLayout::FollowText
+            } else {
+                SubtitleLayout::KeepAuthored
+            };
+            let text = shown.iter().filter(is_text);
+            self.begin_reading(text.filter_map(|track| track.file.clone()).collect());
             self.generation = generation;
             self.shown = shown;
         } else if let Some(reordered) = self
@@ -68,10 +70,12 @@ impl TextDirection {
             .and_then(|answer| *answer.lock().unwrap_or_else(PoisonError::into_inner))
         {
             self.reading = None;
-            self.wanted = !reordered;
+            if reordered {
+                self.wanted = SubtitleLayout::FromTheLeft;
+            }
         }
-        if self.wanted != self.follows && set(self.wanted).is_ok() {
-            self.follows = self.wanted;
+        if self.wanted != self.layout && set(self.wanted).is_ok() {
+            self.layout = self.wanted;
         }
     }
 
@@ -147,7 +151,7 @@ mod tests {
             sent.push(follow);
             Ok(())
         });
-        assert_eq!(sent, [false]);
+        assert_eq!(sent, [SubtitleLayout::FromTheLeft]);
     }
 
     #[test]
@@ -162,7 +166,7 @@ mod tests {
                 panic!("the answer was for track 1")
             });
         }
-        assert!(direction.follows);
+        assert_eq!(direction.layout, SubtitleLayout::FollowText);
     }
 
     #[test]
@@ -185,7 +189,11 @@ mod tests {
             sent
         };
         assert_eq!(open(1), None);
-        assert_eq!(open(2), Some(false), "the same path with another text");
+        assert_eq!(
+            open(2),
+            Some(SubtitleLayout::FromTheLeft),
+            "the same path with another text"
+        );
         assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -201,6 +209,40 @@ mod tests {
                 Ok(())
             });
         }
-        assert_eq!(sent, [false]);
+        assert_eq!(sent, [SubtitleLayout::KeepAuthored]);
+    }
+
+    #[test]
+    fn an_ass_file_is_never_read_and_a_reordered_file_beside_it_still_gets_its_layout() {
+        let (woken, wakes) = mpsc::channel();
+        let mut direction = TextDirection::new(Arc::new(move || woken.send(()).unwrap()));
+        direction.read = |path| {
+            assert_ne!(path, Path::new("/a.ass"));
+            path == Path::new("/typed.srt")
+        };
+        let ass = || track(1, "ass", Some("/a.ass"));
+        for (second, sent) in [
+            (None, vec![SubtitleLayout::KeepAuthored]),
+            (Some("/plain.srt"), vec![]),
+            (Some("/typed.srt"), vec![SubtitleLayout::FromTheLeft]),
+            (None, vec![SubtitleLayout::KeepAuthored]),
+        ] {
+            let shown = || {
+                let second = second.map(|file| track(2, "subrip", Some(file)));
+                std::iter::once(ass()).chain(second).collect::<Vec<_>>()
+            };
+            let mut got = Vec::new();
+            // On the way to its layout the pair keeps the ASS file as it is.
+            for _ in 0..2 {
+                direction.update(1, shown(), |layout| {
+                    got.push(layout);
+                    Ok(())
+                });
+                if second.is_some() && direction.reading.is_some() {
+                    wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+            assert_eq!(got, sent, "{second:?}");
+        }
     }
 }
