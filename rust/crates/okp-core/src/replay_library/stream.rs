@@ -9,6 +9,7 @@ use std::thread;
 pub struct PlaybackStream {
     url: String,
     closed: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
     listener: thread::Thread,
 }
 
@@ -17,6 +18,7 @@ struct Route {
     remote: String,
     path: String,
     closed: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
 }
 
 impl PlaybackStream {
@@ -30,11 +32,13 @@ impl PlaybackStream {
         let path = format!("/{}.mp4", uuid::Uuid::new_v4());
         let url = format!("http://{address}{path}");
         let closed = Arc::new(AtomicBool::new(false));
+        let interrupted = Arc::new(AtomicBool::new(false));
         let route = Arc::new(Route {
             client: client.clone(),
             remote,
             path,
             closed: Arc::clone(&closed),
+            interrupted: interrupted.clone(),
         });
         let worker = thread::Builder::new()
             .name("okp-replay-stream".into())
@@ -62,8 +66,13 @@ impl PlaybackStream {
         Ok(Self {
             url,
             closed,
+            interrupted,
             listener: worker.thread().clone(),
         })
+    }
+
+    pub fn interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::Acquire)
     }
 
     pub fn url(&self) -> &str {
@@ -136,13 +145,17 @@ impl Route {
             .build()
             .call();
         let Ok(reply) = reply else {
+            self.interrupted.store(true, Ordering::Release);
             return status(&mut socket, "502 Bad Gateway");
         };
         let code = match reply.status().as_u16() {
             200 => "200 OK",
             206 => "206 Partial Content",
             416 => "416 Range Not Satisfiable",
-            _ => return status(&mut socket, "502 Bad Gateway"),
+            _ => {
+                self.interrupted.store(true, Ordering::Release);
+                return status(&mut socket, "502 Bad Gateway");
+            }
         };
         write!(
             socket,
@@ -160,13 +173,29 @@ impl Route {
         }
         socket.write_all(b"\r\n")?;
         if method == "GET" {
+            let length = reply
+                .headers()
+                .get("content-length")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            let mut received = 0u64;
             let mut body = reply.into_body().into_reader();
             let mut buffer = vec![0; 64 * 1024];
             while !self.stopped() {
-                let read = body.read(&mut buffer)?;
+                let read = match body.read(&mut buffer) {
+                    Ok(read) => read,
+                    Err(error) => {
+                        self.interrupted.store(true, Ordering::Release);
+                        return Err(error);
+                    }
+                };
                 if read == 0 {
+                    if length.is_some_and(|length| received < length) {
+                        self.interrupted.store(true, Ordering::Release);
+                    }
                     break;
                 }
+                received += read as u64;
                 socket.write_all(&buffer[..read])?;
             }
         }

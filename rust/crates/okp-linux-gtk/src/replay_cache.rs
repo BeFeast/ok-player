@@ -166,7 +166,7 @@ impl ReplayCacheRuntime {
         self.cache.set_enabled(enabled);
     }
 
-    fn set_private(&mut self, private_session: bool) {
+    pub(crate) fn set_private(&mut self, private_session: bool) {
         self.cache.set_private(private_session);
     }
 
@@ -238,11 +238,14 @@ pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: 
             .as_ref()
             .map(|mpv| mpv.observed_playback_with_diagnostics());
         let playback = observed.as_ref().map(|(playback, _)| playback);
-        let blocked = state.private_session
+        let blocked = crate::playlist_ops::names_nothing(&state)
             || state.opening_from_private
-            || state.playlist.is_private()
+            || state.replay_authenticated
             || !state.settings.replay_cache_enabled()
-            || state.url_resolver.is_private();
+            || snapshot
+                .1
+                .as_deref()
+                .is_some_and(|url| state.url_resolver.isolates_replay(url));
         let generation = state.source_generation;
         let playing = snapshot.3
             && observed.as_ref().is_some_and(|(p, d)| {
@@ -259,6 +262,15 @@ pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: 
                 playing,
                 excluded: blocked || playback.is_some_and(|p| p.seekable == Some(false)),
             });
+    }
+    if let Some(notice) = state
+        .borrow_mut()
+        .replay_cache
+        .cache
+        .replay_library
+        .take_notice()
+    {
+        status_toast.show(notice);
     }
     report_replay_cache_status(state);
     if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {

@@ -1140,6 +1140,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         state.private_switches += 1;
     }
     state.private_session = enabled;
+    state.replay_cache.set_private(enabled);
     state.remote.set_private(enabled);
     if enabled {
         crate::thumbnails::suspend_poster_generation();

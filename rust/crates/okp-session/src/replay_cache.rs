@@ -1562,6 +1562,7 @@ impl SessionReplayCache {
     /// Cancel any active download, wait for the worker thread, and clean up staging. One
     /// that a Save waits for ends with that Save.
     pub fn shutdown(&mut self) {
+        self.replay_library.flush_on_shutdown();
         self.candidate = None;
         self.resumable = None;
         self.ready_for_handoff = None;

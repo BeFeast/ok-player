@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 pub struct OkpReplayLibrary {
     client: Client,
     stream: Option<PlaybackStream>,
+    progress_revision: Option<(VideoId, u64)>,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +54,7 @@ pub unsafe extern "C" fn okp_replay_library_new(
     Box::into_raw(Box::new(OkpReplayLibrary {
         client,
         stream: None,
+        progress_revision: None,
     }))
 }
 
@@ -94,12 +96,36 @@ impl OkpReplayLibrary {
             Operation::Open { id } => {
                 let video = self.client.get(&id).ok()??;
                 let stream = PlaybackStream::open(&self.client, &video).ok()?;
-                let reply = json!({"url": stream.url(), "position_ms": video.position_ms});
+                let position = okp_core::replay_library::resume_position(
+                    video.position_ms,
+                    video.metadata.duration_ms,
+                );
+                let reply = json!({
+                    "url": stream.url(), "position_ms": position,
+                    "duration_ms": video.metadata.duration_ms,
+                    "progress_revision": video.progress_revision,
+                });
+                self.progress_revision = video.progress_revision.map(|revision| (id, revision));
                 self.stream = Some(stream);
                 reply
             }
             Operation::Progress { id, position_ms } => {
-                self.client.progress(&id, position_ms).ok()?;
+                if let Some((active, revision)) = &mut self.progress_revision
+                    && *active == id
+                {
+                    use okp_core::replay_library::Error;
+                    match self
+                        .client
+                        .conditional_progress(&id, position_ms, *revision)
+                    {
+                        Ok(video) => {
+                            self.progress_revision =
+                                video.progress_revision.map(|revision| (id, revision))
+                        }
+                        Err(Error::Status(409)) => self.progress_revision = None,
+                        Err(_) => return None,
+                    }
+                }
                 json!({})
             }
             Operation::Save { id } => json!({"video": self.client.save(&id).ok()?}),
@@ -109,6 +135,7 @@ impl OkpReplayLibrary {
             }
             Operation::Close => {
                 self.stream = None;
+                self.progress_revision = None;
                 json!({})
             }
         };

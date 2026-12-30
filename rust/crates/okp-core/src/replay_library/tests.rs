@@ -248,3 +248,80 @@ fn replay_service_roundtrip() {
     desktop.delete(&id).unwrap();
     assert!(television.list().unwrap().is_empty());
 }
+
+#[test]
+fn completed_positions_restart_without_resetting_short_video_progress() {
+    assert_eq!(resume_position(70_000, Some(100_000)), 70_000);
+    assert_eq!(resume_position(99_000, Some(100_000)), 0);
+    assert_eq!(resume_position(1_000, Some(2_000)), 1_000);
+    assert_eq!(resume_position(99_000, None), 99_000);
+}
+
+#[test]
+fn a_position_write_carries_its_expected_revision_and_detects_conflicts() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = test_client(&server, Arc::new(AtomicBool::new(false)));
+    let worker = thread::spawn(move || {
+        for revision in [4, 5] {
+            let (mut stream, _) = server.accept().unwrap();
+            let (headers, payload) = request(&mut stream);
+            assert!(headers.starts_with("put /v1/videos/abcdefghijk/progress "));
+            let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(json["expected_revision"], revision);
+            assert_eq!(json["position_ms"], 70000);
+            if revision == 4 {
+                reply(
+                    &mut stream,
+                    r#"{"id":"abcdefghijk","state":"ready","position_ms":70000,"progress_revision":5}"#,
+                );
+            } else {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            }
+        }
+    });
+    assert_eq!(
+        client
+            .conditional_progress(&id(), 70_000, 4)
+            .unwrap()
+            .progress_revision,
+        Some(5)
+    );
+    assert_eq!(
+        client.conditional_progress(&id(), 70_000, 5),
+        Err(Error::Status(409))
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_truncated_range_is_observable_as_an_interruption() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = test_client(&server, Arc::new(AtomicBool::new(false)));
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        let (headers, _) = request(&mut socket);
+        assert!(headers.contains("range: bytes=0-15"));
+        socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 16\r\nContent-Range: bytes 0-15/64\r\nConnection: close\r\n\r\npart").unwrap();
+    });
+    let video = Video {
+        id: id(),
+        state: State::Ready,
+        metadata: Metadata::default(),
+        position_ms: 0,
+        file_url: Some(id().file_path()),
+        error: None,
+        progress_revision: Some(0),
+    };
+    let stream = PlaybackStream::open(&client, &video).unwrap();
+    let mut reply = ureq::get(stream.url())
+        .header("Range", "bytes=0-15")
+        .call()
+        .unwrap();
+    let _ = reply.body_mut().as_reader().read_to_end(&mut Vec::new());
+    assert!(stream.interrupted());
+    worker.join().unwrap();
+}

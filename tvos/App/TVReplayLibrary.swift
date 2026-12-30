@@ -26,22 +26,28 @@ private struct ReplayConnectionSettings: Codable {
         let connection: ReplayConnectionSettings
     }
 
+    private static var grantURL: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("OKPlayerReplayEnrollment.json")
+    }
+
     /// Import a one-time grant delivered to the private app container.
     static func importGrant(for account: String) -> Self? {
-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-            return nil
-        }
-        let url = caches.appendingPathComponent("OKPlayerReplayEnrollment.json")
+        guard let url = grantURL, FileManager.default.fileExists(atPath: url.path) else { return nil }
+        defer { try? FileManager.default.removeItem(at: url) }
         guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
               values.isRegularFile == true, values.isSymbolicLink != true,
               let size = values.fileSize, (1...16384).contains(size),
               let data = try? Data(contentsOf: url),
               let grant = try? JSONDecoder().decode(Enrollment.self, from: data),
-              grant.account == account, grant.connection.save(for: account) else {
-            return nil
-        }
-        try? FileManager.default.removeItem(at: url)
+              TVReplayAccount.canonical(grant.account) == account,
+              grant.connection.save(for: account) else { return nil }
         return grant.connection
+    }
+
+    static func forget(for account: String) {
+        SecItemDelete(query(for: account) as CFDictionary)
+        if let url = grantURL { try? FileManager.default.removeItem(at: url) }
     }
 
     static func load(for account: String) -> Self? {
@@ -90,9 +96,13 @@ private struct ReplayReply: Codable {
     var videos: [ReplayVideo]?
     var url: URL?
     var positionMs: UInt64?
+    var durationMs: UInt64?
+    var progressRevision: UInt64?
 
     enum CodingKeys: String, CodingKey {
         case videos, url
+        case durationMs = "duration_ms"
+        case progressRevision = "progress_revision"
         case positionMs = "position_ms"
     }
 }
@@ -153,6 +163,10 @@ struct TVReplayLibrary: View {
     let account: String
     let close: () -> Void
 
+    @Environment(\.scenePhase) private var phase
+    @FocusState private var focusedVideo: String?
+    @State private var lastPlayed: String?
+    @State private var suspended: (ReplayVideo, Double)?
     @State private var connection = ReplayConnection()
     @State private var address = ""
     @State private var token = ""
@@ -169,6 +183,15 @@ struct TVReplayLibrary: View {
     @State private var failureObserver: NSKeyValueObservation?
     @State private var lastPosition: Double?
 
+    static func enable(for account: String) -> Bool {
+        ReplayConnectionSettings.importGrant(for: account) != nil
+            || ReplayConnectionSettings.load(for: account) != nil
+    }
+
+    static func forget(for account: String) {
+        ReplayConnectionSettings.forget(for: account)
+    }
+
     var body: some View {
         Group {
             if let player {
@@ -180,11 +203,17 @@ struct TVReplayLibrary: View {
                         .textContentType(.URL)
                         .autocorrectionDisabled()
                     SecureField("Device token", text: $token)
-                    Button("Connect") { Task { await connect() } }
+                    Button("Connect") { Task { await connect() } }.systemLabel()
+                    Button("Forget Connection", role: .destructive) {
+                        Self.forget(for: account)
+                        token = ""
+                        close()
+                    }.systemLabel()
                 }
                 .frame(maxWidth: 900)
             } else {
-                ScrollView {
+                ScrollViewReader { scroller in
+                    ScrollView {
                     LazyVStack(alignment: .leading, spacing: 20) {
                         ForEach(videos) { video in
                             Button {
@@ -197,6 +226,9 @@ struct TVReplayLibrary: View {
                                     }
                                 }
                             }
+                            .systemLabel()
+                            .focused($focusedVideo, equals: video.id)
+                            .id(video.id)
                             .disabled(opening)
                             .contextMenu {
                                 if video.state == "ready" {
@@ -207,19 +239,28 @@ struct TVReplayLibrary: View {
                         }
                         if videos.isEmpty && problem == nil { Text("No shared videos yet.") }
                     }
+                    }
+                    .task {
+                        if let lastPlayed {
+                            scroller.scrollTo(lastPlayed, anchor: .center)
+                            focusedVideo = lastPlayed
+                        }
+                    }
                 }
             }
             if let problem { Text(problem).font(.callout) }
             if player == nil {
                 HStack {
-                    Button("Back", action: close)
+                    Button("Back", action: close).systemLabel()
                     if !editingConnection {
-                        Button("Refresh") { Task { await refresh() } }
-                        Button("Connection Settings") { editingConnection = true }
+                        Button("Refresh") { Task { await refresh() } }.systemLabel()
+                        Button("Connection Settings") { editingConnection = true }.systemLabel()
                     }
                 }
             }
         }
+        .padding(.horizontal, player == nil ? 70 : 0)
+        .padding(.vertical, player == nil ? 38 : 0)
         .task {
             if let settings = ReplayConnectionSettings.importGrant(for: account)
                 ?? ReplayConnectionSettings.load(for: account),
@@ -233,6 +274,21 @@ struct TVReplayLibrary: View {
         .onExitCommand {
             if let player { finish(player) } else { close() }
         }
+        .onChange(of: phase) { _, phase in
+            switch phase {
+            case .background:
+                if let player, let active {
+                    suspended = (active, player.currentTime().seconds)
+                    finish(player)
+                }
+            case .active:
+                if let (video, seconds) = suspended {
+                    suspended = nil
+                    Task { await play(video, resumeAfterSleep: seconds) }
+                }
+            default: break
+            }
+        }
         .onAppear { visible = true }
         .onDisappear {
             visible = false
@@ -240,7 +296,7 @@ struct TVReplayLibrary: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
             if let player, let item = note.object as? AVPlayerItem, item === player.currentItem {
-                finish(player)
+                finish(player, completed: true)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { note in
@@ -290,7 +346,7 @@ struct TVReplayLibrary: View {
         await refresh()
     }
 
-    private func play(_ video: ReplayVideo) async {
+    private func play(_ video: ReplayVideo, resumeAfterSleep: Double? = nil) async {
         opening = true
         defer { opening = false }
         guard let reply = await connection.request("open", id: video.id), let url = reply.url else {
@@ -312,13 +368,25 @@ struct TVReplayLibrary: View {
             return
         }
         let player = AVPlayer(url: url)
-        let seconds = Double(reply.positionMs ?? video.positionMs) / 1000
+        let remotePosition = Double(reply.positionMs ?? video.positionMs) / 1000
+        var duration = reply.durationMs.map { Double($0) / 1000 }
+        let start = reply.progressRevision == nil ? (resumeAfterSleep ?? remotePosition) : remotePosition
+        if duration == nil, start > 0, let item = player.currentItem,
+           let measured = try? await item.asset.load(.duration) {
+            duration = measured.seconds
+        }
+        guard visible, phase != .background else {
+            connection.send("close")
+            return
+        }
+        let seconds = TVReplayPosition.resume(start, duration: duration)
         if seconds > 0 {
             player.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000),
                         toleranceBefore: .zero, toleranceAfter: .zero)
         }
         lastPosition = seconds
         active = video
+        lastPlayed = video.id
         self.player = player
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 1),
                                                       queue: .main) { time in
@@ -354,12 +422,16 @@ struct TVReplayLibrary: View {
         connection.send("progress", id: active.id, position: seconds)
     }
 
-    private func finish(_ player: AVPlayer) {
+    private func finish(_ player: AVPlayer, completed: Bool = false) {
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
         pauseObserver = nil
         failureObserver = nil
-        recordProgress(player: player, seconds: player.currentTime().seconds)
+        if completed, let active {
+            connection.send("progress", id: active.id, position: 0)
+        } else {
+            recordProgress(player: player, seconds: player.currentTime().seconds)
+        }
         lastPosition = nil
         connection.send("close")
         player.pause()

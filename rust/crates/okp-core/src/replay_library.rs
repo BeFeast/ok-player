@@ -18,7 +18,7 @@ const VIDEOS: &str = "/v1/videos";
 const PLAYBACK_THRESHOLD: Duration = Duration::from_secs(60);
 const MAX_SAMPLE_GAP: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct VideoId(String);
 
@@ -82,6 +82,18 @@ pub struct Chapter {
 
 pub fn milliseconds(seconds: f64) -> Option<u64> {
     (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 1000.0).round() as u64)
+}
+
+pub fn resume_position(position_ms: u64, duration_ms: Option<u64>) -> u64 {
+    match duration_ms {
+        Some(duration)
+            if duration > 0
+                && position_ms >= duration.saturating_sub((duration / 20).min(2_000)) =>
+        {
+            0
+        }
+        _ => position_ms,
+    }
 }
 
 impl Metadata {
@@ -157,11 +169,17 @@ pub struct Video {
     pub metadata: Metadata,
     #[serde(default)]
     pub position_ms: u64,
+    #[serde(default)]
+    pub progress_revision: Option<u64>,
     pub file_url: Option<String>,
     pub error: Option<ServiceError>,
 }
 
 impl Video {
+    pub fn resume_seconds(&self) -> f64 {
+        resume_position(self.position_ms, self.metadata.duration_ms) as f64 / 1000.0
+    }
+
     pub fn needs_upload(&self) -> bool {
         self.state == State::NeedsUpload
             && !self
@@ -252,6 +270,28 @@ impl Client {
         })
     }
 
+    /// Give close a short bounded opportunity to persist the last public position.
+    pub fn final_progress(&self, id: &VideoId, position_ms: u64, revision: u64) {
+        if self.check_allowed().is_err() {
+            return;
+        }
+        let payload = serde_json::json!({
+            "position_ms": position_ms,
+            "expected_revision": revision,
+        })
+        .to_string();
+        let _ = self
+            .agent
+            .put(format!("{}{}/progress", self.base, id.path()))
+            .header("Authorization", self.authorization.clone())
+            .header("Content-Type", "application/json")
+            .config()
+            .timeout_connect(Some(Duration::from_millis(200)))
+            .timeout_global(Some(Duration::from_millis(600)))
+            .build()
+            .send(payload.as_bytes());
+    }
+
     fn check_allowed(&self) -> Result<(), Error> {
         if self.cancel.load(Ordering::Acquire) {
             Err(Error::Private)
@@ -315,6 +355,20 @@ impl Client {
             &serde_json::json!({"position_ms": position_ms}).to_string(),
         )
         .map(|_| ())
+    }
+
+    pub fn conditional_progress(
+        &self,
+        id: &VideoId,
+        position_ms: u64,
+        expected_revision: u64,
+    ) -> Result<Video, Error> {
+        let body = serde_json::json!({
+            "position_ms": position_ms,
+            "expected_revision": expected_revision,
+        })
+        .to_string();
+        self.decode(Ok(self.put(id, "progress", &body)?))
     }
 
     pub fn save(&self, id: &VideoId) -> Result<Video, Error> {

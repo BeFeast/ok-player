@@ -333,6 +333,7 @@ pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     state.server_subtitles.clear();
     state.replay_engine_path = None;
     state.replay_library_stream = None;
+    state.replay_authenticated = false;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
     state.current_video_dimensions = None;
@@ -507,7 +508,8 @@ fn load_library_copy(state: &Rc<RefCell<PlayerState>>, split: &UrlStart) -> bool
         let mut state = state.borrow_mut();
         if names_nothing(&state)
             || state.opening_from_private
-            || state.url_resolver.is_private()
+            || state.url_resolver.isolates_replay(&split.url)
+            || crate::av1_choice::wanted(&state, &split.url)
             || !state.settings.replay_cache_enabled()
             || PlaylistPage::parse(&split.url).is_some()
         {
@@ -531,9 +533,13 @@ fn load_library_copy(state: &Rc<RefCell<PlayerState>>, split: &UrlStart) -> bool
         .and_then(|directives| directives.resume_seconds)
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .or(split.start)
-        .or(Some(video.position_ms as f64 / 1000.0));
+        .or(Some(video.resume_seconds()));
     let history_resume = prepare_history_open_at(state, &source, shared_position);
-    let title = video.metadata.title.unwrap_or_else(|| "YouTube".to_owned());
+    let title = video
+        .metadata
+        .title
+        .clone()
+        .unwrap_or_else(|| "YouTube".to_owned());
     let mut options = url_load_file_options(stream.url(), shared_position);
     options.push(("force-media-title", title.clone()));
     let result = load_new_source(&state.borrow(), |mpv| {
@@ -556,6 +562,12 @@ fn load_library_copy(state: &Rc<RefCell<PlayerState>>, split: &UrlStart) -> bool
     state.pending_resume = None;
     state.resolved_engine_url = Some(stream.url().to_owned());
     state.resolved_url_title = Some(title);
+    let generation = state.source_generation;
+    state
+        .replay_cache
+        .session_cache()
+        .replay_library
+        .note_opened(generation, &video);
     state.replay_library_stream = Some(stream);
     true
 }
@@ -1616,6 +1628,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
             if matches!(result, Some(Ok(())))
                 && let Ok(resolved) = completion.outcome
             {
+                state.replay_authenticated = authenticated;
                 state.current_engine_entry = state.resolved_playback.active_entry();
                 state.resolved_engine_url = target;
                 if !authenticated && !names_nothing(&state) {
@@ -1715,7 +1728,10 @@ fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
     if let Some(metadata) = guest_metadata {
         let mut player = state.borrow_mut();
         if player.current_url.as_deref() == Some(metadata.original_url.as_str()) {
-            if !names_nothing(&player) {
+            if !names_nothing(&player)
+                && !player.replay_authenticated
+                && !player.url_resolver.isolates_replay(&metadata.original_url)
+            {
                 let generation = player.source_generation;
                 let options = configured_url_load_options(&player.settings, &metadata.original_url);
                 player
@@ -2345,6 +2361,21 @@ pub(crate) fn current_item_ended(
         }
         finish_current_progress(state, entry, path, duration);
     }
+    {
+        let mut state = state.borrow_mut();
+        if entry.is_none_or(|entry| state.current_engine_entry == Some(entry))
+            && path.is_none_or(|path| current_engine_path_matches(&state, path))
+            && !names_nothing(&state)
+            && !state.history.awaiting_play()
+        {
+            let generation = state.source_generation;
+            state
+                .replay_cache
+                .session_cache()
+                .replay_library
+                .finished(generation);
+        }
+    }
     advance_playlist_on_eof(state)
 }
 
@@ -2682,6 +2713,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.presented_generation = None;
     state.replay_engine_path = None;
     state.replay_library_stream = None;
+    state.replay_authenticated = false;
     state.replay_cache_pin = None;
     state.replay_cache.source_changed();
     state.url_history_load_confirmed = false;
@@ -3527,26 +3559,36 @@ pub(crate) fn handle_interrupted_eof(
 pub(crate) fn fallback_library_copy_to_url(
     state: &Rc<RefCell<PlayerState>>,
     ended_path: Option<&str>,
+    failed: bool,
 ) -> bool {
-    let Some(url) = ({
+    let split = {
         let mut state = state.borrow_mut();
-        if state
-            .replay_library_stream
-            .as_ref()
-            .is_none_or(|stream| ended_path.is_some_and(|path| path != stream.url()))
+        let Some(url) = state.current_url.clone() else {
+            return false;
+        };
+        let Some(stream) = state.replay_library_stream.as_ref() else {
+            return false;
+        };
+        if !(failed || stream.interrupted()) || ended_path.is_some_and(|path| path != stream.url())
         {
             return false;
         }
         state.replay_library_stream = None;
-        state.current_url.clone()
-    }) else {
-        return false;
+        let start = state
+            .replay_cache
+            .session_cache()
+            .replay_library
+            .last_position(&url);
+        UrlStart { url, start }
     };
-    if !crate::queue_resume::goes_on_without_copy(state, &url) {
+    if load_saved_copy(state, &split, true) {
+        return true;
+    }
+    if !crate::queue_resume::goes_on_without_copy(state, &split.url) {
         let private = names_nothing(&state.borrow());
         open_url_with_intent(
             state,
-            split_start_time(&url),
+            split,
             okp_core::history::HistoryOpenIntent::Automatic,
             !private,
             private,

@@ -860,6 +860,13 @@ impl SessionUrlResolver {
         })
     }
 
+    pub fn isolates_replay(&self, url: &str) -> bool {
+        self.is_private()
+            || self.account_open(url)
+            || self.signed_retry(url)
+            || self.has_session_po_token()
+    }
+
     fn trusted_extractor(&self, executable: &Path) -> bool {
         // The first zip-directory upgrade can leave the prior single-file
         // release active. Match the same owned paths as discovery, never PATH.

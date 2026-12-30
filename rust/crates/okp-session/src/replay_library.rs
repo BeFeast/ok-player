@@ -1,6 +1,6 @@
 //! Background coordination shared by the native engine session and the Linux shell.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
@@ -28,7 +28,12 @@ pub struct ReplayLibrary {
     active: Option<Watching>,
     pending: VecDeque<Watching>,
     private_generation: Option<u64>,
-    action: Option<(VideoId, Action)>,
+    actions: VecDeque<(VideoId, Action)>,
+    action_worker: Option<Receiver<Reply>>,
+    upload_worker: Option<Receiver<UploadReply>>,
+    upload_retry: HashMap<VideoId, UploadRetry>,
+    notice: Option<&'static str>,
+    opened: Option<(u64, VideoId, u64)>,
     resolved: Option<ResolvedMetadata>,
 }
 
@@ -51,6 +56,8 @@ struct Watching {
     position: Option<u64>,
     last_sync: Option<Instant>,
     synced_position: Option<u64>,
+    revision: Option<u64>,
+    completed: bool,
     playing: bool,
     metadata: Metadata,
     height: Option<u64>,
@@ -65,11 +72,68 @@ pub enum Action {
 
 enum Reply {
     Collection(Vec<Video>),
-    Video(Video, u64, Option<u64>),
+    Video(Video, u64, Option<u64>, Option<u64>),
     Saved(Video),
     Deleted(VideoId),
     Unavailable,
+    ActionFailed,
     Unchanged,
+}
+
+struct UploadReply {
+    id: VideoId,
+    result: Result<Option<Video>, Error>,
+}
+
+#[derive(Default)]
+struct UploadRetry {
+    attempts: u8,
+    next: Option<Instant>,
+    stopped: bool,
+}
+
+impl UploadRetry {
+    fn allowed(&self, now: Instant) -> bool {
+        !self.stopped && self.next.is_none_or(|when| now >= when)
+    }
+
+    fn finished(&mut self, now: Instant, result: &Result<Option<Video>, Error>) {
+        match result {
+            Ok(None) => self.next = Some(now + Duration::from_secs(10)),
+            Ok(Some(_)) => self.stopped = true,
+            Err(Error::Unavailable | Error::Status(409 | 429 | 500..=506 | 508..=599)) => {
+                self.attempts += 1;
+                self.stopped = self.attempts >= 4;
+                self.next = Some(now + Duration::from_secs(15 << self.attempts));
+            }
+            Err(_) => self.stopped = true,
+        }
+    }
+}
+
+fn take_reply<T>(worker: &mut Option<Receiver<T>>) -> Option<T> {
+    match worker.as_ref()?.try_recv() {
+        Ok(reply) => {
+            *worker = None;
+            Some(reply)
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            *worker = None;
+            None
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+    }
+}
+
+fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<Receiver<T>> {
+    let (send, receive) = sync_channel(1);
+    thread::Builder::new()
+        .name("okp-replay-library".to_owned())
+        .spawn(move || {
+            let _ = send.send(work());
+        })
+        .ok()?;
+    Some(receive)
 }
 
 pub struct Sample<'a> {
@@ -131,7 +195,12 @@ impl ReplayLibrary {
         self.pending.clear();
         self.videos.clear();
         self.refresh_at = None;
-        self.action = None;
+        self.actions.clear();
+        self.action_worker = None;
+        self.upload_worker = None;
+        self.upload_retry.clear();
+        self.notice = None;
+        self.opened = None;
         self.enabled = Some((address, token));
         self.reconnect();
     }
@@ -158,7 +227,12 @@ impl ReplayLibrary {
             self.active = None;
             self.pending.clear();
             self.videos.clear();
-            self.action = None;
+            self.actions.clear();
+            self.action_worker = None;
+            self.upload_worker = None;
+            self.upload_retry.clear();
+            self.notice = None;
+            self.opened = None;
             self.refresh_at = None;
             self.client = None;
         } else {
@@ -209,9 +283,55 @@ impl ReplayLibrary {
         Some((video.clone(), stream))
     }
 
+    pub fn note_opened(&mut self, generation: u64, video: &Video) {
+        self.opened = video
+            .progress_revision
+            .map(|revision| (generation, video.id.clone(), revision));
+    }
+
+    pub fn last_position(&self, url: &str) -> Option<f64> {
+        let id = VideoId::from_url(url)?;
+        self.active
+            .as_ref()
+            .filter(|active| active.id == id)
+            .and_then(|active| active.position)
+            .map(|ms| ms as f64 / 1000.0)
+    }
+
+    pub fn finished(&mut self, generation: u64) {
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.generation == generation)
+        {
+            active.position = Some(0);
+            active.completed = true;
+            active.last_sync = None;
+        }
+    }
+
+    pub fn flush_on_shutdown(&mut self) {
+        if let (Some(client), Some(active)) = (&self.client, self.active.take())
+            && let Some(revision) = active.revision
+            && let Some(position) = active
+                .position
+                .filter(|p| Some(*p) != active.synced_position)
+        {
+            client.final_progress(&active.id, position, revision);
+        }
+    }
+
+    pub fn take_notice(&mut self) -> Option<&'static str> {
+        self.notice.take()
+    }
+
     pub fn manage_copy(&mut self, url: &str, action: Action) {
         if let Some(video) = self.video(url).filter(|video| video.state.playable()) {
-            self.action = Some((video.id.clone(), action));
+            if self.actions.len() >= PENDING_LIMIT {
+                self.notice = Some("Too many replay library actions. Try again.");
+            } else {
+                self.actions.push_back((video.id.clone(), action));
+            }
         }
     }
 
@@ -232,25 +352,21 @@ impl ReplayLibrary {
             return;
         };
         let now = Instant::now();
-        if let Some(reply) = self
-            .worker
-            .as_ref()
-            .and_then(|worker| match worker.try_recv() {
-                Ok(reply) => Some(reply),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Reply::Unavailable),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            })
+        for reply in [
+            take_reply(&mut self.worker),
+            take_reply(&mut self.action_worker),
+        ]
+        .into_iter()
+        .flatten()
         {
-            self.worker = None;
             match reply {
                 Reply::Collection(videos) => self.videos = videos,
-                Reply::Video(video, generation, synced) => {
-                    let active = self
-                        .active
-                        .as_mut()
-                        .filter(|active| active.id == video.id && active.generation == generation);
-                    if let Some(active) = active {
-                        active.synced_position = synced.or(active.synced_position);
+                Reply::Video(video, generation, synced, revision) => {
+                    for watching in self.active.iter_mut().chain(self.pending.iter_mut()) {
+                        if watching.id == video.id && watching.generation == generation {
+                            watching.synced_position = synced.or(watching.synced_position);
+                            watching.revision = revision;
+                        }
                     }
                     if video.state.playable()
                         || video
@@ -261,34 +377,35 @@ impl ReplayLibrary {
                         self.pending.retain(|pending| {
                             pending.id != video.id
                                 || pending.generation != generation
-                                || pending
-                                    .position
-                                    .is_some_and(|p| Some(p) != synced.or(pending.synced_position))
+                                || (pending.revision.is_some()
+                                    && pending.position != pending.synced_position)
                         });
                     }
-                    if let Some(pending) = self
-                        .pending
-                        .iter_mut()
-                        .find(|p| p.id == video.id && p.generation == generation)
-                    {
-                        pending.synced_position = synced.or(pending.synced_position);
-                    }
-                    self.videos.retain(|other| other.id != video.id);
-                    self.videos.insert(0, video);
+                    self.upsert(video);
                 }
-                Reply::Saved(video) => {
-                    self.videos.retain(|other| other.id != video.id);
-                    self.videos.insert(0, video);
-                }
+                Reply::Saved(video) => self.upsert(video),
                 Reply::Deleted(id) => {
                     self.videos.retain(|other| other.id != id);
                     self.pending.retain(|pending| pending.id != id);
+                    self.upload_retry.remove(&id);
                     if let Some(watching) = self.active.take_if(|watching| watching.id == id) {
                         self.private_generation = Some(watching.generation);
                     }
                 }
                 Reply::Unavailable => self.videos.clear(),
+                Reply::ActionFailed => {
+                    self.notice = Some("The replay server could not update this copy.")
+                }
                 Reply::Unchanged => {}
+            }
+        }
+        if let Some(UploadReply { id, result }) = take_reply(&mut self.upload_worker) {
+            self.upload_retry
+                .entry(id)
+                .or_default()
+                .finished(now, &result);
+            if let Ok(Some(video)) = result {
+                self.upsert(video);
             }
         }
 
@@ -310,6 +427,11 @@ impl ReplayLibrary {
             }
         }
         if let Some(id) = id {
+            let revision = self
+                .opened
+                .as_ref()
+                .filter(|(generation, opened, _)| *generation == sample.generation && *opened == id)
+                .map(|(_, _, revision)| *revision);
             let active = self.active.get_or_insert_with(|| Watching {
                 id,
                 generation: sample.generation,
@@ -320,6 +442,8 @@ impl ReplayLibrary {
                 position: None,
                 last_sync: None,
                 synced_position: None,
+                revision,
+                completed: false,
                 playing: false,
                 metadata: Metadata::default(),
                 height: None,
@@ -342,57 +466,114 @@ impl ReplayLibrary {
                 .sample(now.duration_since(active.sampled_at), playing);
             active.sampled_at = now;
             active.playing = playing;
-            active.position = sample.position.and_then(milliseconds).or(active.position);
+            if !active.completed {
+                active.position = sample.position.and_then(milliseconds).or(active.position);
+            }
             if paused {
                 active.last_sync = None;
             }
         }
-        if self.worker.is_some() {
-            return;
+        if self.action_worker.is_none()
+            && let Some((id, action)) = self.actions.pop_front()
+        {
+            let client = client.clone();
+            self.action_worker = spawn(move || {
+                let outcome = match action {
+                    Action::Save => client.save(&id).map(Reply::Saved),
+                    Action::Delete => client.delete(&id).map(|()| Reply::Deleted(id)),
+                };
+                outcome.unwrap_or(Reply::ActionFailed)
+            });
+            if self.action_worker.is_none() {
+                self.notice = Some("The replay server could not update this copy.");
+            }
         }
 
         self.pending
             .retain(|pending| now.duration_since(pending.sampled_at) < PENDING_TIMEOUT);
-        if let Some((id, action)) = self.action.take() {
-            self.spawn(move || match action {
-                Action::Save => handle(client.save(&id).map(Reply::Saved)),
-                Action::Delete => handle(client.delete(&id).map(|()| Reply::Deleted(id))),
-            });
-        } else if let Some(pending) = self.pending.iter_mut().find(|pending| {
+        if self.upload_worker.is_none()
+            && let Some(cache) = cache
+        {
+            let candidate = self
+                .active
+                .iter()
+                .chain(self.pending.iter())
+                .find(|watching| {
+                    watching.eligible
+                        && self
+                            .videos
+                            .iter()
+                            .any(|video| video.id == watching.id && video.needs_upload())
+                        && self
+                            .upload_retry
+                            .get(&watching.id)
+                            .is_none_or(|retry| retry.allowed(now))
+                });
+            if let Some(watching) = candidate {
+                let client = client.clone();
+                let cache = cache.clone();
+                let id = watching.id.clone();
+                let format = watching.format.clone();
+                self.upload_worker = spawn(move || {
+                    let result = client.upload_cached(&id, &cache, format.as_deref());
+                    UploadReply { id, result }
+                });
+            }
+        }
+
+        if self.worker.is_some() {
+            return;
+        }
+        if let Some(pending) = self.pending.iter_mut().find(|pending| {
             pending
                 .last_sync
                 .is_none_or(|last| now.duration_since(last) >= RETRY_INTERVAL)
         }) {
             pending.last_sync = Some(now);
             let watched = pending.clone();
-            let cache = cache.cloned();
-            self.spawn(move || synchronize(&client, &watched, cache.as_ref()));
+            self.worker = spawn(move || synchronize(&client, &watched));
         } else if let Some(active) = self.active.as_mut().filter(|a| {
             let unresolved = self
                 .videos
                 .iter()
                 .find(|video| video.id == a.id)
                 .is_none_or(|video| !video.state.playable());
-            (unresolved || a.position != a.synced_position)
-                && (a.eligible || a.has_played && !unresolved)
+            ((unresolved && a.eligible)
+                || (a.has_played && a.revision.is_some() && a.position != a.synced_position))
                 && a.last_sync
                     .is_none_or(|last| now.duration_since(last) >= RETRY_INTERVAL)
         }) {
             active.last_sync = Some(now);
             let active = active.clone();
-            let cache = cache.cloned();
-            self.spawn(move || synchronize(&client, &active, cache.as_ref()));
+            self.worker = spawn(move || synchronize(&client, &active));
         } else if self.refresh_at.is_none_or(|at| now >= at) {
             self.refresh_at = Some(now + SYNC_INTERVAL);
-            self.spawn(move || handle(client.list().map(Reply::Collection)));
+            self.worker = spawn(move || match client.list() {
+                Ok(videos) => Reply::Collection(videos),
+                Err(Error::Unavailable | Error::Status(401 | 403 | 503)) => Reply::Unavailable,
+                Err(_) => Reply::Unchanged,
+            });
         }
+    }
+
+    fn upsert(&mut self, mut video: Video) {
+        if let Some(previous) = self.videos.iter().find(|previous| previous.id == video.id)
+            && previous.progress_revision > video.progress_revision
+        {
+            video.position_ms = previous.position_ms;
+            video.progress_revision = previous.progress_revision;
+        }
+        self.videos.retain(|other| other.id != video.id);
+        self.videos.insert(0, video);
     }
 
     pub(crate) fn next_wake(&self, now: Instant) -> Option<Instant> {
         self.client.as_ref()?;
         if self.worker.is_some()
             || !self.pending.is_empty()
-            || self.action.is_some()
+            || !self.actions.is_empty()
+            || self.action_worker.is_some()
+            || self.upload_worker.is_some()
             || self.active.as_ref().is_some_and(|active| active.playing)
         {
             Some(now + Duration::from_millis(250))
@@ -400,58 +581,99 @@ impl ReplayLibrary {
             self.refresh_at
         }
     }
-
-    fn spawn(&mut self, work: impl FnOnce() -> Reply + Send + 'static) {
-        let (send, receive) = sync_channel(1);
-        if thread::Builder::new()
-            .name("okp-replay-library".to_owned())
-            .spawn(move || {
-                let _ = send.send(work());
-            })
-            .is_ok()
-        {
-            self.worker = Some(receive);
-        }
-    }
 }
 
-fn handle(result: Result<Reply, Error>) -> Reply {
-    match result {
-        Ok(reply) => reply,
-        Err(Error::Unavailable | Error::Status(401 | 403 | 500..=599)) => Reply::Unavailable,
-        Err(_) => Reply::Unchanged,
-    }
-}
-
-fn synchronize(client: &Client, active: &Watching, cache: Option<&ReplayCache>) -> Reply {
-    handle((|| {
-        let mut video = match client.get(&active.id)? {
-            Some(existing) => existing,
-            None if active.eligible => {
-                client.request_copy(&active.id, active.height, &active.metadata)?
+fn synchronize(client: &Client, active: &Watching) -> Reply {
+    let result: Result<Reply, Error> = (|| {
+        let (mut video, initial_revision) = match client.get(&active.id)? {
+            Some(existing) => (existing, active.revision),
+            None if active.eligible && active.revision.is_none() => {
+                let created = client.request_copy(&active.id, active.height, &active.metadata)?;
+                let initial_revision = created
+                    .progress_revision
+                    .filter(|revision| *revision == 0 && created.position_ms == 0);
+                (created, initial_revision)
             }
             None => return Ok(Reply::Unchanged),
         };
-        let synced = active
-            .position
-            .filter(|position| Some(*position) != active.synced_position);
-        if let Some(position) = synced {
-            client.progress(&active.id, position)?;
-            video.position_ms = position;
+        // The generation never adopts somebody else's newer position just to overwrite it.
+        let mut revision =
+            initial_revision.filter(|expected| Some(*expected) == video.progress_revision);
+        let mut synced = None;
+        if let (Some(position), Some(expected)) = (
+            active
+                .position
+                .filter(|p| Some(*p) != active.synced_position),
+            revision,
+        ) {
+            match client.conditional_progress(&active.id, position, expected) {
+                Ok(updated) => {
+                    synced = Some(position);
+                    revision = updated.progress_revision;
+                    video = updated;
+                }
+                Err(Error::Status(409)) => revision = None,
+                Err(error) => return Err(error),
+            }
         }
-        if video.needs_upload()
-            && let Some(cache) = cache
-            && let Some(uploaded) =
-                client.upload_cached(&active.id, cache, active.format.as_deref())?
-        {
-            video = uploaded;
-        }
-        Ok(Reply::Video(video, active.generation, synced))
-    })())
+        Ok(Reply::Video(video, active.generation, synced, revision))
+    })();
+    result.unwrap_or(Reply::Unchanged)
 }
 
 impl Drop for ReplayLibrary {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_backoff_ends_and_refusals_do_not_retry() {
+        let now = Instant::now();
+        let mut retry = UploadRetry::default();
+        for expected in [30, 60, 120, 240] {
+            assert!(retry.allowed(now + Duration::from_secs(250)));
+            retry.finished(now, &Err(Error::Unavailable));
+            assert!(!retry.allowed(now + Duration::from_secs(expected - 1)));
+        }
+        assert!(!retry.allowed(now + Duration::from_secs(1000)));
+        for status in [413, 422, 507] {
+            let mut retry = UploadRetry::default();
+            retry.finished(now, &Err(Error::Status(status)));
+            assert!(!retry.allowed(now + Duration::from_secs(1000)));
+        }
+    }
+
+    #[test]
+    fn actions_for_different_videos_keep_their_order_and_private_discards_them() {
+        let mut library = ReplayLibrary::default();
+        for url in [
+            "https://youtu.be/abcdefghijk",
+            "https://youtu.be/ABCDEFGHIJK",
+        ] {
+            library.videos.push(Video {
+                id: VideoId::from_url(url).unwrap(),
+                state: okp_core::replay_library::State::Ready,
+                metadata: Metadata::default(),
+                position_ms: 0,
+                progress_revision: Some(0),
+                file_url: None,
+                error: None,
+            });
+        }
+        library.manage_copy("https://youtu.be/abcdefghijk", Action::Save);
+        library.manage_copy("https://youtu.be/ABCDEFGHIJK", Action::Delete);
+        assert!(matches!(
+            library.actions.pop_front(),
+            Some((_, Action::Save))
+        ));
+        assert!(matches!(library.actions.front(), Some((_, Action::Delete))));
+        library.set_private(true, 1);
+        assert!(library.actions.is_empty());
+        assert!(library.videos.is_empty());
     }
 }

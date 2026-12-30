@@ -31,27 +31,38 @@ struct OKPlayerTV: App {
                                                send: connection.send))
     }
 
+    @State private var replayEnabled = false
+
+    private var replayAccount: String? {
+        session.user.map { TVReplayAccount.key(address: session.address, user: $0) }
+    }
+
     var body: some Scene {
         WindowGroup {
-            VStack(spacing: 34) {
-                header
-                if let warning = session.warning {
-                    Text(warning).font(.caption).foregroundStyle(Color(.warning))
-                }
-                if showingRemote {
-                    TVRemoteScreen(model: remote) { showingRemote = false }
-                } else if showingReplayLibrary, let user = session.user {
-                    TVReplayLibrary(account: "\(session.address)|\(user)") {
+            Group {
+                if showingReplayLibrary, let account = replayAccount {
+                    TVReplayLibrary(account: account) {
                         showingReplayLibrary = false
+                        replayEnabled = TVReplayLibrary.enable(for: account)
                     }
-                } else if session.user != nil {
-                    LibraryScreen(session: session)
                 } else {
-                    SignInScreen(session: session)
+                    VStack(spacing: 34) {
+                        header
+                        if let warning = session.warning {
+                            Text(warning).font(.caption).foregroundStyle(Color(.warning))
+                        }
+                        if showingRemote {
+                            TVRemoteScreen(model: remote) { showingRemote = false }
+                        } else if session.user != nil {
+                            LibraryScreen(session: session)
+                        } else {
+                            SignInScreen(session: session)
+                        }
+                    }
+                    .padding(.horizontal, 70)
+                    .padding(.vertical, 38)
                 }
             }
-            .padding(.horizontal, 70)
-            .padding(.vertical, 38)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .foregroundStyle(Color(.text))
             .background(Color(.canvas).ignoresSafeArea())
@@ -69,6 +80,9 @@ struct OKPlayerTV: App {
                 }
                 #endif
                 await session.start()
+            }
+            .task(id: replayAccount) {
+                replayEnabled = replayAccount.map { TVReplayLibrary.enable(for: $0) } ?? false
             }
             .onChange(of: phase) { _, phase in
                 session.setAsleep(phase == .background)
@@ -94,7 +108,11 @@ struct OKPlayerTV: App {
             }
             .alert("Sign out of Jellyfin?", isPresented: $confirmingSignOut) {
                 Button("Cancel", role: .cancel) {}
-                Button("Sign Out", role: .destructive) { Task { await session.signOut() } }
+                Button("Sign Out", role: .destructive) {
+                    if let account = replayAccount { TVReplayLibrary.forget(for: account) }
+                    replayEnabled = false
+                    Task { await session.signOut() }
+                }
             } message: {
                 Text("This removes the saved account from this Apple TV.")
             }
@@ -112,7 +130,7 @@ struct OKPlayerTV: App {
             // The page has its own way out, and its switch must get the focus.
             if !showingRemote && !showingReplayLibrary {
                 Button("Phone Remote") { showingRemote = true }.systemLabel()
-                if session.user != nil {
+                if replayEnabled && session.user != nil {
                     Button("YouTube Library") { showingReplayLibrary = true }.systemLabel()
                 }
             }

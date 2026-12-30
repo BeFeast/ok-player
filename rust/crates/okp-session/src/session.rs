@@ -310,6 +310,7 @@ struct State {
     local_handoff_attempted: bool,
     /// Deferred fresh resolve for a failed kept stream or an interrupted VOD.
     pending_stream_retry: Option<String>,
+    pending_library_retry: Option<(String, Option<f64>)>,
     /// An automatic replacement gets no further attempts on this open.
     stream_recovery_used: bool,
     /// The pump can clear time-pos and duration before delivering EndFile.
@@ -421,6 +422,7 @@ struct ActiveCachedReplay {
 struct ForwardLoadOptions {
     paused: bool,
     bypass_replay_cache: bool,
+    bypass_replay_library: bool,
     disarm_replay_cache: bool,
     /// The open continues the page that is playing: the window keeps the size and
     /// place it has.
@@ -1038,6 +1040,7 @@ impl Session {
                 active_resolved_meta: None,
                 local_handoff_attempted: false,
                 pending_stream_retry: None,
+                pending_library_retry: None,
                 stream_recovery_used: false,
                 last_vod_position: None,
                 guest_start: None,
@@ -3439,6 +3442,30 @@ impl State {
         }
         if let Some(exit) = self.pending_partial_exit.take() {
             self.leave_partial_replay(engine, exit);
+        }
+        if let Some((url, resume_from)) = self.pending_library_retry.take() {
+            let command = Command::Open {
+                source: MediaSource {
+                    kind: SourceKind::Url,
+                    location: url,
+                    path_bytes: None,
+                },
+                resume_from,
+                audio_track: None,
+                subtitle_track: None,
+            };
+            let _ = self.forward_load_with_options(
+                engine,
+                &command,
+                HistoryOpenIntent::Automatic,
+                None,
+                ForwardLoadOptions {
+                    bypass_replay_library: true,
+                    same_page: true,
+                    ..ForwardLoadOptions::default()
+                },
+                None,
+            );
         }
         if let Some(url) = self.pending_stream_retry.take() {
             self.reopen_with_fresh_stream(engine, url);
@@ -5927,6 +5954,11 @@ impl State {
                     && !demand.guest_start_held,
                 excluded: isolated || self.resolved_is_live,
             });
+        if let Some(notice) = self.replay_cache.replay_library.take_notice() {
+            self.queue.push(Event::Notice {
+                text: notice.to_owned(),
+            });
+        }
         for notice in outcome.notices {
             self.queue.push(Event::Notice { text: notice });
         }
@@ -8287,6 +8319,10 @@ impl State {
                 message,
             };
         }
+        let explicit_resume = match &resolved {
+            Command::Open { resume_from, .. } => *resume_from,
+            _ => None,
+        };
         let command = self.prepare(&resolved);
         let Route::Player(core) = command.route() else {
             // Playlist, history and registry commands never reach here.
@@ -8391,6 +8427,7 @@ impl State {
                         || url_po_isolated;
 
                     if !load_options.bypass_replay_cache
+                        && !load_options.bypass_replay_library
                         && !paused
                         && playlist.is_none()
                         && !open_isolated
@@ -8404,8 +8441,7 @@ impl State {
                                     location: stream.url().to_owned(),
                                     path_bytes: None,
                                 },
-                                resume_from: resume_from
-                                    .or(Some(video.position_ms as f64 / 1000.0)),
+                                resume_from: explicit_resume.or(Some(video.resume_seconds())),
                                 audio_track: None,
                                 subtitle_track: None,
                             },
@@ -8945,8 +8981,11 @@ impl State {
                 && let Some((video, stream)) = library_open.take()
             {
                 self.resolved_engine_url = Some(stream.url().to_owned());
+                self.resolved_resume_from = explicit_resume.or(Some(video.resume_seconds()));
+                self.replay_cache
+                    .replay_library
+                    .note_opened(self.source_generation, &video);
                 self.resolved_title = video.metadata.title;
-                self.resolved_resume_from = Some(video.position_ms as f64 / 1000.0);
                 self.replay_library_stream = Some(stream);
             }
             if engine_result.is_ok()
@@ -10012,12 +10051,22 @@ impl State {
                     }
                     return false;
                 }
-                if error.is_some()
-                    && self.replay_library_stream.take().is_some()
-                    && let Some(PlaylistItem::Url(url)) =
-                        self.machine.machine().snapshot().source.clone()
+                if self.replay_library_stream.as_ref().is_some_and(|stream| {
+                    error.is_some()
+                        || (reason == EndFileReason::Eof
+                            && (stream.interrupted()
+                                || self.interrupted_youtube_vod(last_duration)))
+                }) && let Some(PlaylistItem::Url(url)) =
+                    self.machine.machine().snapshot().source.clone()
                 {
-                    self.pending_stream_retry = Some(url);
+                    self.replay_library_stream = None;
+                    let position = self
+                        .replay_cache
+                        .replay_library
+                        .last_position(&url)
+                        .or(self.last_vod_position)
+                        .or(self.resolved_resume_from);
+                    self.pending_library_retry = Some((url, position));
                     return false;
                 }
                 let interrupted_cached = reason == EndFileReason::Eof
@@ -10085,6 +10134,9 @@ impl State {
                     && error.is_none()
                     && !self.history.awaiting_play()
                 {
+                    self.replay_cache
+                        .replay_library
+                        .finished(self.source_generation);
                     self.playlist.end_of_file();
                 }
                 if broke && let Some(place) = self.failed_at {
