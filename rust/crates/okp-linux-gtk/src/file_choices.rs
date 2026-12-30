@@ -229,7 +229,7 @@ fn per_file(choices: &Preferences) -> Preferences {
 }
 
 /// Whether what the viewer chooses now is of a private session, which may be over.
-fn in_private(state: &PlayerState) -> bool {
+pub(crate) fn in_private(state: &PlayerState) -> bool {
     state.playlist.is_private() || names_nothing(state)
 }
 
@@ -817,8 +817,8 @@ pub(crate) fn named_by_link(state: &mut PlayerState, slot: TrackSlot, id: Option
 }
 
 /// The viewer added a file of subtitles to the open file.
-pub(crate) fn subtitle_added(state: &mut PlayerState, file: &Path) {
-    let private = in_private(state);
+pub(crate) fn subtitle_added(state: &mut PlayerState, file: &Path, private_request: bool) {
+    let private = private_request || in_private(state);
     state.choices.hand_picked.subtitle_added(private);
     let slot = TrackSlot::Subtitle;
     state.choices.file.pick_of_server(slot, None);

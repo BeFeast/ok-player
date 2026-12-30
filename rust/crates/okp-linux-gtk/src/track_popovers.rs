@@ -2657,7 +2657,12 @@ pub(crate) fn drain_mpv_events(
                 state.borrow_mut().karaoke.record_graph_failure(message);
             }
             MpvEvent::CommandReply { request_id, error } => {
-                complete_screenshot_capture(state, status_toast, request_id, error);
+                let subtitle = complete_subtitle_import(&mut state.borrow_mut(), request_id, error);
+                match subtitle {
+                    Some(false) => status_toast.show("Could not add subtitles"),
+                    Some(true) => {}
+                    None => complete_screenshot_capture(state, status_toast, request_id, error),
+                }
             }
             MpvEvent::ScreenshotRawReply { request_id, frame } => {
                 complete_raw_screenshot(state, status_toast, request_id, frame);

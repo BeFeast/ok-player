@@ -518,13 +518,37 @@ fn a_file_of_subtitles_that_is_added_ends_the_wish_for_none() {
     player.queue(&[0, 1]);
     assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
     player.has(Shown { first: None, ..own }, "no subtitles");
-    let added = player.root.path().join("added.srt");
-    fs::write(&added, "1\n00:00:00,000 --> 00:00:50,000\nA line\n\n").unwrap();
-    assert!(load_subtitle_path(&player.state, added));
+    player.add("added.srt");
     let first = Some(3);
     player.has(Shown { first, ..own }, "the added ones");
     player.next(1);
     assert_eq!(player.shown(), own);
+}
+
+#[test]
+fn adding_a_subtitle_file_reports_completion_through_the_engine_events() {
+    let player = Player::new();
+    player.queue(&[0]);
+    let added = player.root.path().join("added.srt");
+    fs::write(&added, "1\n00:00:00,000 --> 00:00:50,000\nA line\n\n").unwrap();
+    assert!(load_subtitle_path(&player.state, added.clone()));
+    let mut result = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while result.is_none() && Instant::now() < deadline {
+        for event in player.mpv(Mpv::take_lifecycle_events) {
+            if let MpvEvent::CommandReply { request_id, error } = event
+                && let Some(added) =
+                    complete_subtitle_import(&mut player.state.borrow_mut(), request_id, error)
+            {
+                result = Some(added);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(result, Some(true));
+    assert!(player.mpv(Mpv::observed_tracks).iter().any(|track| {
+        track.external_filename.as_deref().map(Path::new) == Some(added.as_path())
+    }));
 }
 
 const PAGE: &str = "https://www.youtube.com/watch?v=fixture1804";
@@ -645,6 +669,17 @@ impl Player {
         let file = self.root.path().join(name);
         fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nA line\n\n").unwrap();
         assert!(load_subtitle_path(&self.state, file.clone()));
+        self.until("the subtitle import completes", || {
+            self.mpv(Mpv::take_lifecycle_events)
+                .into_iter()
+                .any(|event| match event {
+                    MpvEvent::CommandReply { request_id, error } => {
+                        complete_subtitle_import(&mut self.state.borrow_mut(), request_id, error)
+                            == Some(true)
+                    }
+                    _ => false,
+                })
+        });
         file
     }
 

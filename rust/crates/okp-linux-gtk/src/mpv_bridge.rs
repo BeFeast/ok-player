@@ -2072,6 +2072,18 @@ pub(crate) fn apply_launch_args(
 
     if launch_args.has_media_payload() {
         crate::load_steps::log_load_step("launch-applied");
+        if launch_args.items.is_empty()
+            && let Some(path) = launch_args.playlists.first()
+        {
+            read_m3u_for_open(
+                state,
+                path.clone(),
+                Some(launch_args.directives),
+                launch_args.subtitles.clone(),
+                None,
+            );
+            return true;
+        }
         state.borrow_mut().next_launch_directives = Some(launch_args.directives);
     }
 
@@ -2093,10 +2105,7 @@ pub(crate) fn load_launch_args(state: &Rc<RefCell<PlayerState>>, launch_args: &L
             load_media_url(state, url.clone());
             true
         }
-        [] => launch_args
-            .playlists
-            .first()
-            .is_some_and(|path| load_m3u_playlist_silent(state, path)),
+        [] => false,
         items => play_list(state, items.to_vec()),
     }
 }

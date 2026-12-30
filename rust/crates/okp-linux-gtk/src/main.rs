@@ -466,6 +466,8 @@ struct PlayerState {
     /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
     kept_pictures: Option<PathBuf>,
     pending_subtitles: Vec<PathBuf>,
+    subtitle_commands: HashMap<u64, playlist_ops::PendingSubtitleCommand>,
+    m3u_opening: playlist_ops::M3uOpening,
     pending_resume: Option<PendingResume>,
     pending_launch_tracks: Option<PendingLaunchTracks>,
     next_launch_directives: Option<LaunchDirectives>,
@@ -2572,9 +2574,9 @@ impl StatusToast {
 #[derive(Clone, Debug, PartialEq)]
 struct HoverFrame(glib::Bytes);
 
-fn file_hover_frame(path: &Path, time: f64) -> Option<HoverFrame> {
-    let jpeg = thumbnails::decode_hover_thumbnail(path, time)?;
-    Some(HoverFrame(glib::Bytes::from_owned(jpeg)))
+fn file_hover_frame() -> impl Fn(&Path, f64) -> Option<HoverFrame> + Send + 'static {
+    let decode = thumbnails::hover_decoder();
+    move |path, time| decode(path, time).map(|jpeg| HoverFrame(glib::Bytes::from_owned(jpeg)))
 }
 
 /// Decode a storyboard cell for the hover worker. The result never touches the
@@ -2638,7 +2640,7 @@ impl SeekHoverPreview {
                 let cells = okp_session::storyboard_hover::StoryboardCells::new();
                 SessionPreviewWorker::with_hover_decoders(
                     Arc::new(|| {}),
-                    file_hover_frame,
+                    file_hover_frame(),
                     move |timeline, time| storyboard_hover_frame(&cells, timeline, time),
                     okp_core::seek_preview::DEFAULT_CACHE_CAPACITY,
                 )
