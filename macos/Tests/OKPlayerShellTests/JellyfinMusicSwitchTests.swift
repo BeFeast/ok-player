@@ -28,11 +28,11 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         }
 
         func answer(index: Int = 0, time: Double = 37, paused: Bool = false,
-                    order: [Int]? = nil, next: Int? = nil) throws {
+                    order: [Int]? = nil, next: Int? = nil, broken: String? = nil) throws {
             let reply = try XCTUnwrap(replies.first)
             replies.removeFirst()
             reply(MusicSnapshot(index: index, next: next, position: time, paused: paused, failed: false,
-                                finished: false, codec: "flac", prepared: nil, order: order))
+                                finished: false, codec: "flac", prepared: nil, order: order, broken: broken))
         }
 
         func allow(_ id: String) throws {
@@ -74,6 +74,82 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         library.playMusic(album, from: songs[0])
         try decoder.allow("one")
         return library
+    }
+
+    /// #1762: the connection is lost in the middle of a song.
+    func testASongThatBrokeOffStaysAndGoesOnWithANewStream() throws {
+        let decoder = Decoder()
+        let library = try playing(decoder)
+        let reason = "The connection was lost before the end of the song."
+        try decoder.answer(time: 41, next: 1)
+        XCTAssertNil(library.musicBreak)
+        // The next song cannot be prepared any more either, and one message is enough.
+        XCTAssertEqual(decoder.grants.first?.0, "two")
+        decoder.grants.removeFirst().1(JellyfinReply(error: "Could not reach Jellyfin."))
+        XCTAssertNotNil(library.musicError)
+        func breaks() throws {
+            library.musicSession.command(["op": "state"], library: library)
+            while decoder.replies.count > 1 { decoder.replies.removeFirst() }
+            try decoder.answer(time: 42, paused: true, broken: reason)
+        }
+        try breaks()
+        XCTAssertEqual(library.musicBreak, reason)
+        XCTAssertNil(library.musicError)
+        XCTAssertEqual(library.musicTrack?.id, "one")
+        XCTAssertEqual(library.musicPosition, 42)
+        XCTAssertTrue(library.musicPaused)
+
+        // The server is still away: it says so, and Retry stays.
+        library.retryMusic()
+        library.retryMusic()
+        XCTAssertEqual(decoder.grants.map(\.0), ["one"], "asked once")
+        XCTAssertTrue(library.musicSession.retrying)
+        decoder.grants.removeFirst().1(JellyfinReply(error: "Could not reach Jellyfin."))
+        XCTAssertEqual(library.musicBreak, "Could not reach Jellyfin.")
+        XCTAssertFalse(library.musicSession.retrying)
+        try breaks()
+        XCTAssertEqual(library.musicBreak, "Could not reach Jellyfin.")
+
+        // Play is Retry now, whoever presses it, and Pause has nothing to pause.
+        let sent = decoder.commands.count
+        XCTAssertEqual(library.runMusicTransport(.session(.setPaused(paused: true))), .applied)
+        XCTAssertTrue(decoder.grants.isEmpty)
+        for play in [Command.togglePause, .setPaused(paused: false)] {
+            XCTAssertEqual(library.runMusicTransport(.session(play)), .applied)
+            XCTAssertEqual(decoder.grants.map(\.0), ["one"])
+            decoder.grants.removeFirst().1(JellyfinReply(error: "Could not reach Jellyfin."))
+        }
+        XCTAssertEqual(decoder.commands.count, sent, "nothing was sent to a song that is not open")
+        library.toggleMusic()
+        try decoder.allow("one")
+        XCTAssertEqual(decoder.commands.last?["op"] as? String, "retry")
+        XCTAssertEqual(decoder.commands.last?["stream"] as? String, "okpjellyfin://test/Music.flac")
+        try decoder.answer(time: 42, next: 1)
+        XCTAssertNil(library.musicBreak)
+        XCTAssertFalse(library.musicPaused)
+        XCTAssertEqual(decoder.starts, [0], "the album was not opened anew")
+        // The next song is asked for once more.
+        XCTAssertEqual(decoder.grants.map(\.0), ["two"])
+    }
+
+    func testAnotherSongLeavesTheOneThatBrokeOff() throws {
+        let decoder = Decoder()
+        let library = try playing(decoder)
+        try decoder.answer(time: 42, paused: true, broken: "Lost.")
+        library.retryMusic()
+        library.stepMusic(1)
+        XCTAssertEqual(decoder.grants.map(\.0), ["one", "two"])
+        let late = decoder.grants.removeFirst()
+        try decoder.allow("two")
+        XCTAssertNil(library.musicBreak)
+        XCTAssertEqual(library.musicTrack?.id, "two")
+        let sent = decoder.commands.count
+        late.1(JellyfinReply(stream: "okpjellyfin://late/Music.flac"))
+        XCTAssertEqual(decoder.commands.count, sent)
+        XCTAssertEqual(decoder.starts, [0, 1])
+        XCTAssertFalse(library.musicSession.retrying)
+        library.musicSession.stop()
+        XCTAssertNil(library.musicBreak)
     }
 
     func testMusicGainFollowsPrimaryMuteWithoutSeekingOrRestarting() throws {

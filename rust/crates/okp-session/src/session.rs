@@ -9838,8 +9838,11 @@ impl State {
                 let mut error = endfile_error(reason, &diagnostic_messages)
                     .or_else(|| self.end_failure.map(|(message, _)| message.to_owned()))
                     .or_else(|| {
-                        let broke = reason == EndFileReason::Eof && self.stream_broke_off(engine);
-                        broke.then(|| repeat_round::BROKE_OFF.to_owned())
+                        let source = self.machine.machine().snapshot().source.as_ref();
+                        source
+                            .filter(|_| reason == EndFileReason::Eof)
+                            .filter(|source| engine.broke_off(source))
+                            .map(|source| repeat_round::reason(source).to_owned())
                     });
                 let current =
                     self.ends_current_media(entry, reason, error.is_some(), path.as_deref());
@@ -9889,7 +9892,10 @@ impl State {
                 }
                 self.guest_start = None;
                 // A film of the server whose connection broke has the same end as a whole one (#1762).
-                let broke = error.as_deref() == Some(repeat_round::BROKE_OFF);
+                let broke = matches!(
+                    error.as_deref(),
+                    Some(repeat_round::BROKE_OFF | repeat_round::SONG_BROKE_OFF)
+                );
                 let end_failure = self.end_failure.take();
                 engine.started_again();
                 self.round.opened();
@@ -9969,7 +9975,10 @@ impl State {
                 {
                     self.playlist.end_of_file();
                 }
-                if broke && let Some(place) = self.failed_at {
+                // No library keeps the place of a song.
+                if error.as_deref() == Some(repeat_round::BROKE_OFF)
+                    && let Some(place) = self.failed_at
+                {
                     self.queue.push(Event::FilmCutShort { place });
                 }
                 if let Some(mut message) = error {

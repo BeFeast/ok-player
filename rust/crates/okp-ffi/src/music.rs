@@ -35,10 +35,17 @@ fn perform(p: &mut AlbumPlayer, req: &Value) -> Option<Value> {
             let index = usize::try_from(req["index"].as_u64()?).ok()?;
             let stream = req["stream"].as_str()?;
             // A grant can arrive behind a queue change on the serial worker.
-            if p.queue().next_request() != Some(index) {
+            if p.next_request() != Some(index) {
                 okp_core::jellyfin::discard_music_stream(stream);
             } else if !p.append(index, stream) {
                 return None;
+            }
+        }
+        "retry" => {
+            let stream = req["stream"].as_str()?;
+            // The listener can have gone on before this grant arrived.
+            if !p.retry(stream) {
+                okp_core::jellyfin::discard_music_stream(stream);
             }
         }
         "edit" => {
@@ -66,7 +73,7 @@ fn perform(p: &mut AlbumPlayer, req: &Value) -> Option<Value> {
     let order = matches!(op, "edit" | "pause").then(|| p.queue().order());
     Some(
         json!({"order":order,"prepared":p.queue().prepared(),"index":s.index,"next":s.next,"position":s.position,"paused":s.paused,
-        "codec":s.codec,"finished":s.finished,"failed":s.failed}),
+        "codec":s.codec,"finished":s.finished,"failed":s.failed,"broken":s.broken.then_some(okp_core::jellyfin::SONG_BROKE_OFF)}),
     )
 }
 

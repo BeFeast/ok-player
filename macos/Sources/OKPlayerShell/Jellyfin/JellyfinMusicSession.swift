@@ -18,6 +18,8 @@ struct MusicSnapshot: Decodable {
     let codec: String?
     var prepared: Int?
     var order: [Int]?
+    /// Why the song stopped before its end. It waits at `position` for a new stream of its own.
+    var broken: String?
 }
 
 protocol MusicDecoding: AnyObject {
@@ -87,6 +89,12 @@ final class JellyfinMusicSession {
     }
     var loading = false
     var error: String?
+    /// The connection was lost in the middle of the song, or why Retry came to nothing.
+    private(set) var breakMessage: String? {
+        didSet { if (oldValue == nil) != (breakMessage == nil) { onBreakChange(breakMessage != nil) } }
+    }
+    private(set) var retrying = false
+    @ObservationIgnored var onBreakChange: (Bool) -> Void = { _ in }
     var canReturn = false
     var level: Double = 100
     @ObservationIgnored var updateVolume: ((Double) -> Void)?
@@ -171,6 +179,7 @@ final class JellyfinMusicSession {
         track = nil
         root = nil
         error = nil
+        mend()
         requestedNext = nil
         position = 0
         paused = false
@@ -237,6 +246,7 @@ final class JellyfinMusicSession {
                 requestedNext = nil
                 editedQueue = nil
                 parkedTrack = nil
+                mend()
                 position = 0
                 paused = false
                 root = grid
@@ -390,7 +400,35 @@ final class JellyfinMusicSession {
         }
         if let time = state.position, time.isFinite, time >= 0 { position = time }
         paused = state.paused
+        if let reason = state.broken {
+            // One message is enough, and the next song could not be prepared either.
+            error = nil
+            if breakMessage == nil { breakMessage = reason }
+        } else {
+            mend()
+        }
         return true
+    }
+
+    private func mend() {
+        breakMessage = nil
+        retrying = false
+    }
+
+    /// Go on in the song that broke off, where it stopped. It needs a stream of its own again.
+    func retry(in library: JellyfinLibrary) {
+        guard breakMessage != nil, !retrying, !parking, let track, let playing, let root else { return }
+        retrying = true
+        library.requestSong(root: root, album: playing.node, track: track) {
+            [weak self, weak library, epoch = generation] reply in
+            guard let self, let library, epoch == generation, breakMessage != nil else { return }
+            retrying = false
+            guard let stream = reply.stream, stream.hasPrefix("okpjellyfin://") else {
+                breakMessage = reply.error ?? "Could not open the original recording."
+                return
+            }
+            command(["op": "retry", "stream": stream], library: library)
+        }
     }
 
     private func poll(_ library: JellyfinLibrary) {
@@ -453,6 +491,7 @@ extension JellyfinLibrary {
     var musicCanReturn: Bool { musicSession.canReturn }
     var musicLoading: Bool { musicSession.loading }
     var musicError: String? { musicSession.error }
+    var musicBreak: String? { musicSession.breakMessage }
 
     func finishAlbumPage(_ page: JellyfinDirectory) { musicSession.ready(page, library: self) }
 
@@ -489,7 +528,17 @@ extension JellyfinLibrary {
         playQueuedMusic(musicQueue[index + offset])
     }
 
-    func toggleMusic() { musicSession.command(["op": "toggle"], library: self) }
+    func toggleMusic() {
+        if musicBreak != nil { retryMusic() } else { musicSession.command(["op": "toggle"], library: self) }
+    }
+
+    /// Play and Pause that say which one they are, as from a headset.
+    func setMusicPaused(_ paused: Bool) {
+        if musicBreak == nil { musicSession.command(["op": "pause", "paused": paused], library: self) }
+        else if !paused { retryMusic() }
+    }
+
+    func retryMusic() { musicSession.retry(in: self) }
 
     func syncMusicVolume() {
         let volume = musicSession.volume()

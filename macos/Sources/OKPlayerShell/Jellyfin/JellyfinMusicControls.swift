@@ -69,6 +69,36 @@ struct MusicTrackRow: View {
     }
 }
 
+/// A song that stopped before its end, above the bar that shows where: the reason and Retry, like the
+/// card over a film.
+struct MusicBreak: View {
+    let library: JellyfinLibrary
+    let message: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(PaletteRole.warning.swiftUI)
+                .accessibilityHidden(true)
+            Text(message).font(.system(size: 13)).lineLimit(2).help(message)
+            Spacer(minLength: 0)
+            HistoryButton("music.retry", action: library.retryMusic) {
+                Text("Retry").font(.system(size: 13, weight: .semibold)).fixedSize()
+                    .foregroundStyle(PaletteRole.onAccent.swiftUI)
+                    .padding(.horizontal, 14).frame(minHeight: 28)
+                    .background(PaletteRole.accent.swiftUI, in: RoundedRectangle(cornerRadius: 8))
+                    .contentShape(Rectangle())
+            }
+            .disabled(library.musicSession.retrying)
+            .opacity(library.musicSession.retrying ? 0.6 : 1)
+            .help("Go on where the song stopped")
+        }
+        .padding(.horizontal, 22).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(PaletteRole.surfaceRaised.swiftUI)
+        .overlay(alignment: .top) { Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(height: 1) }
+        .accessibilityElement(children: .contain)
+    }
+}
+
 struct MusicTransport: View {
     let library: JellyfinLibrary
     let chrome: BrowserChrome
