@@ -85,6 +85,9 @@ struct Page {
 struct Host {
     pages: Vec<Page>,
     opened: Vec<(usize, Instant)>,
+    /// Those of the engine, which always names where it begins. On a machine with yt-dlp the player asks
+    /// for the same pages with that too, for the copies that it keeps, and names nothing.
+    played: Vec<usize>,
 }
 
 struct Web {
@@ -118,6 +121,9 @@ fn answer(mut stream: std::net::TcpStream, host: &Mutex<Host>) -> std::io::Resul
     let page = {
         let mut host = host.lock().unwrap();
         host.opened.push((number, Instant::now()));
+        if range.is_some() {
+            host.played.push(number);
+        }
         host.pages[number].clone()
     };
     if let Some(to) = page.to {
@@ -283,6 +289,11 @@ impl Web {
         }
     }
 
+    /// The pages that the engine has asked the server for so far.
+    fn asked(&self) -> Vec<usize> {
+        self.host.lock().unwrap().played.clone()
+    }
+
     fn ended(&self) -> bool {
         self.session.snapshot().status == Status::Ended
     }
@@ -380,7 +391,6 @@ fn a_whole_address_ends_and_the_next_one_follows_at_once() {
     let pages = vec![whole(4), packed, elsewhere, unnamed, whole(2)];
     let mut web = Web::plays(pages, RepeatMode::Off);
     for row in 1..5 {
-        let before = web.host.lock().unwrap().opened.len();
         let mut last = (Instant::now(), 0.0);
         while web.row() < row {
             web.until("it plays on", |_| true);
@@ -391,17 +401,16 @@ fn a_whole_address_ends_and_the_next_one_follows_at_once() {
             assert!(last.0.elapsed() < Duration::from_secs(8), "row {row}");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let opened = web.host.lock().unwrap().opened[before..]
-            .iter()
-            .find(|(page, _)| *page == row)
-            .map(|(_, at)| *at);
         assert!(last.1 > 3.0, "{row}: it ended at {}", last.1);
-        if let Some(opened) = opened {
-            let waited = opened.saturating_duration_since(last.0);
-            assert!(waited < Duration::from_millis(900), "{row}: {waited:?}");
-        }
+        web.until("the next one is asked for", |web| {
+            web.asked().contains(&row)
+        });
     }
     web.until("the end", Web::ended);
+    // Each once, and nothing again to find out whether there is more. The third one is elsewhere. How long
+    // the change takes says nothing here: the sound goes on for most of a second after the clock has
+    // stopped. See `a_whole_web_address_opens_the_next_one_in_the_same_look`.
+    assert_eq!(web.asked(), [0, 1, 2, 0, 3, 4]);
     assert_eq!(web.failures, [] as [&str; 0]);
     for row in 0..5 {
         assert!(
