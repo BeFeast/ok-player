@@ -580,26 +580,27 @@ impl Session {
                 return Ok(());
             }
             Asked::Cues(track) => {
-                if !head && self.subtitles.cues_json(track).is_none() {
-                    if let Some(path) = self.subtitles.wanted(item, track) {
-                        let text = (self.get)(&path, None).and_then(|response| {
-                            if response.status() != 200 {
-                                return Err(Failure::Unavailable);
-                            }
-                            let mut text = Vec::new();
-                            let mut body =
-                                response.into_body().into_reader().take(MAX_SUBTITLES + 1);
-                            body.read_to_end(&mut text)
-                                .map_err(|_| Failure::Unavailable)?;
-                            if text.len() as u64 > MAX_SUBTITLES
-                                || self.done.load(Ordering::Acquire)
-                            {
-                                return Err(Failure::InvalidReply);
-                            }
-                            Ok(text)
-                        });
-                        self.subtitles.arrived(track, text);
-                    }
+                if !head
+                    && self.subtitles.cues_json(track).is_none()
+                    && let Some(path) = self.subtitles.wanted(item, track)
+                {
+                    let text = (self.get)(&path, None).and_then(|response| {
+                        if response.status() != 200 {
+                            return Err(Failure::Unavailable);
+                        }
+                        let mut text = Vec::new();
+                        let mut body =
+                            response.into_body().into_reader().take(MAX_SUBTITLES + 1);
+                        body.read_to_end(&mut text)
+                            .map_err(|_| Failure::Unavailable)?;
+                        if text.len() as u64 > MAX_SUBTITLES
+                            || self.done.load(Ordering::Acquire)
+                        {
+                            return Err(Failure::InvalidReply);
+                        }
+                        Ok(text)
+                    });
+                    self.subtitles.arrived(track, text);
                 }
                 let data = if head {
                     String::new()
