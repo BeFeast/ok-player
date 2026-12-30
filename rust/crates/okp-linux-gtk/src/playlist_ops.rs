@@ -2251,7 +2251,9 @@ pub(crate) fn current_item_ended(
 ) -> bool {
     let opens_again =
         current_history_source(&state.borrow()).is_some_and(|source| is_plain_address(&source));
-    if opens_again || state.borrow().playlist.list().repeat() != RepeatMode::One {
+    let repeats = state.borrow().playlist.list().repeat() == RepeatMode::One;
+    let page = repeats.then(|| page_ended(state, duration)).flatten();
+    if opens_again || !repeats || page.is_some_and(|page| page.watched) {
         // Play and the end of a restored item can both come between two polls, and only a poll
         // tells the history that it plays. One that ended while still paused, a song moved to
         // its end, leaves the history alone.
@@ -2261,6 +2263,32 @@ pub(crate) fn current_item_ended(
         finish_current_progress(state, entry, path, duration);
     }
     advance_playlist_on_eof(state)
+}
+
+/// A video of YouTube that repeats has ended: whether it begins again, and whether it was watched.
+/// None for anything else, a broadcast among them.
+fn page_ended(
+    state: &Rc<RefCell<PlayerState>>,
+    duration: Option<f64>,
+) -> Option<okp_session::repeat_round::PageEnd> {
+    let mut state = state.borrow_mut();
+    let state = &mut *state;
+    state.page_end = None;
+    let is_page = state
+        .current_url
+        .as_deref()
+        .is_some_and(okp_core::youtube_open::is_youtube_url);
+    if !is_page || state.replay_engine_path.is_none() && !state.resolved_playback.is_youtube_vod() {
+        return None;
+    }
+    let mpv = state.mpv.as_ref()?;
+    let speed = mpv.observed_playback_state().speed.unwrap_or(1.0);
+    let place = mpv.last_place();
+    let end = state
+        .round
+        .page_ends(place, duration, speed, Instant::now());
+    state.page_end = Some((state.source_generation, end));
+    Some(end)
 }
 
 /// A web address that is no page of YouTube and no film of the library.
@@ -2432,6 +2460,14 @@ pub(crate) fn clear_playlist_queue(state: &Rc<RefCell<PlayerState>>) -> bool {
 }
 
 pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let page = state
+        .borrow()
+        .current_url
+        .clone()
+        .filter(|url| okp_core::youtube_open::is_youtube_url(url));
+    if let Some(page) = page {
+        return restart_page(state, page);
+    }
     let (path, entry) = {
         let state = state.borrow();
         let Some(path) = state.current_file.clone() else {
@@ -2459,6 +2495,71 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
         .repeat_choices(&source)
         .map(|choices| (source, choices));
     true
+}
+
+/// Play the video of YouTube that has ended once more, or leave it to wait for Play.
+///
+/// Its stream is not sought back to the start: when the address no longer works the engine would
+/// play on without the picture, and say nothing. It is loaded anew, from the address that is still
+/// known if it is good, and a saved copy from the disk.
+fn restart_page(state: &Rc<RefCell<PlayerState>>, page: String) -> bool {
+    let end = state.borrow_mut().page_end.take();
+    let generation = state.borrow().source_generation;
+    let again = end.is_some_and(|(of, end)| of == generation && end.again);
+    let source = PlaylistItem::Url(page.clone());
+    if !again {
+        let row = crate::queue_resume::current_row(&state.borrow(), &source);
+        match row {
+            Some(row) => crate::queue_resume::wait_for_play(state, row, 0.0),
+            None => clear_loaded_media_state(state), // its row is gone
+        }
+        return false;
+    }
+    if state.borrow().replay_engine_path.is_some() {
+        let loaded = load_copy_again(&state.borrow());
+        match loaded {
+            Some(Ok(entry)) => {
+                let mut state = state.borrow_mut();
+                state.current_engine_entry = entry;
+                state.media_load_state = network_media::MediaLoadState::Loading;
+                state.last_load_diagnostic = None;
+            }
+            Some(Err(error)) => {
+                eprintln!("Failed to repeat the saved copy: {error}");
+                return fallback_cached_replay_to_url(state, None);
+            }
+            None => return false,
+        }
+    } else {
+        reopen_url_from(&mut state.borrow_mut(), page, None);
+    }
+    let mut state = state.borrow_mut();
+    let state = &mut *state;
+    state.round.opened();
+    state.pending_resume = None;
+    // Not at its end, should the player close before it plays.
+    state.queue_resume.opens(source.clone(), 0.0);
+    // A new viewing for History, which has ended the one before.
+    let automatic = okp_core::history::HistoryOpenIntent::Automatic;
+    state.history.dispatched(source, true, automatic);
+    if state.playlist.is_private() {
+        chosen_in_private(state);
+    }
+    true
+}
+
+/// Load the saved copy that has just played from the disk once more.
+fn load_copy_again(state: &PlayerState) -> Option<Result<Option<i64>, okp_mpv::MpvError>> {
+    let path = state.replay_engine_path.as_ref()?;
+    let title = state.resolved_url_title.as_deref().unwrap_or("YouTube");
+    let options = [
+        ("ytdl", "no".to_owned()),
+        ("force-media-title", title.to_owned()),
+    ];
+    load_new_source(state, |mpv| match path.to_str() {
+        Some(target) => mpv.load_with_file_options(target, &options),
+        None => mpv.load_file_async(path),
+    })
 }
 
 /// Seek the loaded media to `seconds` without reloading it, as an explicit launch position: an

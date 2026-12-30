@@ -166,6 +166,32 @@ impl SavedFilms {
     }
 }
 
+/// #1812: the rows that were not opened yet had the name of their address, "Jellyfin".
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_films_of_the_last_start_have_their_titles_once_the_account_is_there() {
+    on_gtk_thread(|| {
+        let films = SavedFilms::back();
+        let shown = || {
+            let queue = crate::panels::titled_queue(&films.player.state.borrow())?;
+            Some(
+                queue
+                    .rows
+                    .into_iter()
+                    .map(|row| row.title)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let titles = ["First", "Second", "Third"].map(str::to_owned);
+        assert_eq!(shown(), Some(titles.to_vec()));
+        // After Sign out nothing names them any more.
+        films.player.library.sign_out();
+        films.player.settle();
+        let left = shown().unwrap_or_default();
+        assert!(left.iter().all(|row| !titles.contains(row)), "{left:?}");
+    });
+}
+
 fn saved_row(status: usize, automatic: bool) {
     let films = SavedFilms::back();
     let (player, saved) = (&films.player, &films.rows);

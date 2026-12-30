@@ -948,8 +948,9 @@ pub(crate) fn settings_subtitle_track_section(
     if tracks.is_empty() {
         section.append(&settings_empty_state("No subtitle tracks"));
     } else {
-        for track in tracks {
-            let button = settings_track_button(&track_label(&track), selected_id == Some(track.id));
+        let labels = track_labels(&tracks);
+        for (track, label) in tracks.into_iter().zip(labels) {
+            let button = settings_track_button(&label, selected_id == Some(track.id));
             connect_settings_subtitle_track_button(
                 &button,
                 Some(track.id),
@@ -1000,8 +1001,9 @@ pub(crate) fn settings_audio_track_section(
     if tracks.is_empty() {
         section.append(&settings_empty_state("No audio tracks"));
     } else {
-        for track in tracks {
-            let button = settings_track_button(&track_label(&track), selected_id == Some(track.id));
+        let labels = track_labels(&tracks);
+        for (track, label) in tracks.into_iter().zip(labels) {
+            let button = settings_track_button(&label, selected_id == Some(track.id));
             connect_settings_audio_track_button(
                 &button,
                 Some(track.id),

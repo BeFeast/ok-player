@@ -4794,6 +4794,36 @@ fn player_popovers_have_scoped_presenter_classes() {
     );
 }
 
+/// #1814: a video that was sent to Scribe twice.
+#[test]
+fn two_transcripts_of_one_video_are_told_apart_in_the_menu() {
+    let track = |id, name: String| Track {
+        id,
+        kind: TrackKind::Subtitle,
+        selected: false,
+        external: true,
+        external_filename: Some(format!("/config/scribe-transcripts/{name}")),
+        default: false,
+        forced: false,
+        hearing_impaired: false,
+        visual_impaired: false,
+        title: Some(name),
+        lang: None,
+        codec: Some("subrip".to_owned()),
+        audio_channels: None,
+    };
+    let code = |digit: &str| format!("{}.srt", digit.repeat(64));
+    let mut tracks = vec![track(1, "mine.srt".to_owned()), track(2, code("a"))];
+    let own = "mine.srt · SRT · External";
+    assert_eq!(track_labels(&tracks), [own, "Scribe · SRT · External"]);
+    tracks.push(track(3, code("b")));
+    let two = [
+        "Scribe · SRT · External · #2",
+        "Scribe · SRT · External · #3",
+    ];
+    assert_eq!(track_labels(&tracks), [own, two[0], two[1]]);
+}
+
 #[test]
 fn subtitle_track_label_distinguishes_webvtt_srt_and_native_styled_sources() {
     let webvtt = Track {

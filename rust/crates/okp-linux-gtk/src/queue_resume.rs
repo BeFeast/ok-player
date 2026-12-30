@@ -222,7 +222,11 @@ fn show_waiting_page(state: &mut PlayerState, row: PlaylistItem, position: f64) 
         .current_index
         .and_then(|index| view.rows.get(index))
         .map(|row| row.title.clone());
-    let title = title.unwrap_or_else(|| "Your video".to_owned());
+    // The player knows more of one that has just played.
+    let known = (state.current_url.as_ref() == Some(url))
+        .then(|| state.resolved_url_title.clone())
+        .flatten();
+    let title = known.or(title).unwrap_or_else(|| "Your video".to_owned());
     let message = if position >= 1.0 {
         format!(
             "{title}\nPlay goes on at {}.",
