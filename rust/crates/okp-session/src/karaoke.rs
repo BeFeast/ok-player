@@ -1374,6 +1374,7 @@ mod tests {
             default: false,
             forced: false,
             hearing_impaired: false,
+            visual_impaired: false,
             title: title.map(str::to_owned),
             lang: None,
             codec: None,

@@ -10,6 +10,7 @@
 mod api;
 mod catalogue;
 mod http;
+mod local;
 mod net;
 mod pairing;
 mod player;
@@ -20,6 +21,7 @@ mod signed;
 mod tests;
 mod tls;
 
+pub use local::LocalLibrary;
 pub use net::{AddressKind, address_kind};
 pub use profile::{PairedPhone, ProfileError, RemoteProfile};
 pub use server::{RemoteOptions, RemoteServer};
@@ -73,6 +75,10 @@ pub trait RemoteHost: Send + Sync + 'static {
     /// What this player can do beyond its library and transport.
     fn features(&self) -> HostFeatures {
         HostFeatures::default()
+    }
+    /// Whether this device browses for itself. Its lists then show the places kept on it.
+    fn is_this_device(&self) -> bool {
+        false
     }
 }
 

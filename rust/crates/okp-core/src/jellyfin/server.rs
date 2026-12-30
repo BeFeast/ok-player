@@ -174,6 +174,40 @@ pub(super) struct Server {
     visibility: RwLock<Arc<Visibility>>,
 }
 
+/// The file of a title that the server can turn into a stream, and whether the title has others.
+/// `edition` is the one a place was kept in: that place is worth nothing in another file. It is
+/// given back when it is the file that was found.
+pub(super) fn tv_source(
+    info: &Value,
+    edition: Option<String>,
+) -> Result<(&Value, bool, Option<String>), Failure> {
+    let sources = info["MediaSources"]
+        .as_array()
+        .ok_or(Failure::InvalidReply)?;
+    let multiple = sources.len() > 1;
+    let playable: Vec<_> = sources
+        .iter()
+        .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
+        .filter(|s| super::direct::file_source_id(s).is_some())
+        .collect();
+    let first = *playable.first().ok_or(Failure::NoDirectPlay)?;
+    // An edition also says whether the file was the only one. It is the same file when another one
+    // has come or gone since.
+    let kept = edition.and_then(|edition| {
+        let is_it = |s: &&Value| {
+            [false, true]
+                .into_iter()
+                .any(|others| super::direct::options::revision(s, others) == edition)
+        };
+        let source = playable.iter().copied().find(is_it)?;
+        Some((source, edition))
+    });
+    Ok(match kept {
+        Some((source, edition)) => (source, multiple, Some(edition)),
+        None => (first, multiple, None),
+    })
+}
+
 impl Server {
     pub(super) fn new(address: &str) -> Result<Self, Failure> {
         Self::for_pairing(address, false)
@@ -286,6 +320,8 @@ impl Server {
     fn client_header(device_id: Uuid) -> Result<HeaderValue, Failure> {
         let device = if cfg!(target_os = "tvos") {
             "Apple TV"
+        } else if cfg!(target_os = "ios") {
+            "iPhone"
         } else if cfg!(target_os = "android") {
             "Android TV"
         } else {
@@ -612,24 +648,17 @@ impl Server {
 
     /// Request a finite HLS presentation, and tell whether the picture should
     /// come as it is. The server has the last word and encodes if it must.
+    /// `source` is one that [`tv_source`] found.
     pub(super) fn tv_stream(
         self: &Arc<Self>,
         item: Uuid,
+        source: &Value,
         start: f64,
-        hdr: bool,
-        tv: Option<super::tv_format::Tv>,
+        tv: &super::tv_format::Tv,
         safe: bool,
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
-        let info = self.playback_info(item)?;
-        let (source, id) = info["MediaSources"]
-            .as_array()
-            .ok_or(Failure::InvalidReply)?
-            .iter()
-            .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
-            .find_map(|s| super::direct::file_source_id(s).map(|id| (s, id)))
-            .ok_or(Failure::NoDirectPlay)?;
-        let tv = tv.unwrap_or_else(|| super::tv_format::Tv::apple(hdr));
-        let format = super::tv_format::choose(source, &tv, safe);
+        let id = super::direct::file_source_id(source).ok_or(Failure::NoDirectPlay)?;
+        let format = super::tv_format::choose(source, tv, safe);
         let session = Uuid::new_v4().simple();
         let device = self.device_id;
         let master = format!(
