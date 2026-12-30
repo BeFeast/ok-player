@@ -79,12 +79,17 @@ struct Page {
     chunked: bool,
     gzip: bool,
     to: Option<String>,
+    /// The server sends a minute at first and no more, and takes so long for anything behind it.
+    slow: Duration,
 }
 
 #[derive(Default)]
 struct Host {
     pages: Vec<Page>,
     opened: Vec<(usize, Instant)>,
+    /// Those of the engine, which always names where it begins. On a machine with yt-dlp the player asks
+    /// for the same pages with that too, for the copies that it keeps, and names nothing.
+    played: Vec<usize>,
 }
 
 struct Web {
@@ -118,6 +123,9 @@ fn answer(mut stream: std::net::TcpStream, host: &Mutex<Host>) -> std::io::Resul
     let page = {
         let mut host = host.lock().unwrap();
         host.opened.push((number, Instant::now()));
+        if range.is_some() {
+            host.played.push(number);
+        }
         host.pages[number].clone()
     };
     if let Some(to) = page.to {
@@ -134,6 +142,9 @@ fn answer(mut stream: std::net::TcpStream, host: &Mutex<Host>) -> std::io::Resul
             host.lock().unwrap().pages[number].wall = None;
         }
         return Ok(());
+    }
+    if from > 0 {
+        std::thread::sleep(page.slow);
     }
     if from >= page.body.len() {
         return write!(
@@ -163,6 +174,11 @@ fn answer(mut stream: std::net::TcpStream, host: &Mutex<Host>) -> std::io::Resul
         "{head}Content-Type: audio/x-any\r\nConnection: close\r\n\r\n"
     )?;
     let end = page.wall.unwrap_or(usize::MAX).clamp(from, page.body.len());
+    if from == 0 && !page.slow.is_zero() {
+        stream.write_all(&page.body[..end.min(60 * SECOND)])?;
+        // Until the player hangs up.
+        return stream.read(&mut [0]).map(drop);
+    }
     stream.write_all(&page.body[from..end])
 }
 
@@ -281,6 +297,11 @@ impl Web {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// The pages that the engine has asked the server for so far.
+    fn asked(&self) -> Vec<usize> {
+        self.host.lock().unwrap().played.clone()
     }
 
     fn ended(&self) -> bool {
@@ -492,7 +513,6 @@ fn a_whole_address_ends_and_the_next_one_follows_at_once() {
     let pages = vec![whole(4), packed, elsewhere, unnamed, whole(2)];
     let mut web = Web::plays(pages, RepeatMode::Off);
     for row in 1..5 {
-        let before = web.host.lock().unwrap().opened.len();
         let mut last = (Instant::now(), 0.0);
         while web.row() < row {
             web.until("it plays on", |_| true);
@@ -503,17 +523,17 @@ fn a_whole_address_ends_and_the_next_one_follows_at_once() {
             assert!(last.0.elapsed() < Duration::from_secs(8), "row {row}");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let opened = web.host.lock().unwrap().opened[before..]
-            .iter()
-            .find(|(page, _)| *page == row)
-            .map(|(_, at)| *at);
-        assert!(last.1 > 3.0, "{row}: it ended at {}", last.1);
-        if let Some(opened) = opened {
-            let waited = opened.saturating_duration_since(last.0);
-            assert!(waited < Duration::from_millis(900), "{row}: {waited:?}");
-        }
+        // Four seconds are there, and the clock stops well before the sound does.
+        assert!(last.1 > 2.0, "{row}: it ended at {}", last.1);
+        web.until("the next one is asked for", |web| {
+            web.asked().contains(&row)
+        });
     }
     web.until("the end", Web::ended);
+    // Each once, and nothing again to find out whether there is more. The third one is elsewhere. How long
+    // the change takes says nothing here: the sound goes on for most of a second after the clock has
+    // stopped. See `a_whole_web_address_opens_the_next_one_in_the_same_look`.
+    assert_eq!(web.asked(), [0, 1, 2, 0, 3, 4]);
     assert_eq!(web.failures, [] as [&str; 0]);
     for row in 0..5 {
         assert!(
@@ -680,7 +700,57 @@ fn a_seek_that_arrives_is_a_place_when_the_address_is_closed_at_once() {
     }
 }
 
-/// #1825: the player quits while a seek waits for a server that has gone, or right after one that
+/// The server is there and needs a moment. Whoever leaves in that moment has seen the clock at the
+/// target, and that is their place.
+#[test]
+fn a_seek_that_a_server_is_about_to_answer_is_a_place_on_leaving() {
+    let _lock = engine_lock();
+    for leaves in ["close", "next", "quit"] {
+        for paused in [false, true] {
+            let page = Page {
+                slow: Duration::from_millis(700),
+                ..whole(900)
+            };
+            let mut web = Web::plays(vec![page, whole(60)], RepeatMode::Off);
+            web.session.set_quit_save_timeout(common::WAIT_LIMIT);
+            web.until("it plays", |web| web.at() > 0.3);
+            web.session.dispatch(&Command::SetPaused { paused });
+            web.seek(800.0);
+            web.until("the clock is there and the song is not", |web| {
+                let shown = web.session.snapshot();
+                shown.seeking && shown.time_pos.is_some_and(|at| (at - 800.0).abs() < 1.0)
+            });
+            match leaves {
+                "close" => drop(web.session.dispatch(&Command::Close {})),
+                "next" => {
+                    let action = PlaylistAction::Next {};
+                    drop(web.session.dispatch(&Command::Playlist { action }));
+                }
+                _ => drop(web.session.dispatch(&Command::CloseForQuit {
+                    queue_incomplete: false,
+                })),
+            }
+            let near = |at: f64| (at - 800.0).abs() < 2.0;
+            let there = || web.history(0).is_some_and(|(_, at)| near(at));
+            assert!(
+                wait_for(there),
+                "{leaves}, paused {paused}: {:?}",
+                web.history(0)
+            );
+            if leaves == "quit" {
+                web.host.lock().unwrap().pages[0].slow = Duration::ZERO;
+                web.session = Session::new(&headless_config(web.dir.path())).unwrap();
+                web.session.dispatch(&Command::RestoreQueue {});
+                web.until("it is back", |web| {
+                    web.session.snapshot().status == Status::Paused && web.at() > 1.0
+                });
+                assert!(near(web.at()), "paused {paused}: {}", web.at());
+            }
+        }
+    }
+}
+
+/// #1825: the player quits when a seek has waited for a server that has gone, or right after one that
 /// arrived. The next start goes on where the film was played.
 #[test]
 fn a_quit_keeps_the_place_that_was_played() {
@@ -701,6 +771,10 @@ fn a_quit_keeps_the_place_that_was_played() {
             let shown = web.session.snapshot();
             shown.time_pos.is_some_and(|at| at > 700.0) && !(arrives && shown.seeking)
         });
+        if !arrives {
+            // Until then the server could still answer.
+            std::thread::sleep(okp_mpv::SeekUnderWay::ANSWERS_WITHIN + Duration::from_millis(100));
+        }
         web.session.dispatch(&Command::CloseForQuit {
             queue_incomplete: false,
         });

@@ -3847,11 +3847,13 @@ fn a_web_address_that_is_cut_short_says_so_and_goes_on_there() {
             let row = PlaylistItem::Url(url.clone());
             let queued = || player.state.borrow().queue_resume.place_of(&row);
             assert_eq!(queued().is_some(), restored);
-            assert!(
-                queued().is_none_or(|at| at < 61.0),
-                "{queued:?}: {case}",
-                queued = queued()
-            );
+            if polls {
+                player.until("the queue goes back to what was played", || {
+                    look();
+                    queued().is_none_or(|at| at < 61.0)
+                });
+                assert_ne!(load(), Failed, "before the break: {case}");
+            }
             let since = Instant::now();
             while load() != Failed {
                 look();
@@ -3950,6 +3952,7 @@ fn what_is_kept_while_a_seek_waits_is_where_the_film_was_played() {
                 player.look(&toast, true);
                 player.playback().time_pos.is_some_and(|at| at > 700.0)
             });
+            player.waits_in_vain(|| player.look(&toast, true));
             let player = if closes {
                 player.close();
                 wall.store(usize::MAX, Ordering::SeqCst);

@@ -1,7 +1,7 @@
 import RemoteKit
 import SwiftUI
 
-/// One tab: the shelf and the folder under it, or a choice of folders.
+/// One tab: the shelf and the folder under it, with a choice when there are several.
 struct LibraryTab: View {
     var tab: CatalogTab
     @State private var chosen: String?
@@ -11,15 +11,14 @@ struct LibraryTab: View {
     var body: some View {
         NavigationStack {
             Group {
-                if tab.kind == .more {
-                    FolderView(fixed: tab.folders, shelf: tab.shelf)
-                } else if let folder {
+                if let folder {
                     FolderView(folder: folder, shelf: tab.shelf, choices: tab.folders, chosen: $chosen).id(folder.id)
                 }
             }
             .navigationTitle(tab.title)
+            .toolbar { FeedbackButton() }
             .navigationDestination(for: BrowseItem.self) { item in
-                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
+                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline).toolbar { FeedbackButton() }
             }
         }
     }
@@ -27,9 +26,8 @@ struct LibraryTab: View {
 
 struct FolderView: View {
     @Environment(AppModel.self) private var model
-    private let folder: BrowseItem?
+    private let folder: BrowseItem
     private let shelf: BrowseItem?
-    private let fixed: [BrowseItem]
     private let choices: [BrowseItem]
     @Binding private var chosen: String?
     @State private var list: PagedList?
@@ -38,17 +36,7 @@ struct FolderView: View {
         self.folder = folder
         self.shelf = shelf
         self.choices = choices
-        fixed = []
         _chosen = chosen
-    }
-
-    /// Folders that are already known, without a request.
-    init(fixed: [BrowseItem], shelf: BrowseItem?) {
-        folder = nil
-        self.fixed = fixed
-        self.shelf = shelf
-        choices = []
-        _chosen = .constant(nil)
     }
 
     var body: some View {
@@ -56,10 +44,12 @@ struct FolderView: View {
             VStack(alignment: .leading, spacing: 16) {
                 if let shelf { ShelfView(folder: shelf) }
                 if choices.count > 1 { picker }
-                if folder == nil {
-                    ItemsView(items: fixed, layout: .list)
-                } else if let list {
-                    PagedItems(list: list)
+                if let list {
+                    PagedItems(list: list, empty: empty)
+                } else if let problem = model.obstacle {
+                    ProblemView(problem: problem) { model.link.resume() }.padding(.top, 40)
+                } else {
+                    ProgressView().controlSize(.large).frame(maxWidth: .infinity).padding(.top, 120)
                 }
             }
             .padding(.vertical, 8)
@@ -67,7 +57,7 @@ struct FolderView: View {
         .background(Color(.canvas))
         .refreshable { await list?.reload() }
         .task(id: model.link.connections) {
-            guard let folder, model.link.phase == .connected else { return }
+            guard model.link.phase == .connected else { return }
             let link = model.link
             let list = self.list ?? PagedList { try await link.browse(node: folder.id, cursor: $0) }
             self.list = list
@@ -75,11 +65,16 @@ struct FolderView: View {
         }
     }
 
+    /// A tab of this iPhone is also empty when no library of its kind was chosen.
+    private var empty: String {
+        model.link.isOwn && !choices.isEmpty ? "Nothing here. More libraries can be chosen on Home." : "Nothing here yet"
+    }
+
     private var picker: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(choices) { item in
-                    let isOn = item.id == folder?.id
+                    let isOn = item.id == folder.id
                     Button(item.title) { chosen = item.id }
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Color(isOn ? .onAccent : .text))
@@ -145,8 +140,12 @@ struct PagedItems: View {
             }
         } else if let problem = list.problem {
             ProblemView(problem: problem) { Task { await list.reload() } }.padding(.top, 40)
+        } else if list.isLoaded, list.hasMore {
+            // Many pages without anything to show.
+            Button("Load more") { Task { await list.loadMore() } }.frame(maxWidth: .infinity).padding(.top, 80)
         } else if list.isLoaded {
-            Text(empty).foregroundStyle(Color(.textMuted)).frame(maxWidth: .infinity).padding(.top, 80)
+            Text(empty).foregroundStyle(Color(.textMuted)).multilineTextAlignment(.center).padding(.horizontal, 32)
+                .frame(maxWidth: .infinity).padding(.top, 80)
         } else {
             ProgressView().controlSize(.large).frame(maxWidth: .infinity).padding(.top, 120)
         }
@@ -309,7 +308,7 @@ struct SearchTab: View {
                     if let list, !query.text.isEmpty {
                         PagedItems(list: list, empty: "Nothing found")
                     } else {
-                        Text("Search what \(model.link.player?.name ?? "the player") can play.")
+                        Text("Search what \(model.chosenName) can play.")
                             .foregroundStyle(Color(.textMuted)).frame(maxWidth: .infinity).padding(.top, 80)
                     }
                 }
@@ -318,10 +317,11 @@ struct SearchTab: View {
             .background(Color(.canvas))
             .scrollDismissesKeyboard(.immediately)
             .navigationTitle("Search")
+            .toolbar { FeedbackButton() }
             .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Title")
             .autocorrectionDisabled()
             .navigationDestination(for: BrowseItem.self) { item in
-                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
+                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline).toolbar { FeedbackButton() }
             }
         }
         .onAppear { if source.isEmpty { source = sources.first?.id ?? "" } }

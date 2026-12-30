@@ -42,6 +42,47 @@ final class CatalogTests: XCTestCase {
         XCTAssertFalse(list.hasMore)
     }
 
+    func testPagesWithoutItemsDoNotEndAList() async {
+        var asked: [String?] = []
+        let list = PagedList { cursor in
+            asked.append(cursor)
+            switch cursor {
+            case nil: return self.page([], next: "2")
+            case "2": return self.page([], next: "3")
+            case "3": return self.page(["a"], next: "4")
+            case "4": return self.page(["a"], next: "5")
+            default: return self.page(["b"], next: nil)
+            }
+        }
+        await list.reload()
+        XCTAssertEqual(list.items.map(\.id), ["a"])
+        XCTAssertTrue(list.hasMore)
+        await list.loadMore()
+        XCTAssertEqual(list.items.map(\.id), ["a", "b"])
+        XCTAssertFalse(list.hasMore)
+        XCTAssertEqual(asked, [nil, "2", "3", "4", "5"])
+    }
+
+    /// A player that never comes to an end is not asked for ever, and the viewer can go on.
+    func testAListOfEmptyPagesStopsAfterAWhileAndCanGoOn() async {
+        var pages = 0
+        let list = PagedList { _ in
+            pages += 1
+            return self.page(pages == 30 ? ["a"] : [], next: "\(pages)")
+        }
+        await list.reload()
+        XCTAssertEqual(pages, 21)
+        XCTAssertTrue(list.isLoaded)
+        XCTAssertTrue(list.items.isEmpty)
+        XCTAssertTrue(list.hasMore)
+        await list.loadMore()
+        XCTAssertEqual(list.items.map(\.id), ["a"])
+
+        let same = PagedList { _ in self.page([], next: "1") }
+        await same.reload()
+        XCTAssertFalse(same.hasMore, "the same page again leads nowhere")
+    }
+
     func testAFailedReloadKeepsWhatIsOnScreen() async {
         var fails = false
         let list = PagedList { _ in

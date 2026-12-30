@@ -376,6 +376,37 @@ fn a_lost_web_server_is_no_end_and_concerns_nothing_else() {
     }
 }
 
+/// #1762: a web address that came whole is an end as any other. The look that sees it opens the next one,
+/// and nothing waits to find out whether the server comes back.
+#[test]
+fn a_whole_web_address_opens_the_next_one_in_the_same_look() {
+    const NEXT: &str = "https://example.org/third.mp4";
+    let (session, engine) = fake_session();
+    let _ = session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Open {
+            sources: vec![MediaSource::url(OTHER), MediaSource::url(NEXT)],
+            subtitles: Default::default(),
+        },
+    });
+    loaded(&engine, 100.0);
+    let source = || session.snapshot().source.unwrap().location;
+    assert!(wait_for(|| session.snapshot().duration.is_some()));
+    assert_eq!(source(), OTHER);
+    plays_at(&session, &engine, 99.4);
+    session.drain_events();
+    let before = opens(&engine);
+    assert!(!engine.cut_short.load(Ordering::SeqCst));
+    let since = Instant::now();
+    engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+    session.next_wake();
+    assert_eq!(opens(&engine), before + 1);
+    assert!(since.elapsed() < Duration::from_millis(900));
+    assert_eq!(source(), NEXT);
+    let errors = session.drain_events().into_iter();
+    let mut errors = errors.filter(|event| matches!(event, Event::Error { .. }));
+    assert_eq!(errors.next(), None);
+}
+
 /// The stream of a page and a copy of it have rules of their own for an end that comes too early, and
 /// a live stream has no end.
 #[test]

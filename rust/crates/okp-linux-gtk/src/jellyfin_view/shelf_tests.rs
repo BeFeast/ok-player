@@ -264,7 +264,8 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         let text = if damaged { "<html>no</html>" } else { text };
         (200, String::new(), text.into())
     } else if route.contains("/Videos/") && host.hangs.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_secs(3));
+        // Longer than a server may take for a seek.
+        std::thread::sleep(okp_mpv::SeekUnderWay::ANSWERS_WITHIN + Duration::from_secs(2));
         (503, String::new(), Vec::new())
     } else if route.contains("/Videos/") || route.contains("/Audio/") {
         let other = host.other_media.lock().unwrap();
@@ -489,6 +490,15 @@ impl Player {
         self.settle();
         let notice = self.library.notice.text();
         assert!(self.library.is_signed_in(), "not signed in: {notice}");
+    }
+
+    /// The seek that was just asked for waits for so long that its server must have gone.
+    fn waits_in_vain(&self, look: impl Fn()) {
+        let since = Instant::now();
+        self.until("the server should have answered", || {
+            look();
+            since.elapsed() > okp_mpv::SeekUnderWay::ANSWERS_WITHIN
+        });
     }
 
     /// Run the main loop until `done`.

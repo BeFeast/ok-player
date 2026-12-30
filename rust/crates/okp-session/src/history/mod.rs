@@ -59,6 +59,7 @@ use okp_core::player::{
 use okp_core::playlist::PlaylistItem;
 use okp_core::recents_shelf::{HistoryItem, WelcomeShelf};
 use okp_core::watch_activity::{Edit, HistoryCandidate, PreviewGuard, WatchFeed, WatchRow};
+use okp_mpv::SeekUnderWay;
 
 use crate::coalesce::Coalescer;
 use crate::engine::Engine;
@@ -103,7 +104,7 @@ pub(crate) struct Report<'a> {
     /// The end of file that ended the current media carried an error.
     pub(crate) end_failed: bool,
     /// See [`EngineReport::arriving`].
-    pub(crate) arriving: bool,
+    pub(crate) arriving: Option<SeekUnderWay>,
     /// The engine's title for the current media.
     pub(crate) title: Option<&'a str>,
 }
@@ -118,8 +119,9 @@ pub struct EngineReport {
     pub status: PlaybackStatus,
     pub time_pos: Option<f64>,
     /// `time_pos` is the target of a seek that is under way. A server can keep it waiting for long and
-    /// then be gone, so it is no place of the viewer yet.
-    pub arriving: bool,
+    /// then be gone, so it is no place yet, unless the viewer leaves the media now: see
+    /// [`SeekUnderWay::is_place_on_leaving`].
+    pub arriving: Option<SeekUnderWay>,
     pub duration: Option<f64>,
     /// Why the current media ended, once it has (`status` is `Ended`).
     pub end_reason: Option<EndReason>,
@@ -165,6 +167,8 @@ struct Current {
     file_choices: Option<Preferences>,
     /// The last position and duration seen while it played.
     sample: Option<(f64, f64)>,
+    /// The target of the seek that is under way, with the duration.
+    target: Option<(SeekUnderWay, f64, f64)>,
     preview: PreviewGuard,
     /// The title a progress write carries.
     title: HistoryTitleUpdate,
@@ -565,7 +569,7 @@ impl SessionHistory {
         queue: &mut Coalescer,
     ) -> Option<f64> {
         self.prepared_resume = None;
-        self.save_progress(queue, Instant::now());
+        self.save_on_leaving(queue, Instant::now());
         if start.is_some() {
             return None;
         }
@@ -701,6 +705,7 @@ impl SessionHistory {
             resumed_at,
             file_choices: remembered.clone(),
             sample: None,
+            target: None,
             title: HistoryTitleUpdate::Preserve,
             last_saved: Instant::now(),
             ended: false,
@@ -848,7 +853,7 @@ impl SessionHistory {
         let choice = match command {
             Command::Open { .. } => return,
             Command::Close {} => {
-                self.save_progress(queue, now);
+                self.save_on_leaving(queue, now);
                 self.current = None;
                 self.behind_refusal = None;
                 return;
@@ -1107,15 +1112,17 @@ impl SessionHistory {
         match status {
             PlaybackStatus::Playing | PlaybackStatus::Paused => {
                 if let (Some(position), Some(duration)) = (time_pos, duration)
-                    && !arriving
                     && position.is_finite()
                     && duration.is_finite()
                     && duration > 0.0
                 {
-                    current
-                        .preview
-                        .observe(now, position, status == PlaybackStatus::Playing);
-                    current.sample = Some((position, duration));
+                    current.target = arriving.map(|seek| (seek, position, duration));
+                    if arriving.is_none() {
+                        current
+                            .preview
+                            .observe(now, position, status == PlaybackStatus::Playing);
+                        current.sample = Some((position, duration));
+                    }
                 }
                 if status == PlaybackStatus::Playing
                     && now >= current.last_saved + PROGRESS_SAVE_INTERVAL
@@ -1159,7 +1166,7 @@ impl SessionHistory {
     /// Save the current media's progress and everything else unsaved because
     /// the session is closing, and wait until the file is written.
     pub(crate) fn quit(&mut self, queue: &mut Coalescer) {
-        self.save_progress(queue, Instant::now());
+        self.save_on_leaving(queue, Instant::now());
         if let Some(writer) = &self.writer {
             writer.wait_idle();
         }
@@ -1168,9 +1175,33 @@ impl SessionHistory {
     /// The connection was lost, and the open media was last played at `place`. What was seen of it
     /// later is the target of a seek that never arrived.
     pub(crate) fn cut_short(&mut self, place: f64) {
-        let sample = self.current.as_mut().and_then(|it| it.sample.as_mut());
-        if let Some((position, _)) = sample.filter(|_| place.is_finite()) {
+        let Some(current) = self.current.as_mut() else {
+            return;
+        };
+        current.target = None;
+        if let Some((position, _)) = current.sample.as_mut().filter(|_| place.is_finite()) {
             *position = place;
+        }
+    }
+
+    /// [`Self::save_progress`] when the viewer leaves the current media: closes it, opens another or
+    /// quits. The clock can be ahead of the picture then.
+    fn save_on_leaving(&mut self, queue: &mut Coalescer, now: Instant) {
+        let mut played = None;
+        if let Some(current) = self.current.as_mut()
+            && let Some((seek, position, duration)) = current.target
+            && seek.is_place_on_leaving(now)
+        {
+            played = Some((current.sample, current.preview.clone()));
+            current.preview.observe(now, position, false);
+            current.sample = Some((position, duration));
+        }
+        self.save_progress(queue, now);
+        // A window that was to close can stay, and then the server can turn out to be gone.
+        if let Some(current) = self.current.as_mut()
+            && let Some((sample, preview)) = played
+        {
+            (current.sample, current.preview) = (sample, preview);
         }
     }
 
