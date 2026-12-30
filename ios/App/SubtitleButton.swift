@@ -25,8 +25,12 @@ final class SubtitleButton: UIButton {
         accessibilityIdentifier = "player-subtitles"
         translatesAutoresizingMaskIntoConstraints = false
         player.addSubview(self)
+        // On its side an iPhone has no safe area at the top.
+        let top = topAnchor.constraint(equalTo: player.safeAreaLayoutGuide.topAnchor)
+        top.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            topAnchor.constraint(equalTo: player.safeAreaLayoutGuide.topAnchor),
+            top,
+            topAnchor.constraint(greaterThanOrEqualTo: player.topAnchor, constant: 12),
             centerXAnchor.constraint(equalTo: player.centerXAnchor),
             widthAnchor.constraint(equalToConstant: 48),
             heightAnchor.constraint(equalToConstant: 44),
@@ -39,7 +43,7 @@ final class SubtitleButton: UIButton {
     func show(_ rows: TVCaptionRows) {
         guard rows != self.rows else { return }
         self.rows = rows
-        configuration?.image = UIImage(systemName: rows.chosen == nil ? "captions.bubble" : "captions.bubble.fill")
+        configuration?.image = UIImage(systemName: rows.chosen == nil ? "text.bubble" : "text.bubble.fill")
         accessibilityValue = rows.chosen ?? "Off"
         let off = UIAction(title: "Off", state: rows.chosen == nil ? .on : .off) { [weak self] _ in self?.choose(.off) }
         let tracks = rows.names.map { name in
