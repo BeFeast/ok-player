@@ -555,7 +555,9 @@ fn a_seek_that_arrives_is_a_place_when_the_address_is_closed_at_once() {
         web.session.dispatch(&Command::SetPaused { paused });
         web.seek(500.0);
         web.until("it is there", |web| {
-            !web.session.snapshot().seeking && (web.at() - 500.0).abs() < 1.0
+            // One look: of two, the first can be from before the seek and the second from its middle.
+            let shown = web.session.snapshot();
+            !shown.seeking && shown.time_pos.is_some_and(|at| (at - 500.0).abs() < 1.0)
         });
         web.session.dispatch(&Command::Close {});
         let there = || {
