@@ -23,6 +23,9 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
+mod play_next;
+pub use play_next::forget_play_next;
+
 const STATE: &str = "queue-resume.json";
 const JELLYFIN_STATE: &str = "queue-resume-jellyfin.json";
 const YOUTUBE_STATE: &str = "queue-resume-youtube.json";
@@ -116,6 +119,9 @@ impl JellyfinRef {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JellyfinEntry {
     jellyfin: JellyfinRef,
+    /// A film of Play Next that has not played. Kept beside the document, see [`play_next`].
+    #[serde(skip)]
+    waits: bool,
 }
 
 impl JellyfinEntry {
@@ -132,6 +138,7 @@ impl JellyfinEntry {
         };
         reference.valid().then_some(Self {
             jellyfin: reference,
+            waits: false,
         })
     }
 }
@@ -569,6 +576,7 @@ impl<'de> Deserialize<'de> for Entry {
                         }
                         Entry::Jellyfin(JellyfinEntry {
                             jellyfin: reference,
+                            waits: false,
                         })
                     }
                     "smb" => {
@@ -2779,6 +2787,7 @@ pub(crate) mod tests {
                 Entry::Local(local.clone()),
                 Entry::Jellyfin(JellyfinEntry {
                     jellyfin: reference.clone(),
+                    waits: false,
                 }),
             ],
             index: 0,

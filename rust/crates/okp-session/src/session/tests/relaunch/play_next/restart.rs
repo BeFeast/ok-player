@@ -1,0 +1,140 @@
+//! #1827: the player quits while a film plays, and the films of Play Next behind it have not been seen.
+//! After the start they go on waiting as if nobody had quit.
+use super::*;
+
+const MARKS: &str = "queue-resume-play-next.json";
+
+fn act(session: &Session, action: PlaylistAction) -> DispatchResult {
+    session.dispatch(&Command::Playlist { action })
+}
+
+fn waits(session: &Session) -> bool {
+    playlist(session).waiting_at.is_some()
+}
+
+/// A file plays, "Film" and "Second" come after it, and the player quits.
+fn quits_in_a_file(player: &Player) {
+    let (session, engine) = player.starts(true);
+    player.opens_a_file(&session, &engine);
+    player.adds(&session, SECOND);
+    player.adds(&session, FILM);
+    quits(session);
+}
+
+/// The next start, with the file open again and both films behind it.
+fn comes_back(player: &Player) -> (Session, Arc<FakeState>) {
+    let (session, engine) = player.starts(true);
+    assert!(wait_for(
+        || titles(&session).get(1..) == Some(&["Film".into(), "Second".into()])
+    ));
+    report_loaded(&session, &engine);
+    (session, engine)
+}
+
+#[test]
+fn films_behind_the_one_that_came_back_go_on_waiting() {
+    let player = Player::new();
+    quits_in_a_file(&player);
+    // Closed.
+    let (session, _) = comes_back(&player);
+    session.dispatch(&Command::Close {});
+    assert_eq!(titles(&session), ["Film", "Second"]);
+    assert!(waits(&session));
+
+    // The viewer goes past the first one, and closes the second.
+    let player = Player::new();
+    quits_in_a_file(&player);
+    let (session, engine) = comes_back(&player);
+    let result = act(&session, PlaylistAction::Jump { index: 2 });
+    assert!(matches!(result, DispatchResult::Accepted { .. }));
+    report_loaded(&session, &engine);
+    session.dispatch(&Command::Close {});
+    assert_eq!(titles(&session), ["Film"]);
+    assert!(waits(&session));
+
+    // Another file is opened.
+    let player = Player::new();
+    quits_in_a_file(&player);
+    let (session, engine) = comes_back(&player);
+    player.opens_a_file(&session, &engine);
+    assert_eq!(titles(&session)[1..], ["Film", "Second"]);
+}
+
+/// The film itself is one of the library, and the viewer signs in by hand after the start. The first
+/// time nobody does, and the player quits again.
+#[test]
+fn films_go_on_waiting_when_the_sign_in_comes_later() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.adds(&session, SECOND);
+    player.adds(&session, FILM);
+    session.dispatch(&Command::TogglePause {});
+    report_loaded(&session, &engine);
+    quits(session);
+    let root = player.root.path();
+    let written = fs::read_to_string(root.join(MARKS)).unwrap();
+    for secret in ["okpjellyfin", "Second", "test-token"] {
+        assert!(!written.contains(secret), "{written}");
+    }
+
+    let (session, engine) = player.starts(false);
+    assert!(wait_for(|| lock(&session.shared.state).relaunch.holding()));
+    assert!(!opened(&engine));
+    quits(session);
+
+    let (session, engine) = player.starts(false);
+    assert!(wait_for(|| lock(&session.shared.state).relaunch.holding()));
+    let library = Arc::clone(&player.library);
+    session.set_jellyfin_authorizer(Some(Arc::new(move |refs| {
+        library.lock().unwrap().client.authorize_resume_pins(refs)
+    })));
+    assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+    report_loaded(&session, &engine);
+    session.dispatch(&Command::Close {});
+    // The one that has played is not added again.
+    assert_eq!(titles(&session), ["Second"]);
+    assert!(waits(&session));
+}
+
+/// A film of an ordinary queue is not one of Play Next after a start either.
+#[test]
+fn only_films_of_play_next_wait_after_a_start() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    let (batch, row) = player.library.lock().unwrap().prepares(SECOND);
+    let file = player.root.path().join("current.wav");
+    fs::write(&file, b"media").unwrap();
+    let sources = vec![MediaSource::local(&file), MediaSource::from_item(&row)];
+    let result = act(
+        &session,
+        PlaylistAction::OpenSaved {
+            sources,
+            index: 0,
+            youtube_titles: Vec::new(),
+        },
+    );
+    assert!(matches!(result, DispatchResult::Accepted { .. }));
+    player.library.lock().unwrap().activates(&batch);
+    report_loaded(&session, &engine);
+    player.adds(&session, FILM);
+    quits(session);
+    let (session, _) = comes_back(&player);
+    session.dispatch(&Command::Close {});
+    assert_eq!(titles(&session), ["Film"]);
+}
+
+/// The queue is forgotten with the history, and nothing about its films stays on the disk.
+#[test]
+fn the_marks_of_the_films_go_with_the_queue() {
+    let player = Player::new();
+    quits_in_a_file(&player);
+    let marks = player.root.path().join(MARKS);
+    assert!(marks.exists());
+    let (session, _) = comes_back(&player);
+    session.dispatch(&Command::History {
+        action: HistoryAction::Clear {},
+    });
+    assert!(!marks.exists());
+    quits(session);
+    assert!(!marks.exists());
+}

@@ -245,6 +245,7 @@ impl Relaunch {
             }
             if slots.len() == SLOTS.len() {
                 let _ = okp_core::jellyfin::forget_viewers(profile);
+                let _ = queue_resume::forget_play_next(profile);
             }
         }
     }
@@ -361,6 +362,8 @@ impl State {
                             row.clone_from(front);
                         }
                         self.relaunch.public_queue = Some(queue);
+                    } else if self.relaunch.page.is_none() {
+                        self.films_wait_aside();
                     }
                     self.relaunch.cancel_but_page();
                     self.relaunch.rows = None;
@@ -544,6 +547,7 @@ impl State {
             .spawn(move || {
                 okp_core::jellyfin::learn_viewers(&folder);
                 if let Ok(answer) = read() {
+                    let answer = answer.map(|queue| queue.learn_play_next(&folder));
                     let _ = send.send(answer.map_or(Read::Stale, Read::Queue));
                 }
                 drop(send);
@@ -786,6 +790,23 @@ impl State {
         }
         self.playlist.show_waiting();
         self.waits_in_front();
+    }
+
+    /// A private session begins, and something is open. What plays may stay or close: the films of Play
+    /// Next behind it wait for the end of that session, and then for Play.
+    fn films_wait_aside(&mut self) {
+        // The saved queue that waits for its account has them, and it stays on the disk.
+        if self.playlist.is_guest() || self.relaunch.waiting.is_some() {
+            return;
+        }
+        let open = self.machine.machine().snapshot().source.clone();
+        let Some((front, films)) = self.playlist.set_films_aside(open.as_ref()) else {
+            return;
+        };
+        let place = self.place_of(&front);
+        let first = films.list().current().cloned();
+        self.relaunch.page = first.map(|row| (row, place));
+        self.relaunch.public_queue = Some(films);
     }
 
     /// The file that played, or that waited in front, is in the Trash. `next`: the film of Play Next whose
@@ -1154,7 +1175,9 @@ impl State {
         }
         Some((
             self.relaunch.profile.clone()?,
-            ResumeQueue::capture_for_play(&self.named(list, added), *position)?,
+            self.capture_as(list, added, |named| {
+                ResumeQueue::capture_for_play(named, *position)
+            })?,
         ))
     }
 
@@ -1332,12 +1355,12 @@ impl State {
 
     /// `list` for the next launch: a film whose address says nothing any more waits for its account
     /// there, as every title of the library does. A film of Play Next that nobody can name goes alone,
-    /// and not the whole queue with it.
+    /// and not the whole queue with it. Also the places in it of those that have not played.
     fn named(
         &self,
         list: &okp_core::playlist::Playlist,
         added: &AddedRows,
-    ) -> okp_core::playlist::Playlist {
+    ) -> (okp_core::playlist::Playlist, Vec<usize>) {
         let mut named = list.clone();
         let mut nameless = Vec::new();
         for row in list.items() {
@@ -1361,7 +1384,12 @@ impl State {
         if !nameless.is_empty() {
             named.remove_unavailable_matching(|row| nameless.contains(&row));
         }
-        named
+        // The rows of `named` are these, in the same order.
+        let rows = list.items().iter().filter(|row| !nameless.contains(row));
+        let waits = |row: &PlaylistItem| Some(added.get(row.url()?)?.waits());
+        let waiting = rows.enumerate().filter(|(_, row)| waits(row) == Some(true));
+        let waiting = waiting.map(|(index, _)| index).collect();
+        (named, waiting)
     }
 
     fn capture_named(
@@ -1369,13 +1397,25 @@ impl State {
         list: &okp_core::playlist::Playlist,
         position: f64,
     ) -> Option<ResumeQueue> {
-        let named = self.named(list, self.playlist.added());
-        if named.current() == list.current() {
-            ResumeQueue::capture(&named, position)
-        } else {
-            // What plays is a film that now waits like a title that did not open.
-            ResumeQueue::capture_waiting(&named, position)
-        }
+        self.capture_as(list, self.playlist.added(), |named| {
+            if named.current() == list.current() {
+                ResumeQueue::capture(named, position)
+            } else {
+                // What plays is a film that now waits like a title that did not open.
+                ResumeQueue::capture_waiting(named, position)
+            }
+        })
+    }
+
+    /// The queue that `capture` makes of [`Self::named`], which knows its films of Play Next.
+    fn capture_as(
+        &self,
+        list: &okp_core::playlist::Playlist,
+        added: &AddedRows,
+        capture: impl FnOnce(&okp_core::playlist::Playlist) -> Option<ResumeQueue>,
+    ) -> Option<ResumeQueue> {
+        let (named, waiting) = self.named(list, added);
+        Some(capture(&named)?.with_play_next(&waiting))
     }
 
     fn capture_queue(&self) -> Option<(PathBuf, ResumeQueue)> {
@@ -1512,11 +1552,11 @@ impl State {
         };
         // Not a guess of 0: Play would write that over the place in History.
         let place = place.or_else(|| self.history.saved_position(list.current()?));
-        let queue = ResumeQueue::capture_waiting(
-            &self.named(list, self.playlist.added()),
-            place.unwrap_or(0.0),
-        )
-        .filter(ResumeQueue::current_is_youtube)?;
+        let queue = self
+            .capture_as(list, self.playlist.added(), |named| {
+                ResumeQueue::capture_waiting(named, place.unwrap_or(0.0))
+            })
+            .filter(ResumeQueue::current_is_youtube)?;
         Some((self.relaunch.profile.clone()?, queue))
     }
 }
@@ -1635,7 +1675,7 @@ impl Session {
         // waiting for the worker. A cancelled or late save cannot be published.
         let written = if waits { Slot::YouTube } else { slot(&queue) };
         let folder = profile.clone();
-        let films = queue.jellyfin_refs();
+        let kept = queue.clone();
         let (send, receive) = mpsc::channel();
         let _ = thread::Builder::new()
             .name("queue-quit".into())
@@ -1649,6 +1689,8 @@ impl Session {
                     return rejected(RejectReason::Unavailable);
                 }
                 let _ = queue_resume::clear_others(&folder, written);
+                let _ = kept.save_play_next(&folder);
+                let films = kept.jellyfin_refs();
                 let profiles = films.iter().map(|film| &*film.profile);
                 let _ = okp_core::jellyfin::save_viewers(&folder, profiles);
             }

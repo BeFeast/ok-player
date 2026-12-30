@@ -337,6 +337,10 @@ pub(crate) struct Added {
 }
 
 impl Added {
+    pub(crate) fn waits(&self) -> bool {
+        self.waits
+    }
+
     fn at(url: &str) -> Option<Self> {
         let saved =
             okp_core::jellyfin::resume_pin(url).map(|(profile, item, edition)| JellyfinRef {
@@ -661,6 +665,44 @@ impl SessionPlaylist {
             folder_owed: self.folder_owed.clone(),
             added: self.added.clone(),
         }
+    }
+
+    /// A private session begins while `open` plays. The films of Play Next behind it leave Up Next, as a
+    /// queue of their own that waits for the end of that session, with the address that the first one had
+    /// until now. None when there are no such films.
+    pub(crate) fn set_films_aside(
+        &mut self,
+        open: Option<&PlaylistItem>,
+    ) -> Option<(PlaylistItem, KeptQueue)> {
+        let films = self.play_next_films();
+        let first = films.first()?.clone();
+        let mut list = Playlist::default();
+        list.reset(films, &first);
+        if self.list.shuffle() {
+            list.restore_shuffle((0..list.len()).collect());
+        }
+        let here = |url: &String| {
+            list.items()
+                .iter()
+                .any(|row| row.url() == Some(url.as_str()))
+        };
+        let marks = self.added.iter().filter(|(url, _)| here(url));
+        let added = marks
+            .map(|(url, mark)| (url.clone(), mark.clone()))
+            .collect();
+        let mut kept = KeptQueue {
+            list,
+            original_url: None,
+            url_titles: HashMap::new(),
+            folder_owed: None,
+            added,
+        };
+        let rows = kept.list.items().to_vec();
+        kept.wait_for_account(); // while their addresses still say which films they are
+        let goes = |row: &PlaylistItem| rows.contains(row) && Some(row) != open;
+        self.list.remove_unavailable_matching(goes);
+        self.touch();
+        Some((first, kept))
     }
 
     /// Show `queue` again. The play modes stay as the viewer has them now. `private`: only to look at,
@@ -1797,7 +1839,16 @@ impl SessionPlaylist {
     ) {
         self.closed();
         self.forget_added();
-        queue.restore_rows(&mut self.list, jellyfin_streams);
+        let films = queue.play_next_rows().into_iter().filter_map(|row| {
+            let film = queue.entries.get(row)?.jellyfin_ref()?;
+            Some((row, film.clone()))
+        });
+        let films: Vec<_> = films.collect();
+        if queue.restore_rows(&mut self.list, jellyfin_streams) {
+            for (row, film) in films {
+                self.waited(row, film);
+            }
+        }
         // The handoff only carries public IDs. Build the profile's title
         // index once, and only for a queue containing videos.
         let mut titles = std::cell::LazyCell::new(|| history.visible_youtube_titles());
@@ -1941,6 +1992,25 @@ impl SessionPlaylist {
             .collect();
         if !goes.is_empty() {
             remove_rows(&mut self.list, |row| goes.contains(row));
+        }
+    }
+
+    /// The row at `index` is a film of Play Next that had not played when the last start ended.
+    fn waited(&mut self, index: usize, film: JellyfinRef) {
+        let Some(row) = self.list.items().get(index).cloned() else {
+            return;
+        };
+        let Some(url) = row.url() else { return };
+        okp_core::jellyfin::add_row(url);
+        let mark = Added {
+            film: film.item.simple().to_string(),
+            saved: Some(film),
+            tracks: None,
+            waits: true,
+        };
+        self.added.insert(url.to_owned(), mark);
+        if !row_lives(&row) {
+            wait_for_account(&mut self.list, &mut self.added, &row);
         }
     }
 

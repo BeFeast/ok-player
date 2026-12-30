@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 mod chains;
 mod kept;
+mod private;
+mod restart;
 
 struct Player {
     root: tempfile::TempDir,
