@@ -55,6 +55,36 @@ fn add_during_open(film: bool) {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn moved_additions_follow_the_new_film_in_their_visible_order() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.open(FILM);
+        player.library.play_home_movie(OTHER.to_owned(), 0.0);
+        let [a, b] =
+            ["a", "b"].map(|name| PlaylistItem::Url(format!("https://example.org/{name}.mp4")));
+        assert!(matches!(
+            queue_playlist_items(
+                &player.state,
+                vec![a.clone(), b.clone()],
+                QueueInsertMode::Append
+            ),
+            QueueOutcome::Queued(2)
+        ));
+        assert!(crate::playlist_ops::move_playlist_item(&player.state, 2, 1));
+        let front = player.up_next();
+        assert_eq!(front[1..], [b, a]);
+        player.settle();
+        let opened = player.up_next();
+        assert_ne!(front[0], opened[0]);
+        assert_eq!(opened[1..], front[1..]);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn files_and_links_follow_the_new_album() {
     on_gtk_thread(|| add_during_open(false));
 }
