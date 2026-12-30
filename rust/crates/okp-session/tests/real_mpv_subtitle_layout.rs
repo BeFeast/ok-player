@@ -88,9 +88,13 @@ fn steady_picture(mpv: &Mpv) -> Result<Vec<u8>, String> {
 fn a_choice_in_a_pause_leaves_the_subtitles_on_the_screen() {
     let _engine = engine_lock();
     let root = unique_temp_dir("okp-session-subtitle-layout");
-    let media = root.path().join("Film.ppm");
-    let mut film = b"P6\n640 360\n255\n".to_vec();
-    film.resize(film.len() + 640 * 360 * 3, 0x20);
+    // A video and not a still picture, whose subtitles libmpv before 0.38 loses after any choice.
+    let media = root.path().join("Film.y4m");
+    let mut film = b"YUV4MPEG2 W640 H360 F5:1 Ip A1:1 C420jpeg\n".to_vec();
+    let mut frame = b"FRAME\n".to_vec();
+    frame.resize(frame.len() + 640 * 360, 0x20);
+    frame.resize(frame.len() + 640 * 360 / 2, 0x80);
+    film.extend(frame.repeat(50));
     fs::write(&media, film).unwrap();
     // Both are typed for players that lay every line out from the left.
     let files = [".שלום, עולם", ".לילה טוב"].map(|line| {
@@ -105,7 +109,6 @@ fn a_choice_in_a_pause_leaves_the_subtitles_on_the_screen() {
             ("vo", "null"),
             ("ao", "null"),
             ("pause", "yes"),
-            ("image-display-duration", "inf"),
             ("sub-auto", "no"),
             ("sid", "1"),
             ("sub-files", &files.join(":")),
