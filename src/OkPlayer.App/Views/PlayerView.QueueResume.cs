@@ -226,7 +226,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     private void ObserveReturnedTitle()
     {
         if (_resume is { Exact: null, Remembered: null })
-            _queueReturn.Plays(Vm.Position, Vm.Duration, keepsPlace: _youTubeVideo is not { CanResume: false });
+            _queueReturn.Plays(Vm.PlayedPosition, Vm.Duration, keepsPlace: _youTubeVideo is not { CanResume: false });
     }
 
     Playlist? IQueueReturnPlayer.Queue => _playlist;
@@ -254,7 +254,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
 
     string? IQueueReturnPlayer.Shown => _currentPath;
     bool IQueueReturnPlayer.Active => MediaActive;
-    double? IQueueReturnPlayer.Place => _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration);
+    double? IQueueReturnPlayer.Place => _resume.Left(Vm.HasMedia, Vm.LeavingPosition, Vm.Duration);
     int IQueueReturnPlayer.Choice => _opens.Choice;
     FilmLeft? IQueueReturnPlayer.Left => new(LookNow(), _filmTracks.ByHand);
 
@@ -310,7 +310,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
 
     void IQueueReturnPlayer.GoOn()
     {
-        if (!Vm.HasMedia || Vm.Position >= Vm.Duration - 1.0) // else the viewer went back in it meanwhile
+        if (!Vm.HasMedia || Vm.LeavingPosition >= Vm.Duration - 1.0) // else the viewer went back in it meanwhile
             MoveOn();
     }
 
@@ -347,12 +347,12 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             if (_history.KeptPlace is { } kept)
                 position = kept; // what comes back starts from the place in the queue, not the one in History
             else if (_currentPath is { } page && IsYouTube(page))
-                position = _resume.ForNextStart(_youTubeVideo, Vm.HasMedia, Vm.Position, Vm.Duration, _reachedEnd,
+                position = _resume.ForNextStart(_youTubeVideo, Vm.HasMedia, Vm.LeavingPosition, Vm.Duration, _reachedEnd,
                     _history.Get(page)?.Position, _openedBeforeHistory);
             else if (_resume.Exact is > 0)
                 position = _resume.Exact;
             else if (Vm.HasMedia)
-                position = Vm.Duration > 0 ? Math.Min(Vm.Position, Vm.Duration) : Vm.Position;
+                position = Vm.Duration > 0 ? Math.Min(Vm.LeavingPosition, Vm.Duration) : Vm.LeavingPosition;
             FrontQueue? waiting = _queueReturn.Close(_lanes.Parked, _lanes.Active, _autoAdvance,
                 _lanes.Parked is { Position: null } parked ? _history.Get(parked.Source)?.Position : null,
                 startsAt: position, kept: _history.KeptPlace);

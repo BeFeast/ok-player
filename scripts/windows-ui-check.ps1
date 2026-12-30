@@ -15,7 +15,7 @@
 param(
   [Parameter(Mandatory)] [string]$App,
   [Parameter(Mandatory)] [string]$Out,
-  # Only the scenarios with these names (wildcards allowed).
+  # Only these scenarios or groups (wildcards allowed).
   [string[]]$Only = @('*'),
   [switch]$ThrowAwayProfile,
   # Where Windows leaves a dump when the player crashes. scripts/windows-ui-check-crash.ps1 reads it.
@@ -334,8 +334,9 @@ function Stop-Player {
   Start-Sleep -Milliseconds 500
 }
 
-function Scenario([string]$Name, [scriptblock]$Do) {
-  if (-not ($Only | Where-Object { $Name -like $_ })) { return }
+# A focused regression can also run with the wider scenario selected by the Windows job.
+function Scenario([string]$Name, [scriptblock]$Do, [string]$Group = '') {
+  if (-not ($Only | Where-Object { $Name -like $_ -or ($Group -and $Group -like $_) })) { return }
   $script:Scenario = $Name
   Write-Line "---- $Name"
   try { & $Do } catch {
@@ -754,6 +755,8 @@ public sealed class FakeServer : IDisposable
     public volatile bool Silent;
     /// <summary>A request is read, and its answer waits until this is false.</summary>
     public volatile bool Hold;
+    public volatile int HoldAfterBytes;
+    public volatile bool WaitingForBytes;
     /// <summary>The same for the requests that fit this pattern alone.</summary>
     public volatile string HoldFor;
     public int Port { get { return ((IPEndPoint)_listener.LocalEndpoint).Port; } }
@@ -814,13 +817,22 @@ public sealed class FakeServer : IDisposable
                 string range = part.Success && Regex.IsMatch(rule.Type, "^(video|audio)/") ? "Accept-Ranges: bytes\r\nContent-Range: bytes " + from + "-" + (past - 1) + "/" + rule.Body.Length + "\r\n" : "";
                 var answer = Encoding.ASCII.GetBytes("HTTP/1.1 " + (range == "" ? rule.Status : 206) + " X\r\nContent-Type: " + rule.Type + "\r\n" + range + "Content-Length: " + (past - from) + "\r\nConnection: close\r\n\r\n");
                 stream.Write(answer, 0, answer.Length);
+                int limit = HoldAfterBytes;
+                if (limit > 0 && past > limit)
+                {
+                    int sentTo = Math.Max(from, limit);
+                    stream.Write(rule.Body, from, sentTo - from);
+                    from = sentTo;
+                    WaitingForBytes = true;
+                    while (HoldAfterBytes > 0) Thread.Sleep(100);
+                }
                 stream.Write(rule.Body, from, past - from);
             }
         }
         catch (IOException) { } catch (SocketException) { }
     }
 
-    public void Dispose() { Silent = Hold = false; HoldFor = null; _listener.Stop(); }
+    public void Dispose() { Silent = Hold = false; HoldAfterBytes = 0; HoldFor = null; _listener.Stop(); }
 }
 '@
 
@@ -7548,6 +7560,38 @@ Scenario 'media-panel-youtube' {
       Assert-Named 'The page of uicheck0003' 'opened again'
     }
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null; if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
+# A fast-start file has the index up front. The server never sends the part we jump to (#1826).
+Scenario 'unanswered-seek' -Group 'clear-while-loading' {
+  $server = [FakeServer]::new()
+  try {
+    Step 'after three seconds the queue and History keep the last picture played' {
+      New-Profile
+      $film = Join-Path $Media 'seek.mp4'
+      & (Join-Path (Split-Path $App) 'ffmpeg.exe') -hide_banner -loglevel error -y -i (Get-FilmPath $Films[0]) -map 0:v -map 0:a:0 -c copy -movflags +faststart $film
+      if ($LASTEXITCODE) { throw 'Could not prepare the seek fixture.' }
+      $bytes = [IO.File]::ReadAllBytes($film)
+      $server.Bytes('^GET /seek.mp4', 'video/mp4', $bytes)
+      $server.HoldAfterBytes = [int]($bytes.Length / 4)
+      $address = "http://127.0.0.1:$($server.Port)/seek.mp4"
+      $list = Join-Path $Media 'seek.m3u'
+      '#EXTM3U', $address, (Get-FilmPath $Films[1]) | Set-Content $list
+      Start-Player @($list)
+      Wait-For 'playback before the seek' { (Get-PlayingTime) -gt 3 } 20 | Out-Null
+      Send-Key 'J'
+      Find 'Go to time' 'Text' $MainWindow | Out-Null
+      Send-Text '480'
+      Press (Find 'Go' 'Button' $MainWindow)
+      Wait-For 'the pending seek' { $server.WaitingForBytes -and (Get-PlayingTime) -ge 470 } 10 | Out-Null
+      Start-Sleep -Seconds 4
+      Stop-Player
+      $queue = Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1 | Get-Content -Raw | ConvertFrom-Json
+      foreach ($place in @($queue.position, (Get-Place $address))) {
+        Assert ($place -gt 0 -and $place -lt 150) "Saved $place seconds after an unanswered seek."
+      }
+    }
+  } finally { $server.Dispose() }
 }
 
 # The film comes from a server on this computer that answers when it is told to, so it loads for as long as it takes to

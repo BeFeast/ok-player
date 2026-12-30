@@ -36,13 +36,13 @@ public sealed partial class PlayerView
             };
         if (!MediaActive || _currentPath is not { } path)
             return null;
-        bool ended = _reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
+        bool ended = _reachedEnd && Vm.HasMedia && Vm.LeavingPosition >= Vm.Duration - 1.0;
         if (ended && !evenAtTheEnd && _playlist?.PeekNext is null)
             return null;
         string? title = Vm.HasMedia ? Vm.MediaTitle : null;
         return new ParkedLane(_lanes.Active, path, _playlist)
         {
-            Position = _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration, _youTubeVideo),
+            Position = _resume.Left(Vm.HasMedia, Vm.LeavingPosition, Vm.Duration, _youTubeVideo),
             Paused = Vm.IsPaused,
             AwaitingPlay = _awaitingPlay,
             Ended = ended,

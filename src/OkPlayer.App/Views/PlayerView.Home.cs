@@ -95,7 +95,7 @@ public sealed partial class PlayerView
     {
         if (!OnVideo)
             return;
-        SaveProgress(); // Home leads with the latest item, which is this one
+        SaveProgress(leaving: false); // Home leads with the latest item, which is this one
         if (_panelOpen)
             TogglePanel(); // the panel belongs to the video
         CloseInFocus(); // so does this one, and it is drawn above Home and History

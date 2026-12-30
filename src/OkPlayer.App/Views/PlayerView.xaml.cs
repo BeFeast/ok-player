@@ -187,7 +187,7 @@ public sealed partial class PlayerView : UserControl
         _saveTimer = DispatcherQueue.CreateTimer();
         _saveTimer.Interval = TimeSpan.FromSeconds(10); // periodically persist the resume position
         _saveTimer.IsRepeating = true;
-        _saveTimer.Tick += (_, _) => SaveProgress();
+        _saveTimer.Tick += (_, _) => SaveProgress(leaving: false);
         _saveTimer.Start();
 
         Video.EngineReady += OnEngineReady;
@@ -714,7 +714,7 @@ public sealed partial class PlayerView : UserControl
             FollowLyrics();
             if (Vm.HasMedia) // else it is the playhead of the previous file
             {
-                _jellyfin?.Observe(Vm.Position, Vm.Duration, !Vm.IsPaused);
+                _jellyfin?.Observe(Vm.PlayedPosition, Vm.Duration, !Vm.IsPaused);
                 ObserveReturnedTitle();
                 if (_currentPath is { } path)
                     _posters.Observe(path, Vm.Position, Vm.Duration);
@@ -1437,7 +1437,9 @@ public sealed partial class PlayerView : UserControl
     }
 
     /// <summary>Persist the current file's resume position. Safe to call any time (no-op without media).</summary>
-    public void SaveProgress()
+    public void SaveProgress() => SaveProgress(leaving: true);
+
+    private void SaveProgress(bool leaving)
     {
         if (_awaitingPlay && Vm.IsPaused)
             return; // brought back from the last start and not played since: History stays as it was
@@ -1449,8 +1451,9 @@ public sealed partial class PlayerView : UserControl
             // Independently, parking the stored position at 0 once the playhead is in the final stretch keeps
             // resume/continue-watching clean. "Final stretch" = the last 30s, but never more than the final 5%.
             double completeAt = Math.Max(Vm.Duration * 0.95, Vm.Duration - 30);
-            bool atEnd = _reachedEnd || Vm.Position >= completeAt;
-            double position = atEnd ? 0 : Vm.Position;
+            double place = leaving ? Vm.LeavingPosition : Vm.PlayedPosition;
+            bool atEnd = _reachedEnd || place >= completeAt;
+            double position = atEnd ? 0 : place;
             // Also remember the user's current subtitle/audio track choice so reopening the file restores it.
             _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title, atEnd);
         }
