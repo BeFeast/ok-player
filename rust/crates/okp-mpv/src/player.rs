@@ -1766,6 +1766,11 @@ impl Mpv {
         ) {
             self.usual_end = Some([open, pause]);
         }
+        // The viewer's mpv.conf can set these in a file that it includes. Names do not show that.
+        let effective = |name: &str| reader.get_string(&format!("options/{name}")).ok().flatten();
+        let own = cfg!(target_os = "macos").then_some(FOLLOW_TEXT_DIRECTION);
+        self.viewer_chose_direction |= effective(TEXT_DIRECTION_OPTIONS[0]).as_deref() != own
+            || effective(FROM_THE_LEFT_OPTION).is_some_and(|value| value != "no");
         if !self.viewer_chose_scaling {
             for (name, _) in okp_core::render_load::LIGHT_SCALING {
                 if let Some(value) = reader.get_string(&format!("options/{name}"))? {
@@ -5844,6 +5849,22 @@ mod tests {
         if by_itself {
             let mpv = Mpv::new_with_options("no", &own).unwrap();
             assert!(!mpv.offers_subtitle_text_direction(), "the viewer decides");
+        }
+        // The same in a file that mpv.conf includes, where only the engine sees the names.
+        let root = unique_temp_dir("okp-mpv-included-direction");
+        let included = root.path().join("included.conf");
+        for (line, offered) in [
+            ("sub-ass-force-style=FontName=Arial", false),
+            ("sub-vsfilter-bidi-compat=yes", false),
+            ("sub-pos=90", true),
+        ] {
+            if line.contains("bidi") && !by_itself {
+                continue;
+            }
+            fs::write(&included, format!("{line}\n")).unwrap();
+            let include = ("include".to_owned(), included.to_str().unwrap().to_owned());
+            let mpv = Mpv::new_with_options("no", &[include]).unwrap();
+            assert_eq!(mpv.offers_subtitle_text_direction(), offered, "{line}");
         }
     }
 
