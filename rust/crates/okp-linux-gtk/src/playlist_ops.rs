@@ -3584,7 +3584,7 @@ pub(crate) fn fallback_library_copy_to_url(
     if load_saved_copy(state, &split, true) {
         return true;
     }
-    if !crate::queue_resume::goes_on_without_copy(state, &split.url) {
+    if !crate::queue_resume::goes_on_without_copy(state, &split.url, split.start) {
         let private = names_nothing(&state.borrow());
         open_url_with_intent(
             state,
@@ -3627,7 +3627,7 @@ pub(crate) fn fallback_cached_replay_to_url(
         state.replay_cache.reject(&url);
     }
     // A video of the last start keeps its queue and its place.
-    if !crate::queue_resume::goes_on_without_copy(state, &url) {
+    if !crate::queue_resume::goes_on_without_copy(state, &url, None) {
         let looked_up_in_private = names_nothing(&state.borrow());
         open_url_with_intent(
             state,

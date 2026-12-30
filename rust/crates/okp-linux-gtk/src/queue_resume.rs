@@ -1099,16 +1099,25 @@ pub(crate) fn title_on_its_way(state: &PlayerState) -> bool {
 /// Retry for a restored title that did not load. An ordinary open would replace the queue and
 /// start it from the beginning.
 pub(crate) fn retry(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
-    open_again(state, url, true)
+    open_again(state, url, true, None)
 }
 
 /// The saved copy of `url` failed. A restored video goes on from the network with its queue.
 /// The viewer chose nothing, so a video removed from History stays removed.
-pub(crate) fn goes_on_without_copy(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
-    open_again(state, url, false)
+pub(crate) fn goes_on_without_copy(
+    state: &Rc<RefCell<PlayerState>>,
+    url: &str,
+    last_played: Option<f64>,
+) -> bool {
+    open_again(state, url, false, last_played)
 }
 
-fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool {
+fn open_again(
+    state: &Rc<RefCell<PlayerState>>,
+    url: &str,
+    chosen: bool,
+    last_played: Option<f64>,
+) -> bool {
     // It played before it broke off, and the viewer asks for it again.
     let plays = chosen && {
         let state = state.borrow();
@@ -1142,7 +1151,7 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
     }
     // It has played and broke off. Its place reaches the engine only once the stream is found.
     if is_page(url) {
-        open_page(state, row.clone(), place, chosen);
+        open_page(state, row.clone(), last_played.unwrap_or(place), chosen);
         state.borrow_mut().queue_resume.keep_mark(&row, private);
         return true;
     }
