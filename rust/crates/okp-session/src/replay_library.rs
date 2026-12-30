@@ -986,6 +986,9 @@ mod tests {
             progress_revision: Some(8),
             position_ms: 30_000,
         });
+        let start = library.select_start(url, Some(12.0), None, true);
+        assert_eq!(start.seconds(), Some(30.0));
+        library.note_opened(1, url, start, true);
         let (_send, receive) = sync_channel(1);
         library.worker = Some(receive);
         library.poll(

@@ -416,6 +416,7 @@ struct YoutubeHandoff {
 struct ActiveCachedReplay {
     format_selector: Option<String>,
     version: QuarantineVersion,
+    public_download: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -5770,15 +5771,13 @@ impl State {
                         };
                         match loaded {
                             Ok(entry) => {
-                                if !verified.acquired.public_download {
-                                    self.cookies_isolated_generation = Some(self.source_generation);
-                                }
                                 self.load = entry;
                                 self.replay_engine_path = Some(verified.acquired.path);
                                 self.replay_cache_pin = Some(verified.acquired.pin);
                                 self.replay_active_candidate = Some(ActiveCachedReplay {
                                     format_selector: effective_selector.clone(),
                                     version: candidate_version,
+                                    public_download: verified.acquired.public_download,
                                 });
                                 self.replay_cache
                                     .note_acquired(&verify.url, effective_selector);
@@ -5984,7 +5983,12 @@ impl State {
                     && !demand.waiting_for_playback
                     && !demand.resolving
                     && !demand.guest_start_held,
-                excluded: isolated || self.resolved_is_live,
+                excluded: isolated
+                    || self.resolved_is_live
+                    || self
+                        .replay_active_candidate
+                        .as_ref()
+                        .is_some_and(|cached| !cached.public_download),
             });
         if let Some(notice) = self.replay_cache.replay_library.take_notice() {
             self.queue.push(Event::Notice {
@@ -6997,6 +7001,7 @@ impl State {
             self.replay_active_candidate = Some(ActiveCachedReplay {
                 format_selector: effective_selector,
                 version: candidate_version,
+                public_download: verified.acquired.public_download,
             });
             self.pending_ab_loop_restore = preserved
                 .ab_loop
@@ -7540,6 +7545,7 @@ impl State {
         self.replay_active_candidate = Some(ActiveCachedReplay {
             format_selector: effective_selector,
             version: commit.candidate_version,
+            public_download: verified.acquired.public_download,
         });
         self.ab_loop = commit.preserved.ab_loop;
         self.pending_ab_loop_restore = commit.preserved.ab_loop.is_active().then(|| {
