@@ -183,6 +183,8 @@ final class VideoRunner {
     func fellAsleep() {
         guard failure == nil else { return }
         releasePlayer()
+        // Now, while nobody looks. Made after the sleep, it would hold the picture back a little.
+        renewScreen()
         loading = true
     }
 
