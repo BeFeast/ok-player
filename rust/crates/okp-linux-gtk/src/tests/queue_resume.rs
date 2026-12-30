@@ -1304,57 +1304,71 @@ impl Run {
 }
 
 #[test]
-fn desktop_replay_keeps_main_open_positions_without_service() {
-    for resume in [true, false] {
-        for entry in ["click", "history", "up next", "timed link"] {
-            let folder = Folder::new();
-            let run = folder.start();
-            run.answer_with(&folder, NEVER);
-            {
-                let mut state = run.state.borrow_mut();
-                state.settings.set_resume_enabled(resume);
-                state.history.record_source_with_title(
-                    &PlaylistItem::Url(PAGE.to_owned()),
-                    330.0,
-                    7200.0,
-                    false,
-                    false,
-                    okp_core::nfo_metadata::HistoryTitleUpdate::Set("Two hours".into()),
+fn desktop_replay_keeps_main_open_positions_with_and_without_service() {
+    for service in [false, true] {
+        for resume in [true, false] {
+            for entry in ["click", "history", "up next", "timed link"] {
+                let folder = Folder::new();
+                let run = folder.start();
+                run.answer_with(&folder, NEVER);
+                if service {
+                    load_replay_service_record(&run);
+                }
+                {
+                    let mut state = run.state.borrow_mut();
+                    state.settings.set_resume_enabled(resume);
+                    state.history.record_source_with_title(
+                        &PlaylistItem::Url(PAGE.to_owned()),
+                        330.0,
+                        7200.0,
+                        false,
+                        false,
+                        okp_core::nfo_metadata::HistoryTitleUpdate::Set("Two hours".into()),
+                    );
+                }
+                match entry {
+                    "click" => load_media_url(&run.state, PAGE.to_owned()),
+                    "history" => assert!(load_history_url(&run.state, PAGE.to_owned())),
+                    "up next" => run.choose_the_video_in_a_queue(&folder),
+                    "timed link" => load_link_url(&run.state, format!("{PAGE}&t=330")),
+                    _ => unreachable!(),
+                }
+                // b688b7636 opens this History position at the beginning. A link time is exact.
+                let expected = if entry == "timed link" { 330.0 } else { 0.0 };
+                assert_eq!(
+                    run.place(),
+                    Some(expected),
+                    "{entry}, Resume {resume}, Replay service {service}"
                 );
             }
-            match entry {
-                "click" => load_media_url(&run.state, PAGE.to_owned()),
-                "history" => assert!(load_history_url(&run.state, PAGE.to_owned())),
-                "up next" => run.choose_the_video_in_a_queue(&folder),
-                "timed link" => load_link_url(&run.state, format!("{PAGE}&t=330")),
-                _ => unreachable!(),
-            }
-            // b688b7636 opens this History position at the beginning. A link time is exact.
-            let expected = if entry == "timed link" { 330.0 } else { 0.0 };
-            assert_eq!(run.place(), Some(expected), "{entry}, Resume {resume}");
         }
     }
 }
 
 #[test]
-fn desktop_replay_keeps_waiting_retry_and_parked_places_without_service() {
-    let folder = Folder::new();
-    folder.closed_in_a_video(330.0);
-    let run = folder.start();
-    run.until_the_video_waits();
-    run.answer_with(&folder, "exit 1");
-    toggle_play_pause(&run.state);
-    run.until_refused();
-    assert_eq!(run.place(), Some(330.0), "Play after relaunch");
+fn desktop_replay_keeps_waiting_retry_and_parked_places_with_and_without_service() {
+    for service in [false, true] {
+        let folder = Folder::new();
+        folder.closed_in_a_video(330.0);
+        let run = folder.start();
+        run.until_the_video_waits();
+        if service {
+            load_replay_service_record(&run);
+        }
+        run.answer_with(&folder, "exit 1");
+        toggle_play_pause(&run.state);
+        run.until_refused();
+        assert_eq!(run.place(), Some(330.0), "Play after relaunch");
 
-    run.state.borrow_mut().settings.set_resume_enabled(false);
-    assert!(crate::queue_resume::retry(&run.state, PAGE));
-    run.until_refused();
-    assert_eq!(run.place(), Some(330.0), "Retry with Resume off");
+        run.state.borrow_mut().settings.set_resume_enabled(false);
+        assert!(crate::queue_resume::retry(&run.state, PAGE));
+        run.until_refused();
+        assert_eq!(run.place(), Some(330.0), "Retry with Resume off");
 
-    run.state.borrow_mut().settings.set_resume_enabled(true);
-    run.a_song_comes_and_goes(&folder);
-    assert_eq!(run.place(), Some(330.0), "return from the music lane");
+        run.state.borrow_mut().settings.set_resume_enabled(true);
+        run.a_song_comes_and_goes(&folder);
+        assert_eq!(run.place(), Some(330.0), "return from the music lane");
+    }
 }
 
 #[test]
@@ -1389,10 +1403,13 @@ fn desktop_replay_retry_of_a_timed_queue_row_uses_the_last_place() {
             .map(|pending| pending.target.seconds),
         Some(330.0),
     );
+    assert_eq!(
+        crate::replay_cache::replay_progress_position(&run.state.borrow(), Some(0.0)),
+        None
+    );
 }
 
-#[test]
-fn desktop_replay_picks_the_shared_position_without_opening_the_server_file() {
+fn load_replay_service_record(run: &Run) {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
@@ -1410,10 +1427,6 @@ fn desktop_replay_picks_the_shared_position_without_opening_the_server_file() {
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
 
-    let folder = Folder::new();
-    let run = folder.start();
-    run.history_has_it_at(30.0);
-    run.answer_with(&folder, NEVER);
     {
         let mut state = run.state.borrow_mut();
         state.settings.set_replay_cache_enabled(true);
@@ -1441,13 +1454,6 @@ fn desktop_replay_picks_the_shared_position_without_opening_the_server_file() {
         library.video(PAGE).is_some()
     });
     worker.join().unwrap();
-
-    load_media_url(&run.state, PAGE.to_owned());
-    assert_eq!(run.place(), Some(80.0));
-    let state = run.state.borrow();
-    assert_eq!(state.current_url.as_deref(), Some(PAGE));
-    assert!(state.url_resolver.is_resolving());
-    assert!(state.resolved_engine_url.is_none());
 }
 
 #[test]
@@ -3720,6 +3726,20 @@ fn pictures_stay_on_the_disk_only_for_a_file_that_history_may_name() {
     assert!(kept());
     assert!(play_list(&run.state, vec![folder.item(1)]));
     assert!(!kept(), "it has closed");
+}
+
+#[test]
+fn clearing_history_suppresses_replay_reporting_for_the_video_under_a_song() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.watches_the_copy(&folder);
+    run.play_a_song(&folder);
+    crate::playback::clear_history_state(&mut run.state.borrow_mut()).unwrap();
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    assert_eq!(run.state.borrow().current_url.as_deref(), Some(PAGE));
+    assert!(crate::replay_cache::replay_history_suppressed(
+        &run.state.borrow()
+    ));
 }
 
 /// #1641

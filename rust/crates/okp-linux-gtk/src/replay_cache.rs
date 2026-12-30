@@ -189,6 +189,19 @@ fn report_replay_cache_status(state: &Rc<RefCell<PlayerState>>) {
     }
 }
 
+pub(crate) fn replay_progress_position(state: &PlayerState, position: Option<f64>) -> Option<f64> {
+    if state.pending_resume.is_some() {
+        None
+    } else {
+        position
+    }
+}
+
+pub(crate) fn replay_history_suppressed(state: &PlayerState) -> bool {
+    crate::playlist_ops::current_history_source(state)
+        .is_some_and(|source| state.history.is_source_suppressed(&source))
+}
+
 pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
     {
         let mut st = state.borrow_mut();
@@ -232,6 +245,7 @@ pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: 
             .map(|mpv| mpv.observed_playback_with_diagnostics());
         let playback = observed.as_ref().map(|(playback, _)| playback);
         let blocked = crate::playlist_ops::names_nothing(&state)
+            || replay_history_suppressed(&state)
             || state.opening_from_private
             || state.replay_authenticated
             || !state.settings.replay_cache_enabled()
@@ -240,7 +254,10 @@ pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: 
                 .as_deref()
                 .is_some_and(|url| state.url_resolver.isolates_replay(url));
         let generation = state.source_generation;
+        let position = replay_progress_position(&state, playback.and_then(|p| p.time_pos));
+        let resume_pending = state.pending_resume.is_some();
         let playing = snapshot.3
+            && !resume_pending
             && observed.as_ref().is_some_and(|(p, d)| {
                 !p.paused && !d.core_idle && !d.paused_for_cache && !d.seeking
             });
@@ -250,7 +267,7 @@ pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: 
             .poll_replay_library(okp_session::replay_library::Sample {
                 generation,
                 url: snapshot.1.as_deref(),
-                position: playback.and_then(|p| p.time_pos),
+                position,
                 duration: snapshot.2,
                 playing,
                 excluded: blocked || playback.is_some_and(|p| p.seekable == Some(false)),

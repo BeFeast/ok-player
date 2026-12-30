@@ -94,7 +94,7 @@ fn page_reply_arrives(session: &Session, handle: &FakeState, url: &str) {
     let applied = lock(&handle.applied_chapters).len();
     lock(&session.shared.state)
         .url_resolver
-        .set_guest_metadata(page);
+        .set_guest_metadata(page, false);
     handle.publish(|_| {}, vec![]);
     assert!(wait_for(|| lock(&handle.applied_chapters).len() > applied));
 }
@@ -388,6 +388,30 @@ fn a_partial_copy_whose_page_was_not_read_in_this_run_plays_without_chapters() {
     load(&session, &handle, 10.0);
     assert!(chapters(&session).is_empty());
     assert!(lock(&handle.applied_chapters).is_empty());
+}
+
+#[test]
+fn late_signed_in_details_leave_the_local_copy_and_page_details_available() {
+    let root = TestDir::new();
+    let (session, handle, _) = session_in(&root);
+    use_fake_extractor(&session, &root, BARE_REPLY);
+    let copy = play_copy(&session, &handle, PAGE);
+    assert!(copy.growing.is_file());
+    let applied = lock(&handle.applied_chapters).len();
+    lock(&session.shared.state)
+        .url_resolver
+        .set_guest_metadata(page_at(PAGE, PAGE_REPLY), true);
+    handle.publish(|_| {}, vec![]);
+    assert!(wait_for(|| lock(&handle.applied_chapters).len() > applied));
+
+    let mut state = lock(&session.shared.state);
+    assert!(state.page_details.get(PAGE).is_some());
+    assert_eq!(
+        state.replay_authenticated_generation,
+        Some(state.source_generation)
+    );
+    assert!(!state.is_replay_policy_isolated(Some(PAGE)));
+    assert!(copy.growing.is_file());
 }
 
 #[test]

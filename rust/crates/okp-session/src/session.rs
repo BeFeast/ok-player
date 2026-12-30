@@ -305,6 +305,7 @@ struct State {
     pending_rollback_restore: Option<PreservedPlaybackState>,
     /// Resolver metadata for the active online stream used to gate local handoff.
     active_resolved_meta: Option<ActiveResolvedMeta>,
+    replay_authenticated_generation: Option<u64>,
     /// Guard ensuring at most one in-session handoff attempt per open.
     local_handoff_attempted: bool,
     /// Deferred fresh resolve for a failed kept stream or an interrupted VOD.
@@ -1035,6 +1036,7 @@ impl Session {
                 pending_handoff_subtitles: None,
                 pending_rollback_restore: None,
                 active_resolved_meta: None,
+                replay_authenticated_generation: None,
                 local_handoff_attempted: false,
                 pending_stream_retry: None,
                 stream_recovery_used: false,
@@ -1295,7 +1297,7 @@ impl Session {
                     let mut state = lock(&self.shared.state);
                     let source = state.machine.machine().snapshot().source.clone();
                     if matches!(source, Some(PlaylistItem::Url(ref active)) if active == url)
-                        && !state.is_replay_policy_isolated(Some(url))
+                        && state.can_manage_replay_copy(url)
                     {
                         let operation = match action {
                             ReplayCacheAction::SaveSharedCopy { .. } => {
@@ -1310,6 +1312,11 @@ impl Session {
                         self.shared.signal.notify();
                         DispatchResult::Applied {}
                     } else {
+                        state.queue.push(Event::Notice {
+                            text: "This replay copy is unavailable. Refresh and try again."
+                                .to_owned(),
+                        });
+                        self.shared.signal.notify();
                         DispatchResult::NoOp {}
                     }
                 }
@@ -5074,19 +5081,18 @@ impl State {
                 current.update_details(full);
             }
             if signed_in {
-                if let Some(active) = self.active_resolved_meta.as_mut() {
-                    active.authenticated_or_isolated = true;
-                }
-                self.replay_cache.disarm_generation(self.source_generation);
+                self.replay_authenticated_generation = Some(self.source_generation);
             }
-            if !signed_in && !self.is_replay_policy_isolated(Some(&metadata.original_url)) {
-                self.replay_cache.replay_library.remember_metadata(
-                    self.source_generation,
-                    &metadata,
-                    self.url_resolver
-                        .replay_format_for(&metadata.original_url)
-                        .as_deref(),
-                );
+            if !self.is_replay_policy_isolated(Some(&metadata.original_url)) {
+                if !signed_in {
+                    self.replay_cache.replay_library.remember_metadata(
+                        self.source_generation,
+                        &metadata,
+                        self.url_resolver
+                            .replay_format_for(&metadata.original_url)
+                            .as_deref(),
+                    );
+                }
                 self.page_details.record(&metadata.original_url, &metadata);
             }
             if !self.history.is_private() && !self.playlist.is_guest() {
@@ -5665,6 +5671,11 @@ impl State {
         self.save_video.view(current_url, self.history.is_private())
     }
 
+    fn can_manage_replay_copy(&self, url: &str) -> bool {
+        self.replay_authenticated_generation != Some(self.source_generation)
+            && !self.is_replay_policy_isolated(Some(url))
+    }
+
     fn replay_cache_view(&self) -> ReplayCacheView {
         let current_source = self.machine.machine().snapshot().source.as_ref();
         let format_selector = match current_source {
@@ -5675,12 +5686,18 @@ impl State {
             && !self.history.is_private()
             && !self.playlist.is_guest()
             && self.replay_cache.is_enabled();
-        self.replay_cache.view(
+        let mut view = self.replay_cache.view(
             current_source,
             self.source_generation,
             playing_cached,
             format_selector.as_deref(),
-        )
+        );
+        if let Some(PlaylistItem::Url(url)) = current_source
+            && !self.can_manage_replay_copy(url)
+        {
+            view.shared_copy_state = None;
+        }
+        view
     }
 
     fn poll_open_replay_verify(&mut self, engine: &dyn Engine) {
@@ -5947,6 +5964,7 @@ impl State {
                     && !demand.resolving
                     && !demand.guest_start_held,
                 excluded: isolated
+                    || self.replay_authenticated_generation == Some(self.source_generation)
                     || self.resolved_is_live
                     || self
                         .replay_active_candidate
@@ -8364,24 +8382,19 @@ impl State {
         };
         let resolved = self.volume.resolve(command, observed_volume, muted);
         // And a subtitle size nudge becomes the size it stands for.
-        let mut resolved = self.tracks.resolve(&resolved).into_owned();
+        let resolved = self.tracks.resolve(&resolved).into_owned();
         if let Some(message) = tracks::invalid_argument(&resolved) {
             return DispatchResult::Rejected {
                 reason: RejectReason::InvalidArgument,
                 message,
             };
         }
-        let mut shared_start = None;
         if intent == HistoryOpenIntent::Explicit
             && !paused
             && !load_options.same_page
             && !load_options.replaces_copy
             && self.page_place().is_none()
-            && let Command::Open {
-                source,
-                resume_from,
-                ..
-            } = &mut resolved
+            && let Command::Open { source, .. } = &resolved
             && source.kind == SourceKind::Url
             && self.replay_cache.is_enabled()
             && !self.is_open_policy_isolated(self.history.is_private(), Some(&source.location))
@@ -8393,13 +8406,6 @@ impl State {
                 &source.location,
                 crate::replay_library::ReplayOpenCause::User,
             );
-            if resume_from.is_none()
-                && let Some(start) =
-                    library.start_for_user_open(&source.location, self.history.resume_enabled())
-            {
-                *resume_from = start.seconds();
-                shared_start = Some((source.location.clone(), start));
-            }
         }
         let command = self.prepare(&resolved);
         let Route::Player(core) = command.route() else {
@@ -9024,13 +9030,6 @@ impl State {
                 {
                     self.url_resolver.lookup_title(video_id);
                 }
-            }
-            if engine_result.is_ok()
-                && let Some((url, start)) = shared_start.take()
-            {
-                self.replay_cache
-                    .replay_library
-                    .note_opened(self.source_generation, &url, start);
             }
             if engine_result.is_ok()
                 && let Some(partial) = partial_open.take()

@@ -403,61 +403,28 @@ pub(crate) fn load_link_url(state: &Rc<RefCell<PlayerState>>, url: String) {
     );
 }
 
-fn shared_position_for_user_open(
+fn note_user_replay_open(
     state: &mut PlayerState,
-    split: &mut UrlStart,
+    url: &str,
     intent: okp_core::history::HistoryOpenIntent,
     private: bool,
-) -> Option<okp_core::replay_library::ReplayStart> {
-    if intent != okp_core::history::HistoryOpenIntent::Explicit
-        || private
-        || state.private_session
-        || state.opening_from_private
-        || state.lane_opening
-        || state.url_resolver.isolates_replay(&split.url)
-        || !state.settings.replay_cache_enabled()
-        || state.media_load_state == network_media::MediaLoadState::Failed
-            && state.current_url.as_deref() == Some(split.url.as_str())
-    {
-        return None;
-    }
-    let explicit = split.start.is_some()
-        || state
-            .next_launch_directives
-            .as_ref()
-            .is_some_and(|directive| directive.resume_seconds.is_some());
-    let resume = state.settings.resume_enabled();
-    let library = &mut state.replay_cache.session_cache().replay_library;
-    library.begin_open(
-        &split.url,
-        okp_session::replay_library::ReplayOpenCause::User,
-    );
-    if explicit {
-        return None;
-    }
-    let start = library.start_for_user_open(&split.url, resume)?;
-    split.start = start.seconds();
-    Some(start)
-}
-
-fn note_shared_position(
-    state: &Rc<RefCell<PlayerState>>,
-    before: u64,
-    start: Option<okp_core::replay_library::ReplayStart>,
 ) {
-    let Some(start) = start else {
-        return;
-    };
-    let mut state = state.borrow_mut();
-    if state.source_generation != before
-        && let Some(url) = state.current_url.clone()
+    if intent == okp_core::history::HistoryOpenIntent::Explicit
+        && !private
+        && !state.private_session
+        && !state.opening_from_private
+        && !state.lane_opening
+        && !state.url_resolver.isolates_replay(url)
+        && state.settings.replay_cache_enabled()
+        && !crate::queue_resume::refused_at_once(state, url)
+        && !(state.media_load_state == network_media::MediaLoadState::Failed
+            && state.current_url.as_deref() == Some(url))
     {
-        let generation = state.source_generation;
         state
             .replay_cache
             .session_cache()
             .replay_library
-            .note_opened(generation, &url, start);
+            .begin_open(url, okp_session::replay_library::ReplayOpenCause::User);
     }
 }
 
@@ -471,11 +438,9 @@ fn load_media_url_with_intent(
         let state = state.borrow();
         state.private_session || state.opening_from_private
     };
-    let mut split = split_start_time(&url);
-    let before = state.borrow().source_generation;
-    let start = shared_position_for_user_open(&mut state.borrow_mut(), &mut split, intent, private);
+    let split = split_start_time(&url);
+    note_user_replay_open(&mut state.borrow_mut(), &split.url, intent, private);
     open_url_with_intent(state, split, intent, arm_replay, private);
-    note_shared_position(state, before, start);
 }
 
 /// Pictures of the chapters and of the timeline are kept on the disk only for a file that History
@@ -540,15 +505,14 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     if !is_media_url(&url) {
         return false;
     }
-    let mut split = split_start_time(&url);
+    let split = split_start_time(&url);
     if crate::queue_resume::plays_waiting_page(state, &split.url, split.start) {
         return true;
     }
     choose(state);
-    let before = state.borrow().source_generation;
-    let start = shared_position_for_user_open(
+    note_user_replay_open(
         &mut state.borrow_mut(),
-        &mut split,
+        &split.url,
         okp_core::history::HistoryOpenIntent::Explicit,
         false,
     );
@@ -563,7 +527,6 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
             private,
         );
     }
-    note_shared_position(state, before, start);
     true
 }
 
@@ -2125,11 +2088,8 @@ pub(crate) fn load_chosen_item(
             if let Some(page) = page {
                 split.url = page.into_url();
             }
-            let before = state.borrow().source_generation;
-            let start =
-                shared_position_for_user_open(&mut state.borrow_mut(), &mut split, intent, private);
+            note_user_replay_open(&mut state.borrow_mut(), &split.url, intent, private);
             let loaded = load_media_url_source(state, &split, intent, None, private);
-            note_shared_position(state, before, start);
             // A page URL an `ok-player:` link queued arms the replay cache when it is reached,
             // exactly as it would have had the link opened it.
             // Nothing of a private queue is left on the disk.

@@ -356,7 +356,7 @@ impl SessionReplayCache {
             temporarily_rejected_versions: Vec::new(),
             cancelled_by_viewer: None,
             cancel_to_report: false,
-            replay_library: crate::replay_library::ReplayLibrary::from_environment(),
+            replay_library: crate::replay_library::ReplayLibrary::default(),
         };
         cache.status = cache.resting_status();
         cache

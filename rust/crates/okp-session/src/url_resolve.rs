@@ -2961,8 +2961,8 @@ impl SessionUrlResolver {
 
     /// The page's full reply arrived while its direct stream plays.
     #[cfg(test)]
-    pub(crate) fn set_guest_metadata(&mut self, page: ResolvedUrlStream) {
-        self.guest_metadata = Some((page, false));
+    pub(crate) fn set_guest_metadata(&mut self, page: ResolvedUrlStream, signed_in: bool) {
+        self.guest_metadata = Some((page, signed_in));
     }
 
     /// Current URL-open stage for shells that render loading progress directly
