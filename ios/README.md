@@ -1,6 +1,6 @@
 # OK Player Remote
 
-An iPhone app that finds the OK Players in the network, shows what one of them can play and starts it there. **This iPhone** in its list of players is the phone itself: there the app plays films and episodes of a Jellyfin library. The contract with the player is [docs/remote-protocol.md](../docs/remote-protocol.md).
+An iPhone app that finds the OK Players in the network, shows what one of them can play and starts it there. It starts at **Home**, which offers two things: watch on this iPhone, where the app itself plays films and episodes of a Jellyfin library, or control a player. The contract with the player is [docs/remote-protocol.md](../docs/remote-protocol.md).
 
 ```
 RemoteKit/   the logic: protocol models, HTTP and TLS over NWConnection, discovery, pairing, reconnecting (Swift package)
@@ -25,6 +25,12 @@ OKP_IOS_TEAM_ID=<team> ./build.sh device     # tests, then a signed Release buil
 `CheckPlayerTests` runs the phone against `okp-remote-check player`, which can also cheat. Build it with `cargo build -p okp-remote-check` in `rust/` and name the program in `OKP_REMOTE_CHECK`; otherwise these tests are skipped.
 
 CI builds neither this app nor the Apple TV app.
+
+## Screens
+
+- The tabs are always there: Home, Movies, TV Shows and Search, and YouTube when the player has it. A tab without a library shows the sign-in, the problem or the wait, so Home stays one tap away.
+- **Home** has this phone, its choice of libraries and its server, the players in the network, and every library without a tab. The line above the other tabs names what is chosen and leads there.
+- **Send Feedback** is in the corner of every list and on Home. The form uses the outbox of `okp-core`, as on macOS and Linux (`FeedbackClient.swift` is the Mac's file). A Debug build sends to a made-up tracker on the Mac with `-OKPFeedbackPort <port>`.
 
 ## This iPhone
 

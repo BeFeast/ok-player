@@ -1,7 +1,7 @@
 import RemoteKit
 import SwiftUI
 
-/// One tab: the shelf and the folder under it, or a choice of folders.
+/// One tab: the shelf and the folder under it, with a choice when there are several.
 struct LibraryTab: View {
     var tab: CatalogTab
     @State private var chosen: String?
@@ -11,13 +11,12 @@ struct LibraryTab: View {
     var body: some View {
         NavigationStack {
             Group {
-                if tab.kind == .more {
-                    FolderView(fixed: tab.folders, shelf: tab.shelf)
-                } else if let folder {
+                if let folder {
                     FolderView(folder: folder, shelf: tab.shelf, choices: tab.folders, chosen: $chosen).id(folder.id)
                 }
             }
             .navigationTitle(tab.title)
+            .toolbar { FeedbackButton() }
             .navigationDestination(for: BrowseItem.self) { item in
                 FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
             }
@@ -27,9 +26,8 @@ struct LibraryTab: View {
 
 struct FolderView: View {
     @Environment(AppModel.self) private var model
-    private let folder: BrowseItem?
+    private let folder: BrowseItem
     private let shelf: BrowseItem?
-    private let fixed: [BrowseItem]
     private let choices: [BrowseItem]
     @Binding private var chosen: String?
     @State private var list: PagedList?
@@ -38,17 +36,7 @@ struct FolderView: View {
         self.folder = folder
         self.shelf = shelf
         self.choices = choices
-        fixed = []
         _chosen = chosen
-    }
-
-    /// Folders that are already known, without a request.
-    init(fixed: [BrowseItem], shelf: BrowseItem?) {
-        folder = nil
-        self.fixed = fixed
-        self.shelf = shelf
-        choices = []
-        _chosen = .constant(nil)
     }
 
     var body: some View {
@@ -56,18 +44,14 @@ struct FolderView: View {
             VStack(alignment: .leading, spacing: 16) {
                 if let shelf { ShelfView(folder: shelf) }
                 if choices.count > 1 { picker }
-                if folder == nil {
-                    ItemsView(items: fixed, layout: .list)
-                } else if let list {
-                    PagedItems(list: list)
-                }
+                if let list { PagedItems(list: list) }
             }
             .padding(.vertical, 8)
         }
         .background(Color(.canvas))
         .refreshable { await list?.reload() }
         .task(id: model.link.connections) {
-            guard let folder, model.link.phase == .connected else { return }
+            guard model.link.phase == .connected else { return }
             let link = model.link
             let list = self.list ?? PagedList { try await link.browse(node: folder.id, cursor: $0) }
             self.list = list
@@ -79,7 +63,7 @@ struct FolderView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(choices) { item in
-                    let isOn = item.id == folder?.id
+                    let isOn = item.id == folder.id
                     Button(item.title) { chosen = item.id }
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Color(isOn ? .onAccent : .text))
@@ -318,6 +302,7 @@ struct SearchTab: View {
             .background(Color(.canvas))
             .scrollDismissesKeyboard(.immediately)
             .navigationTitle("Search")
+            .toolbar { FeedbackButton() }
             .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Title")
             .autocorrectionDisabled()
             .navigationDestination(for: BrowseItem.self) { item in

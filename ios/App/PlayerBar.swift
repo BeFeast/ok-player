@@ -1,17 +1,28 @@
 import RemoteKit
 import SwiftUI
 
-/// The bar above the tabs: what plays, and always the button that opens the list of players.
+/// The bar above the tabs: what plays, and the button that leads to the choice of players.
 struct PlayerBar: View {
     @Environment(AppModel.self) private var model
+    /// Not on Home, which has the choice itself.
+    var namesPlayer = true
+
+    private var playing: (NowPlayingItem, PlayerState)? {
+        guard model.link.hasItem, let state = model.link.state, let item = state.item else { return nil }
+        return (item, state)
+    }
 
     var body: some View {
+        if namesPlayer || playing != nil { bar }
+    }
+
+    private var bar: some View {
         VStack(spacing: 0) {
-            if model.link.hasItem, let state = model.link.state, let item = state.item {
+            if let (item, state) = playing {
                 nowPlaying(item, state)
-                Divider().overlay(Color(.borderSubtle))
+                if namesPlayer { Divider().overlay(Color(.borderSubtle)) }
             }
-            playerButton
+            if namesPlayer { playerButton }
             // Not twice: without a library the page above says it, with the same button.
             if let advice = model.link.advice, !(model.tabs.isEmpty && model.obstacle?.title == advice.text) { note(advice) }
         }
@@ -68,7 +79,7 @@ struct PlayerBar: View {
             Image(systemName: model.link.phase == .connected ? "lock.open" : "exclamationmark.triangle").accessibilityHidden(true)
             Text(advice.text).frame(maxWidth: .infinity, alignment: .leading)
             if advice.canPair {
-                Button("Pair again") { model.sheet = .pairAgain }.fontWeight(.semibold).foregroundStyle(Color(.link)).frame(minHeight: 44)
+                Button("Pair again") { model.pairAgain() }.fontWeight(.semibold).foregroundStyle(Color(.link)).frame(minHeight: 44)
                     .accessibilityIdentifier("pair-again")
             }
         }
@@ -81,9 +92,9 @@ struct PlayerBar: View {
     }
 
     private var playerButton: some View {
-        Button { model.sheet = .players } label: { PlayerLabel().padding(.horizontal, 12).frame(height: 44).contentShape(Rectangle()) }
+        Button { model.goHome() } label: { PlayerLabel().padding(.horizontal, 12).frame(height: 44).contentShape(Rectangle()) }
             .buttonStyle(.plain)
-            .accessibilityHint("Shows the list of players")
+            .accessibilityHint("Goes to Home, where another one can be chosen")
             .accessibilityIdentifier("player-button")
     }
 }
@@ -101,7 +112,7 @@ struct PlayerLabel: View {
                 Image(systemName: "eye.slash").foregroundStyle(Color(.textMuted)).accessibilityLabel("Private Session")
             }
             Spacer(minLength: 0)
-            Image(systemName: "chevron.up").font(.caption.weight(.semibold)).foregroundStyle(Color(.textMuted))
+            Text("Change").foregroundStyle(Color(.link))
         }
         .font(.subheadline)
         .lineLimit(1)

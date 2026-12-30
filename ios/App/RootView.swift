@@ -3,70 +3,104 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    @State private var selection = "movies"
 
     var body: some View {
         @Bindable var model = model
-        content
-            .background(Color(.canvas).ignoresSafeArea())
-            .sheet(item: $model.sheet) { sheet in
-                switch sheet {
-                case .players: PlayersSheet()
-                case .addAddress: PlayersSheet(path: [.addAddress])
-                case .pairAgain: PlayersSheet(path: model.link.player.map { [.pair(id: $0.id)] } ?? [])
-                case .nowPlaying: NowPlayingView()
-                case .ownLibrary: PlayersSheet(path: [.ownLibrary])
-                }
+        TabView(selection: $model.tab) {
+            HomeView()
+                .modifier(TabChrome(namesPlayer: false))
+                .tabItem { Label("Home", systemImage: "house") }
+                .tag(AppModel.Tab.home)
+            library(.movies).tabItem { Label("Movies", systemImage: "film") }.tag(AppModel.Tab.movies)
+            library(.shows).tabItem { Label("TV Shows", systemImage: "tv") }.tag(AppModel.Tab.shows)
+            if hasYouTube {
+                library(.youtube).tabItem { Label("YouTube", systemImage: "play.rectangle") }.tag(AppModel.Tab.youtube)
             }
-            .task(id: model.link.connections) {
-                guard model.link.connections > 0 else { return }
-                await model.root.reload()
+            search.tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(AppModel.Tab.search)
+        }
+        .background(Color(.canvas).ignoresSafeArea())
+        .sheet(item: $model.sheet) { sheet in
+            switch sheet {
+            case .nowPlaying: NowPlayingView()
+            case .feedback: FeedbackView(picture: model.feedbackPicture)
             }
-            .onChange(of: model.own.session.policies) { model.ownLibraryChanged() }
-            .onChange(of: model.own.session.isOpen) { model.ownLibraryChanged() }
-            .modifier(OwnVideoFailure(video: model.own.video))
-            .onChange(of: model.tabs.map(\.kind.rawValue)) { _, kinds in
-                if selection != "search", !kinds.contains(selection), let first = kinds.first { selection = first }
-            }
+        }
+        .task(id: model.link.connections) {
+            guard model.link.connections > 0 else { return }
+            await model.root.reload()
+        }
+        .onChange(of: model.own.session.policies) { model.ownLibraryChanged() }
+        .onChange(of: model.own.session.isOpen) { model.ownLibraryChanged() }
+        .modifier(OwnVideoFailure(video: model.own.video))
+        .onChange(of: hasYouTube) { _, has in if !has, model.tab == .youtube { model.tab = .movies } }
     }
 
-    @ViewBuilder private var content: some View {
-        if model.link.isOwn, !model.own.session.isOpen {
-            OwnLibraryView().safeAreaInset(edge: .bottom, spacing: 0) { PlayerBar() }
-        } else if model.tabs.isEmpty {
-            StartView().safeAreaInset(edge: .bottom, spacing: 0) { PlayerBar() }
+    private var hasYouTube: Bool { model.tabs.contains { $0.kind == .youtube } }
+
+    /// The tabs stay where they are while a player connects or the phone is signed out, so that Home is
+    /// always in the same place.
+    private var isReady: Bool { !(model.link.isOwn && !model.own.session.isOpen) && !model.tabs.isEmpty }
+
+    @ViewBuilder private func library(_ kind: CatalogTab.Kind) -> some View {
+        if !isReady {
+            LibraryGate().modifier(TabChrome())
+        } else if let tab = model.tabs.first(where: { $0.kind == kind }) {
+            LibraryTab(tab: tab).modifier(TabChrome())
         } else {
-            TabView(selection: $selection) {
-                ForEach(model.tabs) { tab in
-                    LibraryTab(tab: tab)
-                        .modifier(TabChrome())
-                        .tabItem { Label(tab.title, systemImage: icon(tab.kind)) }
-                        .tag(tab.kind.rawValue)
-                }
-                if !model.searchSources.isEmpty {
-                    SearchTab(sources: model.searchSources)
-                        .modifier(TabChrome())
-                        .tabItem { Label("Search", systemImage: "magnifyingglass") }
-                        .tag("search")
-                }
-            }
+            LibraryGate(isEmpty: true).modifier(TabChrome())
         }
     }
 
-    private func icon(_ kind: CatalogTab.Kind) -> String {
-        switch kind {
-        case .movies: return "film"
-        case .shows: return "tv"
-        case .youtube: return "play.rectangle"
-        case .more: return "square.grid.2x2"
+    @ViewBuilder private var search: some View {
+        if isReady, !model.searchSources.isEmpty {
+            SearchTab(sources: model.searchSources).modifier(TabChrome())
+        } else {
+            LibraryGate(isEmpty: isReady).modifier(TabChrome())
         }
     }
 }
 
-/// The player button sits above the tab bar on every tab.
+/// What plays and the way to another player sit above the tab bar on every tab.
 private struct TabChrome: ViewModifier {
+    var namesPlayer = true
+
     func body(content: Content) -> some View {
-        content.safeAreaInset(edge: .bottom, spacing: 0) { PlayerBar() }
+        content.safeAreaInset(edge: .bottom, spacing: 0) { PlayerBar(namesPlayer: namesPlayer) }
+    }
+}
+
+/// Stands in a library's tab until there is a library: the sign-in, a problem, or the wait.
+private struct LibraryGate: View {
+    @Environment(AppModel.self) private var model
+    var isEmpty = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if isEmpty {
+                    NothingToBrowse()
+                } else if model.link.isOwn, !model.own.session.isOpen {
+                    OwnLibraryView()
+                } else {
+                    StartView()
+                }
+            }
+            .background(Color(.canvas).ignoresSafeArea())
+            .toolbar { FeedbackButton() }
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
+private struct NothingToBrowse: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        MessageView(icon: "tray", title: "Nothing to browse",
+                    detail: model.link.isOwn ? "Choose other libraries on Home." : "Connect Jellyfin or YouTube in OK Player on the computer.") {
+            Button("Try again") { Task { await model.root.reload() } }.buttonStyle(FilledButton())
+            Button("Go to Home") { model.goHome() }.frame(minHeight: 44)
+        }
     }
 }
 
@@ -75,20 +109,17 @@ struct StartView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if let problem = model.obstacle {
+        if model.link.phase == .noPlayer {
+            MessageView(icon: "house", title: "Choose where to watch", detail: "Watch on this iPhone, or control an OK Player in your network.") {
+                Button("Go to Home") { model.goHome() }.buttonStyle(FilledButton())
+            }
+        } else if let problem = model.obstacle {
             ProblemView(problem: problem) {
                 model.link.resume()
                 Task { await model.root.reload() }
             }
-        } else if model.link.phase == .noPlayer {
-            MessageView(icon: "desktopcomputer", title: "Choose a player", detail: "Pick the OK Player this phone should control.") {
-                Button("Watch on this iPhone") { model.useThisPhone() }.frame(minHeight: 44)
-                Button("Show players") { model.sheet = .players }.buttonStyle(FilledButton())
-            }
         } else if model.root.isLoaded, !model.root.isLoading {
-            MessageView(icon: "tray", title: "Nothing to browse", detail: "Connect Jellyfin or YouTube in OK Player on the computer.") {
-                Button("Try again") { Task { await model.root.reload() } }.buttonStyle(FilledButton())
-            }
+            NothingToBrowse()
         } else {
             VStack(spacing: 16) {
                 ProgressView().controlSize(.large)

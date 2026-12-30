@@ -1,5 +1,9 @@
+#if canImport(COKPCore)
 import COKPCore
+#endif
 import Foundation
+
+// The iPhone app compiles this file too. There the C header comes in through its bridging header.
 
 struct FeedbackReport: Codable {
     enum Kind: String, Codable { case bug, feature }
