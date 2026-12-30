@@ -30,7 +30,8 @@ const LOCAL_VERSION: u32 = 1;
 const MIXED_VERSION: u32 = 2;
 const NETWORK_VERSION: u32 = 3;
 const WATCH: &str = "https://www.youtube.com/watch?v=";
-const MAX_ENTRIES: usize = 10_000;
+/// A longer queue is not kept over a quit.
+pub const MAX_ENTRIES: usize = 10_000;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 // Same start-time range as url_start.

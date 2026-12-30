@@ -1716,6 +1716,12 @@ impl SessionPlaylist {
         self.touch();
     }
 
+    /// None of them is played any more.
+    pub(crate) fn forget_waiting(&mut self) {
+        self.closed();
+        self.waiting.clear();
+    }
+
     pub(crate) fn shows_waiting(&self) -> bool {
         self.shows_waiting
     }

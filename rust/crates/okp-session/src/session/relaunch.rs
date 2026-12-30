@@ -340,6 +340,8 @@ impl State {
                     {
                         self.queue.set_playlist(playlist);
                     }
+                } else {
+                    self.private_films_end();
                 }
             }
             HistoryAction::Clear {} => {
@@ -617,14 +619,25 @@ impl State {
 
     /// The film was closed, and others that were added with Play Next wait behind it (#1827). They
     /// wait for Play as a YouTube page does: Up Next and Home show them, and a quit keeps them.
-    /// Those of a private session wait only for the next film.
+    /// Those of a private session wait until it ends, and are written nowhere.
     pub(super) fn films_wait(&mut self) {
-        let private = self.history.is_private() || self.playlist.is_guest();
-        if private || self.relaunch.page.is_some() || !self.playlist.list().is_empty() {
+        if self.relaunch.page.is_some() || !self.playlist.list().is_empty() {
             return;
         }
         if let Some(first) = self.playlist.show_waiting() {
             self.relaunch.page = Some((first, 0.0));
+            self.playlist.set_guest(self.history.is_private());
+        }
+    }
+
+    /// The private session is over, and so are the films that it left waiting.
+    fn private_films_end(&mut self) {
+        if self.playlist.is_guest()
+            && self.playlist.shows_waiting()
+            && self.relaunch.public_queue.is_none()
+        {
+            self.relaunch.page = None;
+            self.playlist.forget_waiting();
         }
     }
 
@@ -638,9 +651,10 @@ impl State {
         else {
             return false;
         };
-        let private = self.history.is_private() || self.playlist.is_guest();
         let open = self.machine.machine().snapshot().source.is_some();
-        if private || open || self.playlist.is_opening() {
+        // What waited before a private session keeps its place until that is over.
+        let kept = self.relaunch.public_queue.is_some();
+        if kept || open || self.playlist.is_opening() {
             return false;
         }
         if !self.playlist.list().is_empty() && !self.playlist.shows_waiting() {
@@ -649,6 +663,7 @@ impl State {
         let first = self.playlist.wait_first(sources);
         if let Some(first) = first {
             self.relaunch.page = Some((first, 0.0));
+            self.playlist.set_guest(self.history.is_private());
             return true;
         }
         false

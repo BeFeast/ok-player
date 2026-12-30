@@ -9295,7 +9295,12 @@ impl State {
         let open = self.machine.machine().snapshot().source.clone();
         let current = open.or_else(|| self.waiting_row());
         let mut saved_count = None;
-        let result = if self.films_wait_first(action) {
+        let result = if self.has_no_room(action) {
+            DispatchResult::Rejected {
+                reason: RejectReason::Unavailable,
+                message: "Up Next is full. Remove something and try again.".to_owned(),
+            }
+        } else if self.films_wait_first(action) {
             DispatchResult::Applied {}
         } else {
             match self.playlist.dispatch(action, current.as_ref()) {
@@ -9328,6 +9333,14 @@ impl State {
         self.sync_round(engine);
         self.sync_queue_prefetch();
         result
+    }
+
+    /// A queue that is longer than this would be lost at the next quit, all of it.
+    fn has_no_room(&self, action: &PlaylistAction) -> bool {
+        let PlaylistAction::Queue { sources, .. } = action else {
+            return false;
+        };
+        self.playlist.list().len() + sources.len() > okp_core::queue_resume::MAX_ENTRIES
     }
 
     /// Speculatively resolve the next queued YouTube watch URL while the

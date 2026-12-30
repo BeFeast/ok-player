@@ -143,12 +143,9 @@ extension PlayerApp {
         queueNext(source, in: client)
     }
 
-    /// A row that the library has just given out. With nothing open it waits for Play, but not in a
-    /// private session, which keeps nothing that waits.
+    /// A row that the library has just given out. With nothing open it waits for Play.
     func queueNext(fromLibrary row: MediaSource) {
-        guard let client else { return }
-        if client.store.privateSession, PlayerApp.playNextStarts(client.store) { play(row); return }
-        queueNext(row, in: client)
+        if let client { queueNext(row, in: client) }
     }
 
     private func queueNext(_ source: MediaSource, in client: SessionClient) {

@@ -224,8 +224,18 @@ fn films_of_a_private_session_are_not_written_down() {
     player.opens_a_file(&session, &engine);
     player.adds(&session, FILM);
     session.dispatch(&Command::Close {});
-    assert_eq!(playlist(&session).waiting_at, None);
+    let waits = |session: &Session| (titles(session), playlist(session).waiting_at);
+    assert_eq!(waits(&session), (vec!["Film".to_owned()], Some(0)));
+    // One more while nothing is open: it does not begin to play by itself.
+    player.adds(&session, SECOND);
+    assert_eq!(titles(&session), ["Second", "Film"]);
+    assert_eq!(session.snapshot().source, None);
     session.dispatch(&private(false));
+    assert_eq!(
+        waits(&session),
+        (Vec::new(), None),
+        "they end with the session"
+    );
     player.library.lock().unwrap().policy(false);
     player.opens_a_file(&session, &engine);
     assert_eq!(playlist(&session).items.len(), 1);
@@ -254,4 +264,70 @@ fn films_added_while_nothing_plays_wait_for_play() {
     quits(session);
     let (session, _) = player.starts(true);
     assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+}
+
+/// A quit in the private session itself.
+#[test]
+fn films_that_wait_in_a_private_session_are_not_kept_over_a_quit() {
+    let player = Player::new();
+    let (session, _) = player.starts(true);
+    session.dispatch(&private(true));
+    player.library.lock().unwrap().policy(true);
+    player.adds(&session, FILM);
+    assert_eq!(playlist(&session).waiting_at, Some(0));
+    quits(session);
+    let root = player.root.path();
+    assert!(!video_document(root).exists() && !shared(root).exists());
+}
+
+/// The viewer signs out or changes what the library may show. The titles go at once.
+#[test]
+fn a_film_that_is_not_the_viewers_any_more_has_no_title_in_the_queue() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.opens_a_file(&session, &engine);
+    player.adds(&session, FILM);
+    assert_eq!(titles(&session)[1], "Film");
+    let logout = serde_json::json!({"action":"logout"}).to_string();
+    player
+        .library
+        .lock()
+        .unwrap()
+        .client
+        .request(logout.as_bytes());
+    assert!(
+        !titles(&session).concat().contains("Film"),
+        "{:?}",
+        titles(&session)
+    );
+}
+
+/// A queue that is too long to be kept over a quit would lose everything there.
+#[test]
+fn a_full_queue_says_so_and_takes_nothing_more() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.opens_a_file(&session, &engine);
+    let rows = (1..queue_resume::MAX_ENTRIES).map(|n| MediaSource {
+        kind: SourceKind::Url,
+        location: format!("https://example.test/{n}.mkv"),
+        path_bytes: None,
+    });
+    let fill = PlaylistAction::Queue {
+        sources: rows.collect(),
+        mode: QueueMode::Append,
+    };
+    let result = session.dispatch(&Command::Playlist { action: fill });
+    assert_eq!(result, DispatchResult::Applied {});
+    let row = player.library.lock().unwrap().play_next(FILM);
+    let action = PlaylistAction::Queue {
+        sources: vec![MediaSource::from_item(&row)],
+        mode: QueueMode::PlayNext,
+    };
+    let result = session.dispatch(&Command::Playlist { action });
+    let DispatchResult::Rejected { message, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(message, "Up Next is full. Remove something and try again.");
+    assert_eq!(playlist(&session).items.len(), queue_resume::MAX_ENTRIES);
 }
