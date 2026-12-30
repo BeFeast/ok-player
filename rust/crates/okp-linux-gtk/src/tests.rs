@@ -12788,13 +12788,15 @@ fn osc_media_info_button_opens_media_information_for_youtube_playback_and_stays_
         mpv.start_event_pump();
         mpv.load_file(&wav_path).expect("sample clip should load");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while mpv.observed_media_info().is_none() && std::time::Instant::now() < deadline {
+        // Before the file has loaded, libmpv tells of itself only, and the window does not open.
+        let tells = |mpv: &Mpv| {
+            let info = mpv.observed_media_info();
+            info.is_some_and(|info| !info.tracks.is_empty())
+        };
+        while !tells(&mpv) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(
-            mpv.observed_media_info().is_some(),
-            "libmpv must report observed_media_info for loaded media"
-        );
+        assert!(tells(&mpv), "libmpv must report the tracks of loaded media");
         {
             let mut st = state.borrow_mut();
             st.mpv = Some(mpv);

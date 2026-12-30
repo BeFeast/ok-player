@@ -26,6 +26,8 @@ const SETTLED: Duration = Duration::from_secs(2);
 pub const BROKE_OFF: &str = "The connection was lost before the end of the film.";
 /// The same for a song of the library.
 pub use okp_core::jellyfin::SONG_BROKE_OFF;
+/// The same for a web address, which can be anything.
+pub const WEB_BROKE_OFF: &str = "The connection was lost before the end.";
 /// The film did not start again.
 pub const NOT_STARTED: &str =
     "The film could not start again. Open it again from where you found it.";
@@ -34,7 +36,7 @@ pub const NOT_STARTED: &str =
 /// could not be opened. None for any other text.
 #[must_use]
 pub fn failure(message: &str) -> Option<PlaybackFailureDiagnostic> {
-    [BROKE_OFF, SONG_BROKE_OFF, NOT_STARTED]
+    [BROKE_OFF, SONG_BROKE_OFF, WEB_BROKE_OFF, NOT_STARTED]
         .contains(&message)
         .then(|| PlaybackFailureDiagnostic {
             message: message.to_owned(),
@@ -56,11 +58,20 @@ pub fn broke_off(source: &PlaylistItem) -> bool {
     matches!(source, PlaylistItem::Url(url) if okp_core::jellyfin::broke_off(url))
 }
 
-/// [`BROKE_OFF`] or [`SONG_BROKE_OFF`].
+/// Whether libmpv itself reads `source` from its web server: a page of YouTube and a film of a
+/// library have streams that know how they ended.
+#[must_use]
+pub fn is_plain_address(source: &PlaylistItem) -> bool {
+    matches!(source, PlaylistItem::Url(url) if okp_core::web_stream::is_web_address(url)
+        && !okp_core::youtube_open::is_youtube_url(url))
+}
+
+/// [`BROKE_OFF`], [`SONG_BROKE_OFF`] or [`WEB_BROKE_OFF`].
 #[must_use]
 pub fn reason(source: &PlaylistItem) -> &'static str {
     match source {
         PlaylistItem::Url(url) if okp_core::jellyfin::is_song(url) => SONG_BROKE_OFF,
+        source if is_plain_address(source) => WEB_BROKE_OFF,
         _ => BROKE_OFF,
     }
 }

@@ -1148,6 +1148,9 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     if enabled && !state.private_session {
         crate::file_choices::settle_server_film(state);
     }
+    if enabled {
+        state.server_subtitles.stop(); // at once: nothing more is asked for or written
+    }
     if state.private_session != enabled {
         state
             .remote

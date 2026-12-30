@@ -7,12 +7,14 @@ mod sidecar_subtitles;
 mod subtitle_charset;
 mod subtitle_layout;
 
+pub use subtitle_layout::{AskGiven, GivenSubtitles, SubtitlePlace};
+
 pub use player::{
     AbLoopState, AlbumPlayer, AlbumState, AudioDevice, AudioMetadata, AudioOutput, Chapter,
     EndFileReason, EntryEvent, InfoRow, InfoSection, InfoTrack, MediaInfo, Mpv, MpvError, MpvEvent,
     NativeWaylandDisplay, OpenGlRenderer, PlaybackDiagnostics, PlaybackState, RawScreenshot,
-    RenderTargetSize, RenderUpdate, RenderUpdateHandle, SubtitleLayout, Track, TrackKind,
-    VideoDimensions, WaylandDmabufTarget, WaylandPresentationFeedback,
+    RenderTargetSize, RenderUpdate, RenderUpdateHandle, SeekUnderWay, SubtitleLayout, Track,
+    TrackKind, VideoDimensions, WaylandDmabufTarget, WaylandPresentationFeedback,
     audio_device_observation_available, current_gl_renderer, current_render_target_size,
     edl_restricts_callbacks, error_description, resolve_render_target_size, software_render_format,
 };
