@@ -21,6 +21,29 @@ private struct ReplayConnectionSettings: Codable {
         ]
     }
 
+    private struct Enrollment: Decodable {
+        let account: String
+        let connection: ReplayConnectionSettings
+    }
+
+    /// Import a one-time grant delivered to the private app container.
+    static func importGrant(for account: String) -> Self? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let url = caches.appendingPathComponent("OKPlayerReplayEnrollment.json")
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let size = values.fileSize, (1...16384).contains(size),
+              let data = try? Data(contentsOf: url),
+              let grant = try? JSONDecoder().decode(Enrollment.self, from: data),
+              grant.account == account, grant.connection.save(for: account) else {
+            return nil
+        }
+        try? FileManager.default.removeItem(at: url)
+        return grant.connection
+    }
+
     static func load(for account: String) -> Self? {
         var query = Self.query(for: account)
         query[kSecReturnData as String] = true
@@ -198,7 +221,9 @@ struct TVReplayLibrary: View {
             }
         }
         .task {
-            if let settings = ReplayConnectionSettings.load(for: account), await connection.configure(settings) {
+            if let settings = ReplayConnectionSettings.importGrant(for: account)
+                ?? ReplayConnectionSettings.load(for: account),
+                await connection.configure(settings) {
                 address = settings.address
                 await refresh()
             } else {
