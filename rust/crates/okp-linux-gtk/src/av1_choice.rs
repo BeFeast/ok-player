@@ -58,6 +58,17 @@ pub(crate) fn row(state: &PlayerState) -> Option<(String, bool)> {
     Some((format!("{height}AV1 (needs a faster computer)"), offer.on))
 }
 
+/// The row, if `query` finds it: by its label, or by what it is about.
+pub(crate) fn found(state: &PlayerState, query: &str) -> Option<(String, bool)> {
+    let query = query.trim().to_lowercase();
+    row(state).filter(|(label, _)| {
+        label.to_lowercase().contains(&query)
+            || ["video codec", "h.264", "h264"]
+                .iter()
+                .any(|word| word.contains(&query))
+    })
+}
+
 /// Whether the viewer has chosen AV1 for `page`, now or when it was open before.
 pub(crate) fn wanted(state: &PlayerState, page: &str) -> bool {
     if state.av1.refused.as_deref() == Some(page) {

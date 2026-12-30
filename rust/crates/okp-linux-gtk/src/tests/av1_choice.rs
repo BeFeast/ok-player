@@ -7,8 +7,23 @@ use okp_core::url_resolver::{Av1Video, ResolvedUrlStream, UrlResolverMode, parse
 const PAGE: &str = "https://www.youtube.com/watch?v=fixture0797";
 const OTHER: &str = "https://www.youtube.com/watch?v=fixture0798";
 
+/// The player's own tools, up to date, so that no open waits for a download. yt-dlp finds
+/// nothing: the stream comes from the guest resolver of the test.
+fn install_tools(root: &Path) {
+    use okp_core::managed_tools::{ManagedTool, ToolSpec};
+    for spec in [ToolSpec::yt_dlp(), ToolSpec::deno()].into_iter().flatten() {
+        let name = spec.name;
+        let tool = ManagedTool::new(root, spec).executable_path();
+        fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        okp_test_fixtures::write_executable(&tool, "#!/bin/sh\nexit 1\n");
+        let state = root.join("tools").join(name).join("state.json");
+        fs::write(state, r#"{"checked_at":4102444800}"#).unwrap();
+    }
+}
+
 /// Pages that all have the same picture in both. Nothing answers at the addresses.
 fn player(root: &Path) -> Rc<RefCell<PlayerState>> {
+    install_tools(root);
     let state = PlayerState {
         mpv: Some(Mpv::new().unwrap()),
         history: history::HistoryStore::open_test(root.join("history.json")),
@@ -132,5 +147,81 @@ fn a_private_session_leaves_no_choice_of_av1() {
         assert_eq!(remembered(&state, PAGE), None);
         let file = fs::read_to_string(root.path().join("history.json")).unwrap_or_default();
         assert!(!file.contains("av1"), "{file}");
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn the_search_of_the_menu_finds_av1_and_enter_takes_it() {
+    on_gtk_thread(|| {
+        let root = tempfile::tempdir().unwrap();
+        let state = player(root.path());
+        assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+        assert_eq!(plays(&state).0, "h264");
+        let window = gtk::ApplicationWindow::builder().build();
+        let more = gtk::MenuButton::new();
+        let popover = gtk::Popover::new();
+        more.set_popover(Some(&popover));
+        window.set_child(Some(&more));
+        window.present();
+        settle_main_loop(20);
+        let reach = PlayerCommandReach {
+            play: gtk::Button::new(),
+            screenshot: gtk::Button::new(),
+            fullscreen: gtk::Button::new(),
+            chapters: gtk::Button::new(),
+            window_bounds: Rc::new(RefCell::new(None)),
+        };
+        let search = || {
+            populate_command_popover(
+                &popover,
+                &window,
+                Rc::clone(&state),
+                Rc::new(StatusToast::new()),
+                &reach,
+                PlayerCommandSurface::More,
+            );
+            let entry = descendants_with_class(popover.upcast_ref(), "okp-command-search");
+            entry[0].clone().downcast::<gtk::Entry>().unwrap()
+        };
+        let labels = || -> Vec<String> {
+            let rows = descendants_with_class(popover.upcast_ref(), "okp-command-results");
+            let mut found = Vec::new();
+            let mut left = vec![rows[0].clone()];
+            while let Some(widget) = left.pop() {
+                if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                    found.push(label.text().to_string());
+                }
+                let mut child = widget.last_child();
+                while let Some(widget) = child {
+                    child = widget.prev_sibling();
+                    left.push(widget);
+                }
+            }
+            found
+        };
+        let av1 = "1080p · AV1 (needs a faster computer)";
+        popover.popup();
+        let entry = search();
+        for query in ["av1", "AV1", "h.264"] {
+            entry.set_text(query);
+            assert_eq!(labels(), [av1], "{query}");
+        }
+        // Media Information is about the codec too.
+        entry.set_text("codec");
+        assert_eq!(labels().last().unwrap(), av1);
+        // Behind the commands of the menu, because Enter takes the first one.
+        entry.set_text("a");
+        let all = labels();
+        assert!(all.len() > 2 && all.last().unwrap() == av1, "{all:?}");
+        entry.set_text("av1");
+        entry.emit_activate();
+        assert_eq!(plays(&state).0, "av1");
+
+        // A video without the choice: nothing is found.
+        state.borrow_mut().av1 = Av1Choice::default();
+        search().set_text("av1");
+        assert!(labels().contains(&"No commands found".to_owned()));
+        window.destroy();
     });
 }

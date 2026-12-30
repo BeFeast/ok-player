@@ -438,6 +438,29 @@ fn searchable_player_command_content(
     shell
 }
 
+/// The choice of AV1 for the open video, if it has one that `query` finds.
+fn append_av1_row(
+    rows_host: &gtk::Box,
+    focus_rows: &Rc<RefCell<Vec<gtk::Button>>>,
+    query: &str,
+    popover: &gtk::Popover,
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &Rc<StatusToast>,
+) {
+    let Some((label, on)) = crate::av1_choice::found(&state.borrow(), query) else {
+        return;
+    };
+    let button = command_row_button(&label, true, on, None);
+    let (popover, state) = (popover.clone(), Rc::clone(state));
+    let status_toast = Rc::clone(status_toast);
+    button.connect_clicked(move |_| {
+        popover.popdown();
+        crate::av1_choice::toggle(&state, &status_toast);
+    });
+    rows_host.append(&button);
+    focus_rows.borrow_mut().push(button);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_player_command_rows(
     rows_host: &gtk::Box,
@@ -485,18 +508,8 @@ fn render_player_command_rows(
                     surface,
                 );
             }
-            if page == PlayerCommandMenuPage::Video
-                && let Some((label, on)) = crate::av1_choice::row(&state.borrow())
-            {
-                let button = command_row_button(&label, true, on, None);
-                let (popover, state) = (popover.clone(), Rc::clone(&state));
-                let status_toast = Rc::clone(&status_toast);
-                button.connect_clicked(move |_| {
-                    popover.popdown();
-                    crate::av1_choice::toggle(&state, &status_toast);
-                });
-                rows_host.append(&button);
-                focus_rows.borrow_mut().push(button);
+            if page == PlayerCommandMenuPage::Video {
+                append_av1_row(rows_host, focus_rows, "", popover, &state, &status_toast);
             }
             if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                 eprintln!(
@@ -552,7 +565,8 @@ fn render_player_command_rows(
         }
     } else {
         let filtered = player_commands::filter_player_commands(commands, query);
-        if filtered.is_empty() {
+        let av1 = crate::av1_choice::found(&state.borrow(), query).is_some();
+        if filtered.is_empty() && !av1 {
             let empty = gtk::Box::new(gtk::Orientation::Vertical, 4);
             empty.add_css_class("okp-command-no-results");
             let title = gtk::Label::new(Some("No commands found"));
@@ -583,6 +597,8 @@ fn render_player_command_rows(
                 surface,
             );
         }
+        // Last, so that Enter after a short query does not change the picture.
+        append_av1_row(rows_host, focus_rows, query, popover, &state, &status_toast);
     }
 
     let row_snapshot = focus_rows.borrow().clone();
