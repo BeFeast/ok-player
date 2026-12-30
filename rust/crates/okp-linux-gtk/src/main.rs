@@ -454,6 +454,8 @@ struct PlayerState {
     /// The subtitle files beside the open film on its server.
     server_subtitles: okp_core::jellyfin::SubtitleLoader,
     server_film: file_choices::ServerFilm,
+    /// Which way the engine lays the subtitle lines out.
+    text_direction: Option<okp_session::text_direction::TextDirection>,
     /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
     kept_pictures: Option<PathBuf>,
     pending_subtitles: Vec<PathBuf>,

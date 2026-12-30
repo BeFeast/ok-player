@@ -39,6 +39,23 @@ const LEGACY_TRANSPARENT_SUBTITLE_BACKGROUND: &str = "0.0/0.0";
 const TEXT_DIRECTION_OPTIONS: [&str; 2] = ["sub-ass-force-style", "sub-ass-style-overrides"];
 /// libass: the base direction of a line is that of its first letter.
 const FOLLOW_TEXT_DIRECTION: &str = "Encoding=-1";
+/// Later libmpv follows the text by itself, and this lays the lines out from the left again.
+const FROM_THE_LEFT_OPTION: &str = "sub-vsfilter-bidi-compat";
+/// A style for a name that no file has, so it changes nothing. libmpv builds a track anew only when
+/// the list of styles changes, and one that has been on the screen keeps its direction until then.
+/// A style without a name would also replace the direction that an ASS file has set for itself.
+const BUILD_ANEW: &str = "ok-player-from-the-left.Encoding=1";
+
+/// Which way the lines of the subtitles on the screen are laid out. Both subtitles share it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitleLayout {
+    /// Each line takes the direction of its own text.
+    FollowText,
+    /// The same, with an ASS file on the screen, which must keep what its styles say.
+    KeepAuthored,
+    /// Text files that were typed for a layout from the left. ASS files keep theirs here too.
+    FromTheLeft,
+}
 const DEFERRED_TERMINATE_TIMEOUT: Duration = Duration::from_millis(250);
 const WAYLAND_EMBED_DISPLAY_OPTION: &str = "wayland-embed-display";
 const WAYLAND_EMBED_PARENT_OPTION: &str = "wayland-embed-parent";
@@ -1715,9 +1732,9 @@ impl Mpv {
         self.set_option_if_supported("secondary-sub-ass-override", "scale")?;
         // libass lays every line out from the left unless it is told to look at the text.
         // The session turns this off for the tracks it would harm.
-        self.viewer_chose_direction = options
-            .iter()
-            .any(|(name, _)| TEXT_DIRECTION_OPTIONS.contains(&name.as_str()));
+        self.viewer_chose_direction = options.iter().any(|(name, _)| {
+            TEXT_DIRECTION_OPTIONS.contains(&name.as_str()) || name == FROM_THE_LEFT_OPTION
+        });
         #[cfg(target_os = "macos")]
         if !self.viewer_chose_direction {
             self.set_option_if_supported(TEXT_DIRECTION_OPTIONS[0], FOLLOW_TEXT_DIRECTION)?;
@@ -2856,18 +2873,28 @@ impl Mpv {
         self.command(&["set", "sid", &value])
     }
 
-    /// Only the Mac's libmpv has been looked at with this, and the viewer's mpv.conf decides.
+    /// Only the libmpv of the Mac and of Linux have been looked at with this, and the viewer's
+    /// mpv.conf decides.
     pub fn offers_subtitle_text_direction(&self) -> bool {
-        cfg!(target_os = "macos") && !self.viewer_chose_direction
+        cfg!(any(target_os = "macos", target_os = "linux")) && !self.viewer_chose_direction
     }
 
-    /// Take the direction of each subtitle line from its text, or lay all of them out from the
-    /// left. Without the offer above nothing changes.
-    pub fn follow_subtitle_text_direction(&self, follow: bool) -> Result<(), MpvError> {
+    /// Without the offer above nothing changes.
+    pub fn set_subtitle_layout(&self, layout: SubtitleLayout) -> Result<(), MpvError> {
         if !self.offers_subtitle_text_direction() {
             return Ok(());
         }
-        let style = if follow { FOLLOW_TEXT_DIRECTION } else { "" };
+        let is_from_the_left = layout == SubtitleLayout::FromTheLeft;
+        let from_the_left = if is_from_the_left { "yes" } else { "no" };
+        let follows_by_itself = self
+            .set_string_property(&format!("options/{FROM_THE_LEFT_OPTION}"), from_the_left)
+            .is_ok();
+        let style = match (follows_by_itself, layout) {
+            (true, SubtitleLayout::FromTheLeft) => BUILD_ANEW,
+            // An older libmpv has only the style, and it reaches ASS files too.
+            (false, SubtitleLayout::FollowText) => FOLLOW_TEXT_DIRECTION,
+            _ => "",
+        };
         self.command(&["set", TEXT_DIRECTION_OPTIONS[0], style])
     }
 
@@ -5530,6 +5557,80 @@ mod tests {
     }
 
     #[test]
+    fn languages_in_a_subs_folder_are_offered_and_only_the_preferred_one_comes_on() {
+        if !enter_real_mpv_case(
+            "subs-folder",
+            "player::tests::languages_in_a_subs_folder_are_offered_and_only_the_preferred_one_comes_on",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-subs-folder");
+        let media = root.path().join("Film.ppm");
+        write_codec_neutral_media_fixture(&media);
+        fs::create_dir(root.path().join("Subs")).unwrap();
+        for name in ["2_Arabic.srt", "3_English.srt", "4_Hebrew.srt"] {
+            let cue = "1\n00:00:00,000 --> 00:00:02,000\nCUE\n";
+            fs::write(root.path().join("Subs").join(name), cue).unwrap();
+        }
+        let cue = "1\n00:00:00,000 --> 00:00:02,000\nCUE\n";
+        let forced = root.path().join("Subs/1_Hebrew.forced.srt");
+        fs::write(&forced, cue).unwrap();
+        let beside = |name: &str| root.path().join(name);
+        for (neighbour, preferred, expected) in [
+            (None, "", None),
+            (None, "heb,he", Some("Hebrew")),
+            (Some("Film.en.srt"), "heb,he", Some("Hebrew")),
+            (Some("Film.en.srt"), "", Some("English")),
+            (Some("Film.srt"), "heb,he", Some("Film.srt")),
+            (Some("Film.scribe.srt"), "heb,he", Some("Scribe")),
+        ] {
+            for name in ["Film.en.srt", "Film.srt", "Film.scribe.srt"] {
+                if neighbour == Some(name) {
+                    fs::write(beside(name), cue).unwrap();
+                } else if beside(name).exists() {
+                    fs::remove_file(beside(name)).unwrap();
+                }
+            }
+            let options = [
+                ("vo", "null"),
+                ("ao", "null"),
+                ("pause", "yes"),
+                ("slang", preferred),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+            let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+            mpv.start_event_pump_without_audio_devices();
+            mpv.load_file(&media).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let subtitles = loop {
+                let loaded = mpv
+                    .take_lifecycle_events()
+                    .iter()
+                    .any(|event| matches!(event, MpvEvent::FileLoaded { .. }));
+                if loaded {
+                    let mut tracks = mpv.observed_tracks();
+                    tracks.retain(|track| track.kind == TrackKind::Subtitle);
+                    break tracks;
+                }
+                assert!(Instant::now() < deadline, "film failed to open");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let titles: Vec<_> = subtitles
+                .iter()
+                .filter_map(|t| t.title.as_deref())
+                .collect();
+            let folder = ["Arabic", "English", "Hebrew", "Hebrew (Forced)"];
+            assert_eq!(titles[titles.len() - 4..], folder);
+            let on = subtitles.iter().find(|track| track.selected);
+            assert_eq!(
+                on.and_then(|t| t.title.as_deref()),
+                expected,
+                "{subtitles:?}"
+            );
+        }
+    }
+
+    #[test]
     fn language_tagged_audio_sidecar_is_selectable_without_replacing_main_audio() {
         if !enter_real_mpv_case(
             "audio-sidecar",
@@ -5696,10 +5797,203 @@ mod tests {
         };
         let mpv = test_mpv();
         assert_eq!(style(&mpv), "Encoding=-1");
-        mpv.follow_subtitle_text_direction(false).unwrap();
+        mpv.set_subtitle_layout(SubtitleLayout::KeepAuthored)
+            .unwrap();
         assert_eq!(style(&mpv), "");
-        mpv.follow_subtitle_text_direction(true).unwrap();
+        mpv.set_subtitle_layout(SubtitleLayout::FollowText).unwrap();
         assert_eq!(style(&mpv), "Encoding=-1");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_track_is_laid_out_from_the_left_only_when_it_needs_that() {
+        if !enter_real_mpv_case(
+            "text-direction",
+            "player::tests::a_track_is_laid_out_from_the_left_only_when_it_needs_that",
+        ) {
+            return;
+        }
+        let read = |mpv: &Mpv, name: &str| mpv.reader().get_string(name).ok().flatten();
+        let mpv = test_mpv();
+        let by_itself = read(&mpv, "options/sub-vsfilter-bidi-compat").is_some();
+        assert!(mpv.offers_subtitle_text_direction());
+        for (layout, compat, style) in [
+            (
+                SubtitleLayout::FromTheLeft,
+                "yes",
+                if by_itself { BUILD_ANEW } else { "" },
+            ),
+            (SubtitleLayout::KeepAuthored, "no", ""),
+            (
+                SubtitleLayout::FollowText,
+                "no",
+                if by_itself { "" } else { "Encoding=-1" },
+            ),
+        ] {
+            mpv.set_subtitle_layout(layout).unwrap();
+            if by_itself {
+                assert_eq!(
+                    read(&mpv, "options/sub-vsfilter-bidi-compat").as_deref(),
+                    Some(compat)
+                );
+            }
+            let set = read(&mpv, "options/sub-ass-force-style").unwrap_or_default();
+            assert_eq!(set, style, "libmpv reads an empty list as nothing");
+        }
+        let own = [("sub-vsfilter-bidi-compat".to_owned(), "yes".to_owned())];
+        if by_itself {
+            let mpv = Mpv::new_with_options("no", &own).unwrap();
+            assert!(!mpv.offers_subtitle_text_direction(), "the viewer decides");
+        }
+    }
+
+    /// What the viewer sees, as the bytes of a picture: libmpv draws the same one for the same text.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ass_file_is_drawn_as_its_own_styles_say_in_every_layout() {
+        if !enter_real_mpv_case(
+            "authored-direction",
+            "player::tests::an_ass_file_is_drawn_as_its_own_styles_say_in_every_layout",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-authored-direction");
+        let media = root.path().join("Film.ppm");
+        write_picture(&media, 640, 360);
+        let line = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}.";
+        let ass = |name: &str, encoding: i32, align: u8| {
+            let path = root.path().join(name);
+            let script = format!(
+                "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n[V4+ Styles]\n\
+                 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, \
+                 BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, \
+                 BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+                 Style: Default,sans-serif,60,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,\
+                 100,100,0,0,1,2,0,{align},10,10,10,{encoding}\n\n[Events]\n\
+                 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                 Dialogue: 0,0:00:00.00,0:01:00.00,Default,,0,0,0,,{line}\n"
+            );
+            fs::write(&path, script).unwrap();
+            path
+        };
+        let by_text = ass("by-text.ass", -1, 8);
+        let from_left = ass("from-left.ass", 1, 8);
+        let srt = root.path().join("typed.srt");
+        fs::write(&srt, format!("1\n00:00:00,000 --> 00:01:00,000\n{line}\n")).unwrap();
+
+        // A new engine for each picture: what it draws after going through `layouts`. The files come
+        // with the film, because libmpv 0.37 draws none that is added to a picture standing still.
+        let draw =
+            |files: [Option<&Path>; 2], options: &[(&str, &str)], layouts: &[SubtitleLayout]| {
+                let paths: Vec<_> = files
+                    .into_iter()
+                    .flatten()
+                    .map(|path| path.to_str().unwrap())
+                    .collect();
+                let shown = files.iter().flatten().count();
+                let slot = |number: usize| {
+                    if shown < number {
+                        "no".to_owned()
+                    } else {
+                        number.to_string()
+                    }
+                };
+                let (paths, first, second) = (paths.join(":"), slot(1), slot(2));
+                let options: Vec<_> = [("vo", "null"), ("ao", "null"), ("pause", "yes")]
+                    .iter()
+                    .chain([("image-display-duration", "inf"), ("sub-auto", "no")].iter())
+                    .chain([("sub-files", paths.as_str()), ("sid", &first)].iter())
+                    .chain([("secondary-sid", second.as_str())].iter())
+                    .chain(options)
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect();
+                let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+                mpv.start_event_pump_without_audio_devices();
+                mpv.load_file(&media).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !mpv
+                    .take_lifecycle_events()
+                    .iter()
+                    .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+                {
+                    assert!(Instant::now() < deadline, "film failed to open");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let picture = root.path().join("shown.png");
+                // There is no picture at first, and a change takes a moment: one that stays counts.
+                let shot = || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let (mut last, mut same) = (Vec::new(), 0);
+                    while same < 3 {
+                        assert!(Instant::now() < deadline, "no picture stays");
+                        std::thread::sleep(Duration::from_millis(50));
+                        let path = picture.to_str().unwrap();
+                        if mpv
+                            .command(&["screenshot-to-file", path, "subtitles"])
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let now = fs::read(&picture).unwrap();
+                        same = if now == last { same + 1 } else { 0 };
+                        last = now;
+                    }
+                    last
+                };
+                let mut shown = shot();
+                for layout in layouts {
+                    mpv.set_subtitle_layout(*layout).unwrap();
+                    // In a pause libmpv can show nothing after a second change, until it seeks,
+                    // plays or gets a track chosen.
+                    mpv.command(&["seek", "0", "absolute+exact"]).unwrap();
+                    shown = shot();
+                }
+                shown
+            };
+        use SubtitleLayout::{FollowText, FromTheLeft, KeepAuthored};
+        let empty = draw([None, None], &[], &[]);
+        let alone = |file, layouts: &[_]| {
+            let shown = draw([Some(file), None], &[], layouts);
+            assert!(shown != empty, "nothing is drawn after {layouts:?}");
+            shown
+        };
+        let authored = alone(&by_text, &[]);
+        assert!(
+            authored != alone(&from_left, &[]),
+            "the picture does not tell the direction"
+        );
+        assert!(authored == alone(&by_text, &[KeepAuthored]));
+
+        let probe = Mpv::new_with_options("no", &[]).unwrap();
+        let compat = "sub-vsfilter-bidi-compat";
+        if !matches!(
+            probe.reader().get_string(&format!("options/{compat}")),
+            Ok(Some(_))
+        ) {
+            eprintln!("{SKIPPED}layouts beside an ASS file: this libmpv has one style for all");
+            return;
+        }
+        for layouts in [
+            &[FollowText][..],
+            &[FromTheLeft],
+            &[FromTheLeft, KeepAuthored],
+        ] {
+            assert!(authored == alone(&by_text, layouts), "{layouts:?}");
+        }
+        // A text file does change, on the screen and back.
+        let left = draw([Some(&srt), None], &[(compat, "yes")], &[]);
+        let follows = draw([Some(&srt), None], &[(compat, "no")], &[]);
+        assert!(left != follows);
+        assert!(left == alone(&srt, &[FromTheLeft]));
+        assert!(left == alone(&srt, &[FollowText, FromTheLeft]));
+        assert!(follows == alone(&srt, &[FromTheLeft, FollowText]));
+        // Together: the ASS file keeps its direction beside a text file laid out from the left.
+        for pair in [[&srt, &by_text], [&by_text, &srt]] {
+            let pair = pair.map(|path| Some(path.as_path()));
+            let both = draw(pair, &[(compat, "yes")], &[]);
+            assert!(both == draw(pair, &[], &[KeepAuthored, FromTheLeft]));
+            assert!(both != draw(pair, &[], &[KeepAuthored]));
+        }
     }
 
     #[cfg(target_os = "macos")]

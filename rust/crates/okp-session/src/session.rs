@@ -10269,8 +10269,8 @@ impl State {
         if engine.offers_subtitle_text_direction() {
             let shown = self.tracks.shown_subtitles();
             self.text_direction
-                .update(self.source_generation, shown, |follow| {
-                    engine.follow_subtitle_text_direction(follow)
+                .update(self.source_generation, shown, |layout| {
+                    engine.set_subtitle_layout(layout)
                 });
         }
         let playback = observation.playback;
@@ -10768,7 +10768,7 @@ mod tests {
         subtitle_now: Mutex<Option<(Option<i64>, f64)>>,
         on_question: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         subtitle_styles: Mutex<Vec<Vec<(String, String)>>>,
-        text_directions: Mutex<Vec<bool>>,
+        subtitle_layouts: Mutex<Vec<okp_mpv::SubtitleLayout>>,
         no_text_direction: AtomicBool,
         subtitle_positions: Mutex<Vec<f64>>,
         subtitle_languages: Mutex<Vec<String>>,
@@ -11070,8 +11070,8 @@ mod tests {
             !self.0.no_text_direction.load(Ordering::SeqCst)
         }
 
-        fn follow_subtitle_text_direction(&self, follow: bool) -> Result<(), String> {
-            lock(&self.0.text_directions).push(follow);
+        fn set_subtitle_layout(&self, layout: okp_mpv::SubtitleLayout) -> Result<(), String> {
+            lock(&self.0.subtitle_layouts).push(layout);
             Ok(())
         }
 
