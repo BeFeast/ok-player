@@ -4,6 +4,7 @@
 use super::{
     Failure, ReportCancellation, Server, Viewing,
     kept::{Arrival, CopyProof, Playback, Sample},
+    store::Mark,
     timestamp, uuid,
 };
 use crate::jellyfin::direct::options::revision;
@@ -192,12 +193,17 @@ impl Viewing {
                 return Ok(());
             };
             let last = profile.latest(item);
-            // A title with one file that was seen to its end begins anew, also when the last word
-            // came from an older version and has a name that nobody can make out any more.
-            let over = !multiple
-                && row["multiple"] != true
-                && last.is_some_and(|mark| mark.finished && !file.has(&mark.revision));
-            let local = profile.place_in(item, &file).filter(|_| !over);
+            // The viewer went back to an older version for a while and saw the film to its end
+            // there. That has a name of the older kind, which nobody may be able to make out any
+            // more. A name of the new kind tells that it was another file.
+            let over = |place: &&Mark| {
+                let end = last.filter(|mark| mark.finished && !file.has(&mark.revision));
+                !multiple
+                    && row["multiple"] != true
+                    && !SameFile::is_former(&place.revision)
+                    && end.is_some_and(|mark| SameFile::is_former(&mark.revision))
+            };
+            let local = profile.place_in(item, &file).filter(|place| !over(place));
             // UserData belongs to the item. After an edition change it cannot
             // establish a point or authorise a report for the new timeline. Nor after another
             // edition went: the server may have the place of that one.
@@ -226,9 +232,12 @@ impl Viewing {
             }
             if lists_its_own {
                 // The last place kept here counts, whatever file it was in, unless the server knows
-                // a later one. That one is of the title and says nothing among several files.
+                // a later one. That one is of the title and says nothing among several files, nor
+                // after one of them went.
                 let alone = !multiple && row["multiple"] != true && !row["device"].is_string();
-                main = if alone && last.is_none_or(|mark| mark.when < raw_date) {
+                let older =
+                    |mark: &Mark| mark.when < raw_date && !file.was_among_others(&mark.revision);
+                main = if alone && last.is_none_or(older) {
                     row["position"].as_f64().unwrap_or(0.0)
                 } else {
                     let here = last.filter(|mark| !mark.finished && file.has(&mark.revision));

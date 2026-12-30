@@ -75,8 +75,13 @@ impl SameFile {
         match &self.named {
             Named::ByFile { digest, .. } if self.multiple => format!("{AMONG_OTHERS}{digest}"),
             Named::ByFile { digest, .. } => format!("{ALONE}{digest}"),
-            Named::ByRevision(revision) => self.also.as_ref().unwrap_or(revision).clone(),
+            Named::ByRevision(revision) => revision.clone(),
         }
+    }
+
+    /// Whether an older version than this one gave the name. It can be of any file then.
+    pub(in crate::jellyfin) fn is_former(name: &str) -> bool {
+        Self::key(name) == name
     }
 
     /// What two names of one file have in common.
@@ -121,6 +126,11 @@ impl SameFile {
     /// title is one in this file, too: with other files it can be that of another one.
     pub(in crate::jellyfin) fn is_the_title(&self, name: &str) -> bool {
         !self.multiple && self.place(name) == Some(true)
+    }
+
+    /// The last place kept in the title has this name, and the title had other files then.
+    pub(in crate::jellyfin) fn was_among_others(&self, name: &str) -> bool {
+        name.starts_with(AMONG_OTHERS) || self.place(name) == Some(false)
     }
 
     pub(in crate::jellyfin) fn also(&mut self, name: String) {

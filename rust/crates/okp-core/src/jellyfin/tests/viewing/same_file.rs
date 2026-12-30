@@ -453,3 +453,25 @@ fn a_film_that_an_older_version_saw_to_its_end_begins_anew() {
     });
     assert_eq!(film.again["resumeAt"], 0.0);
 }
+
+/// The last word on the title is that another file was seen to its end, and that file went.
+#[test]
+fn the_end_of_another_file_leaves_the_place_in_this_one() {
+    let other = "files:Ubg0okSISgziPvOiWYsheC2rjr/6xGeNJLsuJakyDI0=";
+    // Also when the version before this one wrote all of it.
+    for (old, end) in [(None, other), (Some(OLD_ALONE), OLD_HEBREW)] {
+        let film = watched_then(ALONE, ALONE, false, |book| {
+            let marks = book["marks"].as_array_mut().unwrap();
+            if let Some(old) = old {
+                marks[0]["revision"] = old.into();
+            }
+            let mut last = marks[0].clone();
+            last["revision"] = end.into();
+            last["when"] = (last["when"].as_u64().unwrap() + 1).into();
+            last["position"] = 0.0.into();
+            last["finished"] = true.into();
+            marks.insert(0, last);
+        });
+        assert_eq!(film.again["resumeAt"], 410.0, "{end}");
+    }
+}
