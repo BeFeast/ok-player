@@ -1328,8 +1328,9 @@ fn a_remembered_file_belongs_to_the_session_it_was_chosen_in() {
 
 const FILM: &str = "00000000000000000000000000000003";
 
-/// A Jellyfin server with one film. It answers 503 to everything while it is `away`.
-fn server_of_one_film(away: Arc<std::sync::atomic::AtomicBool>) -> String {
+/// A Jellyfin server with one film. It gives an empty answer with the status `fails` to everything
+/// while that is not 0.
+fn server_of_one_film(fails: Arc<std::sync::atomic::AtomicU16>) -> String {
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
 
@@ -1351,12 +1352,13 @@ fn server_of_one_film(away: Arc<std::sync::atomic::AtomicBool>) -> String {
                 }
             }
             reader.read_exact(&mut vec![0; size]).unwrap();
-            if away.load(std::sync::atomic::Ordering::SeqCst) {
-                socket
-                    .write_all(
-                        b"HTTP/1.1 503 Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .unwrap();
+            let status = fails.load(std::sync::atomic::Ordering::SeqCst);
+            if status != 0 {
+                write!(
+                    socket,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
                 continue;
             }
             if first.contains("/Videos/") {
@@ -1479,10 +1481,10 @@ fn a_film_that_the_viewer_goes_back_to_goes_on_where_it_was_left() {
 #[test]
 fn a_row_that_fails_and_one_that_opens_again_are_reported_with_the_same_title() {
     use serde_json::{Value, json};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU16, Ordering};
 
-    let away = Arc::new(AtomicBool::new(false));
-    let address = server_of_one_film(Arc::clone(&away));
+    let fails = Arc::new(AtomicU16::new(0));
+    let address = server_of_one_film(Arc::clone(&fails));
     let dir = tempfile::tempdir().unwrap();
     let mut library = okp_core::jellyfin::Jellyfin::default();
     let mut request = |ask: Value| -> Value {
@@ -1515,16 +1517,27 @@ fn a_row_that_fails_and_one_that_opens_again_are_reported_with_the_same_title() 
     assert_eq!(playlist.take_changed(), None);
 
     let opens = || okp_core::jellyfin::DirectStream::open(&stream).is_some();
-    away.store(true, Ordering::SeqCst);
+    fails.store(503, Ordering::SeqCst);
+    assert!(!opens());
+    assert_eq!(playlist.take_changed().as_ref(), Some(&before));
+    let row = playlist.queue_view(Some("Film")).rows[0].clone();
+    assert_eq!(row.title, "Film");
+    assert_eq!(
+        row.reason_beside_title(),
+        Some("Jellyfin server unavailable")
+    );
+    assert!(!opens(), "a Retry that fails as well");
+    assert_eq!(playlist.take_changed(), None, "it looks the same");
+
+    // An answer that is none. The title stays again, and only the reason is another one.
+    fails.store(200, Ordering::SeqCst);
     assert!(!opens());
     assert_eq!(playlist.take_changed().as_ref(), Some(&before));
     let row = playlist.queue_view(Some("Film")).rows[0].clone();
     assert_eq!(row.title, "Film");
     assert_eq!(row.reason_beside_title(), Some("Jellyfin item unavailable"));
-    assert!(!opens(), "a Retry that fails as well");
-    assert_eq!(playlist.take_changed(), None, "it looks the same");
 
-    away.store(false, Ordering::SeqCst);
+    fails.store(0, Ordering::SeqCst);
     assert!(opens());
     assert_eq!(playlist.take_changed().as_ref(), Some(&before));
     let row = playlist.queue_view(Some("Film")).rows[0].clone();

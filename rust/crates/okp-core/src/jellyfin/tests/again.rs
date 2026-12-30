@@ -655,13 +655,17 @@ fn a_row_that_failed_to_open_keeps_its_title_until_the_title_is_hidden() {
     assert_eq!(unavailable_title(stream), title);
     fails(&host.away);
     assert_eq!(unavailable_title(stream), title, "a Retry that failed too");
+    assert_eq!(unavailable_reason(stream), "Jellyfin server unavailable");
     fails(&host.hidden);
     assert_eq!(unavailable_title(stream), None);
+    assert_eq!(unavailable_reason(stream), "Jellyfin item unavailable");
     fails(&host.away);
     assert_eq!(unavailable_title(stream), None, "it stays hidden");
+    assert_eq!(unavailable_reason(stream), "Jellyfin server unavailable");
     assert!(DirectStream::open(stream).is_some());
     assert_eq!(direct_play_title(stream), title);
     assert_eq!(unavailable_title(stream), None);
+    assert!(server_unavailable(stream).is_none());
     client.logout();
     assert_eq!(unavailable_title(stream), None);
 }
