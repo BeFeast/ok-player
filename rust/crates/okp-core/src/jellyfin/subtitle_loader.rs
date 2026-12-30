@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn a_start_removes_what_a_killed_player_left_and_nothing_of_one_that_runs() {
         let folder = tempfile::tempdir().unwrap();
-        let of_running = ServerSubtitle::write(0, "heb", SRT).unwrap();
+        let of_running = ServerSubtitle::write(0, "heb", "srt", SRT).unwrap();
         let running = folder.path().join(format!("{FILE_PREFIX}running.srt"));
         let left = folder.path().join(format!("{FILE_PREFIX}left.srt"));
         let of_page = folder.path().join(".okp-jellyfin-left.rus.srt");
