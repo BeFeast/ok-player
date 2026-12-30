@@ -1683,6 +1683,7 @@ mod tests {
                 start: 1.0,
                 end: 3.0,
                 audio: Some(audio),
+                again: false,
             });
             assert!(path.exists());
             if cancel {
