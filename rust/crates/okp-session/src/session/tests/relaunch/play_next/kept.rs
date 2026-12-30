@@ -114,25 +114,30 @@ fn films_behind_a_file_that_goes_to_the_trash_wait_for_play() {
     assert!(waits(&session) && !opened(&engine));
 }
 
-/// A file waits in front with nothing behind it, and goes to the Trash.
+/// A file waits in front and goes to the Trash. What is behind it waits in its place, until nothing is.
 #[test]
-fn a_file_that_waits_and_goes_to_the_trash_leaves_nothing_waiting() {
+fn what_is_behind_a_waiting_file_that_goes_to_the_trash_waits_in_its_place() {
     let player = Player::new();
     let (session, _) = player.starts(true);
     player.adds(&session, FILM);
-    let file = player.root.path().join("behind.wav");
-    fs::write(&file, b"media").unwrap();
-    let source = MediaSource::local(&file);
-    let add = PlaylistAction::Queue {
-        sources: vec![source.clone()],
-        mode: QueueMode::Append,
-    };
-    assert_eq!(act(&session, add), DispatchResult::Applied {});
+    let files = ["one.wav", "two.wav"].map(|name| player.root.path().join(name));
+    for file in &files {
+        fs::write(file, b"media").unwrap();
+        let add = PlaylistAction::Queue {
+            sources: vec![MediaSource::local(file)],
+            mode: QueueMode::Append,
+        };
+        assert_eq!(act(&session, add), DispatchResult::Applied {});
+    }
     act(&session, PlaylistAction::Remove { index: 0 });
-    assert!(waits(&session));
-    fs::remove_file(&file).unwrap();
-    history(&session, HistoryAction::CommitTrashed { source });
-    assert_eq!(titles(&session), [""; 0]);
+    assert_eq!(titles(&session), ["one.wav", "two.wav"]);
+    for (file, left) in files.iter().zip([&["two.wav"][..], &[]]) {
+        assert!(waits(&session));
+        fs::remove_file(file).unwrap();
+        let source = MediaSource::local(file);
+        history(&session, HistoryAction::CommitTrashed { source });
+        assert_eq!(titles(&session), left);
+    }
     assert!(!waits(&session));
 }
 
