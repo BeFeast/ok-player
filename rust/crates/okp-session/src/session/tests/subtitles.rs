@@ -1458,6 +1458,58 @@ fn drift_uses_two_live_anchors_across_searches_and_never_edits_the_source_or_del
 }
 
 #[test]
+fn a_styled_file_is_searched_stepped_through_and_retimed_as_plain_text() {
+    let dir = unique_temp_dir("okp-session-ass-search");
+    let path = dir.path().join("Jellyfin-3.eng.ass");
+    let script = "[Events]\nFormat: Layer, Start, End, Style, Text\n\
+        Dialogue: 0,0:00:30.00,0:00:32.00,Default,{\\c&H0000FF&}Second, then\n\
+        Dialogue: 0,0:00:10.00,0:00:12.00,Default,First\n";
+    fs::write(&path, script).unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/movie.mkv",
+        vec![mpv_sub(1, "en", "ass", true, path.to_str(), true)],
+    );
+    let anchor = |hit: &SubtitleCueMatchView, first| {
+        let (cue_index, context) = (hit.cue_index, hit.context);
+        let action = SubtitleAction::DriftAnchor {
+            cue_index,
+            context,
+            first,
+        };
+        subtitle_action(&session, action)
+    };
+    let at = |seconds| {
+        handle.publish(
+            |obs| {
+                obs.playback.paused = true;
+                obs.playback.time_pos = Some(seconds);
+            },
+            vec![],
+        );
+    };
+    let first = search_hit(&session, "first");
+    at(11.0);
+    let SubtitleActionResult::Done { message, .. } = anchor(&first, true) else {
+        panic!("the first point was refused");
+    };
+    assert!(message.contains("without the colours"), "{message}");
+    let second = search_hit(&session, "second, then");
+    assert_eq!(second.text, "Second, then");
+    at(31.5);
+    let SubtitleActionResult::RetimedSrt { text } = anchor(&second, false) else {
+        panic!("Expected corrected subtitle copy");
+    };
+    assert_eq!(
+        text,
+        "1\n00:00:11,000 --> 00:00:13,050\nFirst\n\n2\n00:00:31,500 --> 00:00:33,550\nSecond, then\n\n"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), script);
+}
+
+#[test]
 fn dialogue_replay_refuses_a_live_source_without_a_track_or_timeline_change() {
     let dir = unique_temp_dir("okp-session-replay-live");
     let (session, handle) = session_with_profile(dir.path());

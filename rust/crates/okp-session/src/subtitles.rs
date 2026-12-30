@@ -267,18 +267,28 @@ pub(crate) struct CueSync {
 }
 
 impl CueSync {
+    /// The corrected copy is plain text: it has not the look of such a file.
+    pub(crate) fn is_styled(&self) -> bool {
+        let extension = self.path.extension().and_then(|it| it.to_str());
+        extension.is_some_and(|it| {
+            ["ass", "ssa"]
+                .iter()
+                .any(|ass| it.eq_ignore_ascii_case(ass))
+        })
+    }
+
     pub(crate) fn drift_anchor(
         &mut self,
         cue_index: u64,
         position: Option<f64>,
         first: bool,
     ) -> Result<Option<String>, String> {
-        if !self
-            .path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
-        {
-            return Err("Drift correction needs an external SubRip (.srt) file.".to_owned());
+        let is = |wanted: &str| {
+            let extension = self.path.extension();
+            extension.is_some_and(|it| it.eq_ignore_ascii_case(wanted))
+        };
+        if !is("srt") && !self.is_styled() {
+            return Err("Drift correction needs an external SRT or ASS file.".to_owned());
         }
         let cue = self
             .hits

@@ -90,7 +90,7 @@ pub fn retime_srt(
     let mut number = 0;
     for cue in &index.cues {
         let Some(end) = cue.end_seconds else {
-            return Err("Drift correction needs a SubRip (.srt) file.");
+            return Err("Drift correction needs an SRT or ASS file.");
         };
         let start = to_ms(cue.start_seconds).max(0);
         let end = to_ms(end);

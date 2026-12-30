@@ -95,6 +95,10 @@ impl Session {
                 };
                 match sync.drift_anchor(*cue_index, position, *first) {
                     Ok(Some(text)) => return SubtitleActionResult::RetimedSrt { text },
+                    Ok(None) if sync.is_styled() => {
+                        "A marked. Pause on a later line, then choose B to save a plain SRT copy, \
+                         without the colours, fonts and places of this track."
+                    }
                     Ok(None) => {
                         "A marked. Pause on a later line, then choose B to save a plain SRT copy."
                     }

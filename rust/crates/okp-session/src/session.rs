@@ -2530,7 +2530,9 @@ impl Session {
                 if !(2..=3).contains(&language.len())
                     || !language.bytes().all(|b| b.is_ascii_lowercase())
                     || !file.is_absolute()
-                    || file.extension().is_none_or(|ext| ext != "srt")
+                    || file
+                        .extension()
+                        .is_none_or(|ext| ext != "srt" && ext != "ass")
                     || !file.is_file()
                 {
                     return rejected(RejectReason::InvalidArgument);
