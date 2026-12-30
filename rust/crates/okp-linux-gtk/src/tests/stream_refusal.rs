@@ -7,7 +7,7 @@ use okp_core::url_resolver::UrlResolverMode;
 
 const PAGE: &str = "https://music.youtube.com/playlist?list=PLfixture";
 const WATCH: &str = "https://www.youtube.com/watch?v=fixture0009";
-const REFUSED: &str = "ffmpeg: https: HTTP error 403 Forbidden";
+pub(super) const REFUSED: &str = "ffmpeg: https: HTTP error 403 Forbidden";
 
 /// A fake `yt-dlp` that logs every run's arguments and answers with a video
 /// and a separate audio stream that stay valid for hours.

@@ -523,3 +523,226 @@ fn a_file_of_subtitles_that_is_added_ends_the_wish_for_none() {
     player.next(1);
     assert_eq!(player.shown(), own);
 }
+
+const PAGE: &str = "https://www.youtube.com/watch?v=fixture1804";
+const OTHER: &str = "https://www.youtube.com/watch?v=fixture1805";
+
+/// Answers every request with a part of `file`, as a host of streams does.
+fn stream_host(file: Vec<u8>) -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let file = Arc::new(file);
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else { return };
+            let file = Arc::clone(&file);
+            thread::spawn(move || {
+                let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+                let mut from = 0;
+                while let Some(Ok(line)) = lines.next()
+                    && !line.is_empty()
+                {
+                    let line = line.to_ascii_lowercase();
+                    if let Some(range) = line.strip_prefix("range: bytes=") {
+                        from = range.split('-').next().unwrap().parse().unwrap();
+                    }
+                }
+                let (size, rest) = (file.len(), &file[from.min(file.len())..]);
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\n\
+                     Content-Range: bytes {from}-{}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    size - 1,
+                    rest.len()
+                );
+                // The engine leaves when it has enough.
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(rest);
+            });
+        }
+    });
+    port
+}
+
+impl Player {
+    /// Pages that all have the same picture in H.264 and in AV1. yt-dlp knows them only in H.264,
+    /// or not at all.
+    fn with_pages(yt_dlp_answers: bool) -> Self {
+        use okp_core::url_resolver::{Av1Video, UrlResolverMode, parse_yt_dlp_json};
+        let player = Self::new();
+        let PlaylistItem::Local(song) = &player.song else {
+            unreachable!()
+        };
+        let port = stream_host(fs::read(song).unwrap());
+        let root = player.root.path().join("data");
+        super::av1_choice::install_tools(&root);
+        let reply = format!(
+            r#"{{"title":"T","duration":60,"requested_formats":[
+            {{"url":"http://127.0.0.1:{port}/h264","vcodec":"avc1","acodec":"none","height":1080}},
+            {{"url":"http://127.0.0.1:{port}/sound","vcodec":"none","acodec":"opus"}}]}}"#
+        );
+        if yt_dlp_answers {
+            use okp_core::managed_tools::{ManagedTool, ToolSpec};
+            let tool = ManagedTool::new(&root, ToolSpec::yt_dlp().unwrap()).executable_path();
+            let answer = format!(
+                "#!/bin/sh\ncat <<'END'\n{}\nEND\n",
+                reply.replace('\n', " ")
+            );
+            okp_test_fixtures::write_executable(&tool, answer);
+        }
+        let resolves = Arc::new(move |page: &str, _: &_, _: &_| {
+            let mut stream = parse_yt_dlp_json(&reply, page).ok()?;
+            stream.av1 = Some(Av1Video {
+                media_url: format!("http://127.0.0.1:{port}/av1"),
+                content_length: None,
+                ext: None,
+            });
+            Some(stream)
+        });
+        {
+            let resolver = &mut player.state.borrow_mut().url_resolver;
+            let system = UrlResolverMode::System;
+            resolver.configure(system, None, Some(3000)).unwrap();
+            resolver.set_data_dir(Some(root));
+            resolver.configure_access(false, true);
+            resolver.set_guest_resolvers(Some(resolves.clone()), Some(resolves));
+        }
+        player
+    }
+
+    fn page_loads(&self, page: &str) {
+        self.until("the page is resolved", || {
+            poll_url_resolution(&self.state);
+            self.state.borrow().resolved_engine_url.is_some()
+        });
+        self.has_loaded(&PlaylistItem::Url(page.to_owned()));
+    }
+
+    fn open_page(&self, page: &str) {
+        assert_eq!(route_open_url_text(&self.state, page.to_owned()), None);
+        self.page_loads(page);
+    }
+
+    /// The viewer changes between H.264 and AV1.
+    fn change_codec(&self, to: &str) {
+        let on = crate::av1_choice::change(&mut self.state.borrow_mut());
+        assert_eq!(on, Some(to == "av1"));
+        self.page_loads(PAGE);
+        let url = self.state.borrow().resolved_engine_url.clone().unwrap();
+        assert!(url.contains(&format!("/{to}")), "{to}: {url}");
+    }
+
+    fn add(&self, name: &str) -> PathBuf {
+        let file = self.root.path().join(name);
+        fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nA line\n\n").unwrap();
+        assert!(load_subtitle_path(&self.state, file.clone()));
+        file
+    }
+
+    fn number_of(&self, name: &str) -> Option<i64> {
+        let of = |track: &&okp_mpv::Track| {
+            let file = track.external_filename.as_deref();
+            file.is_some_and(|file| Path::new(file).ends_with(name))
+        };
+        self.mpv(|mpv| mpv.observed_tracks().iter().find(of).map(|track| track.id))
+    }
+
+    /// The files of the menu in their order, and the ones that are on.
+    fn has_files(&self, files: &[&str], first: Option<&str>, second: Option<&str>, what: &str) {
+        self.until(&format!("{what}: {files:?} {first:?} {second:?}"), || {
+            let tracks = self.mpv(Mpv::observed_tracks);
+            let subtitles = tracks.iter().filter(|it| it.kind == TrackKind::Subtitle);
+            let names: Vec<_> = subtitles
+                .map(|it| Path::new(it.external_filename.as_deref().unwrap()))
+                .map(|it| it.file_name().unwrap().to_str().unwrap().to_owned())
+                .collect();
+            let shown = self.shown();
+            let on = |name: Option<&str>| name.map(|name| self.number_of(name));
+            names == files
+                && Some(shown.first) == on(first).or(Some(None))
+                && Some(shown.second) == on(second).or(Some(None))
+        });
+    }
+}
+
+#[test]
+fn a_page_that_loads_once_more_has_the_subtitles_that_the_viewer_added() {
+    let player = Player::with_pages(false);
+    let pick = |slot, name: Option<&str>| {
+        let id = name.map(|name| player.number_of(name).unwrap());
+        assert!(pick_track(&player.state, slot, id));
+        player.engine_has_answered(); // one track is not both
+    };
+    let (one, two) = (TrackSlot::Subtitle, TrackSlot::SecondarySubtitle);
+    player.open_page(PAGE);
+    player.add("a.srt");
+    player.has_files(&["a.srt"], Some("a.srt"), None, "added");
+    player.change_codec("av1");
+    player.has_files(&["a.srt"], Some("a.srt"), None, "in AV1");
+
+    let gone = player.add("b.srt");
+    player.add("c.srt");
+    let all = ["a.srt", "b.srt", "c.srt"];
+    player.has_files(&all, Some("c.srt"), None, "three");
+    pick(one, Some("b.srt"));
+    pick(two, Some("a.srt"));
+    adjust_subtitle_delay(&player.state, 0.25);
+    player.has_files(&all, Some("b.srt"), Some("a.srt"), "picked");
+    for codec in ["h264", "av1", "h264"] {
+        player.change_codec(codec);
+        player.has_files(&all, Some("b.srt"), Some("a.srt"), codec);
+        player.until("the delay", || player.shown().subtitle_delay == 0.25);
+    }
+
+    // A file that is gone leaves nothing in its place, and the others stay.
+    fs::remove_file(gone).unwrap();
+    player.change_codec("av1");
+    player.has_files(&["a.srt", "c.srt"], None, Some("a.srt"), "one is gone");
+    pick(two, None);
+    pick(one, Some("c.srt"));
+    pick(one, None);
+    player.change_codec("h264");
+    player.has_files(&["a.srt", "c.srt"], None, None, "off");
+}
+
+#[test]
+fn the_subtitles_that_the_viewer_added_stay_with_their_page() {
+    let player = Player::with_pages(false);
+    player.open_page(PAGE);
+    player.add("a.srt");
+    player.has_files(&["a.srt"], Some("a.srt"), None, "added");
+    // Another video opens while this one loads once more.
+    assert!(crate::av1_choice::change(&mut player.state.borrow_mut()).is_some());
+    player.open_page(OTHER);
+    player.has_files(&[], None, None, "another video");
+
+    player.private(true);
+    player.open_page(PAGE);
+    player.has_files(&[], None, None, "a private session");
+    player.add("b.srt");
+    player.has_files(&["b.srt"], Some("b.srt"), None, "added in private");
+    player.private(false);
+    player.open_page(OTHER);
+    player.has_files(&[], None, None, "after the private session");
+}
+
+#[test]
+fn a_refused_stream_leaves_the_subtitles_that_the_viewer_added() {
+    let player = Player::with_pages(true);
+    player.open_page(PAGE);
+    player.add("a.srt");
+    player.add("b.srt");
+    let files = ["a.srt", "b.srt"];
+    player.has_files(&files, Some("b.srt"), None, "added");
+    // yt-dlp takes over from the first stream; the next refusal looks the page up again.
+    for what in ["the first refusal", "the second refusal"] {
+        let url = player.state.borrow().resolved_engine_url.clone();
+        let refused = [super::stream_refusal::REFUSED.to_owned()];
+        assert!(
+            retry_refused_stream(&player.state, url.as_deref(), &refused),
+            "{what}"
+        );
+        player.page_loads(PAGE);
+        player.has_files(&files, Some("b.srt"), None, what);
+    }
+}

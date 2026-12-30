@@ -114,27 +114,29 @@ pub(crate) fn opens(state: &mut PlayerState) {
 
 /// The viewer changes between the two.
 pub(crate) fn toggle(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
-    let mut player = state.borrow_mut();
-    let Some(page) = player.current_url.clone() else {
-        return;
-    };
-    let Some(on) = player.av1.of(Some(&page)).map(|offer| !offer.on) else {
-        return;
-    };
+    if let Some(on) = change(&mut state.borrow_mut()) {
+        status_toast.show(if on {
+            "Changing to AV1 for this video"
+        } else {
+            "Changing to H.264 for this video"
+        });
+    }
+}
+
+/// Load the open video in the other one. Whether that is AV1, or None when there is no choice.
+pub(crate) fn change(player: &mut PlayerState) -> Option<bool> {
+    let page = player.current_url.clone()?;
+    let on = player.av1.of(Some(&page)).map(|offer| !offer.on)?;
     player.av1 = Av1Choice::default();
     crate::file_choices::chose(
-        &mut player,
+        player,
         Preferences {
             av1: Some(on),
             ..Preferences::default()
         },
     );
-    crate::playlist_ops::reopen_url_for_retry(&mut player, page);
-    status_toast.show(if on {
-        "Changing to AV1 for this video"
-    } else {
-        "Changing to H.264 for this video"
-    });
+    crate::playlist_ops::reopen_url_for_retry(player, page);
+    Some(on)
 }
 
 /// The engine could not open the stream. When that was AV1, H.264 plays from the same place.

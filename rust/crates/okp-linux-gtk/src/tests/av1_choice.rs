@@ -9,7 +9,7 @@ const OTHER: &str = "https://www.youtube.com/watch?v=fixture0798";
 
 /// The player's own tools, up to date, so that no open waits for a download. yt-dlp finds
 /// nothing: the stream comes from the guest resolver of the test.
-fn install_tools(root: &Path) {
+pub(super) fn install_tools(root: &Path) {
     use okp_core::managed_tools::{ManagedTool, ToolSpec};
     for spec in [ToolSpec::yt_dlp(), ToolSpec::deno()].into_iter().flatten() {
         let name = spec.name;

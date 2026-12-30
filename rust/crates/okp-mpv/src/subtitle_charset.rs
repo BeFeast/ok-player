@@ -54,6 +54,24 @@ pub(crate) fn add(reader: &RawReader, path: &Path) -> Result<c_int, MpvError> {
     adding_as(reader, path, c"cached")
 }
 
+/// The track of a file that was added to this media before it was loaded once more. It is added
+/// without a change of what is selected, unless it is there already. None when it does not open.
+pub(crate) fn give_back(reader: &RawReader, path: &Path) -> Result<Option<i64>, MpvError> {
+    let there = || -> Result<Option<i64>, MpvError> {
+        let mut tracks = reader.tracks()?.into_iter();
+        let track = tracks.find(|track| {
+            track.kind == TrackKind::Subtitle
+                && track.external_filename.as_deref().map(Path::new) == Some(path)
+        });
+        Ok(track.map(|track| track.id))
+    };
+    if let Some(id) = there()? {
+        return Ok(Some(id));
+    }
+    adding_as(reader, path, c"auto")?;
+    there()
+}
+
 fn adding_as(reader: &RawReader, path: &Path, flag: &CStr) -> Result<c_int, MpvError> {
     let file = path_to_cstring(path)?;
     let (title, language) = names(reader, path);
