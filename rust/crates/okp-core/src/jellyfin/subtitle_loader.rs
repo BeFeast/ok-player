@@ -34,13 +34,13 @@ pub(super) struct SubtitleFile {
 impl SubtitleFile {
     /// Where the next one is to be. Neither the name of the film nor that of the server gets into
     /// the file system.
-    pub(super) fn place(prefix: &str, language: &str) -> PathBuf {
+    pub(super) fn place(prefix: &str, language: &str, format: &str) -> PathBuf {
         let name = uuid::Uuid::new_v4().simple();
-        std::env::temp_dir().join(format!("{prefix}{name}.{language}.srt"))
+        std::env::temp_dir().join(format!("{prefix}{name}.{language}.{format}"))
     }
 
     /// Nothing may be at `path` yet.
-    pub(super) fn write(path: &Path, srt: &str) -> std::io::Result<Self> {
+    pub(super) fn write(path: &Path, text: &str) -> std::io::Result<Self> {
         let mut file = tempfile::Builder::new()
             .prefix(path.file_name().unwrap_or_default())
             .rand_bytes(0)
@@ -52,10 +52,10 @@ impl SubtitleFile {
             if !file.path().exists() {
                 // Another player was at its start and came before the lock.
                 drop(file);
-                return Self::write(path, srt);
+                return Self::write(path, text);
             }
         }
-        file.write_all(srt.as_bytes())?;
+        file.write_all(text.as_bytes())?;
         #[cfg(unix)]
         let (_lock, path) = file.into_parts();
         #[cfg(not(unix))]
@@ -94,12 +94,12 @@ impl ServerSubtitle {
         &self.file.path
     }
 
-    fn write(index: i32, language: &str, srt: &str) -> std::io::Result<Self> {
-        let path = SubtitleFile::place(FILE_PREFIX, language);
+    fn write(index: i32, language: &str, format: &str, text: &str) -> std::io::Result<Self> {
+        let path = SubtitleFile::place(FILE_PREFIX, language, format);
         Ok(Self {
             index,
             language: language.to_owned(),
-            file: SubtitleFile::write(&path, srt)?,
+            file: SubtitleFile::write(&path, text)?,
         })
     }
 }
@@ -159,7 +159,7 @@ impl SubtitleLoader {
     /// is still on its way for the film before is dropped.
     pub fn begin(&mut self, location: &str) {
         let location = location.to_owned();
-        self.begin_with(move |index| subtitles(&location, index));
+        self.begin_with(move |index| subtitles::subtitle_as_written(&location, index));
     }
 
     fn begin_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
@@ -171,7 +171,7 @@ impl SubtitleLoader {
     /// nothing was asked for. What is there stays and does not come again.
     pub fn resume(&mut self, location: &str) {
         let location = location.to_owned();
-        self.resume_with(move |index| subtitles(&location, index));
+        self.resume_with(move |index| subtitles::subtitle_as_written(&location, index));
     }
 
     fn resume_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
@@ -206,8 +206,10 @@ impl SubtitleLoader {
                     }
                     // A file that cannot be read costs only itself.
                     let reply = read(Some(index)).unwrap_or_default();
-                    let srt = reply["srt"].as_str().filter(|srt| !srt.is_empty());
-                    let file = srt.map(|srt| ServerSubtitle::write(index, language, srt));
+                    let file = ["ass", "srt"].iter().find_map(|format| {
+                        let text = reply[*format].as_str().filter(|text| !text.is_empty())?;
+                        Some(ServerSubtitle::write(index, language, format, text))
+                    });
                     if sender.send(file.and_then(Result::ok).ok_or(index)).is_err() {
                         return;
                     }
@@ -319,6 +321,28 @@ mod tests {
             assert!(Instant::now() < deadline, "the reader never ended");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn a_styled_file_keeps_its_format_for_the_engine() {
+        let mut loader = SubtitleLoader::default();
+        let script = "[Script Info]\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,,,0,0,0,,Hi\n";
+        loader.begin_with(move |index| {
+            Some(match index {
+                None => json!({"tracks":[{"index":4,"language":"jpn"}]}),
+                Some(_) => json!({"ass":script}),
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let path = loop {
+            if let Some(file) = loader.next_file(|_| true) {
+                break file.path().to_owned();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(path.to_string_lossy().ends_with(".jpn.ass"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), script);
     }
 
     #[test]
