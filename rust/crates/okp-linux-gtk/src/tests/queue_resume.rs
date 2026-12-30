@@ -1329,11 +1329,8 @@ fn desktop_replay_keeps_main_open_positions_without_service() {
                 "timed link" => load_link_url(&run.state, format!("{PAGE}&t=330")),
                 _ => unreachable!(),
             }
-            let expected = if resume || entry == "timed link" {
-                330.0
-            } else {
-                0.0
-            };
+            // b688b7636 opens this History position at the beginning. A link time is exact.
+            let expected = if entry == "timed link" { 330.0 } else { 0.0 };
             assert_eq!(run.place(), Some(expected), "{entry}, Resume {resume}");
         }
     }
@@ -1358,6 +1355,40 @@ fn desktop_replay_keeps_waiting_retry_and_parked_places_without_service() {
     run.state.borrow_mut().settings.set_resume_enabled(true);
     run.a_song_comes_and_goes(&folder);
     assert_eq!(run.place(), Some(330.0), "return from the music lane");
+}
+
+#[test]
+fn desktop_replay_retry_of_a_timed_queue_row_uses_the_last_place() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let timed_url = format!("{PAGE}&t=80");
+    let timed_row = PlaylistItem::Url(timed_url);
+    run.answer_with(&folder, "exit 1");
+    assert!(play_list(
+        &run.state,
+        vec![folder.item(0), timed_row.clone(), folder.item(1)],
+    ));
+    run.until_loaded();
+    assert!(jump_playlist_index(&run.state, 1));
+    run.until_refused();
+    assert_eq!(run.place(), Some(80.0));
+
+    {
+        let mut state = run.state.borrow_mut();
+        state.queue_resume.plays(&timed_row, 330.0);
+        state.settings.set_resume_enabled(false);
+    }
+    run.answer_with(&folder, NEVER);
+    retry_failed_media(&run.state);
+    assert_eq!(run.index(), Some(1));
+    assert_eq!(run.place(), Some(330.0));
+    assert_eq!(
+        run.state
+            .borrow()
+            .pending_resume
+            .map(|pending| pending.target.seconds),
+        Some(330.0),
+    );
 }
 
 #[test]
