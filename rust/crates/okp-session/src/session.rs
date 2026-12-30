@@ -944,7 +944,7 @@ impl Session {
                 pending_tracks: Vec::new(),
                 pending_subtitles: None,
                 playlist,
-                relaunch: relaunch::Relaunch::new(settings.as_ref()),
+                relaunch: relaunch::Relaunch::new(settings.as_ref(), Arc::clone(&signal)),
                 fit: window::SourceFit::default(),
                 video_transform: VideoTransform::default(),
                 video_signal: VideoSignal::default(),
@@ -1430,7 +1430,15 @@ impl Session {
         let mut state = lock(&self.shared.state);
         let page = state.page_to_play(command);
         let result = match command.route() {
-            _ if page.is_some() => state.play_page(engine, page.unwrap_or_default()),
+            _ if page.is_some() => {
+                let place = page.unwrap_or_default();
+                let whole = matches!(command, Command::SetPaused { .. } | Command::TogglePause {});
+                if whole {
+                    state.play_waiting(engine, place)
+                } else {
+                    state.play_page(engine, place)
+                }
+            }
             Route::Playlist(action) => {
                 let opens = matches!(
                     action,
@@ -9300,7 +9308,9 @@ impl State {
                 reason: RejectReason::Unavailable,
                 message: "Up Next is full. Remove something and try again.".to_owned(),
             }
-        } else if self.films_wait_first(action) {
+        } else if let PlaylistAction::LibraryChanged { change } = action {
+            self.library_leaves(engine, *change)
+        } else if self.films_wait_first(action) || self.removes_front(action) {
             DispatchResult::Applied {}
         } else {
             match self.playlist.dispatch(action, current.as_ref()) {
@@ -9340,7 +9350,8 @@ impl State {
         let PlaylistAction::Queue { sources, .. } = action else {
             return false;
         };
-        self.playlist.list().len() + sources.len() > okp_core::queue_resume::MAX_ENTRIES
+        let new = self.playlist.new_rows(sources);
+        new > 0 && self.playlist.list().len() + new > okp_core::queue_resume::MAX_ENTRIES
     }
 
     /// Speculatively resolve the next queued YouTube watch URL while the

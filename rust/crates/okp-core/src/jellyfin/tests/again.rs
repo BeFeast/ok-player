@@ -27,6 +27,8 @@ struct Host {
     hidden: Arc<AtomicBool>,
     /// It answers nothing but 403, as outside the hours of an account.
     closed: Arc<AtomicBool>,
+    /// It thinks about how a film can be played.
+    slow: Arc<AtomicBool>,
 }
 
 impl Host {
@@ -39,23 +41,28 @@ impl Host {
             away: Arc::default(),
             hidden: Arc::default(),
             closed: Arc::default(),
+            slow: Arc::default(),
         };
         let (log, away) = (host.log.clone(), host.away.clone());
         let hidden = host.hidden.clone();
         let closed = host.closed.clone();
+        let slow = host.slow.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 if away.load(Ordering::SeqCst) {
                     continue;
                 }
-                let (log, hidden) = (log.clone(), hidden.clone());
+                let (log, hidden, slow) = (log.clone(), hidden.clone(), slow.clone());
                 let closed = closed.load(Ordering::SeqCst);
                 // An open film that nobody reads on holds its answer up, and only its own.
                 thread::spawn(move || {
                     let request = read_request(&stream);
                     let path = request.line.split_whitespace().nth(1).unwrap().to_owned();
                     log.lock().unwrap().push(path.clone());
+                    while path.contains("/PlaybackInfo") && slow.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
                     let rows = json!([{"Id":ID,"Name":"A Night at Sea","Type":"Movie",
                         "MediaSources":sources()}]);
                     let mut headers = String::new();
@@ -927,10 +934,103 @@ fn a_film_of_play_next_goes_through_a_new_policy_only_when_it_is_allowed() {
     assert_eq!(unavailable_title(&row), None);
     assert_eq!(unavailable_reason(&row), "Jellyfin item unavailable");
     assert!(DirectStream::open(&row).is_none());
-    // It is allowed again, and Retry proves that.
+    assert!(
+        resume_pin(&row).is_some(),
+        "the next start looks at it again"
+    );
+    // It is allowed again, and nobody has to press Retry.
     host.hidden.store(false, Ordering::SeqCst);
     policy(&mut client, &dir, false);
+    assert!(!is_unavailable_playlist_stream(&row));
+    assert_eq!(direct_play_title(&row).as_deref(), Some("A Night at Sea"));
     assert!(DirectStream::open(&row).is_some());
+}
+
+/// The sound and the subtitle can be files beside the film. The engine is told their names before the
+/// row opens, and these have to be the ones that open with it.
+#[test]
+fn a_film_of_play_next_opens_with_the_files_that_were_chosen_on_its_page() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let row = queue_row(&mut client, Some(json!({"audio":5,"subtitle":4})));
+    for time in ["the first time", "once more"] {
+        let options = load_options(&row, None);
+        let sound = option(&options, "audio-file").unwrap();
+        let text = option(&options, "sub-file").unwrap();
+        assert!(audio_choices(&row).is_empty(), "only with its film");
+        let open = DirectStream::open(&row).unwrap();
+        // The engine asks for it by this name.
+        assert_eq!(audio_choices(&row)[0].uri, sound, "{time}");
+        let chosen = &subtitles(&row, None).unwrap()["chosen"]["file"];
+        assert_eq!(chosen["path"], text, "{time}");
+        assert!(std::fs::exists(&text).unwrap(), "{time}");
+        drop(open);
+    }
+    let text = option(&load_options(&row, None), "sub-file").unwrap();
+    release_added_row(&row);
+    assert!(DirectStream::open(&row).is_none() && resume_pin(&row).is_none());
+    assert!(!std::fs::exists(&text).unwrap(), "it goes with the row");
+}
+
+/// The film is being opened while a new policy hides it. The answer from before changes nothing.
+#[test]
+fn an_open_that_began_before_a_new_policy_does_not_bring_the_film_back() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let row = queue_row(&mut client, None);
+    host.slow.store(true, Ordering::SeqCst);
+    host.asked();
+    let opening = {
+        let row = row.clone();
+        thread::spawn(move || DirectStream::open(&row).is_some())
+    };
+    while !host
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|it| it.contains("/PlaybackInfo"))
+    {
+        thread::sleep(Duration::from_millis(1));
+    }
+    host.hidden.store(true, Ordering::SeqCst);
+    policy(&mut client, &dir, false);
+    assert!(is_unavailable_playlist_stream(&row));
+    host.slow.store(false, Ordering::SeqCst);
+    assert!(!opening.join().unwrap());
+    assert!(is_unavailable_playlist_stream(&row));
+    assert_eq!(
+        (direct_play_title(&row), unavailable_title(&row)),
+        (None, None)
+    );
+}
+
+/// The rows of the last start get their addresses while another queue is open.
+#[test]
+fn rows_of_the_last_start_do_not_end_the_queue_that_is_open() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let (profile, item, edition) = resume_pin(&queue_row(&mut client, None)).unwrap();
+    let film = crate::queue_resume::JellyfinRef {
+        profile,
+        item,
+        edition,
+    };
+    let mut rows = || {
+        client
+            .authorize_resume_pins(std::slice::from_ref(&film))
+            .unwrap()
+    };
+    let [open, back] = [rows(), rows()];
+    assert!(resume_pin(&open[0]).is_some() && resume_pin(&back[0]).is_some());
+    // One of them is Play Next again, and a new policy finds it.
+    assert!(add_row(&back[0]));
+    policy(&mut client, &dir, false);
+    assert!(resume_pin(&open[0]).is_none());
+    assert!(DirectStream::open(&back[0]).is_some());
 }
 
 /// The server lets the account in only at some hours, and a new policy comes outside of them. The film
@@ -946,8 +1046,9 @@ fn a_film_of_play_next_waits_while_the_account_is_not_let_in() {
         "viewing":{"directory":dir.path()},"private_session":false});
     let reply = request(&mut client, ask);
     assert!(!reply["error"].is_null(), "{reply}");
-    assert!(direct_play_title(&row).is_none() && resume_pin(&row).is_none());
-    assert!(DirectStream::open(&row).is_none());
+    assert!(direct_play_title(&row).is_none() && DirectStream::open(&row).is_none());
+    // It says who it is only to the next start, which asks again.
+    assert!(resume_pin(&row).is_some() && added_row_lives(&row));
     host.closed.store(false, Ordering::SeqCst);
     policy(&mut client, &dir, false);
     assert_eq!(direct_play_title(&row).as_deref(), Some("A Night at Sea"));

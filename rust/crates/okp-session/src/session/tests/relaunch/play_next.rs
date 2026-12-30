@@ -4,6 +4,8 @@ use super::*;
 use crate::playlist::tests::{FILM, Library, SECOND};
 use std::sync::Mutex;
 
+mod chains;
+
 struct Player {
     root: tempfile::TempDir,
     library: Arc<Mutex<Library>>,
@@ -308,7 +310,8 @@ fn a_full_queue_says_so_and_takes_nothing_more() {
     let player = Player::new();
     let (session, engine) = player.starts(true);
     player.opens_a_file(&session, &engine);
-    let rows = (1..queue_resume::MAX_ENTRIES).map(|n| MediaSource {
+    player.adds(&session, FILM);
+    let rows = (2..queue_resume::MAX_ENTRIES).map(|n| MediaSource {
         kind: SourceKind::Url,
         location: format!("https://example.test/{n}.mkv"),
         path_bytes: None,
@@ -319,7 +322,7 @@ fn a_full_queue_says_so_and_takes_nothing_more() {
     };
     let result = session.dispatch(&Command::Playlist { action: fill });
     assert_eq!(result, DispatchResult::Applied {});
-    let row = player.library.lock().unwrap().play_next(FILM);
+    let row = player.library.lock().unwrap().play_next(SECOND);
     let action = PlaylistAction::Queue {
         sources: vec![MediaSource::from_item(&row)],
         mode: QueueMode::PlayNext,
@@ -329,5 +332,8 @@ fn a_full_queue_says_so_and_takes_nothing_more() {
         panic!("{result:?}")
     };
     assert_eq!(message, "Up Next is full. Remove something and try again.");
+    assert_eq!(playlist(&session).items.len(), queue_resume::MAX_ENTRIES);
+    // The one that is there already only moves.
+    player.adds(&session, FILM);
     assert_eq!(playlist(&session).items.len(), queue_resume::MAX_ENTRIES);
 }

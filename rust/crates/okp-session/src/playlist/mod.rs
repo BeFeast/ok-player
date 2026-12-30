@@ -48,6 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use okp_core::m3u::{self, SaveM3uError, SavedM3u};
 use okp_core::media_formats;
 use okp_core::playlist::{Playlist, PlaylistItem, QueueInsertMode, RepeatMode as CoreRepeatMode};
+use okp_core::queue_resume::JellyfinRef;
 use okp_core::url_resolver::youtube_playlist::{FlatEntry, PlaylistPage};
 use serde::{Deserialize, Serialize};
 
@@ -110,12 +111,18 @@ pub enum PlaylistAction {
         from: usize,
         to: usize,
     },
-    /// Remove the item at `index`; never the current item or the last one.
+    /// Remove the item at `index`; never the last one, and the current item only while it waits for
+    /// Play with nothing open.
     Remove {
         index: usize,
     },
     /// Remove every item except the current one.
     ClearQueue {},
+    /// The shell says what happened to the Jellyfin library, before anything of its queue is shown
+    /// again. Which rows stay is decided here.
+    LibraryChanged {
+        change: LibraryChange,
+    },
     SetRepeat {
         mode: RepeatMode,
     },
@@ -135,6 +142,18 @@ pub enum PlaylistAction {
     SavePlaylist {
         path: String,
     },
+}
+
+/// What the viewer has done to the library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryChange {
+    /// A new content policy is on its way. Play Next and the film that plays go through it.
+    Policy,
+    /// The private session was switched. What waited before it comes back after it.
+    PrivateSession,
+    /// The viewer signed out, or somebody else did sign in.
+    SignedOut,
 }
 
 /// What happens when an item ends.
@@ -305,14 +324,49 @@ fn added_film(item: &PlaylistItem) -> Option<String> {
     }
 }
 
-/// The film of the library that a row is, whoever has put it there.
-fn film_of(item: &PlaylistItem) -> Option<String> {
+/// A film of the library that the viewer added with Play Next, by the address of its row.
+#[derive(Clone, Debug)]
+pub(crate) struct Added {
+    film: String,
+    /// What the next start finds it by. None in a private session.
+    pub(crate) saved: Option<JellyfinRef>,
+    /// It has not played yet. Such a row follows whatever is opened, and waits when nothing is.
+    waits: bool,
+}
+
+impl Added {
+    fn at(url: &str) -> Option<Self> {
+        let saved =
+            okp_core::jellyfin::resume_pin(url).map(|(profile, item, edition)| JellyfinRef {
+                profile,
+                item,
+                edition,
+            });
+        let of_pin = |it: &JellyfinRef| it.item.simple().to_string();
+        Some(Self {
+            film: okp_core::jellyfin::added_film(url).or_else(|| saved.as_ref().map(of_pin))?,
+            saved,
+            waits: true,
+        })
+    }
+}
+
+pub(crate) type AddedRows = HashMap<String, Added>;
+
+/// Whether the library can still say what the row is, now or once its account is back.
+fn row_lives(item: &PlaylistItem) -> bool {
     let PlaylistItem::Url(url) = item else {
-        return None;
+        return true;
     };
-    let pin = okp_core::jellyfin::resume_pin(url);
-    pin.map(|(_, film, _)| film.simple().to_string())
-        .or_else(|| added_film(item))
+    okp_core::jellyfin::added_row_lives(url) || okp_core::jellyfin::is_resume_placeholder(url)
+}
+
+/// Whether the content policy or the server has refused the film. It keeps its row, and may be allowed
+/// again. One that waits for its account or for a server that is away is not refused.
+pub(crate) fn is_refused(item: &PlaylistItem) -> bool {
+    matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_unavailable_playlist_stream(url)
+        && !okp_core::jellyfin::is_resume_placeholder(url)
+        && okp_core::jellyfin::server_unavailable(url).is_none())
 }
 
 /// How the session answers a playlist command.
@@ -458,12 +512,12 @@ pub struct SessionPlaylist {
     /// Display labels only. The URL remains the identity for playback and history.
     url_titles: HashMap<String, String>,
     original_url: Option<String>,
+    /// The rows of Play Next that the library has given out.
+    added: AddedRows,
+    /// Those of them between two queues, see [`Self::play_next_films`].
+    waiting: Vec<PlaylistItem>,
     /// The file that was opened with its folder, until that has been read. What the viewer has taken
     /// out of the queue afterwards is not owed any more.
-    /// Films of Play Next between two queues, see [`Self::play_next_films`].
-    waiting: Vec<PlaylistItem>,
-    /// Nothing is open, and the list is the films that wait. Its current row has not played either.
-    shows_waiting: bool,
     folder_owed: Option<PlaylistItem>,
     guest: bool,
     /// It was played in a private session. A queue that lost a row of the history is only `guest`.
@@ -530,6 +584,7 @@ pub(crate) struct KeptQueue {
     original_url: Option<String>,
     url_titles: scan::Titles,
     folder_owed: Option<PlaylistItem>,
+    added: AddedRows,
 }
 
 impl KeptQueue {
@@ -541,26 +596,56 @@ impl KeptQueue {
         self.list.remove_unavailable_source(gone);
     }
 
+    pub(crate) fn added(&self) -> &AddedRows {
+        &self.added
+    }
+
     /// The addresses of the Jellyfin rows end with the client that gave them. The rows wait
     /// for the account again, as after a launch.
     pub(crate) fn wait_for_account(&mut self) {
         for row in self.list.items().to_vec() {
-            let PlaylistItem::Url(url) = &row else {
-                continue;
-            };
-            if !okp_core::jellyfin::is_resume_placeholder(url)
-                && let Some((profile, item, edition)) = okp_core::jellyfin::resume_pin(url)
-            {
-                let film = okp_core::queue_resume::JellyfinRef {
-                    profile,
-                    item,
-                    edition,
-                };
-                let waiting = PlaylistItem::Url(film.unavailable_row());
-                self.list.replace_item(&row, waiting);
-            }
+            wait_for_account(&mut self.list, &mut self.added, &row);
         }
     }
+
+    /// The account has left, and its films with it.
+    pub(crate) fn account_left(&mut self) {
+        self.added.clear();
+        remove_rows(&mut self.list, is_of_library);
+    }
+}
+
+/// Put a row that needs its account in the place of `row`, which is one of the library.
+fn wait_for_account(list: &mut Playlist, added: &mut AddedRows, row: &PlaylistItem) {
+    let PlaylistItem::Url(url) = row else {
+        return;
+    };
+    if okp_core::jellyfin::is_resume_placeholder(url) {
+        return;
+    }
+    let mark = added.remove(url);
+    let known = mark.as_ref().and_then(|it| it.saved.clone());
+    if let Some(film) = known.or_else(|| Added::at(url)?.saved) {
+        let address = film.unavailable_row();
+        list.replace_item(row, PlaylistItem::Url(address.clone()));
+        if let Some(mark) = mark {
+            added.insert(address, mark);
+        }
+    }
+}
+
+/// Take out these rows of a queue that does not play, the current one too.
+fn remove_rows(list: &mut Playlist, goes: impl Fn(&PlaylistItem) -> bool) -> bool {
+    let before = list.len();
+    while list.current().is_some_and(&goes) {
+        list.remove_current();
+    }
+    list.remove_unavailable_matching(goes);
+    list.len() != before
+}
+
+pub(crate) fn is_of_library(item: &PlaylistItem) -> bool {
+    matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url))
 }
 
 impl SessionPlaylist {
@@ -571,11 +656,13 @@ impl SessionPlaylist {
             original_url: self.original_url.clone(),
             url_titles: self.url_titles.clone(),
             folder_owed: self.folder_owed.clone(),
+            added: self.added.clone(),
         }
     }
 
-    /// Show `queue` again. The play modes stay as the viewer has them now.
-    pub(crate) fn put_back(&mut self, queue: KeptQueue) {
+    /// Show `queue` again. The play modes stay as the viewer has them now. `private`: only to look at,
+    /// and nothing of it goes into what the private session opens.
+    pub(crate) fn put_back(&mut self, queue: KeptQueue, private: bool) {
         self.stop_reading();
         let modes = (
             self.list.repeat(),
@@ -586,6 +673,11 @@ impl SessionPlaylist {
         self.original_url = queue.original_url;
         self.url_titles = queue.url_titles;
         self.folder_owed = queue.folder_owed;
+        self.added = if private {
+            AddedRows::new()
+        } else {
+            queue.added
+        };
         self.list.set_repeat(modes.0);
         if self.list.shuffle() != modes.1 {
             self.list.set_shuffle(modes.1);
@@ -611,8 +703,8 @@ impl SessionPlaylist {
             list,
             url_titles: HashMap::new(),
             original_url: None,
+            added: AddedRows::new(),
             waiting: Vec::new(),
-            shows_waiting: false,
             folder_owed: None,
             guest: false,
             private: false,
@@ -1085,6 +1177,9 @@ impl SessionPlaylist {
         if self.revision == self.published && refusals == self.published_refusals {
             return None;
         }
+        if self.published != self.revision {
+            self.release_added();
+        }
         self.published = self.revision;
         self.published_refusals = refusals;
         Some(self.state())
@@ -1194,6 +1289,8 @@ impl SessionPlaylist {
             PlaylistAction::Move { from, to } => Self::edited(self.reorder(*from, *to)),
             PlaylistAction::Remove { index } => Self::edited(self.remove(*index)),
             PlaylistAction::ClearQueue {} => Self::edited(self.clear_queue()),
+            // The session answers it: it knows what plays.
+            PlaylistAction::LibraryChanged { .. } => Step::Reply(DispatchResult::NoOp {}),
             PlaylistAction::SetRepeat { mode } => {
                 Self::edited(self.set_repeat(CoreRepeatMode::from(*mode)))
             }
@@ -1515,19 +1612,23 @@ impl SessionPlaylist {
 
     /// Remove the item at `index`; never the current item or the last one.
     pub fn remove(&mut self, index: usize) -> bool {
-        if self.shows_waiting && self.list.current_index() == Some(index) {
-            // It does not play, so it can go like the others, and the next one is in front.
-            self.waiting = self.list.upcoming().into_iter().cloned().collect();
-            self.shows_waiting = false;
-            if self.show_waiting().is_none() {
-                self.closed();
-            }
-            return self.changed(true);
-        }
         let changed = self.list.remove(index);
         if changed {
             self.leave_folder();
             self.prune_titles();
+        }
+        self.changed(changed)
+    }
+
+    /// Take out the row in front, which waits for Play.
+    pub(crate) fn remove_front(&mut self) -> bool {
+        let changed = self.list.remove_current();
+        if changed {
+            self.leave_folder();
+            self.prune_titles();
+        }
+        if self.list.is_empty() {
+            self.closed();
         }
         self.changed(changed)
     }
@@ -1644,7 +1745,7 @@ impl SessionPlaylist {
         history: &crate::history::SessionHistory,
     ) {
         self.closed();
-        self.waiting.clear();
+        self.forget_added();
         queue.restore_rows(&mut self.list, jellyfin_streams);
         // The handoff only carries public IDs. Build the profile's title
         // index once, and only for a queue containing videos.
@@ -1661,80 +1762,227 @@ impl SessionPlaylist {
 
     /// A restored row that was unavailable is authorized now.
     pub fn authorized_row(&mut self, row: &PlaylistItem, stream: PlaylistItem) {
+        if let (PlaylistItem::Url(before), PlaylistItem::Url(now)) = (row, &stream)
+            && let Some(mark) = self.added.remove(before)
+        {
+            okp_core::jellyfin::add_row(now);
+            self.added.insert(now.clone(), mark);
+        }
         if self.list.replace_item(row, stream) {
             self.touch();
         }
     }
 
+    pub(crate) fn waits(&self, item: &PlaylistItem) -> bool {
+        matches!(item, PlaylistItem::Url(url) if self.added.get(url).is_some_and(|it| it.waits))
+    }
+
+    fn film_of(&self, item: &PlaylistItem) -> Option<String> {
+        let PlaylistItem::Url(url) = item else {
+            return None;
+        };
+        let known = self.added.get(url).cloned().or_else(|| Added::at(url));
+        known.map(|it| it.film)
+    }
+
     /// The films of the Jellyfin library that the viewer added with Play Next and that have not
     /// played, in their order. Nobody has seen them end when another film is opened: they follow it.
+    /// One that was passed over because it could not play comes after the others.
     fn play_next_films(&mut self) -> Vec<PlaylistItem> {
         let mut films = std::mem::take(&mut self.waiting);
-        let upcoming = self.list.upcoming().into_iter().cloned();
-        if std::mem::take(&mut self.shows_waiting) {
-            // They come back from the last run without the mark of Play Next.
-            films.extend(self.list.current().cloned());
-            films.extend(upcoming);
-            films.retain(|item| film_of(item).is_some());
-        } else {
-            films.extend(upcoming.filter(|item| added_film(item).is_some()));
-        }
+        let ahead = self.list.current().into_iter().chain(self.list.upcoming());
+        let ahead: Vec<_> = ahead.filter(|row| self.waits(row)).cloned().collect();
+        let passed = self.list.items().iter().filter(|row| {
+            self.waits(row) && unavailable_reason(row).is_some() && !ahead.contains(row)
+        });
+        let passed: Vec<_> = passed.cloned().collect();
+        films.extend(ahead.into_iter().chain(passed));
+        films.retain(row_lives);
         films
     }
 
     /// Nothing is open any more, and films of Play Next wait. Up Next shows them, the first one ready
-    /// for Play. Returns that one.
-    pub(crate) fn show_waiting(&mut self) -> Option<PlaylistItem> {
+    /// for Play.
+    pub(crate) fn show_waiting(&mut self) {
         let films = std::mem::take(&mut self.waiting);
-        let first = films.first()?.clone();
-        self.list.reset(films, &first);
-        self.waits_for_play();
-        Some(first)
+        if let Some(first) = films.first().cloned() {
+            self.show_in_order(films, &first);
+        }
+    }
+
+    /// `items` play in this order, also with Shuffle.
+    fn show_in_order(&mut self, items: Vec<PlaylistItem>, front: &PlaylistItem) {
+        self.list.reset(items, front);
+        if self.list.shuffle() {
+            self.list.restore_shuffle((0..self.list.len()).collect());
+        }
+        self.touch();
+    }
+
+    /// Whether a film in front waits for Play, or nothing does.
+    pub(crate) fn takes_films_first(&self) -> bool {
+        self.list.current().is_none_or(|row| self.waits(row))
     }
 
     /// Play Next for films of the library while nothing is open: they wait in front of the others.
-    /// None when `sources` are anything else.
-    pub(crate) fn wait_first(&mut self, sources: &[MediaSource]) -> Option<PlaylistItem> {
-        let mut films: Vec<_> = sources.iter().map(MediaSource::to_item).collect();
+    /// False when `sources` are anything else.
+    pub(crate) fn wait_first(&mut self, sources: &[MediaSource]) -> bool {
+        let films: Vec<_> = sources.iter().map(MediaSource::to_item).collect();
         if films.is_empty() || !films.iter().all(|item| added_film(item).is_some()) {
-            return None;
+            return false;
         }
-        let added: Vec<_> = films.iter().filter_map(film_of).collect();
-        let waiting = self.play_next_films();
-        let others = waiting.into_iter();
-        films.extend(others.filter(|item| film_of(item).is_some_and(|it| !added.contains(&it))));
-        self.waiting = films;
-        self.show_waiting()
-    }
-
-    /// The list is only what waits: a film of the library in front, and nothing is open.
-    pub(crate) fn waits_for_play(&mut self) {
-        self.shows_waiting = self
+        films.iter().for_each(|film| self.note_added(film));
+        self.remove_again(&films, None);
+        let ahead: Vec<_> = self
             .list
             .current()
-            .is_some_and(|row| film_of(row).is_some());
-        self.touch();
+            .into_iter()
+            .chain(self.list.upcoming())
+            .collect();
+        let behind = self.list.items().iter().filter(|row| !ahead.contains(row));
+        let rows = behind
+            .chain(&films)
+            .chain(ahead.iter().copied())
+            .cloned()
+            .collect();
+        self.show_in_order(rows, &films[0]);
+        true
+    }
+
+    fn note_added(&mut self, item: &PlaylistItem) {
+        if let PlaylistItem::Url(url) = item
+            && !self.added.contains_key(url)
+            && let Some(added) = Added::at(url)
+        {
+            self.added.insert(url.clone(), added);
+        }
+    }
+
+    /// A film that waits already moves: each Play Next gives it another address.
+    fn remove_again(&mut self, films: &[PlaylistItem], current: Option<&PlaylistItem>) {
+        let named: Vec<_> = films.iter().filter_map(added_film).collect();
+        let goes: HashSet<_> = self
+            .list
+            .items()
+            .iter()
+            .filter(|row| !films.contains(row) && Some(*row) != current && self.waits(row))
+            .filter(|row| self.film_of(row).is_some_and(|film| named.contains(&film)))
+            .cloned()
+            .collect();
+        if !goes.is_empty() {
+            remove_rows(&mut self.list, |row| goes.contains(row));
+        }
+    }
+
+    /// The queue of the last start waited for Play with a film in front: the films of it are Play Next.
+    pub(crate) fn films_waited(&mut self) {
+        if self
+            .list
+            .current()
+            .is_some_and(|row| self.film_of(row).is_some())
+        {
+            for row in self.list.items().to_vec() {
+                self.note_added(&row);
+            }
+        }
+    }
+
+    /// `item` plays. From now on it is a row like any other.
+    pub(crate) fn played(&mut self, item: &PlaylistItem) {
+        if let PlaylistItem::Url(url) = item
+            && let Some(added) = self.added.get_mut(url)
+        {
+            added.waits = false;
+        }
     }
 
     /// None of them is played any more.
     pub(crate) fn forget_waiting(&mut self) {
         self.closed();
-        self.waiting.clear();
+        self.forget_added();
     }
 
-    pub(crate) fn shows_waiting(&self) -> bool {
-        self.shows_waiting
+    fn forget_added(&mut self) {
+        self.waiting.clear();
+        for (url, _) in self.added.drain() {
+            okp_core::jellyfin::release_added_row(&url);
+        }
+    }
+
+    pub(crate) fn added(&self) -> &AddedRows {
+        &self.added
+    }
+
+    /// The library lets go of the rows that have left the queue.
+    fn release_added(&mut self) {
+        if self.added.is_empty() {
+            return;
+        }
+        let owed = self.active.iter().flat_map(|active| match &active.kind {
+            JobKind::Resolve { queued, .. } => queued.as_slice(),
+            JobKind::Folder { .. } => &[],
+        });
+        let rows = self.list.items().iter().chain(&self.waiting).chain(owed);
+        let here: HashSet<_> = rows.filter_map(PlaylistItem::url).collect();
+        self.added.retain(|url, _| {
+            let stays = here.contains(url.as_str());
+            if !stays {
+                okp_core::jellyfin::release_added_row(url);
+            }
+            stays
+        });
+    }
+
+    /// The library has changed what its rows are. One whose account has gone waits for it, as after a
+    /// launch. One of a private session goes. `open` plays on.
+    pub(crate) fn library_changed(&mut self, open: Option<&PlaylistItem>) {
+        if self.added.is_empty() {
+            return;
+        }
+        let dead: Vec<_> = self
+            .added
+            .keys()
+            .map(|url| PlaylistItem::Url(url.clone()))
+            .collect();
+        for row in dead
+            .iter()
+            .filter(|row| !row_lives(row) && Some(*row) != open)
+        {
+            wait_for_account(&mut self.list, &mut self.added, row);
+        }
+        self.list.remove_unavailable_matching(|row| {
+            dead.contains(row) && !row_lives(row) && Some(row) != open
+        });
+        self.touch();
+    }
+
+    /// Take out these rows of the library, none of which plays. `all`: Play Next is forgotten.
+    pub(crate) fn library_leaves(
+        &mut self,
+        all: bool,
+        goes: impl Fn(&PlaylistItem) -> bool,
+    ) -> bool {
+        if all {
+            self.forget_added();
+        }
+        let changed = remove_rows(&mut self.list, goes);
+        if changed {
+            self.leave_folder();
+            self.prune_titles();
+            if self.list.is_empty() {
+                self.closed();
+            }
+        }
+        self.changed(changed)
     }
 
     /// Put them behind the film that has taken the place of the queue. One that is in the new queue
     /// already, as it is itself or in a saved copy, does not come twice.
     fn follow_with_waiting(&mut self) {
-        let here: Vec<_> = self.list.items().iter().filter_map(film_of).collect();
-        let films = std::mem::take(&mut self.waiting);
-        let films: Vec<_> = films
-            .into_iter()
-            .filter(|item| film_of(item).is_some_and(|film| !here.contains(&film)))
-            .collect();
+        let rows = self.list.items().iter();
+        let here: Vec<_> = rows.filter_map(|row| self.film_of(row)).collect();
+        let mut films = std::mem::take(&mut self.waiting);
+        films.retain(|item| self.film_of(item).is_some_and(|film| !here.contains(&film)));
         if films.is_empty() {
             return;
         }
@@ -2084,6 +2332,18 @@ impl SessionPlaylist {
         })
     }
 
+    /// How many rows longer these make the queue. One that is there already moves.
+    pub(crate) fn new_rows(&self, sources: &[MediaSource]) -> usize {
+        let rows = self.list.items();
+        let here: HashSet<_> = rows.iter().collect();
+        let waiting = rows.iter().filter(|row| self.waits(row));
+        let films: HashSet<_> = waiting.filter_map(|row| self.film_of(row)).collect();
+        let new = sources.iter().map(MediaSource::to_item).filter(|item| {
+            !here.contains(item) && !added_film(item).is_some_and(|film| films.contains(&film))
+        });
+        new.count()
+    }
+
     /// Add `items` around `current`, the media open now. Only media files,
     /// plain `http`/`https` URLs and the films that the Jellyfin client in this process has
     /// given a row for Play Next are queued, each once; the current item and,
@@ -2112,16 +2372,13 @@ impl SessionPlaylist {
             PlaylistItem::Local(path) => (Some(path.as_path()), None),
             PlaylistItem::Url(url) => (None, Some(url.as_str())),
         };
-        // A film that waits already moves: each Play Next gives it another address.
-        let films: Vec<_> = additions.iter().filter_map(added_film).collect();
-        let again = |row: &PlaylistItem| {
-            !additions.contains(row)
-                && row != current
-                && added_film(row).is_some_and(|film| films.contains(&film))
-        };
-        if !films.is_empty() {
-            self.list.remove_unavailable_matching(again);
-        }
+        let films: Vec<_> = additions
+            .iter()
+            .filter(|it| added_film(it).is_some())
+            .cloned()
+            .collect();
+        films.iter().for_each(|film| self.note_added(film));
+        self.remove_again(&films, Some(current));
         let inserted = self
             .list
             .queue_insert(current_file, current_url, additions.clone(), mode);

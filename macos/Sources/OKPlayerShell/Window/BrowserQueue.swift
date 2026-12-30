@@ -33,19 +33,20 @@ struct BrowserQueue: View {
             }
             Divider()
             if let waiting = playlist.waiting, let index = playlist.currentIndex {
+                let showsPlace = !playlist.canRemoveWaiting || waiting.place > 0
                 HStack {
                     Button(action: chrome.playWaiting) {
                         HStack {
                             Label(waiting.title, systemImage: "play.fill").lineLimit(1)
                             Spacer()
-                            if !playlist.canRemoveWaiting {
+                            if showsPlace {
                                 Text(waiting.clock).monospacedDigit().foregroundStyle(.secondary)
                             }
                         }.frame(height: 26).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Play " + waiting.title)
-                    .accessibilityLabel("Play " + waiting.title + (playlist.canRemoveWaiting ? "" : " from " + waiting.clock))
+                    .accessibilityLabel("Play " + waiting.title + (showsPlace ? " from " + waiting.clock : ""))
                     .historyBounds("queue.waiting", action: chrome.playWaiting)
                     if playlist.canRemoveWaiting {
                         let entry = playlist.items[index]

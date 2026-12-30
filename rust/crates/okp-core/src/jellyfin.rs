@@ -56,8 +56,9 @@ use uuid::Uuid;
 use visibility::Visibility;
 
 pub use direct::saved::{
-    added_film, is_saved_playlist_stream, is_unavailable_playlist_stream, saved_account_closed,
-    saved_open_failure, server_unavailable, unavailable_reason, unavailable_title,
+    add_row, added_film, added_row_lives, is_saved_playlist_stream, is_unavailable_playlist_stream,
+    release_added_row, row_changes, saved_account_closed, saved_open_failure, server_unavailable,
+    unavailable_reason, unavailable_title, watch_rows,
 };
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
@@ -540,7 +541,6 @@ impl Jellyfin {
         let reply = self
             .dispatch(Action::PreparePlaylist { sources }, None)
             .ok()?;
-        let batch = Uuid::parse_str(reply["playlistBatch"].as_str()?).ok()?;
         let streams = reply["playlistStreams"]
             .as_array()?
             .iter()
@@ -549,8 +549,7 @@ impl Jellyfin {
         if streams.len() != refs.len() {
             return None;
         }
-        self.dispatch(Action::ActivatePlaylist { batch }, None)
-            .ok()?;
+        self.saved.activate_beside();
         Some(streams)
     }
 
@@ -797,6 +796,7 @@ impl Jellyfin {
                             reply["queued"] = self.queue.rows();
                         }
                         self.scope = Scope::Configured;
+                        direct::saved::rows_changed();
                         return Ok(reply);
                     }
                     Action::Children(page) => {

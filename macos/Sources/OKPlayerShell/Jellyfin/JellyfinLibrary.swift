@@ -758,6 +758,8 @@ final class JellyfinLibrary {
     private var nextTitles: [String: JellyfinTitle] = [:]
     /// The address of the row that plays next.
     private var nextRow: String?
+    /// The viewer has chosen what comes next: a film of Play Next, or whatever waits with nothing open.
+    @ObservationIgnored private var nextIsChosen = false
     /// The primary session cannot see an
     /// independent album decoder. Never save a partial queue as the whole one.
     var primaryQueueIsComplete: Bool { musicTrack == nil && !musicLoading }
@@ -2347,6 +2349,7 @@ final class JellyfinLibrary {
         // Still ahead of the end of the login, so its place is kept.
         if let closed { sendSample(closed, stopped: true, finished: false) }
         user = nil
+        nextTitles = [:]
         adultApplied = false
         verifiedLAN = false
         appliedPrivateLibraries.removeAll()
@@ -2527,7 +2530,6 @@ extension JellyfinLibrary {
         lookupRequest += 1
         viewingHistory = []
         lookupResults = []
-        nextTitles = [:]
         armed = nil
         lastSample = nil
         checking = []
@@ -2988,6 +2990,7 @@ extension JellyfinLibrary {
     func queueChanged(playing: MediaSource?, next row: MediaSource?) {
         let row = row?.location
         if nextRow != row { nextRow = row }
+        nextIsChosen = row.map { playing == nil || nextTitles[$0] != nil } ?? false
         guard let playing, openedEdition?.source != playing, let item = nextTitles[playing.location] else { return }
         openedEdition = privateSession ? nil : (playing, PlaybackEdition(account: account, item: item.id, version: nil), item)
         skipNextEpisode()
@@ -3089,7 +3092,7 @@ extension JellyfinLibrary {
     }
 
     func offerNextEpisode(for ended: SessionSnapshot) {
-        guard !privateSession, viewingWritable,
+        guard !privateSession, viewingWritable, !nextIsChosen,
               ended.status == .ended, ended.endReason == .eof,
               let episodeSource, ended.source?.location == episodeSource.stream else { return }
         episodeRequest += 1
@@ -3097,7 +3100,7 @@ extension JellyfinLibrary {
             [weak self, epoch = account, current = episodeRequest] reply in
             guard let self, epoch == account else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
-            guard current == episodeRequest, !privateSession,
+            guard current == episodeRequest, !privateSession, !nextIsChosen,
                   let episode = reply.items?.first, episode.nextEpisode == true else { return }
             nextEpisode = episode
             if !viewingHistory.contains(where: { $0.id == episode.id }) {

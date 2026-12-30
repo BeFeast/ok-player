@@ -14,7 +14,7 @@
 //! The shared document of a queue that this launch has not shown follows the rule of
 //! [`Unshown`], as in every shell.
 use super::*;
-use crate::playlist::KeptQueue;
+use crate::playlist::{AddedRows, KeptQueue, LibraryChange};
 use crate::protocol::PlaylistState;
 use okp_core::queue_resume::{self, ResumeQueue, Slot, Unshown};
 use std::collections::HashMap;
@@ -86,7 +86,8 @@ pub(super) struct Relaunch {
     // The waiting queue was refused and its other rows are in Up Next. The
     // user decides what plays, so a late authorizer must not start it.
     shown: bool,
-    // The YouTube page of the last launch, current in Up Next, and where it starts. It opens
+    // What waits for Play with nothing open, and where it starts: the YouTube page of the last
+    // launch, or whatever is in front of films of Play Next. It is current in Up Next, and opens
     // when the viewer presses Play or picks it, and its document stays until it plays.
     page: Option<(PlaylistItem, f64)>,
     // Files that have left while the saved queue is read, which may hold them.
@@ -99,6 +100,12 @@ pub(super) struct Relaunch {
     // The film that came back and the place it was loaded at, until the engine says where it is.
     // Its document is gone already, so a quit meanwhile writes the queue from here.
     restoring: Option<(PlaylistItem, f64)>,
+    // The last change of the library that Up Next went through.
+    library: u64,
+    // There was one since the rows were asked for the last time.
+    asks_again: bool,
+    // Wakes the session when there is another one.
+    _library_watcher: Option<Arc<dyn Fn() + Send + Sync>>,
     // The films of the library in Up Next, by address. A content policy takes the reference of an
     // address away while its film plays on.
     films: HashMap<String, queue_resume::JellyfinRef>,
@@ -121,8 +128,14 @@ pub(super) struct Relaunch {
 }
 
 impl Relaunch {
-    pub(super) fn new(settings: Option<&SettingsStore>) -> Self {
+    pub(super) fn new(settings: Option<&SettingsStore>, signal: Arc<Signal>) -> Self {
+        let wakes = Arc::clone(&signal);
+        let watcher: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wakes.notify());
+        okp_core::jellyfin::watch_rows(&watcher);
         Self {
+            signal: Some(signal),
+            library: okp_core::jellyfin::row_changes(),
+            _library_watcher: Some(watcher),
             profile: settings.and_then(|s| s.path().parent()).map(Path::to_owned),
             quit_save_timeout: QUIT_SAVE_TIMEOUT,
             quit_answer_timeout: QUIT_SAVE_TIMEOUT / 2,
@@ -329,7 +342,15 @@ impl State {
                     // The page is from before this session and goes on waiting.
                     if self.relaunch.page.is_some() && self.relaunch.public_queue.is_none() {
                         let mut queue = self.playlist.keep_queue();
+                        let in_front = self.relaunch.page.as_ref().map(|(row, _)| row)
+                            == queue.list().current();
                         queue.wait_for_account();
+                        if in_front
+                            && let Some((row, _)) = &mut self.relaunch.page
+                            && let Some(front) = queue.list().current()
+                        {
+                            row.clone_from(front);
+                        }
                         self.relaunch.public_queue = Some(queue);
                     }
                     self.relaunch.cancel_but_page();
@@ -505,7 +526,6 @@ impl State {
         };
         let send = self.relaunch.start_read();
         self.relaunch.unshown = unshown;
-        self.relaunch.signal = Some(Arc::clone(&signal));
         let result = thread::Builder::new()
             .name("queue-resume".into())
             .spawn(move || {
@@ -529,7 +549,9 @@ impl State {
     }
 
     pub(super) fn poll_relaunch(&mut self, engine: &dyn Engine) {
+        self.poll_library();
         self.poll_authorized_rows();
+        self.ask_for_rows_again();
         self.poll_page();
         self.poll_restoring();
         let guest = self.history.is_private() || self.playlist.is_guest();
@@ -613,8 +635,121 @@ impl State {
         self.playlist.restored(queue, rows, &self.history);
         let row = self.playlist.list().current().cloned();
         self.relaunch.page = row.map(|row| (row, position));
-        self.playlist.waits_for_play();
+        self.playlist.films_waited();
         self.authorize_rows();
+    }
+
+    /// The library has a new policy or another account. Up Next shows its rows as they are now, and
+    /// those that wait for their account are asked for again.
+    fn poll_library(&mut self) {
+        let now = okp_core::jellyfin::row_changes();
+        if std::mem::replace(&mut self.relaunch.library, now) == now {
+            return;
+        }
+        let page = self.relaunch.page.as_ref().map(|(row, _)| row);
+        let in_front = page.is_some() && page == self.playlist.list().current();
+        let open = self.machine.machine().snapshot().source.clone();
+        self.playlist.library_changed(open.as_ref());
+        if in_front {
+            self.page_is_in_front();
+            self.follow_waiting();
+        }
+        self.relaunch.asks_again = true;
+    }
+
+    /// The library has changed since the rows were asked for the last time, and may give out now what
+    /// it refused then.
+    fn ask_for_rows_again(&mut self) {
+        if self.relaunch.rows.is_none()
+            && !self.history.is_private()
+            && (self.relaunch.waiting.is_none() || self.relaunch.shown)
+            && std::mem::take(&mut self.relaunch.asks_again)
+        {
+            self.authorize_rows();
+        }
+    }
+
+    /// What waits is the row in front, whatever address it has now.
+    fn page_is_in_front(&mut self) {
+        if let Some((row, _)) = &mut self.relaunch.page
+            && let Some(front) = self.playlist.list().current()
+            && row != front
+        {
+            row.clone_from(front);
+        }
+    }
+
+    /// Where Play starts `row`: a film of the library has its place there, anything else in History.
+    fn place_of(&self, row: &PlaylistItem) -> f64 {
+        match row {
+            PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url) => {
+                okp_core::jellyfin::place_left(url)
+            }
+            _ => self.history.saved_position(row),
+        }
+        .unwrap_or(0.0)
+    }
+
+    /// The viewer signed out, or has changed what the library shows. The shell says so before the
+    /// library knows, so that nothing of it is shown again.
+    pub(super) fn library_leaves(
+        &mut self,
+        engine: &dyn Engine,
+        change: LibraryChange,
+    ) -> DispatchResult {
+        use okp_core::jellyfin::{is_resume_placeholder, outlives_policy};
+        let open = self.machine.machine().snapshot().source.clone();
+        let private = self.history.is_private();
+        let policy = change == LibraryChange::Policy;
+        let left = change == LibraryChange::SignedOut;
+        let stays: Vec<_> = self
+            .playlist
+            .list()
+            .items()
+            .iter()
+            .filter(|row| {
+                let Some(url) = row.url() else { return true };
+                // One that waits for its account has nothing to lose. After a sign-out it is not
+                // the viewer's any more.
+                policy
+                    && (self.playlist.waits(row)
+                        || is_resume_placeholder(url)
+                        || open.as_ref() == Some(*row) && outlives_policy(url))
+                    || !left && private && is_resume_placeholder(url)
+            })
+            .cloned()
+            .collect();
+        let goes = |row: &PlaylistItem| crate::playlist::is_of_library(row) && !stays.contains(row);
+        if left && let Some(queue) = &mut self.relaunch.public_queue {
+            queue.account_left();
+            let front = queue.list().current().cloned();
+            if front.is_none() {
+                self.relaunch.public_queue = None;
+                self.relaunch.clear(&[Slot::YouTube]);
+            }
+            if front.as_ref() != self.relaunch.page.as_ref().map(|(row, _)| row) {
+                self.relaunch.page = front.map(|row| (row.clone(), self.place_of(&row)));
+            }
+        }
+        if left {
+            self.relaunch.rows = None; // the answer would be about the account before
+        }
+        let closes = open.as_ref().is_some_and(goes);
+        let changed = if closes {
+            if !policy {
+                self.playlist.forget_waiting();
+            }
+            self.dispatch_player(engine, &Command::Close {});
+            true
+        } else {
+            self.playlist.library_leaves(!policy, goes)
+        };
+        self.follow_waiting();
+        if changed {
+            DispatchResult::Applied {}
+        } else {
+            DispatchResult::NoOp {}
+        }
     }
 
     /// The film was closed, and others that were added with Play Next wait behind it (#1827). They
@@ -624,8 +759,15 @@ impl State {
         if self.relaunch.page.is_some() || !self.playlist.list().is_empty() {
             return;
         }
-        if let Some(first) = self.playlist.show_waiting() {
-            self.relaunch.page = Some((first, 0.0));
+        self.playlist.show_waiting();
+        self.waits_in_front();
+    }
+
+    /// Nothing is open, and what is in front waits for Play.
+    fn waits_in_front(&mut self) {
+        if let Some(first) = self.playlist.list().current().cloned() {
+            let place = self.place_of(&first);
+            self.relaunch.page = Some((first, place));
             self.playlist.set_guest(self.history.is_private());
         }
     }
@@ -633,7 +775,7 @@ impl State {
     /// The private session is over, and so are the films that it left waiting.
     fn private_films_end(&mut self) {
         if self.playlist.is_guest()
-            && self.playlist.shows_waiting()
+            && self.relaunch.page.is_some()
             && self.relaunch.public_queue.is_none()
         {
             self.relaunch.page = None;
@@ -657,32 +799,46 @@ impl State {
         if kept || open || self.playlist.is_opening() {
             return false;
         }
-        if !self.playlist.list().is_empty() && !self.playlist.shows_waiting() {
-            return false; // a page waits, and they go behind it
+        if !self.playlist.takes_films_first() {
+            return false; // a page or a file waits, and they go behind it
         }
-        let first = self.playlist.wait_first(sources);
-        if let Some(first) = first {
-            self.relaunch.page = Some((first, 0.0));
-            self.playlist.set_guest(self.history.is_private());
-            return true;
+        let waits = self.playlist.wait_first(sources);
+        if waits {
+            self.waits_in_front();
         }
-        false
+        waits
     }
 
-    /// The viewer took the first of them out, or changed their order.
+    /// The viewer took out what was in front, or the library did.
     pub(super) fn follow_waiting(&mut self) {
         let Some((row, _)) = &self.relaunch.page else {
             return;
         };
+        let open = self.machine.machine().snapshot().source.is_some();
         let first = self.playlist.list().current();
-        if self.playlist.shows_waiting() {
-            if first != Some(row) {
-                self.relaunch.page = first.cloned().map(|first| (first, 0.0));
-            }
-        } else if first.is_none() && self.relaunch.public_queue.is_none() {
-            self.relaunch.page = None;
-            self.relaunch.clear(&SLOTS);
+        if open
+            || self.playlist.is_opening()
+            || self.relaunch.public_queue.is_some()
+            || first == Some(row)
+        {
+            return;
         }
+        if first.is_some() {
+            self.waits_in_front();
+        } else {
+            self.relaunch.page = None;
+            if !self.history.is_private() {
+                self.relaunch.clear(&SLOTS);
+            }
+        }
+    }
+
+    /// Take out the row that waits for Play. Another one that is current plays, and stays.
+    pub(super) fn removes_front(&mut self, action: &PlaylistAction) -> bool {
+        matches!(action, PlaylistAction::Remove { index }
+            if self.playlist.list().current_index() == Some(*index))
+            && self.waiting_row().is_some()
+            && self.playlist.remove_front()
     }
 
     /// Once the page plays, its queue is one like any other.
@@ -692,6 +848,13 @@ impl State {
             core.status(),
             PlaybackStatus::Playing | PlaybackStatus::Paused
         );
+        let to_the_end = core.status() == PlaybackStatus::Ended
+            && core.snapshot().end_reason == Some(CoreEndReason::Eof);
+        if (plays || to_the_end)
+            && let Some(source) = &core.snapshot().source
+        {
+            self.playlist.played(source);
+        }
         // What a private session plays of it leaves the place of before.
         let public = !self.history.is_private() && !self.playlist.is_guest();
         if let Some((row, _)) = &self.relaunch.page
@@ -737,7 +900,7 @@ impl State {
             self.relaunch.public_queue.take()
         };
         if let Some(queue) = queue {
-            self.playlist.put_back(queue);
+            self.playlist.put_back(queue, private);
             self.playlist.set_guest(private);
             if !private {
                 self.authorize_rows();
@@ -845,6 +1008,36 @@ impl State {
         }
     }
 
+    /// Play for the whole queue. The films in front that may not be shown now are passed over, and they
+    /// go on waiting.
+    pub(super) fn play_waiting(&mut self, engine: &dyn Engine, position: f64) -> DispatchResult {
+        use crate::playlist::is_refused;
+        let list = self.playlist.list();
+        if !list.current().is_some_and(is_refused) {
+            return self.play_page(engine, position);
+        }
+        let ahead = list.upcoming_indexes().iter().copied();
+        let mut passed = 1;
+        let next = ahead
+            .inspect(|_| passed += 1)
+            .find(|index| list.get(*index).is_some_and(|row| !is_refused(row)));
+        let Some(open) = next.and_then(|index| self.playlist.jump(index)) else {
+            return self.play_page(engine, position); // it says why it does not open
+        };
+        let place = self.place_of(open.item());
+        self.relaunch.page = Some((open.item().clone(), place));
+        self.user_open_serial = self.user_open_serial.wrapping_add(1);
+        let result = self.open_planned(engine, open.starting_at(place), false);
+        self.queue.push(Event::Notice {
+            text: if passed == 2 {
+                "Skipped a title that is not available".to_owned()
+            } else {
+                format!("Skipped {} titles that are not available", passed - 1)
+            },
+        });
+        result
+    }
+
     pub(super) fn play_page(&mut self, engine: &dyn Engine, position: f64) -> DispatchResult {
         let index = self.playlist.list().current_index();
         let Some(open) = index.and_then(|index| self.playlist.jump(index)) else {
@@ -853,7 +1046,7 @@ impl State {
         self.user_open_serial = self.user_open_serial.wrapping_add(1);
         // A film of the library has its place in the library, not in the queue.
         let place = match open.item() {
-            PlaylistItem::Url(url) if self.playlist.shows_waiting() => {
+            PlaylistItem::Url(url) if self.playlist.waits(open.item()) => {
                 okp_core::jellyfin::place_left(url).unwrap_or(position)
             }
             _ => position,
@@ -893,10 +1086,15 @@ impl State {
     fn capture_page(&self) -> Option<(PathBuf, ResumeQueue)> {
         let (row, position) = self.relaunch.page.as_ref()?;
         // Nothing of a private session is in the queue kept from before it.
-        let (list, resumes) = match &self.relaunch.public_queue {
-            Some(queue) => (queue.list(), self.history.resumes_public_media()),
+        let (list, added, resumes) = match &self.relaunch.public_queue {
+            Some(queue) => (
+                queue.list(),
+                queue.added(),
+                self.history.resumes_public_media(),
+            ),
             None => (
                 self.playlist.list(),
+                self.playlist.added(),
                 self.history.can_resume() && !self.playlist.is_guest(),
             ),
         };
@@ -905,7 +1103,7 @@ impl State {
         }
         Some((
             self.relaunch.profile.clone()?,
-            ResumeQueue::capture_waiting(&self.named(list), *position)?,
+            ResumeQueue::capture_for_play(&self.named(list, added), *position)?,
         ))
     }
 
@@ -977,8 +1175,9 @@ impl State {
             .spawn(move || {
                 if let Some(streams) = authorize(&authorizer, &refs) {
                     let _ = send.send(rows.into_iter().zip(streams).collect());
-                    signal.notify();
                 }
+                drop(send);
+                signal.notify();
             });
         self.relaunch.rows = result.is_ok().then_some(receive);
     }
@@ -1047,16 +1246,37 @@ impl State {
     }
 
     /// `list` for the next launch: a film whose address says nothing any more waits for its account
-    /// there, as every title of the library does.
-    fn named(&self, list: &okp_core::playlist::Playlist) -> okp_core::playlist::Playlist {
-        let mut list = list.clone();
-        for (url, film) in &self.relaunch.films {
-            if okp_core::jellyfin::resume_pin(url).is_none() {
-                let row = PlaylistItem::Url(url.clone());
-                while list.replace_item(&row, PlaylistItem::Url(film.unavailable_row())) {}
+    /// there, as every title of the library does. A film of Play Next that nobody can name goes alone,
+    /// and not the whole queue with it.
+    fn named(
+        &self,
+        list: &okp_core::playlist::Playlist,
+        added: &AddedRows,
+    ) -> okp_core::playlist::Playlist {
+        let mut named = list.clone();
+        let mut nameless = Vec::new();
+        for row in list.items() {
+            let Some(url) = row
+                .url()
+                .filter(|url| okp_core::jellyfin::is_direct_play(url))
+            else {
+                continue;
+            };
+            if okp_core::jellyfin::resume_pin(url).is_some() {
+                continue;
+            }
+            let mark = added.get(url);
+            let film = mark.and_then(|mark| mark.saved.as_ref());
+            if let Some(film) = film.or_else(|| self.relaunch.films.get(url)) {
+                named.replace_item(row, PlaylistItem::Url(film.unavailable_row()));
+            } else if mark.is_some() {
+                nameless.push(row);
             }
         }
-        list
+        if !nameless.is_empty() {
+            named.remove_unavailable_matching(|row| nameless.contains(&row));
+        }
+        named
     }
 
     fn capture_named(
@@ -1064,7 +1284,7 @@ impl State {
         list: &okp_core::playlist::Playlist,
         position: f64,
     ) -> Option<ResumeQueue> {
-        let named = self.named(list);
+        let named = self.named(list, self.playlist.added());
         if named.current() == list.current() {
             ResumeQueue::capture(&named, position)
         } else {
@@ -1168,8 +1388,11 @@ impl State {
         };
         // Not a guess of 0: Play would write that over the place in History.
         let place = place.or_else(|| self.history.saved_position(list.current()?));
-        let queue = ResumeQueue::capture_waiting(&self.named(list), place.unwrap_or(0.0))
-            .filter(ResumeQueue::current_is_youtube)?;
+        let queue = ResumeQueue::capture_waiting(
+            &self.named(list, self.playlist.added()),
+            place.unwrap_or(0.0),
+        )
+        .filter(ResumeQueue::current_is_youtube)?;
         Some((self.relaunch.profile.clone()?, queue))
     }
 }

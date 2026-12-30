@@ -832,6 +832,12 @@ final class JellyfinViewingTests: XCTestCase {
         let ended = SessionSnapshot(status: .ended, source: row, endReason: .eof)
         library.offerNextEpisode(for: ended)
         XCTAssertEqual(asked, [], "it has not played")
+        // Another one of Play Next is behind it, or waits once this one is closed.
+        library.queueChanged(playing: row, next: row)
+        library.offerNextEpisode(for: ended)
+        library.queueChanged(playing: nil, next: MediaSource(kind: .local, location: "/clip.mkv"))
+        library.offerNextEpisode(for: ended)
+        XCTAssertEqual(asked, [], "the viewer has chosen what comes next")
         library.queueChanged(playing: row, next: nil)
         XCTAssertEqual(library.playbackTitle(for: row), episodes[0])
         library.offerNextEpisode(for: ended)

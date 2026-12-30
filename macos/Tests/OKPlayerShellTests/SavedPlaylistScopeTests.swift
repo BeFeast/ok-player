@@ -10,7 +10,7 @@ final class SavedPlaylistScopeTests: XCTestCase {
         let app = fixture.app
         XCTAssertEqual(app.upNext.panel.list.rows.map(\.title), ["Concert", "Song", "Film", "Clip", "Song"])
         app.jellyfinLibrary.signOut()
-        XCTAssertEqual(fixture.commands, [.playlist(action: .remove(index: 2)), .playlist(action: .remove(index: 0))])
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .signedOut))])
         XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Clip", "Song"])
         XCTAssertEqual(fixture.live.currentIndex, 0)
         XCTAssertEqual(app.client?.store.snapshot.timePos, 77)
@@ -47,7 +47,7 @@ final class SavedPlaylistScopeTests: XCTestCase {
         fixture.live = upNextPlaylist(["A.wav", "B.wav", "C.wav"], current: 1)
         fixture.app.jellyfinLibrary.signOut()
         XCTAssertEqual(fixture.app.navigation.openCount, opened)
-        XCTAssertTrue(fixture.commands.isEmpty)
+        XCTAssertEqual(fixture.live.items.count, 3)
         fixture.assertCachesFollowQueue()
     }
 
@@ -56,9 +56,34 @@ final class SavedPlaylistScopeTests: XCTestCase {
         let fixture = try Fixture(current: 2)
         defer { fixture.close() }
         fixture.app.jellyfinLibrary.signOut()
-        XCTAssertEqual(fixture.commands, [.close])
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .signedOut))])
         XCTAssertTrue(fixture.live.items.isEmpty)
         fixture.assertCachesFollowQueue()
+    }
+
+    /// #1827: a film of Play Next waits behind a file from the disk while the rules change. The shell takes
+    /// out no row by itself: that is for the session, which knows the ones of Play Next.
+    @MainActor
+    func testPlayNextStaysInTheQueueWhenThePolicyChangesAndGoesWithTheAccount() throws {
+        for answers in [true, false] {
+            let fixture = try Fixture()
+            defer { fixture.close() }
+            let library = fixture.app.jellyfinLibrary
+            library.later = { _, _ in }
+            fixture.added = [fixture.live.items[2].source.location]
+            fixture.answers = answers
+            for enabled in [true, false] {
+                library.setShowAdult(enabled)
+                XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Film", "Clip", "Song"], "answers: \(answers)")
+                XCTAssertEqual(fixture.live.currentIndex, 0)
+                fixture.assertCachesFollowQueue()
+            }
+            library.signOut()
+            XCTAssertEqual(fixture.commands.last, .playlist(action: .libraryChanged(change: .signedOut)))
+            XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Clip", "Song"])
+            XCTAssertTrue(fixture.commands.allSatisfy { if case .playlist(.libraryChanged) = $0 { true } else { false } })
+            fixture.assertCachesFollowQueue()
+        }
     }
 
     /// #1673: what plays goes on, whether the server answers the new policy or not.
@@ -73,7 +98,7 @@ final class SavedPlaylistScopeTests: XCTestCase {
             fixture.answers = answers
             library.setShowAdult(true)
             XCTAssertEqual(library.policyOwed, !answers)
-            XCTAssertEqual(fixture.commands, [.playlist(action: .remove(index: 0))], "the album goes, the film stays")
+            XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .policy))], "the album goes, the film stays")
             XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Film", "Clip", "Song"])
             XCTAssertEqual(fixture.live.currentIndex, 1)
             fixture.assertCachesFollowQueue()
@@ -103,7 +128,7 @@ final class SavedPlaylistScopeTests: XCTestCase {
                 fixture.app.client?.store.apply(batch)
                 fixture.app.browser.playlists.syncScope()
             }
-            XCTAssertEqual(fixture.commands.last, .close, "signs out: \(signsOut)")
+            XCTAssertEqual(fixture.commands.last, .playlist(action: .libraryChanged(change: signsOut ? .signedOut : .privateSession)))
             XCTAssertTrue(fixture.live.items.isEmpty)
         }
     }
@@ -179,7 +204,8 @@ final class SavedPlaylistScopeTests: XCTestCase {
         let fixture = try Fixture(current: 0)
         defer { fixture.close() }
         fixture.app.jellyfinLibrary.setShowAdult(true)
-        XCTAssertEqual(fixture.commands, [.close])
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .policy))])
+        XCTAssertTrue(fixture.live.items.isEmpty)
     }
 
     @MainActor
@@ -299,6 +325,8 @@ private final class Fixture {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     var live: PlaylistState
     var commands: [Command] = []
+    /// The rows of Play Next.
+    var added: Set<String> = []
     var visibilityRequests = 0
     var answers = true
     var captured: [SavedPlaylistEntry] = []
@@ -353,6 +381,7 @@ private final class Fixture {
                 live.items.remove(at: index)
                 if index < current { live.currentIndex = current - 1 }
             case .close: live = PlaylistState()
+            case .playlist(.libraryChanged(let change)): libraryChanged(change)
             default: XCTFail("Unexpected playback command")
             }
             return .applied
@@ -366,6 +395,19 @@ private final class Fixture {
         app.playlist.state = live
         app.browser.chrome.playlist = live
         app.upNext.sessionChanged(playlist: live, snapshot: snapshot)
+    }
+
+    /// What the session does, whose own tests are in `library.rs`: Play Next and the film that is open
+    /// go through a policy, and nothing of the library goes through the rest.
+    private func libraryChanged(_ change: LibraryChange) {
+        let current = live.currentIndex
+        let stays = live.items.indices.filter { index in
+            let source = live.items[index].source
+            return !source.isJellyfinStream
+                || change == .policy && (added.contains(source.location) || index == current && source.outlivesPolicy)
+        }
+        guard let current, stays.contains(current) else { live = PlaylistState(); return }
+        live = PlaylistState(items: stays.map { live.items[$0] }, currentIndex: stays.firstIndex(of: current))
     }
 
     func assertCachesFollowQueue(file: StaticString = #filePath, line: UInt = #line) {

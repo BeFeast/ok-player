@@ -848,6 +848,12 @@ impl ResumeQueue {
         Self::capture_rows(list, position).filter(Self::current_waits)
     }
 
+    /// The queue that waits for Play with nothing open, whatever is in front. It goes into
+    /// [`Slot::YouTube`].
+    pub fn capture_for_play(list: &Playlist, position: f64) -> Option<Self> {
+        Self::capture_rows(list, position)
+    }
+
     fn capture_rows(list: &Playlist, position: f64) -> Option<Self> {
         if list.len() > MAX_ENTRIES {
             return None;
@@ -1072,10 +1078,10 @@ impl ResumeQueue {
         if self.index >= self.entries.len() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        // Whoever reads another document would open the page, or drop it with the queue. A film of
-        // Jellyfin can wait for Play too (#1827). A version from before that finds nothing it can use.
+        // Whoever reads another document would open the page, or drop it with the queue. Any row can
+        // wait for Play (#1827). A version from before that finds nothing it can use.
         let fits = match slot {
-            Slot::YouTube => self.current_waits(),
+            Slot::YouTube => true,
             Slot::Shared | Slot::Jellyfin => !self.current_is_youtube(),
         };
         if !fits

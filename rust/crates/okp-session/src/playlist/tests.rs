@@ -1332,6 +1332,14 @@ pub(crate) const SECOND: &str = "00000000000000000000000000000004";
 /// A Jellyfin server with one film, and with [`SECOND`] for whoever asks for that. It gives an empty answer with the status `fails` to everything
 /// while that is not 0.
 fn server_of_one_film(fails: Arc<std::sync::atomic::AtomicU16>) -> String {
+    server_of_films(fails, Arc::default())
+}
+
+/// `hidden`: the film that the account may not see.
+fn server_of_films(
+    fails: Arc<std::sync::atomic::AtomicU16>,
+    hidden: Arc<std::sync::Mutex<String>>,
+) -> String {
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
 
@@ -1366,6 +1374,7 @@ fn server_of_one_film(fails: Arc<std::sync::atomic::AtomicU16>) -> String {
                 socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2097155\r\nETag: \"one\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1").unwrap();
                 continue;
             }
+            let hidden = hidden.lock().unwrap().clone();
             let sources = |film: &str| {
                 json!([{"Id":film,"Protocol":"File","Container":"mkv","Size":2_097_155,
                     "SupportsDirectPlay":true,"RunTimeTicks":72_000_000_000_u64,"MediaStreams":[]}])
@@ -1384,6 +1393,7 @@ fn server_of_one_film(fails: Arc<std::sync::atomic::AtomicU16>) -> String {
             } else {
                 let items: Vec<_> = asked
                     .iter()
+                    .filter(|(film, _)| *film != hidden)
                     .map(|(film, name)| {
                         json!({"Id":film,"Name":name,"Type":"Movie","MediaSources":sources(film)})
                     })
@@ -1563,6 +1573,8 @@ fn a_row_that_fails_and_one_that_opens_again_are_reported_with_the_same_title() 
 pub(crate) struct Library {
     pub(crate) client: okp_core::jellyfin::Jellyfin,
     directory: tempfile::TempDir,
+    fails: Arc<std::sync::atomic::AtomicU16>,
+    hidden: Arc<std::sync::Mutex<String>>,
 }
 
 impl Library {
@@ -1570,12 +1582,52 @@ impl Library {
         let mut library = Self {
             client: okp_core::jellyfin::Jellyfin::default(),
             directory: tempfile::tempdir().unwrap(),
+            fails: Arc::default(),
+            hidden: Arc::default(),
         };
-        let address = server_of_one_film(Arc::default());
+        let address = server_of_films(Arc::clone(&library.fails), Arc::clone(&library.hidden));
         library.request(serde_json::json!({"action":"login","server":address,
             "username":"Viewer","password":"test"}));
         library.policy(false);
         library
+    }
+
+    /// The answer to everything, with a new policy on its way. 0: the server is as before. Whether the
+    /// policy gets through differs: one that is away has nothing to say against it.
+    pub(crate) fn fails(&mut self, status: u16) {
+        self.fails.store(status, Ordering::SeqCst);
+        let ask = self.ask_policy(false);
+        self.client.request(ask.to_string().as_bytes());
+    }
+
+    /// A new policy, which does not allow this film.
+    pub(crate) fn hides(&mut self, film: &str) {
+        film.clone_into(&mut self.hidden.lock().unwrap());
+        self.policy(false);
+    }
+
+    pub(crate) fn signs_out(&mut self) {
+        self.request(serde_json::json!({"action":"logout"}));
+    }
+
+    /// A saved playlist of one film: its batch, and the row.
+    pub(crate) fn prepares(&mut self, film: &str) -> (String, PlaylistItem) {
+        let row = self.play_next(film);
+        let (profile, item, edition) = okp_core::jellyfin::resume_pin(row.url().unwrap()).unwrap();
+        let source = okp_core::playlist_library::PlaylistSource::Jellyfin {
+            profile,
+            item,
+            edition,
+        };
+        let ask = serde_json::json!({"action":"prepareplaylist","sources":[source]});
+        let reply = self.request(ask);
+        let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+        let stream = text(&reply["playlistStreams"][0]);
+        (text(&reply["playlistBatch"]), PlaylistItem::Url(stream))
+    }
+
+    pub(crate) fn activates(&mut self, batch: &str) {
+        self.request(serde_json::json!({"action":"activateplaylist","batch":batch}));
     }
 
     fn request(&mut self, ask: serde_json::Value) -> serde_json::Value {
@@ -1585,9 +1637,14 @@ impl Library {
     }
 
     pub(crate) fn policy(&mut self, private: bool) {
+        let ask = self.ask_policy(private);
+        self.request(ask);
+    }
+
+    fn ask_policy(&self, private: bool) -> serde_json::Value {
         let directory = self.directory.path().to_owned();
-        self.request(serde_json::json!({"action":"visibility","show_adult":true,
-            "private_libraries":[],"viewing":{"directory":directory},"private_session":private}));
+        serde_json::json!({"action":"visibility","show_adult":true,
+            "private_libraries":[],"viewing":{"directory":directory},"private_session":private})
     }
 
     pub(crate) fn play_next(&mut self, film: &str) -> PlaylistItem {
@@ -1677,7 +1734,8 @@ fn films_of_play_next_follow_whatever_is_opened_instead() {
         assert_eq!(playlist.list.current(), Some(&page), "{way}");
         // The first of them has its turn. What is opened after that has only the other one behind it.
         let step = playlist.dispatch(&PlaylistAction::Next {}, Some(&page));
-        assert_eq!(carry_out(&mut playlist, step), Some(first), "{way}");
+        assert_eq!(carry_out(&mut playlist, step), Some(first.clone()), "{way}");
+        playlist.played(&first);
         playlist.followed_open(page.clone(), OpenOutcome::Opened);
         assert_eq!(playlist.list.items(), [page.clone(), second], "{way}");
     }

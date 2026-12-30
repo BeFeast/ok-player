@@ -70,7 +70,8 @@ final class SavedPlaylistController {
         let anew = library.applyingVisibility || library.payingPolicy
         let revokes = (profile != nil && profile != active) || (keepsFilm && (anew || !stays))
         if revokes { keepsFilm = stays }
-        if revokes, let queue = app.upNext.revokeJellyfinStreams(keepsFilm: stays, onStop: app.navigation.clear) {
+        if revokes, let queue = app.upNext.libraryChanged(guest ? .privateSession : stays ? .policy : .signedOut,
+                                                          onStop: app.navigation.clear) {
             app.client?.store.replace(playlist: queue)
             app.playlist.state = queue
             app.browser.chrome.playlist = queue

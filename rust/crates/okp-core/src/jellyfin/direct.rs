@@ -246,8 +246,11 @@ pub fn is_withdrawn_song(location: &str) -> bool {
 }
 
 /// Whether a film goes on when the client applies a new content policy: the decoder has it, and
-/// its address was given for one opening. The policy withdraws a song and a saved row.
+/// its address was given for one opening, or by Play Next. The policy withdraws a song and a saved row.
 pub fn outlives_policy(location: &str) -> bool {
+    if saved::added_row_lives(location) {
+        return true;
+    }
     is_direct_play(location)
         && !saved::is_saved_playlist_stream(location)
         && !is_resume_placeholder(location)

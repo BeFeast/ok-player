@@ -776,7 +776,8 @@ from 0 in the order of the playlist's `items`.
 | `next {}`, `previous {}` | one step in play order, wrapping at both ends whatever the repeat mode | the open's reply; `no_op` with fewer than two items |
 | `jump {index}` | plays that item (the current one restarts) | the open's reply; `no_op` out of range |
 | `queue {sources, mode}` | `append` or `play_next` around the current item; only media files and plain `http`/`https` URLs, each once | `applied`; `no_op` when nothing new is queueable; `rejected`/`no_active_media` without media |
-| `play_next {index}`, `move {from, to}`, `remove {index}`, `clear_queue {}` | queue edits; the current item is never removed | `applied`, or `no_op` when nothing changed |
+| `play_next {index}`, `move {from, to}`, `remove {index}`, `clear_queue {}` | queue edits; the current item is removed only while it waits for Play with nothing open, and the next one waits in its place | `applied`, or `no_op` when nothing changed |
+| `library_changed {change}` | the shell says that the Jellyfin library has a new `policy`, that a `private_session` was switched or that the viewer `signed_out`, before it tells the library; the session decides which rows stay and closes a film that may not play on | `applied`, or `no_op` when nothing changed |
 | `set_repeat {mode}` | `off`, `one` or `all` | `applied` or `no_op` |
 | `set_shuffle {enabled, seed}` | shuffles the play order with the current item first; a `seed` makes it reproducible | `applied` or `no_op` |
 
@@ -1450,9 +1451,12 @@ page does (`waiting_at`), and a quit keeps it so. An address like this comes onl
 from the library in the same process. A link or a phone cannot name one.
 
 The row opens again and again, and each time the server is asked for the film
-anew. It ends with the sign-in and with a private session. A new content policy
-looks at it first: a film that is hidden keeps its row and loses its title. The
-tracks of `selection` are kept in memory with the row and written nowhere.
+anew. It ends with the sign-in and with a private session, and when it leaves the
+queue. A new content policy looks at it first: a film that is hidden keeps its row,
+loses its title and opens nothing, and has both again once a policy allows it. Play
+passes over such films when they are in front. The shell takes none of these rows
+out by itself: it sends `library_changed`. The tracks of `selection` are kept in
+memory with the row and written nowhere.
 
 `enqueue`, `unqueue` and `playqueued` are the older list of the library itself,
 at most 100 films in memory. No app uses it any more, and it is going away

@@ -132,6 +132,13 @@ impl PlaylistItem {
         }
     }
 
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Self::Url(url) => Some(url),
+            Self::Local(_) => None,
+        }
+    }
+
     /// Whether this entry is the loaded media, given what the player reports as current.
     pub fn is_current(&self, current_file: Option<&Path>, current_url: Option<&str>) -> bool {
         match self {
@@ -699,13 +706,37 @@ impl Playlist {
     /// What is still to play after the current item, in the order that it plays. Repeat All does not
     /// begin the list anew here.
     pub fn upcoming(&self) -> Vec<&PlaylistItem> {
+        let rows = self.upcoming_indexes().iter();
+        rows.filter_map(|&index| self.items.get(index)).collect()
+    }
+
+    /// Where [`Self::upcoming`] stand.
+    pub fn upcoming_indexes(&self) -> &[usize] {
+        let at = self
+            .order
+            .iter()
+            .position(|&index| Some(index) == self.current_index);
+        at.map_or(&[][..], |at| &self.order[at + 1..])
+    }
+
+    /// Take out the current row, which does not play. The next one in play order takes its place, or
+    /// the first one when it was the last. The others keep their order, also with Shuffle.
+    pub fn remove_current(&mut self) -> bool {
         let Some(current) = self.current_index else {
-            return Vec::new();
+            return false;
         };
         let at = self.order.iter().position(|&index| index == current);
-        let following = at.map_or(&[][..], |at| &self.order[at + 1..]);
-        let rows = following.iter().filter_map(|&index| self.items.get(index));
-        rows.collect()
+        self.items.remove(current);
+        if !self.labels.is_empty() {
+            self.labels.remove(current);
+        }
+        self.order.retain(|&index| index != current);
+        for index in &mut self.order {
+            *index -= usize::from(*index > current);
+        }
+        let next = at.and_then(|at| self.order.get(at));
+        self.current_index = next.or(self.order.first()).copied();
+        true
     }
 
     /// Move the item at `from` so it sits at `to` (positions after the removal), keeping the
@@ -1321,6 +1352,28 @@ mod tests {
     }
 
     // ---- Absorbed Linux shell engine (queue / reorder / remove / transport wrap) ----
+
+    #[test]
+    fn the_row_in_front_goes_and_the_others_keep_their_order() {
+        let rows = |list: &Playlist| -> Vec<String> {
+            let rows = list.current().into_iter().chain(list.upcoming());
+            rows.map(PlaylistItem::display_name).collect()
+        };
+        for shuffle in [false, true] {
+            let mut list = folder_playlist(r"C:\v\ep2.mkv");
+            list.set_shuffle(shuffle);
+            let before = rows(&list);
+            for left in 1..before.len() {
+                assert!(list.remove_current());
+                assert_eq!(rows(&list), before[left..], "shuffle: {shuffle}");
+            }
+            // What was before it in the list is all that is left.
+            while !list.is_empty() {
+                assert!(list.current().is_some() && list.remove_current());
+            }
+            assert!(!list.remove_current() && list.current().is_none());
+        }
+    }
 
     #[test]
     fn queue_append_adds_new_media_to_the_end() {

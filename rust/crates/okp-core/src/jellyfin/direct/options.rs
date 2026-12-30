@@ -222,13 +222,15 @@ pub(super) fn chosen(
     item: Uuid,
     edition: &str,
     selection: &Selection,
-) -> Result<Initial, Failure> {
+) -> Result<(Initial, Vec<AudioChoice>), Failure> {
     let sources = media_sources(server, item)?;
     let mut found = sources.iter().filter(|source| source["Id"] == edition);
     let source = found.next().ok_or(Failure::NoDirectPlay)?;
     let streams = version(source).ok_or(Failure::NoDirectPlay)?.streams;
     let audio = audio::choices(streams);
-    resolve(server, item, source, sources.len() > 1, selection, &audio)
+    let multiple = sources.len() > 1;
+    let initial = resolve(server, item, source, multiple, selection, &audio)?;
+    Ok((initial, audio))
 }
 
 pub(super) fn resolve(
