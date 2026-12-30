@@ -974,7 +974,7 @@ impl Remote {
             token,
             client,
         };
-        remote.shows(hidden, false);
+        remote.shows(hidden, adult);
         remote
     }
 
