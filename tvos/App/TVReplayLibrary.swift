@@ -229,6 +229,8 @@ struct TVReplayLibrary: View {
         ), presenting: removing) { video in
             Button("Delete", role: .destructive) { Task { await change("delete", video) } }
             Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The shared copy will be removed for every device.")
         }
     }
 
