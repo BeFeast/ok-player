@@ -299,6 +299,8 @@ struct Ticket {
     place: Option<PlaceOf>,
     /// The tracks that were chosen on the page of the film. They are kept here and written nowhere.
     chosen: Option<Chosen>,
+    /// The viewer added it with Play Next.
+    added: bool,
     /// A new content policy has not looked at it yet. Until then it is nobody's row.
     held: bool,
     server: Weak<Server>,
@@ -332,6 +334,13 @@ pub fn is_unavailable_playlist_stream(location: &str) -> bool {
     is_direct_play(location)
         && (ticket(location).is_some_and(|t| t.state == State::Unavailable)
             || super::is_resume_placeholder(location))
+}
+
+/// The film, when the viewer added this row with Play Next. It follows whatever plays: a queue that
+/// takes the place of the one it stands in does not take it away (#1827).
+pub fn added_film(location: &str) -> Option<String> {
+    let entry = ticket(location).filter(|entry| entry.added)?;
+    Some(entry.pin.item.simple().to_string())
 }
 
 /// Only the account schedule stops automatic advance through a saved queue.
@@ -557,6 +566,7 @@ impl Batch {
                     None
                 },
                 chosen: None,
+                added: false,
                 held: false,
                 server: Arc::downgrade(server),
                 scope: Arc::downgrade(&batch.scope),
@@ -645,6 +655,7 @@ impl Playlists {
         let stream = batch.streams[0].clone();
         if let Some(ticket) = registry().get_mut(&stream) {
             ticket.chosen = chosen;
+            ticket.added = true;
         }
         self.added.push(batch);
         Ok(json!({"queueStream":stream}))

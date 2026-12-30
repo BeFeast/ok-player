@@ -1327,8 +1327,9 @@ fn a_remembered_file_belongs_to_the_session_it_was_chosen_in() {
 }
 
 const FILM: &str = "00000000000000000000000000000003";
+const SECOND: &str = "00000000000000000000000000000004";
 
-/// A Jellyfin server with one film. It gives an empty answer with the status `fails` to everything
+/// A Jellyfin server with one film, and with [`SECOND`] for whoever asks for that. It gives an empty answer with the status `fails` to everything
 /// while that is not 0.
 fn server_of_one_film(fails: Arc<std::sync::atomic::AtomicU16>) -> String {
     use serde_json::json;
@@ -1365,7 +1366,8 @@ fn server_of_one_film(fails: Arc<std::sync::atomic::AtomicU16>) -> String {
                 socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2097155\r\nETag: \"one\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1").unwrap();
                 continue;
             }
-            let sources = json!([{"Id":FILM,"Protocol":"File","Container":"mkv","Size":2_097_155,
+            let film = if first.contains(SECOND) { SECOND } else { FILM };
+            let sources = json!([{"Id":film,"Protocol":"File","Container":"mkv","Size":2_097_155,
                 "SupportsDirectPlay":true,"RunTimeTicks":72_000_000_000_u64,"MediaStreams":[]}]);
             let body = if first.contains("AuthenticateByName") {
                 json!({"User":{"Id":"00000000000000000000000000000001","Name":"Viewer"},
@@ -1373,7 +1375,7 @@ fn server_of_one_film(fails: Arc<std::sync::atomic::AtomicU16>) -> String {
             } else if first.contains("/PlaybackInfo") {
                 json!({"MediaSources":sources})
             } else {
-                json!({"Items":[{"Id":FILM,"Name":"Film","Type":"Movie","MediaSources":sources}],
+                json!({"Items":[{"Id":film,"Name":if film == SECOND { "Second" } else { "Film" },"Type":"Movie","MediaSources":sources}],
                     "TotalRecordCount":1})
             }
             .to_string();
@@ -1543,4 +1545,174 @@ fn a_row_that_fails_and_one_that_opens_again_are_reported_with_the_same_title() 
     let row = playlist.queue_view(Some("Film")).rows[0].clone();
     assert_eq!(row.unavailable_reason, None);
     assert_eq!(playlist.take_changed(), None);
+}
+
+/// The library that gives out the rows of Play Next. It has to live as long as they do.
+struct Library {
+    client: okp_core::jellyfin::Jellyfin,
+    directory: tempfile::TempDir,
+}
+
+impl Library {
+    fn new() -> Self {
+        let mut library = Self {
+            client: okp_core::jellyfin::Jellyfin::default(),
+            directory: tempfile::tempdir().unwrap(),
+        };
+        let address = server_of_one_film(Arc::default());
+        library.request(serde_json::json!({"action":"login","server":address,
+            "username":"Viewer","password":"test"}));
+        library.policy(false);
+        library
+    }
+
+    fn request(&mut self, ask: serde_json::Value) -> serde_json::Value {
+        let reply = self.client.request(ask.to_string().as_bytes());
+        assert!(reply["error"].is_null(), "{ask}: {reply}");
+        reply
+    }
+
+    fn policy(&mut self, private: bool) {
+        let directory = self.directory.path().to_owned();
+        self.request(serde_json::json!({"action":"visibility","show_adult":true,
+            "private_libraries":[],"viewing":{"directory":directory},"private_session":private}));
+    }
+
+    fn play_next(&mut self, film: &str) -> PlaylistItem {
+        // The search finds the one whose number it has.
+        self.request(serde_json::json!({"action":"lookup","query":film}));
+        let row = self.request(serde_json::json!({"action":"queuerow","id":film}));
+        PlaylistItem::Url(row["queueStream"].as_str().unwrap().to_owned())
+    }
+}
+
+/// #1827: a film of the library stands in Up Next right after the one that plays, the last one that
+/// was added first, and the same film stands there once.
+#[test]
+fn a_film_of_play_next_is_the_next_row_of_the_queue() {
+    let mut library = Library::new();
+    let rest = local("/media/rest.mkv");
+    for shuffle in [false, true] {
+        let (mut playlist, current) =
+            playing_local(vec![local("/media/current.mkv"), rest.clone()]);
+        playlist.list.set_shuffle(shuffle);
+        let mut add = |film: &str| {
+            let row = library.play_next(film);
+            let rows = vec![row.clone()];
+            let step = queue(&mut playlist, Some(&current), rows, QueueMode::PlayNext);
+            assert_eq!(step, applied());
+            let upcoming: Vec<_> = playlist.list.upcoming().into_iter().cloned().collect();
+            (row, upcoming)
+        };
+        let (first, rows) = add(FILM);
+        assert_eq!(rows, [first.clone(), rest.clone()], "shuffle: {shuffle}");
+        let (second, rows) = add(SECOND);
+        assert_eq!(
+            rows,
+            [second.clone(), first, rest.clone()],
+            "shuffle: {shuffle}"
+        );
+        let (again, rows) = add(FILM);
+        assert_eq!(rows, [again, second, rest.clone()], "shuffle: {shuffle}");
+    }
+    // Only the client in this process gives out such an address.
+    let (mut playlist, current) = playing_local(vec![local("/media/current.mkv")]);
+    let made_up = PlaylistItem::Url(format!("okpjellyfin://{FILM}/Jellyfin.mkv"));
+    let step = queue(
+        &mut playlist,
+        Some(&current),
+        vec![made_up],
+        QueueMode::PlayNext,
+    );
+    assert_eq!(step, no_op());
+}
+
+/// #1827: the viewer opens something else while films of Play Next wait. The rest of the queue is
+/// replaced, and they follow the new film in their order.
+#[test]
+fn films_of_play_next_follow_whatever_is_opened_instead() {
+    let mut library = Library::new();
+    let page = clip();
+    type Way = (&'static str, fn(&mut SessionPlaylist, &PlaylistItem));
+    let ways: [Way; 3] = [
+        ("opened", |playlist, page| {
+            playlist.followed_open(page.clone(), OpenOutcome::Opened);
+        }),
+        ("the engine did not take it", |playlist, page| {
+            playlist.followed_open(page.clone(), OpenOutcome::Failed);
+        }),
+        ("closed first", |playlist, page| {
+            playlist.closed();
+            assert_eq!(playlist.list.items(), []);
+            playlist.followed_open(page.clone(), OpenOutcome::Opened);
+        }),
+    ];
+    for (way, open) in ways {
+        let (mut playlist, current) =
+            playing_local(vec![local("/media/current.mkv"), local("/media/rest.mkv")]);
+        let [first, second] = [FILM, SECOND].map(|film| library.play_next(film));
+        for row in [&second, &first] {
+            queue(
+                &mut playlist,
+                Some(&current),
+                vec![row.clone()],
+                QueueMode::PlayNext,
+            );
+        }
+        open(&mut playlist, &page);
+        let expected = [page.clone(), first.clone(), second.clone()];
+        assert_eq!(playlist.list.items(), expected, "{way}");
+        assert_eq!(playlist.list.current(), Some(&page), "{way}");
+        // The first of them has its turn. What is opened after that has only the other one behind it.
+        let step = playlist.dispatch(&PlaylistAction::Next {}, Some(&page));
+        assert_eq!(carry_out(&mut playlist, step), Some(first), "{way}");
+        playlist.followed_open(page.clone(), OpenOutcome::Opened);
+        assert_eq!(playlist.list.items(), [page.clone(), second], "{way}");
+    }
+}
+
+/// The viewer opens the waiting film itself, or its folder is listed while it waits.
+#[test]
+fn a_film_of_play_next_does_not_come_twice_and_goes_before_the_folder() {
+    let mut library = Library::new();
+    let (mut playlist, current) = playing_local(vec![local("/media/current.mkv")]);
+    let row = library.play_next(FILM);
+    queue(
+        &mut playlist,
+        Some(&current),
+        vec![row.clone()],
+        QueueMode::PlayNext,
+    );
+    let siblings = ["a", "current", "z"].map(|name| PathBuf::from(format!("/media/{name}.mkv")));
+    playlist.merge_folder(Path::new("/media/current.mkv"), siblings.to_vec(), &[]);
+    let [a, z] = [local("/media/a.mkv"), local("/media/z.mkv")];
+    assert_eq!(playlist.list.items(), [a, current, row, z]);
+
+    library.request(serde_json::json!({"action":"resume"}));
+    let ask = serde_json::json!({"action":"play","id":FILM,"version":FILM,"lookup":true});
+    let stream = library.request(ask)["stream"].as_str().unwrap().to_owned();
+    let film = PlaylistItem::Url(stream);
+    playlist.followed_open(film.clone(), OpenOutcome::Opened);
+    assert_eq!(playlist.list.items(), [film]);
+}
+
+/// The private session begins or ends: its films and those of before do not meet.
+#[test]
+fn a_film_of_play_next_does_not_cross_a_private_session() {
+    let mut library = Library::new();
+    for private in [true, false] {
+        library.policy(!private);
+        let (mut playlist, current) = playing_local(vec![local("/media/current.mkv")]);
+        let row = library.play_next(FILM);
+        queue(
+            &mut playlist,
+            Some(&current),
+            vec![row],
+            QueueMode::PlayNext,
+        );
+        assert_eq!(playlist.list.items().len(), 2);
+        library.policy(private);
+        playlist.followed_open(clip(), OpenOutcome::Opened);
+        assert_eq!(playlist.list.items(), [clip()], "private: {private}");
+    }
 }

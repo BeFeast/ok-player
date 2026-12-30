@@ -696,6 +696,18 @@ impl Playlist {
         Some(count)
     }
 
+    /// What is still to play after the current item, in the order that it plays. Repeat All does not
+    /// begin the list anew here.
+    pub fn upcoming(&self) -> Vec<&PlaylistItem> {
+        let Some(current) = self.current_index else {
+            return Vec::new();
+        };
+        let at = self.order.iter().position(|&index| index == current);
+        let following = at.map_or(&[][..], |at| &self.order[at + 1..]);
+        let rows = following.iter().filter_map(|&index| self.items.get(index));
+        rows.collect()
+    }
+
     /// Move the item at `from` so it sits at `to` (positions after the removal), keeping the
     /// cursor on the item it was on. `false` for out-of-range or no-op moves.
     pub fn reorder(&mut self, from: usize, to: usize) -> bool {

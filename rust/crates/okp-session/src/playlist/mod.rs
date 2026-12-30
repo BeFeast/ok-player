@@ -297,6 +297,14 @@ impl PlannedOpen {
     }
 }
 
+/// The film of a row that the viewer added with Play Next in the Jellyfin library.
+fn added_film(item: &PlaylistItem) -> Option<String> {
+    match item {
+        PlaylistItem::Url(url) => okp_core::jellyfin::added_film(url),
+        PlaylistItem::Local(_) => None,
+    }
+}
+
 /// How the session answers a playlist command.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Step {
@@ -442,6 +450,8 @@ pub struct SessionPlaylist {
     original_url: Option<String>,
     /// The file that was opened with its folder, until that has been read. What the viewer has taken
     /// out of the queue afterwards is not owed any more.
+    /// Films of Play Next between two queues, see [`Self::play_next_films`].
+    waiting: Vec<PlaylistItem>,
     folder_owed: Option<PlaylistItem>,
     guest: bool,
     /// It was played in a private session. A queue that lost a row of the history is only `guest`.
@@ -589,6 +599,7 @@ impl SessionPlaylist {
             list,
             url_titles: HashMap::new(),
             original_url: None,
+            waiting: Vec::new(),
             folder_owed: None,
             guest: false,
             private: false,
@@ -1611,6 +1622,7 @@ impl SessionPlaylist {
         history: &crate::history::SessionHistory,
     ) {
         self.closed();
+        self.waiting.clear();
         queue.restore_rows(&mut self.list, jellyfin_streams);
         // The handoff only carries public IDs. Build the profile's title
         // index once, and only for a queue containing videos.
@@ -1632,8 +1644,52 @@ impl SessionPlaylist {
         }
     }
 
-    /// The media was closed: the playlist empties and any read stops.
+    /// The films of the Jellyfin library that the viewer added with Play Next and that have not
+    /// played, in their order. Nobody has seen them end when another film is opened: they follow it.
+    fn play_next_films(&mut self) -> Vec<PlaylistItem> {
+        let mut films = std::mem::take(&mut self.waiting);
+        let upcoming = self.list.upcoming().into_iter().cloned();
+        let upcoming = upcoming.filter(|item| added_film(item).is_some());
+        films.extend(upcoming);
+        films
+    }
+
+    /// Put them behind the film that has taken the place of the queue. One that is in the new queue
+    /// already, as it is itself or in a saved copy, does not come twice.
+    fn follow_with_waiting(&mut self) {
+        let film = |item: &PlaylistItem| match item {
+            PlaylistItem::Url(url) => {
+                okp_core::jellyfin::resume_pin(url).map(|(_, film, _)| film.simple().to_string())
+            }
+            PlaylistItem::Local(_) => None,
+        };
+        let here: Vec<_> = self.list.items().iter().filter_map(film).collect();
+        let films = std::mem::take(&mut self.waiting);
+        let films: Vec<_> = films
+            .into_iter()
+            .filter(|item| added_film(item).is_some_and(|film| !here.contains(&film)))
+            .collect();
+        if films.is_empty() {
+            return;
+        }
+        let (file, url) = match self.list.current() {
+            Some(PlaylistItem::Local(path)) => (Some(path.clone()), None),
+            Some(PlaylistItem::Url(url)) => (None, Some(url.clone())),
+            None => return,
+        };
+        self.list.queue_insert(
+            file.as_deref(),
+            url.as_deref(),
+            films,
+            okp_core::playlist::QueueInsertMode::PlayNext,
+        );
+        self.touch();
+    }
+
+    /// The media was closed: the playlist empties and any read stops. A film that waits after it is
+    /// kept for the next one.
     pub fn closed(&mut self) {
+        self.waiting = self.play_next_films();
         self.guest = false;
         self.private = false;
         self.guest_open = false;
@@ -1711,6 +1767,10 @@ impl SessionPlaylist {
         };
         self.advance_due = false;
         self.automatic_open = accepted && open.automatic;
+        if open.opens_new_queue() {
+            self.waiting = self.play_next_films();
+        }
+        let replaces = open.opens_new_queue();
         match open.effect {
             Effect::Cursor(index) => {
                 // An item picked from the playlist an open is still being read
@@ -1789,6 +1849,9 @@ impl SessionPlaylist {
                 self.list.set_current_index(index);
                 self.prune_titles();
             }
+        }
+        if replaces {
+            self.follow_with_waiting();
         }
         self.touch();
     }
@@ -1955,8 +2018,9 @@ impl SessionPlaylist {
         })
     }
 
-    /// Add `items` around `current`, the media open now. Only media files and
-    /// plain `http`/`https` URLs are queued, each once; the current item and,
+    /// Add `items` around `current`, the media open now. Only media files,
+    /// plain `http`/`https` URLs and the films that the Jellyfin client in this process has
+    /// given a row for Play Next are queued, each once; the current item and,
     /// when appending, items already queued are skipped.
     pub fn queue(
         &mut self,
@@ -1967,7 +2031,8 @@ impl SessionPlaylist {
         let mut additions = Vec::new();
         for mut item in items {
             canonicalize_playlist_page(&mut item);
-            if item.is_queueable() && !additions.contains(&item) {
+            let queueable = item.is_queueable() || added_film(&item).is_some();
+            if queueable && !additions.contains(&item) {
                 additions.push(item);
             }
         }
@@ -1981,6 +2046,16 @@ impl SessionPlaylist {
             PlaylistItem::Local(path) => (Some(path.as_path()), None),
             PlaylistItem::Url(url) => (None, Some(url.as_str())),
         };
+        // A film that waits already moves: each Play Next gives it another address.
+        let films: Vec<_> = additions.iter().filter_map(added_film).collect();
+        let again = |row: &PlaylistItem| {
+            !additions.contains(row)
+                && row != current
+                && added_film(row).is_some_and(|film| films.contains(&film))
+        };
+        if !films.is_empty() {
+            self.list.remove_unavailable_matching(again);
+        }
         let inserted = self
             .list
             .queue_insert(current_file, current_url, additions.clone(), mode);
@@ -2064,7 +2139,12 @@ impl SessionPlaylist {
             .current()
             .cloned()
             .unwrap_or_else(|| PlaylistItem::Local(file.to_path_buf()));
+        let waiting = self.play_next_films();
+        items.retain(|item| !waiting.contains(item));
         self.list.reset(items, &current);
+        // They follow the film at once, before the rest of its folder.
+        self.waiting = waiting;
+        self.follow_with_waiting();
     }
 
     fn changed(&mut self, changed: bool) -> bool {

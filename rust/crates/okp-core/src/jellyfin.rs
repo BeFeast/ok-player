@@ -56,7 +56,7 @@ use uuid::Uuid;
 use visibility::Visibility;
 
 pub use direct::saved::{
-    is_saved_playlist_stream, is_unavailable_playlist_stream, saved_account_closed,
+    added_film, is_saved_playlist_stream, is_unavailable_playlist_stream, saved_account_closed,
     saved_open_failure, server_unavailable, unavailable_reason, unavailable_title,
 };
 #[cfg(any(test, feature = "loopback-fixtures"))]
