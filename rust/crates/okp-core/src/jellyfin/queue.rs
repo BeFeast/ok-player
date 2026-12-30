@@ -19,13 +19,23 @@ pub(super) struct Entry {
 }
 
 #[derive(Default)]
-pub(super) struct Queue(Vec<Entry>);
+pub(super) struct Queue {
+    ready: Vec<Entry>,
+    // A transient failure leaves this tail out of playback, display and playlist exports.
+    waiting: Vec<Entry>,
+}
 
 impl Queue {
+    pub(super) fn needs_retry(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     pub(super) fn recheck(&mut self, server: &Server) -> Result<(), Failure> {
         let policy = server.visibility()?;
+        self.ready.append(&mut self.waiting);
         let mut allowed = HashSet::new();
-        for entry in &self.0 {
+        let mut checked = self.ready.len();
+        for (index, entry) in self.ready.iter().enumerate() {
             let Ok(id) = Uuid::parse_str(&entry.id) else {
                 continue;
             };
@@ -37,39 +47,53 @@ impl Queue {
                     allowed.insert(id);
                 }
                 Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
-                Err(Failure::Unavailable | Failure::RateLimited) => break,
+                Err(Failure::Unavailable | Failure::RateLimited) => {
+                    checked = index;
+                    break;
+                }
                 Err(_) => {}
             }
         }
-        self.0
+        self.waiting = self.ready.split_off(checked);
+        self.ready
             .retain(|entry| Uuid::parse_str(&entry.id).is_ok_and(|id| allowed.contains(&id)));
         Ok(())
     }
 
     pub(super) fn entries(&self) -> &[Entry] {
-        &self.0
+        &self.ready
     }
 
     pub(super) fn next(&self, expected: &str) -> Result<&Entry, Failure> {
-        self.0
+        self.ready
             .first()
             .filter(|entry| entry.id == expected)
             .ok_or(Failure::InvalidRequest)
     }
 
     pub(super) fn remove(&mut self, id: &str) -> Value {
-        self.0.retain(|entry| entry.id != id);
+        self.waiting.retain(|entry| entry.id != id);
+        self.ready.retain(|entry| entry.id != id);
         self.rows()
     }
 
     /// The titles that came from these folders.
     pub(super) fn titles_in(&self, closed: &HashSet<(Uuid, Uuid)>) -> HashSet<String> {
-        let entries = self.0.iter().filter(|entry| entry.source.touches(closed));
+        let entries = self
+            .ready
+            .iter()
+            .chain(&self.waiting)
+            .filter(|entry| entry.source.touches(closed));
         entries.map(|entry| entry.id.clone()).collect()
     }
 
     pub(super) fn rows(&self) -> Value {
-        json!(self.0.iter().map(|entry| &entry.row).collect::<Vec<_>>())
+        json!(
+            self.ready
+                .iter()
+                .map(|entry| &entry.row)
+                .collect::<Vec<_>>()
+        )
     }
 
     /// These folders are closed, and `titles` are what they have listed.
@@ -80,9 +104,11 @@ impl Queue {
         catalogue: &Catalogue,
     ) {
         // Preserve unrelated titles, including queued searches no longer on screen.
-        self.0.retain_mut(|entry| {
-            !titles.contains(&entry.id) || entry.source.survives(closed, catalogue, &entry.id)
-        });
+        for entries in [&mut self.ready, &mut self.waiting] {
+            entries.retain_mut(|entry| {
+                !titles.contains(&entry.id) || entry.source.survives(closed, catalogue, &entry.id)
+            });
+        }
     }
 
     pub(super) fn insert(
@@ -94,7 +120,13 @@ impl Queue {
         selection: Option<Selection>,
     ) -> Result<Value, Failure> {
         let row = catalogue.row(&id)?;
-        if self.0.len() >= 100 && !self.0.iter().any(|entry| entry.id == id) {
+        if self.ready.len() + self.waiting.len() >= 100
+            && !self
+                .ready
+                .iter()
+                .chain(&self.waiting)
+                .any(|entry| entry.id == id)
+        {
             return Err(Failure::InvalidRequest);
         }
         let (version, selection) = match (version, selection) {
@@ -107,8 +139,9 @@ impl Queue {
             }
             _ => return Err(Failure::InvalidRequest),
         };
-        self.0.retain(|entry| entry.id != id);
-        self.0.insert(
+        self.waiting.retain(|entry| entry.id != id);
+        self.ready.retain(|entry| entry.id != id);
+        self.ready.insert(
             0,
             Entry {
                 row: row.clone(),

@@ -312,6 +312,7 @@ pub fn is_unavailable_playlist_stream(location: &str) -> bool {
 /// Only the account schedule stops automatic advance through a saved queue.
 pub fn saved_account_closed(location: &str) -> bool {
     ticket(location).is_some_and(|entry| matches!(entry.open_error, Some(OpenError::Closed)))
+        || super::music::song(location).is_some_and(|song| song.account_closed)
 }
 
 /// Why a row that is unavailable did not open, in few words. A title that is gone, one in a library
@@ -351,6 +352,9 @@ pub fn saved_open_failure(
             OpenError::Missing => Failure::NotListed.message(),
             OpenError::Away => return None,
         },
+        None if super::music::song(location).is_some_and(|song| song.account_closed) => {
+            Failure::AccountClosed.message()
+        }
         // A film of the library that has been open before.
         None => super::again::refusal(location)?,
     };

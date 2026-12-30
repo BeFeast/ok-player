@@ -725,7 +725,10 @@ impl Jellyfin {
                             self.queue = queue::Queue::default();
                         }
                         self.viewing.hold(private_session);
-                        let prior = std::mem::take(&mut self.queue);
+                        let mut prior = std::mem::take(&mut self.queue);
+                        if prior.needs_retry() {
+                            self.held_queue = Some(std::mem::take(&mut prior));
+                        }
                         self.saved = direct::saved::Playlists::default();
                         self.rows = Default::default();
                         self.comparison = None;

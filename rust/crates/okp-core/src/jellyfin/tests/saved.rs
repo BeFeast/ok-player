@@ -1095,3 +1095,48 @@ fn picked_videos_keep_their_order_and_leave_out_what_has_no_single_file() {
     assert!(request(&mut client, ask(vec![]))["error"].is_string());
     assert_eq!(calls.join().unwrap().len(), 2);
 }
+
+#[test]
+fn held_queue_retries_unchecked_tail_on_next_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = Uuid::from_u128(43).simple().to_string();
+    let mut rows: Value = serde_json::from_slice(&item_page()).unwrap();
+    let mut copy = rows["Items"][0].clone();
+    copy["Id"] = json!(other);
+    rows["Items"].as_array_mut().unwrap().push(copy);
+    let views = || body(r#"{"Items":[]}"#);
+    let (address, calls) = serve(vec![
+        (200, account()),
+        body(&rows.to_string()),
+        (403, vec![]),
+        views(),
+        (429, vec![]),
+        views(),
+        body(&rows["Items"][1].to_string()),
+        body(&rows["Items"][0].to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = policy(&dir, false);
+    request(&mut client, settings.clone());
+    request(&mut client, json!({"action":"resume"}));
+    for id in [ID, &other] {
+        let queued = request(
+            &mut client,
+            json!({"action":"enqueue","id":id,"version":"cut","selection":{"revision":"pin"}}),
+        );
+        assert_eq!(queued["queued"][0]["id"], id, "{queued}");
+    }
+    settings["libraries"] = true.into();
+    assert_eq!(
+        request(&mut client, settings.clone())["error"],
+        Failure::AccountClosed.message()
+    );
+    let first = request(&mut client, settings.clone());
+    assert_eq!(first["queued"], json!([]));
+    assert!(client.queue.next(&other).is_err());
+    let retry = request(&mut client, settings);
+    assert_eq!(retry["queued"][0]["id"], other, "{retry}");
+    assert_eq!(retry["queued"][1]["id"], ID);
+    calls.join().unwrap();
+}
