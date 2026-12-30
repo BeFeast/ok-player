@@ -2,6 +2,7 @@
 //! explicit Play resolves visible IDs. Reopen the exact original on each
 //! decoder request, even after a pause, seek to another row, or repeat.
 use super::*;
+use crate::jellyfin::viewing::{PlaceOf, Places};
 use crate::jellyfin::{Jellyfin, field, posters};
 use crate::playlist_library::{PlaylistEntry, PlaylistSource};
 use serde::Deserialize;
@@ -197,9 +198,14 @@ pub(in crate::jellyfin) fn capture(
                 .filter(|active| active.0 == location)
                 .and_then(|active| active.1.clone())
                 .or_else(|| {
-                    ticket(&location)
-                        .filter(|t| t.server.ptr_eq(&Arc::downgrade(server)))
-                        .map(|t| t.pin)
+                    let ticket =
+                        ticket(&location).filter(|t| t.server.ptr_eq(&Arc::downgrade(server)))?;
+                    let mut pin = ticket.pin;
+                    if ticket.state == State::Unavailable {
+                        // On the screen it stays. Nobody has proved that it may go to the disk.
+                        pin.title.clear();
+                    }
+                    Some(pin)
                 });
             let pin = match pin {
                 Some(pin) => pin,
@@ -274,6 +280,8 @@ struct Ticket {
     music: bool,
     state: State,
     open_error: Option<OpenError>,
+    /// Who has the place in this film, as the list of the server described its file.
+    place: Option<PlaceOf>,
     server: Weak<Server>,
     scope: Weak<()>,
 }
@@ -330,6 +338,21 @@ pub(super) fn title(location: &str) -> Option<String> {
     ticket(location)
         .filter(|entry| entry.state != State::Unavailable)
         .map(|entry| entry.pin.title)
+}
+
+/// Who has the place in the film of a saved row. Also of one that did not open: the server may have
+/// been away, and nothing opens at that place before access to it is proved again.
+pub(in crate::jellyfin) fn place_of(location: &str) -> Option<PlaceOf> {
+    ticket(location)?.place
+}
+
+/// The title a row was shown with before it failed to open. None if it had none, or if the server
+/// or the content policy hides the title since.
+pub fn unavailable_title(location: &str) -> Option<String> {
+    ticket(location)
+        .filter(|entry| entry.state == State::Unavailable)
+        .map(|entry| entry.pin.title)
+        .filter(|title| !title.is_empty())
 }
 
 pub(super) fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
@@ -411,6 +434,12 @@ fn video_artwork(row: Option<&Value>) -> Option<Arc<Value>> {
     (tags["artwork"] == true).then(|| Arc::new(tags))
 }
 
+fn same_file(row: &Value, edition: &str) -> Option<same_file::SameFile> {
+    let versions = versions(row).ok()?;
+    let source = versions.iter().find(|source| source["Id"] == edition)?;
+    Some(same_file::SameFile::of(source, versions.len() > 1))
+}
+
 struct Batch {
     id: Uuid,
     scope: Arc<()>,
@@ -438,6 +467,7 @@ impl Playlists {
     pub(in crate::jellyfin) fn prepare(
         &mut self,
         server: &Arc<Server>,
+        places: &Places,
         account: &str,
         profile: &str,
         sources: Vec<PlaylistSource>,
@@ -504,6 +534,13 @@ impl Playlists {
                 music,
                 state,
                 open_error: None,
+                place: if state == State::Ready && !music {
+                    rows.get(&item)
+                        .and_then(|row| same_file(row, edition))
+                        .map(|file| places.place_of(item, file))
+                } else {
+                    None
+                },
                 server: Arc::downgrade(server),
                 scope: Arc::downgrade(&batch.scope),
             };
@@ -524,6 +561,7 @@ impl Playlists {
     pub(in crate::jellyfin) fn prepare_folder(
         &mut self,
         server: &Arc<Server>,
+        places: &Places,
         account: &str,
         profile: &str,
         videos: &[Uuid],
@@ -562,7 +600,7 @@ impl Playlists {
         let index = index
             .filter(|_| sources.len() > 1)
             .ok_or(Failure::NoDirectPlay)?;
-        let mut reply = self.prepare(server, account, profile, sources)?;
+        let mut reply = self.prepare(server, places, account, profile, sources)?;
         // It may have gone between the two answers.
         if reply["playlistStreams"][index]
             .as_str()
@@ -618,11 +656,10 @@ impl Playlists {
 }
 
 impl Ticket {
-    /// Keep the row and its exact pin, but grant nothing and show no title
-    /// until an explicit Retry proves membership and the edition again.
+    /// Keep the row and its exact pin, but grant nothing until an explicit Retry
+    /// proves membership and the edition again.
     fn withdraw(&mut self) {
         self.state = State::Unavailable;
-        self.pin.title.clear();
         self.artwork = None;
         self.music = false;
     }
@@ -701,11 +738,28 @@ pub(super) fn open(location: &str) -> Option<Pending> {
             Failure::AccountClosed => Some(OpenError::Closed),
             _ => {
                 entry.withdraw();
+                if !says_nothing_of_access(&error) {
+                    entry.pin.title.clear();
+                }
                 matches!(error, Failure::NotListed).then_some(OpenError::Missing)
             }
         };
     }
     None
+}
+
+/// The film did not open, but nobody said that the viewer may not see it. Its row keeps the title
+/// it was shown with. After any other failure the title may be one that is hidden now.
+fn says_nothing_of_access(error: &Failure) -> bool {
+    matches!(
+        error,
+        Failure::Unavailable
+            | Failure::InvalidReply
+            | Failure::InvalidRange
+            | Failure::RateLimited
+            | Failure::NoDirectPlay
+            | Failure::DiscImage
+    )
 }
 
 fn reopen(location: &str) -> Result<Pending, Failure> {
@@ -773,4 +827,21 @@ fn reopen(location: &str) -> Result<Pending, Failure> {
         Grant::SavedVideo(ticket.scope)
     };
     Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_has_the_file_of_its_own_edition() {
+        let source =
+            |id: &str| json!({"Id":id,"ETag":id,"Size":7,"RunTimeTicks":9,"MediaStreams":[]});
+        let row = json!({"MediaSources":[source("one"), source("two")]});
+        let name = |id: &str| same_file::SameFile::of(&source(id), true).name();
+        let file = same_file(&row, "two").unwrap();
+        assert!(file.has(&name("two")) && !file.has(&name("one")));
+        assert_eq!(file.name(), name("two"));
+        assert!(same_file(&row, "three").is_none());
+    }
 }

@@ -259,6 +259,11 @@ impl PlannedOpen {
         self.automatic
     }
 
+    /// How far in the item begins, when the playlist knows.
+    pub fn resume_from(&self) -> Option<f64> {
+        self.resume_from
+    }
+
     /// Whether this plays the current item again from the start (Repeat One).
     pub fn replays_current(&self) -> bool {
         self.automatic && self.resume_from == Some(0.0)
@@ -802,7 +807,7 @@ impl SessionPlaylist {
             };
             if let Some(reason) = unavailable_reason(item) {
                 row.unavailable_reason = Some(reason.to_owned());
-                row.title = reason.to_owned();
+                row.title = title_or(reason, item);
                 // Show the row even for a single item, so Retry stays reachable.
                 view.heading.get_or_insert_with(|| "QUEUE · 1".to_owned());
             } else if (Some(row.index) != view.current_index
@@ -858,7 +863,7 @@ impl SessionPlaylist {
 
     fn row_title(&self, index: Option<usize>, item: &PlaylistItem) -> Option<String> {
         if let Some(reason) = unavailable_reason(item) {
-            return Some(reason.to_owned());
+            return Some(title_or(reason, item));
         }
         match item {
             PlaylistItem::Url(url) => index
@@ -1126,7 +1131,7 @@ impl SessionPlaylist {
             }
             PlaylistAction::Next {} => Self::planned(self.step(1)),
             PlaylistAction::Previous {} => Self::planned(self.step(-1)),
-            PlaylistAction::Jump { index } => Self::planned(self.jump(*index)),
+            PlaylistAction::Jump { index } => Self::planned(self.choose(*index)),
             PlaylistAction::Queue { sources, mode } => {
                 let mode = match mode {
                     QueueMode::Append => QueueInsertMode::Append,
@@ -1409,7 +1414,28 @@ impl SessionPlaylist {
     /// whatever the repeat mode.
     pub fn step(&self, direction: isize) -> Option<PlannedOpen> {
         let index = self.list.peek_wrapping_index(direction)?;
-        self.jump(index)
+        if direction < 0 {
+            return self.choose(index);
+        }
+        // Next comes to an episode that was not opened yet at its beginning.
+        self.goes_on(index, okp_core::jellyfin::place_left)
+    }
+
+    /// The viewer goes to the item at `index`. A film of the library goes on where it was left
+    /// (#1792), also on another day (#1801). One that the queue comes to by itself begins at its
+    /// beginning, and so does the current one.
+    pub fn choose(&self, index: usize) -> Option<PlannedOpen> {
+        self.goes_on(index, okp_core::jellyfin::place_kept)
+    }
+
+    fn goes_on(&self, index: usize, place: fn(&str) -> Option<f64>) -> Option<PlannedOpen> {
+        let mut open = self.jump(index)?;
+        if self.list.current_index() != Some(index)
+            && let PlaylistItem::Url(url) = &open.item
+        {
+            open.resume_from = place(url);
+        }
+        Some(open)
     }
 
     /// Play the item at `index`.
@@ -2098,6 +2124,15 @@ fn unavailable_reason(item: &PlaylistItem) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// A row that cannot play keeps the title it was shown with (#1793). Without one, `reason` names it.
+fn title_or(reason: &str, item: &PlaylistItem) -> String {
+    let title = match item {
+        PlaylistItem::Url(url) => okp_core::jellyfin::unavailable_title(url),
+        PlaylistItem::Local(_) => None,
+    };
+    title.unwrap_or_else(|| reason.to_owned())
 }
 
 /// An edited or stale snapshot must fail as a whole. Filtering its entries

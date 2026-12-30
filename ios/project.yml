@@ -15,6 +15,7 @@ targets:
       - Generated/Palette.swift
       # The player of this phone is the one of the Apple TV app: its session, its connection and its loop.
       - ../tvos/Session/Enrollment.swift
+      - ../tvos/Session/TVCaptions.swift
       - ../tvos/Session/TVChoice.swift
       - ../tvos/Session/TVPlayback.swift
       - ../tvos/Session/TVSession.swift

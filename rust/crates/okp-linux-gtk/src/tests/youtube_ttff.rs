@@ -207,6 +207,7 @@ fn guest_start_metadata_arrival_in_poll_url_resolution_does_not_double_borrow_st
         media_ext: None,
         audio_ext: None,
         video_height: None,
+        av1: None,
     };
     state
         .borrow_mut()

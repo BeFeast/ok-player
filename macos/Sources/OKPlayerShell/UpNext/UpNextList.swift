@@ -16,8 +16,13 @@ struct UpNextRow: Codable, Equatable {
     var location: String { source.location }
     var isCurrent: Bool { state == .current }
     var number: String { "\(index + 1)" }
-    var displayTitle: String { unavailableReason ?? source.playbackTitle(title) }
-    var toolTip: String { unavailableReason ?? (source.kind == .local ? location : displayTitle) }
+    /// Without a title that may be shown, the session gives the reason as the title.
+    var displayTitle: String { unavailableReason == title ? title : source.playbackTitle(title) }
+    var reasonBesideTitle: String? { unavailableReason == title ? nil : unavailableReason }
+    var toolTip: String {
+        if let reasonBesideTitle { return "\(displayTitle)\n\(reasonBesideTitle)" }
+        return source.kind == .local && unavailableReason == nil ? location : displayTitle
+    }
 }
 
 struct UpNextList: Codable, Equatable {

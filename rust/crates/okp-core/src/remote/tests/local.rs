@@ -267,7 +267,7 @@ fn a_film_goes_on_where_it_stopped_on_this_device_and_the_server_is_not_told() {
     let opened = phone.plays(FILM);
     assert_eq!(opened["start"], 0.0);
     assert_eq!(
-        (&opened["subtitles"], &opened["sounds"]),
+        (&opened["captions"]["tracks"], &opened["sounds"]),
         (&json!(1), &json!(2))
     );
     assert_eq!(

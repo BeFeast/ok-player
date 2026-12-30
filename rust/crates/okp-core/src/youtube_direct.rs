@@ -384,7 +384,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         }
         Some((format, mime, url))
     });
-    let (video_fmt, _, video) = candidates
+    let (video_fmt, video_mime, video) = candidates
         .clone()
         .filter(|(format, mime, _)| {
             matches!(mime.split(';').next(), Some("video/mp4" | "video/webm"))
@@ -400,6 +400,15 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
                 format["bitrate"].as_u64(),
             )
         })?;
+    let av1 = candidates
+        .clone()
+        .filter(|(format, mime, _)| is_av1_beside((video_fmt, video_mime), (format, mime)))
+        .max_by_key(|(format, _, _)| format["bitrate"].as_u64())
+        .map(|(format, mime, url)| crate::url_resolver::Av1Video {
+            media_url: url.to_owned(),
+            content_length: parse_content_length(format),
+            ext: mime_container_ext(mime),
+        });
     let (audio_fmt, audio_mime, audio) = candidates
         .filter(|(_, mime, _)| matches!(mime.split(';').next(), Some("audio/mp4" | "audio/webm")))
         .max_by_key(|(format, _, _)| {
@@ -468,6 +477,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             .get("height")
             .and_then(Value::as_u64)
             .filter(|height| *height > 0),
+        av1,
     };
     // This reply never names the chapters.
     crate::page_facts::remember_stream(&resolved, false);
@@ -525,6 +535,20 @@ pub(crate) fn video_codec_tier(format: &Value, mime: &str) -> u8 {
         Some(394..=401) => 1,
         _ => 0,
     }
+}
+
+/// Whether `other` shows the picture of the H.264 track `chosen` in AV1.
+pub(crate) fn is_av1_beside(chosen: (&Value, &str), other: (&Value, &str)) -> bool {
+    let picture = |format: &Value| {
+        (
+            format["height"].as_u64(),
+            format["fps"].as_u64(),
+            is_hdr_format(format),
+        )
+    };
+    video_codec_tier(chosen.0, chosen.1) == 3
+        && video_codec_tier(other.0, other.1) == 1
+        && picture(chosen.0) == picture(other.0)
 }
 
 pub(crate) fn direct_url<'a>(url: &'a str, domain: &str) -> Option<&'a str> {
@@ -781,6 +805,26 @@ mod tests {
         assert_eq!(stream.audio_content_length, Some(10_267_329));
         assert_eq!(stream.media_ext.as_deref(), Some("mp4"));
         assert_eq!(stream.audio_ext.as_deref(), Some("webm"));
+        // The AV1 track of the same picture is there for the viewer to choose, with this sound.
+        let mut chosen = stream.clone();
+        assert!(chosen.choose_av1());
+        assert_eq!(chosen.media_url, av1);
+        assert_eq!(chosen.media_content_length, Some(135_906_768));
+        assert_eq!(chosen.audio_url, stream.audio_url);
+        assert!(!chosen.choose_av1());
+        for (field, value) in [
+            ("height", json!(720)),
+            ("fps", json!(30)),
+            (
+                "colorInfo",
+                json!({"transferCharacteristics": "COLOR_TRANSFER_CHARACTERISTICS_SMPTE2084"}),
+            ),
+        ] {
+            let mut other = response.clone();
+            other["streamingData"]["adaptiveFormats"][0][field] = value;
+            let stream = parse_player_reply(&other, id, url).unwrap();
+            assert_eq!(stream.av1, None, "another {field} is another picture");
+        }
 
         // Never downgrade 1080p60 AV1 to 720p60 H.264!
         let h264_720 = "https://v1.googlevideo.com/videoplayback?itag=298";
@@ -795,6 +839,7 @@ mod tests {
         });
         let stream2 = parse_player_reply(&no_downgrade, id, url).unwrap();
         assert_eq!(stream2.media_url, av1);
+        assert_eq!(stream2.av1, None, "it plays already");
     }
 
     #[test]

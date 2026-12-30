@@ -2506,6 +2506,12 @@ impl Mpv {
         check(crate::subtitle_charset::add(&self.reader(), path)?)
     }
 
+    /// Add a file again that the viewer had added before the same media was loaded once more, and
+    /// tell its track. What is selected stays. None when the file does not open.
+    pub fn give_back_subtitle_file(&self, path: &Path) -> Result<Option<i64>, MpvError> {
+        crate::subtitle_charset::give_back(&self.reader(), path)
+    }
+
     /// Like [`Self::add_subtitle_file`], without waiting for the file: the reply to `request_id`
     /// tells how it went.
     pub fn add_subtitle_file_async(&self, path: &str, request_id: u64) -> Result<(), MpvError> {

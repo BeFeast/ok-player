@@ -129,8 +129,21 @@ pub(super) async fn look(
 }
 
 /// A server does not let the player in. A token that it refused is not shown to it again.
-pub(super) fn deny(state: &mut PlayerState, server: &str, reason: &str) {
+/// `asked` are the tokens of the question. One that the viewer has entered since then was not
+/// refused: it stays, and the next question tells.
+pub(super) fn deny(
+    state: &mut PlayerState,
+    asked: &HashMap<String, String>,
+    server: &str,
+    reason: &str,
+) {
     let jobs = &mut state.scribe_send.jobs;
+    let newer = |(known, token): (&String, &String)| {
+        known.eq_ignore_ascii_case(server) && asked.get(known) != Some(token)
+    };
+    if jobs.tokens.iter().any(newer) {
+        return;
+    }
     jobs.tokens
         .retain(|known, _| !known.eq_ignore_ascii_case(server));
     jobs.denied
@@ -195,7 +208,12 @@ async fn follow(state: &Rc<RefCell<PlayerState>>, directory: &Path, toast: &Stat
     let reply = ask(state, directory, request).await;
     for server in reply["denied"].as_array().into_iter().flatten() {
         let text = |field: &str| server[field].as_str().unwrap_or_default().to_owned();
-        deny(&mut state.borrow_mut(), &text("server"), &text("message"));
+        deny(
+            &mut state.borrow_mut(),
+            &tokens,
+            &text("server"),
+            &text("message"),
+        );
     }
     // The window of a video looks at its job itself, and tells it.
     for ended in reply["ended"].as_array().into_iter().flatten() {
@@ -294,6 +312,24 @@ mod tests {
         // Retry, or the same link: nothing else was open in between.
         jobs.open(Some(("a".to_owned(), 2)));
         assert!(!jobs.looked && jobs.added.is_none());
+    }
+
+    #[test]
+    fn a_token_entered_while_the_old_one_is_refused_stays() {
+        const SERVER: &str = "https://Scribe.example.test";
+        let of = |token: &str| HashMap::from([(SERVER.to_owned(), token.to_owned())]);
+        let (old, new) = (of("old"), of("new"));
+        let mut state = PlayerState::default();
+        for asked in [&old, &HashMap::new()] {
+            state.scribe_send.jobs.tokens = new.clone();
+            deny(&mut state, asked, "https://scribe.example.test", "No.");
+            assert_eq!(state.scribe_send.jobs.tokens, new);
+            assert!(state.scribe_send.jobs.denied.is_empty(), "nothing to tell");
+        }
+        // It was asked with, and is refused itself.
+        deny(&mut state, &new, "https://scribe.example.test", "No.");
+        assert!(state.scribe_send.jobs.tokens.is_empty());
+        assert_eq!(state.scribe_send.jobs.denied.len(), 1);
     }
 
     #[test]

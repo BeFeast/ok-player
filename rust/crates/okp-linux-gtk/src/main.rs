@@ -92,6 +92,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 mod about;
 mod appimage_install;
+mod av1_choice;
 mod branding;
 mod chrome_icons;
 mod clip_export;
@@ -449,6 +450,8 @@ struct PlayerState {
     parked_row_was_out: bool,
     /// What the viewer chose for the open file, and what of it goes on along the queue.
     choices: file_choices::ViewerChoices,
+    /// Whether the open YouTube video can play in AV1, and does.
+    av1: av1_choice::Av1Choice,
     /// The same for the queue that is parked.
     parked_choices: file_choices::ViewerChoices,
     /// The subtitle files beside the open film on its server.

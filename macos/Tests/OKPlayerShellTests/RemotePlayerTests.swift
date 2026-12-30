@@ -55,7 +55,7 @@ final class RemoteHostStateTests: XCTestCase {
         let entries = try SessionJSON.makeDecoder().decode([RemoteEvent.Entry].self, from: Data(json.utf8))
         XCTAssertEqual(entries.compactMap(\.event), [
             .command(.skip(-10)), .command(.mute(true)),
-            .play(PhonePlay(id: "r", title: "Film", media: .init(source: .jellyfin, item: "x"), resume: true)),
+            .play(PhonePlay(id: "r", title: "Film", media: .init(source: .jellyfin, item: "x", position: 30), resume: true)),
             .showPairing(PairingPrompt(pairingId: "p", clientName: "Phone", code: "012345", expiresIn: 60)),
             .hidePairing("p"),
         ])

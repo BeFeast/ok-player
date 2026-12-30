@@ -70,6 +70,26 @@ pub fn is_reordered_for_left_to_right<'a>(texts: impl IntoIterator<Item = &'a st
     reordered > natural
 }
 
+#[must_use]
+pub fn has_right_to_left(text: &str) -> bool {
+    text.chars().any(is_right_to_left)
+}
+
+/// More letters of Hebrew or Arabic than of other scripts.
+#[must_use]
+pub fn is_mostly_right_to_left<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
+    let letters = texts.into_iter().flat_map(str::chars);
+    let (mut right, mut left) = (0_usize, 0_usize);
+    for letter in letters.filter(|c| c.is_alphabetic()) {
+        if is_right_to_left(letter) {
+            right += 1;
+        } else {
+            left += 1;
+        }
+    }
+    right > left
+}
+
 const fn is_right_to_left(c: char) -> bool {
     matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}')
 }

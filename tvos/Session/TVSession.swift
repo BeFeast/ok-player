@@ -55,7 +55,7 @@ struct TVReply: Decodable {
     var choices: [TVLibraryChoice]?
     var place: String?
     var start: Double?
-    var subtitles: Int?
+    var captions: TVCaptions?
     var sounds: Int?
 }
 
@@ -164,6 +164,8 @@ final class TVSession {
     /// What the open video has and this device does not play yet.
     private(set) var lacks = TVLacks()
     @ObservationIgnored private var stopping: Task<Void, Never>?
+    /// Only in memory: until the app ends, somebody signs out or a private session begins or ends.
+    @ObservationIgnored private var chosenSubtitles: [String: TVSubtitleChoice] = [:]
     var address: String
     var allowHTTP = false
 
@@ -241,6 +243,7 @@ final class TVSession {
     }
 
     func signOut() async {
+        chosenSubtitles = [:]
         let current = begin("Signing out…")
         if device.own != nil {
             close()
@@ -396,6 +399,7 @@ final class TVSession {
         guard on != privateSession else { return }
         if let presentation { closeVideo(presentation) }
         privateSession = on
+        chosenSubtitles = [:]
         if user != nil { await refresh() }
     }
 
@@ -606,6 +610,22 @@ extension TVSession {
         playback.opening = opening
     }
 
+    /// What the core knows about the subtitles of the video that plays.
+    func captions(_ request: TVPresentation) async -> TVCaptions? {
+        guard presentation?.id == request.id else { return nil }
+        let captions = await send(["action": "tvtimes"]).captions
+        return presentation?.id == request.id ? captions : nil
+    }
+
+    /// The subtitles that the viewer chose for this film. Nil: the settings of the device decide.
+    /// They come back with the next stream of it, after sleep or when it is opened again.
+    func subtitles(of request: TVPresentation) -> TVSubtitleChoice? { chosenSubtitles[request.item.id] }
+
+    func keepSubtitles(_ choice: TVSubtitleChoice?, of request: TVPresentation) {
+        guard presentation?.id == request.id else { return }
+        chosenSubtitles[request.item.id] = choice
+    }
+
     /// Called while the video plays. A player that has failed no longer knows its position,
     /// and before the first picture it knows none.
     func rememberPlace(_ request: TVPresentation) {
@@ -730,7 +750,7 @@ extension TVSession {
             if let start = reply.start { place = start }
             resumed = true
             keeper = reply.place
-            lacks = TVLacks(subtitles: (reply.subtitles ?? 0) > 0, sounds: (reply.sounds ?? 0) > 1)
+            lacks = TVLacks(captions: reply.captions, sounds: (reply.sounds ?? 0) > 1)
         }
         reached(.url, request)
         return url

@@ -16,6 +16,13 @@ starts playback.
 AVKit receives a temporary loopback HLS URL for the selected video. The core
 keeps the Jellyfin token and server URLs out of the player. The server needs to
 allow remuxing or transcoding for the account and be able to process the source.
+The text subtitles of a video, inside its file or beside it, are in the menu of the player.
+The core turns them into WebVTT on the clock of the picture. The server may need a minute to
+take the text out of a large film for the first time; the film goes on, a note says that the
+subtitles are loading, and they appear by themselves. Subtitles that are pictures (PGS, VobSub)
+cannot be shown, and the fonts and places of ASS are lost. A video without a track says so in
+the same place of the transport bar.
+
 Closing the video retires the URL and requests cleanup for that play session.
 When the app leaves the screen or the Apple TV sleeps, the stream is given back. On
 return the same video opens at the same place, paused. That lasts as long as tvOS keeps

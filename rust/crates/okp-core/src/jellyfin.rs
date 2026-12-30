@@ -41,6 +41,7 @@ mod transport;
 mod trickplay;
 mod tv_format;
 mod tv_proxy;
+mod tv_subtitles;
 mod viewing;
 mod visibility;
 
@@ -56,7 +57,7 @@ use visibility::Visibility;
 
 pub use direct::saved::{
     is_saved_playlist_stream, is_unavailable_playlist_stream, saved_account_closed,
-    saved_open_failure,
+    saved_open_failure, unavailable_title,
 };
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
@@ -78,7 +79,7 @@ use hidden_folders::Progress;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
-pub use viewing::Places;
+pub use viewing::{Places, place_kept, place_left};
 
 /// What the viewer reads when the place in the open film is not kept any more.
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
@@ -866,14 +867,12 @@ impl Jellyfin {
                             reply["start"] = start.into();
                         }
                         if iphone {
-                            // It plays the first sound and no subtitles, and says so.
-                            let count = |kind| {
-                                let streams = source["MediaStreams"].as_array();
-                                let of_kind = streams.into_iter().flatten();
-                                of_kind.filter(|stream| stream["Type"] == kind).count()
-                            };
-                            reply["subtitles"] = count("Subtitle").into();
-                            reply["sounds"] = count("Audio").into();
+                            // It plays the first sound and no pictures as subtitles, and says so.
+                            let streams = source["MediaStreams"].as_array();
+                            let streams = streams.into_iter().flatten();
+                            let sounds = streams.filter(|stream| stream["Type"] == "Audio");
+                            reply["sounds"] = sounds.count().into();
+                            reply["captions"] = json!(stream.subtitles());
                         }
                         self.tv_stream = Some(TvStream {
                             proxy: stream,
@@ -884,9 +883,10 @@ impl Jellyfin {
                         return Ok(reply);
                     }
                     Action::TvTimes => {
-                        return Ok(
-                            json!({"times":self.tv_stream.as_ref().map(|s| s.proxy.times())}),
-                        );
+                        return Ok(json!({
+                            "times":self.tv_stream.as_ref().map(|s| s.proxy.times()),
+                            "captions":self.tv_stream.as_ref().map(|s| s.proxy.subtitles()),
+                        }));
                     }
                     Action::TvStop => {
                         self.tv_stream = None;
@@ -1033,7 +1033,13 @@ impl Jellyfin {
                             .playlist_profile(visibility)
                             .ok_or(Failure::InvalidRequest)?;
                         let account = self.viewing.account().unwrap_or_default().to_owned();
-                        return self.saved.prepare(server, &account, &profile, sources);
+                        return self.saved.prepare(
+                            server,
+                            &self.viewing.places,
+                            &account,
+                            &profile,
+                            sources,
+                        );
                     }
                     Action::ActivatePlaylist { batch } => {
                         return self.saved.activate(batch);
@@ -1466,10 +1472,14 @@ impl Jellyfin {
                         {
                             let account = self.viewing.account().unwrap_or_default().to_owned();
                             // The title that was chosen opens also when its folder does not.
-                            if let Ok(queue) = self
-                                .saved
-                                .prepare_folder(server, &account, &profile, &folder, opened)
-                            {
+                            if let Ok(queue) = self.saved.prepare_folder(
+                                server,
+                                &self.viewing.places,
+                                &account,
+                                &profile,
+                                &folder,
+                                opened,
+                            ) {
                                 for key in ["playlistBatch", "playlistStreams", "playlistIndex"] {
                                     reply[key] = queue[key].clone();
                                 }

@@ -280,7 +280,7 @@ fn saved_edition_withdrawn_after_play_is_skipped_and_retried() {
     assert!(is_unavailable_playlist_stream(&ticket));
     let advanced = playlist(&session);
     assert_eq!(advanced.current_index, Some(2));
-    assert_eq!(advanced.items[1].title, "Jellyfin item unavailable");
+    assert_eq!(advanced.items[1].title, "Saved track"); // only this file of it is gone (#1793)
     assert_eq!(
         advanced
             .items
@@ -341,7 +341,7 @@ fn saved_queue_ends_cleanly_when_nothing_after_the_local_track_can_play() {
     assert_eq!(load_failures(&session), Vec::<String>::new());
     assert!(is_unavailable_playlist_stream(&ticket));
     let state = playlist(&session);
-    assert_eq!(state.items[1].title, "Jellyfin item unavailable");
+    assert_eq!(state.items[1].title, "Saved track"); // only this file of it is gone (#1793)
     assert_eq!(
         state
             .items
