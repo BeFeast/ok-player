@@ -10034,6 +10034,18 @@ impl State {
                     && !self.history.awaiting_play()
                 {
                     self.playlist.end_of_file();
+                    // The snapshot tells a shell only of what the queue opens next.
+                    let ended = self.machine.machine().snapshot();
+                    if !skipped
+                        && !interrupted_cached
+                        && let Some(source) = &ended.source
+                    {
+                        let duration = last_duration.or(ended.duration);
+                        self.queue.push(Event::FilmEnded {
+                            source: MediaSource::from_item(source),
+                            duration: duration.filter(|it| it.is_finite() && *it > 0.0),
+                        });
+                    }
                 }
                 // No library keeps the place of a song.
                 if error.as_deref() == Some(repeat_round::BROKE_OFF)

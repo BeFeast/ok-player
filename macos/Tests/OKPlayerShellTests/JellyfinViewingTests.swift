@@ -1522,6 +1522,87 @@ extension JellyfinViewingTests {
         XCTAssertEqual(places.prefix(2), [3150, 3151])
     }
 
+    /// #1815: the queue opens the next film at once, and the snapshot is of that one already.
+    func testAnEndIsToldOnceForTheFilmItNames() {
+        let title = movie()
+        let first = MediaSource(kind: .url, location: "okpjellyfin://one/Jellyfin.mkv")
+        let next = MediaSource(kind: .url, location: "okpjellyfin://two/Jellyfin.mkv")
+        let third = MediaSource(kind: .url, location: "okpjellyfin://three/Jellyfin.mkv")
+        let song = MediaSource(kind: .url, location: "okpjellyfin://song/Music.flac")
+        let file = MediaSource(kind: .local, location: "/films/other.mkv")
+        let web = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=0123456789a")
+        func end(of source: MediaSource, _ duration: Double? = 7200) -> Event { .filmEnded(source: source, duration: duration) }
+        let lost = Event.error(kind: .loadFailed, message: "Lost", requestId: nil)
+        let one = "okpjellyfin://one/Jellyfin.mkv", two = "okpjellyfin://two/Jellyfin.mkv"
+        let cases: [(String, Status, MediaSource, EndReason?, [Event], [String], [String])] = [
+            // What the player shows next, the batch, whose end is told, and who is left without one.
+            ("the queue goes on", .opening, next, nil, [end(of: first)], [one], []),
+            ("the last row", .ended, first, .eof, [end(of: first)], [one], []),
+            ("left with Next", .opening, next, nil, [], [], [one]),
+            ("a short one follows and ends too", .opening, third, nil, [end(of: first), end(of: next, 4)], [one, two], []),
+            ("left, and the next one ends", .ended, next, .eof, [end(of: next, 4)], [two], [one]),
+            ("the next one fails", .ended, next, .error, [end(of: first), lost], [one], []),
+            ("it breaks off", .ended, first, .error, [.filmCutShort(place: 3150), lost], [], [one]),
+            ("a song, a file and a page end", .opening, next, nil, [end(of: song), end(of: file), end(of: web)], [], [one]),
+            ("no length is known of the short one", .opening, third, nil, [end(of: first), end(of: next, nil)], [one], []),
+        ]
+        for (name, status, source, reason, events, ended, left) in cases {
+            for guest in [false, true] {
+                var samples: [[String: Any]] = []
+                let library = session { request, reply in
+                    switch request["action"] as? String {
+                    case "history": reply(JellyfinReply(items: [title]))
+                    case "play": reply(JellyfinReply(stream: first.location))
+                    case "observe": samples.append(request); reply(JellyfinReply(saved: true))
+                    default: break
+                    }
+                }
+                library.resumeViewing(title) { _, _ in }
+                library.observePlayback(SessionSnapshot(status: .playing, source: first, timePos: 7195, duration: 7200),
+                                        privateSession: false)
+                samples = []
+                library.observePlayback(SessionSnapshot(status: status, source: source, endReason: reason),
+                                        privateSession: guest, batch: EventBatch(schemaVersion: 1, events: events))
+                let stops = samples.filter { $0["stopped"] as? Bool == true }
+                let finished = stops.filter { $0["finished"] as? Bool == true }
+                if guest {
+                    XCTAssertTrue(finished.isEmpty, "\(name), private")
+                    continue
+                }
+                XCTAssertEqual(finished.map { $0["stream"] as? String }, ended, name)
+                XCTAssertTrue(finished.allSatisfy { $0["position"] as? Double == $0["duration"] as? Double }, name)
+                XCTAssertEqual(stops.filter { $0["finished"] as? Bool == false }.map { $0["stream"] as? String }, left, name)
+            }
+        }
+    }
+
+    /// The only one that repeats and has to be opened again is followed on, as in its open stream.
+    func testAFilmThatEndsAndOpensAgainIsFollowedOn() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        var samples: [[String: Any]] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "play": reply(JellyfinReply(stream: source.location))
+            case "observe": samples.append(request); reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        library.resumeViewing(title) { _, _ in }
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 7195, duration: 7200),
+                                privateSession: false)
+        samples = []
+        library.observePlayback(SessionSnapshot(status: .opening, source: source), privateSession: false,
+                                batch: EventBatch(schemaVersion: 1, events: [.filmEnded(source: source, duration: 7200)]))
+        XCTAssertEqual(samples.map { $0["finished"] as? Bool }, [true])
+        XCTAssertEqual(samples.map { $0["stopped"] as? Bool }, [false])
+        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 1, duration: 7200),
+                                privateSession: false)
+        XCTAssertEqual(samples.last?["position"] as? Double, 1)
+        XCTAssertEqual(samples.last?["finished"] as? Bool, false)
+    }
+
     /// A round and the step to the next film can come in one batch.
     func testTheLastRoundOfAFilmIsNotGivenToTheNext() {
         let title = movie()
