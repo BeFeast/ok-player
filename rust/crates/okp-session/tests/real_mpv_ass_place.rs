@@ -106,67 +106,168 @@ fn film(folder: &Path, rate: usize, frames: usize) -> PathBuf {
     media
 }
 
+/// What the viewer chooses: the first or the second subtitle, by its place in the list, or Off.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    First(Option<usize>),
+    Second(Option<usize>),
+}
+
+/// So many red, blue, green and white points are in the picture after each step. `before`: the
+/// layout is there before the choice, as the session does it. None without any picture.
+fn after_each(
+    folder: &Path,
+    paused: bool,
+    before: bool,
+    steps: &[Step],
+) -> Option<Vec<[usize; 4]>> {
+    let options = [
+        ("vo", "null"),
+        ("ao", "null"),
+        ("sub-auto", "no"),
+        ("pause", if paused { "yes" } else { "no" }),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+    mpv.start_event_pump_without_audio_devices();
+    mpv.load_file(&folder.join("Film.y4m")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(error) = picture(&mpv) {
+        if Instant::now() >= deadline {
+            eprintln!("skipped: this libmpv takes no picture without a window: {error}");
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let subtitles = || {
+        let mut tracks = mpv.observed_tracks();
+        tracks.retain(|track| track.kind == okp_mpv::TrackKind::Subtitle);
+        tracks
+    };
+    for (count, name) in [TEXT, STYLED].into_iter().enumerate() {
+        let file = folder.join(name);
+        mpv.add_server_subtitle(file.to_str().unwrap(), "eng")
+            .unwrap();
+        while subtitles().len() <= count {
+            assert!(Instant::now() < deadline, "the file was not added");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let tracks = subtitles();
+    let mut direction = TextDirection::new(Arc::new(|| {}));
+    let set = |layout| mpv.set_subtitle_layout(layout).map_err(|it| it.to_string());
+    let (mut first, mut second) = (None, None);
+    let seen = steps.iter().map(|step| {
+        let (Step::First(track) | Step::Second(track)) = *step;
+        let choice = track.map(|at| Choice::Track {
+            id: tracks[at].id,
+            codec: tracks[at].codec.clone(),
+        });
+        let id = track.map(|at| tracks[at].id);
+        let is_first = matches!(step, Step::First(_));
+        let beside = if is_first { second } else { first };
+        if before {
+            direction.before(1, choice, beside.is_some(), set);
+        }
+        if is_first {
+            first = id;
+            mpv.select_subtitle(id).unwrap();
+        } else {
+            second = id;
+            mpv.select_secondary_subtitle(id).unwrap();
+        }
+        // As the player does with every poll, long enough to have read a file.
+        for _ in 0..60 {
+            direction.update(1, ShownSubtitle::among(&mpv.observed_tracks()), set);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let picture = picture(&mpv).unwrap();
+        let mut found = [0; 4];
+        for [blue, green, red] in picture.as_chunks::<3>().0 {
+            let is = |value: &u8| *value > 170;
+            match (is(red), is(green), is(blue)) {
+                (true, false, false) => found[0] += 1,
+                (false, false, true) => found[1] += 1,
+                (false, true, false) => found[2] += 1,
+                (true, true, true) => found[3] += 1,
+                _ => {}
+            }
+        }
+        found
+    });
+    Some(seen.collect())
+}
+
+const TEXT: &str = "Jellyfin-1.eng.srt";
+const STYLED: &str = "Jellyfin-2.eng.ass";
+
 /// #1806: a change of the layout after the choice makes libmpv read the file again, and the lines
 /// that begin with the film, but for the last of them, are gone.
 #[test]
-fn an_ass_file_chosen_after_a_text_has_all_the_lines_it_begins_with() {
+fn an_ass_file_has_all_its_lines_whatever_was_on_before() {
+    use Step::{First, Second};
     let _engine = engine_lock();
     let root = unique_temp_dir("okp-session-ass-choice");
-    let media = film(root.path(), 5, 100);
-    let text = root.path().join("Jellyfin-1.eng.srt");
-    fs::write(&text, "1\n00:00:00,000 --> 00:01:00,000\nA text\n").unwrap();
-    let script = root.path().join("Jellyfin-2.eng.ass");
-    fs::write(&script, SCRIPT).unwrap();
+    film(root.path(), 5, 150);
+    fs::write(
+        root.path().join(TEXT),
+        "1\n00:00:00,000 --> 00:01:00,000\nA text\n",
+    )
+    .unwrap();
+    fs::write(root.path().join(STYLED), SCRIPT).unwrap();
+    let (text, styled) = (Some(0), Some(1));
+    let all = |found: &[usize; 4]| found[..3].iter().all(|points| *points > 0);
 
-    let seen = |before: bool| {
-        let options = [("vo", "null"), ("ao", "null"), ("sub-auto", "no")]
-            .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        let mut mpv = Mpv::new_with_options("no", &options).unwrap();
-        mpv.start_event_pump_without_audio_devices();
-        mpv.load_file(&media).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while let Err(error) = picture(&mpv) {
-            if Instant::now() >= deadline {
-                eprintln!("skipped: this libmpv takes no picture without a window: {error}");
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        let subtitles = || {
-            let mut tracks = mpv.observed_tracks();
-            tracks.retain(|track| track.kind == okp_mpv::TrackKind::Subtitle);
-            tracks
+    for (way, paused, steps) in [
+        ("a text before", false, vec![First(text), First(styled)]),
+        (
+            "to and fro in a pause",
+            true,
+            vec![First(text), First(styled), First(text), First(styled)],
+        ),
+        (
+            "over Off in a pause",
+            true,
+            vec![First(text), First(None), First(styled)],
+        ),
+        (
+            "it was the second one",
+            false,
+            vec![
+                First(text),
+                Second(styled),
+                Second(None),
+                First(None),
+                First(styled),
+            ],
+        ),
+    ] {
+        let Some(late) = after_each(root.path(), paused, false, &steps) else {
+            return;
         };
-        for (count, file) in [&text, &script].into_iter().enumerate() {
-            mpv.add_server_subtitle(file.to_str().unwrap(), "eng")
-                .unwrap();
-            while subtitles().len() <= count {
-                assert!(Instant::now() < deadline, "the file was not added");
-                std::thread::sleep(Duration::from_millis(10));
+        let early = after_each(root.path(), paused, true, &steps).unwrap();
+        eprintln!("{way}: red, blue, green and white after each choice");
+        eprintln!("  the layout after it:  {late:?}");
+        eprintln!("  the layout before it: {early:?}");
+        for (step, found) in steps.iter().zip(&early) {
+            match step {
+                First(Some(1)) => assert!(all(found), "{way}: {early:?}"),
+                First(Some(_)) => assert!(found[3] > 0 && found[0] == 0, "{way}: {early:?}"),
+                _ => {}
             }
         }
-        let mut direction = TextDirection::new(Arc::new(|| {}));
-        let set = |layout| mpv.set_subtitle_layout(layout).map_err(|it| it.to_string());
-        for track in subtitles() {
-            let (id, codec) = (track.id, track.codec.clone());
-            if before {
-                direction.before(1, Some(Choice::Track { id, codec }), false, set);
-            }
-            mpv.select_subtitle(Some(id)).unwrap();
-            // As the player does with every poll, long enough to have read a file.
-            for _ in 0..60 {
-                direction.update(1, ShownSubtitle::among(&mpv.observed_tracks()), set);
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        let picture = picture(&mpv).unwrap();
-        Some([2, 0, 1].map(|colour| place(&picture, colour).is_some()))
+    }
+
+    // libmpv shows the second subtitle as plain text, so its lines have no colours.
+    let steps = [First(text), Second(styled)];
+    let Some(late) = after_each(root.path(), false, false, &steps) else {
+        return;
     };
-    let Some(late) = seen(false) else { return };
-    eprintln!("with the layout after the choice: red, blue and green are there: {late:?}");
-    let early = seen(true).unwrap();
-    eprintln!("with the layout before the choice: {early:?}");
-    assert_eq!(early, [true; 3]);
+    let early = after_each(root.path(), false, true, &steps).unwrap();
+    eprintln!("as the second one:\n  after it:  {late:?}\n  before it: {early:?}");
+    let points = |found: &[usize; 4]| found.iter().sum::<usize>();
+    assert!(points(&early[1]) > points(&early[0]), "{early:?}");
+    assert!(points(&early[1]) >= points(&late[1]), "{late:?} {early:?}");
 }
 
 #[test]

@@ -2646,10 +2646,13 @@ impl Session {
                         id: *id,
                         request_id: 0,
                     });
-                } else if let Err(message) = engine.select_secondary_subtitle(*id) {
-                    return DispatchResult::Subtitles {
-                        result: SubtitleActionResult::Failed { message },
-                    };
+                } else {
+                    state.before_second_subtitle(engine, *id);
+                    if let Err(message) = engine.select_secondary_subtitle(*id) {
+                        return DispatchResult::Subtitles {
+                            result: SubtitleActionResult::Failed { message },
+                        };
+                    }
                 }
                 state.interrupt_dialogue(engine);
                 state.tracks.set_asked_secondary(*id);
@@ -7203,6 +7206,7 @@ impl State {
                     }
                 }
                 PendingSwitchAction::SelectSecondarySubtitle { id, request_id } => {
+                    self.before_second_subtitle(engine, id);
                     match engine.select_secondary_subtitle(id) {
                         Ok(()) => {
                             self.tracks.set_asked_secondary(id);
@@ -8146,31 +8150,45 @@ impl State {
 
     /// An ASS file needs its layout before the engine has it, see [`TextDirection::before`].
     fn before_subtitle(&mut self, engine: &dyn Engine, command: &Command) {
-        if !engine.offers_subtitle_text_direction() {
-            return;
-        }
-        let track = |id| {
-            let codec = self.tracks.subtitle_codec(id).map(str::to_owned);
-            Choice::Track { id, codec }
-        };
         let choice = match command {
             Command::SelectTrack {
                 kind: TrackKind::Subtitle,
                 id,
-            } => id.map(track),
-            Command::AddSubtitle { path } => Some(
-                self.tracks
-                    .subtitle_from(path)
-                    .map_or_else(|| Choice::File(path.into()), track),
-            ),
+            } => id.map(|id| self.subtitle_choice(id)),
+            Command::AddSubtitle { path } => Some(match self.tracks.subtitle_from(path) {
+                Some(id) => self.subtitle_choice(id),
+                None => Choice::File(path.into()),
+            }),
             _ => return,
         };
         let second = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
-        let beside = second.is_some_and(
-            |second| !matches!(&choice, Some(Choice::Track { id, .. }) if *id == second),
-        );
+        self.before_choice(engine, choice, second);
+    }
+
+    /// The same for the second subtitle, which shares the layout with the first.
+    fn before_second_subtitle(&mut self, engine: &dyn Engine, id: Option<i64>) {
+        let choice = id.map(|id| self.subtitle_choice(id));
+        let first = subtitles::primary_track_id(&self.tracks, self.queue.published());
+        self.before_choice(engine, choice, first);
+    }
+
+    fn subtitle_choice(&self, id: i64) -> Choice {
+        let codec = self.tracks.subtitle_codec(id).map(str::to_owned);
+        Choice::Track { id, codec }
+    }
+
+    /// `other` is the subtitle in the other place, first or second.
+    fn before_choice(&mut self, engine: &dyn Engine, choice: Option<Choice>, other: Option<i64>) {
+        if !engine.offers_subtitle_text_direction() {
+            return;
+        }
+        let taken = match &choice {
+            Some(Choice::Track { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let beside = other.is_some() && other != taken;
         self.text_direction
             .before(self.source_generation, choice, beside, |layout| {
                 engine.set_subtitle_layout(layout)
@@ -9465,6 +9483,7 @@ impl State {
             self.history.record_choice(choice, now);
         }
         if let Some(id) = picked.secondary_subtitle {
+            self.before_second_subtitle(engine, id);
             match engine.select_secondary_subtitle(id) {
                 Ok(()) => {
                     self.tracks.set_asked_secondary(id);

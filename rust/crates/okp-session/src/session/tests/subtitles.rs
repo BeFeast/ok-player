@@ -1458,6 +1458,47 @@ fn drift_uses_two_live_anchors_across_searches_and_never_edits_the_source_or_del
 }
 
 #[test]
+fn the_engine_has_the_layout_of_an_ass_file_before_it_is_asked_to_show_it() {
+    use okp_mpv::SubtitleLayout::KeepAuthored;
+    let dir = unique_temp_dir("okp-session-ass-before");
+    let (session, fake) = session_with_profile(dir.path());
+    let choose = |id| {
+        let kind = TrackKind::Subtitle;
+        assert!(matches!(
+            session.dispatch(&Command::SelectTrack { kind, id }),
+            DispatchResult::Accepted { .. }
+        ));
+    };
+    let second = |id| {
+        subtitle_action(&session, SubtitleAction::SelectSecondary { id });
+    };
+    let ways: [(&str, &dyn Fn()); 3] = [
+        ("as the first", &|| choose(Some(2))),
+        ("as the second", &|| second(Some(2))),
+        ("from a file", &|| {
+            let path = "/media/Film.ass".to_owned();
+            session.dispatch(&Command::AddSubtitle { path });
+        }),
+    ];
+    for (count, (way, go)) in ways.into_iter().enumerate() {
+        let film = format!("/media/{count}.mkv");
+        let text = mpv_sub(1, "en", "subrip", false, None, true);
+        let styled = mpv_sub(2, "en", "ass", false, None, false);
+        load_file(&session, &fake, &film, vec![text, styled]);
+        assert!(wait_for(|| sub_settings(&session).primary_tracks.len() == 3));
+        lock(&fake.subtitle_layouts).clear();
+        go();
+        // The engine of this test goes on showing the text.
+        for _ in 0..5 {
+            session.snapshot();
+        }
+        assert_eq!(*lock(&fake.subtitle_layouts), [KeepAuthored], "{way}");
+        choose(None);
+        choose(Some(1));
+    }
+}
+
+#[test]
 fn a_styled_file_is_searched_stepped_through_and_retimed_as_plain_text() {
     let dir = unique_temp_dir("okp-session-ass-search");
     let path = dir.path().join("Jellyfin-3.eng.ass");
