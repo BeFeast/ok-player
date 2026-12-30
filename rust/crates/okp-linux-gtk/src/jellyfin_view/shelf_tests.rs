@@ -493,6 +493,7 @@ impl Player {
                         mpv.observed_end().is_some(),
                         mpv.observed_playback_state(),
                         mpv.observed_playback_diagnostics(),
+                        subtitles_of(self),
                     )
                 });
                 let failure = state.last_load_diagnostic.as_ref();
@@ -1013,6 +1014,20 @@ fn start_player(server: &Server, folder: &Path) -> Player {
 
 /// What the window does when the engine tells that the film has loaded.
 fn film_has_loaded(player: &Player) {
+    // The clock alone can still be that of the film before.
+    player.until("the film loads", || {
+        let events = {
+            let state = &mut *player.state.borrow_mut();
+            let mpv = state.mpv.as_ref().unwrap();
+            let resolver = &mut state.url_resolver;
+            state.resolved_playback.take_entry_events(mpv, resolver)
+        };
+        events.into_iter().any(|event| {
+            let entry = event.playlist_entry_id;
+            matches!(event.event, okp_mpv::MpvEvent::FileLoaded { .. })
+                && !crate::playlist_ops::is_stale_engine_entry(&player.state, entry)
+        })
+    });
     player.until("the film plays", || {
         let state = player.state.borrow();
         let playback = state.mpv.as_ref().unwrap().observed_playback_state();

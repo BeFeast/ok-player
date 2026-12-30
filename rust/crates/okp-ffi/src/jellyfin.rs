@@ -1,6 +1,7 @@
 //! The shell serializes requests for each client on a background queue.
 
 use okp_core::jellyfin::{Jellyfin, Places, ReportCancellation, ScenePermission, mpv_stream};
+use okp_core::remote::LocalLibrary;
 use okp_core::seek_preview::{PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
@@ -14,17 +15,22 @@ pub struct OkpJellyfin {
     reports: ReportCancellation,
     places: Places,
     scenes: ScenePermission,
+    library: LocalLibrary,
 }
 
 /// Create an independent, in-memory Jellyfin catalogue session.
 #[unsafe(no_mangle)]
 pub extern "C" fn okp_jellyfin_new() -> *mut OkpJellyfin {
     let client = Jellyfin::default();
+    let (reports, places) = (client.report_cancellation(), client.places());
+    let scenes = client.scene_permission();
+    let client = Arc::new(Mutex::new(client));
     Box::into_raw(Box::new(OkpJellyfin {
-        reports: client.report_cancellation(),
-        places: client.places(),
-        scenes: client.scene_permission(),
-        client: Arc::new(Mutex::new(client)),
+        reports,
+        places,
+        scenes,
+        library: LocalLibrary::new(&client),
+        client,
     }))
 }
 
@@ -123,6 +129,32 @@ pub unsafe extern "C" fn okp_jellyfin_request(
     };
     let response = session.request(request);
     CString::new(response.to_string()).map_or(ptr::null_mut(), CString::into_raw)
+}
+
+/// The library as a paired phone sees it, for an app that plays it on this device itself:
+/// `{"browse":{"node":null,"cursor":null}}`, `{"search":{"text":"…"}}`,
+/// `{"artwork":{"path":"…"}}` or `{"choose":{"item":"…"}}`. See `okp_core::remote::LocalLibrary`.
+/// Nothing is listed before `okp_jellyfin_request` has applied a content policy.
+/// Waits for that request and for the server: call it on a worker.
+/// Release a non-null JSON reply with `okp_string_free`. Never log the question or the reply.
+///
+/// # Safety
+/// `client` must be null or a live handle. May overlap `okp_jellyfin_request` and itself.
+/// `question_json` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_library(
+    client: *const OkpJellyfin,
+    question_json: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    if question_json.is_null() {
+        return ptr::null_mut();
+    }
+    let question = unsafe { CStr::from_ptr(question_json) }.to_bytes();
+    let reply = client.library.answer(question);
+    CString::new(reply.to_string()).map_or(ptr::null_mut(), CString::into_raw)
 }
 
 /// Pass every request here first, one after another in the order they are made, then send it to
@@ -460,6 +492,30 @@ mod tests {
                 assert_eq!(reply.unwrap(), r#"{"ask":1}"#);
             });
             okp_jellyfin_free(handle);
+        }
+    }
+
+    #[test]
+    fn the_library_of_this_device_answers_without_a_sign_in() {
+        let client = okp_jellyfin_new();
+        let ask = |question: &CStr| unsafe {
+            let reply = okp_jellyfin_library(client, question.as_ptr());
+            let value: serde_json::Value =
+                serde_json::from_slice(CStr::from_ptr(reply).to_bytes()).unwrap();
+            crate::okp_string_free(reply);
+            value
+        };
+        let top = ask(cr#"{"browse":{}}"#);
+        let sources: Vec<_> = top["items"].as_array().unwrap().iter().collect();
+        assert_eq!(sources.len(), 3);
+        assert!(sources.iter().all(|item| item["source"] == "jellyfin"));
+        let films = ask(cr#"{"browse":{"node":"jellyfin.movies"}}"#);
+        assert_eq!(films["error"]["code"], "unavailable");
+        assert_eq!(ask(c"{}")["error"]["code"], "bad_request");
+        unsafe {
+            assert!(okp_jellyfin_library(ptr::null(), c"{}".as_ptr()).is_null());
+            assert!(okp_jellyfin_library(client, ptr::null()).is_null());
+            okp_jellyfin_free(client);
         }
     }
 

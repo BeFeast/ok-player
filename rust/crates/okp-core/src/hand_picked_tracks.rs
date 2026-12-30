@@ -6,6 +6,10 @@
 //! know yet. An entry that is not like that plays with its own, and the wish stands for the ones
 //! behind it. Subtitles that were turned off stay off whatever tracks the entry has.
 //!
+//! A sound also goes on to an entry with other tracks, by its language and its kind (#1779): a
+//! commentary does not take the place of the film, nor the film that of a commentary. Of several
+//! that fit the one with the same title goes first, then the default of the file, then the first.
+//!
 //! A queue that begins with a file History knows goes on where the viewer stopped, so what the
 //! file has there is the wish too. An entry further on that History knows keeps its tracks to
 //! itself. Both hold for the choice that a shell remembers for a file History does not know.
@@ -14,6 +18,8 @@
 
 use crate::history::Preferences;
 use crate::player::{TrackInfo, TrackKind};
+use crate::sound_kind::{self, SoundKind};
+use crate::subtitle_sidecars::Language;
 
 /// What belongs to one file, for `reset-on-next-file`. libmpv keeps these as options of the
 /// engine, so without it a track turned off, or a delay set, would carry into the next file (which
@@ -83,6 +89,33 @@ fn same_sound(one: &[Track], other: &[Track]) -> bool {
         ..track.clone()
     };
     one.iter().map(plain).eq(other.iter().map(plain))
+}
+
+/// One sound of a file, as another file may have it.
+#[derive(Clone, Debug)]
+struct Sound {
+    id: i64,
+    language: Option<String>,
+    kind: SoundKind,
+    /// As in [`Track`].
+    title: Option<String>,
+    default: bool,
+}
+
+/// In the order of the file.
+fn sounds(tracks: &[TrackInfo]) -> Vec<Sound> {
+    let audio = tracks.iter().filter(|track| track.kind == TrackKind::Audio);
+    let mut sounds: Vec<_> = audio
+        .map(|track| Sound {
+            id: track.id,
+            language: Language::name_of_tag(track.lang.as_deref()),
+            kind: sound_kind::kind_of(track.visual_impaired, track.title.as_deref()),
+            title: same_text(track.title.as_deref()).filter(|_| !track.external),
+            default: track.default,
+        })
+        .collect();
+    sounds.sort_by_key(|sound| sound.id);
+    sounds
 }
 
 impl From<PickedTracks> for Preferences {
@@ -170,8 +203,13 @@ pub struct HandPickedTracks {
     first: bool,
     /// The tracks that the open file had when it loaded, before anything was added to it.
     open: Option<Vec<Track>>,
-    /// Those of the file the picks were made in.
+    open_sounds: Vec<Sound>,
+    /// Those of the file the subtitles were picked in.
     picked_in: Vec<Track>,
+    /// Those of the file the sound was picked in, which can be another one, and that sound. None
+    /// when it was turned off.
+    heard_in: Vec<Track>,
+    sound: Option<Sound>,
     picks: PickedTracks,
     /// One of them was made in a private session, or in a queue of one.
     private: bool,
@@ -207,6 +245,7 @@ impl HandPickedTracks {
     /// it has only loaded once more, for it had its turn, and the viewer may have chosen since.
     pub fn loaded(&mut self, tracks: &[TrackInfo], known: Option<PickedTracks>) -> PickedTracks {
         let open = layout(tracks);
+        self.open_sounds = sounds(tracks);
         if self.open.is_some() {
             self.open = Some(open);
             return PickedTracks::default();
@@ -218,27 +257,60 @@ impl HandPickedTracks {
                 if begins {
                     self.picks = own.there_in(&open);
                     self.picked_in.clone_from(&open);
+                    self.heard(&open);
                 }
                 PickedTracks::default()
             }
             None if open.is_empty() => PickedTracks::default(),
-            None if open == self.picked_in => self.picks,
-            None if open.iter().any(|track| track.kind == TrackKind::Subtitle) => {
-                self.picks_in_another(&open)
+            None => {
+                let has_subtitles = open.iter().any(|track| track.kind == TrackKind::Subtitle);
+                let subtitles = if open == self.picked_in {
+                    self.picks
+                } else if has_subtitles {
+                    self.picks.off()
+                } else {
+                    PickedTracks::default()
+                };
+                PickedTracks {
+                    audio: self.sound_in(&open),
+                    ..subtitles
+                }
             }
-            None => PickedTracks::default(),
         };
         self.open = Some(open);
         gets
     }
 
-    /// What stays of the picks in a file with other tracks.
-    fn picks_in_another(&self, open: &[Track]) -> PickedTracks {
-        let audio = self.picks.audio;
-        PickedTracks {
-            audio: audio.filter(|_| same_sound(open, &self.picked_in)),
-            ..self.picks.off()
+    /// The sound of the picks was picked in the file with the tracks `open`.
+    fn heard(&mut self, open: &[Track]) {
+        self.heard_in = open.to_vec();
+        let id = self.picks.audio.flatten();
+        let mut sounds = self.open_sounds.iter();
+        self.sound = sounds.find(|sound| Some(sound.id) == id).cloned();
+    }
+
+    /// What the file that opens gets of the sound. None when it has no such one: it is never left
+    /// without any because nothing fitted.
+    fn sound_in(&self, open: &[Track]) -> Option<Option<i64>> {
+        let pick = self.picks.audio?;
+        let same = same_sound(open, &self.heard_in);
+        let Some(wish) = &self.sound else {
+            return same.then_some(pick);
+        };
+        let of_its_kind = || {
+            let sounds = self.open_sounds.iter();
+            sounds.filter(|sound| sound.kind == wish.kind)
+        };
+        if same && of_its_kind().any(|sound| Some(sound.id) == pick) {
+            return Some(pick);
         }
+        let language = wish.language.as_ref()?;
+        let fits = of_its_kind().filter(|sound| sound.language.as_ref() == Some(language));
+        let best = fits.min_by_key(|sound| {
+            let same_title = wish.title.is_some() && sound.title == wish.title;
+            (!same_title, !sound.default)
+        });
+        best.map(|sound| Some(sound.id))
     }
 
     /// The viewer turned the subtitles off, and that holds for the open file: also when it had none
@@ -285,14 +357,21 @@ impl HandPickedTracks {
         let Some(open) = &self.open else {
             return;
         };
-        let pick = pick(open);
-        if *open != self.picked_in {
-            self.picks = self.picks_in_another(open);
-            self.picked_in.clone_from(open);
+        let open = open.clone();
+        let pick = pick(&open);
+        if open != self.picked_in {
+            self.picks = PickedTracks {
+                audio: self.picks.audio,
+                ..self.picks.off()
+            };
             self.private &= self.picks != PickedTracks::default();
+            self.picked_in.clone_from(&open);
         }
         match slot {
-            TrackSlot::Audio => self.picks.audio = pick,
+            TrackSlot::Audio => {
+                self.picks.audio = pick;
+                self.heard(&open);
+            }
             TrackSlot::Subtitle => {
                 self.first = false;
                 self.picks.subtitle = pick;
@@ -327,6 +406,7 @@ mod tests {
             default: id == 1,
             forced: false,
             hearing_impaired: false,
+            visual_impaired: false,
             title: Some(title.to_owned()),
             lang: Some(lang.to_owned()),
         }
@@ -372,27 +452,40 @@ mod tests {
         let mut other = episode(4);
         other.pop();
         picked.opening(Opens::InQueue, false);
-        assert_eq!(picked.loaded(&other, None), PickedTracks::default());
+        let sound = PickedTracks::only(TrackSlot::Audio, Some(2));
+        assert_eq!(picked.loaded(&other, None), sound);
         picked.opening(Opens::InQueue, false);
         assert_eq!(picked.loaded(&episode(5), None), all);
     }
 
     #[test]
-    fn a_change_of_the_tracks_keeps_the_picks_to_themselves() {
+    fn a_change_of_the_tracks_keeps_the_picks_but_the_sound_to_themselves() {
         type Change = fn(&mut Vec<TrackInfo>);
-        let changes: [Change; 5] = [
-            |tracks| tracks[1].lang = Some("uk".to_owned()),
-            |tracks| tracks[1].title = Some("Commentary".to_owned()),
-            |tracks| tracks[3].external = false,
-            |tracks| tracks.push(track(TrackKind::Audio, 3, "de", "Stereo")),
-            |tracks| tracks.clear(),
+        let changes: [(Change, Option<i64>); 6] = [
+            (|tracks| tracks[1].lang = Some("uk".to_owned()), None),
+            (
+                |tracks| tracks[1].title = Some("Commentary".to_owned()),
+                None,
+            ),
+            (|tracks| tracks[1].visual_impaired = true, None),
+            (|tracks| tracks[3].external = false, Some(2)),
+            (
+                |tracks| tracks.push(track(TrackKind::Audio, 3, "de", "Stereo")),
+                Some(2),
+            ),
+            (|tracks| tracks.clear(), None),
         ];
-        for change in changes {
+        for (change, sound) in changes {
             let (mut picked, _) = all_picked(false);
             let mut tracks = episode(2);
             change(&mut tracks);
             picked.opening(Opens::InQueue, false);
-            assert_eq!(picked.loaded(&tracks, None), PickedTracks::default());
+            let gets = picked.loaded(&tracks, None);
+            assert_eq!(gets.audio, sound.map(Some));
+            // The flag is of the sound only.
+            if !tracks.iter().any(|it| it.visual_impaired) {
+                assert_eq!((gets.subtitle, gets.secondary_subtitle), (None, None));
+            }
         }
     }
 
@@ -484,19 +577,23 @@ mod tests {
             subtitle: Some(None),
             ..PickedTracks::default()
         };
-        assert_eq!(picked.loaded(&other, None), off);
+        assert_eq!(picked.loaded(&other, None), off, "it has no Russian sound");
         // Also behind a pick that is of those tracks only.
         picked.picked(TrackSlot::Audio, Some(1), false);
         picked.opening(Opens::InQueue, false);
         let next = picked.loaded(&other, None);
         assert_eq!((next.audio, next.subtitle), (Some(Some(1)), Some(None)));
         picked.opening(Opens::InQueue, false);
-        assert_eq!(picked.loaded(&episode(3), None), off);
+        let english = PickedTracks {
+            audio: Some(Some(1)),
+            ..off
+        };
+        assert_eq!(picked.loaded(&episode(3), None), english);
         // A file without any has nothing to turn off, and one with its own keeps them.
         picked.opening(Opens::InQueue, false);
         assert_eq!(
             picked.loaded(&episode(4)[..2], None),
-            PickedTracks::default()
+            PickedTracks::only(TrackSlot::Audio, Some(1))
         );
         assert!(picked.subtitles_stay_off(), "some may still come");
         picked.opening(Opens::InQueue, false);
@@ -635,5 +732,136 @@ mod tests {
             ..sound
         };
         assert_eq!(picked.loaded(&film(true), None), both);
+    }
+
+    /// Sounds in their order, each with its language and its title. The first one is the default.
+    fn film(sounds: &[(&str, &str)]) -> Vec<TrackInfo> {
+        let sounds = (1..).zip(sounds);
+        let sounds = sounds.map(|(id, (lang, title))| track(TrackKind::Audio, id, lang, title));
+        sounds.collect()
+    }
+
+    /// `id` is picked in a film with the sounds `one`, and this is what the next one gets.
+    fn then_in(one: &[TrackInfo], id: Option<i64>, next: &[TrackInfo]) -> Option<Option<i64>> {
+        let mut picked = HandPickedTracks::default();
+        picked.opening(Opens::NewQueue, false);
+        let _ = picked.loaded(one, None);
+        picked.picked(TrackSlot::Audio, id, false);
+        picked.opening(Opens::InQueue, false);
+        picked.loaded(next, None).audio
+    }
+
+    /// #1779
+    #[test]
+    fn a_sound_goes_on_by_its_language_and_its_kind() {
+        let one = film(&[("rus", "Studio One"), ("eng", "Original")]);
+        for (next, gets, why) in [
+            (
+                vec![("eng", "Surround"), ("rus", "Other")],
+                Some(1),
+                "another order",
+            ),
+            (
+                vec![("ru", ""), ("de", ""), ("en-US", "")],
+                Some(3),
+                "one more, and another tag",
+            ),
+            (
+                vec![("rus", "Dub"), ("eng", "5.1"), ("eng", "Stereo")],
+                Some(2),
+                "the first of two, and not the Russian default",
+            ),
+            (
+                vec![("rus", "Dub"), ("eng", "5.1"), ("eng", "Original")],
+                Some(3),
+                "the one with the title",
+            ),
+            (
+                vec![("rus", ""), ("eng", "Commentary"), ("eng", "Stereo")],
+                Some(3),
+                "not the commentary",
+            ),
+            (
+                vec![("rus", ""), ("eng", "Commentary")],
+                None,
+                "only a commentary",
+            ),
+            (
+                vec![("rus", ""), ("eng", "Audio Description")],
+                None,
+                "only a description",
+            ),
+            (vec![("rus", ""), ("deu", "")], None, "no such language"),
+            (
+                vec![("rus", ""), ("und", "Original")],
+                None,
+                "nobody says which language",
+            ),
+        ] {
+            let gets = gets.map(Some);
+            assert_eq!(then_in(&one, Some(2), &film(&next)), gets, "{why}");
+        }
+        let mut two = film(&[("rus", ""), ("eng", "5.1"), ("eng", "Stereo")]);
+        two[0].default = false;
+        two[2].default = true;
+        assert_eq!(then_in(&one, Some(2), &two), Some(Some(3)), "the default");
+        two[2].visual_impaired = true;
+        assert_eq!(then_in(&one, Some(2), &two), Some(Some(2)), "by its flag");
+        // The same studio is the second of the Russian ones here.
+        let dubs = film(&[("eng", ""), ("rus", "Studio Two"), ("rus", "studio one ")]);
+        assert_eq!(then_in(&one, Some(1), &dubs), Some(Some(3)));
+    }
+
+    #[test]
+    fn a_commentary_a_sound_without_a_language_and_silence_have_their_own_rules() {
+        let one = film(&[("eng", ""), ("eng", "Director's Commentary"), ("", "")]);
+        let next = film(&[("eng", "Commentary by the cast"), ("eng", ""), ("", "")]);
+        assert_eq!(then_in(&one, Some(2), &next), Some(Some(1)));
+        assert_eq!(then_in(&one, Some(2), &film(&[("eng", "")])), None);
+        // Neither takes the place of the other.
+        let dubbed = film(&[("eng", "Original"), ("rus", "Дубляж")]);
+        for title in ["Аудиокомментарий", "Аудиодескрипция"] {
+            let told = film(&[("eng", "Original"), ("rus", title)]);
+            assert_eq!(then_in(&dubbed, Some(2), &told), None, "{title}");
+            assert_eq!(then_in(&told, Some(2), &dubbed), None, "{title}");
+        }
+        // Nothing tells which one it is, unless all the tracks are the same.
+        assert_eq!(then_in(&one, Some(3), &next), None);
+        assert_eq!(then_in(&one, Some(3), &one), Some(Some(3)));
+        assert_eq!(then_in(&one, None, &next), None, "it is never left off");
+        assert_eq!(then_in(&one, None, &one), Some(None));
+    }
+
+    #[test]
+    fn a_sound_that_did_not_fit_stands_for_the_entries_behind() {
+        let mut picked = HandPickedTracks::default();
+        let mut open = |sounds: &[(&str, &str)], opens, subtitles| {
+            let mut tracks = film(sounds);
+            tracks.push(track(TrackKind::Subtitle, 1, "ru", "Full"));
+            picked.opening(opens, false);
+            let gets = picked.loaded(&tracks, None);
+            if subtitles {
+                picked.picked(TrackSlot::Subtitle, Some(1), false);
+            } else if opens == Opens::NewQueue {
+                picked.picked(TrackSlot::Audio, Some(2), false);
+            }
+            gets.audio
+        };
+        open(&[("rus", ""), ("eng", "Original")], Opens::NewQueue, false);
+        // The viewer picks subtitles in the one without an English sound.
+        assert_eq!(open(&[("rus", "")], Opens::InQueue, true), None);
+        let gets = open(&[("rus", "Dub"), ("eng", "")], Opens::InQueue, false);
+        assert_eq!(gets, Some(Some(2)));
+        // A sound picked further on takes its place.
+        let tracks = film(&[("rus", "Dub"), ("eng", "")]);
+        picked.picked(TrackSlot::Audio, Some(1), false);
+        picked.opening(Opens::InQueue, false);
+        let next = picked.loaded(&film(&[("eng", ""), ("rus", "")]), None);
+        assert_eq!(next.audio, Some(Some(2)));
+        // Another queue, or what History has for the entry, knows nothing of it.
+        picked.opening(Opens::InQueue, false);
+        assert_eq!(picked.loaded(&tracks, KNOWN), PickedTracks::default());
+        picked.opening(Opens::NewQueue, false);
+        assert_eq!(picked.loaded(&tracks, None), PickedTracks::default());
     }
 }

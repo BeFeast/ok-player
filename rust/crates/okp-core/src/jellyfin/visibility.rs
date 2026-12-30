@@ -22,6 +22,8 @@ pub(super) struct Visibility {
     show_adult: bool,
     filter_movie_posters: bool,
     closed: bool,
+    /// Every library the viewer can choose from, when only the chosen ones are shown.
+    choices: Option<Vec<Value>>,
     roots: Vec<Value>,
     forbidden: HashSet<Uuid>,
     physical: HashSet<Uuid>,
@@ -126,11 +128,24 @@ impl Visibility {
         server: &Server,
         show_adult: bool,
         private_libraries: Vec<String>,
+        allowed_libraries: Option<Vec<String>>,
         libraries: bool,
     ) -> Result<Self, Failure> {
-        if private_libraries.len() > MAX_ROOTS {
+        if private_libraries.len() > MAX_ROOTS
+            || allowed_libraries
+                .as_ref()
+                .is_some_and(|chosen| show_adult || chosen.len() > MAX_ROOTS)
+        {
             return Err(Failure::InvalidRequest);
         }
+        let allowed = allowed_libraries
+            .map(|chosen| {
+                let chosen = chosen.iter().map(|raw| Uuid::parse_str(raw));
+                chosen
+                    .collect::<Result<HashSet<_>, _>>()
+                    .map_err(|_| Failure::InvalidRequest)
+            })
+            .transpose()?;
         let mut policy = Self {
             show_adult,
             filter_movie_posters: !show_adult,
@@ -163,6 +178,25 @@ impl Visibility {
                     policy.forbidden.insert(id(view)?);
                 }
             }
+        }
+        if let Some(allowed) = &allowed {
+            // One that is new on the server is offered here, and hidden until it is chosen.
+            let mut choices = Vec::new();
+            let mut listed = HashSet::new();
+            for view in views {
+                let root = id(view)?;
+                if policy.forbidden.contains(&root) || !listed.insert(root) {
+                    continue;
+                }
+                choices.push(json!({
+                    "id":root.simple().to_string(), "title":root_text(view, "Name")?,
+                    "collection":view["CollectionType"].as_str(), "shown":allowed.contains(&root),
+                }));
+            }
+            policy
+                .forbidden
+                .extend(listed.into_iter().filter(|root| !allowed.contains(root)));
+            policy.choices = Some(choices);
         }
         let mut seen = HashSet::new();
         for view in views {
@@ -239,8 +273,14 @@ impl Visibility {
         id(row).is_ok_and(|root| self.physical.contains(&root))
     }
 
+    /// Whether a title needs a proof of its library. Where only chosen libraries are shown it
+    /// always does: another one can appear on the server at any time.
     pub(super) fn restricted(&self) -> bool {
-        self.closed || !self.forbidden.is_empty()
+        self.closed || self.choices.is_some() || !self.forbidden.is_empty()
+    }
+
+    pub(super) fn choices(&self) -> Option<&[Value]> {
+        self.choices.as_deref()
     }
 
     /// Nothing the server lists is hidden from the viewer.

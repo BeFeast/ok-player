@@ -247,6 +247,7 @@ fn track(kind: okp_mpv::TrackKind, id: i64) -> okp_mpv::Track {
         default: id == 1,
         forced: false,
         hearing_impaired: false,
+        visual_impaired: false,
         title: None,
         lang: None,
         codec: None,
