@@ -603,7 +603,9 @@ fn both_subtitles_that_a_film_gets_back_have_all_their_lines() {
                 let (top, bottom) = (lines(&picture[..half]), lines(&picture[half..]));
                 println!("{name}: {top} lines at the top, {bottom} below");
                 if turned {
-                    lines_are_there(&picture, true, name);
+                    // The second one can cover the blue line at the top.
+                    let lines = [2, 1].map(|colour| place(&picture, colour));
+                    assert!(lines.iter().all(Option::is_some), "{name}: {lines:?}");
                 } else {
                     assert!(bottom >= 2, "{name}: {bottom} lines of the text");
                 }
@@ -612,6 +614,87 @@ fn both_subtitles_that_a_film_gets_back_have_all_their_lines() {
             Err(error) => eprintln!("this libmpv takes no picture without a window: {error}"),
         }
         assert_eq!(as_it_loaded, KeepAuthored, "{name}, as it loaded");
+    }
+}
+
+/// #1809: the film plays with its text, and the viewer adds the ASS as the second one, or the other
+/// way round. The one that is on the screen keeps the lines that have begun: with the libmpv 0.36 of
+/// the Mac app the text lost them when the layout changed for the ASS.
+#[test]
+fn a_subtitle_keeps_its_lines_when_the_viewer_adds_another() {
+    use okp_mpv::{StayingSubtitle, SubtitleLayout::FollowText};
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-layout-added");
+    let path = root.path().join("Film.mkv");
+    fs::write(&path, include_bytes!("fixtures/both-inside.mkv")).unwrap();
+    let options =
+        [("vo", "null"), ("ao", "null")].map(|(name, value)| (name.to_owned(), value.to_owned()));
+    for paused in [false, true] {
+        let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+        if !mpv.offers_subtitle_text_direction() {
+            return;
+        }
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&path).unwrap();
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "never: {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let number = |codec: &str| {
+            let tracks = mpv.observed_tracks();
+            let track = tracks.iter().find(|it| it.codec.as_deref() == Some(codec));
+            track.map(|it| it.id)
+        };
+        until("both are there", &|| {
+            number("subrip").is_some() && number("ass").is_some()
+        });
+        let (text, styled) = (number("subrip").unwrap(), number("ass").unwrap());
+        until("the text is on", &|| {
+            let tracks = mpv.observed_tracks();
+            tracks.iter().any(|it| it.id == text && it.selected)
+        });
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(mpv.subtitle_layout(), FollowText);
+        let pause = |on: bool| {
+            let value = if on { "yes" } else { "no" };
+            mpv.command_async_with_userdata(&["set", "pause", value], 0)
+        };
+        pause(paused).unwrap();
+        let mut direction = TextDirection::new(Arc::new(|| {}));
+        direction.engine_has(mpv.subtitle_layout());
+        let codec = Some("ass".to_owned());
+        let choice = Choice::Track { id: styled, codec };
+        direction.before(1, Some(choice), true, |layout| {
+            let staying = StayingSubtitle::First(text);
+            let set = mpv.set_subtitle_layout_beside(layout, staying);
+            set.map_err(|it| it.to_string())
+        });
+        mpv.select_secondary_subtitle(Some(styled)).unwrap();
+        // In a pause the lines come when the film plays on.
+        pause(false).unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+        until("the text is still on", &|| {
+            let tracks = mpv.observed_tracks();
+            let on = |id| tracks.iter().any(|it| it.id == id && it.selected);
+            on(text) && on(styled) && mpv.observed_secondary_subtitle_id() == Some(styled)
+        });
+        match picture(&mpv) {
+            Ok(picture) => {
+                let below = &picture[picture.len() / 2..];
+                lines_are_there(below, false, "the text");
+                let above = &picture[..picture.len() / 2];
+                let bright = above
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .any(|it| it.iter().any(|v| *v > 170));
+                assert!(bright, "the ASS, paused {paused}");
+            }
+            Err(error) => eprintln!("this libmpv takes no picture without a window: {error}"),
+        }
     }
 }
 

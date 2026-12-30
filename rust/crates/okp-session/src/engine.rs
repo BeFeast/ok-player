@@ -372,6 +372,16 @@ pub(crate) trait Engine: Send + Sync {
         false
     }
 
+    /// The same while another subtitle is on the screen and stays there, see
+    /// [`okp_mpv::Mpv::set_subtitle_layout_beside`].
+    fn set_subtitle_layout_beside(
+        &self,
+        layout: SubtitleLayout,
+        _staying: okp_mpv::StayingSubtitle,
+    ) -> Result<(), String> {
+        self.set_subtitle_layout(layout)
+    }
+
     /// Which way the lines of the subtitles on the screen are laid out.
     fn set_subtitle_layout(&self, _layout: SubtitleLayout) -> Result<(), String> {
         Ok(())
@@ -2195,6 +2205,16 @@ impl Engine for MpvEngine {
     fn set_subtitle_layout(&self, layout: SubtitleLayout) -> Result<(), String> {
         self.mpv
             .set_subtitle_layout(layout)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_subtitle_layout_beside(
+        &self,
+        layout: SubtitleLayout,
+        staying: okp_mpv::StayingSubtitle,
+    ) -> Result<(), String> {
+        self.mpv
+            .set_subtitle_layout_beside(layout, staying)
             .map_err(|error| error.to_string())
     }
 

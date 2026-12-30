@@ -14,6 +14,13 @@ use crate::player::{MpvError, RawReader, SubtitleLayout, Track, TrackKind};
 /// choice of libmpv, `Some(None)` is Off.
 pub type GivenSubtitles = [Option<Option<i64>>; 2];
 
+/// A subtitle that is on the screen and stays there while the other one changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StayingSubtitle {
+    First(i64),
+    Second(i64),
+}
+
 /// Tells that for the tracks of the film. It runs in the hook, on the thread of the event pump, so
 /// it must neither wait nor take a lock of its caller.
 pub type AskGiven = Box<dyn FnOnce(&[Track]) -> GivenSubtitles + Send>;

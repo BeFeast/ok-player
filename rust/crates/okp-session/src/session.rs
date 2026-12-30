@@ -109,6 +109,7 @@ use crate::url_resolve::{SessionUrlResolver, StreamRecovery, UrlOpenUpdate};
 use crate::video::{self, DecoderPolicy, VideoSignal};
 use crate::window;
 use okp_core::youtube_stream::{GuestStart, premature_vod_end};
+use okp_mpv::StayingSubtitle;
 
 /// Called from the session's event thread when a new batch of events is ready.
 /// It should only schedule a drain on the shell's own thread.
@@ -8201,14 +8202,14 @@ impl State {
         let second = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
-        self.before_choice(engine, choice, second);
+        self.before_choice(engine, choice, second.map(StayingSubtitle::Second));
     }
 
     /// The same for the second subtitle, which shares the layout with the first.
     fn before_second_subtitle(&mut self, engine: &dyn Engine, id: Option<i64>) {
         let choice = id.map(|id| self.subtitle_choice(id));
         let first = subtitles::primary_track_id(&self.tracks, self.queue.published());
-        self.before_choice(engine, choice, first);
+        self.before_choice(engine, choice, first.map(StayingSubtitle::First));
     }
 
     /// Both at once, for a film that gets back what was chosen: one change of the layout is enough.
@@ -8240,8 +8241,15 @@ impl State {
         Choice::Track { id, codec }
     }
 
-    /// `other` is the subtitle in the other place, first or second.
-    fn before_choice(&mut self, engine: &dyn Engine, choice: Option<Choice>, other: Option<i64>) {
+    /// `other` is the subtitle in the other place, first or second. It keeps its lines when the layout
+    /// changes for the new one. That is between the engine and this place only: neither History nor
+    /// what goes along the queue hears of it, for the viewer has not touched that subtitle.
+    fn before_choice(
+        &mut self,
+        engine: &dyn Engine,
+        choice: Option<Choice>,
+        other: Option<StayingSubtitle>,
+    ) {
         if !engine.offers_subtitle_text_direction() {
             return;
         }
@@ -8249,12 +8257,32 @@ impl State {
             Some(Choice::Track { id, .. }) => Some(*id),
             _ => None,
         };
-        let beside = other.is_some() && other != taken;
+        // One track is not both.
+        let staying = other.filter(|other| {
+            let (StayingSubtitle::First(id) | StayingSubtitle::Second(id)) = other;
+            Some(*id) != taken
+        });
+        let mut failed = None;
         self.text_direction.engine_has(engine.subtitle_layout());
-        self.text_direction
-            .before(self.source_generation, choice, beside, |layout| {
-                engine.set_subtitle_layout(layout)
+        self.text_direction.before(
+            self.source_generation,
+            choice,
+            staying.is_some(),
+            |layout| match staying {
+                Some(staying) => engine
+                    .set_subtitle_layout_beside(layout, staying)
+                    .inspect_err(|message| failed = Some(message.clone())),
+                None => engine.set_subtitle_layout(layout),
+            },
+        );
+        // It may be off now, and the viewer did not ask for that.
+        if let Some(message) = failed {
+            self.queue.push(Event::Error {
+                kind: ErrorKind::CommandFailed,
+                message,
+                request_id: None,
             });
+        }
     }
 
     fn forward_load(
@@ -10930,6 +10958,8 @@ mod tests {
         expected: Mutex<Option<okp_mpv::AskGiven>>,
         /// What the engine has, also when a film that loaded has set it.
         layout_now: Mutex<Option<okp_mpv::SubtitleLayout>>,
+        /// The subtitles that stayed on the screen while the layout changed.
+        stayed: Mutex<Vec<StayingSubtitle>>,
         refuse_layout: AtomicBool,
         /// What the engine takes for the next film before anybody looks again.
         guess_at_open: Mutex<Option<okp_mpv::SubtitleLayout>>,
@@ -11253,6 +11283,15 @@ mod tests {
             lock(&self.0.subtitle_layouts).push(layout);
             *lock(&self.0.layout_now) = Some(layout);
             Ok(())
+        }
+
+        fn set_subtitle_layout_beside(
+            &self,
+            layout: okp_mpv::SubtitleLayout,
+            staying: StayingSubtitle,
+        ) -> Result<(), String> {
+            lock(&self.0.stayed).push(staying);
+            self.set_subtitle_layout(layout)
         }
 
         fn subtitle_layout(&self) -> okp_mpv::SubtitleLayout {

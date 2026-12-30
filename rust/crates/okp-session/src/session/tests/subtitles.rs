@@ -1497,6 +1497,8 @@ fn the_engine_has_the_layout_of_an_ass_file_before_it_is_asked_to_show_it() {
             ));
         }),
     ];
+    // Only a second one leaves the text on the screen: that one has to keep its lines.
+    let stays = [&[][..], &[okp_mpv::StayingSubtitle::First(1)], &[]];
     for (count, (way, go)) in ways.into_iter().enumerate() {
         let film = format!("/media/{count}.mkv");
         let text = mpv_sub(1, "en", "subrip", false, None, true);
@@ -1504,7 +1506,13 @@ fn the_engine_has_the_layout_of_an_ass_file_before_it_is_asked_to_show_it() {
         load_file(&session, &fake, &film, vec![text, styled]);
         assert!(wait_for(|| sub_settings(&session).primary_tracks.len() == 3));
         lock(&fake.subtitle_layouts).clear();
+        lock(&fake.stayed).clear();
+        lock(&fake.forwarded).clear();
         go();
+        assert_eq!(*lock(&fake.stayed), stays[count], "{way}");
+        // Nobody has touched the text: no choice of it is made, so none is written down.
+        let off = |command: &Command| matches!(command, Command::SelectTrack { id: None, .. });
+        assert!(!fake.forwarded().iter().any(off), "{way}");
         // The engine of this test goes on showing the text.
         for _ in 0..5 {
             session.snapshot();
@@ -1513,6 +1521,28 @@ fn the_engine_has_the_layout_of_an_ass_file_before_it_is_asked_to_show_it() {
         choose(None);
         choose(Some(1));
     }
+}
+
+/// #1809: the text stays on while the ASS comes on as the second one. When the engine fails there, the
+/// viewer hears of it, and the text that was chosen is still the one that is kept.
+#[test]
+fn a_subtitle_that_did_not_stay_is_told() {
+    let dir = unique_temp_dir("okp-session-stays");
+    let (session, fake) = session_with_profile(dir.path());
+    let text = mpv_sub(1, "en", "subrip", false, None, true);
+    let styled = mpv_sub(2, "en", "ass", false, None, false);
+    load_file(&session, &fake, "/media/film.mkv", vec![text, styled]);
+    assert!(wait_for(|| sub_settings(&session).primary_tracks.len() == 3));
+    let errors = || {
+        let events = session.drain_events();
+        let is_error = |event: &&Event| matches!(event, Event::Error { .. });
+        events.iter().filter(is_error).count()
+    };
+    errors();
+    fake.refuse_layout.store(true, Ordering::SeqCst);
+    subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
+    assert_eq!(errors(), 1);
+    assert_eq!(*lock(&fake.secondary_subtitles), [Some(2)]);
 }
 
 /// #1809: the engine takes the layout of the track that the film turns on by itself, and then the

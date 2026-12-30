@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::ffi;
 use crate::pump::EventPump;
-use crate::subtitle_layout::LayoutRecord;
+use crate::subtitle_layout::{LayoutRecord, StayingSubtitle};
 
 mod album;
 pub use album::{AlbumPlayer, AlbumState};
@@ -2933,6 +2933,33 @@ impl Mpv {
         }
         self.subtitle_layout
             .set(layout, |layout| self.reader().set_subtitle_layout(layout))
+    }
+
+    /// [`Self::set_subtitle_layout`] while `staying` is on the screen. An older libmpv builds that one
+    /// anew without the lines that have begun. Turned off before the change and on after it, it reads
+    /// them again (#1809); in a pause they are drawn when the film plays on. Whatever happens to the
+    /// layout, it is asked to come back, and an error of that is returned.
+    pub fn set_subtitle_layout_beside(
+        &self,
+        layout: SubtitleLayout,
+        staying: StayingSubtitle,
+    ) -> Result<(), MpvError> {
+        let later = format!("options/{FROM_THE_LEFT_OPTION}");
+        let keeps_lines = matches!(self.reader().get_string(&later), Ok(Some(_)));
+        if keeps_lines || !self.offers_subtitle_text_direction() {
+            return self.set_subtitle_layout(layout);
+        }
+        let (slot, id) = match staying {
+            StayingSubtitle::First(id) => ("sid", id),
+            StayingSubtitle::Second(id) => ("secondary-sid", id),
+        };
+        if self.command(&["set", slot, "no"]).is_err() {
+            return self.set_subtitle_layout(layout);
+        }
+        let changed = self.set_subtitle_layout(layout);
+        let on = || self.command(&["set", slot, &id.to_string()]);
+        on().or_else(|_| on())?;
+        changed
     }
 
     /// What the engine has now. It sets the layout itself when a film loads.
