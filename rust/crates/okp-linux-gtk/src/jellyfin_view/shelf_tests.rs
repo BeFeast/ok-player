@@ -492,7 +492,6 @@ impl Player {
         assert!(self.library.is_signed_in(), "not signed in: {notice}");
     }
 
-    /// Run the main loop until `done`.
     /// The seek that was just asked for waits for so long that its server must have gone.
     fn waits_in_vain(&self, look: impl Fn()) {
         let since = Instant::now();
@@ -502,6 +501,7 @@ impl Player {
         });
     }
 
+    /// Run the main loop until `done`.
     fn until(&self, what: &str, done: impl Fn() -> bool) {
         let deadline = Instant::now() + WAIT;
         let context = glib::MainContext::default();
