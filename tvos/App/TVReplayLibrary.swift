@@ -443,7 +443,7 @@ struct TVReplayLibrary: View {
         let seconds = TVReplayPosition.resume(start, duration: duration)
         if seconds > 0 {
             player.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000),
-                        toleranceBefore: .zero, toleranceAfter: .zero)
+                        toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
         }
         lastPosition = seconds
         active = video
