@@ -1,6 +1,10 @@
 //! `jellyfin-subtitles.json`: the subtitles and the delay that the viewer chose for the films of a
 //! server, in the format of the Mac app.
 //!
+//! The second subtitle has the fields `second` and `secondRank` beside those of the first. A version
+//! that does not know them reads the entry as before. The player for Linux leaves them where they
+//! are, and the Mac app drops them when it writes the file.
+//!
 //! A key is a digest of the account, the film and its edition, so the file names none of them. A
 //! file that this version does not understand is never written over: it may be that of a newer
 //! one. Every write reads the file again under a lock and changes only the films that were chosen
@@ -9,6 +13,7 @@
 //! A choice that could not be written waits, and what another player has done since is newer: its
 //! choice for the same film stays, and so does a cleared history. The lock file says when that was.
 
+use super::subtitle_memory::OpenTrack;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
@@ -76,13 +81,65 @@ impl Pick {
     }
 }
 
+/// The two subtitles that can be on at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Place {
+    #[default]
+    First,
+    Second,
+}
+
+impl Place {
+    /// The names of its fields.
+    fn fields(self) -> (&'static str, &'static str) {
+        match self {
+            Self::First => ("pick", "rank"),
+            Self::Second => ("second", "secondRank"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Choice {
     pub pick: Option<Pick>,
     /// Of the track, as with the server's: the full text, also when nothing is known, the one for
     /// the hard of hearing, or the forced one.
     pub rank: u8,
+    /// The second subtitle. None when nothing is known of it.
+    pub second: Option<Pick>,
+    pub second_rank: u8,
     pub delay: f64,
+}
+
+impl Choice {
+    pub(super) fn of(self, place: Place) -> Option<(Pick, u8)> {
+        match place {
+            Place::First => Some((self.pick?, self.rank)),
+            Place::Second => Some((self.second?, self.second_rank)),
+        }
+    }
+
+    /// What the film gets of the first and of the second subtitle as soon as it is open, when these
+    /// are its own tracks: `Some(None)` is Off, and None leaves it open. A file of the server comes
+    /// only later, and a track that is not there any more has to be looked for.
+    #[must_use]
+    pub fn inside(&self, tracks: &[OpenTrack]) -> [Option<Option<i64>>; 2] {
+        let track = |pick: &Option<Pick>| match pick.as_ref()? {
+            Pick::Off => Some(None),
+            Pick::Sidecar { .. } => None,
+            Pick::Embedded { id, language } => {
+                let mut tracks = tracks.iter();
+                let same =
+                    |it: &OpenTrack| it.id == *id && it.file.is_none() && it.language == *language;
+                tracks.any(same).then_some(Some(*id))
+            }
+        };
+        let (first, second) = (track(&self.pick), track(&self.second));
+        [
+            first,
+            second.filter(|it| it.is_none() || first != Some(*it)),
+        ]
+    }
 }
 
 /// What was chosen here and is not in the file yet, each with the time of the choice.
@@ -90,6 +147,7 @@ pub struct Choice {
 struct Change {
     /// With its rank.
     pick: Option<((Pick, u8), f64)>,
+    second: Option<((Pick, u8), f64)>,
     delay: Option<(f64, f64)>,
 }
 
@@ -107,14 +165,15 @@ impl Change {
         let latest = latest.filter(|it| *it <= now).fold(f64::MIN, f64::max);
         Self {
             pick: self.pick.clone().filter(|(_, at)| *at >= latest),
+            second: self.second.clone().filter(|(_, at)| *at >= latest),
             delay: self.delay.filter(|(_, at)| *at >= latest),
         }
     }
 
     fn latest(&self) -> Option<f64> {
-        let pick = self.pick.as_ref().map(|(_, at)| *at);
-        let times = pick.into_iter().chain(self.delay.map(|(_, at)| at));
-        times.reduce(f64::max)
+        let picks = [&self.pick, &self.second].into_iter().flatten();
+        let times = picks.map(|(_, at)| *at);
+        times.chain(self.delay.map(|(_, at)| at)).reduce(f64::max)
     }
 }
 
@@ -153,7 +212,9 @@ impl SubtitleChoices {
         let entry = films.as_ref().and_then(|films| films.get(film));
         let saved = entry.map(|entry| Choice {
             pick: Pick::from_json(&entry["pick"]),
-            rank: rank_of(entry),
+            rank: rank_of(&entry["rank"]),
+            second: Pick::from_json(&entry["second"]),
+            second_rank: rank_of(&entry["secondRank"]),
             delay: entry["delay"].as_f64().unwrap_or_default(),
         });
         let Some(change) = self.unsaved.get(film) else {
@@ -167,14 +228,22 @@ impl SubtitleChoices {
         if let Some(((pick, rank), _)) = change.pick {
             (choice.pick, choice.rank) = (Some(pick), rank);
         }
+        if let Some(((pick, rank), _)) = change.second {
+            (choice.second, choice.second_rank) = (Some(pick), rank);
+        }
         choice.delay = change.delay.map_or(choice.delay, |(delay, _)| delay);
         Some(choice)
     }
 
-    pub(super) fn keep_pick(&mut self, film: &str, pick: Pick, rank: u8) {
-        let known = self.choice(film).map(|it| (it.pick, it.rank));
-        if known != Some((Some(pick.clone()), rank)) {
-            self.unsaved.entry(film.to_owned()).or_default().pick = Some(((pick, rank), now()));
+    pub(super) fn keep_pick(&mut self, place: Place, film: &str, pick: Pick, rank: u8) {
+        let known = self.choice(film).and_then(|it| it.of(place));
+        if known != Some((pick.clone(), rank)) {
+            let change = self.unsaved.entry(film.to_owned()).or_default();
+            let kept = match place {
+                Place::First => &mut change.pick,
+                Place::Second => &mut change.second,
+            };
+            *kept = Some(((pick, rank), now()));
             self.save();
         }
     }
@@ -267,8 +336,8 @@ fn is_entry(entry: &Value) -> bool {
     entry.is_object() && entry["used"].is_number() && entry["delay"].is_number()
 }
 
-fn rank_of(entry: &Value) -> u8 {
-    let rank = entry["rank"].as_u64().filter(|rank| *rank <= 2);
+fn rank_of(rank: &Value) -> u8 {
+    let rank = rank.as_u64().filter(|rank| *rank <= 2);
     rank.map_or(0, |rank| rank as u8)
 }
 
@@ -326,13 +395,21 @@ fn write(
         let entry = films
             .entry(film.as_str())
             .or_insert_with(|| json!({"delay": 0.0}));
-        if let Some(((pick, rank), _)) = &change.pick {
-            entry["pick"] = pick.to_json();
+        let picks = [
+            (Place::First, &change.pick),
+            (Place::Second, &change.second),
+        ];
+        for (place, change) in picks {
+            let Some(((pick, kind), _)) = change else {
+                continue;
+            };
+            let (field, rank) = place.fields();
+            entry[field] = pick.to_json();
             // The full text goes without it, as in the files of before.
-            if *rank != 0 {
-                entry["rank"] = (*rank).into();
+            if *kind != 0 {
+                entry[rank] = (*kind).into();
             } else if let Some(entry) = entry.as_object_mut() {
-                entry.remove("rank");
+                entry.remove(rank);
             }
         }
         if let Some((delay, _)) = change.delay {
@@ -405,7 +482,12 @@ mod tests {
         // Each kind is written as it was read, and the others stay as they are.
         let before = on_disk(&file);
         for film in ["a", "b", "c", "d"] {
-            choices.keep_pick("new", choices.choice(film).unwrap().pick.unwrap(), 0);
+            choices.keep_pick(
+                Place::First,
+                "new",
+                choices.choice(film).unwrap().pick.unwrap(),
+                0,
+            );
             let after = on_disk(&file);
             assert_eq!(after["new"]["pick"], before[film]["pick"]);
             assert_eq!(after["new"]["delay"], 0.0);
@@ -438,7 +520,7 @@ mod tests {
             std::fs::write(&file, text).unwrap();
             let mut choices = SubtitleChoices::at(file.clone());
             assert_eq!(choices.choice("a"), None);
-            choices.keep_pick("a", Pick::Off, 0);
+            choices.keep_pick(Place::First, "a", Pick::Off, 0);
             choices.keep_delay("a", 1.0, now());
             assert_eq!(choices.choice("a").unwrap().pick, Some(Pick::Off));
             assert_eq!(choices.choice("a").unwrap().delay, 1.0);
@@ -453,7 +535,7 @@ mod tests {
         }
         // An empty one has nothing to lose.
         std::fs::write(&file, "").unwrap();
-        SubtitleChoices::at(file.clone()).keep_pick("a", Pick::Off, 0);
+        SubtitleChoices::at(file.clone()).keep_pick(Place::First, "a", Pick::Off, 0);
         assert_eq!(on_disk(&file)["a"]["pick"], json!({"off": {}}));
     }
 
@@ -469,7 +551,7 @@ mod tests {
         let mut choices = SubtitleChoices::at(file.clone());
         let unknown = choices.choice("b").unwrap();
         assert_eq!((unknown.pick, unknown.delay), (None, 2.0));
-        choices.keep_pick("a", sidecar(4, "heb"), 0);
+        choices.keep_pick(Place::First, "a", sidecar(4, "heb"), 0);
         let after = on_disk(&file);
         assert_eq!(after["a"]["second"], newer["a"]["second"]);
         assert_eq!(after["a"]["delay"], 0.5);
@@ -486,7 +568,12 @@ mod tests {
                 scope.spawn(move || {
                     let mut choices = SubtitleChoices::at(file);
                     for number in 0..25 {
-                        choices.keep_pick(&format!("{player}-{number}"), Pick::Off, 0);
+                        choices.keep_pick(
+                            Place::First,
+                            &format!("{player}-{number}"),
+                            Pick::Off,
+                            0,
+                        );
                     }
                     // What waited for the lock is written with the next choice.
                     let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -513,7 +600,7 @@ mod tests {
         std::fs::write(&file, OF_THE_MAC).unwrap();
         let mut choices = SubtitleChoices::at(file.clone());
         let other = lock(&file, 1).unwrap();
-        choices.keep_pick("mine", Pick::Off, 0);
+        choices.keep_pick(Place::First, "mine", Pick::Off, 0);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), OF_THE_MAC);
         assert_eq!(choices.choice("mine").unwrap().pick, Some(Pick::Off));
         drop(other);
@@ -532,7 +619,8 @@ mod tests {
             let mut choices = SubtitleChoices::at(file.clone());
             let held = lock(&file, 1).unwrap();
             for film in films {
-                choices.keep_pick(film, Pick::Off, 0);
+                choices.keep_pick(Place::First, film, Pick::Off, 0);
+                choices.keep_pick(Place::Second, film, sidecar(9, "eng"), 1);
                 choices.keep_delay(film, 1.0, now());
             }
             drop(held);
@@ -542,12 +630,15 @@ mod tests {
         let mut first = waiting(["a", "b"]);
         let chosen_at = first.unsaved["b"].latest().unwrap();
         let mut second = SubtitleChoices::at(file.clone());
-        second.keep_pick("a", sidecar(4, "heb"), 0);
+        second.keep_pick(Place::First, "a", sidecar(4, "heb"), 0);
         assert_eq!(first.choice("a").unwrap().pick, Some(sidecar(4, "heb")));
         first.save();
         let after = on_disk(&file);
         assert_eq!(after["a"]["pick"], sidecar(4, "heb").to_json());
         assert_eq!(after["a"]["delay"], 0.0);
+        assert_eq!(after["a"].get("second"), None, "it is as old as the first");
+        assert_eq!(after["b"]["second"], sidecar(9, "eng").to_json());
+        assert_eq!(after["b"]["secondRank"], 1);
         assert_eq!(after["b"]["pick"], json!({"off": {}}));
         assert_eq!(after["b"]["used"], chosen_at, "the time of the choice");
 
@@ -565,12 +656,13 @@ mod tests {
             .lock_to_clear()
             .and_then(|lock| second.clear(lock))
             .unwrap();
-        second.keep_pick("e", Pick::Off, 0);
-        first.keep_pick("c", sidecar(7, "rus"), 0);
+        second.keep_pick(Place::First, "e", Pick::Off, 0);
+        first.keep_pick(Place::First, "c", sidecar(7, "rus"), 0);
         let after = on_disk(&file);
         assert_eq!(after.as_object().unwrap().len(), 2, "{after}");
         assert_eq!(after["c"]["pick"], sidecar(7, "rus").to_json());
         assert_eq!(after["c"]["delay"], 0.0);
+        assert_eq!(after["c"].get("second"), None);
     }
 
     #[test]
@@ -580,7 +672,7 @@ mod tests {
         let future = now() + 1e6;
         std::fs::write(&file, json!({"a":{"used":future,"delay":0}}).to_string()).unwrap();
         std::fs::write(lock_file(&file), future.to_string()).unwrap();
-        SubtitleChoices::at(file.clone()).keep_pick("a", Pick::Off, 0);
+        SubtitleChoices::at(file.clone()).keep_pick(Place::First, "a", Pick::Off, 0);
         assert_eq!(on_disk(&file)["a"]["pick"], json!({"off": {}}));
     }
 
@@ -614,7 +706,7 @@ mod tests {
             .map(|it| (it.to_string(), json!({"delay": 0, "used": it})))
             .collect();
         std::fs::write(&file, Value::Object(films).to_string()).unwrap();
-        SubtitleChoices::at(file.clone()).keep_pick("new", Pick::Off, 0);
+        SubtitleChoices::at(file.clone()).keep_pick(Place::First, "new", Pick::Off, 0);
         let after = on_disk(&file);
         assert_eq!(after.as_object().unwrap().len(), LIMIT);
         assert!(after["0"].is_null() && after["1"].is_object() && after["new"].is_object());
