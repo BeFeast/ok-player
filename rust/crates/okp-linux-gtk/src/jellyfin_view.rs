@@ -1726,8 +1726,16 @@ impl LibrarySurface {
     fn choose_album(&self) -> Choice {
         self.returning.take();
         let choice = crate::playlist_ops::choose(&self.state);
-        self.incoming
-            .replace(Some(IncomingQueue::new(choice, MediaLane::Music)));
+        let private = self.state.borrow().private_session;
+        let failure = IncomingQueue::replace(
+            &mut self.incoming.borrow_mut(),
+            choice,
+            MediaLane::Music,
+            private,
+        );
+        if let Some(message) = failure {
+            self.show_toast(&message);
+        }
         choice
     }
 
@@ -4263,8 +4271,13 @@ impl LibrarySurface {
         if self.pending_collection.take().is_some() {
             self.epoch.set(self.epoch.get() + 1); // the library stays on its page behind the film
         }
-        self.incoming
-            .replace(Some(IncomingQueue::new(choice, MediaLane::Video)));
+        let failure = IncomingQueue::replace(
+            &mut self.incoming.borrow_mut(),
+            choice,
+            MediaLane::Video,
+            private,
+        );
+        self.show_toast(failure.as_deref().unwrap_or("Opening…"));
         self.open_chosen_video(film, start, phone, private, choice);
     }
 
@@ -4307,7 +4320,6 @@ impl LibrarySurface {
         if !private && folder.len() > 1 {
             request["folder"] = json!(folder);
         }
-        self.show_toast("Opening…");
         let clearings = self.viewing.clearings();
         let hidings = self.hidings.get();
         self.plays_asked.set(self.plays_asked.get() + 1);

@@ -572,6 +572,76 @@ fn refusing_a_folder_retires_its_cached_navigation_and_video_actions() {
 }
 
 #[test]
+fn a_transient_item_error_does_not_lose_the_held_queue_tail() {
+    for (status, failure) in [(503, Failure::Unavailable), (429, Failure::RateLimited)] {
+        let root = root(2, "Screen", "movies");
+        let a = child(2, 3, "A", "Movie");
+        let b = child(2, 4, "B", "Movie");
+        let c = child(2, 5, "C", "Movie");
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root.clone()]),
+            page(vec![a.clone(), b.clone(), c.clone()]),
+            (403, OUT_OF_HOURS.to_vec()),
+            page(vec![root.clone()]),
+            body(&a.to_string()),
+            (status, Vec::new()),
+            page(vec![root]),
+            body(&a.to_string()),
+            (404, Vec::new()),
+            body(&c.to_string()),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        let configure = |client: &mut Jellyfin| {
+            request(
+                client,
+                json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]}),
+            )
+        };
+        let initial = configure(&mut client);
+        assert!(initial["error"].is_null(), "{initial}");
+        let page = children(&mut client, 2, 2, 0);
+        for entry in page["entries"].as_array().unwrap().iter().rev() {
+            let id = &entry["video"]["id"];
+            let queued = request(
+                &mut client,
+                json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+            );
+            assert_eq!(queued["queued"][0]["id"], *id);
+        }
+        assert_eq!(client.queue.entries().len(), 3);
+        assert_eq!(
+            configure(&mut client)["error"],
+            Failure::AccountClosed.message()
+        );
+
+        let interrupted = configure(&mut client);
+        assert_eq!(interrupted["error"], failure.message(), "{interrupted}");
+        let held = client.held_queue.as_ref().unwrap();
+        let ids: Vec<_> = held
+            .entries()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [&a["Id"], &b["Id"], &c["Id"]].map(|id| id.as_str().unwrap())
+        );
+
+        let recovered = configure(&mut client);
+        let ids: Vec<_> = recovered["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| &row["id"])
+            .collect();
+        assert_eq!(ids, [&a["Id"], &c["Id"]]);
+        assert_eq!(calls.join().unwrap().len(), 11);
+    }
+}
+
+#[test]
 fn virtual_album_cannot_launder_a_denied_item_through_a_physical_page() {
     let visible = root(1, "Cinema", "movies");
     let hidden = root(99, "Other", "movies");
