@@ -7,9 +7,10 @@ import UIKit
 @MainActor @Observable
 final class AppModel {
     enum Sheet: String, Identifiable {
-        case players, addAddress, pairAgain, nowPlaying, ownLibrary
+        case nowPlaying, feedback
         var id: String { rawValue }
     }
+    enum Tab: Hashable { case home, movies, shows, youtube, search }
 
     let link: PlayerLink
     /// The player inside this app.
@@ -21,10 +22,15 @@ final class AppModel {
     /// Remembered players that answered although Bonjour does not show them, for example over an overlay network.
     private(set) var answering: Set<String> = []
     var sheet: Sheet?
+    /// The app starts at Home.
+    var tab = Tab.home
+    var homePath = NavigationPath()
+    /// The screen from which the viewer opened the feedback form.
+    @ObservationIgnored private(set) var feedbackScreen: Data?
 
     @ObservationIgnored let memory: PlayerMemory
     @ObservationIgnored let secrets: PlayerSecrets
-    @ObservationIgnored private var active = false
+    @ObservationIgnored private(set) var active = false
 
     init() {
         let memory = PlayerMemory()
@@ -50,13 +56,36 @@ final class AppModel {
         }
         if memory.chosenID == own.player.id {
             link.choose(own.player.player)
-            Task { await own.session.start() }
         } else if let id = memory.chosenID, let player = memory.players.first(where: { $0.id == id }) {
             link.choose(player)
         }
+        // Home says how the library of this phone is doing, whatever is chosen.
+        Task { await own.session.start() }
     }
 
+    /// What is chosen, inside a sentence.
+    var chosenName: String { link.isOwn ? "this iPhone" : link.player?.name ?? "the player" }
+
+    /// How the chosen player is doing, when that is not simply connected.
+    var linkStatus: String? {
+        switch link.phase {
+        case .noPlayer, .connected: return nil
+        case .connecting: return "Connecting…"
+        case .needsPairing: return "Pair again"
+        case .lost: return "Not connected"
+        }
+    }
+
+    /// Another player, other libraries or a private session: no list from before may stay under it.
+    /// The main library has the same id everywhere.
+    var listsID: String { "\(link.player?.id ?? "") \(link.isOwn ? own.session.policies : 0)" }
+
     var tabs: [CatalogTab] { Catalog.tabs(root.items) }
+    /// Folders without a tab of their own. Home lists them.
+    var otherFolders: [BrowseItem] {
+        guard let more = tabs.first(where: { $0.kind == .more }) else { return [] }
+        return [more.shelf].compactMap { $0 } + more.folders
+    }
     var searchSources: [Catalog.Source] { Catalog.searchSources(root.items) }
 
     // MARK: Life cycle
@@ -75,6 +104,12 @@ final class AppModel {
         own.video.enterBackground()
         discovery.stop()
         link.suspend()
+    }
+
+    /// What the player offers can change while the phone stays connected. The list stays until the answer.
+    func reloadRoot() async {
+        guard link.phase == .connected, !link.isOwn || own.session.isOpen else { return }
+        await root.reload()
     }
 
     // MARK: Players
@@ -125,14 +160,37 @@ final class AppModel {
         remembered = memory.players
         if link.player?.id != player.id { root.clear() }
         link.choose(player)
+        openLibrary()
+    }
+
+    private func openLibrary() {
         sheet = nil
+        homePath = NavigationPath()
+        tab = .movies
+    }
+
+    func goHome(_ route: HomeView.Route? = nil) {
+        sheet = nil
+        homePath = NavigationPath()
+        if let route { homePath.append(route) }
+        tab = .home
+    }
+
+    func pairAgain() { goHome(link.player.map { .pair(id: $0.id) }) }
+
+    func openFeedback() {
+        // Before the form covers it. The viewer decides whether it goes along; a private session offers it not at all.
+        feedbackScreen = link.isOwn && own.session.privateSession ? nil : FeedbackPicture.ofScreen()
+        sheet = .feedback
     }
 
     /// What plays on another player goes on there, and nothing about its pairing changes.
     func useThisPhone() {
-        if !link.isOwn { root.clear() }
-        link.choose(own.player.player)
-        sheet = nil
+        if !link.isOwn {
+            root.clear()
+            link.choose(own.player.player)
+        }
+        openLibrary()
         Task { await own.session.start() }
     }
 

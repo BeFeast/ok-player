@@ -82,26 +82,44 @@ fn follow_place(state: &mut PlayerState) {
     if plays_live_page(state) {
         return; // its place means nothing later
     }
-    let time = |mpv: &Mpv| mpv.observed_playback_state().time_pos;
-    let Some(position) = state.mpv.as_ref().and_then(time).filter(|at| *at > 0.0) else {
+    // The next look takes back the target of a seek that its server does not answer.
+    let position = state.mpv.as_ref().and_then(place_to_keep);
+    let Some(position) = position.filter(|at| *at > 0.0) else {
         return;
     };
     if state.queue_resume.place_of(&row).is_some() {
-        // Paused after a private session, it does not play on.
-        let paused = |mpv: &Mpv| mpv.observed_playback_state().paused;
-        if !state.private_session
-            && state.queue_resume.is_private_place(&row)
-            && state.mpv.as_ref().is_some_and(paused)
-        {
-            return;
-        }
-        state.queue_resume.plays(&row, position);
-        note_public_place(state, &row, position);
+        moves_to(state, &row, position);
     } else if has_opened(state) {
         // A later title of the queue.
         state.queue_resume.restoring(row, position);
     } else if is_video(&row) {
         state.queue_resume.opens(row, position);
+    }
+}
+
+/// `row`, whose place the queue keeps, is `position` seconds in.
+fn moves_to(state: &mut PlayerState, row: &PlaylistItem, position: f64) {
+    // Paused after a private session, it does not play on.
+    let paused = |mpv: &Mpv| mpv.observed_playback_state().paused;
+    if !state.private_session
+        && state.queue_resume.is_private_place(row)
+        && state.mpv.as_ref().is_some_and(paused)
+    {
+        return;
+    }
+    state.queue_resume.plays(row, position);
+    note_public_place(state, row, position);
+}
+
+/// The connection of the open title broke, and it was last played at `position`: Retry goes on
+/// there, also when that was after the last look of [`follow_place`].
+pub(crate) fn broke_off_at(state: &mut PlayerState, position: f64) {
+    if position > 0.0
+        && state.pending_resume.is_none()
+        && let Some(row) = current_history_source(state)
+        && state.queue_resume.place_of(&row).is_some()
+    {
+        moves_to(state, &row, position);
     }
 }
 
@@ -222,7 +240,11 @@ fn show_waiting_page(state: &mut PlayerState, row: PlaylistItem, position: f64) 
         .current_index
         .and_then(|index| view.rows.get(index))
         .map(|row| row.title.clone());
-    let title = title.unwrap_or_else(|| "Your video".to_owned());
+    // The player knows more of one that has just played.
+    let known = (state.current_url.as_ref() == Some(url))
+        .then(|| state.resolved_url_title.clone())
+        .flatten();
+    let title = known.or(title).unwrap_or_else(|| "Your video".to_owned());
     let message = if position >= 1.0 {
         format!(
             "{title}\nPlay goes on at {}.",
@@ -784,6 +806,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
             state.parked_opened_as = None; // it was that of what is replaced
             state.parked_row_is_new = false;
             state.parked_choices = Default::default();
+            state.parked_subtitles = None;
             state.remote.parked_again(unnamed);
             return true;
         }
@@ -1295,6 +1318,13 @@ fn address(item: PlaylistItem) -> Option<String> {
     }
 }
 
+/// Where the open title is, for a queue that is kept. While a seek waits for a server that has gone the
+/// clock is at the target, and nobody has been there.
+pub(crate) fn place_to_keep(mpv: &Mpv) -> Option<f64> {
+    let at = mpv.observed_playback_state().time_pos?;
+    Some(mpv.place_before_seek().unwrap_or(at))
+}
+
 /// The window closes: hand the queue in front to a thread that writes it, or drop what an
 /// earlier start left. Nothing is written once `grace` has passed.
 pub(crate) fn save_queue_for_next_start(
@@ -1346,8 +1376,7 @@ pub(crate) fn save_queue_for_next_start(
         .flatten();
     // While a file loads, the engine can still show the time of the one before.
     let playback = state.mpv.as_ref().filter(|_| loaded);
-    let playback = playback.map(Mpv::observed_playback_state);
-    let position = playback.and_then(|playback| playback.time_pos);
+    let position = playback.and_then(place_to_keep);
     let position = if source.as_ref().is_some_and(is_video) {
         // Until the seek to its place is asked for, the engine is at the start.
         match state.pending_resume {

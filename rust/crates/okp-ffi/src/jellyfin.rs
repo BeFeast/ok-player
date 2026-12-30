@@ -211,6 +211,29 @@ pub unsafe extern "C" fn okp_jellyfin_subtitles(
         .map_or(ptr::null_mut(), CString::into_raw)
 }
 
+/// One track that [`okp_jellyfin_subtitles`] listed, for an engine that draws ASS: such a file
+/// comes as it was written, as `{"ass":"…"}`. Everything else, and an ASS file that cannot be read
+/// as one, comes as `{"srt":"…"}`. Blocks for the network. Release a non-null reply with
+/// `okp_string_free`.
+///
+/// # Safety
+/// `location` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_subtitle_as_written(
+    location: *const c_char,
+    index: i32,
+) -> *mut c_char {
+    if location.is_null() || index < 0 {
+        return ptr::null_mut();
+    }
+    let Ok(location) = unsafe { CStr::from_ptr(location) }.to_str() else {
+        return ptr::null_mut();
+    };
+    okp_core::jellyfin::subtitle_as_written(location, Some(index))
+        .and_then(|value| CString::new(value.to_string()).ok())
+        .map_or(ptr::null_mut(), CString::into_raw)
+}
+
 /// Blocking, read-only cast and chapter lookup for an open Jellyfin stream.
 /// Use -1 for the cast or a zero-based actor index for related movies.
 /// Release the returned JSON with `okp_string_free`. Never log either value.
@@ -391,6 +414,7 @@ mod tests {
             ] {
                 for index in [-2, -1, 0, i32::MAX] {
                     assert!(okp_jellyfin_subtitles(location, index).is_null());
+                    assert!(okp_jellyfin_subtitle_as_written(location, index).is_null());
                 }
             }
         }

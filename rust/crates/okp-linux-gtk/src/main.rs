@@ -92,6 +92,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 mod about;
 mod appimage_install;
+mod av1_choice;
 mod branding;
 mod chrome_icons;
 mod clip_export;
@@ -411,6 +412,8 @@ struct PlayerState {
     playlist: SessionPlaylist,
     /// A film of a server that repeats in its open stream.
     round: okp_session::repeat_round::RepeatRound,
+    /// The page of this source generation has ended while it repeats, and begins again or not.
+    page_end: Option<(u64, okp_session::repeat_round::PageEnd)>,
     /// Hands Up Next over from one start to the next (#993).
     queue_resume: okp_session::queue_handoff::ShellQueueResume,
     /// The queue that waited when a private session began, as it was.
@@ -449,10 +452,14 @@ struct PlayerState {
     parked_row_was_out: bool,
     /// What the viewer chose for the open file, and what of it goes on along the queue.
     choices: file_choices::ViewerChoices,
+    /// Whether the open YouTube video can play in AV1, and does.
+    av1: av1_choice::Av1Choice,
     /// The same for the queue that is parked.
     parked_choices: file_choices::ViewerChoices,
     /// The subtitle files beside the open film on its server.
     server_subtitles: okp_core::jellyfin::SubtitleLoader,
+    /// The same for the film that is parked.
+    parked_subtitles: Option<file_choices::ParkedSubtitles>,
     server_film: file_choices::ServerFilm,
     /// Which way the engine lays the subtitle lines out.
     text_direction: Option<okp_session::text_direction::TextDirection>,

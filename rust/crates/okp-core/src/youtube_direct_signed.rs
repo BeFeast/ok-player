@@ -562,6 +562,13 @@ impl DirectSignedPlayer {
             cache.store(cache_dir, &player_id, sts, now_unix);
         }
 
+        let av1 = parsed.av1.as_ref().and_then(|track| {
+            Some(crate::url_resolver::Av1Video {
+                media_url: track.finalize(&solved, self.allow_loopback_urls)?,
+                content_length: track.content_length,
+                ext: track.ext.clone(),
+            })
+        });
         let mut stream = build_resolved_stream(
             original_url,
             &video_id,
@@ -570,6 +577,7 @@ impl DirectSignedPlayer {
             video_url,
             audio_url,
         );
+        stream.av1 = av1;
         let (check, probed_tracks) = self.probe_isolated_pair(&stream, control);
         crate::open_trace::mark("direct signed probe done");
         if control.is_cancelled() {
@@ -903,6 +911,7 @@ impl TrackCandidate {
 struct ParsedSignedReply {
     video: TrackCandidate,
     audio: TrackCandidate,
+    av1: Option<TrackCandidate>,
     n_challenges: Vec<String>,
     sig_challenges: Vec<String>,
     duration: f64,
@@ -1035,11 +1044,23 @@ fn parse_signed_player_reply(
         }
     }
 
-    let video = video_candidates
-        .into_iter()
-        .max_by_key(|(h, fps, non_hdr, pref, tier, br, _)| (*h, *fps, *non_hdr, *pref, *tier, *br))
-        .map(|(_, _, _, _, _, _, c)| c)
+    let best = video_candidates
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (h, fps, non_hdr, pref, tier, br, _))| {
+            (*h, *fps, *non_hdr, *pref, *tier, *br)
+        })
+        .map(|(index, _)| index)
         .ok_or("missing_video_track")?;
+    let (height, fps, non_hdr, _, tier, _, video) = video_candidates.swap_remove(best);
+    // The same picture in AV1 (tier 1) beside H.264 (tier 3), for the viewer to choose.
+    let mut av1 = video_candidates
+        .into_iter()
+        .filter(|(h, f, sdr, _, other, _, _)| {
+            tier == 3 && *other == 1 && (*h, *f, *sdr) == (height, fps, non_hdr)
+        })
+        .max_by_key(|(_, _, _, _, _, bitrate, _)| *bitrate)
+        .map(|(_, _, _, _, _, _, candidate)| candidate);
     let chosen_height = video.height.unwrap_or(0);
 
     // Refuse silent quality downgrade if a higher <=1080p format existed without a playable URL,
@@ -1068,7 +1089,13 @@ fn parse_signed_player_reply(
     let mut n_challenges = Vec::new();
     let mut sig_set = HashSet::new();
     let mut sig_challenges = Vec::new();
-    for track in [&video, &audio] {
+    // At most one more signature to solve. Playback never depends on it.
+    av1 = av1.filter(|track| {
+        [&video, &audio]
+            .iter()
+            .any(|needed| needed.n_challenge == track.n_challenge)
+    });
+    for track in [&video, &audio].into_iter().chain(av1.as_ref()) {
         if let Some(n) = &track.n_challenge
             && n_set.insert(n.clone())
         {
@@ -1106,6 +1133,7 @@ fn parse_signed_player_reply(
     Ok(ParsedSignedReply {
         video,
         audio,
+        av1,
         n_challenges,
         sig_challenges,
         duration,
@@ -1581,6 +1609,7 @@ fn build_resolved_stream(
         media_ext: parsed.video.ext,
         audio_ext: parsed.audio.ext,
         video_height: parsed.video.height,
+        av1: None,
     };
     // Often without the chapters, which the watch page then names.
     crate::page_facts::remember_stream(&resolved, false);

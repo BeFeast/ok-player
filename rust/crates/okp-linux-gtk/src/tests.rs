@@ -4,6 +4,7 @@ use okp_core::recents_shelf::HistoryItem;
 use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
+mod av1_choice;
 mod file_choices;
 mod first_minutes;
 mod fullscreen_ack;
@@ -4249,14 +4250,14 @@ fn subtitle_search_source_reports_explicit_no_track_and_format_states() {
         kind: TrackKind::Subtitle,
         selected: true,
         external: true,
-        external_filename: Some("/tmp/Episode 1.ass".to_owned()),
+        external_filename: Some("/tmp/Episode 1.vtt".to_owned()),
         default: false,
         forced: false,
         hearing_impaired: false,
         visual_impaired: false,
         title: Some("English".to_owned()),
         lang: None,
-        codec: Some("ass".to_owned()),
+        codec: Some("webvtt".to_owned()),
         audio_channels: None,
     };
     assert_eq!(
@@ -4267,6 +4268,32 @@ fn subtitle_search_source_reports_explicit_no_track_and_format_states() {
         ),
         SubtitleSearchSource::UnsupportedFormat
     );
+}
+
+#[test]
+fn the_search_reads_a_styled_script_in_utf_16_and_refuses_a_file_that_is_too_large() {
+    let folder = tempfile::tempdir().unwrap();
+    let script = "[Events]\nFormat: Layer, Start, End, Text\n\
+        Dialogue: 0,0:00:03.00,0:00:04.00,{\\c&H0000FF&}שלום, David.\n";
+    let bytes = |text: &str| {
+        let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+        units.flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+    };
+    let path = folder.path().join("Film.he.ass");
+    fs::write(&path, bytes(script)).unwrap();
+    let index = load_subtitle_search_index(path.clone()).unwrap();
+    let found = index.search("שלום, david", 8);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].text, "שלום, David.");
+    assert_eq!(found[0].start_seconds, 3.0);
+
+    let file = fs::File::create(&path).unwrap();
+    let limit = okp_core::subtitle_search::MAX_SEARCHABLE_SUBTITLE_BYTES;
+    file.set_len(limit + 1).unwrap();
+    assert!(matches!(
+        load_subtitle_search_index(path),
+        Err(SubtitleSearchLoadError::TooLarge)
+    ));
 }
 
 #[test]
@@ -4765,6 +4792,36 @@ fn player_popovers_have_scoped_presenter_classes() {
         PlayerPopoverKind::AdvancedCommands.css_class(),
         "okp-command-popover"
     );
+}
+
+/// #1814: a video that was sent to Scribe twice.
+#[test]
+fn two_transcripts_of_one_video_are_told_apart_in_the_menu() {
+    let track = |id, name: String| Track {
+        id,
+        kind: TrackKind::Subtitle,
+        selected: false,
+        external: true,
+        external_filename: Some(format!("/config/scribe-transcripts/{name}")),
+        default: false,
+        forced: false,
+        hearing_impaired: false,
+        visual_impaired: false,
+        title: Some(name),
+        lang: None,
+        codec: Some("subrip".to_owned()),
+        audio_channels: None,
+    };
+    let code = |digit: &str| format!("{}.srt", digit.repeat(64));
+    let mut tracks = vec![track(1, "mine.srt".to_owned()), track(2, code("a"))];
+    let own = "mine.srt · SRT · External";
+    assert_eq!(track_labels(&tracks), [own, "Scribe · SRT · External"]);
+    tracks.push(track(3, code("b")));
+    let two = [
+        "Scribe · SRT · External · #2",
+        "Scribe · SRT · External · #3",
+    ];
+    assert_eq!(track_labels(&tracks), [own, two[0], two[1]]);
 }
 
 #[test]
@@ -12731,13 +12788,15 @@ fn osc_media_info_button_opens_media_information_for_youtube_playback_and_stays_
         mpv.start_event_pump();
         mpv.load_file(&wav_path).expect("sample clip should load");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while mpv.observed_media_info().is_none() && std::time::Instant::now() < deadline {
+        // Before the file has loaded, libmpv tells of itself only, and the window does not open.
+        let tells = |mpv: &Mpv| {
+            let info = mpv.observed_media_info();
+            info.is_some_and(|info| !info.tracks.is_empty())
+        };
+        while !tells(&mpv) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(
-            mpv.observed_media_info().is_some(),
-            "libmpv must report observed_media_info for loaded media"
-        );
+        assert!(tells(&mpv), "libmpv must report the tracks of loaded media");
         {
             let mut st = state.borrow_mut();
             st.mpv = Some(mpv);

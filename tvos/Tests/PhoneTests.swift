@@ -55,7 +55,7 @@ final class PhoneTests: XCTestCase {
             case "tvplay":
                 let from = request["resume"] as? Bool == true ? 1500 : request["start"] as? Double
                 return TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8", copied: true, place: keepsPlaces ? "key\(actions("tvplay").count)" : nil,
-                               start: keepsPlaces ? from : nil, subtitles: 2, sounds: 1)
+                               start: keepsPlaces ? from : nil, captions: TVCaptions(pictures: 2), sounds: 1)
             default: return TVReply()
             }
         }
@@ -125,7 +125,7 @@ final class PhoneTests: XCTestCase {
         XCTAssertEqual(actions("tvplay").last?["iphone"] as? Bool, true)
         XCTAssertEqual(actions("tvplay").last?["resume"] as? Bool, true)
         XCTAssertEqual(session.place, 1500)
-        XCTAssertTrue(session.lacks.subtitles)
+        XCTAssertEqual(session.lacks.captions?.pictures, 2)
         XCTAssertFalse(session.lacks.sounds)
         player.position = 2000
         session.rememberPlace(request)
@@ -138,7 +138,26 @@ final class PhoneTests: XCTestCase {
         XCTAssertEqual(samples.map { $0["finished"] as? Bool }, [false, false])
         XCTAssertEqual(Set(samples.map { $0["stream"] as? String }), ["key1"])
         XCTAssertEqual(asked.suffix(2).map { $0["action"] as? String }, ["observe", "tvstop"])
-        XCTAssertFalse(session.lacks.subtitles)
+        XCTAssertNil(session.lacks.captions)
+    }
+
+    func testTheChosenSubtitlesComeBackWithTheSameFilmAndOnlyWithIt() async throws {
+        let (session, first, _) = try await playing()
+        XCTAssertNil(session.subtitles(of: first))
+        session.keepSubtitles(.track("English · Commentary"), of: first)
+        XCTAssertTrue(session.stop())
+        // A late answer of the player that has gone.
+        session.keepSubtitles(.off, of: first)
+        let (again, _) = try await film(session)
+        XCTAssertNotEqual(again.id, first.id)
+        XCTAssertEqual(session.subtitles(of: again), .track("English · Commentary"))
+        let other = TVPresentation(item: TVItem(id: "another", title: "Another", kind: "Movie", folder: false, collection: nil))
+        XCTAssertNil(session.subtitles(of: other))
+        session.keepSubtitles(.off, of: again)
+        XCTAssertEqual(session.subtitles(of: again), .off, "switched off stays off")
+        session.keepSubtitles(.track("English"), of: again)
+        await session.setPrivate(true)
+        XCTAssertNil(session.subtitles(of: again))
     }
 
     /// The core forgets a stream with `tvstop` and refuses a place that comes after it.
@@ -302,6 +321,67 @@ final class PhoneTests: XCTestCase {
         await session.setPrivate(false)
         XCTAssertEqual(actions("visibility").last?["private_session"] as? Bool, false)
         XCTAssertTrue(session.isOpen)
+    }
+
+    /// A report of the viewer has these times.
+    func testTheTimesOfAFilmFromAPrivateSessionOrAnotherAccountAreForgotten() async throws {
+        let (session, _, _) = try await playing()
+        XCTAssertNotNil(session.opening.picture)
+        XCTAssertTrue(session.stop())
+        XCTAssertNotNil(session.opening.picture, "those of the last film stay")
+        await session.setPrivate(true)
+        XCTAssertEqual(session.opening, TVOpening())
+        _ = try await film(session)
+        XCTAssertNotNil(session.opening.picture)
+        await session.setPrivate(false)
+        XCTAssertEqual(session.opening, TVOpening(), "of the film in the private session")
+        _ = try await film(session)
+        await session.signOut()
+        XCTAssertEqual(session.opening, TVOpening())
+    }
+
+    func testAFilmThatOpensAgainCountsFromThatAttempt() async throws {
+        let session = makeSession()
+        let start = ContinuousClock.now
+        var now = start
+        session.clock = { now }
+        await session.pair()
+        await session.show(["films"])
+        await session.playChosen("film", from: 0, resumes: true, wanted: { true }) { XCTFail($0) }
+        let request = try XCTUnwrap(session.presentation)
+
+        // A copy fails and the encoded stream follows: the viewer waits for both.
+        now = start + .seconds(1)
+        _ = await session.stream(request)
+        now = start + .seconds(9)
+        XCTAssertEqual(session.answer(.player, request, safe: false), .encode)
+        session.releaseStream(request)
+        _ = await session.stream(request, safe: true)
+        now = start + .seconds(12)
+        session.reached(.picture, request)
+        XCTAssertEqual(session.opening.url, 9000)
+        XCTAssertEqual(session.opening.picture, 12_000)
+
+        // Hours later it goes on, after a sleep, and then with a stream that was lost.
+        for (hours, leave) in [(2, { session.setAsleep(true); session.setAsleep(false) }), (5, { session.lostStream(request) })] {
+            now = start + .seconds(hours * 3600)
+            leave()
+            now += .seconds(600)
+            _ = await session.stream(request)
+            now += .seconds(2)
+            session.reached(.picture, request)
+            XCTAssertEqual(session.opening.url, 0)
+            XCTAssertEqual(session.opening.picture, 2000)
+        }
+
+        // It fails, the viewer reads that, and tries again.
+        session.reportFailure(request, at: .player)
+        session.releaseStream(request)
+        now += .seconds(60)
+        _ = await session.stream(request)
+        now += .seconds(3)
+        session.reached(.picture, request)
+        XCTAssertEqual(session.opening.picture, 3000)
     }
 
     func testAnAppleTVSaysNothingOfAllThat() async throws {

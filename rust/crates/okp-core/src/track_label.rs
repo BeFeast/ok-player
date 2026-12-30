@@ -9,7 +9,11 @@ use crate::subtitle_format::{self, SubtitlePresetFormat};
 
 /// The primary name shown for a track: its title, else its language code, else
 /// a `Track {id}` placeholder. Blank or whitespace-only values count as absent.
+/// A transcript that came from Scribe is named by that: its file has a code for a name (#1814).
 pub fn primary_track_name(id: i64, title: Option<&str>, lang: Option<&str>) -> String {
+    if title.is_some_and(crate::scribe_jobs::is_text_file) {
+        return "Scribe".to_owned();
+    }
     clean(title)
         .or_else(|| clean(lang))
         .unwrap_or_else(|| format!("Track {id}"))
@@ -94,21 +98,23 @@ pub fn subtitle_track_label(
     external: bool,
     default: bool,
 ) -> String {
+    let format = subtitle_format::preset_format(codec, external_filename);
+    let styled = matches!(
+        format,
+        SubtitlePresetFormat::Ass | SubtitlePresetFormat::Ssa
+    );
     if title == Some(crate::jellyfin::SUBTITLE_TITLE)
         && external
-        && matches!(
-            subtitle_format::preset_format(codec, external_filename),
-            SubtitlePresetFormat::SubRip
-        )
+        && (styled || format == SubtitlePresetFormat::SubRip)
     {
-        let code = lang.unwrap_or("und");
-        if matches!(code, "und" | "") {
-            return format!("Track {id} · Jellyfin");
-        }
-        let name = language_name(code)
-            .map(str::to_owned)
-            .unwrap_or_else(|| code.to_ascii_uppercase());
-        return format!("{name} · Jellyfin");
+        let name = match lang.unwrap_or("und") {
+            "und" | "" => format!("Track {id}"),
+            code => language_name(code).map_or_else(|| code.to_ascii_uppercase(), str::to_owned),
+        };
+        // It has a look of its own: the style and the font of Settings do not reach it.
+        let kind = format.label().filter(|_| styled);
+        let kind = kind.map(|kind| format!(" · {kind}")).unwrap_or_default();
+        return format!("{name} · Jellyfin{kind}");
     }
     let mut parts = vec![primary_track_name(id, title, lang)];
     // Releases often title their tracks by variant only (`Full`, `Forced`,
@@ -118,7 +124,6 @@ pub fn subtitle_track_label(
         parts.push(tag);
     }
 
-    let format = subtitle_format::preset_format(codec, external_filename);
     if let Some(label) = format.label() {
         parts.push(label.to_owned());
     } else if let Some(codec) = clean(codec) {
@@ -130,10 +135,7 @@ pub fn subtitle_track_label(
             parts.push("Image".to_owned());
         }
     }
-    if matches!(
-        format,
-        SubtitlePresetFormat::Ass | SubtitlePresetFormat::Ssa
-    ) {
+    if styled {
         parts.push("Native style".to_owned());
     }
     if external {
@@ -420,6 +422,19 @@ mod tests {
     }
 
     #[test]
+    fn a_transcript_of_scribe_is_named_by_it() {
+        let file = format!("{}.srt", "4e36a49a996de7b7".repeat(4));
+        let label = |title: &str, lang| {
+            subtitle_track_label(2, Some(title), lang, Some("subrip"), None, true, false)
+        };
+        assert_eq!(label(&file, None), "Scribe · SRT · External");
+        assert_eq!(label(&file, Some("rus")), "Scribe · RUS · SRT · External");
+        assert_eq!(primary_track_name(2, Some(&file), None), "Scribe");
+        // A file of the viewer keeps its name.
+        assert_eq!(label("4e36a49a.srt", None), "4e36a49a.srt · SRT · External");
+    }
+
+    #[test]
     fn duplicate_labels_get_the_track_id_and_unique_ones_stay_bare() {
         let rows = [
             (3, "Full · SRT"),
@@ -432,6 +447,22 @@ mod tests {
             [Some("#3".to_owned()), None, Some("#5".to_owned()), None]
         );
         assert_eq!(duplicate_label_suffixes(&[]), Vec::<Option<String>>::new());
+    }
+
+    #[test]
+    fn a_styled_file_of_the_server_is_named_like_the_others_and_says_so() {
+        let label = |lang, file, codec| {
+            let title = Some(crate::jellyfin::SUBTITLE_TITLE);
+            subtitle_track_label(7, title, lang, Some(codec), Some(file), true, false)
+        };
+        let eng = Some("eng");
+        assert_eq!(label(eng, "/t/a.srt", "subrip"), "English · Jellyfin");
+        assert_eq!(label(eng, "/t/a.ass", "ass"), "English · Jellyfin · ASS");
+        assert_eq!(label(None, "/t/a.ass", "ass"), "Track 7 · Jellyfin · ASS");
+        assert_eq!(
+            label(Some("pol"), "/t/a.ass", "ass"),
+            "POL · Jellyfin · ASS"
+        );
     }
 
     #[test]

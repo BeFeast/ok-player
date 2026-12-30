@@ -592,7 +592,7 @@ pub enum Query {
     /// reports are still from before it. Waits a moment at most. While an earlier question is not
     /// answered there is no answer at once.
     SubtitleNow {},
-    /// Search the active external SRT/LRC subtitle track for matching cue text.
+    /// Search the active external SRT, ASS or LRC subtitle track for matching cue text.
     SubtitleSearch {
         query: String,
         #[serde(default)]
@@ -852,6 +852,13 @@ pub enum Event {
     /// The film played to its end and begins again in the same open stream (#1760). The source
     /// and its generation stay, and `status` never says `ended`.
     FilmRepeated {},
+    /// `source` played to its honest end (#1815). It comes before whatever follows, also when the
+    /// queue opens the next item at once and `status` never says `ended`. Not for an item that
+    /// failed, broke off, was left, or repeats in its open stream.
+    FilmEnded {
+        source: MediaSource,
+        duration: Option<f64>,
+    },
     /// The connection to the server broke in the middle of a film (#1762). An `error` says so too.
     /// `place` is where the film was last played: `time_pos` can have been the target of a seek
     /// that never arrived.

@@ -60,6 +60,10 @@ impl UpNextEntry {
             Self::Pinned { row, .. } => format!("{}, now playing", row.title),
             Self::Heading(text) => text.clone(),
             Self::AddFiles => "Add files to queue".to_owned(),
+            Self::Item { row, .. } if row.reason_beside_title().is_some() => {
+                let reason = row.reason_beside_title().unwrap_or_default();
+                format!("{}, {reason}", row.title)
+            }
             Self::Item { row, .. } => match row.state {
                 QueueRowState::Current => format!("{}, now playing", row.title),
                 QueueRowState::Next => format!("{}, next", row.title),
@@ -585,7 +589,7 @@ fn add_files_content() -> gtk::Box {
     row_box
 }
 
-fn playlist_row_content(
+pub(crate) fn playlist_row_content(
     item: &PlaylistItem,
     entry: &QueueRow,
     can_move_down: bool,
@@ -638,6 +642,18 @@ fn playlist_row_content(
     title.set_xalign(0.0);
     title.set_hexpand(true);
     title.set_ellipsize(pango::EllipsizeMode::End);
+    let labels = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    labels.set_hexpand(true);
+    labels.set_valign(gtk::Align::Center);
+    labels.append(&title);
+    if let Some(reason) = entry.reason_beside_title() {
+        let reason = gtk::Label::new(Some(reason));
+        reason.add_css_class("caption");
+        reason.add_css_class("dim-label");
+        reason.set_xalign(0.0);
+        reason.set_ellipsize(pango::EllipsizeMode::End);
+        labels.append(&reason);
+    }
 
     let drag_handle = playlist_drag_handle();
     let drag = gtk::DragSource::builder()
@@ -653,7 +669,7 @@ fn playlist_row_content(
     row_box.append(&drag_handle);
     row_box.append(&lane);
     row_box.append(&icon);
-    row_box.append(&title);
+    row_box.append(&labels);
     row_box.append(&actions);
     row_box
 }

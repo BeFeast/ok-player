@@ -113,7 +113,11 @@ pub(crate) fn apply_endfile_error_with_marker(
             return None;
         }
     }
-    let diagnostic = saved_failure.unwrap_or_else(|| {
+    let away = || {
+        let state = state.borrow();
+        okp_core::jellyfin::server_unavailable(state.current_url.as_deref()?)
+    };
+    let diagnostic = saved_failure.or_else(away).unwrap_or_else(|| {
         okp_core::playback_failure::diagnose_mpv_failure(
             error,
             diagnostic_messages,
@@ -506,6 +510,10 @@ pub(crate) fn load_saved_copy(
     keeps_queue: bool,
 ) -> bool {
     let url = &split.url;
+    // The copy is of the track that the player takes by itself.
+    if crate::av1_choice::wanted(&state.borrow(), url) {
+        return false;
+    }
     let cached = {
         let mut state = state.borrow_mut();
         let selector = configured_url_load_options(&state.settings, url)
@@ -836,6 +844,13 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     let across_private = new_media && state.borrow_mut().playlist.take_open_across_private();
     // Now, and not after the load: that can put another queue in front.
     let private_queue = !new_media && state.borrow().playlist.is_private();
+    // A private session begins every film anew, as its library does.
+    let goes_on = open
+        .resume_from()
+        .filter(|_| !replays && !private_queue && !state.borrow().private_session);
+    if goes_on.is_some() {
+        state.borrow_mut().lane_start = goes_on;
+    }
     let loaded = if replays {
         restart_current_file(state)
     } else {
@@ -869,6 +884,9 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     let subtitles = open.subtitles().to_vec();
     {
         let mut state = state.borrow_mut();
+        if goes_on.is_some() {
+            state.lane_start = None; // also when it was not loaded
+        }
         // Of a page elsewhere only a step tells: a queue that did not open leaves the one before it.
         let step_failed = !new_media
             && !state.lane_opening
@@ -1523,6 +1541,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         }
     }
     let url = completion.original_url.clone();
+    let av1_notice = crate::av1_choice::resolved(&mut state.borrow_mut(), &mut completion);
     let load = match &completion.outcome {
         Ok(_) => {
             let mut state = state.borrow_mut();
@@ -1616,7 +1635,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
         }
     }
     apply_guest_metadata(state);
-    None
+    av1_notice
 }
 
 fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
@@ -1960,7 +1979,7 @@ fn forget_replay_on_reach_outside(marked: &mut HashSet<String>, playlist: &[Play
 pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: String) {
     let mut state = state.borrow_mut();
     let generation = state.source_generation;
-    let enabled = state.settings.replay_cache_enabled();
+    let enabled = state.settings.replay_cache_enabled() && !crate::av1_choice::wanted(&state, &url);
     let format_selector = configured_url_load_options(&state.settings, &url)
         .ytdl_format()
         .map(str::to_owned);
@@ -2207,7 +2226,7 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
             return true;
         }
     }
-    let open = state.borrow().playlist.jump(index);
+    let open = state.borrow().playlist.choose(index);
     let played = open.is_some_and(|open| play_planned(state, open));
     if played {
         play_chosen_media(state);
@@ -2236,7 +2255,9 @@ pub(crate) fn current_item_ended(
 ) -> bool {
     let opens_again =
         current_history_source(&state.borrow()).is_some_and(|source| is_plain_address(&source));
-    if opens_again || state.borrow().playlist.list().repeat() != RepeatMode::One {
+    let repeats = state.borrow().playlist.list().repeat() == RepeatMode::One;
+    let page = repeats.then(|| page_ended(state, duration)).flatten();
+    if opens_again || !repeats || page.is_some_and(|page| page.watched) {
         // Play and the end of a restored item can both come between two polls, and only a poll
         // tells the history that it plays. One that ended while still paused, a song moved to
         // its end, leaves the history alone.
@@ -2246,6 +2267,32 @@ pub(crate) fn current_item_ended(
         finish_current_progress(state, entry, path, duration);
     }
     advance_playlist_on_eof(state)
+}
+
+/// A video of YouTube that repeats has ended: whether it begins again, and whether it was watched.
+/// None for anything else, a broadcast among them.
+fn page_ended(
+    state: &Rc<RefCell<PlayerState>>,
+    duration: Option<f64>,
+) -> Option<okp_session::repeat_round::PageEnd> {
+    let mut state = state.borrow_mut();
+    let state = &mut *state;
+    state.page_end = None;
+    let is_page = state
+        .current_url
+        .as_deref()
+        .is_some_and(okp_core::youtube_open::is_youtube_url);
+    if !is_page || state.replay_engine_path.is_none() && !state.resolved_playback.is_youtube_vod() {
+        return None;
+    }
+    let mpv = state.mpv.as_ref()?;
+    let speed = mpv.observed_playback_state().speed.unwrap_or(1.0);
+    let place = mpv.last_place();
+    let end = state
+        .round
+        .page_ends(place, duration, speed, Instant::now());
+    state.page_end = Some((state.source_generation, end));
+    Some(end)
 }
 
 /// A web address that is no page of YouTube and no film of the library.
@@ -2322,13 +2369,25 @@ pub(crate) fn sync_round(state: &Rc<RefCell<PlayerState>>, now: Instant) {
 /// target of a seek that never arrived.
 fn keep_the_place(state: &Rc<RefCell<PlayerState>>) {
     let (url, place, library) = {
-        let state = state.borrow();
+        let mut state = state.borrow_mut();
         let place = state.mpv.as_ref().and_then(Mpv::last_place);
+        if let Some(place) = place {
+            state.history.cut_short(place);
+            crate::queue_resume::broke_off_at(&mut state, place);
+        }
         (state.current_url.clone(), place, state.library.upgrade())
     };
     if let (Some(url), Some(place), Some(library)) = (url, place, library) {
         library.cut_short(&url, place);
     }
+}
+
+/// Whether the engine read the address of `source` itself, and lost its server before the end.
+fn web_address_broke_off(state: &PlayerState, source: &PlaylistItem) -> bool {
+    okp_session::repeat_round::is_plain_address(source)
+        && state.resolved_engine_url.is_none()
+        && state.replay_engine_path.is_none()
+        && state.mpv.as_ref().is_some_and(Mpv::cut_short)
 }
 
 /// The connection to the server broke, and the engine took that for the end of the film (#1762).
@@ -2338,11 +2397,10 @@ pub(crate) fn film_broke_off(
     entry: Option<i64>,
     path: Option<&str>,
 ) -> bool {
-    use okp_session::repeat_round::{BROKE_OFF, broke_off};
-    let broke = current_history_source(&state.borrow()).is_some_and(|source| broke_off(&source));
-    let card = broke
-        .then(|| okp_session::repeat_round::failure(BROKE_OFF))
-        .flatten();
+    use okp_session::repeat_round::{broke_off, failure, reason};
+    let card = current_history_source(&state.borrow())
+        .filter(|source| broke_off(source) || web_address_broke_off(&state.borrow(), source))
+        .and_then(|source| failure(reason(&source)));
     if !card.is_some_and(|card| apply_endfile_diagnostic(state, entry, path, card)) {
         return false;
     }
@@ -2418,6 +2476,14 @@ pub(crate) fn clear_playlist_queue(state: &Rc<RefCell<PlayerState>>) -> bool {
 }
 
 pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let page = state
+        .borrow()
+        .current_url
+        .clone()
+        .filter(|url| okp_core::youtube_open::is_youtube_url(url));
+    if let Some(page) = page {
+        return restart_page(state, page);
+    }
     let (path, entry) = {
         let state = state.borrow();
         let Some(path) = state.current_file.clone() else {
@@ -2445,6 +2511,71 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
         .repeat_choices(&source)
         .map(|choices| (source, choices));
     true
+}
+
+/// Play the video of YouTube that has ended once more, or leave it to wait for Play.
+///
+/// Its stream is not sought back to the start: when the address no longer works the engine would
+/// play on without the picture, and say nothing. It is loaded anew, from the address that is still
+/// known if it is good, and a saved copy from the disk.
+fn restart_page(state: &Rc<RefCell<PlayerState>>, page: String) -> bool {
+    let end = state.borrow_mut().page_end.take();
+    let generation = state.borrow().source_generation;
+    let again = end.is_some_and(|(of, end)| of == generation && end.again);
+    let source = PlaylistItem::Url(page.clone());
+    if !again {
+        let row = crate::queue_resume::current_row(&state.borrow(), &source);
+        match row {
+            Some(row) => crate::queue_resume::wait_for_play(state, row, 0.0),
+            None => clear_loaded_media_state(state), // its row is gone
+        }
+        return false;
+    }
+    if state.borrow().replay_engine_path.is_some() {
+        let loaded = load_copy_again(&state.borrow());
+        match loaded {
+            Some(Ok(entry)) => {
+                let mut state = state.borrow_mut();
+                state.current_engine_entry = entry;
+                state.media_load_state = network_media::MediaLoadState::Loading;
+                state.last_load_diagnostic = None;
+            }
+            Some(Err(error)) => {
+                eprintln!("Failed to repeat the saved copy: {error}");
+                return fallback_cached_replay_to_url(state, None);
+            }
+            None => return false,
+        }
+    } else {
+        reopen_url_from(&mut state.borrow_mut(), page, None);
+    }
+    let mut state = state.borrow_mut();
+    let state = &mut *state;
+    state.round.opened();
+    state.pending_resume = None;
+    // Not at its end, should the player close before it plays.
+    state.queue_resume.opens(source.clone(), 0.0);
+    // A new viewing for History, which has ended the one before.
+    let automatic = okp_core::history::HistoryOpenIntent::Automatic;
+    state.history.dispatched(source, true, automatic);
+    if state.playlist.is_private() {
+        chosen_in_private(state);
+    }
+    true
+}
+
+/// Load the saved copy that has just played from the disk once more.
+fn load_copy_again(state: &PlayerState) -> Option<Result<Option<i64>, okp_mpv::MpvError>> {
+    let path = state.replay_engine_path.as_ref()?;
+    let title = state.resolved_url_title.as_deref().unwrap_or("YouTube");
+    let options = [
+        ("ytdl", "no".to_owned()),
+        ("force-media-title", title.to_owned()),
+    ];
+    load_new_source(state, |mpv| match path.to_str() {
+        Some(target) => mpv.load_with_file_options(target, &options),
+        None => mpv.load_file_async(path),
+    })
 }
 
 /// Seek the loaded media to `seconds` without reloading it, as an explicit launch position: an
@@ -2531,6 +2662,7 @@ pub(crate) fn try_pending_launch_tracks(state: &Rc<RefCell<PlayerState>>) {
     }
     if let Some(selection) = pending.subtitle {
         let id = track_selection_id(selection);
+        crate::file_choices::before_subtitles(state, Some(id), None);
         match state.mpv.as_ref().map(|mpv| mpv.select_subtitle(id)) {
             Some(Err(error)) => eprintln!("Failed to apply launch subtitle track hint: {error}"),
             _ => crate::file_choices::named_by_link(state, TrackSlot::Subtitle, id),
@@ -2589,7 +2721,6 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.started_again();
     }
-    state.server_subtitles.clear();
     state.current_engine_entry = None;
     state.current_video_dimensions = None;
     state
@@ -2616,6 +2747,14 @@ pub(crate) fn try_pending_playback_preferences(state: &Rc<RefCell<PlayerState>>)
         return;
     }
 
+    {
+        let state = &mut *state.borrow_mut();
+        if let Some(mpv) = state.mpv.as_ref() {
+            let chosen = okp_session::history::mpv_file_choices(mpv, &preferences);
+            let (first, second) = (chosen.subtitle, chosen.secondary_subtitle);
+            crate::file_choices::before_subtitles(state, first, second);
+        }
+    }
     let (result, video_available) = {
         let state = state.borrow();
         // Not the picture's size: that is known only once a frame was drawn, which can be
@@ -2816,9 +2955,9 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
             .mpv
             .as_ref()
             .map(Mpv::observed_playback_with_diagnostics)
-            .map(|(playback, diagnostics)| (playback, diagnostics.seeking))
+            .map(|(playback, it)| (playback, it.arriving()))
             .unzip();
-        let seeking = seeking == Some(true);
+        let seeking: Option<okp_mpv::SeekUnderWay> = seeking.flatten();
         let status = match (source.is_some(), state.media_load_state, &playback) {
             (false, _, _) => okp_core::player::PlaybackStatus::Idle,
             (true, network_media::MediaLoadState::Loading, _) => {
@@ -2847,7 +2986,7 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
                 | okp_core::player::PlaybackStatus::Paused => {
                     // The target of a seek is no place yet: the server can hang, and then refuse it.
                     crate::jellyfin_viewing::Playhead::new(
-                        time_pos.filter(|_| !seeking),
+                        time_pos.filter(|_| seeking.is_none()),
                         duration,
                         status == okp_core::player::PlaybackStatus::Playing,
                     )
@@ -2864,6 +3003,7 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
         let report = EngineReport {
             status,
             time_pos,
+            arriving: seeking,
             duration,
             title: source
                 .as_ref()
@@ -3263,13 +3403,18 @@ pub(crate) fn current_engine_path_matches(
     )
 }
 
-fn reopen_url_for_retry(player: &mut PlayerState, url: String) {
-    player.resolved_playback.clear();
+pub(crate) fn reopen_url_for_retry(player: &mut PlayerState, url: String) {
     let resume_from = player
         .mpv
         .as_ref()
         .and_then(|mpv| mpv.observed_playback_state().time_pos)
         .filter(|position| *position > 1.0);
+    reopen_url_from(player, url, resume_from);
+}
+
+/// Load the open page once more from `resume_from`. What was chosen for it stays.
+pub(crate) fn reopen_url_from(player: &mut PlayerState, url: String, resume_from: Option<f64>) {
+    player.resolved_playback.clear();
     if let Some(mpv) = &player.mpv {
         let _ = mpv.stop();
     }
@@ -3294,6 +3439,9 @@ pub(crate) fn fallback_guest_or_kept_stream(
 ) -> bool {
     if engine_path.is_some_and(|path| !current_engine_path_matches(state, path)) {
         return false;
+    }
+    if crate::av1_choice::give_up(state) {
+        return true;
     }
     let url = {
         let state = state.borrow();

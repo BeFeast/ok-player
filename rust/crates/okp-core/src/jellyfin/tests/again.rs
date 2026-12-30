@@ -575,3 +575,229 @@ fn a_film_of_a_private_session_ends_with_it_under_a_public_policy() {
     assert!(opens(&waits), "it opens once");
     assert!(!opens_again(&waits) && !opens(&waits));
 }
+
+/// #1792: Up Next goes back to it.
+#[test]
+fn a_film_that_was_left_has_its_place() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let observe = |client: &mut Jellyfin, stream: &str, position: f64, end: [bool; 2]| {
+        let [stopped, finished] = end;
+        let ask = json!({"action":"observe","stream":stream,"position":position,
+            "duration":7200.0,"playing":!stopped,"stopped":stopped,"finished":finished});
+        let reply = request(client, ask);
+        assert!(reply["error"].is_null(), "{reply}");
+    };
+    let leave = |client: &mut Jellyfin| {
+        let stream = play(client, None);
+        drop(DirectStream::open(&stream).unwrap());
+        observe(client, &stream, 2399.0, [false, false]);
+        observe(client, &stream, 2400.0, [true, false]);
+        stream
+    };
+    assert_eq!(place_left("okpjellyfin://nobody/Jellyfin.mkv"), None);
+    let stream = leave(&mut client);
+    assert_eq!(place_left(&stream), Some(2400.0));
+    // It opens again there, and is left later on.
+    drop(DirectStream::open(&stream).unwrap());
+    observe(&mut client, &stream, 2400.0, [false, false]);
+    observe(&mut client, &stream, 3000.0, [true, false]);
+    assert_eq!(place_left(&stream), Some(3000.0));
+    // A private session has seen it since.
+    film_in_private(&stream, 3000.0, true);
+    assert_eq!(place_left(&stream), None);
+    film_begins(&stream);
+    assert_eq!(place_left(&stream), Some(3000.0));
+    // It was seen to its end.
+    drop(DirectStream::open(&stream).unwrap());
+    observe(&mut client, &stream, 7100.0, [false, false]);
+    observe(&mut client, &stream, 7200.0, [true, true]);
+    assert_eq!(place_left(&stream), None);
+
+    let stream = leave(&mut client);
+    assert_eq!(place_left(&stream), Some(2400.0));
+    assert!(places_cleared(Some(dir.path().to_owned()), &[], true));
+    assert_eq!(place_left(&stream), None, "the history was cleared");
+
+    let stream = leave(&mut client);
+    assert_eq!(place_left(&stream), Some(2400.0));
+    client.logout();
+    assert_eq!(place_left(&stream), None);
+}
+
+/// #1793: a row says which film it is, unless the viewer may not see that any more.
+#[test]
+fn a_row_that_failed_to_open_keeps_its_title_until_the_title_is_hidden() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let ask = json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false});
+    let profile = request(&mut client, ask)["playlistProfile"].clone();
+    let row = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":CUT});
+    let reply = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":[row]}),
+    );
+    let stream = reply["playlistStreams"][0].as_str().expect("a row");
+    let title = Some("A Night at Sea".to_owned());
+    assert_eq!(direct_play_title(stream), title);
+    assert_eq!(unavailable_title(stream), None, "it can play");
+    let fails = |switch: &AtomicBool| {
+        switch.store(true, Ordering::SeqCst);
+        assert!(DirectStream::open(stream).is_none());
+        switch.store(false, Ordering::SeqCst);
+        assert!(is_unavailable_playlist_stream(stream));
+        assert_eq!(direct_play_title(stream), None);
+    };
+    fails(&host.away);
+    assert_eq!(unavailable_title(stream), title);
+    fails(&host.away);
+    assert_eq!(unavailable_title(stream), title, "a Retry that failed too");
+    assert_eq!(unavailable_reason(stream), "Jellyfin server unavailable");
+    fails(&host.hidden);
+    assert_eq!(unavailable_title(stream), None);
+    assert_eq!(unavailable_reason(stream), "Jellyfin item unavailable");
+    fails(&host.away);
+    assert_eq!(unavailable_title(stream), None, "it stays hidden");
+    assert_eq!(unavailable_reason(stream), "Jellyfin server unavailable");
+    assert!(DirectStream::open(stream).is_some());
+    assert_eq!(direct_play_title(stream), title);
+    assert_eq!(unavailable_title(stream), None);
+    assert!(server_unavailable(stream).is_none());
+    client.logout();
+    assert_eq!(unavailable_title(stream), None);
+}
+
+/// #1801: the player was started again, and nothing in Up Next was open yet.
+#[test]
+fn a_row_that_was_not_opened_yet_has_the_place_of_another_day() {
+    let _player = only_player();
+    let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+    let mut client = host.client(&dir, false);
+    let stream = play(&mut client, None);
+    for (position, stopped) in [(2399.0, false), (2400.0, true)] {
+        let ask = json!({"action":"observe","stream":stream,"position":position,"duration":7200.0,
+            "playing":!stopped,"stopped":stopped,"finished":false});
+        assert!(request(&mut client, ask)["error"].is_null());
+    }
+    drop(client);
+    assert_eq!(place_kept(&stream), None, "who had it is gone");
+
+    let mut client = host.client(&dir, false);
+    let ask = json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false});
+    let profile = request(&mut client, ask)["playlistProfile"].clone();
+    let mut row = |edition: &str| {
+        let row = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":edition});
+        let ask = json!({"action":"prepareplaylist","sources":[row]});
+        let reply = request(&mut client, ask);
+        let stream = reply["playlistStreams"][0].as_str();
+        stream.unwrap_or_else(|| panic!("{reply}")).to_owned()
+    };
+    assert_eq!(place_kept(&row("another")), None, "it cannot play");
+    let stream = row(CUT);
+    assert_eq!(place_left(&stream), None, "it was not open here");
+    assert_eq!(place_kept(&stream), Some(2400.0));
+    film_in_private(&stream, 9.0, true);
+    assert_eq!(place_kept(&stream), None, "a private session has seen it");
+    film_begins(&stream);
+    // The server is away when the viewer goes there, and Retry names no place.
+    let start = |start: Option<f64>| option(&load_options(&stream, start), "start");
+    assert_eq!(start(Some(2400.0)), None, "the shell says it itself");
+    host.away.store(true, Ordering::SeqCst);
+    assert!(DirectStream::open(&stream).is_none());
+    assert_eq!(place_kept(&stream), Some(2400.0), "by way of another row");
+    assert_eq!(start(None).as_deref(), Some("2400.000"));
+    assert!(DirectStream::open(&stream).is_none());
+    assert_eq!(
+        start(None).as_deref(),
+        Some("2400.000"),
+        "nor the second time"
+    );
+    assert!(places_cleared(Some(dir.path().to_owned()), &[], true));
+    assert_eq!(start(None), None, "the history was cleared");
+    host.away.store(false, Ordering::SeqCst);
+    let stream = row(CUT);
+    assert_eq!(place_kept(&stream), None);
+}
+
+/// #1822: the server was away, and the row said so under its title. Then the viewer hides the library,
+/// or a private session begins. Nothing of either stays, neither on the old row nor on a new one. A
+/// private session has no rows of its own: no saved queue is prepared in it.
+#[test]
+fn a_row_of_a_server_that_was_away_tells_nothing_once_the_film_is_hidden() {
+    let _player = only_player();
+    let shown = |stream: &str| {
+        (
+            unavailable_title(stream),
+            unavailable_reason(stream),
+            server_unavailable(stream).is_some(),
+        )
+    };
+    let general = (None, "Jellyfin item unavailable", false);
+    let ask = |dir: &tempfile::TempDir, libraries: &[&str], private: bool| {
+        json!({"action":"visibility","show_adult":true,"private_libraries":libraries,
+            "viewing":{"directory":dir.path()},"private_session":private})
+    };
+    let library = Uuid::from_u128(801).to_string();
+    for (private, libraries) in [(false, vec![library.as_str()]), (true, vec![])] {
+        let case = format!("private {private}, hidden {libraries:?}");
+        let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
+        let mut client = host.client(&dir, false);
+        let row = |client: &mut Jellyfin, profile: &Value| {
+            let row = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":CUT});
+            let ask = json!({"action":"prepareplaylist","sources":[row]});
+            let reply = request(client, ask);
+            let stream = reply["playlistStreams"][0].as_str();
+            stream
+                .unwrap_or_else(|| panic!("{case}: {reply}"))
+                .to_owned()
+        };
+        let profile = request(&mut client, ask(&dir, &[], false))["playlistProfile"].clone();
+        let old = row(&mut client, &profile);
+        host.away.store(true, Ordering::SeqCst);
+        assert!(DirectStream::open(&old).is_none());
+        let title = Some("A Night at Sea".to_owned());
+        assert_eq!(
+            shown(&old),
+            (title, "Jellyfin server unavailable", true),
+            "{case}"
+        );
+        host.away.store(false, Ordering::SeqCst);
+
+        // From here on the server lists the film no more, as for a closed library.
+        host.hidden.store(true, Ordering::SeqCst);
+        let reply = request(&mut client, ask(&dir, &libraries, private));
+        assert!(reply["error"].is_null(), "{case}: {reply}");
+        assert_eq!(shown(&old), general, "{case}: the old row");
+        assert_eq!(direct_play_title(&old), None, "{case}");
+        assert!(DirectStream::open(&old).is_none(), "{case}");
+        assert_eq!(shown(&old), general, "{case}: asked again");
+
+        if private {
+            assert!(reply["playlistProfile"].is_null(), "{case}");
+            let row = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":CUT});
+            let ask = json!({"action":"prepareplaylist","sources":[row]});
+            assert!(!request(&mut client, ask)["error"].is_null(), "{case}");
+            client.logout();
+            continue;
+        }
+        let new = row(&mut client, &reply["playlistProfile"]);
+        assert!(is_unavailable_playlist_stream(&new), "{case}");
+        assert_eq!(shown(&new), general, "{case}: the new row");
+        assert!(DirectStream::open(&new).is_none(), "{case}");
+        assert_eq!(shown(&new), general, "{case}: a Retry");
+        // Away again: that may be said, and no title comes back with it.
+        host.away.store(true, Ordering::SeqCst);
+        assert!(DirectStream::open(&new).is_none(), "{case}");
+        assert_eq!(
+            shown(&new),
+            (None, "Jellyfin server unavailable", true),
+            "{case}"
+        );
+        client.logout();
+        assert_eq!(shown(&new), general, "{case}: signed out");
+    }
+}

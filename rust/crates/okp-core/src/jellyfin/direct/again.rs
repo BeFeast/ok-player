@@ -384,14 +384,24 @@ pub fn starts_over(location: &str) {
     }
 }
 
-/// `location` opens at `start`, or where its stream had broken off. After an honest end, and when
+/// The history was cleared. A film that still has to open begins at its beginning.
+pub(in crate::jellyfin) fn forget_start() {
+    if let Some(last) = playhead().as_mut().filter(|it| !it.open) {
+        last.at = 0.0;
+    }
+}
+
+/// `location` opens at `start`, or where its stream had broken off, or where it was to open the last
+/// time and did not. After an honest end, and when
 /// another film was open since, it begins at its beginning.
 pub(super) fn start(location: &str, start: Option<f64>) -> Option<f64> {
     let mut last = playhead();
     let before = last.take().filter(|it| it.location == location);
+    // A place that it was to open at, and did not: the server was away. Retry goes there.
     let goes_on = before
+        .filter(|it| !it.open || broke_off(location))
         .map(|it| it.at)
-        .filter(|at| start.is_none() && *at > 0.0 && broke_off(location));
+        .filter(|at| start.is_none() && *at > 0.0);
     *last = Some(Playhead {
         location: location.to_owned(),
         at: start.or(goes_on).unwrap_or(0.0),

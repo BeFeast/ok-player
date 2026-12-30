@@ -17,6 +17,7 @@ use thiserror::Error;
 
 use crate::ffi;
 use crate::pump::EventPump;
+use crate::subtitle_layout::{LayoutRecord, SubtitlePlace};
 
 mod album;
 pub use album::{AlbumPlayer, AlbumState};
@@ -267,9 +268,64 @@ pub struct PlaybackDiagnostics {
     pub paused_for_cache: bool,
     /// A seek can wait for a remote keyframe without pausing for cache.
     pub seeking: bool,
+    /// The file is being closed in the middle of a seek. `seeking` is over by then, and the clock can
+    /// still be at the target, which was never reached.
+    pub never_arrived: bool,
+    /// The file is on this computer, with no server that could go away. A seek in it arrives as soon as
+    /// the pictures up to its target are decoded.
+    pub on_disk: bool,
+    /// Since when the last seek is under way.
+    pub seek_since: Option<Instant>,
     /// mpv's `cache-buffering-state`: how far, in percent (0-100), the cache
     /// has refilled towards resuming playback; `None` without a cache.
     pub cache_buffering_state: Option<i64>,
+}
+
+impl PlaybackDiagnostics {
+    /// The clock is at the target of a seek that is under way, or that never arrived: nobody has been
+    /// there yet. In a file on this computer the target is the place at once, however long the picture
+    /// takes.
+    #[must_use]
+    pub fn arriving(&self) -> Option<SeekUnderWay> {
+        let waits = !self.on_disk && (self.seeking || self.never_arrived);
+        waits.then_some(SeekUnderWay {
+            since: self.seek_since,
+        })
+    }
+}
+
+/// A seek whose target a server has still to send.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SeekUnderWay {
+    since: Option<Instant>,
+}
+
+impl SeekUnderWay {
+    /// A server that is there answers a seek within half a second or so, and a slow line takes longer.
+    /// After this long it has most likely gone away, and nobody will ever be at the target.
+    pub const ANSWERS_WITHIN: Duration = Duration::from_secs(3);
+
+    /// `since`: when the viewer asked for the last seek.
+    #[must_use]
+    pub fn since(since: Instant) -> Self {
+        Self { since: Some(since) }
+    }
+
+    /// Whether the target is the place of a viewer who leaves the film now: they see it on the clock
+    /// and do not wait for the picture. Not for what is written while the film stays open, nor for a
+    /// film whose connection broke.
+    #[must_use]
+    pub fn is_place_on_leaving(self, now: Instant) -> bool {
+        let waited = |since| now.saturating_duration_since(since);
+        self.since
+            .is_some_and(|since| waited(since) < Self::ANSWERS_WITHIN)
+    }
+}
+
+/// `gone`: a seek waits for a server that does not answer. `starts_again`: a film that repeats is on its
+/// way to its start, and was watched to its end before.
+fn place_before_seek(gone: bool, starts_again: bool, played: Option<f64>) -> Option<f64> {
+    played.filter(|_| gone && !starts_again)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -468,6 +524,21 @@ unsafe impl Send for RawReader {}
 unsafe impl Sync for RawReader {}
 
 impl RawReader {
+    pub(crate) fn set_subtitle_layout(&self, layout: SubtitleLayout) -> Result<(), MpvError> {
+        let is_from_the_left = layout == SubtitleLayout::FromTheLeft;
+        let from_the_left = if is_from_the_left { "yes" } else { "no" };
+        let follows_by_itself = self
+            .set_string_property(&format!("options/{FROM_THE_LEFT_OPTION}"), from_the_left)
+            .is_ok();
+        let style = match (follows_by_itself, layout) {
+            (true, SubtitleLayout::FromTheLeft) => BUILD_ANEW,
+            // An older libmpv has only the style, and it reaches ASS files too.
+            (false, SubtitleLayout::FollowText) => FOLLOW_TEXT_DIRECTION,
+            _ => "",
+        };
+        self.command(&["set", TEXT_DIRECTION_OPTIONS[0], style])
+    }
+
     pub(crate) fn new(handle: NonNull<ffi::mpv_handle>) -> Self {
         Self { handle }
     }
@@ -543,6 +614,9 @@ impl RawReader {
             core_idle: self.get_flag("core-idle")?.unwrap_or(false),
             paused_for_cache: self.get_flag("paused-for-cache")?.unwrap_or(false),
             seeking: self.get_flag("seeking")?.unwrap_or(false),
+            never_arrived: false, // takes the look before this one, so the pump knows
+            on_disk: false,       // the pump knows the file as well
+            seek_since: None,     // and when the seek was asked for
             cache_buffering_state: self.get_i64("cache-buffering-state")?,
         })
     }
@@ -1493,6 +1567,9 @@ pub struct Mpv {
     usual_scaling: Vec<(&'static str, String)>,
     viewer_chose_scaling: bool,
     viewer_chose_direction: bool,
+    subtitle_layout: LayoutRecord,
+    /// An album has no subtitles, and its engine changes songs without a break.
+    prepare_subtitle_layout: bool,
     light_scaling: AtomicBool,
     discover_subtitles: bool,
     discover_audio: bool,
@@ -1676,6 +1753,8 @@ impl Mpv {
             usual_scaling: Vec::new(),
             viewer_chose_scaling: false,
             viewer_chose_direction: false,
+            subtitle_layout: LayoutRecord::default(),
+            prepare_subtitle_layout: true,
             light_scaling: AtomicBool::new(false),
             discover_subtitles: true,
             discover_audio: true,
@@ -1843,12 +1922,14 @@ impl Mpv {
                     self.handle,
                     Arc::clone(&self.auto_load_external_subtitles),
                     Arc::clone(&self.software_rotation),
+                    self.subtitle_layout.clone(),
                 )
             } else {
                 EventPump::start_without_audio_devices(
                     self.handle,
                     Arc::clone(&self.auto_load_external_subtitles),
                     Arc::clone(&self.software_rotation),
+                    self.subtitle_layout.clone(),
                 )
             });
         }
@@ -1867,6 +1948,7 @@ impl Mpv {
                 self.handle,
                 Arc::clone(&self.auto_load_external_subtitles),
                 Arc::clone(&self.software_rotation),
+                self.subtitle_layout.clone(),
             ));
         }
     }
@@ -1876,6 +1958,7 @@ impl Mpv {
             self.handle,
             self.discover_subtitles,
             self.discover_audio,
+            self.prepare_subtitle_layout && self.offers_subtitle_text_direction(),
         );
         self.discover_subtitles &= registered;
         if self.discover_subtitles
@@ -1918,6 +2001,23 @@ impl Mpv {
     /// arrived.
     pub fn last_place(&self) -> Option<f64> {
         self.pump.as_ref()?.place()
+    }
+
+    /// Where the open file was played before a seek that its server does not answer: that is its place
+    /// still, whatever the clock shows. `None` when the clock is right or will be in a moment, see
+    /// [`SeekUnderWay::is_place_on_leaving`], and before anything has played: the clock is then where the
+    /// file opens.
+    pub fn place_before_seek(&self) -> Option<f64> {
+        let seek = self.observed_playback_diagnostics().arriving();
+        let gone = seek.is_some_and(|seek| !seek.is_place_on_leaving(Instant::now()));
+        let starts_again = self.back_to_start.load(Ordering::Acquire);
+        place_before_seek(gone, starts_again, self.last_place())
+    }
+
+    /// Whether the file that ended last is a web address that libmpv read by itself, and its server
+    /// went away before the end: see [`okp_core::web_stream`].
+    pub fn cut_short(&self) -> bool {
+        self.pump.as_ref().is_some_and(EventPump::cut_short)
     }
 
     fn shown(&self, mut playback: PlaybackState) -> PlaybackState {
@@ -2218,6 +2318,16 @@ impl Mpv {
         self.pump.as_ref().and_then(EventPump::inspect_media_info)
     }
 
+    /// The last sample, without asking for another.
+    pub fn inspected_media_info(&self) -> Option<(i64, MediaInfo)> {
+        self.pump.as_ref().and_then(EventPump::inspected_media_info)
+    }
+
+    /// Whether the sample that [`Self::inspect_media_info`] asked for is still being taken.
+    pub fn is_inspecting(&self) -> bool {
+        self.pump.as_ref().is_some_and(EventPump::is_inspecting)
+    }
+
     /// Drain the lifecycle events (`FileLoaded`/`EndFile`/`Shutdown`) the pump
     /// has queued since the last call, oldest first.
     pub fn take_lifecycle_events(&self) -> Vec<MpvEvent> {
@@ -2370,6 +2480,13 @@ impl Mpv {
         Ok(())
     }
 
+    /// Say what the next film gets of its subtitles once it has loaded, to be called before that
+    /// load. Their layout is there then before libmpv turns the first of them on (#1809). It is
+    /// about that load only, and a load of which nothing is said has nothing of an earlier one.
+    pub fn expect_subtitles(&self, given: Option<crate::AskGiven>) {
+        self.subtitle_layout.expect(given);
+    }
+
     pub fn load_file(&self, path: &Path) -> Result<(), MpvError> {
         self.load_file_entry(path).map(|_| ())
     }
@@ -2406,6 +2523,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(Some(path));
         }
+        self.subtitle_layout.loads(&path.to_string_lossy());
         let command = CString::new("loadfile")?;
         let path = path_to_cstring(path)?;
         let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
@@ -2442,6 +2560,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.subtitle_layout.loads(url);
 
         let args = load_url_command_args(url, ytdl_format, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
@@ -2461,6 +2580,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.subtitle_layout.loads(target);
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         self.reserve_entry_and_submit(|| self.command_async(&args))
@@ -2476,6 +2596,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.subtitle_layout.loads(target);
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let (_c_args, ptrs) = command_args(&args)?;
@@ -2504,6 +2625,12 @@ impl Mpv {
 
     pub fn add_subtitle_file(&self, path: &Path) -> Result<(), MpvError> {
         check(crate::subtitle_charset::add(&self.reader(), path)?)
+    }
+
+    /// Add a file again that the viewer had added before the same media was loaded once more, and
+    /// tell its track. What is selected stays. None when the file does not open.
+    pub fn give_back_subtitle_file(&self, path: &Path) -> Result<Option<i64>, MpvError> {
+        crate::subtitle_charset::give_back(&self.reader(), path)
     }
 
     /// Like [`Self::add_subtitle_file`], without waiting for the file: the reply to `request_id`
@@ -2889,18 +3016,58 @@ impl Mpv {
         if !self.offers_subtitle_text_direction() {
             return Ok(());
         }
-        let is_from_the_left = layout == SubtitleLayout::FromTheLeft;
-        let from_the_left = if is_from_the_left { "yes" } else { "no" };
-        let follows_by_itself = self
-            .set_string_property(&format!("options/{FROM_THE_LEFT_OPTION}"), from_the_left)
-            .is_ok();
-        let style = match (follows_by_itself, layout) {
-            (true, SubtitleLayout::FromTheLeft) => BUILD_ANEW,
-            // An older libmpv has only the style, and it reaches ASS files too.
-            (false, SubtitleLayout::FollowText) => FOLLOW_TEXT_DIRECTION,
-            _ => "",
+        self.subtitle_layout
+            .set(layout, |layout| self.reader().set_subtitle_layout(layout))
+    }
+
+    /// [`Self::set_subtitle_layout`] before `choosing` comes on, while there may be a subtitle in the
+    /// `staying` place, which stays. An older libmpv builds that one anew without the lines that have
+    /// begun. Turned off before the change and on after it, it reads them again (#1809); in a pause
+    /// they are drawn when the film plays on.
+    pub fn set_subtitle_layout_beside(
+        &self,
+        layout: SubtitleLayout,
+        staying: SubtitlePlace,
+        choosing: Option<i64>,
+    ) -> Result<(), MpvError> {
+        let later = format!("options/{FROM_THE_LEFT_OPTION}");
+        let keeps_lines = matches!(self.reader().get_string(&later), Ok(Some(_)));
+        if keeps_lines || !self.offers_subtitle_text_direction() {
+            return self.set_subtitle_layout(layout);
+        }
+        self.set_subtitle_layout_and_read_again(layout, staying, choosing)
+    }
+
+    /// Whatever happens to the layout, the one that stays is asked to come back, and an error of that
+    /// is returned.
+    fn set_subtitle_layout_and_read_again(
+        &self,
+        layout: SubtitleLayout,
+        staying: SubtitlePlace,
+        choosing: Option<i64>,
+    ) -> Result<(), MpvError> {
+        let slot = match staying {
+            SubtitlePlace::First => "sid",
+            SubtitlePlace::Second => "secondary-sid",
         };
-        self.command(&["set", TEXT_DIRECTION_OPTIONS[0], style])
+        // Asked now: what the pump has seen is older than a choice that was made just before.
+        let on = self.reader().get_string(slot).ok().flatten();
+        let on = on.and_then(|id| id.parse::<i64>().ok());
+        let Some(id) = on.filter(|id| *id > 0 && Some(*id) != choosing) else {
+            return self.set_subtitle_layout(layout);
+        };
+        if self.command(&["set", slot, "no"]).is_err() {
+            return self.set_subtitle_layout(layout);
+        }
+        let changed = self.set_subtitle_layout(layout);
+        let on = || self.command(&["set", slot, &id.to_string()]);
+        on().or_else(|_| on())?;
+        changed
+    }
+
+    /// What the engine has now. It sets the layout itself when a film loads.
+    pub fn subtitle_layout(&self) -> SubtitleLayout {
+        self.subtitle_layout.now()
     }
 
     pub fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), MpvError> {
@@ -4296,6 +4463,32 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| *value))
         }
+    }
+
+    #[test]
+    fn the_target_is_the_place_on_leaving_until_the_server_should_have_answered() {
+        let asked = Instant::now();
+        let after = |millis| asked + Duration::from_millis(millis);
+        let limit = SeekUnderWay::ANSWERS_WITHIN;
+        let seek = SeekUnderWay::since(asked);
+        assert!(seek.is_place_on_leaving(asked));
+        assert!(seek.is_place_on_leaving(asked + limit - Duration::from_millis(1)));
+        assert!(!seek.is_place_on_leaving(asked + limit));
+        // Another seek begins anew.
+        let next = SeekUnderWay::since(after(2900));
+        assert!(next.is_place_on_leaving(after(5800)));
+        assert!(!SeekUnderWay::default().is_place_on_leaving(asked));
+    }
+
+    #[test]
+    fn only_a_seek_that_waits_leaves_the_film_where_it_was_played() {
+        assert_eq!(place_before_seek(true, false, Some(600.0)), Some(600.0));
+        // It has arrived: the clock is right.
+        assert_eq!(place_before_seek(false, false, Some(600.0)), None);
+        // It has not played: the clock is where it opens.
+        assert_eq!(place_before_seek(true, false, None), None);
+        // It repeats, and `played` is its end.
+        assert_eq!(place_before_seek(true, true, Some(5400.0)), None);
     }
 
     #[test]
@@ -6014,6 +6207,70 @@ mod tests {
             let both = draw(pair, &[(compat, "yes")], &[]);
             assert!(both == draw(pair, &[], &[KeepAuthored, FromTheLeft]));
             assert!(both != draw(pair, &[], &[KeepAuthored]));
+        }
+    }
+
+    /// #1809: the viewer chose another text, or Off, just before the layout changes. Every libmpv can
+    /// do this, though only an older one needs it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_subtitle_that_stays_is_the_one_that_the_engine_has() {
+        if !enter_real_mpv_case(
+            "staying-subtitle",
+            "player::tests::the_subtitle_that_stays_is_the_one_that_the_engine_has",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-staying");
+        let media = root.path().join("Film.ppm");
+        write_picture(&media, 640, 360);
+        let files = ["a.srt", "b.srt", "c.srt"].map(|name| {
+            let path = root.path().join(name);
+            fs::write(&path, "1\n00:00:00,000 --> 00:01:00,000\nA line\n").unwrap();
+            path.to_str().unwrap().to_owned()
+        });
+        let files = files.join(":");
+        let options = [
+            ("vo", "null"),
+            ("ao", "null"),
+            ("pause", "yes"),
+            ("image-display-duration", "inf"),
+            ("sub-auto", "no"),
+            ("sub-files", files.as_str()),
+            ("sid", "1"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&media).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mpv
+            .take_lifecycle_events()
+            .iter()
+            .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+        {
+            assert!(Instant::now() < deadline, "film failed to open");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let has = |slot: &str| mpv.reader().get_string(slot).unwrap().unwrap();
+        let mut layouts = [SubtitleLayout::KeepAuthored, SubtitleLayout::FollowText]
+            .into_iter()
+            .cycle();
+        for (first, second) in [("2", "no"), ("no", "no"), ("1", "3"), ("no", "3")] {
+            mpv.command(&["set", "secondary-sid", "no"]).unwrap();
+            mpv.command(&["set", "sid", first]).unwrap();
+            mpv.command(&["set", "secondary-sid", second]).unwrap();
+            for place in [SubtitlePlace::First, SubtitlePlace::Second] {
+                let layout = layouts.next().unwrap();
+                mpv.set_subtitle_layout_and_read_again(layout, place, None)
+                    .unwrap();
+                assert_eq!(mpv.subtitle_layout(), layout);
+                assert_eq!(
+                    (&*has("sid"), &*has("secondary-sid")),
+                    (first, second),
+                    "{place:?}"
+                );
+            }
         }
     }
 

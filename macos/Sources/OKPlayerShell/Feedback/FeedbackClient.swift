@@ -1,5 +1,9 @@
+#if canImport(COKPCore)
 import COKPCore
+#endif
 import Foundation
+
+// The iPhone app compiles this file too. There the C header comes in through its bridging header.
 
 struct FeedbackReport: Codable {
     enum Kind: String, Codable { case bug, feature }
@@ -20,6 +24,23 @@ struct FeedbackReport: Codable {
         var fullscreen: Bool
         var width: Int
         var height: Int
+        var opening: Opening?
+    }
+
+    /// Milliseconds from the choice of a film to its first picture. Only the iPhone has them.
+    struct Opening: Codable, Equatable {
+        struct Server: Codable, Equatable {
+            var master: Int?
+            var playlist: Int?
+            var `init`: Int?
+            var segment: Int?
+        }
+        var copied: Bool
+        var retried: Bool
+        var url: Int?
+        var ready: Int?
+        var picture: Int?
+        var server: Server?
     }
 
     var text: String

@@ -46,6 +46,31 @@ final class JellyfinSubtitlePreloaderTests: XCTestCase {
     }
 
     @MainActor
+    func testAStyledFileKeepsItsKindAndEverythingElseComesAsBefore() async throws {
+        let files = JellyfinSubtitleFiles(), source = "okpjellyfin://styled/movie.mkv"
+        let script = "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\an8}Hello\n"
+        let text = "1\n00:00:01,000 --> 00:00:02,000\nHello\n"
+        let replies: [Int32: JellyfinSubtitleReply] = [
+            -1: .init(tracks: [1, 2, 3].map { .init(index: $0, language: "eng") }),
+            1: .init(ass: script), 2: .init(srt: text), 3: .init(srt: "", ass: "")
+        ]
+        let loader = JellyfinSubtitlePreloader { _, index in replies[index] }
+        var paths: [String] = []
+        loader.start(source, generation: 1, files: files) { command in
+            if case .subtitles(.preloadJellyfin(let path, _, _, _, _)) = command { paths.append(path) }
+            return true
+        }
+        await loader.pending?.value
+        XCTAssertEqual(paths.map { ($0 as NSString).pathExtension }, ["ass", "srt"])
+        XCTAssertEqual(try paths.map { try String(contentsOfFile: $0, encoding: .utf8) }, [script, text])
+        XCTAssertEqual(loader.failed, [3])
+        // What is remembered is the number and the language, so a choice made when this track
+        // still came as SRT finds it.
+        let choice = JellyfinSubtitleMemory.Pick.sidecar(index: 1, language: "eng")
+        XCTAssertTrue(files.sidecars(at: source).contains { .sidecar(index: $0.index, language: $0.language) == choice })
+    }
+
+    @MainActor
     func testAFilmThatOpensAgainGetsBackOnlyTheFilesItHadWhenNothingIsLoadedByItself() async throws {
         let files = JellyfinSubtitleFiles(), loader = JellyfinSubtitlePreloader()
         let source = "okpjellyfin://third/movie.mkv"

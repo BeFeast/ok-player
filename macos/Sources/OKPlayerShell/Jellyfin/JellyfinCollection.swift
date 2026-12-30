@@ -39,7 +39,7 @@ extension JellyfinTitle {
         return [first, lengthLabel, genres?.prefix(2).joined(separator: " / ") ?? ""]
             .filter { !$0.isEmpty }.joined(separator: "   ·   ")
     }
-    var playLabel: String { multiple == true && edition == nil ? "Choose version" : (localStart > 0 ? "Resume" : "Play") }
+    var playLabel: String { asksForVersion ? "Choose version" : (localStart > 0 ? "Resume" : "Play") }
 }
 
 extension JellyfinView {

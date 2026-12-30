@@ -485,3 +485,135 @@ fn no_song_is_asked_for_before_the_server_says_that_it_is_there() {
         assert!(call.line.contains(&info), "{}", call.line);
     }
 }
+
+/// #1762: the songs of a client, and a way to look at what a failed read leaves behind.
+fn queued(client: &mut Jellyfin) -> [String; 2] {
+    let ask =
+        json!({"action":"queuemusic","root":item(1),"parent":item(2),"ids":[item(3),item(4)]});
+    let reply = request(client, ask);
+    [0, 1].map(|n| reply["streams"][n].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn a_song_tells_a_lost_connection_from_a_refusal() {
+    use crate::jellyfin::broke_off;
+    for (status, broke) in [
+        (503, true),
+        (429, true),
+        (401, false),
+        (403, false),
+        (404, false),
+    ] {
+        let mut replies = catalogue();
+        replies.extend([
+            info(vec![source()]),
+            (206, vec![b'f'], PROBE),
+            (status, Vec::new(), ""),
+            (206, b"fLaC1234".to_vec(), READ),
+        ]);
+        let (address, calls) = serve_with_headers(replies);
+        let mut client = album(&address);
+        let [song, other] = queued(&mut client);
+        assert!(is_song(&song));
+        let mut reader = DirectStream::open(&song).unwrap();
+        assert!(reader.held().is_none(), "nothing was read");
+        assert!(reader.read_chunk(4).is_err());
+        assert_eq!(broke_off(&song), broke, "{status}");
+        assert_eq!(reader.held().is_some(), broke, "{status}");
+        assert!(!broke_off(&other));
+        if status != 401 {
+            assert_eq!(reader.read_chunk(4).unwrap(), b"fLaC");
+            assert!(reader.held().is_none(), "this one went well");
+        }
+        // The account leaves: whatever was before, that is no lost connection.
+        drop(client);
+        assert!(reader.seek_to(0) && reader.read_chunk(4).is_err());
+        assert!(!broke_off(&song) && reader.held().is_none());
+        drop(calls);
+    }
+}
+
+#[test]
+fn a_failed_read_waits_only_for_a_player_that_can_answer() {
+    use crate::jellyfin::{broke_off, hold_break};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    /// Who ends the wait.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Ends {
+        NothingFollows,
+        Player,
+        Engine,
+        PrivateSession,
+        SignOut,
+        Nobody,
+    }
+    let at_once = Duration::ZERO..Duration::from_millis(60);
+    let asked = Duration::from_millis(150)..Duration::from_millis(600);
+    for (ends, takes, broke) in [
+        (Ends::NothingFollows, at_once, true),
+        (Ends::Player, asked.clone(), true),
+        (Ends::Engine, asked.clone(), true),
+        (Ends::PrivateSession, asked.clone(), false),
+        (Ends::SignOut, asked, false),
+        (
+            Ends::Nobody,
+            Duration::from_millis(900)..Duration::from_millis(1500),
+            true,
+        ),
+    ] {
+        let mut replies = catalogue();
+        replies.extend([
+            info(vec![source()]),
+            (206, vec![b'f'], PROBE),
+            (503, Vec::new(), ""),
+        ]);
+        match ends {
+            Ends::PrivateSession => replies.push(page(vec![])),
+            Ends::SignOut => replies.push((204, Vec::new(), "")),
+            _ => {}
+        }
+        let (address, calls) = serve_with_headers(replies);
+        let mut client = album(&address);
+        let [song, _] = queued(&mut client);
+        let mut reader = DirectStream::open(&song).unwrap();
+        if ends != Ends::NothingFollows {
+            hold_break(&song, true);
+        }
+        assert!(reader.read_chunk(4).is_err());
+        let held = reader.held().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let took = std::thread::scope(|scope| {
+            let waits = scope.spawn(|| {
+                let since = Instant::now();
+                held.wait(|| cancelled.load(Ordering::Acquire));
+                since.elapsed()
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            match ends {
+                Ends::NothingFollows | Ends::Nobody => {}
+                Ends::Player => hold_break(&song, false),
+                Ends::Engine => cancelled.store(true, Ordering::Release),
+                Ends::PrivateSession => {
+                    request(
+                        &mut client,
+                        json!({"action":"visibility","libraries":true,"show_adult":false,
+                            "private_libraries":[],"private_session":true}),
+                    );
+                }
+                Ends::SignOut => {
+                    request(&mut client, json!({"action":"logout"}));
+                }
+            }
+            waits.join().unwrap()
+        });
+        assert!(takes.contains(&took), "{ends:?}: {took:?}");
+        assert_eq!(broke_off(&song), broke, "{ends:?}");
+        // The engine asks again for what failed, and that does not wait once more.
+        let held = reader.held().unwrap();
+        let since = Instant::now();
+        held.wait(|| false);
+        assert!(since.elapsed() < Duration::from_millis(60), "{ends:?}");
+        drop(calls);
+    }
+}

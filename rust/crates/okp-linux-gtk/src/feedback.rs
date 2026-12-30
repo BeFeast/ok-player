@@ -47,6 +47,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         fullscreen: parent.is_fullscreen(),
         width: parent.width().max(0) as u32,
         height: parent.height().max(0) as u32,
+        opening: None,
     };
     drop(source);
 

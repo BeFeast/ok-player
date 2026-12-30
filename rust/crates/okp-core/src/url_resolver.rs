@@ -181,6 +181,18 @@ pub struct ResolvedUrlStream {
     pub audio_ext: Option<String>,
     /// Pixel height of the selected video track when reported (`None` for audio-only or unknown).
     pub video_height: Option<u64>,
+    /// The same picture in AV1, when `media_url` is H.264 and the page has both.
+    pub av1: Option<Av1Video>,
+}
+
+/// An AV1 track that can take the place of the H.264 one: as tall, as many frames, the same
+/// dynamic range and the same client. The sound stays. YouTube's H.264 file of a video can have its
+/// frames at the wrong time, while the others are right (#797).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Av1Video {
+    pub media_url: String,
+    pub content_length: Option<u64>,
+    pub ext: Option<String>,
 }
 
 /// One chapter the extractor reported for a page.
@@ -197,6 +209,17 @@ impl ResolvedUrlStream {
         !self.is_live
             && self.duration.is_some_and(|s| s.is_finite() && s > 0.0)
             && youtube_open::is_youtube_url(&self.original_url)
+    }
+
+    /// Play the AV1 track instead of the H.264 one. False, and nothing changes, without one.
+    pub fn choose_av1(&mut self) -> bool {
+        let Some(av1) = self.av1.take() else {
+            return false;
+        };
+        self.media_url = av1.media_url;
+        self.media_content_length = av1.content_length;
+        self.media_ext = av1.ext;
+        true
     }
 
     /// The chapters as an FFmpeg metadata document, the format libmpv's
@@ -1387,6 +1410,7 @@ pub fn parse_yt_dlp_json_with_format_policy(
         media_ext: streams.media_ext,
         audio_ext: streams.audio_ext,
         video_height: streams.video_height,
+        av1: streams.av1,
     };
     crate::page_facts::remember_stream(&resolved, true);
     Ok(resolved)
@@ -1460,6 +1484,7 @@ struct ExtractedStreams<'a> {
     media_ext: Option<String>,
     audio_ext: Option<String>,
     video_height: Option<u64>,
+    av1: Option<Av1Video>,
 }
 
 fn exact_filesize_u64(filesize: Option<u64>) -> Option<u64> {
@@ -1476,6 +1501,10 @@ fn is_h264_codec_str(value: Option<&str>) -> bool {
     value.is_some_and(|codec| codec.trim().to_ascii_lowercase().starts_with("avc1"))
 }
 
+fn is_av1_codec_str(value: Option<&str>) -> bool {
+    value.is_some_and(|codec| codec.trim().to_ascii_lowercase().starts_with("av01"))
+}
+
 fn is_googlevideo_direct(url: &str) -> bool {
     crate::youtube_stream::is_eligible_stream_url(url)
 }
@@ -1489,7 +1518,28 @@ fn equivalent_h264_video<'a>(
     selected_url: &str,
     selected_agent: Option<&str>,
 ) -> Option<(String, &'a RawFormat)> {
-    if is_h264_codec_str(selected.vcodec.as_deref()) || !is_googlevideo_direct(selected_url) {
+    if is_h264_codec_str(selected.vcodec.as_deref()) {
+        return None;
+    }
+    equivalent_video(
+        entry,
+        selected,
+        selected_url,
+        selected_agent,
+        is_h264_codec_str,
+    )
+}
+
+/// The track of another codec with the resolution, frame rate, dynamic range and client of
+/// `selected`, which is a direct YouTube stream.
+fn equivalent_video<'a>(
+    entry: &'a RawYtDlpEntry,
+    selected: &'a RawFormat,
+    selected_url: &str,
+    selected_agent: Option<&str>,
+    is_codec: fn(Option<&str>) -> bool,
+) -> Option<(String, &'a RawFormat)> {
+    if !is_googlevideo_direct(selected_url) {
         return None;
     }
     let target_height = selected.height?;
@@ -1502,7 +1552,7 @@ fn equivalent_h264_video<'a>(
         .flatten()
         .filter(|format| {
             !codec_present_str(format.acodec.as_deref())
-                && is_h264_codec_str(format.vcodec.as_deref())
+                && is_codec(format.vcodec.as_deref())
                 && !is_non_media_fields(
                     format.ext.as_deref(),
                     format.vcodec.as_deref(),
@@ -1574,6 +1624,16 @@ fn extract_streams(
                 video_url = h264_url;
                 video_fmt = h264_fmt;
             }
+            let av1 = (allow_h264_tie_break && is_h264_codec_str(video_fmt.vcodec.as_deref()))
+                .then(|| {
+                    equivalent_video(entry, video_fmt, &video_url, video_agent, is_av1_codec_str)
+                })
+                .flatten()
+                .map(|(media_url, format)| Av1Video {
+                    media_url,
+                    content_length: exact_filesize_u64(format.filesize),
+                    ext: sanitized_format_ext_str(format.ext.as_deref()),
+                });
             let audio = match audio {
                 Some((_, audio_fmt))
                     if video_agent.is_some()
@@ -1600,6 +1660,7 @@ fn extract_streams(
                 audio_ext: separate_audio
                     .and_then(|(_, fmt)| sanitized_format_ext_str(fmt.ext.as_deref())),
                 video_height: video_fmt.height.filter(|height| *height > 0),
+                av1,
             });
         }
         if let Some((audio_url, audio_fmt)) = audio {
@@ -1612,6 +1673,7 @@ fn extract_streams(
                 media_ext: sanitized_format_ext_str(audio_fmt.ext.as_deref()),
                 audio_ext: None,
                 video_height: None,
+                av1: None,
             });
         }
         return Err(UrlResolveError::NotPlayableMedia {
@@ -1644,6 +1706,7 @@ fn extract_streams(
         video_height: codec_present_str(entry.vcodec.as_deref())
             .then(|| entry.height.filter(|height| *height > 0))
             .flatten(),
+        av1: None,
     })
 }
 
@@ -3045,6 +3108,57 @@ mv where.part where
     }
 
     #[test]
+    fn yt_dlp_offers_the_av1_track_of_the_same_picture_and_client_beside_h264() {
+        let (h264, av1, audio) = (
+            "https://v1.googlevideo.com/videoplayback?itag=137",
+            "https://v1.googlevideo.com/videoplayback?itag=399",
+            "https://v2.googlevideo.com/videoplayback?itag=251",
+        );
+        let stream = |change: &dyn Fn(&mut Value), policy: bool| {
+            let track = |url: &str, codec: &str, size: u64| {
+                serde_json::json!({
+                    "url": url, "vcodec": codec, "acodec": "none", "height": 1080, "fps": 24,
+                    "dynamic_range": "SDR", "ext": "mp4", "filesize": size,
+                    "http_headers": {"User-Agent": "UA-A"}
+                })
+            };
+            let mut other = track(av1, "av01.0.08M.08", 20);
+            change(&mut other);
+            let page = serde_json::json!({
+                "duration": 600,
+                "requested_formats": [track(h264, "avc1.640028", 10), {
+                    "url": audio, "vcodec": "none", "acodec": "opus", "ext": "webm",
+                    "http_headers": {"User-Agent": "UA-A"}
+                }],
+                "formats": [track(h264, "avc1.640028", 10), other]
+            });
+            let page = page.to_string();
+            let url = "https://www.youtube.com/watch?v=abc123";
+            parse_yt_dlp_json_with_format_policy(&page, url, policy).unwrap()
+        };
+        let mut found = stream(&|_| (), true);
+        assert_eq!(found.media_url, h264, "H.264 stays the first choice");
+        assert!(found.choose_av1());
+        assert_eq!(
+            (found.media_url.as_str(), found.media_content_length),
+            (av1, Some(20))
+        );
+        assert_eq!(found.audio_url.as_deref(), Some(audio));
+
+        for (field, value) in [
+            ("height", serde_json::json!(720)),
+            ("fps", serde_json::json!(60)),
+            ("dynamic_range", serde_json::json!("HDR10")),
+            ("http_headers", serde_json::json!({"User-Agent": "UA-B"})),
+            ("vcodec", serde_json::json!("vp9")),
+        ] {
+            let found = stream(&|track| track[field] = value.clone(), true);
+            assert_eq!(found.av1, None, "{field}");
+        }
+        assert_eq!(stream(&|_| (), false).av1, None, "the viewer's own format");
+    }
+
+    #[test]
     fn select_ytdl_format_honors_user_override_then_site_policy_then_default() {
         assert_eq!(
             select_ytdl_format("https://www.youtube.com/watch?v=abc", std::iter::empty()),
@@ -3438,6 +3552,8 @@ mv where.part where
         assert_eq!(upgraded.audio_content_length, Some(10_267_329));
         assert_eq!(upgraded.media_ext.as_deref(), Some("mp4"));
         assert_eq!(upgraded.audio_ext.as_deref(), Some("webm"));
+        // Only a track of the page's whole list is offered, and this one was the picked one.
+        assert_eq!(upgraded.av1, None);
 
         // Must NEVER downgrade HDR or 60fps to SDR / lower resolution.
         let hdr_kept = parse_yt_dlp_json(

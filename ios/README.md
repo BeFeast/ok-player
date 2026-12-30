@@ -1,11 +1,12 @@
 # OK Player Remote
 
-An iPhone app that finds the OK Players in the network, shows what one of them can play and starts it there. **This iPhone** in its list of players is the phone itself: there the app plays films and episodes of a Jellyfin library. The contract with the player is [docs/remote-protocol.md](../docs/remote-protocol.md).
+An iPhone app that finds the OK Players in the network, shows what one of them can play and starts it there. It starts at **Home**, which offers two things: watch on this iPhone, where the app itself plays films and episodes of a Jellyfin library, or control a player. The contract with the player is [docs/remote-protocol.md](../docs/remote-protocol.md).
 
 ```
 RemoteKit/   the logic: protocol models, HTTP and TLS over NWConnection, discovery, pairing, reconnecting (Swift package)
 Tests/       its tests; FakePlayerTests runs the real transport against tools/fake-player.py
 App/         the SwiftUI screens, and the player of this phone (Own*.swift, LockScreen.swift)
+UITests/     the way between the phone's library and a player, in a Simulator
 tools/       the fake player and the icon generator
 ```
 
@@ -24,7 +25,15 @@ OKP_IOS_TEAM_ID=<team> ./build.sh device     # tests, then a signed Release buil
 
 `CheckPlayerTests` runs the phone against `okp-remote-check player`, which can also cheat. Build it with `cargo build -p okp-remote-check` in `rust/` and name the program in `OKP_REMOTE_CHECK`; otherwise these tests are skipped.
 
+`UITests/verify-home.py DEVICE PROGRAM` goes from the library of the phone to a player and back in a Simulator, against a made-up server and the same test player.
+
 CI builds neither this app nor the Apple TV app.
+
+## Screens
+
+- The tabs are always there: Home, Movies, TV Shows and Search, and YouTube when the player has it. A tab without a library shows the sign-in, the problem or the wait, so Home stays one tap away.
+- **Home** has this phone, its choice of libraries and its server, the players in the network, and every library without a tab. The line above the other tabs names what is chosen and leads there.
+- **Send Feedback** is in the corner of every list and on Home. A picture of the screen can show titles and addresses, so it goes along only when the viewer adds it, and the form shows everything else that is sent. The form uses the outbox of `okp-core`, as on macOS and Linux (`FeedbackClient.swift` is the Mac's file). A Debug build sends to a made-up tracker on the Mac with `-OKPFeedbackPort <port>`.
 
 ## This iPhone
 
@@ -35,7 +44,8 @@ CI builds neither this app nor the Apple TV app.
 - **Places.** The core keeps them on the phone, outside its backup, and Jellyfin is not told. The later of the two places counts. A Private Session neither reads nor writes one, and the lock screen then says only "OK Player".
 - **Formats.** `tv_format.rs` has a table for the iPhone. The server encodes what is not in it, AV1 and Dolby Vision 5 among them.
 - **Locked screen and Picture in Picture.** A film that plays goes on: behind the locked screen with its sound, on the Home Screen in Picture in Picture. A film that is paused out of sight gives its stream back after 20 seconds, because nothing keeps a silent app running. Play, or coming back, opens it again at its place. `VideoPresence` tells a closed film from a floating one, and `TVWatch` tells one that plays out of sight from one that got stuck.
-- **Not yet:** subtitles, the choice of the sound, AirPlay of the picture. The app says so about the first two when a film has them. After an episode the phone neither plays the next one nor offers it under Continue watching: that list asks Jellyfin only for what was begun. Telling Jellyfin of the episode would not change this by itself.
+- **Subtitles.** The text subtitles of a film are in the menu of the player, as on an Apple TV (`tvos/README.md`). The app says when they are loading, when they did not load, when a film has none, and when they are pictures, which cannot be shown.
+- **Not yet:** the choice of the sound, AirPlay of the picture. The app says so about the sound when a film has more than one. After an episode the phone neither plays the next one nor offers it under Continue watching: that list asks Jellyfin only for what was begun. Telling Jellyfin of the episode would not change this by itself.
 
 ## Without a player
 

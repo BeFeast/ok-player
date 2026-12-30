@@ -23,6 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use libc::{c_char, c_void};
+use okp_core::web_stream::{LastSeen, is_lost_connection, is_web_address};
 
 use crate::ffi;
 use crate::player::{
@@ -31,6 +32,7 @@ use crate::player::{
     VideoDimensions, WaylandPresentationFeedback, audio_device_selected,
     audio_devices_from_entries, end_file_reason, media_info_with_source, played_end_reason,
 };
+use crate::subtitle_layout::LayoutRecord;
 
 /// Properties the pump observes so mpv wakes it (and refreshes the snapshot)
 /// whenever any of them changes. Most use `MPV_FORMAT_NONE` and are re-read on
@@ -127,8 +129,15 @@ pub(crate) struct Snapshot {
     run: Option<(Instant, Instant, u32)>,
     /// The last seek that was asked for.
     sought: Option<Instant>,
+    /// Since when a seek is under way to this target. Also one that nobody asked for with a seek, such as
+    /// a chapter.
+    under_way: Option<(Instant, Option<f64>)>,
     /// When libmpv last came to an end that was none, because the stream had broken.
     false_end: Option<Instant>,
+    /// The last of a web address that libmpv reads by itself, until the next file starts.
+    web: LastSeen,
+    /// The file that ended last was one, and its connection was lost before the end.
+    cut_short: bool,
 }
 
 /// A clock that shows the same for longer stands still.
@@ -152,6 +161,21 @@ impl Snapshot {
             playback.time_pos = playback.time_pos.and(self.place);
         }
         playback
+    }
+
+    /// `waits`: a seek is under way on this pass.
+    fn follow_seek(&mut self, waits: bool, now: Instant) {
+        let target = self.playback.time_pos;
+        let same = |(_, last): &(Instant, Option<f64>)| target.is_none() || *last == target;
+        self.under_way = waits.then(|| self.under_way.filter(same).unwrap_or((now, target)));
+    }
+
+    /// A seek of the viewer counts from the moment it was asked for, before a pass has seen it.
+    fn diagnostics(&self) -> PlaybackDiagnostics {
+        let mut diagnostics = self.playback_diagnostics.clone();
+        let seen = self.under_way.map(|(since, _)| since);
+        diagnostics.seek_since = seen.map(|since| self.sought.map_or(since, |at| at.max(since)));
+        diagnostics
     }
 
     fn broke_off(&self) -> bool {
@@ -189,8 +213,10 @@ impl Snapshot {
             let plays = self.run.map(|(since, last, _)| (since, last));
             okp_core::jellyfin::goes_on(location, self.sought, plays);
         }
-        // One step can also be the last picture that libmpv looks for at a false end.
-        if !self.broke_off() || self.run.is_some_and(|(_, _, steps)| steps > 1) {
+        // One step can also be the last picture that libmpv looks for at a false end. A web server that
+        // was lost once can be so again, and then a seek arrives where nothing ever plays.
+        let doubtful = self.broke_off() || self.web.lost;
+        if !doubtful || self.run.is_some_and(|(_, _, steps)| steps > 1) {
             self.place = Some(at);
             if let Some(location) = &self.location {
                 let second = self.secondary_subtitle_id;
@@ -228,7 +254,10 @@ impl Default for Snapshot {
             clock: None,
             run: None,
             sought: None,
+            under_way: None,
             false_end: None,
+            web: LastSeen::default(),
+            cut_short: false,
         }
     }
 }
@@ -268,6 +297,7 @@ struct PumpShared {
     wayland_presentation_feedback: Mutex<Vec<WaylandPresentationFeedback>>,
     diagnostic_messages: Mutex<VecDeque<String>>,
     media_source: Mutex<Option<PathBuf>>,
+    /// Set from the request until the sample is there: another request meanwhile adds none.
     inspect_statistics: AtomicBool,
     /// The last finite duration observed for the current entry, so `EndFile` can
     /// report how long the ended source was even though mpv has already unloaded
@@ -280,6 +310,7 @@ struct PumpShared {
     decoder_warning_reported: AtomicBool,
     auto_load_external_subtitles: Arc<AtomicBool>,
     software_rotation: Arc<SoftwareRotation>,
+    subtitle_layout: LayoutRecord,
     /// The highest playlist entry id known or reserved for this engine. libmpv
     /// allocates entry ids in increasing order, so the next queued load gets at
     /// least `entry_floor + 1` (#769, #1162).
@@ -321,12 +352,14 @@ impl EventPump {
         handle: NonNull<ffi::mpv_handle>,
         auto_load_external_subtitles: Arc<AtomicBool>,
         software_rotation: Arc<SoftwareRotation>,
+        subtitle_layout: LayoutRecord,
     ) -> Self {
         Self::start_with_audio_devices(
             handle,
             true,
             auto_load_external_subtitles,
             software_rotation,
+            subtitle_layout,
         )
     }
 
@@ -334,12 +367,14 @@ impl EventPump {
         handle: NonNull<ffi::mpv_handle>,
         auto_load_external_subtitles: Arc<AtomicBool>,
         software_rotation: Arc<SoftwareRotation>,
+        subtitle_layout: LayoutRecord,
     ) -> Self {
         Self::start_with_audio_devices(
             handle,
             false,
             auto_load_external_subtitles,
             software_rotation,
+            subtitle_layout,
         )
     }
 
@@ -348,6 +383,7 @@ impl EventPump {
         observe_audio_devices: bool,
         auto_load_external_subtitles: Arc<AtomicBool>,
         software_rotation: Arc<SoftwareRotation>,
+        subtitle_layout: LayoutRecord,
     ) -> Self {
         let shared = Arc::new(PumpShared {
             presentation_log: std::env::var_os("OKP_PRESENT_LOG").is_some(),
@@ -367,6 +403,7 @@ impl EventPump {
             decoder_warning_reported: AtomicBool::new(false),
             auto_load_external_subtitles,
             software_rotation,
+            subtitle_layout,
             entry_floor: AtomicI64::new(0),
             subtitles_asked: Mutex::new(Vec::new()),
             subtitle_loaders: Mutex::new(Vec::new()),
@@ -428,6 +465,11 @@ impl EventPump {
         lock(&self.shared.snapshot).place
     }
 
+    /// Whether the file that has just ended is a web address whose connection was lost.
+    pub(crate) fn cut_short(&self) -> bool {
+        lock(&self.shared.snapshot).cut_short
+    }
+
     /// The open film goes back to its beginning.
     pub(crate) fn starts_over(&self) {
         if let Some(location) = &lock(&self.shared.snapshot).location {
@@ -444,14 +486,14 @@ impl EventPump {
     }
 
     pub(crate) fn playback_diagnostics(&self) -> PlaybackDiagnostics {
-        lock(&self.shared.snapshot).playback_diagnostics.clone()
+        lock(&self.shared.snapshot).diagnostics()
     }
 
     /// The clock and the diagnostics of one pass. Read one after the other, they can come
     /// from two passes and pair a finished cache pause with a clock that already runs.
     pub(crate) fn playback_with_diagnostics(&self) -> (PlaybackState, PlaybackDiagnostics) {
         let snapshot = lock(&self.shared.snapshot);
-        (snapshot.told(), snapshot.playback_diagnostics.clone())
+        (snapshot.told(), snapshot.diagnostics())
     }
 
     /// Publishes a pass the way the pump thread does, from any thread.
@@ -547,8 +589,18 @@ impl EventPump {
             *lock(&self.shared.wake) = true;
             self.shared.condvar.notify_one();
         }
+        self.inspected_media_info()
+    }
+
+    /// The last sample, with the entry that it is of. Asks for none.
+    pub(crate) fn inspected_media_info(&self) -> Option<(i64, MediaInfo)> {
         let snapshot = lock(&self.shared.snapshot);
         snapshot.media_info_entry.zip(snapshot.media_info.clone())
+    }
+
+    /// Whether the sample that was asked for is still being taken.
+    pub(crate) fn is_inspecting(&self) -> bool {
+        self.shared.inspect_statistics.load(Ordering::Acquire)
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -851,6 +903,7 @@ fn drain_events(
                 &shared.reader,
                 event,
                 shared.auto_load_external_subtitles.load(Ordering::Acquire),
+                &shared.subtitle_layout,
             ),
             ffi::MPV_EVENT_SHUTDOWN => {
                 lifecycle.push(MpvEvent::Shutdown);
@@ -873,6 +926,9 @@ fn drain_events(
                     }
                 }
                 if let Some(message) = log_message(event) {
+                    if is_lost_connection(&message) {
+                        lock(&shared.snapshot).web.lost = true;
+                    }
                     {
                         let mut messages = lock(&shared.diagnostic_messages);
                         if messages.len() == 24 {
@@ -925,6 +981,8 @@ fn drain_events(
                     snapshot.run = None;
                     snapshot.sought = None;
                     snapshot.false_end = None;
+                    snapshot.web = LastSeen::default();
+                    snapshot.cut_short = false;
                 }
                 if let Some(start_file) =
                     unsafe { event.data.cast::<ffi::mpv_event_start_file>().as_ref() }
@@ -1047,6 +1105,13 @@ fn drain_events(
                     .and_then(|playback| playback.duration)
                     .filter(|duration| duration.is_finite() && *duration > 0.0)
                     .or_else(|| lock(&shared.last_duration).take());
+                {
+                    let mut snapshot = lock(&shared.snapshot);
+                    snapshot.web.duration = last_duration;
+                    snapshot.cut_short = reason.is_eof()
+                        && snapshot.location.as_deref().is_some_and(is_web_address)
+                        && snapshot.web.cut_short();
+                }
                 lifecycle.push_for(
                     MpvEvent::EndFile {
                         reason,
@@ -1372,6 +1437,21 @@ fn is_settled(seeking: bool, eof_reached: Option<&str>) -> bool {
     !seeking && eof_reached == Some("no")
 }
 
+/// Whether libmpv reads this file from the computer itself. Its own protocols are not taken apart: what
+/// they lead to can be on a server.
+fn is_on_disk(location: &str) -> bool {
+    location
+        .split_once("://")
+        .is_none_or(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+}
+
+/// Whether the file closes before its last seek has arrived. `arriving`: the seek was under way at the
+/// look before this one. A seek that had arrived by then leaves the clock at a real place, and so does
+/// a file that is closed while it plays. No seek at all is left once a file answers again.
+fn never_arrived(arriving: bool, eof_reached: Option<&str>) -> bool {
+    arriving && eof_reached.is_none()
+}
+
 /// Read the current values off the background thread and publish them. Scalars
 /// are cheap and refreshed on every wakeup; the heavier lists are only re-read
 /// when a change flagged them, so playback ticks stay lightweight.
@@ -1396,10 +1476,19 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
         *lock(&shared.last_duration) = Some(duration);
     }
     let avsync = shared.presentation_log.then(|| reader.avsync()).flatten();
-    let playback_diagnostics = reader.playback_diagnostics().unwrap_or_default();
+    let mut playback_diagnostics = reader.playback_diagnostics().unwrap_or_default();
     // Read after the clock: one that has jumped to the end is already seeking or at the end then.
     let at_end = reader.get_string("eof-reached").ok().flatten();
     let settled = is_settled(playback_diagnostics.seeking, at_end.as_deref());
+    // Only here is anybody interested: libmpv unloads the file before it says that it has ended.
+    let web = {
+        let snapshot = lock(&shared.snapshot);
+        let location = snapshot.location.as_deref();
+        playback_diagnostics.on_disk = location.is_some_and(is_on_disk);
+        location.is_some_and(is_web_address)
+    };
+    let [read, size] = ["stream-pos", "file-size"]
+        .map(|name| web.then(|| reader.get_i64(name).ok().flatten()).flatten());
     let subtitle_scale = reader.subtitle_scale().unwrap_or(1.0);
     let speed = reader.speed().unwrap_or(1.0);
     let secondary_subtitle_id = reader.secondary_subtitle_id().unwrap_or_default();
@@ -1422,9 +1511,19 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
                 trace = Some(sample);
             }
         }
+        if web {
+            let seen = &mut snapshot.web;
+            seen.position = playback.time_pos.or(seen.position);
+            seen.read = read.or(seen.read);
+            seen.size = size.or(seen.size);
+        }
         snapshot.playback = playback;
         snapshot.moves_to(playback.time_pos, settled, Instant::now());
+        let before = snapshot.playback_diagnostics.arriving().is_some();
         snapshot.playback_diagnostics = playback_diagnostics;
+        snapshot.playback_diagnostics.never_arrived = never_arrived(before, at_end.as_deref());
+        let waits = snapshot.playback_diagnostics.arriving().is_some();
+        snapshot.follow_seek(waits, Instant::now());
         snapshot.avsync = avsync;
         snapshot.ab_loop = ab_loop;
         snapshot.ab_loop_writes = ab_loop_writes;
@@ -1469,7 +1568,7 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
         let chapters = reader.chapters().unwrap_or_default();
         lock(&shared.snapshot).chapters = chapters;
     }
-    let inspect = shared.inspect_statistics.swap(false, Ordering::Relaxed);
+    let inspect = shared.inspect_statistics.load(Ordering::Relaxed);
     let entry = if flags.media_info || inspect {
         loaded.filter(|id| reader.playing_entry_id() == Some(*id))
     } else {
@@ -1500,6 +1599,9 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
                 info.sections.push(statistics);
             }
         }
+    }
+    if inspect {
+        shared.inspect_statistics.store(false, Ordering::Release);
     }
 }
 
@@ -1700,6 +1802,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+    use crate::player::SeekUnderWay;
 
     #[test]
     fn onset_trace_reports_each_clock_once_after_every_restart() {
@@ -1929,6 +2032,88 @@ mod tests {
         assert!(!is_settled(true, Some("no")));
         assert!(!is_settled(false, Some("yes")));
         assert!(!is_settled(false, None));
+    }
+
+    /// While it closes, the engine is not seeking any more and its clock is still at the target.
+    #[test]
+    fn a_file_that_closes_in_the_middle_of_a_seek_never_got_there() {
+        let mut arriving = false;
+        let mut look = |seeking: bool, eof: Option<&str>| {
+            let now = PlaybackDiagnostics {
+                seeking,
+                never_arrived: never_arrived(arriving, eof),
+                ..PlaybackDiagnostics::default()
+            };
+            arriving = now.arriving().is_some();
+            arriving
+        };
+        assert!(!look(false, Some("no")), "it plays");
+        assert!(look(true, Some("no")), "the seek waits");
+        assert!(look(false, None), "and the file closes");
+        assert!(look(false, None), "however often one looks");
+        assert!(!look(false, Some("no")), "the next file plays");
+        assert!(!look(false, None), "closed while it plays");
+        look(false, Some("no"));
+        assert!(look(true, Some("no")));
+        assert!(!look(false, Some("no")), "this one arrives");
+        assert!(!look(false, None), "and is closed at once");
+        look(false, Some("no"));
+        look(true, Some("no"));
+        assert!(!look(false, Some("yes")), "a seek to the end arrives there");
+        assert!(!look(false, None));
+    }
+
+    #[test]
+    fn a_seek_counts_from_the_last_one() {
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        let mut snapshot = Snapshot::default();
+        snapshot.playback_diagnostics.seeking = true;
+        let mut look = |target: Option<f64>, sought: Option<u64>, now: u64| {
+            snapshot.playback.time_pos = target;
+            snapshot.sought = sought.map(at);
+            snapshot.follow_seek(true, at(now));
+            snapshot.diagnostics().arriving().unwrap()
+        };
+        // A chapter: nobody has said that this is a seek.
+        assert_eq!(look(Some(50.0), None, 10), SeekUnderWay::since(at(10)));
+        assert_eq!(look(Some(50.0), None, 900), SeekUnderWay::since(at(10)));
+        assert_eq!(look(Some(70.0), None, 1000), SeekUnderWay::since(at(1000)));
+        // The clock is gone while the file closes.
+        assert_eq!(look(None, None, 1100), SeekUnderWay::since(at(1000)));
+        // The viewer moves on, or asks for the same place again.
+        assert_eq!(
+            look(Some(90.0), Some(2000), 2010),
+            SeekUnderWay::since(at(2010))
+        );
+        assert_eq!(
+            look(Some(90.0), Some(2500), 2600),
+            SeekUnderWay::since(at(2500))
+        );
+        snapshot.follow_seek(false, at(3000));
+        assert_eq!(snapshot.under_way, None);
+    }
+
+    #[test]
+    fn a_seek_in_a_file_on_this_computer_is_a_place_at_once() {
+        for (location, on_disk) in [
+            ("/films/a.mkv", true),
+            ("C:\\films\\a.mkv", true),
+            ("FILE:///films/a.mkv", true),
+            ("/mnt/nas/films/a.mkv", true),
+            ("\\\\nas\\films\\a.mkv", true),
+            ("https://example.org/a.mkv", false),
+            ("okpjellyfin://film/Jellyfin.mkv", false),
+            ("edl://!new_stream;https://example.org/a", false),
+        ] {
+            assert_eq!(is_on_disk(location), on_disk, "{location}");
+            let seeks = PlaybackDiagnostics {
+                seeking: true,
+                on_disk,
+                ..PlaybackDiagnostics::default()
+            };
+            assert_eq!(seeks.arriving().is_some(), !on_disk, "{location}");
+        }
     }
 
     /// The server refuses a seek and is back at once. libmpv says that this is the end, takes it

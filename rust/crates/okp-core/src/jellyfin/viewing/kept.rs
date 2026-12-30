@@ -12,9 +12,9 @@ use crate::watch_activity::PreviewGuard;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -118,6 +118,82 @@ impl Sample {
     pub(in crate::jellyfin) fn stopped(&self) -> bool {
         self.stopped
     }
+}
+
+/// As many films as open again from Up Next.
+const MAX_OPENED: usize = 64;
+
+/// One file of a title, and who has its place.
+#[derive(Clone)]
+pub(in crate::jellyfin) struct PlaceOf {
+    item: Uuid,
+    file: SameFile,
+    kept: Weak<Mutex<Kept>>,
+}
+
+impl PlaceOf {
+    /// The place that is kept in this file. `None` also in one that was seen to its end.
+    pub(in crate::jellyfin) fn get(&self) -> Option<f64> {
+        let places = Places {
+            kept: self.kept.upgrade()?,
+            reports: ReportCancellation::default(),
+        };
+        places.with(|kept| {
+            kept.forget_cleared();
+            let mark = kept.profile.as_ref()?.place_in(self.item, &self.file)?;
+            // It is 0 in a film that was seen to its end.
+            let inside = mark.position > 0.0 && mark.position < mark.duration;
+            inside.then_some(mark.position)
+        })
+    }
+}
+
+/// The films that were followed, by their addresses. For the thread of a shell, which asks no
+/// client: a request of that can hang.
+static OPENED: LazyLock<Mutex<VecDeque<(String, PlaceOf)>>> = LazyLock::new(Mutex::default);
+
+impl Places {
+    pub(in crate::jellyfin) fn place_of(&self, item: Uuid, file: SameFile) -> PlaceOf {
+        PlaceOf {
+            item,
+            file,
+            kept: Arc::downgrade(&self.kept),
+        }
+    }
+
+    /// `stream` is followed from now on. Its place can be asked for with [`place_left`].
+    pub(super) fn opened(&self, stream: &str, item: Uuid, file: SameFile) {
+        let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+        opened.retain(|(other, film)| other != stream && film.kept.strong_count() > 0);
+        if opened.len() == MAX_OPENED {
+            opened.pop_front();
+        }
+        opened.push_back((stream.to_owned(), self.place_of(item, file)));
+    }
+}
+
+/// Where the viewer left the film behind `stream`, when it was open before and its place is kept:
+/// the same place that Home opens it at. The server is not asked for a later one. `None` after its
+/// end, after the history was cleared, and for what a private session has seen (#1792).
+pub fn place_left(stream: &str) -> Option<f64> {
+    if !films::keeps_place(stream) {
+        return None;
+    }
+    let film = {
+        let opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut films = opened.iter();
+        films.find(|(other, _)| other == stream)?.1.clone()
+    };
+    film.get()
+}
+
+/// Like [`place_left`], and also for a row of a queue that was not opened yet: the place can be from
+/// another day (#1801).
+pub fn place_kept(stream: &str) -> Option<f64> {
+    place_left(stream).or_else(|| {
+        let film = direct::saved::place_of(stream).filter(|_| films::keeps_place(stream))?;
+        film.get()
+    })
 }
 
 /// When a sample came.

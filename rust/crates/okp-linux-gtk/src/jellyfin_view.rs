@@ -2198,6 +2198,11 @@ impl LibrarySurface {
     fn set_notice(&self, text: Option<&str>) {
         self.notice.set_visible(text.is_some());
         self.notice.set_text(text.unwrap_or(""));
+        if text.is_some() {
+            self.page.add_css_class("has-notice");
+        } else {
+            self.page.remove_css_class("has-notice");
+        }
     }
 
     fn set_busy(&self, busy: bool) {
@@ -5554,7 +5559,8 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-idle-canvas.is-dark .okp-library-source-title { color: @okp_dark_text; }
         .okp-idle-canvas.is-light .okp-library-source-eyebrow, .okp-idle-canvas.is-light .okp-library-source-detail { color: @okp_light_text_muted; }
         .okp-idle-canvas.is-dark .okp-library-source-eyebrow, .okp-idle-canvas.is-dark .okp-library-source-detail { color: @okp_dark_text_muted; }
-        .okp-library-notice { margin: 12px 24px 0 24px; padding: 10px 14px; border-radius: 10px; font-size: 13px; }
+        /* The bar of the window lies over the top of every page (#1813). */
+        .okp-library-notice { margin: 60px 24px 0 24px; padding: 10px 14px; border-radius: 10px; font-size: 13px; }
         .okp-idle-canvas.is-light .okp-library-notice { background: alpha(@okp_light_accent, 0.12); color: @okp_light_text; }
         .okp-idle-canvas.is-dark .okp-library-notice { background: alpha(@okp_dark_accent, 0.18); color: @okp_dark_text; }
         .okp-library-quick-code { font-size: 15px; font-weight: 700; margin-top: 8px; }
@@ -5562,6 +5568,9 @@ pub(crate) const LIBRARY_CSS: &str = "
            under it. Tabs reuse the History view tabs (button.okp-view-tab). */
         .okp-library-toolbar { min-height: 44px; margin: 52px 24px 0 24px; padding: 0; }
         .okp-library-page.is-narrow .okp-library-toolbar { margin: 52px 16px 0 16px; }
+        .okp-library-page.is-narrow .okp-library-notice { margin: 60px 16px 0 16px; }
+        .okp-library-page.has-notice .okp-library-toolbar { margin-top: 4px; }
+        .okp-library-page.has-notice .okp-library-sources { padding-top: 16px; }
         .is-light .okp-library-toolbar { border-bottom: 1px solid @okp_light_border_subtle; }
         .is-dark .okp-library-toolbar { border-bottom: 1px solid @okp_dark_border_subtle; }
         .okp-library-tabs button.okp-view-tab { min-height: 42px; margin-bottom: -1px; font-size: 13.5px; }

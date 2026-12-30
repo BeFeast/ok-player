@@ -76,13 +76,13 @@ pub(crate) fn populate_subtitle_popover(
     });
     content.append(&off_button);
 
-    for track in &tracks {
+    for (track, label) in tracks.iter().zip(track_labels(&tracks)) {
         let selected = okp_core::subtitle_tracks::is_primary_subtitle(
             track.id,
             track.selected,
             secondary_subtitle_id,
         );
-        let button = track_button(&track_label(track), selected);
+        let button = track_button(&label, selected);
         let track_state = Rc::clone(&state);
         let track_popover = popover.clone();
         let track_id = track.id;
@@ -438,6 +438,29 @@ fn searchable_player_command_content(
     shell
 }
 
+/// The choice of AV1 for the open video, if it has one that `query` finds.
+fn append_av1_row(
+    rows_host: &gtk::Box,
+    focus_rows: &Rc<RefCell<Vec<gtk::Button>>>,
+    query: &str,
+    popover: &gtk::Popover,
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &Rc<StatusToast>,
+) {
+    let Some((label, on)) = crate::av1_choice::found(&state.borrow(), query) else {
+        return;
+    };
+    let button = command_row_button(&label, true, on, None);
+    let (popover, state) = (popover.clone(), Rc::clone(state));
+    let status_toast = Rc::clone(status_toast);
+    button.connect_clicked(move |_| {
+        popover.popdown();
+        crate::av1_choice::toggle(&state, &status_toast);
+    });
+    rows_host.append(&button);
+    focus_rows.borrow_mut().push(button);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_player_command_rows(
     rows_host: &gtk::Box,
@@ -484,6 +507,9 @@ fn render_player_command_rows(
                     reach,
                     surface,
                 );
+            }
+            if page == PlayerCommandMenuPage::Video {
+                append_av1_row(rows_host, focus_rows, "", popover, &state, &status_toast);
             }
             if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                 eprintln!(
@@ -539,7 +565,8 @@ fn render_player_command_rows(
         }
     } else {
         let filtered = player_commands::filter_player_commands(commands, query);
-        if filtered.is_empty() {
+        let av1 = crate::av1_choice::found(&state.borrow(), query).is_some();
+        if filtered.is_empty() && !av1 {
             let empty = gtk::Box::new(gtk::Orientation::Vertical, 4);
             empty.add_css_class("okp-command-no-results");
             let title = gtk::Label::new(Some("No commands found"));
@@ -570,6 +597,8 @@ fn render_player_command_rows(
                 surface,
             );
         }
+        // Last, so that Enter after a short query does not change the picture.
+        append_av1_row(rows_host, focus_rows, query, popover, &state, &status_toast);
     }
 
     let row_snapshot = focus_rows.borrow().clone();
@@ -697,26 +726,40 @@ fn player_command_group_title(group: PlayerCommandGroup) -> gtk::Label {
 }
 
 fn player_command_button(command: &ResolvedPlayerCommand) -> gtk::Button {
+    command_row_button(
+        &command.label,
+        command.enabled,
+        command.checked,
+        command.shortcut.as_deref(),
+    )
+}
+
+fn command_row_button(
+    text: &str,
+    enabled: bool,
+    checked: bool,
+    shortcut: Option<&str>,
+) -> gtk::Button {
     let button = gtk::Button::new();
     button.add_css_class("okp-command-row");
-    button.set_sensitive(command.enabled);
-    if command.checked {
+    button.set_sensitive(enabled);
+    if checked {
         button.add_css_class("is-selected");
     }
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let check = selection_check_icon();
-    check.set_opacity(if command.checked { 1.0 } else { 0.0 });
+    check.set_opacity(if checked { 1.0 } else { 0.0 });
     row.append(&check);
 
-    let label = gtk::Label::new(Some(&command.label));
+    let label = gtk::Label::new(Some(text));
     label.add_css_class("okp-command-row-label");
     label.set_xalign(0.0);
     label.set_hexpand(true);
     label.set_ellipsize(pango::EllipsizeMode::End);
     row.append(&label);
 
-    if let Some(shortcut) = &command.shortcut {
+    if let Some(shortcut) = shortcut {
         let shortcut = gtk::Label::new(Some(shortcut));
         shortcut.add_css_class("okp-command-shortcut");
         shortcut.set_xalign(1.0);
@@ -724,7 +767,7 @@ fn player_command_button(command: &ResolvedPlayerCommand) -> gtk::Button {
     }
 
     button.set_child(Some(&row));
-    button.update_property(&[gtk::accessible::Property::Label(&command.label)]);
+    button.update_property(&[gtk::accessible::Property::Label(text)]);
     button
 }
 
@@ -1884,7 +1927,11 @@ pub(crate) fn open_subtitle_search_dialog(
                 glib::ControlFlow::Break
             }
             Ok(Err(SubtitleSearchLoadError::UnsupportedFormat)) => {
-                status_toast.show("Search supports SRT and LRC subtitle files");
+                status_toast.show("Search supports SRT, ASS and LRC subtitle files");
+                glib::ControlFlow::Break
+            }
+            Ok(Err(SubtitleSearchLoadError::TooLarge)) => {
+                status_toast.show("Subtitle file is too large to search");
                 glib::ControlFlow::Break
             }
             Ok(Err(SubtitleSearchLoadError::Empty)) => {
@@ -1901,22 +1948,29 @@ pub(crate) fn open_subtitle_search_dialog(
 }
 
 #[derive(Debug)]
-enum SubtitleSearchLoadError {
+pub(crate) enum SubtitleSearchLoadError {
     ReadFailed {
         path: PathBuf,
         error: std::io::Error,
     },
     UnsupportedFormat,
+    TooLarge,
     Empty,
 }
 
-fn load_subtitle_search_index(
+pub(crate) fn load_subtitle_search_index(
     path: PathBuf,
 ) -> Result<subtitle_search::SubtitleCueIndex, SubtitleSearchLoadError> {
-    let text = fs::read_to_string(&path).map_err(|error| SubtitleSearchLoadError::ReadFailed {
+    let failed = |error| SubtitleSearchLoadError::ReadFailed {
         path: path.clone(),
         error,
-    })?;
+    };
+    let limit = subtitle_search::MAX_SEARCHABLE_SUBTITLE_BYTES;
+    if fs::metadata(&path).map_err(failed)?.len() > limit {
+        return Err(SubtitleSearchLoadError::TooLarge);
+    }
+    // As the engine reads it: not every file is UTF-8.
+    let text = okp_core::subtitle_text::decode(&fs::read(&path).map_err(failed)?);
     let Some(index) = subtitle_search::SubtitleCueIndex::from_path_text(&path, Some(&text)) else {
         return Err(SubtitleSearchLoadError::UnsupportedFormat);
     };
@@ -2383,6 +2437,26 @@ pub(crate) fn track_label(track: &Track) -> String {
         track.external,
         track.default,
     )
+}
+
+/// The descriptors of the rows of one list. Two that read the same are told apart by the number of
+/// their track, as two transcripts of one video are.
+pub(crate) fn track_labels(tracks: &[Track]) -> Vec<String> {
+    let labels: Vec<_> = tracks.iter().map(track_label).collect();
+    let rows: Vec<_> = tracks
+        .iter()
+        .map(|track| track.id)
+        .zip(labels.iter().map(String::as_str))
+        .collect();
+    let suffixes = okp_core::track_label::duplicate_label_suffixes(&rows);
+    let told_apart = labels
+        .iter()
+        .zip(suffixes)
+        .map(|(label, suffix)| match suffix {
+            Some(suffix) => format!("{label} · {suffix}"),
+            None => label.clone(),
+        });
+    told_apart.collect()
 }
 
 pub(crate) fn track_base_label(track: &Track) -> String {

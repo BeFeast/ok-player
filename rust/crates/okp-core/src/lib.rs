@@ -5,6 +5,7 @@ pub mod app;
 pub mod apt_policy;
 pub mod apt_sources;
 pub mod aspect_resize;
+pub mod ass;
 pub mod audio_device_hold;
 pub mod bookmarks;
 pub mod branding;
@@ -141,6 +142,7 @@ pub mod visual_search;
 pub mod volume;
 pub mod watch_activity;
 pub mod web_page;
+pub mod web_stream;
 pub mod window_fit;
 #[cfg(windows)]
 pub mod windows_job;

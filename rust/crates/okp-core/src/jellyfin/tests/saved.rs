@@ -898,6 +898,7 @@ fn review_1667_chosen_missing_title_reports_the_reason() {
     let stream = batch["playlistStreams"][0].as_str().unwrap();
     assert!(DirectStream::open(stream).is_none());
     assert!(is_unavailable_playlist_stream(stream));
+    assert_eq!(unavailable_reason(stream), "Jellyfin item unavailable");
     assert_eq!(
         saved_open_failure(stream).unwrap().message,
         Failure::NotListed.message()
@@ -906,7 +907,16 @@ fn review_1667_chosen_missing_title_reports_the_reason() {
 
 #[test]
 fn review_1667_failed_streams_other_than_hours_are_skippable() {
-    for status in [401, 429, 503, 200] {
+    // The words of the row (#1822). 200 is an answer that is no answer. 401 can be a closed library.
+    for (status, away) in [
+        (401, false),
+        (404, false),
+        (200, false),
+        (429, true),
+        (500, true),
+        (503, true),
+        (504, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (address, _) = serve(vec![(200, account()), (200, page("cut")), (status, vec![])]);
         let mut client = Jellyfin::default();
@@ -920,6 +930,19 @@ fn review_1667_failed_streams_other_than_hours_are_skippable() {
         let stream = batch["playlistStreams"][0].as_str().unwrap();
         assert!(DirectStream::open(stream).is_none());
         assert!(is_unavailable_playlist_stream(stream), "{status}");
+        let reason = if away {
+            "Jellyfin server unavailable"
+        } else {
+            "Jellyfin item unavailable"
+        };
+        assert_eq!(unavailable_reason(stream), reason, "{status}");
+        assert_eq!(server_unavailable(stream).is_some(), away, "{status}");
+        // Only a title that was refused lets the queue go on.
+        assert_eq!(
+            saved_open_failure(stream).is_some(),
+            status == 404,
+            "{status}"
+        );
     }
 }
 

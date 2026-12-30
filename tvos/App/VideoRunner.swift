@@ -51,6 +51,91 @@ private final class PlayerTransport: TVTransport {
     }
 }
 
+/// The subtitles of a video that has two of one language: every track by the name of the core.
+/// It stands in for the menu of AVKit, which leaves the second one out.
+@MainActor
+private final class CaptionMenu {
+    #if os(tvOS)
+    private let item: AVPlayerItem
+    private let group: AVMediaSelectionGroup
+    private let names: [String]
+    private let controller: AVPlayerViewController
+    private let isShown: () -> Bool
+    private let keep: (TVSubtitleChoice) -> Void
+    /// The place of the track that the viewer chose, or none for Off. Nil: the device decides.
+    private var wanted: Int??
+    private var marked: Int??
+    private var changes: NSObjectProtocol?
+    #endif
+
+    /// Nil: the menu of AVKit has them all. `keep` hears every choice of the viewer. `isShown`: there
+    /// is a picture.
+    init?(_ item: AVPlayerItem, _ group: AVMediaSelectionGroup, _ names: [String], on controller: AVPlayerViewController,
+          kept: TVSubtitleChoice?, isShown: @escaping () -> Bool, keep: @escaping (TVSubtitleChoice) -> Void) {
+        #if os(tvOS)
+        let isOwn = TVCaptionMenu.isOwn(group.options.map { ($0.extendedLanguageTag, Self.isForced($0)) })
+        // Without a language to offer AVKit takes its button away.
+        controller.allowedSubtitleOptionLanguages = isOwn ? [] : nil
+        guard isOwn else { return nil }
+        (self.item, self.group, self.names, self.controller) = (item, group, names, controller)
+        (self.isShown, self.keep) = (isShown, keep)
+        switch kept {
+        case .off: wanted = .some(nil)
+        case .track(let name): wanted = names.firstIndex(of: name).map { .some($0) }
+        case nil: break
+        }
+        let changed = AVPlayerItem.mediaSelectionDidChangeNotification
+        changes = NotificationCenter.default.addObserver(forName: changed, object: item, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.look() }
+        }
+        look()
+        #else
+        return nil
+        #endif
+    }
+
+    #if os(tvOS)
+    deinit { changes.map(NotificationCenter.default.removeObserver) }
+    #endif
+
+    /// AVKit chooses by the settings of the device just after a video has opened, also over a choice
+    /// of the viewer. That one comes back at once, but not before the picture: AVPlayer would begin
+    /// again some segments earlier, and with a slow encoder the picture comes seconds later.
+    func look() {
+        #if os(tvOS)
+        var on = item.currentMediaSelection.selectedMediaOption(in: group).flatMap { group.options.firstIndex(of: $0) }
+        if let wanted, wanted != on {
+            if isShown() { item.select(wanted.map { group.options[$0] }, in: group) }
+            on = wanted
+        }
+        let chosen = on.flatMap { Self.isForced(group.options[$0]) ? nil : $0 }
+        guard marked != .some(chosen) else { return }
+        marked = .some(chosen)
+        var rows = [row("Off", nil, isOn: chosen == nil)]
+        for (at, option) in group.options.enumerated() where !Self.isForced(option) {
+            rows.append(row(names[at], at, isOn: at == chosen))
+        }
+        let image = UIImage(systemName: "captions.bubble")
+        controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, options: .singleSelection, children: rows)]
+        #endif
+    }
+
+    #if os(tvOS)
+    private func row(_ title: String, _ at: Int?, isOn: Bool) -> UIAction {
+        UIAction(title: title, state: isOn ? .on : .off) { [weak self] _ in
+            guard let self else { return }
+            wanted = .some(at)
+            keep(at.map { self.names[$0] }.map(TVSubtitleChoice.track) ?? .off)
+            look()
+        }
+    }
+
+    private static func isForced(_ option: AVMediaSelectionOption) -> Bool {
+        option.hasMediaCharacteristic(.containsOnlyForcedSubtitles)
+    }
+    #endif
+}
+
 /// Plays one video of the session: asks for its stream, feeds the player, watches over it and gives
 /// the stream back. The screen shows `controller` and what is published here.
 @MainActor @Observable
@@ -63,6 +148,8 @@ final class VideoRunner {
     private(set) var failure: String?
     private(set) var loading = true
     private(set) var attempt = 0
+    /// What to tell about the subtitles. The film goes on under it.
+    private(set) var note: String?
     @ObservationIgnored private var audioActive = false
     /// Copying this video has failed. The server encodes it instead.
     @ObservationIgnored private var safe = false
@@ -132,6 +219,8 @@ final class VideoRunner {
         let transport = PlayerTransport(player, from: session.place)
         controller.player = player
         session.attach(transport, for: request)
+        let captions = Task { await watchCaptions(of: player) }
+        defer { captions.cancel() }
         var shown = false
         var progress = TVVideoProgress()
         var waited = TVWaiting()
@@ -186,6 +275,68 @@ final class VideoRunner {
         }
     }
 
+    /// The text of a track can come long after the track was chosen. AVPlayer holds the film for a
+    /// part that is late, so the core answers without the text, and the track is chosen again here
+    /// when it has come.
+    private func watchCaptions(of player: AVPlayer) async {
+        guard let item = player.currentItem,
+              let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else {
+            if let captions = await session.captions(request), !Task.isCancelled { tellAbsence(captions) }
+            return
+        }
+        var names: [String] = []
+        for option in group.options { names.append(await Self.name(of: option)) }
+        guard !Task.isCancelled else { return }
+        var kept = session.subtitles(of: request)
+        let menu = CaptionMenu(item, group, names, on: controller, kept: kept,
+                               isShown: { [session] in session.opening.picture != nil },
+                               keep: { [session, request] in session.keepSubtitles($0, of: request) })
+        var watch = TVCaptionWatch()
+        while !Task.isCancelled, controller.player === player {
+            if let captions = await session.captions(request), !Task.isCancelled, controller.player === player {
+                tellAbsence(captions)
+                menu?.look()
+                if menu == nil, session.opening.picture != nil {
+                    // Not before the picture, see `CaptionMenu.look`.
+                    if case .track(let name) = kept, let at = names.firstIndex(of: name) { item.select(group.options[at], in: group) }
+                    kept = nil
+                }
+                let option = item.currentMediaSelection.selectedMediaOption(in: group)
+                let chosen = option.map { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) } ?? false
+                let at = chosen ? option.flatMap { group.options.firstIndex(of: $0) } : nil
+                // The menu of AVKit also changes the settings of the device, so there Off needs no memory.
+                if menu == nil, session.opening.picture != nil { session.keepSubtitles(at.map { .track(names[$0]) }, of: request) }
+                let (note, again) = watch.look(captions, chosen: chosen, shown: session.opening.picture != nil)
+                if again, let option {
+                    item.select(nil, in: group)
+                    item.select(option, in: group)
+                }
+                if self.note != note { self.note = note }
+            }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { break }
+        }
+    }
+
+    /// The name that the core gave the track. No two of a film are equal. `displayName` is made of
+    /// the language alone, so it is the same for two English tracks, and other in another language
+    /// of the device.
+    private static func name(of option: AVMediaSelectionOption) async -> String {
+        let titles = AVMetadataItem.metadataItems(from: option.commonMetadata, filteredByIdentifier: .commonIdentifierTitle)
+        let title = try? await titles.first?.load(.stringValue)
+        return title ?? option.displayName
+    }
+
+    /// AVKit has no menu for a video without subtitles. The viewer who looks for it finds why.
+    private func tellAbsence(_ captions: TVCaptions) {
+        #if os(tvOS)
+        guard let absence = captions.absence else { return }
+        guard controller.transportBarCustomMenuItems.isEmpty else { return }
+        let line = UIAction(title: absence, attributes: .disabled) { _ in }
+        let image = UIImage(systemName: "captions.bubble")
+        controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, children: [line])]
+        #endif
+    }
+
     /// The core's server is gone, because the app was suspended. The core starts another one.
     private func reopen() {
         session.lostStream(request)
@@ -198,6 +349,7 @@ final class VideoRunner {
         controller.player?.pause()
         controller.player?.replaceCurrentItem(with: nil)
         controller.player = nil
+        note = nil
         session.attach(nil, for: request)
         // The next video already needs the audio when this one was replaced.
         if audioActive, session.presentation == nil || session.presentation?.id == request.id {

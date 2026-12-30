@@ -201,28 +201,73 @@ pub(crate) fn open_media_info_window(
         return;
     }
 
-    let sheet = {
+    let shown = {
         let state = state.borrow();
         let Some(mpv) = state.mpv.as_ref() else {
             return;
         };
-
-        mpv.observed_media_info()
-            .map(|media_info| media_info_sheet_for_state(&state, media_info))
+        let item = current_history_source(&state);
+        // An engine that is still loading tells of itself only.
+        let info = mpv.observed_media_info().filter(|info| {
+            !info.tracks.is_empty() || info.sections.iter().any(|it| it.title != "Playback")
+        });
+        info.map(|info| (item, ShownInfo::of(&state, info)))
     };
 
-    match sheet {
-        Some(sheet) => show_media_info_window(parent, state, &sheet, status_toast),
+    match shown {
+        Some((item, shown)) => {
+            let sheet = shown.sheet();
+            let live = item.map(|item| (item, shown));
+            show_media_info(parent, state, &sheet, live, status_toast);
+        }
         None => {
             status_toast.show("Media information unavailable");
         }
     }
 }
 
+#[cfg(test)]
 pub(crate) fn media_info_sheet_for_state(
     state: &PlayerState,
-    mut media_info: MediaInfo,
+    media_info: MediaInfo,
 ) -> MediaInfoSheet {
+    ShownInfo::of(state, media_info).sheet()
+}
+
+/// What the window tells of the open item: nothing that a private address or name would give away.
+struct ShownInfo {
+    info: MediaInfo,
+    title: String,
+    youtube: Option<okp_core::youtube_access::YoutubeVideo>,
+    web_page: Option<okp_core::web_page::WebPage>,
+    length: Option<f64>,
+}
+
+impl ShownInfo {
+    fn of(state: &PlayerState, media_info: MediaInfo) -> Self {
+        shown_info(state, media_info)
+    }
+
+    fn sheet(&self) -> MediaInfoSheet {
+        let mut sheet = media_info_sheet(&self.info, Some(&self.title));
+        if self.youtube.is_some() || self.web_page.is_some() {
+            sheet.youtube.clone_from(&self.youtube);
+            sheet.web_page.clone_from(&self.web_page);
+            sheet.describe(self.length);
+        }
+        sheet
+    }
+
+    /// All that the engine tells is of the stream that plays now, which can be another one of the same
+    /// item. The title and the address stay as the window has told them, also when a private session
+    /// has begun or ended meanwhile.
+    fn follow(&mut self, newer: Self) {
+        self.info.sections = newer.info.sections;
+        self.info.tracks = newer.info.tracks;
+    }
+}
+
+fn shown_info(state: &PlayerState, mut media_info: MediaInfo) -> ShownInfo {
     if state.current_file.is_some() {
         if media_info.path.is_none() {
             media_info.path = state
@@ -230,8 +275,13 @@ pub(crate) fn media_info_sheet_for_state(
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned());
         }
-        let display_title = current_media_title(state);
-        return media_info_sheet(&media_info, Some(&display_title));
+        return ShownInfo {
+            info: media_info,
+            title: current_media_title(state),
+            youtube: None,
+            web_page: None,
+            length: None,
+        };
     }
 
     if let Some(url) = state.current_url.as_deref() {
@@ -291,16 +341,23 @@ pub(crate) fn media_info_sheet_for_state(
             .or(playlist_title.as_deref())
             .or(engine_title)
             .filter(|text| !okp_session::media_info::is_address(text));
-        let display_title = okp_core::nfo_metadata::display_title(None, name, fallback);
-        let mut sheet = media_info_sheet(&media_info, Some(&display_title));
-        sheet.youtube = youtube;
-        sheet.web_page = web_page;
-        sheet.describe(description_length(state));
-        return sheet;
+        let title = okp_core::nfo_metadata::display_title(None, name, fallback);
+        return ShownInfo {
+            info: media_info,
+            title,
+            youtube,
+            web_page,
+            length: description_length(state),
+        };
     }
 
-    let display_title = current_media_title(state);
-    media_info_sheet(&media_info, Some(&display_title))
+    ShownInfo {
+        info: media_info,
+        title: current_media_title(state),
+        youtube: None,
+        web_page: None,
+        length: None,
+    }
 }
 
 /// The session's projection of `media_info` for this window (#993): the shell only
@@ -334,6 +391,17 @@ pub(crate) fn show_media_info_window(
     parent: &gtk::ApplicationWindow,
     state: &Rc<RefCell<PlayerState>>,
     sheet: &MediaInfoSheet,
+    status_toast: Rc<StatusToast>,
+) {
+    show_media_info(parent, state, sheet, None, status_toast);
+}
+
+/// `live`: what the window is about, when its numbers follow playback.
+fn show_media_info(
+    parent: &gtk::ApplicationWindow,
+    state: &Rc<RefCell<PlayerState>>,
+    sheet: &MediaInfoSheet,
+    live: Option<(PlaylistItem, ShownInfo)>,
     status_toast: Rc<StatusToast>,
 ) {
     if present_existing_companion_window(state, CompanionWindowKind::MediaInfo) {
@@ -442,7 +510,8 @@ pub(crate) fn show_media_info_window(
         scroller
     });
     let streams_scroller = media_info_scroller(&media_info_streams_content(sheet));
-    let stats_scroller = media_info_scroller(&media_info_stats_content(sheet));
+    let statistics = StatisticsView::new(sheet);
+    let stats_scroller = media_info_scroller(&statistics.content);
     let stack = gtk::Stack::new();
     stack.add_css_class("okp-media-info-stack");
     stack.set_hexpand(true);
@@ -485,12 +554,36 @@ pub(crate) fn show_media_info_window(
 
     let copy_button = media_info_action_button("Copy all", "okp-edit-copy-symbolic");
     copy_button.add_css_class("okp-media-info-copy");
-    let copy_text = Rc::new(sheet.clipboard_text.clone());
+    let current_tab = Rc::new(Cell::new(media_info_initial_tab(has_about)));
+    let live = live.map(|(item, shown)| {
+        Rc::new(LiveInfo {
+            window: window.downgrade(),
+            state: Rc::downgrade(state),
+            item,
+            shown: RefCell::new(shown),
+            tab: Rc::clone(&current_tab),
+            asked: Cell::new(None),
+            taken: RefCell::default(),
+            statistics,
+            streams: streams_scroller.clone(),
+        })
+    });
+    if let Some(live) = &live {
+        live.follow();
+    }
+    let copy_text = sheet.clipboard_text.clone();
     let copy_toast = Rc::clone(&status_toast);
     copy_button.connect_clicked(move |_| {
-        if let Some(display) = gdk::Display::default() {
-            display.clipboard().set_text(copy_text.as_str());
-            copy_toast.show("Media information copied");
+        let toast = Rc::clone(&copy_toast);
+        let copy = move |text: &str| {
+            if let Some(display) = gdk::Display::default() {
+                display.clipboard().set_text(text);
+                toast.show("Media information copied");
+            }
+        };
+        match &live {
+            Some(live) => live.with_the_latest(copy),
+            None => copy(&copy_text),
         }
     });
     footer.append(&copy_button);
@@ -505,7 +598,6 @@ pub(crate) fn show_media_info_window(
     let done_window = window.clone();
     done_button.connect_clicked(move |_| done_window.close());
 
-    let current_tab = Rc::new(Cell::new(media_info_initial_tab(has_about)));
     set_media_info_tab(
         current_tab.get(),
         &stack,
@@ -1026,15 +1118,221 @@ fn media_info_streams_content(sheet: &MediaInfoSheet) -> gtk::Box {
     content
 }
 
-fn media_info_stats_content(sheet: &MediaInfoSheet) -> gtk::Box {
-    let content = media_info_content_box();
-    for section in &sheet.stats {
-        content.append(&media_info_section_widget(section));
+/// The tab with the numbers of playback.
+struct StatisticsView {
+    content: gtk::Box,
+    /// Says that the numbers are of something that is not open any more.
+    stopped: gtk::Label,
+    sections: RefCell<Vec<SheetSection>>,
+    /// The value of each row, in the order of `sections`.
+    values: RefCell<Vec<gtk::Label>>,
+}
+
+impl StatisticsView {
+    fn new(sheet: &MediaInfoSheet) -> Self {
+        let stopped = gtk::Label::new(Some(
+            "These are the last numbers of what was open before. They no longer change.",
+        ));
+        stopped.add_css_class("okp-media-info-empty");
+        stopped.add_css_class("okp-media-info-stopped");
+        stopped.set_xalign(0.0);
+        stopped.set_wrap(true);
+        stopped.set_visible(false);
+        let content = media_info_content_box();
+        content.append(&stopped);
+        let view = Self {
+            content,
+            stopped,
+            sections: RefCell::default(),
+            values: RefCell::default(),
+        };
+        view.fill(sheet);
+        view
     }
-    if let Some(message) = sheet.stats_empty.as_deref() {
-        content.append(&media_info_empty_card(message));
+
+    fn fill(&self, sheet: &MediaInfoSheet) {
+        while let Some(old) = self.stopped.next_sibling() {
+            self.content.remove(&old);
+        }
+        let mut values = Vec::new();
+        for section in &sheet.stats {
+            let widget = media_info_section_widget(section);
+            let rows = widget.last_child().and_then(|grid| grid.first_child());
+            for row in std::iter::successors(rows, WidgetExt::next_sibling) {
+                let value = row.last_child().and_downcast::<gtk::Label>();
+                values.extend(value);
+            }
+            self.content.append(&widget);
+        }
+        if let Some(message) = sheet.stats_empty.as_deref() {
+            self.content.append(&media_info_empty_card(message));
+        }
+        self.values.replace(values);
+        self.sections.replace(sheet.stats.clone());
     }
-    content
+
+    /// Only what has changed: the place in the list and the rows stay as they are.
+    fn update(&self, sheet: &MediaInfoSheet) {
+        let rows = |sections: &[SheetSection]| -> Vec<_> {
+            let all = sections.iter().flat_map(|it| {
+                it.rows
+                    .iter()
+                    .map(|row| (it.title.clone(), row.label.clone()))
+            });
+            all.collect()
+        };
+        if rows(&sheet.stats) != rows(&self.sections.borrow()) {
+            self.fill(sheet);
+            return;
+        }
+        let new = sheet.stats.iter().flat_map(|section| &section.rows);
+        for (label, row) in self.values.borrow().iter().zip(new) {
+            if label.text() != row.value {
+                label.set_text(&row.value);
+            }
+        }
+        self.sections.replace(sheet.stats.clone());
+    }
+}
+
+/// An open window whose numbers follow playback (#1782).
+struct LiveInfo {
+    window: glib::WeakRef<gtk::Window>,
+    state: std::rc::Weak<RefCell<PlayerState>>,
+    /// The window goes on being about this one.
+    item: PlaylistItem,
+    shown: RefCell<ShownInfo>,
+    tab: Rc<Cell<MediaInfoTab>>,
+    /// The engine was asked for numbers then.
+    asked: Cell<Option<Instant>>,
+    /// What the engine had told at the last look.
+    taken: RefCell<Option<MediaInfo>>,
+    statistics: StatisticsView,
+    streams: gtk::ScrolledWindow,
+}
+
+impl LiveInfo {
+    const LOOKS: Duration = Duration::from_millis(250);
+    /// Between two samples.
+    const PAUSE: Duration = Duration::from_secs(1);
+    /// Copy all does not wait longer for an engine that is busy.
+    const PATIENCE: Duration = Duration::from_millis(500);
+
+    fn follow(self: &Rc<Self>) {
+        let live = Rc::downgrade(self);
+        glib::timeout_add_local(Self::LOOKS, move || {
+            match live.upgrade().filter(|live| live.is_open()) {
+                Some(live) => {
+                    live.look();
+                    glib::ControlFlow::Continue
+                }
+                None => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    fn is_open(&self) -> bool {
+        let open = |state| existing_companion_window(&state, CompanionWindowKind::MediaInfo);
+        let open = self.state.upgrade().and_then(open);
+        open.is_some() && open == self.window.upgrade()
+    }
+
+    /// The item is still open, or again under another address.
+    fn is_of_the_open_item(&self) -> bool {
+        self.state.upgrade().is_some_and(|state| {
+            current_history_source(&state.borrow())
+                .is_some_and(|open| crate::queue_resume::same_title(&open, &self.item))
+        })
+    }
+
+    fn is_inspecting(&self) -> bool {
+        self.state.upgrade().is_some_and(|state| {
+            let state = state.borrow();
+            state.mpv.as_ref().is_some_and(Mpv::is_inspecting)
+        })
+    }
+
+    fn ask(&self) {
+        if let Some(state) = self.state.upgrade()
+            && let Some(mpv) = &state.borrow().mpv
+        {
+            let _ = mpv.inspect_media_info();
+            self.asked.set(Some(Instant::now()));
+        }
+    }
+
+    fn look(&self) {
+        let ours = self.is_of_the_open_item();
+        self.statistics.stopped.set_visible(!ours);
+        if !ours {
+            return;
+        }
+        self.take();
+        // Only the numbers have to be asked for. The engine tells of new streams by itself.
+        let due = self
+            .asked
+            .get()
+            .is_none_or(|at| at.elapsed() >= Self::PAUSE);
+        if self.tab.get() == MediaInfoTab::Stats && due && !self.is_inspecting() {
+            self.ask();
+        }
+    }
+
+    /// Show what the engine has told last. It is all of one stream.
+    fn take(&self) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let told = state
+            .borrow()
+            .mpv
+            .as_ref()
+            .and_then(Mpv::inspected_media_info);
+        let Some((entry, info)) = told else { return };
+        // An older one is still of what was open before.
+        if crate::playlist_ops::is_stale_engine_entry(&state, Some(entry))
+            || matches!(&*self.taken.borrow(), Some(taken) if *taken == info)
+        {
+            return;
+        }
+        self.taken.replace(Some(info.clone()));
+        let newer = ShownInfo::of(&state.borrow(), info);
+        let before = self.shown.borrow().sheet();
+        self.shown.borrow_mut().follow(newer);
+        let sheet = self.shown.borrow().sheet();
+        if (&sheet.streams, &sheet.track_groups) != (&before.streams, &before.track_groups) {
+            self.streams
+                .set_child(Some(&media_info_streams_content(&sheet)));
+        }
+        self.statistics.update(&sheet);
+    }
+
+    /// Give `done` the text with the numbers of this moment, or the last ones of what is not open
+    /// any more.
+    fn with_the_latest(self: &Rc<Self>, done: impl Fn(&str) + 'static) {
+        let live = Rc::clone(self);
+        let finish = move || {
+            if live.is_of_the_open_item() {
+                live.take();
+            }
+            done(&live.shown.borrow().sheet().clipboard_text);
+        };
+        if !self.is_of_the_open_item() {
+            finish();
+            return;
+        }
+        if !self.is_inspecting() {
+            self.ask();
+        }
+        let (live, since) = (Rc::clone(self), Instant::now());
+        glib::timeout_add_local(Duration::from_millis(10), move || {
+            if live.is_inspecting() && since.elapsed() < Self::PATIENCE {
+                return glib::ControlFlow::Continue;
+            }
+            finish();
+            glib::ControlFlow::Break
+        });
+    }
 }
 
 fn media_info_content_box() -> gtk::Box {

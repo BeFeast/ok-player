@@ -7,7 +7,7 @@ use okp_core::url_resolver::UrlResolverMode;
 
 const PAGE: &str = "https://music.youtube.com/playlist?list=PLfixture";
 const WATCH: &str = "https://www.youtube.com/watch?v=fixture0009";
-const REFUSED: &str = "ffmpeg: https: HTTP error 403 Forbidden";
+pub(super) const REFUSED: &str = "ffmpeg: https: HTTP error 403 Forbidden";
 
 /// A fake `yt-dlp` that logs every run's arguments and answers with a video
 /// and a separate audio stream that stay valid for hours.
@@ -443,6 +443,7 @@ printf '%s\n' '{{"title":"Full Title","duration":600,"url":"http://127.0.0.1:{po
         media_ext: None,
         audio_ext: None,
         video_height: None,
+        av1: None,
     };
     let ephemeral_hits = Arc::new(AtomicUsize::new(0));
     let ephemeral_hits_clone = Arc::clone(&ephemeral_hits);
@@ -507,6 +508,7 @@ printf '%s\n' '{{"title":"Full Title","duration":600,"url":"http://127.0.0.1:{po
         media_ext: None,
         audio_ext: None,
         video_height: None,
+        av1: None,
     };
     let ephemeral_hits2 = Arc::clone(&ephemeral_hits);
     state.borrow_mut().url_resolver.set_guest_resolvers(

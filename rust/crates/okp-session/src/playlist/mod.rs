@@ -259,6 +259,11 @@ impl PlannedOpen {
         self.automatic
     }
 
+    /// How far in the item begins, when the playlist knows.
+    pub fn resume_from(&self) -> Option<f64> {
+        self.resume_from
+    }
+
     /// Whether this plays the current item again from the start (Repeat One).
     pub fn replays_current(&self) -> bool {
         self.automatic && self.resume_from == Some(0.0)
@@ -461,6 +466,8 @@ pub struct SessionPlaylist {
     /// Bumped on every change a shell can see.
     revision: u64,
     published: u64,
+    /// The rows that could not play then, with why and with their titles.
+    published_refusals: Vec<(usize, &'static str, String)>,
     fs: Arc<dyn Filesystem>,
     inbox: Inbox,
     notify: Notify,
@@ -595,6 +602,7 @@ impl SessionPlaylist {
             automatic_open: false,
             revision: 0,
             published: 0,
+            published_refusals: Vec::new(),
             fs: reader,
             inbox,
             notify,
@@ -802,7 +810,7 @@ impl SessionPlaylist {
             };
             if let Some(reason) = unavailable_reason(item) {
                 row.unavailable_reason = Some(reason.to_owned());
-                row.title = reason.to_owned();
+                row.title = title_or(reason, item);
                 // Show the row even for a single item, so Retry stays reachable.
                 view.heading.get_or_insert_with(|| "QUEUE · 1".to_owned());
             } else if (Some(row.index) != view.current_index
@@ -816,15 +824,16 @@ impl SessionPlaylist {
     }
 
     /// Whether a row of the current queue is named by something else than its file or
-    /// address: a title from a playlist lookup, or why it cannot open.
+    /// address: a title from a playlist lookup or of a server, or why it cannot open. The rows of
+    /// the last start have only the title of the server, once the account is there (#1812).
     #[must_use]
     pub fn has_entry_titles(&self) -> bool {
         !self.url_titles.is_empty()
-            || self
-                .list
-                .items()
-                .iter()
-                .any(|item| unavailable_reason(item).is_some())
+            || self.list.items().iter().any(|item| {
+                unavailable_reason(item).is_some()
+                    || matches!(item, PlaylistItem::Url(url)
+                        if okp_core::jellyfin::direct_play_title(url).is_some())
+            })
     }
 
     pub fn set_url_title(&mut self, url: String, title: String) {
@@ -858,7 +867,7 @@ impl SessionPlaylist {
 
     fn row_title(&self, index: Option<usize>, item: &PlaylistItem) -> Option<String> {
         if let Some(reason) = unavailable_reason(item) {
-            return Some(reason.to_owned());
+            return Some(title_or(reason, item));
         }
         match item {
             PlaylistItem::Url(url) => index
@@ -1046,10 +1055,23 @@ impl SessionPlaylist {
 
     /// The state, if it changed since the last call.
     pub fn take_changed(&mut self) -> Option<PlaylistState> {
-        (self.revision != self.published).then(|| {
-            self.published = self.revision;
-            self.state()
+        // The decoder finds out that a film does not open, or opens again, and tells no playlist.
+        // Its title can stay the same, so that nothing else says that the row looks different (#1793).
+        let refusals = self.refusals();
+        if self.revision == self.published && refusals == self.published_refusals {
+            return None;
+        }
+        self.published = self.revision;
+        self.published_refusals = refusals;
+        Some(self.state())
+    }
+
+    fn refusals(&self) -> Vec<(usize, &'static str, String)> {
+        let rows = self.list.items().iter().enumerate();
+        rows.filter_map(|(index, item)| {
+            unavailable_reason(item).map(|reason| (index, reason, title_or(reason, item)))
         })
+        .collect()
     }
 
     /// Decide a playlist command. `current` is the media the session has open.
@@ -1126,7 +1148,7 @@ impl SessionPlaylist {
             }
             PlaylistAction::Next {} => Self::planned(self.step(1)),
             PlaylistAction::Previous {} => Self::planned(self.step(-1)),
-            PlaylistAction::Jump { index } => Self::planned(self.jump(*index)),
+            PlaylistAction::Jump { index } => Self::planned(self.choose(*index)),
             PlaylistAction::Queue { sources, mode } => {
                 let mode = match mode {
                     QueueMode::Append => QueueInsertMode::Append,
@@ -1409,7 +1431,28 @@ impl SessionPlaylist {
     /// whatever the repeat mode.
     pub fn step(&self, direction: isize) -> Option<PlannedOpen> {
         let index = self.list.peek_wrapping_index(direction)?;
-        self.jump(index)
+        if direction < 0 {
+            return self.choose(index);
+        }
+        // Next comes to an episode that was not opened yet at its beginning.
+        self.goes_on(index, okp_core::jellyfin::place_left)
+    }
+
+    /// The viewer goes to the item at `index`. A film of the library goes on where it was left
+    /// (#1792), also on another day (#1801). One that the queue comes to by itself begins at its
+    /// beginning, and so does the current one.
+    pub fn choose(&self, index: usize) -> Option<PlannedOpen> {
+        self.goes_on(index, okp_core::jellyfin::place_kept)
+    }
+
+    fn goes_on(&self, index: usize, place: fn(&str) -> Option<f64>) -> Option<PlannedOpen> {
+        let mut open = self.jump(index)?;
+        if self.list.current_index() != Some(index)
+            && let PlaylistItem::Url(url) = &open.item
+        {
+            open.resume_from = place(url);
+        }
+        Some(open)
     }
 
     /// Play the item at `index`.
@@ -2094,10 +2137,19 @@ fn unavailable_reason(item: &PlaylistItem) -> Option<&'static str> {
             Some("Jellyfin title: needs its sign-in and server")
         }
         PlaylistItem::Url(url) if okp_core::jellyfin::is_unavailable_playlist_stream(url) => {
-            Some("Jellyfin item unavailable")
+            Some(okp_core::jellyfin::unavailable_reason(url))
         }
         _ => None,
     }
+}
+
+/// A row that cannot play keeps the title it was shown with (#1793). Without one, `reason` names it.
+fn title_or(reason: &str, item: &PlaylistItem) -> String {
+    let title = match item {
+        PlaylistItem::Url(url) => okp_core::jellyfin::unavailable_title(url),
+        PlaylistItem::Local(_) => None,
+    };
+    title.unwrap_or_else(|| reason.to_owned())
 }
 
 /// An edited or stale snapshot must fail as a whole. Filtering its entries

@@ -64,12 +64,13 @@ final class UpNextPanelTests: XCTestCase {
                        "Clear Queue keeps the current item, so the current row offers it too")
     }
 
-    private func unavailableRow() throws -> UpNextRow {
+    private func unavailableRow(title: String = "Jellyfin item unavailable",
+                                reason: String = "Jellyfin item unavailable") throws -> UpNextRow {
         let json = """
         {
           "index": 1, "state": "current", "can_play_next": false,
           "source": {"kind": "url", "location": "okpjellyfin://missing/edition"},
-          "title": "Jellyfin item", "unavailable_reason": "Jellyfin item unavailable"
+          "title": "\(title)", "unavailable_reason": "\(reason)"
         }
         """
         return try SessionJSON.makeDecoder().decode(UpNextRow.self, from: Data(json.utf8))
@@ -117,6 +118,57 @@ final class UpNextPanelTests: XCTestCase {
         cell.show(ready.rows[1])
         XCTAssertEqual(cell.textField?.stringValue, "replacement.mkv")
         XCTAssertFalse(cell.subviews.compactMap { $0 as? NSButton }.contains { $0.title == "Retry" && !$0.isHidden })
+    }
+
+    func testARowThatFailedToOpenKeepsItsTitleAndSaysWhyUnderIt() throws {
+        var queue = panel.list
+        queue.rows[1] = try unavailableRow(title: "A Night at Sea")
+        queue.rows[2] = try unavailableRow()
+        queue.rows[2].index = 2
+        panel.show(queue)
+        window.layoutIfNeeded()
+        func cell(_ row: Int) throws -> UpNextCellView {
+            let cell = try XCTUnwrap(panel.tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? UpNextCellView)
+            cell.layoutSubtreeIfNeeded()
+            return cell
+        }
+        let named = try cell(1), title = try XCTUnwrap(named.textField)
+        XCTAssertEqual(title.stringValue, "A Night at Sea")
+        XCTAssertEqual(named.reason.stringValue, "Jellyfin item unavailable")
+        XCTAssertFalse(named.reason.isHidden)
+        XCTAssertFalse(named.reason.frame.intersects(title.frame))
+        XCTAssertTrue(named.bounds.contains(named.reason.frame), "\(named.reason.frame) in \(named.bounds)")
+        XCTAssertEqual(named.accessibilityLabel(), "2, A Night at Sea, Jellyfin item unavailable")
+        XCTAssertNotNil(named.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Retry" })
+        // One whose title is hidden says only why.
+        let hidden = try cell(2)
+        XCTAssertEqual(hidden.textField?.stringValue, "Jellyfin item unavailable")
+        XCTAssertTrue(hidden.reason.isHidden)
+        for cell in [named, hidden] {
+            let retry = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Retry" })
+            XCTAssertEqual(retry.alignmentRect(forFrame: retry.frame).width, retry.intrinsicContentSize.width, accuracy: 1)
+            XCTAssertGreaterThan(try XCTUnwrap(cell.textField).frame.width, 100)
+        }
+        // The cell is used again for another row.
+        named.show(upNextView(upNextPlaylist(["a.mkv", "b.mkv"], current: 0)).rows[1])
+        XCTAssertTrue(named.reason.isHidden)
+    }
+
+    func testALongTitleLeavesRoomForTheReasonInACompactRow() throws {
+        let row = try unavailableRow(title: "A Night at Sea and the Long Way Home Through the Harbour of the Northern Islands",
+                                     reason: "Jellyfin server unavailable")
+        for height in [40.0, 48.0] {
+            let cell = UpNextCellView()
+            cell.frame = NSRect(x: 0, y: 0, width: 300, height: height)
+            cell.show(row)
+            cell.layoutSubtreeIfNeeded()
+            XCTAssertFalse(cell.reason.isHidden)
+            XCTAssertTrue(cell.bounds.contains(cell.reason.frame), "\(cell.reason.frame) in \(height)")
+            XCTAssertEqual(cell.reason.stringValue, "Jellyfin server unavailable")
+            XCTAssertGreaterThanOrEqual(cell.reason.frame.width, cell.reason.intrinsicContentSize.width.rounded(.down),
+                                        "the reason is cut short")
+            XCTAssertTrue(cell.bounds.contains(try XCTUnwrap(cell.textField).frame))
+        }
     }
 
     func testRetrySurvivesCompactLayoutAndRejectsCommandsFromAnEarlierQueue() throws {

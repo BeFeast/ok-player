@@ -1,7 +1,7 @@
 import AppKit
 import UniformTypeIdentifiers
 
-/// Non-modal panel for searching cues in a supported external SRT/LRC subtitle track.
+/// Non-modal panel for searching cues in a supported external SRT, ASS or LRC subtitle track.
 /// Parsing, matching, delay-compensated seeking and cue sync stay in the Rust session.
 @MainActor
 final class SubtitleSearchPanel: NSPanel, NSSearchFieldDelegate {

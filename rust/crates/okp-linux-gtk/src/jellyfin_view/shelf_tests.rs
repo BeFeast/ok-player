@@ -5,6 +5,7 @@
 
 mod folder_queue;
 mod resumed_queue;
+mod server_subtitles;
 
 use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop};
@@ -72,6 +73,9 @@ struct Host {
     media: Vec<u8>,
     /// The one film that is another file.
     other_media: Mutex<Option<(String, Vec<u8>)>>,
+    /// These subtitle files do not come yet, and those are damaged, by their numbers.
+    slow_subtitles: Mutex<HashSet<String>>,
+    damaged_subtitles: Mutex<HashSet<String>>,
     /// The account that signs in.
     account: AtomicU8,
     /// Every answer is an error, or that the sign-in is no longer good.
@@ -133,6 +137,8 @@ impl Server {
             lines: Mutex::default(),
             media,
             other_media: Mutex::default(),
+            slow_subtitles: Mutex::default(),
+            damaged_subtitles: Mutex::new(HashSet::from(["2".to_owned()])),
             account: AtomicU8::new(1),
             away: AtomicBool::new(false),
             hangs: AtomicBool::new(false),
@@ -248,11 +254,18 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (401, String::new(), Vec::new())
     } else if let Some((_, file)) = route.split_once("/Subtitles/") {
         let text = "1\n00:00:00,000 --> 00:01:40,000\nA line\n";
-        let damaged = file.starts_with("2/");
+        let number = file.split('/').next().unwrap_or_default();
+        while host.slow_subtitles.lock().unwrap().contains(number)
+            && !host.stop.load(Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let damaged = host.damaged_subtitles.lock().unwrap().contains(number);
         let text = if damaged { "<html>no</html>" } else { text };
         (200, String::new(), text.into())
     } else if route.contains("/Videos/") && host.hangs.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_secs(3));
+        // Longer than a server may take for a seek.
+        std::thread::sleep(okp_mpv::SeekUnderWay::ANSWERS_WITHIN + Duration::from_secs(2));
         (503, String::new(), Vec::new())
     } else if route.contains("/Videos/") || route.contains("/Audio/") {
         let other = host.other_media.lock().unwrap();
@@ -477,6 +490,15 @@ impl Player {
         self.settle();
         let notice = self.library.notice.text();
         assert!(self.library.is_signed_in(), "not signed in: {notice}");
+    }
+
+    /// The seek that was just asked for waits for so long that its server must have gone.
+    fn waits_in_vain(&self, look: impl Fn()) {
+        let since = Instant::now();
+        self.until("the server should have answered", || {
+            look();
+            since.elapsed() > okp_mpv::SeekUnderWay::ANSWERS_WITHIN
+        });
     }
 
     /// Run the main loop until `done`.
@@ -2823,4 +2845,70 @@ fn opens_again_from_its_row(server: &Server, alone: bool) {
         "alone {alone}: {at}, not {played}"
     );
     plays_at("Retry", played - 0.5, played + 5.0);
+}
+
+/// #1813: the bar of the window lies over the top of the page, and the message was under it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_reason_of_a_failed_sign_in_is_in_sight() {
+    on_gtk_thread(|| {
+        let _style = crate::tests::AppStylesheet::install();
+        for (width, dark) in [(1100, false), (1100, true), (420, false)] {
+            let folder = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(folder.path().join("settings.json")),
+                ..PlayerState::default()
+            }));
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(width)
+                .default_height(700)
+                .build();
+            let toast = Rc::new(crate::StatusToast::new());
+            let surface = crate::build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+            window.set_child(Some(surface.widget()));
+            surface
+                .widget()
+                .add_css_class(if dark { "is-dark" } else { "is-light" });
+            window.present();
+            surface.open_browse(crate::IdlePage::Library, &window, Rc::clone(&state), toast);
+            let library = &surface.library;
+            library.set_narrow(width < 600);
+            let place = |widget: &gtk::Widget| {
+                let bounds = widget.compute_bounds(surface.widget()).unwrap();
+                (bounds.y(), bounds.y() + bounds.height())
+            };
+            let page = library.page.clone();
+            let part = |class: &str| {
+                let found = crate::tests::descendants_with_class(page.upcast_ref(), class);
+                found.first().cloned().unwrap()
+            };
+            let cards = part("okp-library-source");
+            crate::tests::settle_main_loop(20);
+            let before = place(&cards).0;
+
+            library.server_entry.set_text("");
+            library.sign_in();
+            crate::tests::settle_main_loop(20);
+            let notice = part("okp-library-notice");
+            assert!(notice.is_mapped());
+            let (top, end) = place(&notice);
+            let bar = place(surface.top_bar.bar.upcast_ref()).1;
+            assert!(bar > 20.0, "the bar is there: {bar}");
+            assert!(
+                top >= bar,
+                "{width}: {top} is under the bar, which ends at {bar}"
+            );
+            let card = place(&cards).0;
+            assert!(
+                card >= end,
+                "{width}: the card is at {card}, the message ends at {end}"
+            );
+            assert!(card < end + 40.0, "{width}: no second gap for the bar");
+
+            library.set_notice(None);
+            crate::tests::settle_main_loop(20);
+            assert_eq!(place(&cards).0, before);
+            window.destroy();
+        }
+    });
 }

@@ -62,11 +62,23 @@ struct TVOpening: Encodable, Equatable {
     var server: TVServerTimes?
 }
 
-/// What a video has and this app does not offer yet.
+/// What the viewer of this video will look for in vain.
 struct TVLacks: Equatable {
-    var subtitles = false
+    var captions: TVCaptions?
     /// More than one sound. The first one plays.
     var sounds = false
+
+    /// In words, for a phone. An Apple TV says it in the menu of the player.
+    var sentence: String? {
+        var parts: [String] = []
+        if let captions, captions.tracks == 0 {
+            parts.append(captions.pictures > 0
+                ? "The subtitles of this video are pictures, which this iPhone cannot show."
+                : "This video has no subtitles.")
+        }
+        if sounds { parts.append("This iPhone plays only the first audio track yet.") }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
 }
 
 struct TVServerTimes: Codable, Equatable {

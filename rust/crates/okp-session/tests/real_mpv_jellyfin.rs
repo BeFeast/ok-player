@@ -998,6 +998,28 @@ fn check_jellyfin_subtitle_selection(session: &Session, root: &Path) {
         "a later sidecar must not replace the first"
     );
     assert!(!rows()[2].selected);
+    // A styled file is taken as it is, and a kind that the server is not asked for is not.
+    let hand_over = |name: &str| {
+        let path = root.join(name);
+        let line = "Dialogue: 0,0:00:00.10,0:00:01.50,Default,,0,0,0,,Hello";
+        std::fs::write(&path, format!("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n{line}\n")).unwrap();
+        let action = SubtitleAction::PreloadJellyfin {
+            path: path.to_str().unwrap().to_owned(),
+            language: "jpn".to_owned(),
+            source_generation,
+            kept: false,
+            location: None,
+        };
+        session.dispatch(&Command::Subtitles { action })
+    };
+    assert!(matches!(
+        hand_over("Jellyfin.jpn.txt"),
+        DispatchResult::Rejected { .. }
+    ));
+    assert_eq!(hand_over("Jellyfin.jpn.ass"), DispatchResult::Applied {});
+    assert!(wait_for(|| rows().len() == 4));
+    assert!(rows()[3].label.contains("ASS"), "{}", rows()[3].label);
+    assert!(rows()[1].selected && !rows()[3].selected);
 }
 
 fn check_external_audio(session: &Session) {

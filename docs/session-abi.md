@@ -502,7 +502,7 @@ it again after `subtitles_changed`. Send advanced actions through
   `select_track`, but neither starts nor ends a pick that goes on along the queue. The exception
   is a track or Off sent with `remembered: true` for the first film of a queue,
   which goes on unless the viewer has picked a subtitle there.
-- `replay_dialogue {}` replays the current or recent SRT/LRC line with
+- `replay_dialogue {}` replays the current or recent SRT, ASS or LRC line with
   350 ms of lead-in, accounting for the live delay. When no nearby line
   can be indexed, playback backs up by up to six seconds. With subtitles
   Off, the session temporarily selects the last primary track or an
@@ -511,7 +511,7 @@ it again after `subtitles_changed`. Send advanced actions through
   selection, seek, pause and opening another source interrupt the replay.
   An active A–B loop or an unseekable live stream prevents replay.
 - `step_cue {direction}` steps backward or forward in the primary track.
-  `subtitle_search {query, limit?}` searches supported external SRT and LRC
+  `subtitle_search {query, limit?}` searches supported external SRT, ASS and LRC
   files. A phrase split across two SRT cues at most 1.5 seconds apart
   returns the first cue's start. Supply a match's `start_seconds` and
   `context` to `seek_to_cue`.
@@ -529,7 +529,7 @@ it again after `subtitles_changed`. Send advanced actions through
   existing file. The current selection and delay are unchanged.
 - `scene_selection {}` is a separate metadata query. The result carries
   `source_generation`, `path` and `track_id` for the searchable primary
-  external SRT/LRC track. The last two fields are null without a supported
+  external SRT, ASS or LRC track. The last two fields are null without a supported
   absolute UTF-8 path. `subtitle_carried` is true when the session gave this
   source a subtitle, or Off, picked by hand in an earlier entry of the queue.
   `subtitle_run` is a number that stays the same while the subtitle language, or
@@ -679,6 +679,11 @@ snapshot from a query gives the session's state as of the drain.
 `film_repeated {}` says that a film of a server played to its end and begins
 again in the same open stream: the source stays and `status` never says `ended`.
 A shell that keeps the place in the film marks it as watched and follows it on.
+`film_ended {source, duration?}` says that `source` played to its honest end,
+before any event of what follows. The queue can open the next item at once:
+`status` then never says `ended`, and the snapshot already shows that item. An
+item that failed, broke off, was left with Next, or repeats in its open stream
+has no such event.
 `film_cut_short {place}` says that the connection to the server broke, with the
 place that was last played: `time_pos` can have been the target of a seek that
 never arrived.

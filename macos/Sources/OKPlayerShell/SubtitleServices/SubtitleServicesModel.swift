@@ -259,11 +259,11 @@ final class SubtitleServicesModel {
         } else {
             let reply = await serverRequest(source.location, track.index)
             guard active, !privateSession, generation == serverGeneration, !Task.isCancelled else { return }
-            guard let srt = reply?.srt, !srt.isEmpty else {
-                problem = "Jellyfin could not provide a readable SRT for this track."
+            guard let content = reply?.content else {
+                problem = "Jellyfin could not provide readable subtitles for this track."
                 return
             }
-            let copy = await JellyfinSubtitleFile.write(srt, for: track)
+            let copy = await JellyfinSubtitleFile.write(content.text, type: content.type, for: track)
             guard active, !privateSession, generation == serverGeneration, !Task.isCancelled else { return }
             guard let copy else {
                 problem = "Could not create a temporary subtitle file for this playback."

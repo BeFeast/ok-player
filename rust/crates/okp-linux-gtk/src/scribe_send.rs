@@ -916,8 +916,9 @@ fn connect(
         let (Some(dialog), Some(state)) = (closing.upgrade(), close_state.upgrade()) else {
             return glib::Propagation::Proceed;
         };
-        if dialog.busy() || dialog.link.borrow().is_some() {
-            // The work goes on and a toast tells how it ended; a finished one can be reopened.
+        if dialog.busy() || dialog.link.borrow().is_some() || dialog.again.get() {
+            // The work goes on and a toast tells how it ended; a finished one can be reopened. The
+            // button over the video goes on telling a doubt.
             window.set_visible(false);
         } else {
             close(&state, &dialog);
@@ -1742,7 +1743,7 @@ mod tests {
             );
             // The button over the video tells it too, also after a cancel, and sends nothing.
             dialog.canceled.set(true);
-            dialog.window.set_visible(false);
+            dialog.window.close();
             let button = gtk::Button::new();
             parent.set_child(Some(&button));
             let toast = Rc::new(StatusToast::new());
@@ -1821,7 +1822,8 @@ mod tests {
             dialog.send.emit_clicked();
             run_until(watched);
             assert!(!dialog.connection.get_visible());
-            jobs::deny(&mut state.borrow_mut(), SERVER, "Check the token.");
+            let asked = state.borrow().scribe_send.jobs.tokens.clone();
+            jobs::deny(&mut state.borrow_mut(), &asked, SERVER, "Check the token.");
             run_until(|| !dialog.busy());
             assert_eq!(dialog.banner_title.text(), "Scribe denied access");
             assert!(dialog.connection.get_visible() && dialog.send.get_visible());

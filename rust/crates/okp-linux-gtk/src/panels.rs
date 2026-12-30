@@ -99,10 +99,7 @@ pub(crate) fn update_up_next_panel(
                 .then(|| current_media_title(&state))
                 .filter(|title| !title.is_empty()),
             playlist: state.playlist.list().items().to_vec(),
-            titled_queue: state
-                .playlist
-                .has_entry_titles()
-                .then(|| state.playlist.queue_view(None)),
+            titled_queue: titled_queue(&state),
             queue_current,
             queue_next,
             chapters,
@@ -113,6 +110,14 @@ pub(crate) fn update_up_next_panel(
     };
 
     apply_side_panel_snapshot(controls, state, chrome, snapshot);
+}
+
+/// Up Next with the names of its rows, when they have others than their files or addresses.
+pub(crate) fn titled_queue(state: &PlayerState) -> Option<okp_session::queue::QueueView> {
+    let playlist = &state.playlist;
+    playlist
+        .has_entry_titles()
+        .then(|| playlist.queue_view(None))
 }
 
 fn apply_side_panel_snapshot(

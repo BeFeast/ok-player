@@ -32,6 +32,8 @@ final class OwnVideo: NSObject {
     @ObservationIgnored private var keptAt = Date.distantPast
     @ObservationIgnored private var time = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var note: UILabel?
+    /// Subtitles that are loading or did not load.
+    @ObservationIgnored private var captionNote: UILabel?
 
     init(session: TVSession, artwork: @escaping (String) async -> Data?) {
         self.session = session
@@ -45,15 +47,8 @@ final class OwnVideo: NSObject {
         center.addObserver(self, selector: #selector(interrupted), name: AVAudioSession.interruptionNotification, object: nil)
     }
 
-    /// What the video has and this phone does not play yet, in one sentence.
-    var missing: String? {
-        switch (session.lacks.subtitles, session.lacks.sounds) {
-        case (true, true): "This iPhone plays no subtitles yet, and only the first audio track."
-        case (true, false): "This iPhone plays no subtitles yet."
-        case (false, true): "This iPhone plays only the first audio track yet."
-        case (false, false): nil
-        }
-    }
+    /// What the viewer will look for in vain in this video.
+    var missing: String? { session.lacks.sentence }
 
     private var isInBackground: Bool { UIApplication.shared.applicationState == .background }
 
@@ -106,6 +101,7 @@ final class OwnVideo: NSObject {
         failure = nil
         isFloating = false
         note = nil
+        captionNote = nil
         lockScreen.clear()
         // Nothing sounds any more, and the last place and the end of the stream are still on their way.
         if isInBackground { takeTime() }
@@ -177,6 +173,7 @@ final class OwnVideo: NSObject {
         rests(runner, isPaused: now.status == .paused, isOpening: now.status == .opening)
         lockScreen.show(now, session.presentation?.item)
         tellWhatIsMissing(controller)
+        tellAboutCaptions(runner.note, controller)
     }
 
     // MARK: Out of sight
@@ -279,8 +276,28 @@ final class OwnVideo: NSObject {
 
     private func tellWhatIsMissing(_ controller: AVPlayerViewController) {
         guard note == nil, session.opening.picture != nil, let missing, let overlay = controller.contentOverlayView else { return }
-        let label = UILabel()
+        let label = Self.label(over: overlay)
         label.text = missing
+        label.bottomAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.bottomAnchor, constant: -90).isActive = true
+        note = label
+        UIAccessibility.post(notification: .announcement, argument: missing)
+        UIView.animate(withDuration: 0.4, delay: 6, options: []) { label.alpha = 0 }
+    }
+
+    /// Below the buttons at the top: the lines themselves come at the bottom.
+    private func tellAboutCaptions(_ text: String?, _ controller: AVPlayerViewController) {
+        guard captionNote?.text != text, let overlay = controller.contentOverlayView else { return }
+        let label = captionNote ?? Self.label(over: overlay)
+        if captionNote == nil {
+            label.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: 70).isActive = true
+            captionNote = label
+        }
+        label.text = text
+        if let text { UIAccessibility.post(notification: .announcement, argument: text) }
+    }
+
+    private static func label(over overlay: UIView) -> UILabel {
+        let label = UILabel()
         label.font = .preferredFont(forTextStyle: .footnote)
         label.textColor = .white
         label.textAlignment = .center
@@ -292,11 +309,8 @@ final class OwnVideo: NSObject {
         NSLayoutConstraint.activate([
             label.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
             label.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
-            label.bottomAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.bottomAnchor, constant: -90),
         ])
-        note = label
-        UIAccessibility.post(notification: .announcement, argument: missing)
-        UIView.animate(withDuration: 0.4, delay: 6, options: []) { label.alpha = 0 }
+        return label
     }
 
     func tryAgain() {
