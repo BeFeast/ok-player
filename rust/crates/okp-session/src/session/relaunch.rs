@@ -990,7 +990,7 @@ impl State {
         }
     }
 
-    fn capture_queue(&self) -> Option<(PathBuf, ResumeQueue)> {
+    fn capture_queue(&self, engine: &dyn Engine) -> Option<(PathBuf, ResumeQueue)> {
         let player = self.machine.machine();
         let current = player.snapshot();
         let list = self.playlist.list();
@@ -1002,8 +1002,10 @@ impl State {
         };
         // The engine drops the position of a copy that ran out before it reports the end.
         // Nor does it know the place while another stream takes over from a broken one.
+        // While a seek waits for its server the clock is at the target. Nobody has been there.
         let position = current
             .time_pos
+            .map(|at| engine.place_before_seek().unwrap_or(at))
             .or(self.pending_guest_resume)
             .or_else(|| self.playing_partial().and(self.last_vod_position));
         if !self.history.can_resume()
@@ -1171,7 +1173,11 @@ impl Session {
             // A queue that still waits for Jellyfin authorization is saved
             // for the next launch, even if its document is not back yet.
             let capture = (!queue_incomplete)
-                .then(|| state.capture_queue().or_else(|| state.capture_restoring()))
+                .then(|| {
+                    state
+                        .capture_queue(engine)
+                        .or_else(|| state.capture_restoring())
+                })
                 .flatten()
                 .or_else(|| Some((state.relaunch.profile.clone()?, waiting?)))
                 .or(page)

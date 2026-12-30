@@ -773,7 +773,10 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     let position = match waits.or(looked_up) {
         Some(row) => state.queue_resume.place_of(&row),
         None if crate::queue_resume::plays_live_page(state) => None, // it means nothing later
-        None => playback.and_then(|playback| playback.time_pos),
+        None => state
+            .mpv
+            .as_ref()
+            .and_then(crate::queue_resume::place_to_keep),
     }
     .filter(|position| position.is_finite())
     .unwrap_or(0.0)

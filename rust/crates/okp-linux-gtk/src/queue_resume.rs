@@ -1321,6 +1321,13 @@ fn address(item: PlaylistItem) -> Option<String> {
     }
 }
 
+/// Where the open title is, for a queue that is kept. While a seek waits for its server the clock is
+/// at the target, and nobody has been there.
+pub(crate) fn place_to_keep(mpv: &Mpv) -> Option<f64> {
+    let at = mpv.observed_playback_state().time_pos?;
+    Some(mpv.place_before_seek().unwrap_or(at))
+}
+
 /// The window closes: hand the queue in front to a thread that writes it, or drop what an
 /// earlier start left. Nothing is written once `grace` has passed.
 pub(crate) fn save_queue_for_next_start(
@@ -1372,8 +1379,7 @@ pub(crate) fn save_queue_for_next_start(
         .flatten();
     // While a file loads, the engine can still show the time of the one before.
     let playback = state.mpv.as_ref().filter(|_| loaded);
-    let playback = playback.map(Mpv::observed_playback_state);
-    let position = playback.and_then(|playback| playback.time_pos);
+    let position = playback.and_then(place_to_keep);
     let position = if source.as_ref().is_some_and(is_video) {
         // Until the seek to its place is asked for, the engine is at the start.
         match state.pending_resume {

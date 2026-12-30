@@ -555,7 +555,9 @@ fn a_seek_that_arrives_is_a_place_when_the_address_is_closed_at_once() {
         web.session.dispatch(&Command::SetPaused { paused });
         web.seek(500.0);
         web.until("it is there", |web| {
-            !web.session.snapshot().seeking && (web.at() - 500.0).abs() < 1.0
+            // One look: of two, the first can be from before the seek and the second from its middle.
+            let shown = web.session.snapshot();
+            !shown.seeking && shown.time_pos.is_some_and(|at| (at - 500.0).abs() < 1.0)
         });
         web.session.dispatch(&Command::Close {});
         let there = || {
@@ -563,6 +565,45 @@ fn a_seek_that_arrives_is_a_place_when_the_address_is_closed_at_once() {
                 .is_some_and(|(_, at)| (at - 500.0).abs() < 2.0)
         };
         assert!(wait_for(there), "paused {paused}: {:?}", web.history(0));
+    }
+}
+
+/// #1825: the player quits while a seek waits for a server that has gone, or right after one that
+/// arrived. The next start goes on where the film was played.
+#[test]
+fn a_quit_keeps_the_place_that_was_played() {
+    let _lock = engine_lock();
+    for (arrives, paused) in [(false, false), (false, true), (true, false), (true, true)] {
+        let page = if arrives {
+            whole(900)
+        } else {
+            breaks_at(900, 60)
+        };
+        let mut web = Web::plays(vec![page], RepeatMode::Off);
+        web.session.set_quit_save_timeout(common::WAIT_LIMIT);
+        web.seek(57.0);
+        web.until("it plays", |web| web.at() > 57.4);
+        web.session.dispatch(&Command::SetPaused { paused });
+        web.seek(800.0);
+        web.until("the clock is there", |web| {
+            let shown = web.session.snapshot();
+            shown.time_pos.is_some_and(|at| at > 700.0) && !(arrives && shown.seeking)
+        });
+        web.session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        web.host.lock().unwrap().pages[0].wall = None;
+        web.session = Session::new(&headless_config(web.dir.path())).unwrap();
+        web.session.dispatch(&Command::RestoreQueue {});
+        web.until("it is back", |web| {
+            web.session.snapshot().status == Status::Paused && web.at() > 1.0
+        });
+        let place = if arrives { 799.0..803.0 } else { 56.5..61.0 };
+        let at = web.at();
+        assert!(
+            place.contains(&at),
+            "arrives {arrives}, paused {paused}: {at}"
+        );
     }
 }
 

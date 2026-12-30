@@ -3925,3 +3925,53 @@ fn a_seek_that_arrives_in_a_restored_queue_is_kept() {
         }
     });
 }
+
+/// #1825: the player closes, or a song starts over the film, while a seek waits for a server that has
+/// gone. The film is found where it was played, and not at the target.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn what_is_kept_while_a_seek_waits_is_where_the_film_was_played() {
+    on_gtk_thread(|| {
+        for (restored, closes) in [(false, true), (true, true), (false, false), (true, false)] {
+            let case = format!("restored {restored}, closes {closes}");
+            let wall = Arc::new(AtomicUsize::new(web_bytes(60)));
+            let url = web_film(&wall);
+            let folder = tempfile::tempdir().unwrap();
+            let toast = crate::StatusToast::new();
+            let player = if restored {
+                Player::plays_web_film_again(folder.path(), &url, &toast)
+            } else {
+                Player::plays_web_film(folder.path(), &url, &toast)
+            };
+            assert!(crate::playback::seek_absolute(&player.state, 57.0));
+            player.plays_on(&toast, 57.3);
+            assert!(crate::playback::seek_absolute(&player.state, 800.0));
+            player.until("the seek waits", || {
+                player.look(&toast, true);
+                player.playback().time_pos.is_some_and(|at| at > 700.0)
+            });
+            let player = if closes {
+                player.close();
+                wall.store(usize::MAX, Ordering::SeqCst);
+                Player::plain_start(folder.path())
+            } else {
+                crate::music_lane::sync_loaded(&player.state, true); // as the window does
+                player.play_song("over.wav");
+                let parked = crate::music_lane::parked_summary(&player.state.borrow());
+                let (_, _, at) = parked.expect("the film waits under the song");
+                assert!((56.5..61.0).contains(&at), "{at}: {case}");
+                wall.store(usize::MAX, Ordering::SeqCst);
+                player.return_to_film();
+                player
+            };
+            player.until("the film is back", || {
+                player.look(&toast, true);
+                player.load_state() == network_media::MediaLoadState::Playing
+                    && player.state.borrow().current_url.as_deref() == Some(url.as_str())
+                    && player.playback().time_pos.is_some_and(|at| at > 1.0)
+            });
+            let at = player.playback().time_pos.unwrap();
+            assert!((56.5..64.0).contains(&at), "{at}: {case}");
+        }
+    });
+}

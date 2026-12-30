@@ -184,6 +184,11 @@ pub(crate) trait Engine: Send + Sync {
         None
     }
 
+    /// Where the open file was played before a seek that has not arrived.
+    fn place_before_seek(&self) -> Option<f64> {
+        None
+    }
+
     /// From the end that is held to the start.
     fn start_again(&self) -> Result<(), String> {
         Err("this engine cannot start a file again".to_owned())
@@ -2026,6 +2031,10 @@ impl Engine for MpvEngine {
 
     fn last_place(&self) -> Option<f64> {
         self.mpv.last_place()
+    }
+
+    fn place_before_seek(&self) -> Option<f64> {
+        self.mpv.place_before_seek()
     }
 
     fn start_again(&self) -> Result<(), String> {
