@@ -11,6 +11,8 @@ struct TVGrant: Codable, Equatable {
     let credential: String
     var route: [String: String]?
     var privateLibraries: [String] = []
+    /// The libraries chosen on a device that shows only those. Nil until somebody was asked.
+    var allowedLibraries: [String]?
 
     static func enroll(file: Data) throws -> TVGrant {
         guard var fields = try JSONSerialization.jsonObject(with: file) as? [String: Any] else {
