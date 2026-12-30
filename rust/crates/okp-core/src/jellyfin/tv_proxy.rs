@@ -3,6 +3,7 @@
 //! The authenticated transport, query strings and upstream errors stay here.
 use super::{
     Failure,
+    tv_parts::{Cuts, Parts},
     tv_subtitles::{Asked, Report, Subtitles},
 };
 use crate::sha256sums::sha256_hex;
@@ -11,7 +12,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -34,6 +35,13 @@ pub(super) struct Times {
     segment: Option<u64>,
 }
 
+/// Where a film opens, and what its list of parts is made of.
+pub(super) struct Opening {
+    /// Seconds from the start of the film.
+    pub(super) start: f64,
+    pub(super) cuts: Cuts,
+}
+
 pub(super) struct Proxy {
     times: Arc<Mutex<Times>>,
     subtitles: Arc<Subtitles>,
@@ -47,7 +55,7 @@ impl Proxy {
         origin: &str,
         item: Uuid,
         master: &str,
-        start: f64,
+        Opening { start, cuts }: Opening,
         subtitles: Subtitles,
         get: impl Fn(&str, Option<&str>) -> Result<Response<ureq::Body>, Failure>
         + Send
@@ -82,6 +90,8 @@ impl Proxy {
             } else {
                 0.0
             },
+            cuts,
+            listed: OnceLock::new(),
             first: Mutex::default(),
             times: Arc::default(),
             subtitles: Arc::clone(&subtitles),
@@ -388,6 +398,9 @@ enum First {
 struct Session {
     /// Seconds from the start of the video.
     start: f64,
+    cuts: Cuts,
+    /// The parts of the server's list, once it has come.
+    listed: OnceLock<Parts>,
     first: Mutex<First>,
     times: Arc<Mutex<Times>>,
     subtitles: Arc<Subtitles>,
@@ -419,6 +432,24 @@ fn valid_range(range: &str) -> bool {
 }
 
 impl Session {
+    fn parts(&self) -> Option<&Parts> {
+        match &self.cuts {
+            Cuts::Here(parts) => Some(parts),
+            Cuts::Listed => self.listed.get(),
+            Cuts::Unknown => None,
+        }
+    }
+
+    fn read(&self, path: &str, range: Option<&str>) -> Result<Response<ureq::Body>, Failure> {
+        if let Some(earlier) = self.parts().and_then(|parts| parts.before(path))
+            && let Ok(response) = (self.get)(&earlier, None)
+        {
+            // ffmpeg is past it when all of it is here.
+            let _ = io::copy(&mut response.into_body().into_reader(), &mut io::sink());
+        }
+        (self.get)(path, range)
+    }
+
     fn fetch(
         &self,
         name: &str,
@@ -433,7 +464,7 @@ impl Session {
             let mut first = self.first.lock().unwrap();
             if let First::Listed(..) = &*first
                 && let First::Listed(name, path) = std::mem::replace(&mut *first, First::Spent)
-                && let Ok(response) = (self.get)(&path, None)
+                && let Ok(response) = self.read(&path, None)
             {
                 self.times.lock().unwrap().segment = Some(millis(asked));
                 *first = First::Waiting(name, response);
@@ -447,7 +478,7 @@ impl Session {
             }
         }
         let asked = Instant::now();
-        let response = (self.get)(path, range);
+        let response = self.read(path, range);
         let mut times = self.times.lock().unwrap();
         let time = if name.ends_with("/master.m3u8") {
             &mut times.master
@@ -597,6 +628,17 @@ impl Session {
             if body.len() as u64 > MAX_MANIFEST {
                 return reject(&mut stream, "502 Bad Gateway");
             }
+            if !name.ends_with("/master.m3u8") {
+                match &self.cuts {
+                    Cuts::Here(parts) => body = parts.list(&body).unwrap_or(body),
+                    Cuts::Listed => {
+                        if let Some(parts) = Parts::listed(&body) {
+                            let _ = self.listed.set(parts);
+                        }
+                    }
+                    Cuts::Unknown => (),
+                }
+            }
             let mut routes = self.routes.lock().unwrap();
             let Ok(mut data) = routes.rewrite(&body, name.ends_with("/master.m3u8")) else {
                 drop(routes);
@@ -694,7 +736,7 @@ mod tests {
         let (notify, stopped) = mpsc::channel();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let proxy = Proxy::start(ORIGIN, id, &master, 0.0, Subtitles::default(), move |path, range| {
+        let proxy = Proxy::start(ORIGIN, id, &master, at(0.0), Subtitles::default(), move |path, range| {
             seen.lock().unwrap().push((path.to_owned(), range.map(str::to_owned)));
             let reply = Response::builder().header("Set-Cookie", "secret");
             Ok(if path.contains("master.m3u8") {
@@ -772,7 +814,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             move |path, _| {
                 sent.send(path.to_owned()).unwrap();
@@ -816,7 +858,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             move |path, _| {
                 sent.send(path.to_owned()).unwrap();
@@ -874,7 +916,7 @@ mod tests {
                 ORIGIN,
                 id,
                 &format!("/Videos/{id}/master.m3u8"),
-                22.0,
+                at(22.0),
                 Subtitles::of(
                     &source,
                     "edition",
@@ -925,7 +967,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             move |_, _| Ok(Response::new(ureq::Body::builder().data(list))),
             || {},
@@ -954,7 +996,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::of(
                 &source,
                 "edition",
@@ -1028,6 +1070,61 @@ mod tests {
         assert!(load(&url, &lists[0].replace("subtitles-0", "subtitles-9"), "").contains("404"));
     }
 
+    fn at(start: f64) -> Opening {
+        Opening {
+            start,
+            cuts: Cuts::Unknown,
+        }
+    }
+
+    /// A part from which the server would count wrong is asked for after an earlier one, also when
+    /// it is the first that is played.
+    #[test]
+    fn the_server_reaches_a_part_between_close_key_frames_from_an_earlier_one() {
+        let id = Uuid::new_v4();
+        let asked = Asked::default();
+        let seen = Arc::clone(&asked);
+        let parts = Parts::of(vec![0.0, 5.0, 9.0, 9.4, 14.0], 20.0).unwrap();
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            Opening {
+                start: 0.0,
+                cuts: Cuts::Here(parts),
+            },
+            Subtitles::default(),
+            move |path, _| {
+                if let Some((_, part)) = path.split_once("hls1/main/") {
+                    seen.lock()
+                        .unwrap()
+                        .push(part.split('.').next().unwrap().to_owned());
+                }
+                Ok(Response::new(ureq::Body::builder().data(film(path))))
+            },
+            || (),
+        )
+        .unwrap();
+        let get = |uri: &str| {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent();
+            let mut response = agent.get(uri).call().unwrap();
+            response.body_mut().read_to_string().unwrap()
+        };
+        let origin = &proxy.url()[..proxy.url()[7..].find('/').unwrap() + 7];
+        let master = get(proxy.url());
+        let list = get(&format!("{origin}{}", master.lines().last().unwrap()));
+        let paths: Vec<_> = list.lines().filter(|line| line.starts_with('/')).collect();
+        assert_eq!(paths.len(), 5, "{list}");
+        for (part, expected) in [(1, vec!["1"]), (2, vec!["1", "2"]), (3, vec!["3"])] {
+            asked.lock().unwrap().clear();
+            assert_eq!(get(&format!("{origin}{}", paths[part])), "part");
+            assert_eq!(*asked.lock().unwrap(), expected);
+        }
+    }
+
     /// What Jellyfin 12.4 answers for a copied HDR film.
     fn film(path: &str) -> &'static str {
         if path.contains("master.m3u8") {
@@ -1067,8 +1164,16 @@ mod tests {
             seen.lock().unwrap().push(name.to_owned());
             Ok(Response::new(ureq::Body::builder().data(film(path))))
         };
-        let proxy =
-            Proxy::start(ORIGIN, id, &master, start, Subtitles::default(), get, || {}).unwrap();
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &master,
+            at(start),
+            Subtitles::default(),
+            get,
+            || {},
+        )
+        .unwrap();
         let url = proxy.url().parse().unwrap();
         (proxy, url, asked)
     }
@@ -1193,7 +1298,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            0.0,
+            at(0.0),
             Subtitles::default(),
             |_, _| {
                 Ok(Response::builder()

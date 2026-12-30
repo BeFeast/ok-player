@@ -1100,6 +1100,78 @@ fn tv_plays_granted_camera_video_with_hls_and_stops_only_that_session() {
     }
 }
 
+/// The clock and the picture were minutes apart after a seek: the server lists equal parts.
+#[test]
+fn a_copied_mp4_film_is_listed_by_its_key_frames() {
+    let item = format!("{:032x}", 2);
+    let index = crate::jellyfin::mp4::tests::index(&[1, 11, 41]);
+    let film = |container: &str| {
+        json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+            "RunTimeTicks":1_000_000_000_u64,"Container":container,"Size":index.len(),
+            "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Profile":"High","Level":40,
+                "Width":1920,"Height":1080,"VideoRangeType":"SDR"}]}]})
+        .to_string()
+    };
+    let equal = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nhls1/main/0.mp4?runtimeTicks=0\n\
+        #EXTINF:6,\nhls1/main/1.mp4?runtimeTicks=60000000\n#EXT-X-ENDLIST\n";
+    for (container, own) in [("mov,mp4,m4a,3gp,3g2,mj2", true), ("mkv", false)] {
+        let mut replies = vec![
+            body(LOGIN),
+            page(vec![root(1, "Clips", "homevideos")]),
+            page(vec![child(1, 2, "Clip", "Video")]),
+            body(&film(container)),
+        ];
+        if own {
+            replies.push((206, index[..16].to_vec()));
+            replies.push((206, index[8..].to_vec()));
+        }
+        replies.push(body(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?x=1\n",
+        ));
+        replies.push(body(equal));
+        replies.push((204, vec![]));
+        let (origin, calls) = serve(replies);
+        let mut client = Jellyfin::default();
+        login(&mut client, &origin);
+        configure(&mut client, false);
+        children(&mut client, 1, 1, 0);
+        let reply = request(&mut client, json!({"action":"tvplay","id":item}));
+        assert_eq!(reply["copied"], true, "{reply}");
+        let get = |uri: &str| {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent();
+            let mut response = agent.get(uri).call().unwrap();
+            response.body_mut().read_to_string().unwrap()
+        };
+        let url = reply["stream"].as_str().unwrap();
+        let origin = &url[..url[7..].find('/').unwrap() + 7];
+        let list = get(&format!("{origin}{}", get(url).lines().last().unwrap()));
+        let lengths: Vec<_> = list
+            .lines()
+            .filter_map(|line| line.strip_prefix("#EXTINF:"))
+            .collect();
+        if own {
+            assert_eq!(
+                lengths,
+                ["10.000000,", "30.000000,", "60.000000,"],
+                "{list}"
+            );
+        } else {
+            assert_eq!(lengths, ["6,", "6,"], "{list}");
+        }
+        request(&mut client, json!({"action":"tvstop"}));
+        let asked = calls.join().unwrap();
+        let master = asked
+            .iter()
+            .find(|c| c.line.contains("master.m3u8"))
+            .unwrap();
+        // Also Matroska: after a seek the parts have to be the same as from the beginning.
+        assert!(master.line.contains("SegmentLength=1&"), "{}", master.line);
+    }
+}
+
 #[test]
 fn the_server_draws_a_track_of_pictures_into_the_film_when_it_is_chosen() {
     let item = format!("{:032x}", 2);

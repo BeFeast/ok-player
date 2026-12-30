@@ -102,6 +102,12 @@ pub(super) struct Format {
 }
 
 impl Format {
+    /// Short parts, for a list that is made here.
+    pub(super) fn cut_at_every_key_frame(&mut self) {
+        let parts = super::tv_parts::LENGTH;
+        self.query = self.query.replace("SegmentLength=6", parts);
+    }
+
     /// What the times of its segments count from.
     pub(super) fn clock(&self) -> super::tv_subtitles::Clock {
         if self.query.contains("SegmentContainer=mp4") {

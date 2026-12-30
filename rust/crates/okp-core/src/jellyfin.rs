@@ -40,6 +40,7 @@ pub(crate) mod tests;
 mod transport;
 mod trickplay;
 mod tv_format;
+mod tv_parts;
 mod tv_proxy;
 mod tv_subtitles;
 mod viewing;

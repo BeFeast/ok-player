@@ -665,10 +665,22 @@ impl Server {
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
         let id = super::direct::file_source_id(source).ok_or(Failure::NoDirectPlay)?;
         let drawn = super::tv_subtitles::drawable(source, drawn);
-        let format = match drawn {
+        let mut format = match drawn {
             Some(track) => super::tv_format::draw(source, tv, track),
             None => super::tv_format::choose(source, tv, safe),
         };
+        // Only a copy is cut where the film allows it. An encoder can cut anywhere.
+        let copied = format.copies_video && tv.is_avplayer();
+        let cuts = if copied && super::tv_parts::is_listed(source) {
+            super::tv_parts::Cuts::Listed
+        } else if copied && super::tv_parts::wanted(source) {
+            self.tv_parts(item, source, id)
+        } else {
+            super::tv_parts::Cuts::Unknown
+        };
+        if !matches!(cuts, super::tv_parts::Cuts::Unknown) {
+            format.cut_at_every_key_frame();
+        }
         // Media3 has a menu of its own to build first, so only AVPlayer is offered them.
         let subtitles = if tv.is_avplayer() {
             Subtitles::of(source, id, format.clock(), drawn.is_some())
@@ -688,7 +700,7 @@ impl Server {
             self.origin(),
             item,
             &master,
-            start,
+            super::tv_proxy::Opening { start, cuts },
             subtitles,
             move |path, range| reader.tv_resource(path, range),
             move || {
@@ -704,6 +716,31 @@ impl Server {
             },
         )
         .map(|stream| (stream, format.copies_video))
+    }
+
+    /// Unknown if the index of the film cannot be read. Then it plays by the list of the server.
+    fn tv_parts(&self, item: Uuid, source: &Value, id: &str) -> super::tv_parts::Cuts {
+        let length = source["Size"].as_u64().unwrap_or(0);
+        let seconds = source["RunTimeTicks"].as_u64().unwrap_or(0) as f64 / 1e7;
+        let read = |from: u64, to: u64| {
+            let wrong = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+            let route = MediaRoute::Video;
+            let reply = self
+                .media_range(item, id, route, from, to - 1, None)
+                .map_err(|_| wrong())?;
+            let mut bytes = Vec::new();
+            let mut body = reply.into_body().into_reader().take(to - from + 1);
+            body.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 == to - from {
+                Ok(bytes)
+            } else {
+                Err(wrong())
+            }
+        };
+        super::mp4::keyframes(length, read)
+            .ok()
+            .and_then(|keys| super::tv_parts::Parts::of(keys, seconds))
+            .map_or(super::tv_parts::Cuts::Unknown, super::tv_parts::Cuts::Here)
     }
 
     fn tv_resource(
