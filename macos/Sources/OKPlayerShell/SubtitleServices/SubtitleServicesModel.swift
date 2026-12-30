@@ -16,11 +16,19 @@ final class SubtitleServicesModel {
         let choice: SubtitleAudio.Choice?
         let start, end: Double
         var youtube = false
+        /// The viewer sends it although Scribe may have it already.
+        var again = false
         var label: String { choice?.label ?? (youtube ? "Audio of this YouTube video" : "Jellyfin default audio") }
     }
 
     static let notConfigured = "Scribe is not configured. Enter the server address and an access token, or set up the trusted network route."
     static let canceled = "Transcription canceled."
+    /// What will happen, and no more: without the token nobody can ask a server that wants one.
+    static func comesByItself(lasting: Bool) -> String {
+        lasting
+            ? "You can close this window and the player. The text comes to this video by itself when it is ready."
+            : "You can close this window. The text comes to this video by itself while the player runs. After a restart, open this window again and enter the token."
+    }
 
     typealias Request = (Data) async -> SubtitleServicesReply
     typealias ServerRequest = @MainActor (String, Int32) async -> JellyfinSubtitleReply?
@@ -55,6 +63,8 @@ final class SubtitleServicesModel {
                 reference = ""
                 confirmation = nil
                 unsent = nil
+                inDoubt = false
+                isKnown = false
             }
         }
     }
@@ -69,6 +79,10 @@ final class SubtitleServicesModel {
     /// Confirmed, but YouTube did not give the sound, so nothing was sent. It can be tried again
     /// without another confirmation.
     private(set) var unsent: Confirmation?
+    /// Scribe may have this video. The viewer can look there, or send it all the same.
+    private(set) var inDoubt = false
+    /// The player knows of a job of this video, or of an upload. The viewer can have it forgotten.
+    private(set) var isKnown = false
     private(set) var tracks: [SubtitleAudio.Choice] = []
     private(set) var serverTracks: [JellyfinSubtitleTrack] = []
     /// The one chosen on the page of the film.
@@ -93,6 +107,9 @@ final class SubtitleServicesModel {
     private let playbackFiles: JellyfinSubtitleFiles
     private let playbackStore: SessionStore?
     private let cancelTranscription: () -> Void
+    /// Scribe has the audio of this YouTube video. The player follows the job, not this window.
+    private let sent: (_ server: String, _ token: String) -> Void
+    private let forgetVideo: () async -> Bool
 
     /// The search language for the subtitle language of Settings, such as `ru,rus`.
     static func language(preferred: String?) -> String {
@@ -105,9 +122,13 @@ final class SubtitleServicesModel {
          playbackFiles: JellyfinSubtitleFiles? = nil, playbackStore: SessionStore? = nil,
          serverRequest: @escaping ServerRequest = JellyfinSubtitleReply.read,
          cancelTranscription: @escaping () -> Void = {},
+         sent: @escaping (_ server: String, _ token: String) -> Void = { _, _ in },
+         forgetVideo: @escaping () async -> Bool = { true },
          send: @escaping Request) {
         self.source = source
         self.cancelTranscription = cancelTranscription
+        self.sent = sent
+        self.forgetVideo = forgetVideo
         isYouTube = source.isYouTubeVideoPage
         let movieDuration = duration.isFinite ? max(duration, 0) : 0
         self.duration = movieDuration
@@ -372,11 +393,32 @@ final class SubtitleServicesModel {
         }
     }
 
-    func prepare() async { confirmation = await checkedPlan() }
+    func prepare() async { confirmation = await checkedPlan(again: false) }
+
+    /// The viewer knows that Scribe may have this video, and is asked once more before it is sent.
+    func sendAgain() async {
+        guard inDoubt else { return }
+        confirmation = await checkedPlan(again: true)
+    }
+
+    /// Remove what this computer knows of the video. Scribe keeps its own.
+    func forget() async {
+        guard isKnown, !busy else { return }
+        guard await forgetVideo() else {
+            problem = "Could not remove the transcripts on this computer."
+            return
+        }
+        stopWatching()
+        isKnown = false
+        inDoubt = false
+        job = ""
+        problem = nil
+        note = "Forgotten on this computer. What Scribe has stays there. Sending this video again may cost money again."
+    }
 
     func tryAgain() async {
         guard let agreed = unsent else { return }
-        guard let plan = await checkedPlan() else { return }
+        guard let plan = await checkedPlan(again: agreed.again) else { return }
         // The viewer agreed to this server and this interval, and to nothing else.
         if plan.origin == agreed.origin, plan.start == agreed.start, plan.end == agreed.end {
             await generate(plan)
@@ -385,7 +427,7 @@ final class SubtitleServicesModel {
         }
     }
 
-    private func checkedPlan() async -> Confirmation? {
+    private func checkedPlan(again: Bool) async -> Confirmation? {
         guard active, !privateSession else { return nil }
         guard configured else {
             problem = Self.notConfigured
@@ -395,9 +437,30 @@ final class SubtitleServicesModel {
         guard isStream || choice != nil,
               let reply = await perform("prepare", isYouTube ? "Checking the video…" : "Checking the interval…",
                                         ["server": server, "token": token, "start": start, "end": end,
-                                         "duration": duration], online: true),
-              let origin = reply.origin, let start = reply.start, let end = reply.end else { return nil }
-        return Confirmation(origin: origin, choice: choice, start: start, end: end, youtube: isYouTube)
+                                         "duration": duration, "again": again], online: true) else { return nil }
+        inDoubt = false
+        if reply.doubt != nil {
+            inDoubt = true
+            isKnown = true
+            unsent = nil
+            problem = reply.message
+            // The player goes on asking about a job that is there.
+            if let id = reply.job, id > 0, reply.doubt != "failed" { sent(server, token) }
+            return nil
+        }
+        if let known = reply.known {
+            isKnown = true
+            job = String(known)
+            unsent = nil
+            note = reply.ready == true
+                ? "Scribe has transcribed this video already. Its text is in the subtitle menu when the video plays."
+                : "This video is already at Scribe, job \(known). Nothing is sent again. \(Self.comesByItself(lasting: reply.lasting == true))"
+            sent(server, token)
+            return nil
+        }
+        guard let origin = reply.origin, let start = reply.start, let end = reply.end else { return nil }
+        return Confirmation(origin: origin, choice: choice, start: start, end: end, youtube: isYouTube,
+                            again: again)
     }
 
     /// No upload until the user has reviewed the origin, audio and archive policy.
@@ -436,13 +499,21 @@ final class SubtitleServicesModel {
         guard let reply = await perform("upload", "Sending audio to Scribe…",
                                         ["server": plan.origin, "token": token, "audio": clip?.url.path ?? ""],
                                         online: true) else {
-            if note == nil && problem != Self.canceled {
+            // The core knows for a YouTube video whether anything has left.
+            if note == nil && problem != Self.canceled && !isYouTube {
                 note = "Check Scribe Library before retrying. The server may have received the audio."
             }
             return
         }
         offset = String(plan.start)
         reference = ""
+        if reply.remembered == true, reply.status != "failed", let id = reply.job {
+            job = String(id)
+            isKnown = true
+            note = "Scribe job \(id) · \(reply.status ?? "queued"). \(Self.comesByItself(lasting: reply.lasting == true))"
+            sent(plan.origin, token)
+            return
+        }
         updateJob(reply)
         if reply.status != "failed" { watching = reply.job }
     }
@@ -488,7 +559,7 @@ final class SubtitleServicesModel {
             problem = "\(state). Check the job in Scribe."
         } else {
             page = .scribe
-            // The player does not remember the job yet, and it may have cost money.
+            // The job could not be kept on this computer, and it may have cost money.
             note = isYouTube
                 ? "\(state). Keep this video and this window open: the text arrives here. Otherwise find job \(id) in Scribe."
                 : "\(state). Closing this window does not cancel the job."
@@ -516,6 +587,10 @@ final class SubtitleServicesModel {
         }
         let reply = await send(data)
         guard active, !(online && privateSession) else {
+            // Another video plays, but this one was accepted: the player follows it all the same.
+            if reply.remembered == true, let server = fields["server"] as? String {
+                sent(server, fields["token"] as? String ?? "")
+            }
             if let id = reply.job, uploading, !closed, !privateSession {
                 job = String(id)
                 note = "Scribe accepted job \(id) for the previous movie. Check it in Scribe Library."
@@ -525,7 +600,11 @@ final class SubtitleServicesModel {
             }
             return nil
         }
-        if let error = reply.error { problem = error; return nil }
+        if let error = reply.error {
+            problem = error
+            if reply.doubt != nil { (inDoubt, isKnown) = (true, true) }
+            return nil
+        }
         return reply
     }
 }

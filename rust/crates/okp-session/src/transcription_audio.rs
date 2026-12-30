@@ -34,7 +34,7 @@ const NOT_PUBLIC: &str = "Only a public YouTube video can be sent for transcript
 const UNKNOWN: &str =
     "Could not read the page of this video on YouTube. Nothing was sent. Check the connection.";
 const FAILED: &str = "YouTube did not give the audio of this video. Nothing was sent to Scribe. \
-     Try again later.";
+     You can try again now or later.";
 const LIVE: &str = "This is a live stream, or one that has just ended. Try again when YouTube has the \
      whole video. Nothing was sent.";
 const NO_AUDIO: &str = "This video has no audio stream to send for transcription.";

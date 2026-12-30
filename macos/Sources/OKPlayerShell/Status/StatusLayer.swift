@@ -192,8 +192,8 @@ final class StatusLayer {
     }
 
     /// Show a short notice. The one way for any part of the shell to toast.
-    func show(toast text: String, thumbnail: NSImage? = nil) {
-        toast.show(text, thumbnail: thumbnail)
+    func show(toast text: String, thumbnail: NSImage? = nil, dwell: TimeInterval = Toast.dwell) {
+        toast.show(text, thumbnail: thumbnail, dwell: dwell)
     }
 
     /// Show an interactive saved-screenshot toast with a mini-thumbnail and clickable Finder reveal path.

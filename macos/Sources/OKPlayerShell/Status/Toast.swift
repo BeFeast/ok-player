@@ -25,6 +25,9 @@ final class Toast {
     /// How long an interactive saved-screenshot toast stays up so the user can click to reveal.
     static let interactiveDwell: TimeInterval = 5.0
 
+    /// How long a sentence stays that is told once and asks the viewer to do something.
+    static let sentenceDwell: TimeInterval = 5.0
+
     /// The line showing, or `nil`.
     private(set) var text: String?
     /// The full presentation currently showing, or `nil`.
@@ -39,7 +42,7 @@ final class Toast {
         self.timer = timer
     }
 
-    func show(_ text: String, thumbnail: NSImage? = nil) {
+    func show(_ text: String, thumbnail: NSImage? = nil, dwell: TimeInterval = Toast.dwell) {
         let line = Toast.oneLine(text)
         guard !line.isEmpty else { return }
         let next = Content(text: line, prefix: nil, actionLabel: nil, revealPath: nil, thumbnail: thumbnail)
@@ -47,7 +50,7 @@ final class Toast {
         self.content = next
         onContentChange?(next)
         onChange?(line)
-        timer.schedule(after: Toast.dwell) { [weak self] in self?.dismiss() }
+        timer.schedule(after: dwell) { [weak self] in self?.dismiss() }
     }
 
     func showSavedScreenshot(path: String, displayPath: String, thumbnail: NSImage?) {
