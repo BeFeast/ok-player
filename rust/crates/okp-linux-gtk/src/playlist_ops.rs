@@ -2709,7 +2709,6 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.started_again();
     }
-    state.server_subtitles.clear();
     state.current_engine_entry = None;
     state.current_video_dimensions = None;
     state

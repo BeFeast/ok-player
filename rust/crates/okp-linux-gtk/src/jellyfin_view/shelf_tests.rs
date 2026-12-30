@@ -5,6 +5,7 @@
 
 mod folder_queue;
 mod resumed_queue;
+mod server_subtitles;
 
 use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop};
@@ -72,6 +73,9 @@ struct Host {
     media: Vec<u8>,
     /// The one film that is another file.
     other_media: Mutex<Option<(String, Vec<u8>)>>,
+    /// These subtitle files do not come yet, and those are damaged, by their numbers.
+    slow_subtitles: Mutex<HashSet<String>>,
+    damaged_subtitles: Mutex<HashSet<String>>,
     /// The account that signs in.
     account: AtomicU8,
     /// Every answer is an error, or that the sign-in is no longer good.
@@ -133,6 +137,8 @@ impl Server {
             lines: Mutex::default(),
             media,
             other_media: Mutex::default(),
+            slow_subtitles: Mutex::default(),
+            damaged_subtitles: Mutex::new(HashSet::from(["2".to_owned()])),
             account: AtomicU8::new(1),
             away: AtomicBool::new(false),
             hangs: AtomicBool::new(false),
@@ -248,7 +254,13 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (401, String::new(), Vec::new())
     } else if let Some((_, file)) = route.split_once("/Subtitles/") {
         let text = "1\n00:00:00,000 --> 00:01:40,000\nA line\n";
-        let damaged = file.starts_with("2/");
+        let number = file.split('/').next().unwrap_or_default();
+        while host.slow_subtitles.lock().unwrap().contains(number)
+            && !host.stop.load(Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let damaged = host.damaged_subtitles.lock().unwrap().contains(number);
         let text = if damaged { "<html>no</html>" } else { text };
         (200, String::new(), text.into())
     } else if route.contains("/Videos/") && host.hangs.load(Ordering::SeqCst) {

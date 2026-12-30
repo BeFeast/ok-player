@@ -54,6 +54,11 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
 
 /// Take the rows that `gone` names out of the parked queue, and the queue with its last one.
 pub(crate) fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> bool) {
+    drop_rows(state, gone);
+    crate::file_choices::drop_files_of_gone_film(state);
+}
+
+fn drop_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> bool) {
     let resumes = state.settings.resume_enabled() && !state.private_session;
     if let Some(parked) = state.lanes.parked_mut() {
         let before = parked.queue.list().current().cloned();
@@ -248,6 +253,7 @@ pub(crate) fn start_lane(
     let parked_opened_as = state.borrow().parked_opened_as.clone();
     let parked_row_is_new = state.borrow().parked_row_is_new;
     let parked_choices = std::mem::take(&mut state.borrow_mut().parked_choices);
+    let parked_subtitles = state.borrow_mut().parked_subtitles.take();
     let outgoing = match change {
         LaneChange::ParkAndStart => park_loaded(state),
         _ => None,
@@ -273,6 +279,7 @@ pub(crate) fn start_lane(
         }
         if outgoing.is_none() {
             state_mut.parked_choices = parked_choices; // still the same one
+            state_mut.parked_subtitles = parked_subtitles;
         }
         video_or_album_starts(&mut state_mut, lane, outgoing);
         drop(state_mut);
@@ -284,6 +291,10 @@ pub(crate) fn start_lane(
         state_mut.parked_opened_as = parked_opened_as;
         state_mut.parked_row_is_new = parked_row_is_new;
         let set_aside = std::mem::replace(&mut state_mut.parked_choices, parked_choices);
+        let files = std::mem::replace(&mut state_mut.parked_subtitles, parked_subtitles);
+        if let Some(files) = files {
+            state_mut.server_subtitles = files.loader;
+        }
         state_mut.choices = if outgoing.is_some() {
             set_aside
         } else {
@@ -420,6 +431,7 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     let opened_as = state.borrow_mut().parked_opened_as.take();
     let was_held = opened_as.as_ref().is_some_and(OpenedAs::was_held);
     let choices = std::mem::take(&mut state.borrow_mut().parked_choices);
+    let subtitles = state.borrow_mut().parked_subtitles.take();
     let outgoing = park_loaded(state);
     let Some(incoming) = state.borrow_mut().lanes.swap(outgoing) else {
         return false;
@@ -468,6 +480,10 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
             let mut state = state.borrow_mut();
             if !row_is_new {
                 give_back(&mut state);
+                if let Some(mut files) = subtitles {
+                    files.loader.loads_again();
+                    state.server_subtitles = files.loader;
+                }
             }
             if state.private_session {
                 state.playlist.keep_private(); // the session shows it from now on
@@ -503,6 +519,10 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     give_back(&mut state);
     let state = &mut *state;
     std::mem::swap(&mut state.choices, &mut state.parked_choices);
+    let files = std::mem::replace(&mut state.parked_subtitles, subtitles);
+    if let Some(files) = files {
+        state.server_subtitles = files.loader;
+    }
     state.remote.parked_again(unnamed);
     if state.source_generation != before {
         // Its failure card is in front, and names it.
@@ -771,6 +791,7 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     state.parked_opened_as = state.history.opened_as();
     state.parked_row_is_new = false;
     state.parked_choices = std::mem::take(&mut state.choices);
+    crate::file_choices::park_server_subtitles(state);
     // An open that was still being read gives way to what is chosen now. A queue that waits for it
     // would not come back at the next start. The folder of the film itself is read to its end.
     if state.playlist.is_opening() {

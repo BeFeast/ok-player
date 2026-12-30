@@ -3677,3 +3677,33 @@ fn a_song_that_is_cut_short_goes_on_with_play() {
         server.never_heard_of_playback();
     });
 }
+
+/// #1753: such a film stays under the song when its account has gone, but not its subtitle files.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_subtitle_files_of_a_film_that_waits_for_its_account_are_gone() {
+    on_gtk_thread(|| {
+        let mut sea = reported(film(FILM, "A Night at Sea"), 60.0);
+        sea["MediaStreams"] = json!([{"Type":"Subtitle","IsExternal":true,
+            "IsTextSubtitleStream":true,"Codec":"subrip","Index":0,"Language":"heb"}]);
+        let server = Server::start(vec![sea]);
+        let folder = tempfile::tempdir().unwrap();
+        Player::watched(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.sign_in(&server);
+        film_has_loaded(&player);
+        after_polls(&player, "the file is there", || {
+            subtitles_of(&player).0 == ["heb"]
+        });
+        let tracks = crate::track_popovers::read_tracks(&player.state);
+        let mut files = tracks.into_iter().filter_map(|it| it.external_filename);
+        let file = PathBuf::from(files.next().unwrap());
+        player.play_song("song.wav");
+        film_has_loaded(&player);
+        assert!(file.exists(), "it waits with the film");
+        player.library.sign_out();
+        assert_eq!(player.lanes(), (MediaLane::Music, Some(MediaLane::Video)));
+        assert!(!file.exists());
+    });
+}

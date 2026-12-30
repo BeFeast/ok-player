@@ -2243,6 +2243,16 @@ impl Mpv {
         self.pump.as_ref().and_then(EventPump::inspect_media_info)
     }
 
+    /// The last sample, without asking for another.
+    pub fn inspected_media_info(&self) -> Option<(i64, MediaInfo)> {
+        self.pump.as_ref().and_then(EventPump::inspected_media_info)
+    }
+
+    /// Whether the sample that [`Self::inspect_media_info`] asked for is still being taken.
+    pub fn is_inspecting(&self) -> bool {
+        self.pump.as_ref().is_some_and(EventPump::is_inspecting)
+    }
+
     /// Drain the lifecycle events (`FileLoaded`/`EndFile`/`Shutdown`) the pump
     /// has queued since the last call, oldest first.
     pub fn take_lifecycle_events(&self) -> Vec<MpvEvent> {

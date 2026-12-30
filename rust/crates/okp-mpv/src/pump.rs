@@ -269,6 +269,7 @@ struct PumpShared {
     wayland_presentation_feedback: Mutex<Vec<WaylandPresentationFeedback>>,
     diagnostic_messages: Mutex<VecDeque<String>>,
     media_source: Mutex<Option<PathBuf>>,
+    /// Set from the request until the sample is there: another request meanwhile adds none.
     inspect_statistics: AtomicBool,
     /// The last finite duration observed for the current entry, so `EndFile` can
     /// report how long the ended source was even though mpv has already unloaded
@@ -555,8 +556,18 @@ impl EventPump {
             *lock(&self.shared.wake) = true;
             self.shared.condvar.notify_one();
         }
+        self.inspected_media_info()
+    }
+
+    /// The last sample, with the entry that it is of. Asks for none.
+    pub(crate) fn inspected_media_info(&self) -> Option<(i64, MediaInfo)> {
         let snapshot = lock(&self.shared.snapshot);
         snapshot.media_info_entry.zip(snapshot.media_info.clone())
+    }
+
+    /// Whether the sample that was asked for is still being taken.
+    pub(crate) fn is_inspecting(&self) -> bool {
+        self.shared.inspect_statistics.load(Ordering::Acquire)
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -1478,7 +1489,7 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
         let chapters = reader.chapters().unwrap_or_default();
         lock(&shared.snapshot).chapters = chapters;
     }
-    let inspect = shared.inspect_statistics.swap(false, Ordering::Relaxed);
+    let inspect = shared.inspect_statistics.load(Ordering::Relaxed);
     let entry = if flags.media_info || inspect {
         loaded.filter(|id| reader.playing_entry_id() == Some(*id))
     } else {
@@ -1509,6 +1520,9 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
                 info.sections.push(statistics);
             }
         }
+    }
+    if inspect {
+        shared.inspect_statistics.store(false, Ordering::Release);
     }
 }
 
