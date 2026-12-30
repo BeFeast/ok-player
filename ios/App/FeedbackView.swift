@@ -205,6 +205,11 @@ private struct FeedbackFields: View {
                 Toggle("Include private diagnostics", isOn: $draft.includesDiagnostics)
                 if draft.includesDiagnostics {
                     ForEach(draft.diagnostics.lines, id: \.name) { LabeledContent($0.name, value: $0.value) }
+                    if let opening = draft.diagnostics.opening {
+                        LabeledContent("Last film", value: opening.summary)
+                        ForEach(opening.lines, id: \.name) { LabeledContent($0.name, value: $0.value) }.font(.footnote)
+                        ForEach(opening.server?.lines ?? [], id: \.name) { LabeledContent("Server: \($0.name)", value: $0.value) }.font(.footnote)
+                    }
                 }
             } header: { Text("Sent with your report") } footer: { Text(draft.privacy) }
             .listRowBackground(Color(.surface))
@@ -256,11 +261,25 @@ private extension Encodable {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         guard let data = try? encoder.encode(self), let sent = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-        return sent.sorted { $0.key < $1.key }.map { name, value in
+        return sent.filter { !($0.value is [String: Any]) }.sorted { $0.key < $1.key }.map { name, value in
             let words = ["arch": "architecture", "os": "OS", "os_version": "OS version"][name] ?? name.replacingOccurrences(of: "_", with: " ")
             let text = (value as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() ? ($0.boolValue ? "yes" : "no") : $0.stringValue }
             return (words.prefix(1).uppercased() + words.dropFirst(), text ?? "\(value)")
         }
+    }
+}
+
+private extension FeedbackReport.Opening {
+    /// Nil until a film was opened since the app has started.
+    init?(_ opening: TVOpening) {
+        guard opening.url != nil || opening.ready != nil || opening.picture != nil else { return nil }
+        let server = opening.server.map { Server(master: $0.master, playlist: $0.playlist, `init`: $0.`init`, segment: $0.segment) }
+        self.init(copied: opening.copied, retried: opening.retried, url: opening.url, ready: opening.ready, picture: opening.picture, server: server)
+    }
+
+    var summary: String {
+        let time = picture.map { "first picture after \((Double($0) / 1000).formatted(.number.precision(.fractionLength(1)))) s" } ?? "no picture"
+        return time + (copied ? ", copied" : ", encoded") + (retried ? " at the second try" : "")
     }
 }
 
@@ -286,7 +305,8 @@ extension AppModel {
         case .error: "error"
         case .idle, nil: "idle"
         }
-        let diagnostics = FeedbackReport.Diagnostics(playback: status, fullscreen: false, width: Int(size.width), height: Int(size.height))
+        let diagnostics = FeedbackReport.Diagnostics(playback: status, fullscreen: false, width: Int(size.width), height: Int(size.height),
+                                                     opening: own.session.privateSession ? nil : .init(own.session.opening))
         let directory = URL.applicationSupportDirectory.appending(path: "Feedback", directoryHint: .isDirectory)
         return FeedbackDraft(screen: screen, client: FeedbackClient(directory: directory.path, testPort: Self.feedbackTestPort),
                              meta: meta, diagnostics: diagnostics)
