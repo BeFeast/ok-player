@@ -83,7 +83,7 @@ struct HomeView: View {
         if session.user != nil || session.saved {
             if session.error != nil { return "Can’t open your library" }
             if session.user != nil, !session.isOpen { return "Choose the libraries to show" }
-            let server = session.host ?? "Your Jellyfin library"
+            let server = session.host.map { "Jellyfin on \($0)" } ?? "Jellyfin"
             return session.privateSession ? server + " · Private Session" : server
         }
         return "Sign in to your Jellyfin server"
