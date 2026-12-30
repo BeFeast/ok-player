@@ -821,6 +821,12 @@ impl Libraries {
             .roots()
             .iter()
             .any(|row| id(row) == Some(root) && row["CollectionType"] == "movies");
+        // A collection gathers titles from everywhere. While adult content is off, one of them can lie
+        // in a folder that browsing hides, and its row does not say so.
+        let gathers = reader == Reader::Phone && scope.virtual_parent && !visibility.restricted();
+        if gathers {
+            visibility.prepare_found(server, rows)?;
+        }
         let mut entries = Vec::new();
         let mut catalogue_rows = Vec::new();
         let mut page_identities = HashMap::new();
@@ -833,6 +839,7 @@ impl Libraries {
             if child == parent
                 || child == root
                 || !visibility.permits_child(row)
+                || (gathers && !visibility.permits_found(row))
                 || !in_scope(row)
                 || (needs_proof(row)
                     && !visibility

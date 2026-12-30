@@ -121,11 +121,17 @@ impl Server {
             let title = titles
                 .iter()
                 .find(|title| line.contains(title["Id"].as_str().unwrap()));
-            let parent = title.map(|title| title["ParentId"].clone());
-            let above = libraries
+            let mut parent = title.map(|title| title["ParentId"].clone());
+            let mut above = Vec::new();
+            while let Some(row) = titles
                 .iter()
-                .filter(|root| Some(&root["Id"]) == parent.as_ref());
-            return above.cloned().collect();
+                .chain(libraries)
+                .find(|row| Some(&row["Id"]) == parent.as_ref())
+            {
+                above.push(row.clone());
+                parent = Some(row["ParentId"].clone()).filter(|parent| !parent.is_null());
+            }
+            return above.into();
         }
         if line.contains("/UserItems/Resume") {
             let began =
@@ -145,7 +151,15 @@ impl Server {
             return list(titles.iter().filter(named).cloned().collect());
         }
         if line.contains("/Items?") {
-            return list(titles.iter().filter(within).cloned().collect());
+            let rows: Vec<_> = titles.iter().filter(within).cloned().collect();
+            let number = |key: &str| {
+                let value = line.split(&format!("{key}=")).nth(1)?;
+                value.split(['&', ' ']).next()?.parse::<usize>().ok()
+            };
+            let (start, limit) = (number("startIndex"), number("limit"));
+            let part = rows.iter().skip(start.unwrap_or(0));
+            let part: Vec<_> = part.take(limit.unwrap_or(rows.len())).cloned().collect();
+            return json!({"Items":part,"TotalRecordCount":rows.len()});
         }
         json!({})
     }
@@ -1096,17 +1110,24 @@ fn collections_are_listed_only_while_nothing_is_hidden() {
             within(row(2, OTHER_FILM, "Lecture", "Movie")),
         ],
     );
-    let remote = Remote::new(&server, &[], false);
+    let remote = Remote::new(&server, &[], true);
     assert_eq!(remote.others(), ["Collections"]);
     assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
     assert_eq!(remote.opens(7, 70).unwrap(), ["Low Tide", "Lecture"]);
 
-    // Nothing proves which library a collection belongs to. Its name alone could tell of a hidden one.
-    remote.shows(&[2], false);
-    assert!(remote.others().is_empty());
-    assert_eq!(remote.opens(7, 7).unwrap(), Vec::<String>::new());
-    assert_eq!(remote.opens(7, 70), Err(404));
-    assert!(!remote.plays(OTHER_FILM));
+    // Its name alone could tell of what is hidden: a library, or anything for adults. An id from
+    // before opens nothing.
+    for (hidden, adult) in [(&[2][..], true), (&[], false), (&[2], false)] {
+        remote.shows(&[], true);
+        assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
+        remote.shows(hidden, adult);
+        assert!(remote.others().is_empty());
+        assert_eq!(
+            (remote.opens(7, 7), remote.opens(7, 70)),
+            (Err(404), Err(404))
+        );
+        assert!(!remote.plays(OTHER_FILM));
+    }
 }
 
 /// A collection can also lie in a library itself, and gather films from the others.
@@ -1129,7 +1150,7 @@ fn a_collection_among_home_videos_leaves_out_a_film_that_nothing_proves() {
             within(row(90, OTHER_FILM, "Lecture", "Movie")),
         ],
     );
-    let remote = Remote::new(&server, &[], false);
+    let remote = Remote::new(&server, &[], true);
     assert_eq!(remote.opens(4, 4).unwrap(), ["Saga"]);
     assert_eq!(remote.opens(4, 70).unwrap(), ["Low Tide", "Lecture"]);
 
@@ -1186,4 +1207,73 @@ fn a_home_video_in_a_private_session_shows_and_leaves_no_place() {
         video["place"].is_null() && video["start"].is_null(),
         "{video}"
     );
+}
+
+/// The film has no mark of its own, and only the folder above it is hidden.
+#[test]
+fn a_collection_among_home_videos_leaves_out_a_film_of_a_hidden_folder() {
+    let folder = |parent: u128, n: u128, name: &str, kind: &str| {
+        let mut folder = row(parent, n, name, kind);
+        folder["IsFolder"] = true.into();
+        folder
+    };
+    let within = |mut film: Value| {
+        film["In"] = hex(70).into();
+        film
+    };
+    let server = Server::start(
+        with_home_videos(),
+        vec![
+            folder(4, 70, "Saga", "BoxSet"),
+            folder(1, 51, "Adult", "Folder"),
+            folder(1, 52, "Harbour", "Folder"),
+            within(row(1, FILM, "Low Tide", "Movie")),
+            within(row(52, OTHER_FILM, "High Tide", "Movie")),
+            within(row(51, 13, "Secret", "Movie")),
+        ],
+    );
+    let remote = Remote::new(&server, &[], true);
+    assert_eq!(remote.opens(4, 4).unwrap(), ["Saga"]);
+    assert_eq!(
+        remote.opens(4, 70).unwrap(),
+        ["Low Tide", "High Tide", "Secret"]
+    );
+    remote.shows(&[], false);
+    assert_eq!(remote.opens(4, 4).unwrap(), ["Saga"]);
+    assert_eq!(remote.opens(4, 70).unwrap(), ["Low Tide", "High Tide"]);
+    assert!(!remote.plays(13) && remote.plays(FILM) && remote.plays(OTHER_FILM));
+}
+
+#[test]
+fn videos_beside_photos_are_found() {
+    let photo = |parent: u128, n: u128| {
+        let mut photo = row(parent, n, "Photo", "Photo");
+        photo["MediaType"] = "Photo".into();
+        photo
+    };
+    let mut album = row(4, 60, "Summer", "PhotoAlbum");
+    album["IsFolder"] = true.into();
+    // More photos than two pages have, before the first video and between the two.
+    let mut titles: Vec<_> = (1000..1080).map(|n| photo(4, n)).collect();
+    titles.extend([album, row(4, GARDEN, "Garden", "Video")]);
+    titles.extend((1100..1180).map(|n| photo(4, n)));
+    titles.extend([
+        row(4, BEACH, "Beach", "Video"),
+        photo(60, 1200),
+        row(60, 43, "Boat", "Video"),
+    ]);
+    let server = Server::start(with_home_videos(), titles);
+    let folder = tempfile::tempdir().unwrap();
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 4], false);
+    let library = format!("jellyfin.folder.{0}.{0}", hex(4));
+
+    let first = phone.browse(&library);
+    assert_eq!(super::titles(&first), ["Summer", "Garden"]);
+    let next = first["next"].as_str().unwrap();
+    let second = phone.answer(&json!({"browse":{"node":library,"cursor":next}}));
+    assert_eq!(super::titles(&second), ["Beach"]);
+    assert!(second["next"].is_null());
+    let album = phone.browse(first["items"][0]["id"].as_str().unwrap());
+    assert_eq!(super::titles(&album), ["Boat"]);
+    assert!(phone.plays(43)["place"].is_string());
 }

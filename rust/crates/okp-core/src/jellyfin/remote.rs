@@ -153,7 +153,10 @@ impl Jellyfin {
                         .iter()
                         .any(|own| kind.eq_ignore_ascii_case(own))
                 });
-                !has_own_folder && libraries::holds_videos(kind) && policy.can_list(root)
+                let id = root["id"].as_str().and_then(|id| Uuid::try_parse(id).ok());
+                !has_own_folder
+                    && libraries::holds_videos(kind)
+                    && id.is_some_and(|id| policy.can_list(id))
             });
             Ok(RemoteLibraries {
                 films: library_roots(policy, "movies"),
@@ -268,6 +271,10 @@ impl Jellyfin {
         offset: u32,
     ) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
+            // Also an id from before something was hidden.
+            if !policy.can_list(root) {
+                return Err(Failure::InvalidRequest);
+            }
             let page = me
                 .libraries
                 .continue_at(root, parent, offset)

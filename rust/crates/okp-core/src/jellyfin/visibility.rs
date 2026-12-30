@@ -287,14 +287,15 @@ impl Visibility {
         id(row).is_ok_and(|root| self.physical.contains(&root))
     }
 
-    /// Whether this library can show what is in it. Where titles need a proof of their library, an
-    /// aggregate such as the collections has none for its folders and is empty.
-    pub(super) fn can_list(&self, root: &Value) -> bool {
-        !self.restricted()
-            || root["id"]
-                .as_str()
-                .and_then(|root| Uuid::parse_str(root).ok())
-                .is_some_and(|root| self.physical.contains(&root))
+    /// Whether a phone gets this library. An aggregate such as the collections is only for a viewer
+    /// from whom nothing is hidden: it can name a title of any library and any folder.
+    pub(super) fn can_list(&self, root: Uuid) -> bool {
+        self.physical.contains(&root)
+            || self.roots.iter().any(|view| {
+                id(view).is_ok_and(|view| view == root)
+                    && (self.shows_all()
+                        || matches!(view["CollectionType"].as_str(), Some("movies" | "tvshows")))
+            })
     }
 
     /// Whether a title needs a proof of its library. Where only chosen libraries are shown it
