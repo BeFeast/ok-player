@@ -676,6 +676,7 @@ impl RawReader {
                     .unwrap_or(false),
                 forced: marks.forced,
                 hearing_impaired: marks.hearing_impaired,
+                visual_impaired: flag("visual-impaired")?,
                 title,
                 lang,
                 codec: self.get_string(&format!("{prefix}/codec"))?,
@@ -1929,6 +1930,9 @@ impl Mpv {
     /// [`Self::started_again`].
     pub fn start_again(&self) -> Result<(), MpvError> {
         self.back_to_start.store(true, Ordering::Release);
+        if let Some(pump) = &self.pump {
+            pump.starts_over();
+        }
         self.seek_absolute(0.0)
             .inspect_err(|_| self.started_again())
     }
@@ -6383,8 +6387,19 @@ mod tests {
         });
         // Paused, so that the engine cannot come to the end again before it is asked.
         mpv.set_paused(true).unwrap();
+        // As for a film of the library whose stream breaks on the way.
+        use okp_core::jellyfin::{load_options, stream_read};
+        let location = song.to_str().unwrap();
+        stream_read(location, Instant::now(), 5, None);
+        let begins = |at| {
+            let mut options = load_options(location, at).into_iter();
+            options.find(|(name, _)| *name == "start")
+        };
+        assert_eq!(begins(Some(7.0)), None);
+        assert!(begins(None).is_some());
         mpv.start_again().unwrap();
         assert_eq!(mpv.observed_playback_state().time_pos, Some(0.0));
+        assert_eq!(begins(None), None, "it was on its way to its start");
         mpv.started_again();
         drop(mpv);
         root.close().unwrap();

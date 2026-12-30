@@ -24,6 +24,12 @@ pub(in crate::jellyfin) struct Original<'a> {
     pub(in crate::jellyfin) length: u64,
 }
 
+/// For a device that lists its own places. A title has one there, the last one.
+pub(in crate::jellyfin) struct Own {
+    /// What the file was called when its place was kept, if it has one.
+    pub(in crate::jellyfin) edition: Option<String>,
+}
+
 fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
     let data = server.get(&format!("/UserItems/{}/UserData", item.simple()), &[])?;
     if uuid(&data, "ItemId") != Some(item)
@@ -79,6 +85,20 @@ impl Viewing {
         })
     }
 
+    /// The film behind `stream` was open before, and has just begun to be followed anew. When it was
+    /// seen to its end it stays so until it is really watched again, as with a repeat.
+    pub(in crate::jellyfin) fn begins_again(&mut self, stream: &str) {
+        self.places.with(|kept| {
+            let Some(profile) = &kept.profile else { return };
+            for open in kept.active.iter_mut().filter(|it| it.stream == stream) {
+                let mark = profile.edition(open.item, &open.revision);
+                if mark.is_some_and(|mark| mark.finished) {
+                    open.guard = PreviewGuard::after_the_end();
+                }
+            }
+        });
+    }
+
     /// `stream` plays, but the server could not say anything about it.
     pub(in crate::jellyfin) fn plays_unseen(&mut self, stream: &str, arrival: Arrival) {
         self.places.with(|kept| kept.plays_unseen(stream, arrival));
@@ -111,6 +131,16 @@ impl Viewing {
         original: Original<'_>,
         reply: &mut Value,
     ) -> Result<(), Failure> {
+        self.open_for(None, server, original, reply)
+    }
+
+    pub(in crate::jellyfin) fn open_for(
+        &mut self,
+        own: Option<Own>,
+        server: &Server,
+        original: Original<'_>,
+        reply: &mut Value,
+    ) -> Result<(), Failure> {
         // Also in a private session: what is reached in it is not kept after it.
         if let (Some(account), Some(stream)) = (&self.identity, reply["stream"].as_str()) {
             crate::jellyfin::films::given_out(stream, account, original.item);
@@ -133,7 +163,9 @@ impl Viewing {
             multiple,
             length,
         } = original;
-        let revision = revision(source, multiple);
+        let lists_its_own = own.is_some();
+        let edition = own.and_then(|own| own.edition);
+        let revision = edition.unwrap_or_else(|| revision(source, multiple));
         let report_generation = self.places.reports.generation();
         let ticks = source["RunTimeTicks"].as_u64().filter(|n| *n > 0);
         let baseline = if shares
@@ -181,6 +213,18 @@ impl Viewing {
             if let Some(mark) = local.filter(|mark| !same_original || mark.when >= raw_date) {
                 main = if mark.finished { 0.0 } else { mark.position };
                 reply["previewFrom"] = mark.preview.into();
+            }
+            if lists_its_own {
+                // The last place kept here counts, whatever file it was in, unless the server knows
+                // a later one. That one is of the title and says nothing among several files.
+                let last = profile.latest(item);
+                let alone = !multiple && row["multiple"] != true && !row["device"].is_string();
+                main = if alone && last.is_none_or(|mark| mark.when < raw_date) {
+                    row["position"].as_f64().unwrap_or(0.0)
+                } else {
+                    let here = last.filter(|mark| !mark.finished && mark.revision == revision);
+                    here.map_or(0.0, |mark| mark.position)
+                };
             }
             if ticks.is_some_and(|n| main >= n as f64 / 10_000_000.0) {
                 main = 0.0;

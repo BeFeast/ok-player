@@ -96,12 +96,6 @@ impl LocalLibrary {
         self.ask(question).unwrap_or_else(|error| error.document())
     }
 
-    #[cfg(test)]
-    pub(super) fn keep_open(&self, shows: &mut crate::jellyfin::remote::RemoteShows) {
-        let kept = self.catalogue.keep_open(&self.host, shows);
-        assert!(kept.is_ok());
-    }
-
     fn ask(&self, question: &[u8]) -> Result<Value, ApiError> {
         let question = serde_json::from_slice(question).map_err(|_| ApiError::bad_request())?;
         match question {

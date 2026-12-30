@@ -108,6 +108,7 @@ fn audio_tracks(json: &str) -> Option<Vec<EngineTrack>> {
                 default: false,
                 forced: false,
                 hearing_impaired: false,
+                visual_impaired: false,
                 title: track.title,
                 lang: None,
                 codec: None,

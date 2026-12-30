@@ -1690,6 +1690,40 @@ fn a_private_session_asks_for_no_kept_edition() {
     });
 }
 
+/// #1760: the sign-in is from before the session, so the core knows of it only from the window.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_chosen_in_a_private_session_opens_again_only_in_it() {
+    use okp_core::jellyfin::opens_again;
+    on_gtk_thread(|| {
+        let media = matroska(60, "eng");
+        let server = Server::start_with(vec![film(FILM, "One")], media);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        let open = || {
+            open_on_page(&player, &[FILM]);
+            film_has_loaded(&player);
+            player.stream()
+        };
+        let public = open();
+        player.set_private(true);
+        player.poll_at(1.0);
+        let jump = || crate::playlist_ops::jump_playlist_index(&player.state, 0);
+        assert!(jump());
+        film_has_loaded(&player);
+        let private = open();
+        assert!(opens_again(&public) && opens_again(&private));
+        player.set_private(false);
+        assert!(opens_again(&public), "it was on the screen before");
+        assert!(!opens_again(&private));
+        assert_eq!(player.stream(), private);
+        jump();
+        player.settle();
+        let state = player.state.borrow().media_load_state;
+        assert_eq!(state, network_media::MediaLoadState::Failed);
+    });
+}
+
 /// #1618: an album of the private session was played over a public film.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]

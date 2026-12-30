@@ -63,7 +63,7 @@ pub(in crate::jellyfin) struct Album {
 
 /// The IDs in a saved file are untrusted. Use the same authenticated batched
 /// lookup and membership policy as History. Never follow a server-provided URL.
-fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, Failure> {
+pub(super) fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, Failure> {
     let policy = server.visibility()?;
     policy.retry_absent();
     let mut seen = HashSet::new();
@@ -312,9 +312,13 @@ pub fn saved_open_failure(
     if !is_direct_play(location) {
         return None;
     }
-    let reason = match ticket(location)?.open_error? {
-        OpenError::Closed => Failure::AccountClosed.message(),
-        OpenError::Missing => Failure::NotListed.message(),
+    let reason = match ticket(location) {
+        Some(ticket) => match ticket.open_error? {
+            OpenError::Closed => Failure::AccountClosed.message(),
+            OpenError::Missing => Failure::NotListed.message(),
+        },
+        // A film of the library that has been open before.
+        None => super::again::refusal(location)?,
     };
     Some(PlaybackFailureDiagnostic {
         message: reason.into(),
@@ -648,18 +652,36 @@ pub(in crate::jellyfin) fn follow(
     let Some(ticket) = film(server, stream) else {
         return Ok(());
     };
-    let item = ticket.pin.item;
+    follow_edition(
+        server,
+        viewing,
+        stream,
+        ticket.pin.item,
+        &ticket.pin.edition,
+        &json!({}),
+    )
+}
+
+/// Keep the places of `stream`, which is this edition of `item`. `row`: what is known of it.
+pub(super) fn follow_edition(
+    server: &Arc<Server>,
+    viewing: &mut crate::jellyfin::viewing::Viewing,
+    stream: &str,
+    item: Uuid,
+    edition: &str,
+    row: &Value,
+) -> Result<(), Failure> {
     let info = server.playback_info(item)?;
     let sources = info["MediaSources"]
         .as_array()
         .ok_or(Failure::InvalidReply)?;
     let source = sources
         .iter()
-        .find(|source| source["Id"] == ticket.pin.edition && eligible(source))
+        .find(|source| source["Id"] == edition && eligible(source))
         .ok_or(Failure::NoDirectPlay)?;
     let original = crate::jellyfin::viewing::Original {
         item,
-        row: &json!({}),
+        row,
         source,
         multiple: sources.len() != 1,
         length: source["Size"].as_u64().unwrap_or(0),

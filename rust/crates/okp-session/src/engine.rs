@@ -815,11 +815,12 @@ impl MpvEngine {
                         options.push(("force-media-title", title));
                     } else if !okp_core::jellyfin::is_unavailable_playlist_stream(&url)
                         && !okp_core::jellyfin::is_saved_playlist_stream(&url)
+                        && !okp_core::jellyfin::opens_again(&url)
                     {
                         return Err("Open this video again from the Jellyfin library.".into());
                     }
                     options.extend_from_slice(&self.jellyfin_options);
-                    options.extend(okp_core::jellyfin::initial_tracks(&url));
+                    options.extend(okp_core::jellyfin::load_options(&url, resume_from));
                 }
                 url
             }
