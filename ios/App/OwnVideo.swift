@@ -302,46 +302,58 @@ final class OwnVideo: NSObject {
             return
         }
         guard loadingOverlay == nil, let overlay = controller.contentOverlayView else { return }
+        let compact = controller.traitCollection.verticalSizeClass == .compact || overlay.bounds.height < 500
         let pill = UIView()
         pill.backgroundColor = UIColor.black.withAlphaComponent(0.72)
-        pill.layer.cornerRadius = 16
+        pill.layer.cornerRadius = compact ? 12 : 16
         pill.isUserInteractionEnabled = false
         pill.translatesAutoresizingMaskIntoConstraints = false
 
-        let spinner = UIActivityIndicatorView(style: .large)
+        let spinner = UIActivityIndicatorView(style: compact ? .medium : .large)
         spinner.color = .white
         spinner.startAnimating()
 
         let title = UILabel()
-        title.text = runner.request.item.title
-        title.font = .preferredFont(forTextStyle: .headline)
+        title.text = compact ? "Opening \(runner.request.item.title)…" : runner.request.item.title
+        title.font = .preferredFont(forTextStyle: compact ? .footnote : .headline)
         title.adjustsFontForContentSizeCategory = true
         title.textColor = .white
         title.textAlignment = .center
-        title.numberOfLines = 2
+        title.numberOfLines = compact ? 1 : 2
 
-        let subtitle = UILabel()
-        subtitle.text = "Opening video…"
-        subtitle.font = .preferredFont(forTextStyle: .subheadline)
-        subtitle.adjustsFontForContentSizeCategory = true
-        subtitle.textColor = UIColor.white.withAlphaComponent(0.78)
-        subtitle.textAlignment = .center
-        subtitle.numberOfLines = 0
-
-        let stack = UIStackView(arrangedSubviews: [spinner, title, subtitle])
-        stack.axis = .vertical
-        stack.alignment = .center
-        stack.spacing = 10
+        let stack: UIStackView
+        if compact {
+            stack = UIStackView(arrangedSubviews: [spinner, title])
+            stack.axis = .horizontal
+            stack.alignment = .center
+            stack.spacing = 8
+        } else {
+            let subtitle = UILabel()
+            subtitle.text = "Opening video…"
+            subtitle.font = .preferredFont(forTextStyle: .subheadline)
+            subtitle.adjustsFontForContentSizeCategory = true
+            subtitle.textColor = UIColor.white.withAlphaComponent(0.78)
+            subtitle.textAlignment = .center
+            subtitle.numberOfLines = 0
+            stack = UIStackView(arrangedSubviews: [spinner, title, subtitle])
+            stack.axis = .vertical
+            stack.alignment = .center
+            stack.spacing = 10
+        }
         stack.translatesAutoresizingMaskIntoConstraints = false
         pill.addSubview(stack)
         overlay.addSubview(pill)
+        let padV: CGFloat = compact ? 10 : 20
+        let padH: CGFloat = compact ? 16 : 24
+        let topOffset: CGFloat = compact ? 16 : 88
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 20),
-            stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -20),
-            stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -24),
+            stack.topAnchor.constraint(equalTo: pill.topAnchor, constant: padV),
+            stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -padV),
+            stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: padH),
+            stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -padH),
             pill.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
-            pill.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: 88),
+            pill.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: topOffset),
+            pill.bottomAnchor.constraint(lessThanOrEqualTo: overlay.centerYAnchor, constant: -48),
             pill.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
         ])
         loadingOverlay = pill

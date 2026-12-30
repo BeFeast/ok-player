@@ -135,13 +135,22 @@ impl Proxy {
                         Err(_) => break,
                     }
                 }
+                session.shutdown();
                 drop(socket);
                 stop();
             })
             .map_err(|_| Failure::Unavailable)?;
-        let _ = thread::Builder::new().name("tv-hls-prime".into()).spawn(move || {
-            primer.prime(master_name, master_path);
-        });
+        let master_for_cancel = master_name.clone();
+        let cancel_session = Arc::clone(&primer);
+        if thread::Builder::new()
+            .name("tv-hls-prime".into())
+            .spawn(move || {
+                primer.prime(master_name, master_path);
+            })
+            .is_err()
+        {
+            cancel_session.cancel_primed_master(&master_for_cancel);
+        }
         Ok(Self {
             times,
             subtitles,
@@ -428,6 +437,8 @@ enum First {
 enum Slot<T> {
     Pending,
     Ready(T),
+    /// One-shot failure handed to the waiting player request as 502, then removed.
+    Failed,
 }
 
 #[derive(Default)]
@@ -474,6 +485,28 @@ fn valid_range(range: &str) -> bool {
 }
 
 impl Session {
+    /// Mark the session closed and wake all waiters (used on Drop and listener exit).
+    fn shutdown(&self) {
+        self.done.store(true, Ordering::Release);
+        {
+            let _guard = self.prime.lock().unwrap();
+            self.prime_cv.notify_all();
+        }
+        {
+            let _guard = self.first.lock().unwrap();
+            self.first_cv.notify_all();
+        }
+    }
+
+    /// Clear the initial Pending master slot if spawning the primer thread failed.
+    fn cancel_primed_master(&self, master_name: &str) {
+        let mut prime = self.prime.lock().unwrap();
+        if matches!(prime.playlists.get(master_name), Some(Slot::Pending)) {
+            prime.playlists.remove(master_name);
+        }
+        self.prime_cv.notify_all();
+    }
+
     /// Call upstream only while the proxy is alive. If `Proxy::drop` happens during the
     /// request, invoke `stop()` again so any server transcode started late is cleaned up.
     fn call_upstream(
@@ -671,19 +704,27 @@ impl Session {
                     .unwrap()
                     .segment
                     .get_or_insert(millis(asked));
-                {
-                    let mut first = self.first.lock().unwrap();
-                    *first = match seg_res {
-                        Ok(resp) if resp.status().as_u16() == 200 => {
-                            First::Waiting(seg_name, resp)
-                        }
-                        _ => First::Spent,
-                    };
-                    self.first_cv.notify_all();
-                }
-                if self.done.load(Ordering::Acquire) {
+                let seg_ok = match seg_res {
+                    Ok(resp) if resp.status().as_u16() == 200 => {
+                        let mut first = self.first.lock().unwrap();
+                        *first = First::Waiting(seg_name, resp);
+                        self.first_cv.notify_all();
+                        true
+                    }
+                    _ => {
+                        let mut first = self.first.lock().unwrap();
+                        *first = First::Spent;
+                        self.first_cv.notify_all();
+                        false
+                    }
+                };
+                if !seg_ok || self.done.load(Ordering::Acquire) {
                     let mut prime = self.prime.lock().unwrap();
-                    prime.init.remove(&init_name);
+                    if !seg_ok && !self.done.load(Ordering::Acquire) {
+                        prime.init.insert(init_name, Slot::Failed);
+                    } else {
+                        prime.init.remove(&init_name);
+                    }
                     self.prime_cv.notify_all();
                     return;
                 }
@@ -706,6 +747,9 @@ impl Session {
                     Some(bytes) => {
                         prime.init.insert(init_name, Slot::Ready(bytes));
                     }
+                    None if !self.done.load(Ordering::Acquire) => {
+                        prime.init.insert(init_name, Slot::Failed);
+                    }
                     None => {
                         prime.init.remove(&init_name);
                     }
@@ -714,6 +758,7 @@ impl Session {
             }
         } else {
             // Start from 0:00: fetch init header (starts ffmpeg at 0:00), then first segment.
+            let mut init_ok = true;
             if let Some((init_name, init_path)) = init_pair {
                 let asked = Instant::now();
                 let init_bytes = self.call_upstream(&init_path, None).ok().and_then(|resp| {
@@ -736,14 +781,19 @@ impl Session {
                             prime.init.insert(init_name, Slot::Ready(bytes));
                         }
                         None => {
-                            prime.init.remove(&init_name);
+                            init_ok = false;
+                            if !self.done.load(Ordering::Acquire) {
+                                prime.init.insert(init_name, Slot::Failed);
+                            } else {
+                                prime.init.remove(&init_name);
+                            }
                         }
                     }
                     self.prime_cv.notify_all();
                 }
             }
             if let Some((seg_name, seg_path)) = seg_pair {
-                if self.done.load(Ordering::Acquire) {
+                if !init_ok || self.done.load(Ordering::Acquire) {
                     let mut first = self.first.lock().unwrap();
                     if matches!(&*first, First::InFlight(w) if w == &seg_name) {
                         *first = First::Spent;
@@ -781,14 +831,18 @@ impl Session {
         }
     }
 
-    fn take_primed_init(&self, name: &str) -> Option<Vec<u8>> {
+    fn take_primed_init(&self, name: &str) -> Option<Result<Vec<u8>, ()>> {
         let mut prime = self.prime.lock().unwrap();
         loop {
             match prime.init.get(name) {
                 Some(Slot::Pending) if !self.done.load(Ordering::Acquire) => {
                     prime = self.prime_cv.wait(prime).unwrap();
                 }
-                Some(Slot::Ready(bytes)) => return Some(bytes.clone()),
+                Some(Slot::Ready(bytes)) => return Some(Ok(bytes.clone())),
+                Some(Slot::Failed) => {
+                    prime.init.remove(name);
+                    return Some(Err(()));
+                }
                 _ => return None,
             }
         }
@@ -1006,8 +1060,11 @@ impl Session {
         let range = range.as_deref();
         if range.is_none()
             && path.contains("/hls1/main/-1.")
-            && let Some(bytes) = self.take_primed_init(name)
+            && let Some(primed) = self.take_primed_init(name)
         {
+            let Ok(bytes) = primed else {
+                return reject(&mut stream, "502 Bad Gateway");
+            };
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
@@ -1945,5 +2002,113 @@ mod tests {
             "waiting -1.mp4 must not hit upstream after drop: {:?}",
             *calls.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn failed_primed_init_stops_primer_and_returns_502_once_then_retries() {
+        let id = Uuid::new_v4();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let init_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts = Arc::clone(&init_attempts);
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            0.0,
+            Subtitles::default(),
+            move |path, _| {
+                let name = path.split('?').next().unwrap().rsplit('/').next().unwrap();
+                seen.lock().unwrap().push(name.to_owned());
+                if name == "-1.mp4" {
+                    if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                        return Ok(Response::builder()
+                            .status(500)
+                            .body(ureq::Body::builder().data(""))
+                            .unwrap());
+                    }
+                    return Ok(Response::new(ureq::Body::builder().data("init-recovered")));
+                }
+                Ok(Response::new(ureq::Body::builder().data(film(path))))
+            },
+            || {},
+        )
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        let master = load(&url, url.path(), "");
+        let list = load(&url, master.lines().last().unwrap(), "");
+        let init = list
+            .split("URI=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned();
+        // First player request gets 502 from the one-shot Failed slot without hitting upstream again.
+        let first = load(&url, &init, "");
+        assert!(first.starts_with("HTTP/1.1 502"), "{first}");
+        let log = calls.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            ["master.m3u8", "main.m3u8", "-1.mp4"],
+            "primer must not fetch 0.mp4 or repeat -1.mp4 after first failure: {log:?}"
+        );
+        // A later retry goes to upstream normally and succeeds.
+        let retry = load(&url, &init, "");
+        assert!(retry.starts_with("HTTP/1.1 200") && retry.ends_with("init-recovered"), "{retry}");
+    }
+
+    #[test]
+    fn shutdown_sets_done_and_wakes_waiters_before_stop() {
+        let id = Uuid::new_v4();
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            0.0,
+            Subtitles::default(),
+            |_, _| Err(Failure::Unavailable),
+            || {},
+        )
+        .unwrap();
+        let session = Arc::clone(&proxy.session);
+        {
+            let mut prime = session.prime.lock().unwrap();
+            prime.playlists.insert("/fake/master.m3u8".into(), Slot::Pending);
+        }
+        let waiter_session = Arc::clone(&session);
+        let waiter = thread::spawn(move || waiter_session.take_primed_playlist("/fake/master.m3u8"));
+        thread::sleep(Duration::from_millis(30));
+        session.shutdown();
+        assert!(session.done.load(Ordering::Acquire));
+        assert!(waiter.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn cancel_primed_master_unblocks_waiting_playlist_request() {
+        let id = Uuid::new_v4();
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            0.0,
+            Subtitles::default(),
+            |_, _| Err(Failure::Unavailable),
+            || {},
+        )
+        .unwrap();
+        let session = Arc::clone(&proxy.session);
+        let key = "/unspawned/master.m3u8".to_owned();
+        {
+            let mut prime = session.prime.lock().unwrap();
+            prime.playlists.insert(key.clone(), Slot::Pending);
+        }
+        let waiter_session = Arc::clone(&session);
+        let waiter_key = key.clone();
+        let waiter = thread::spawn(move || waiter_session.take_primed_playlist(&waiter_key));
+        thread::sleep(Duration::from_millis(30));
+        session.cancel_primed_master(&key);
+        assert!(waiter.join().unwrap().is_none());
     }
 }

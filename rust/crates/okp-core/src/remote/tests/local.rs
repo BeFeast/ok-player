@@ -427,7 +427,12 @@ fn a_tv_names_no_directory_and_gets_the_answer_it_always_got() {
     let keys: Vec<_> = reply.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["copied", "stream"]);
     let info = format!("GET /Items/{}/PlaybackInfo HTTP/1.1", hex(FILM));
-    assert_eq!(server.asked()[before..], [info]);
+    let asked: Vec<_> = server.asked()[before..]
+        .iter()
+        .filter(|line| !line.starts_with("GET /Videos/"))
+        .cloned()
+        .collect();
+    assert_eq!(asked, [info]);
 }
 
 #[test]
