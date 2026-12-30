@@ -1879,3 +1879,93 @@ fn a_repeated_direct_url_track_with_a_start_fragment_keeps_its_occurrence_throug
         "https://example.test/c.mp4",
     );
 }
+
+fn ends(events: &[Event]) -> Vec<(String, Option<f64>)> {
+    let end = |event: &Event| match event {
+        Event::FilmEnded { source, duration } => Some((source.location.clone(), *duration)),
+        _ => None,
+    };
+    events.iter().filter_map(end).collect()
+}
+
+fn end_with(reason: EndFileReason, path: &str) -> MpvEvent {
+    MpvEvent::EndFile {
+        reason,
+        path: Some(path.to_owned()),
+        diagnostic_messages: vec![],
+        last_duration: Some(10.0),
+    }
+}
+
+/// #1815: the queue opens the next film at once, and the snapshot tells a shell only of that one.
+#[test]
+fn an_honest_end_names_its_film_whatever_the_queue_does_next() {
+    let (a, b) = ("/media/a.mkv", "/media/b.mkv");
+    for (case, first, repeat, expected) in [
+        ("the queue goes on", a, RepeatMode::Off, a),
+        ("the last row", b, RepeatMode::Off, b),
+        ("the queue comes round", b, RepeatMode::All, b),
+        ("one repeats", a, RepeatMode::One, a),
+    ] {
+        let folders = FakeFolders::default().folder("/media", &["b.mkv", "a.mkv"]);
+        let (session, engine, _) = session_with(folders);
+        let _ = session.dispatch(&open(first));
+        settled_on(&session, &[a, b]);
+        playing(&session, &engine);
+        let _ = act(&session, PlaylistAction::SetRepeat { mode: repeat });
+        let _ = session.drain_events();
+        engine.publish(|_| {}, vec![end_with(EndFileReason::Eof, first)]);
+        let settled = || match case {
+            "the last row" => session.snapshot().status == Status::Ended,
+            _ => opened(&engine).len() == 2,
+        };
+        assert!(wait_for(settled), "{case}");
+        let events = session.drain_events();
+        assert_eq!(ends(&events), [(expected.to_owned(), Some(10.0))], "{case}");
+    }
+}
+
+/// The next one is over before anybody has looked.
+#[test]
+fn two_ends_in_one_batch_are_told_in_their_order() {
+    let (a, b) = ("/media/a.mkv", "/media/b.mkv");
+    let folders = FakeFolders::default().folder("/media", &["b.mkv", "a.mkv"]);
+    let (session, engine, _) = session_with(folders);
+    let _ = session.dispatch(&open(a));
+    settled_on(&session, &[a, b]);
+    playing(&session, &engine);
+    let _ = session.drain_events();
+    engine.publish(|_| {}, vec![end_with(EndFileReason::Eof, a)]);
+    assert!(wait_for(|| opened(&engine).len() == 2));
+    playing(&session, &engine);
+    engine.publish(|_| {}, vec![end_with(EndFileReason::Eof, b)]);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    let told: Vec<_> = ends(&session.drain_events())
+        .into_iter()
+        .map(|it| it.0)
+        .collect();
+    assert_eq!(told, [a, b]);
+}
+
+#[test]
+fn a_film_that_is_left_or_fails_has_no_end() {
+    let (a, b) = ("/media/a.mkv", "/media/b.mkv");
+    for case in ["next", "error", "stop"] {
+        let folders = FakeFolders::default().folder("/media", &["b.mkv", "a.mkv"]);
+        let (session, engine, _) = session_with(folders);
+        let _ = session.dispatch(&open(a));
+        settled_on(&session, &[a, b]);
+        playing(&session, &engine);
+        let _ = session.drain_events();
+        match case {
+            "next" => {
+                let _ = act(&session, PlaylistAction::Jump { index: 1 });
+            }
+            "error" => engine.publish(|_| {}, vec![end_with(EndFileReason::Error(-13), a)]),
+            _ => engine.publish(|_| {}, vec![end_with(EndFileReason::Stop, a)]),
+        }
+        thread::sleep(Duration::from_millis(50));
+        let _ = session.snapshot();
+        assert!(ends(&session.drain_events()).is_empty(), "{case}");
+    }
+}
