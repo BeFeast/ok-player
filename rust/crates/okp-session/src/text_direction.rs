@@ -260,7 +260,7 @@ mod tests {
         direction.update(1, srt(), set);
         wakes.recv_timeout(Duration::from_secs(5)).unwrap();
         direction.update(1, srt(), set);
-        assert_eq!(*sent.borrow(), []);
+        assert!(sent.borrow().is_empty());
 
         direction.before(1, styled(), false, set);
         assert_eq!(*sent.borrow(), [KeepAuthored], "before the engine has it");

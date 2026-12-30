@@ -9502,9 +9502,9 @@ impl State {
     }
 
     fn select_pending_tracks(&mut self, engine: &dyn Engine) {
-        let available = &self.machine.machine().snapshot().tracks;
         for (kind, id) in std::mem::take(&mut self.pending_tracks) {
             if let Some(track_id) = id {
+                let available = &self.machine.machine().snapshot().tracks;
                 let core_kind = match kind {
                     TrackKind::Audio => CoreTrackKind::Audio,
                     TrackKind::Subtitle => CoreTrackKind::Subtitle,

@@ -1476,8 +1476,13 @@ fn the_engine_has_the_layout_of_an_ass_file_before_it_is_asked_to_show_it() {
         ("as the first", &|| choose(Some(2))),
         ("as the second", &|| second(Some(2))),
         ("from a file", &|| {
-            let path = "/media/Film.ass".to_owned();
-            session.dispatch(&Command::AddSubtitle { path });
+            let path = dir.path().join("Film.ass");
+            fs::write(&path, "[Events]\n").unwrap();
+            let path = path.to_str().unwrap().to_owned();
+            assert!(matches!(
+                session.dispatch(&Command::AddSubtitle { path }),
+                DispatchResult::Accepted { .. }
+            ));
         }),
     ];
     for (count, (way, go)) in ways.into_iter().enumerate() {
