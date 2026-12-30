@@ -215,6 +215,7 @@ final class VideoRunner {
         // Show the first picture as soon as there is one. The loopback proxy reads ahead of
         // a server in the same house, so waiting for a large buffer only costs time.
         player.automaticallyWaitsToMinimizeStalling = false
+        player.currentItem?.preferredForwardBufferDuration = 2
         prepare(player)
         let transport = PlayerTransport(player, from: session.place)
         controller.player = player
@@ -248,6 +249,7 @@ final class VideoRunner {
                 shown = true
                 session.reached(.picture, request)
                 player.automaticallyWaitsToMinimizeStalling = true
+                player.currentItem?.preferredForwardBufferDuration = 0
                 if player.timeControlStatus == .paused, !transport.pausedByViewer { player.play() }
             }
             session.rememberPlace(request)
