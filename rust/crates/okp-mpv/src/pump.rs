@@ -134,8 +134,9 @@ pub(crate) struct Snapshot {
     under_way: Option<(Instant, Option<f64>)>,
     /// Where the playhead belongs: where it was last played, or the target of the last seek or open.
     course: Option<f64>,
-    /// The last seek of the viewer whose target was seen, or that must have arrived by now.
-    followed: Option<Instant>,
+    /// The target of the last seek as it was asked for, until it must have arrived. It can be over, or
+    /// refused, before a pass has seen it.
+    headed: Option<f64>,
     /// When libmpv last came to an end that was none, because the stream had broken.
     false_end: Option<Instant>,
     /// The last of a web address that libmpv reads by itself, until the next file starts.
@@ -198,9 +199,23 @@ impl Snapshot {
     fn is_on_course(&self, at: f64) -> bool {
         // A seek goes to a key picture, mostly the one before its target. In a short file that is near.
         let short = self.length() / 10.0;
-        let from = at - self.course.unwrap_or(0.0);
-        // A quick seek can be over before a pass has seen its target.
-        self.sought > self.followed || (-short.min(15.0)..=short.min(5.0)).contains(&from)
+        let near = |from| (-short.min(15.0)..=short.min(5.0)).contains(&(at - from));
+        near(self.course.unwrap_or(0.0)) || self.headed.is_some_and(near)
+    }
+
+    /// The viewer asks for a seek now. `args` are those of libmpv: `seek`, how far, and from where.
+    fn heads(&mut self, args: &[&str], now: Instant) {
+        self.sought = Some(now);
+        let far = args.get(1).and_then(|far| far.parse::<f64>().ok());
+        self.headed = match (args.first(), args.get(2).copied().unwrap_or("relative")) {
+            (Some(&"seek"), how) if how.starts_with("absolute") && !how.contains("percent") => far,
+            // Several in a row add up.
+            (Some(&"seek"), how) if how.starts_with("relative") && !how.contains("percent") => {
+                let from = self.headed.or(self.course);
+                from.zip(far).map(|(from, far)| (from + far).max(0.0))
+            }
+            _ => None, // the next line of a subtitle: nobody knows where that is
+        };
     }
 
     /// Where the playhead is on this pass. `settled`: it is neither on its way nor at the end.
@@ -210,7 +225,7 @@ impl Snapshot {
             (self.clock, self.run) = (None, None);
             // The target of a seek. The end is none: libmpv goes there by itself.
             if let Some(target) = at.filter(|at| *at < self.length() - 1.0) {
-                (self.course, self.followed) = (Some(target), self.sought);
+                self.course = Some(target);
             }
             return;
         };
@@ -238,7 +253,7 @@ impl Snapshot {
         }
         let arrived = |sought| now.saturating_duration_since(sought) >= Duration::from_secs(1);
         if self.sought.is_some_and(arrived) {
-            self.followed = self.sought;
+            self.headed = None;
         }
         if let Some(location) = &self.location {
             let plays = self.run.filter(|_| on_course);
@@ -288,7 +303,7 @@ impl Default for Snapshot {
             sought: None,
             under_way: None,
             course: None,
-            followed: None,
+            headed: None,
             false_end: None,
             web: LastSeen::default(),
             cut_short: false,
@@ -489,9 +504,9 @@ impl EventPump {
         lock(&self.shared.snapshot).playback.time_pos
     }
 
-    /// The viewer asks for a seek now.
-    pub(crate) fn seeks(&self) {
-        lock(&self.shared.snapshot).sought = Some(Instant::now());
+    /// The viewer asks for a seek now, with these arguments of libmpv.
+    pub(crate) fn seeks(&self, args: &[&str]) {
+        lock(&self.shared.snapshot).heads(args, Instant::now());
     }
 
     /// Where the open file, or the one that has just ended, was last played or put.
@@ -1014,7 +1029,7 @@ fn drain_events(
                     snapshot.clock = None;
                     snapshot.run = None;
                     snapshot.sought = None;
-                    (snapshot.course, snapshot.followed) = (None, None);
+                    (snapshot.course, snapshot.headed) = (None, None);
                     snapshot.false_end = None;
                     snapshot.web = LastSeen::default();
                     snapshot.cut_short = false;
@@ -2292,7 +2307,7 @@ mod tests {
     fn a_seek_within_what_was_read_is_a_place_also_when_its_target_was_not_seen() {
         for seen in [false, true] {
             let (mut snapshot, mut look) = broken_at_180(&format!("within-{seen}"));
-            snapshot.sought = Some(Instant::now());
+            snapshot.heads(&["seek", "150", "absolute+exact"], Instant::now());
             if seen {
                 look(&mut snapshot, 150.0, false, 1);
             }
@@ -2308,6 +2323,35 @@ mod tests {
             }
             assert!((144.0..145.0).contains(&snapshot.place.unwrap()), "{seen}");
         }
+    }
+
+    /// The seek itself runs into the server that is gone, and nobody sees its target, nor the end that
+    /// comes and goes. The tail that follows at once is not where the viewer went.
+    #[test]
+    fn the_tail_is_not_taken_for_a_seek_that_was_refused_unseen() {
+        for (name, seeks, seen) in [
+            ("exact", &[["seek", "300", "absolute+exact"]][..], false),
+            ("keys", &[["seek", "300", "absolute+keyframes"]], false),
+            ("relative", &[["seek", "120", "relative+keyframes"]], false),
+            ("several", &[["seek", "60", "relative+exact"]; 2], false),
+            ("seen", &[["seek", "300", "absolute+exact"]], true),
+        ] {
+            let (mut snapshot, mut look) = broken_at_180(&format!("refused-{name}"));
+            for args in seeks {
+                snapshot.heads(args, Instant::now());
+            }
+            assert_eq!(snapshot.headed, Some(300.0), "{name}");
+            if seen {
+                look(&mut snapshot, 300.0, false, 1);
+            }
+            for step in 0..20_u32 {
+                look(&mut snapshot, 598.1 + f64::from(step) * 0.1, true, 100);
+            }
+            assert_eq!(snapshot.place, Some(180.0), "{name}");
+        }
+        let (mut snapshot, _) = broken_at_180("line");
+        snapshot.heads(&["sub-seek", "1"], Instant::now());
+        assert_eq!(snapshot.headed, None);
     }
 
     /// A chapter and the loop between two points are no seeks that anybody names. One whose target is seen
