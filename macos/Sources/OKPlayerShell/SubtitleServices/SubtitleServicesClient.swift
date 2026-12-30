@@ -27,9 +27,8 @@ struct SubtitleServicesReply: Decodable, Sendable {
     /// Whether the text can also come after a restart. A token is kept only while the player runs.
     var lasting: Bool?
     /// Scribe may have this video already: `unsure`, or `silent` for a job without an answer.
-    var doubt: String?
-    /// Why an earlier job of this video brought no text.
-    var earlier: String?
+    /// `failed` when an earlier job brought no text. The core says in `message` what is known.
+    var doubt, message: String?
     var status, origin: String?
     var start, end: Double?
 }

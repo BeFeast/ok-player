@@ -455,6 +455,8 @@ extension HistoryIntegration {
             }
             app?.system.clearRecentDocuments()
             app?.browser.chrome.youTube?.historyCleared()
+            // What is being sent would come back into the list.
+            MainActor.assumeIsolated { SubtitleServicesWindow.stopSending() }
             Task { @MainActor in
                 if await app?.scribeJobs.clear() == false {
                     app?.statusLayer.show(toast: "History cleared, but not the videos you sent to Scribe")

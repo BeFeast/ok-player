@@ -14,6 +14,8 @@ final class ScribeJobs {
         var waiting: Int?
         /// Jobs that ended without a text at this question.
         var ended: [Ended]?
+        /// Servers that did not take the token.
+        var denied: [String]?
     }
     typealias Ask = @Sendable (Data) async -> Reply?
 
@@ -77,6 +79,9 @@ final class ScribeJobs {
                     let reply = await self.send(request)
                     let waiting = reply?.waiting
                     for ended in reply?.ended ?? [] { self.tell(ended.message) }
+                    if let denied = reply?.denied, self.forgetTokens(of: denied) {
+                        self.tell("Scribe did not accept the token. Open Transcribe with Scribe and enter it again.")
+                    }
                     await self.offer()
                     if waiting == 0 { break }
                 }
@@ -107,6 +112,14 @@ final class ScribeJobs {
               // The core took a moment. Meanwhile the viewer may have gone on.
               !privateSession(), self.video() == video, served != video else { return }
         if attach(URL(fileURLWithPath: path)) { served = video }
+    }
+
+    /// A token that was refused is not shown to the server again. True when there was one.
+    private func forgetTokens(of denied: [String]) -> Bool {
+        let before = tokens.count
+        let slash = CharacterSet(charactersIn: "/").union(.whitespaces)
+        tokens = tokens.filter { !denied.contains($0.key.trimmingCharacters(in: slash).lowercased()) }
+        return tokens.count < before
     }
 
     /// Remove what is known of one video, and its text. Scribe keeps its own.

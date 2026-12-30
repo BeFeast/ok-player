@@ -8,6 +8,12 @@ final class SubtitleServicesWindow: NSPanel, NSWindowDelegate {
     private static var panel: SubtitleServicesWindow?
     let model: SubtitleServicesModel
 
+    /// The history is cleared. A video that is on its way to Scribe is stopped; what Scribe has stays.
+    static func stopSending() {
+        guard let model = panel?.model, model.isYouTube, model.cancellable else { return }
+        model.cancelExtraction()
+    }
+
     /// `transcribe` opens the Create with Scribe page directly. A YouTube video
     /// always opens there: its window only sends the video's audio to Scribe.
     static func show(player: Player, transcribe: Bool = false) {
@@ -208,7 +214,7 @@ private struct SubtitleServicesView: View {
             Button("Cancel", role: .cancel) {}
             Button("Send & Archive", role: .destructive) { Task { await model.generate(plan) } }
         } message: { plan in
-            Text((plan.earlier.map { "\($0)\n\n" } ?? "") + "\(plan.label) · \(plan.start.formatted())–\(plan.end.formatted()) s\n\(plan.origin)\n\nScribe adds this audio to Library and archives it in R2. External transcription providers may process it and charge your account. Closing the player will not delete it or cancel the job."
+            Text("\(plan.label) · \(plan.start.formatted())–\(plan.end.formatted()) s\n\(plan.origin)\n\nScribe adds this audio to Library and archives it in R2. External transcription providers may process it and charge your account. Closing the player will not delete it or cancel the job."
                  + (plan.youtube ? "\n\n" + SubtitleServicesModel.comesByItself(lasting: model.trustedIP != nil) : ""))
         }
     }
@@ -300,7 +306,7 @@ private struct SubtitleServicesView: View {
             if model.trustedIP == nil || showConnection {
                 TextField("Scribe server (HTTPS origin)", text: $model.server)
                 SecureField("Scribe access token", text: $model.token)
-                Text("The token stays in memory until you close this window.").font(.caption).foregroundStyle(.secondary)
+                Text("The token stays in memory. After a YouTube video was sent, it is kept until you quit OK Player.").font(.caption).foregroundStyle(.secondary)
             }
         }.disabled(model.watching != nil)
     }

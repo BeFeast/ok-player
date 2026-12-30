@@ -123,4 +123,21 @@ final class ScribeJobsTests: XCTestCase {
         let asked = await core.asked
         XCTAssertEqual(asked, [["action": "forget", "video": video], ["action": "clear"]])
     }
+
+    func testARefusedTokenIsToldOnceAndNotShownAgain() async {
+        let jobs = ScribeJobs(pause: .milliseconds(5)) { request in
+            let ask = (try? JSONSerialization.jsonObject(with: request)) as? [String: Any]
+            guard ask?["action"] as? String == "follow" else { return .init() }
+            let tokens = ask?["tokens"] as? [String: String] ?? [:]
+            return tokens.count == 2 ? .init(waiting: 1, denied: ["https://scribe.example.test"]) : .init(waiting: 0)
+        }
+        var told = 0
+        jobs.privateSession = { false }
+        jobs.tell = { _ in told += 1 }
+        jobs.tokens = ["https://Scribe.example.test/": "wrong", "https://other.example.test": "right"]
+        jobs.follow()
+        await wait("the token goes") { jobs.tokens.count == 1 && told == 1 }
+        XCTAssertEqual(jobs.tokens["https://other.example.test"], "right")
+        jobs.stop()
+    }
 }

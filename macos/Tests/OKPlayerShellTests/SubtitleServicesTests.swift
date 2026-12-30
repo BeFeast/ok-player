@@ -712,7 +712,7 @@ extension SubtitleServicesTests {
                 let again = request["again"] as? Bool == true
                 asked.append(again ? "again" : action)
                 switch action {
-                case "prepare": return again ? .init(origin: "https://scribe.example.invalid", start: 0, end: 754) : .init(doubt: "unsure")
+                case "prepare": return again ? .init(origin: "https://scribe.example.invalid", start: 0, end: 754) : .init(doubt: "unsure", message: "Scribe may have this video.")
                 case "extract": return .init(ready: true)
                 case "upload": return .init(error: "Scribe may have received this video.", doubt: "unsure")
                 default: return .init()
@@ -726,6 +726,7 @@ extension SubtitleServicesTests {
         await model.prepare()
         XCTAssertNil(model.confirmation)
         XCTAssertTrue(model.inDoubt && model.isKnown)
+        XCTAssertEqual(model.problem, "Scribe may have this video.", "in the words of the core")
         await model.sendAgain()
         XCTAssertEqual(asked, ["prepare", "again"])
         await model.generate(try XCTUnwrap(model.confirmation))

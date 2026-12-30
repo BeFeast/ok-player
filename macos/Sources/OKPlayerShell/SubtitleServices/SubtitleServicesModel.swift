@@ -18,8 +18,6 @@ final class SubtitleServicesModel {
         var youtube = false
         /// The viewer sends it although Scribe may have it already.
         var again = false
-        /// Why an earlier job of this video brought no text.
-        var earlier: String?
         var label: String { choice?.label ?? (youtube ? "Audio of this YouTube video" : "Jellyfin default audio") }
     }
 
@@ -441,14 +439,11 @@ final class SubtitleServicesModel {
                                         ["server": server, "token": token, "start": start, "end": end,
                                          "duration": duration, "again": again], online: true) else { return nil }
         inDoubt = false
-        if let doubt = reply.doubt {
+        if reply.doubt != nil {
             inDoubt = true
             isKnown = true
             unsent = nil
-            problem = (doubt == "silent"
-                ? "Scribe has not finished job \(reply.job ?? 0) for a week."
-                : "An earlier upload ended without an answer, so Scribe may have this video.")
-                + " Check its library. Sending the video again may cost money again."
+            problem = reply.message
             return nil
         }
         if let known = reply.known {
@@ -463,7 +458,7 @@ final class SubtitleServicesModel {
         }
         guard let origin = reply.origin, let start = reply.start, let end = reply.end else { return nil }
         return Confirmation(origin: origin, choice: choice, start: start, end: end, youtube: isYouTube,
-                            again: again, earlier: reply.earlier)
+                            again: again)
     }
 
     /// No upload until the user has reviewed the origin, audio and archive policy.
