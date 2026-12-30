@@ -864,7 +864,7 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
         } else {
             "Sent to Scribe"
         },
-        "You can close this window. Scribe keeps working and the transcript appears in its library.",
+        "You can close this window. Scribe keeps working and the transcript appears in its library. To add it to this video, keep the player open and press Load Subtitles here when it is ready.",
     );
     follow(dialog, state, &access, origin, id, job).await
 }
