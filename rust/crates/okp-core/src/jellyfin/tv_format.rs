@@ -118,7 +118,7 @@ pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
     let Some(video) = video.filter(|video| !safe && plays(video, tv)) else {
         let mut query = "VideoCodec=h264&AudioCodec=aac&VideoBitrate=12000000&AudioBitrate=192000\
                     &MaxAudioChannels=2&MaxWidth=1920&MaxHeight=1080&SegmentContainer=ts\
-                    &SegmentLength=4&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=true\
+                    &SegmentLength=2&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=true\
                     &MaxVideoBitDepth=8&EnableAutoStreamCopy=true"
             .to_owned();
         // Without it the server could still copy a faster H.264 film.
@@ -134,7 +134,7 @@ pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
     let container = if tv.fmp4 { "mp4" } else { "ts" };
     let mut query = format!(
         "VideoCodec=h264,hevc&hevc-rangetype=SDR,HDR10,HDR10Plus,HLG\
-         &MaxVideoBitDepth=10&RequireAvc=true&SegmentContainer={container}&SegmentLength=6\
+         &MaxVideoBitDepth=10&RequireAvc=true&SegmentContainer={container}&SegmentLength=2\
          &MinSegments=1&BreakOnNonKeyFrames=false&EnableAutoStreamCopy=true"
     );
     // With a limit the server refuses to copy a stream of unknown bitrate.
@@ -314,6 +314,7 @@ mod tests {
             assert!(format.copies_video, "{video}");
             for part in [
                 "SegmentContainer=mp4",
+                "SegmentLength=2",
                 "VideoCodec=h264,hevc",
                 "MaxVideoBitDepth=10",
             ] {
@@ -335,7 +336,7 @@ mod tests {
     #[test]
     fn everything_else_keeps_the_h264_request() {
         let today = "VideoCodec=h264&AudioCodec=aac&VideoBitrate=12000000&AudioBitrate=192000\
-            &MaxAudioChannels=2&MaxWidth=1920&MaxHeight=1080&SegmentContainer=ts&SegmentLength=4\
+            &MaxAudioChannels=2&MaxWidth=1920&MaxHeight=1080&SegmentContainer=ts&SegmentLength=2\
             &MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=true&MaxVideoBitDepth=8\
             &EnableAutoStreamCopy=true";
         for video in [
