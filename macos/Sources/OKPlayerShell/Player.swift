@@ -605,6 +605,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard case .subtitleSettings(let view)? = client?.query(.subtitleSettings) else { return nil }
             return view
         }
+        tracks.queryCaptions = { [weak client] in
+            guard case .captions(let captions)? = client?.query(.captions) else { return [] }
+            return captions
+        }
         tracks.searchSubtitles = { [weak client] query in
             guard case .subtitleSearch(let view)? = client?.query(.subtitleSearch(query: query)) else { return nil }
             return view

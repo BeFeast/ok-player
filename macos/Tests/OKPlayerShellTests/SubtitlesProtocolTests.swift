@@ -93,6 +93,35 @@ final class SubtitlesProtocolTests: XCTestCase {
         XCTAssertNil(store.lastError)
     }
 
+    func testTheSubtitlesOfYouTubeStandUnderTheTracksAndSayWhatHappens() throws {
+        let reply = """
+        {"schema_version":1,"result":{"captions":{"captions":[
+            {"language":"he","automatic":false,"label":"Hebrew · YouTube","state":"offered"},
+            {"language":"ru","automatic":true,"label":"Russian · YouTube, automatic","state":"loading"},
+            {"language":"pt-BR","automatic":false,"label":"Portuguese · YouTube","state":"failed","message":"YouTube refused."}]}}}
+        """
+        guard case .captions(let captions) = try SessionJSON.makeDecoder().decode(QueryReply.self, from: Data(reply.utf8)).result else {
+            return XCTFail("no captions")
+        }
+        var view = SubtitleSettingsView.default
+        view.hasMedia = true
+        view.primaryTracks = [TrackChoice(id: nil, label: "Off", selected: true)]
+        let items = TrackMenus.extendedSubtitleItems(view, captions: captions)
+        XCTAssertEqual(items.prefix(5).map(\.title), ["Off", "Hebrew · YouTube", "Russian · YouTube, automatic", "Portuguese · YouTube", ""])
+        XCTAssertEqual(items.prefix(4).map(\.checked), [true, false, false, false], "none is on before its text is there")
+        XCTAssertEqual(items.prefix(4).map(\.enabled), [true, true, false, true])
+        XCTAssertEqual(items.prefix(4).map(\.detail), [nil, nil, "Loading…", "YouTube refused. Click to try again."])
+
+        let controls = TrackControls()
+        var sent: [Command] = []
+        controls.dispatch = { sent.append($0); return .accepted(requestId: 1) }
+        controls.querySubtitles = { view }
+        controls.queryCaptions = { captions }
+        XCTAssertEqual(controls.menuItems(.subtitle)[3].title, "Portuguese · YouTube — YouTube refused. Click to try again.")
+        controls.choose(.loadCaption(language: "pt-BR", automatic: false))
+        XCTAssertEqual(sent, [.selectCaption(language: "pt-BR", automatic: false)])
+    }
+
     func testExtendedSubtitleMenuIsolatesPrimaryFromSecondaryAndGatesUnsupportedActions() {
         var view = SubtitleSettingsView.default
         view.hasMedia = true

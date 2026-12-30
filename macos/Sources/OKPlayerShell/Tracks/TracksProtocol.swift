@@ -27,6 +27,21 @@ struct TrackChoice: Codable, Equatable {
     var audioDetail: String? = nil
 }
 
+/// Subtitles that YouTube has for the video. They become a subtitle track when they are loaded.
+struct CaptionChoice: Codable, Equatable {
+    enum State: String, Codable {
+        case offered, loading, failed
+    }
+
+    var language: String
+    /// Recognised by YouTube, not written by a person.
+    var automatic: Bool
+    var label: String
+    var state: State
+    /// Why they did not load.
+    var message: String? = nil
+}
+
 /// A subtitle adjustment and its readout.
 struct SubtitleValue: Codable, Equatable {
     /// Seconds for the delay, a factor (1 = 100 %) for the size: the value asked

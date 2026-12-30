@@ -58,7 +58,7 @@ final class TrackPanel: PalettePanel {
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
     func update(kind: TrackKind, tracks: TracksView?, subtitles: SubtitleSettingsView? = nil,
-                secondaryGuardDisabled: Bool = false) {
+                captions: [CaptionChoice] = [], secondaryGuardDisabled: Bool = false) {
         let heading = kind == .audio ? "Audio" : "Subtitles"
         let kindChanged = title.stringValue != heading
         subtitleList = kind == .subtitle
@@ -78,7 +78,7 @@ final class TrackPanel: PalettePanel {
         let items: [TrackMenuItem]
         let adjustments: [SubtitleAdjustment]
         if kind == .subtitle, let subtitles {
-            items = TrackMenus.extendedSubtitleItems(subtitles, secondaryGuardDisabled: secondaryGuardDisabled)
+            items = TrackMenus.extendedSubtitleItems(subtitles, captions: captions, secondaryGuardDisabled: secondaryGuardDisabled)
             adjustments = TrackMenus.extendedAdjustments(subtitles)
         } else {
             items = TrackMenus.items(kind, tracks)

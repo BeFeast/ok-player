@@ -26,6 +26,8 @@ final class TrackControls: NSObject {
     var query: (() -> TracksView?)?
     /// The session's extended `subtitle_settings` view.
     var querySubtitles: (() -> SubtitleSettingsView?)?
+    /// The subtitles that YouTube has for the video and that are not loaded yet.
+    var queryCaptions: (() -> [CaptionChoice])?
     /// Search cues in the active supported external text subtitle track.
     var searchSubtitles: ((String) -> SubtitleSearchView?)?
     /// Opens Settings → Subtitles.
@@ -199,6 +201,7 @@ final class TrackControls: NSObject {
         if let panelKind {
             panel.update(kind: panelKind, tracks: view,
                          subtitles: panelKind == .subtitle ? querySubtitles?() : nil,
+                         captions: panelKind == .subtitle ? queryCaptions?() ?? [] : [],
                          secondaryGuardDisabled: verifySecondaryGuardDisabled)
         }
     }
@@ -211,6 +214,10 @@ final class TrackControls: NSObject {
         case .resetDelay, .resetSize:
             guard let command = TrackMenus.command(for: action) else { return }
             send(command, failure: Self.changeFailed)
+            refresh()
+        case .loadCaption:
+            // The panel stays open: the row says that they load, or why they did not.
+            if let command = TrackMenus.command(for: action) { send(command, failure: Self.changeFailed) }
             refresh()
         case .select:
             if let command = TrackMenus.command(for: action) { send(command, failure: Self.changeFailed) }
@@ -426,6 +433,7 @@ final class TrackControls: NSObject {
         updateButtonTint()
         panel.update(kind: kind, tracks: query?(),
                      subtitles: kind == .subtitle ? querySubtitles?() : nil,
+                     captions: kind == .subtitle ? queryCaptions?() ?? [] : [],
                      secondaryGuardDisabled: verifySecondaryGuardDisabled)
         panelAnchor?.isActive = false
         let anchor: NSLayoutConstraint
@@ -457,6 +465,7 @@ final class TrackControls: NSObject {
         if let panelKind {
             panel.update(kind: panelKind, tracks: view,
                          subtitles: panelKind == .subtitle ? querySubtitles?() : nil,
+                         captions: panelKind == .subtitle ? queryCaptions?() ?? [] : [],
                          secondaryGuardDisabled: verifySecondaryGuardDisabled)
         }
         if let view, let id = readoutCommand, let text = TrackMenus.readout(after: id, in: view) { readout.update(text) }
@@ -539,7 +548,8 @@ final class TrackControls: NSObject {
     func menuItems(_ kind: TrackKind) -> [NSMenuItem] {
         let items: [TrackMenuItem]
         if kind == .subtitle, let view = querySubtitles?() {
-            items = TrackMenus.extendedSubtitleItems(view, secondaryGuardDisabled: verifySecondaryGuardDisabled)
+            items = TrackMenus.extendedSubtitleItems(view, captions: queryCaptions?() ?? [],
+                                                       secondaryGuardDisabled: verifySecondaryGuardDisabled)
         } else {
             items = TrackMenus.items(kind, query?())
         }

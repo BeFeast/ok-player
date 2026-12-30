@@ -108,6 +108,9 @@ enum Command: Codable, Equatable {
     case toggleMute
     /// Load a subtitle file for the current media and select it (Tracks/).
     case addSubtitle(path: String)
+    /// Load subtitles that YouTube has for the video (`Query.captions`) and select them. One that
+    /// did not load is asked for again.
+    case selectCaption(language: String, automatic: Bool)
     /// Subtitle size as a factor, 1 = 100 %; the session keeps it within 0.25-4.
     case setSubtitleScale(scale: Double)
     /// Change the subtitle size by `delta` from the size the session asked for last.
@@ -281,6 +284,8 @@ enum Query: Codable, Equatable {
     case screenshotSettings
     /// Scoped subtitle defaults, live primary/secondary tracks, delay/size, style, and capabilities.
     case subtitleSettings
+    /// The subtitles that YouTube has for the video and that are not loaded yet.
+    case captions
     case sceneSelection
     /// The primary subtitle and the delay, asked of the engine itself, which waits a moment at most.
     case subtitleNow
@@ -341,6 +346,7 @@ enum QueryResult: Codable, Equatable {
     case advancedSettings(settings: AdvancedSettingsView)
     case screenshotSettings(settings: ScreenshotSettingsView)
     case subtitleSettings(settings: SubtitleSettingsView)
+    case captions(captions: [CaptionChoice])
     /// `subtitleCarried`: the subtitle that is on, or Off, was picked in an earlier row of the queue.
     /// `subtitleRun`: the same as long as the language may go on from one opening to the next.
     case sceneSelection(path: String?, trackId: Int64?, sourceGeneration: UInt64, subtitleCarried: Bool, subtitleRun: UInt64)
@@ -589,6 +595,8 @@ enum Event: Codable, Equatable {
     case clipExportChanged
     /// Subtitle defaults, secondary track, or style applicability changed; query `subtitle_settings` again.
     case subtitlesChanged
+    /// The subtitles that YouTube offers, or the state of one of them, changed; query `captions` again.
+    case captionsChanged
     case videoSettingsChanged
     /// Asynchronous Save Video progress, destination retry, completion, cancellation, or failure.
     case saveVideo(event: SaveVideoEvent)

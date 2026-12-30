@@ -11,6 +11,8 @@ enum TrackMenuAction: Equatable {
     case select(kind: TrackKind, id: Int64?)
     /// Select or turn off the secondary subtitle track.
     case selectSecondary(id: Int64?)
+    /// Load the subtitles that YouTube has, and turn them on.
+    case loadCaption(language: String, automatic: Bool)
     case replayDialogue
     case secondaryOnPause(enabled: Bool)
     case openScenes
@@ -107,8 +109,10 @@ enum TrackMenus {
 
     /// The extended Subtitles popover and menu: primary tracks, optional secondary tracks,
     /// dialogue replay, search, subtitle providers, style cycling and Settings.
-    static func extendedSubtitleItems(_ view: SubtitleSettingsView, secondaryGuardDisabled: Bool = false) -> [TrackMenuItem] {
+    static func extendedSubtitleItems(_ view: SubtitleSettingsView, captions: [CaptionChoice] = [],
+                                      secondaryGuardDisabled: Bool = false) -> [TrackMenuItem] {
         var items = view.primaryTracks.map { choice(.subtitle, $0, enabled: view.hasMedia) }
+        items += captions.map { caption($0, enabled: view.hasMedia) }
         items.append(.separator)
         items.append(TrackMenuItem(kind: .command, title: "Match a Line to the Film…", enabled: view.search.available, action: .matchLine))
         if view.canOfferSecondary {
@@ -199,6 +203,7 @@ enum TrackMenus {
         switch action {
         case .select(let kind, let id): return .selectTrack(kind: kind, id: id)
         case .selectSecondary(let id): return .subtitles(action: .selectSecondary(id: id))
+        case .loadCaption(let language, let automatic): return .selectCaption(language: language, automatic: automatic)
         case .stepCue(let direction): return .subtitles(action: .stepCue(direction: direction))
         case .cycleStyle: return .subtitles(action: .cycleStyle)
         case .replayDialogue: return .subtitles(action: .replayDialogue)
@@ -219,6 +224,18 @@ enum TrackMenus {
         case sizeUp, sizeDown: return "Subtitle size: \(view.subtitleScale.label)"
         default: return nil
         }
+    }
+
+    /// Never checked: the check belongs to subtitles that are there.
+    private static func caption(_ row: CaptionChoice, enabled: Bool) -> TrackMenuItem {
+        let detail: String?
+        switch row.state {
+        case .offered: detail = nil
+        case .loading: detail = "Loading…"
+        case .failed: detail = "\(row.message ?? "The subtitles did not load.") Click to try again."
+        }
+        return TrackMenuItem(kind: .choice, title: row.label, enabled: enabled && row.state != .loading,
+                             action: .loadCaption(language: row.language, automatic: row.automatic), detail: detail)
     }
 
     private static func choice(_ kind: TrackKind, _ row: TrackChoice, enabled: Bool) -> TrackMenuItem {
