@@ -310,7 +310,7 @@ final class OwnVideo: NSObject {
             return
         }
         guard loadingOverlay == nil, let overlay = controller.contentOverlayView else { return }
-        let compact = controller.traitCollection.verticalSizeClass == .compact || overlay.bounds.height < 500
+        let compact = controller.traitCollection.verticalSizeClass == .compact || controller.view.bounds.height < 500
         let pill = UIView()
         pill.backgroundColor = UIColor.black.withAlphaComponent(0.72)
         pill.layer.cornerRadius = compact ? 12 : 16
@@ -360,7 +360,7 @@ final class OwnVideo: NSObject {
             stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: padH),
             stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -padH),
             pill.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
-            pill.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: topOffset),
+            pill.topAnchor.constraint(equalTo: Self.safeArea(of: overlay, in: controller).topAnchor, constant: topOffset),
             pill.bottomAnchor.constraint(lessThanOrEqualTo: overlay.centerYAnchor, constant: -48),
             pill.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
         ])
@@ -370,7 +370,7 @@ final class OwnVideo: NSObject {
 
     private func tellWhatIsMissing(_ controller: AVPlayerViewController) {
         guard note == nil, session.opening.picture != nil, let missing, let overlay = controller.contentOverlayView else { return }
-        let label = addNote(over: overlay)
+        let label = addNote(over: overlay, controller)
         label.text = missing
         note = label
         UIAccessibility.post(notification: .announcement, argument: missing)
@@ -390,16 +390,21 @@ final class OwnVideo: NSObject {
 
     private func tellAboutCaptions(_ text: String?, _ controller: AVPlayerViewController) {
         guard captionNote?.text != text, let overlay = controller.contentOverlayView else { return }
-        let label = captionNote ?? addNote(over: overlay)
+        let label = captionNote ?? addNote(over: overlay, controller)
         captionNote = label
         label.text = text
         label.isHidden = text == nil
         if let text { UIAccessibility.post(notification: .announcement, argument: text) }
     }
 
+    /// AVKit gives its overlay no safe area, and a note would stand under the Dynamic Island.
+    private static func safeArea(of overlay: UIView, in controller: AVPlayerViewController) -> UILayoutGuide {
+        overlay.isDescendant(of: controller.view) ? controller.view.safeAreaLayoutGuide : overlay.safeAreaLayoutGuide
+    }
+
     /// Between the buttons at the top and those in the middle, one note under the other. The buttons at
     /// the bottom would cover them there, and so would the lines of the subtitles.
-    private func addNote(over overlay: UIView) -> UILabel {
+    private func addNote(over overlay: UIView, _ controller: AVPlayerViewController) -> UILabel {
         let label = UILabel()
         label.font = .preferredFont(forTextStyle: .footnote)
         label.textColor = .white
@@ -418,7 +423,7 @@ final class OwnVideo: NSObject {
         stack.translatesAutoresizingMaskIntoConstraints = false
         overlay.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: 70),
+            stack.topAnchor.constraint(equalTo: Self.safeArea(of: overlay, in: controller).topAnchor, constant: 70),
             stack.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
             stack.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
         ])
