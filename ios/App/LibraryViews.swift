@@ -44,7 +44,13 @@ struct FolderView: View {
             VStack(alignment: .leading, spacing: 16) {
                 if let shelf { ShelfView(folder: shelf) }
                 if choices.count > 1 { picker }
-                if let list { PagedItems(list: list, empty: empty) }
+                if let list {
+                    PagedItems(list: list, empty: empty)
+                } else if let problem = model.obstacle {
+                    ProblemView(problem: problem) { model.link.resume() }.padding(.top, 40)
+                } else {
+                    ProgressView().controlSize(.large).frame(maxWidth: .infinity).padding(.top, 120)
+                }
             }
             .padding(.vertical, 8)
         }
@@ -134,6 +140,9 @@ struct PagedItems: View {
             }
         } else if let problem = list.problem {
             ProblemView(problem: problem) { Task { await list.reload() } }.padding(.top, 40)
+        } else if list.isLoaded, list.hasMore {
+            // Many pages without anything to show.
+            Button("Load more") { Task { await list.loadMore() } }.frame(maxWidth: .infinity).padding(.top, 80)
         } else if list.isLoaded {
             Text(empty).foregroundStyle(Color(.textMuted)).multilineTextAlignment(.center).padding(.horizontal, 32)
                 .frame(maxWidth: .infinity).padding(.top, 80)
