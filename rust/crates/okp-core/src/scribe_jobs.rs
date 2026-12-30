@@ -10,6 +10,7 @@ use crate::sha256sums::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Write},
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
@@ -21,6 +22,9 @@ const MAX_FILE: u64 = 1024 * 1024;
 const MAX_JOBS: usize = 500;
 /// Scribe answers within hours. A job that is silent for longer is not asked about by itself.
 const FOLLOWED: u64 = 7 * 24 * 60 * 60;
+/// A proxy may say that nothing is there while Scribe starts again. Only a second such answer
+/// after this many seconds ends a job.
+const GONE_AFTER: u64 = 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -47,13 +51,14 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// `video`: "this video" beside the video itself, or its title.
     #[must_use]
-    pub fn message(self) -> &'static str {
+    pub fn message(self, video: &str) -> String {
         match self {
-            Self::Failed => "Scribe could not transcribe this video.",
-            Self::Gone => "Scribe no longer has the transcript of this video.",
-            Self::Silent => "Scribe found no speech in this video.",
-            Self::Timing => "The transcript of this video has no usable timing.",
+            Self::Failed => format!("Scribe could not transcribe {video}."),
+            Self::Gone => format!("Scribe no longer has the transcript of {video}."),
+            Self::Silent => format!("Scribe found no speech in {video}."),
+            Self::Timing => format!("The transcript of {video} has no usable timing."),
         }
     }
 }
@@ -70,6 +75,29 @@ pub struct Job {
     pub reason: Option<Reason>,
     /// Seconds since 1970.
     pub sent: u64,
+    /// When Scribe last said that a job of more than a week is still not done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unfinished: Option<u64>,
+    /// When a server first said that there is no such job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missing: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The address of a server that let this network in without a token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<Ipv4Addr>,
+}
+
+/// What is about to be sent, and where.
+#[derive(Clone, Copy, Debug)]
+pub struct Upload<'a> {
+    /// The canonical page of the video.
+    pub video: &'a str,
+    pub server: &'a str,
+    pub title: Option<&'a str>,
+    pub ip: Option<Ipv4Addr>,
 }
 
 impl Job {
@@ -77,10 +105,19 @@ impl Job {
         self.video == video && self.server.eq_ignore_ascii_case(server)
     }
 
-    /// Scribe has been silent for too long to be asked by itself.
+    /// Scribe itself has said, more than a week after it got the sound, that it is not done. It is
+    /// not asked by itself any more. A player that was closed for that week has yet to ask.
     #[must_use]
     pub fn is_silent(&self) -> bool {
-        self.state == State::Waiting && self.sent < now().saturating_sub(FOLLOWED)
+        self.state == State::Waiting && self.unfinished.is_some()
+    }
+
+    /// The video by its title, for a message beside another one.
+    #[must_use]
+    pub fn name(&self) -> String {
+        self.title
+            .as_ref()
+            .map_or("a video you sent".to_owned(), |title| format!("“{title}”"))
     }
 }
 
@@ -162,31 +199,100 @@ impl ScribeJobs {
         Ok(result)
     }
 
-    /// Before the sound of `video` leaves: from now on Scribe may have it. Returns what was known
-    /// before, for [`Self::not_sent`].
-    pub fn sending(&self, video: &str, server: &str) -> io::Result<Option<Job>> {
-        self.put(video, server, 0, State::Sending)
-    }
-
-    /// Scribe has accepted the sound of `video`.
-    pub fn sent(&self, video: &str, server: &str, job: u64) -> io::Result<()> {
-        self.put(video, server, job, State::Waiting).map(drop)
-    }
-
-    fn put(&self, video: &str, server: &str, job: u64, state: State) -> io::Result<Option<Job>> {
+    /// Before the sound leaves: from now on Scribe may have it. Returns what was known before, for
+    /// [`Self::not_sent`]. Nothing may leave when this fails.
+    pub fn sending(&self, upload: Upload<'_>) -> io::Result<Option<Job>> {
         self.change(|jobs| {
-            let old = jobs.iter().position(|old| old.is(video, server));
+            let old = jobs
+                .iter()
+                .position(|old| old.is(upload.video, upload.server));
             let old = old.map(|at| jobs.remove(at));
             jobs.push(Job {
-                video: video.to_owned(),
-                server: server.to_owned(),
-                job,
-                state,
+                video: upload.video.to_owned(),
+                server: upload.server.to_owned(),
+                job: 0,
+                state: State::Sending,
                 reason: None,
                 sent: now(),
+                unfinished: None,
+                missing: None,
+                transcript: None,
+                title: upload.title.map(str::to_owned),
+                ip: upload.ip,
             });
             old
         })
+    }
+
+    /// Scribe has accepted the sound. False when the viewer has cleared the list or forgotten the
+    /// video since it left: then it does not come back.
+    pub fn accepted(&self, video: &str, server: &str, job: u64) -> io::Result<bool> {
+        self.change(|jobs| {
+            let own = |old: &&mut Job| old.is(video, server) && old.state == State::Sending;
+            let Some(own) = jobs.iter_mut().find(own) else {
+                return false;
+            };
+            (own.job, own.state, own.sent) = (job, State::Waiting, now());
+            true
+        })
+    }
+
+    /// Both at once, for a job that somebody else has sent.
+    pub fn sent(&self, video: &str, server: &str, job: u64) -> io::Result<()> {
+        self.sending(Upload {
+            video,
+            server,
+            title: None,
+            ip: None,
+        })?;
+        self.accepted(video, server, job).map(drop)
+    }
+
+    /// Change the entry of this job, unless another one has taken its place.
+    fn update(&self, job: &Job, update: impl FnOnce(&mut Job)) -> io::Result<()> {
+        self.change(|jobs| {
+            let own = |old: &&mut Job| old.is(&job.video, &job.server) && old.job == job.job;
+            if let Some(own) = jobs.iter_mut().find(own) {
+                update(own);
+            }
+        })
+    }
+
+    /// Scribe has said that the job is not done yet.
+    pub fn unfinished(&self, job: &Job) -> io::Result<()> {
+        let old = job.sent < now().saturating_sub(FOLLOWED);
+        // The usual answer changes nothing, and is not worth a write every few seconds.
+        if !old && job.missing.is_none() {
+            return Ok(());
+        }
+        self.update(job, |own| {
+            own.missing = None;
+            own.unfinished = old.then(now);
+        })
+    }
+
+    /// A server has said that there is no such job. True when that is certain.
+    pub fn missing(&self, job: &Job) -> io::Result<bool> {
+        match job.missing {
+            Some(first) => Ok(now().saturating_sub(first) >= GONE_AFTER),
+            None => self
+                .update(job, |own| own.missing = Some(now()))
+                .map(|()| false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit(&self, edit: impl FnMut(&mut Job)) {
+        self.change(|jobs| jobs.iter_mut().for_each(edit)).unwrap();
+    }
+
+    /// As if `seconds` had passed since then.
+    #[cfg(test)]
+    pub(crate) fn age(&self, seconds: u64) {
+        self.edit(|job| {
+            job.sent -= seconds;
+            job.missing = job.missing.map(|at| at - seconds);
+        });
     }
 
     /// The sound certainly did not arrive. What was known before counts again.
@@ -200,12 +306,19 @@ impl ScribeJobs {
         })
     }
 
-    /// The job of this video at one server, whatever became of it.
+    /// The job of this video at one server, whatever became of it. An error when the list is there
+    /// and cannot be read: then nobody knows. A damaged one is kept aside with the next change.
+    pub fn find(&self, video: &str, server: &str) -> io::Result<Option<Job>> {
+        let _turn = turn();
+        match self.read() {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+            jobs => Ok(jobs?.into_iter().find(|job| job.is(video, server))),
+        }
+    }
+
     #[must_use]
     pub fn at(&self, video: &str, server: &str) -> Option<Job> {
-        let _turn = turn();
-        let mut jobs = self.read().ok()?.into_iter();
-        jobs.find(|job| job.is(video, server))
+        self.find(video, server).ok().flatten()
     }
 
     /// The job of this video to tell about: the last one with a text, or else the last one.
@@ -244,6 +357,7 @@ impl ScribeJobs {
         }
         self.change_in_turn(|jobs| {
             if let Some(own) = jobs.iter_mut().find(|old| own(old)) {
+                own.transcript = job.transcript;
                 (own.state, own.reason) = match text {
                     Ok(_) => (State::Ready, None),
                     Err(reason) => (State::Failed, Some(reason)),
@@ -261,8 +375,13 @@ impl ScribeJobs {
     /// The file with the finished text of this video.
     #[must_use]
     pub fn text(&self, video: &str) -> Option<PathBuf> {
-        let job = self.of(video).filter(|job| job.state == State::Ready)?;
-        Some(self.text_path(&job)).filter(|path| path.is_file())
+        self.text_of(&self.of(video)?)
+    }
+
+    #[must_use]
+    pub fn text_of(&self, job: &Job) -> Option<PathBuf> {
+        let path = (job.state == State::Ready).then(|| self.text_path(job))?;
+        path.is_file().then_some(path)
     }
 
     /// The viewer removes what is known of this video.
@@ -317,6 +436,15 @@ mod tests {
     const A: &str = "https://www.youtube.com/watch?v=fixture0001";
     const B: &str = "https://www.youtube.com/watch?v=fixture0002";
     const SERVER: &str = "https://scribe.example.test";
+
+    fn to(server: &str) -> Upload<'_> {
+        Upload {
+            video: A,
+            server,
+            title: Some("A Talk"),
+            ip: None,
+        }
+    }
 
     #[test]
     fn a_sent_job_is_known_after_a_restart_and_its_text_belongs_to_its_video() {
@@ -380,8 +508,9 @@ mod tests {
             std::fs::read_to_string(kept.path()).unwrap(),
             "[{\"job\":12"
         );
-        jobs.change(|jobs| jobs[0].sent = now() - FOLLOWED - 1)
-            .unwrap();
+        jobs.age(FOLLOWED + 1);
+        assert_eq!(jobs.waiting().len(), 1, "nobody has asked in that week");
+        jobs.unfinished(&jobs.of(A).unwrap()).unwrap();
         assert!(jobs.waiting().is_empty());
         assert_eq!(jobs.of(A).unwrap().job, 7, "the viewer can still ask");
     }
@@ -399,6 +528,11 @@ mod tests {
                     state: if n == 3 { State::Ready } else { State::Waiting },
                     reason: None,
                     sent: now(),
+                    unfinished: None,
+                    missing: None,
+                    transcript: None,
+                    title: None,
+                    ip: None,
                 })
                 .collect();
         })
@@ -412,7 +546,7 @@ mod tests {
     fn what_is_about_to_be_sent_leaves_a_trace_until_it_is_certain() {
         let folder = tempfile::tempdir().unwrap();
         let jobs = ScribeJobs::new(folder.path());
-        assert_eq!(jobs.sending(A, SERVER).unwrap(), None);
+        assert_eq!(jobs.sending(to(SERVER)).unwrap(), None);
         // The player ends here, or the answer is lost.
         let jobs = ScribeJobs::new(folder.path());
         assert_eq!(jobs.at(A, SERVER).unwrap().state, State::Sending);
@@ -422,7 +556,7 @@ mod tests {
 
         // The viewer sends it once more on purpose, and it does not get there.
         jobs.sent(A, SERVER, 7).unwrap();
-        let before = jobs.sending(A, SERVER).unwrap();
+        let before = jobs.sending(to(SERVER)).unwrap();
         jobs.not_sent(A, SERVER, before).unwrap();
         assert_eq!(
             jobs.waiting()[0].job,
@@ -475,5 +609,46 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(left, ["settings.json"]);
+    }
+
+    #[test]
+    fn an_upload_that_ends_after_a_cleared_history_brings_nothing_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        jobs.sending(to(SERVER)).unwrap();
+        jobs.clear().unwrap();
+        assert!(!jobs.accepted(A, SERVER, 7).unwrap());
+        assert_eq!(jobs.of(A), None);
+        jobs.sending(to(SERVER)).unwrap();
+        assert!(jobs.accepted(A, SERVER, 7).unwrap());
+        assert_eq!(jobs.of(A).unwrap().name(), "“A Talk”");
+    }
+
+    #[test]
+    fn only_a_second_answer_after_a_while_says_that_a_job_is_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        jobs.sent(A, SERVER, 7).unwrap();
+        let ask = || jobs.missing(&jobs.of(A).unwrap()).unwrap();
+        assert_eq!([ask(), ask()], [false, false], "the same moment");
+        jobs.age(GONE_AFTER);
+        // It is there again: the count begins anew.
+        jobs.unfinished(&jobs.of(A).unwrap()).unwrap();
+        assert!(!ask());
+        jobs.age(GONE_AFTER);
+        assert!(ask());
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_not_an_empty_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        assert!(jobs.find(A, SERVER).unwrap().is_none());
+        // A folder stands where the settings should be a folder of files.
+        let file = folder.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let jobs = ScribeJobs::new(&file);
+        assert!(jobs.find(A, SERVER).is_err());
+        assert!(jobs.sending(to(SERVER)).is_err());
     }
 }
