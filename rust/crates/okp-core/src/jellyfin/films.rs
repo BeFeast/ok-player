@@ -104,6 +104,7 @@ pub(super) fn keep_out<'a>(streams: impl IntoIterator<Item = &'a str>) {
 /// keeps the answer whether the server may be told. Returns whether all of them went.
 pub fn places_cleared(directory: Option<PathBuf>, streams: &[&str], signed_in: bool) -> bool {
     keep_out(streams.iter().copied());
+    super::direct::again::forget_start();
     directory.is_none_or(|directory| super::viewing::clear_all(&directory, signed_in))
 }
 

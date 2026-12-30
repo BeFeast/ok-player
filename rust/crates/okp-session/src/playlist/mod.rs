@@ -1414,18 +1414,26 @@ impl SessionPlaylist {
     /// whatever the repeat mode.
     pub fn step(&self, direction: isize) -> Option<PlannedOpen> {
         let index = self.list.peek_wrapping_index(direction)?;
-        self.choose(index)
+        if direction < 0 {
+            return self.choose(index);
+        }
+        // Next comes to an episode that was not opened yet at its beginning.
+        self.goes_on(index, okp_core::jellyfin::place_left)
     }
 
-    /// The viewer goes to the item at `index`. A film of the library that was open before goes on
-    /// where it was left (#1792). One that the queue comes to by itself begins at its beginning,
-    /// and so does the current one.
+    /// The viewer goes to the item at `index`. A film of the library goes on where it was left
+    /// (#1792), also on another day (#1801). One that the queue comes to by itself begins at its
+    /// beginning, and so does the current one.
     pub fn choose(&self, index: usize) -> Option<PlannedOpen> {
+        self.goes_on(index, okp_core::jellyfin::place_kept)
+    }
+
+    fn goes_on(&self, index: usize, place: fn(&str) -> Option<f64>) -> Option<PlannedOpen> {
         let mut open = self.jump(index)?;
         if self.list.current_index() != Some(index)
             && let PlaylistItem::Url(url) = &open.item
         {
-            open.resume_from = okp_core::jellyfin::place_left(url);
+            open.resume_from = place(url);
         }
         Some(open)
     }

@@ -79,7 +79,7 @@ use hidden_folders::Progress;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
-pub use viewing::{Places, place_left};
+pub use viewing::{Places, place_kept, place_left};
 
 /// What the viewer reads when the place in the open film is not kept any more.
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
@@ -1033,7 +1033,13 @@ impl Jellyfin {
                             .playlist_profile(visibility)
                             .ok_or(Failure::InvalidRequest)?;
                         let account = self.viewing.account().unwrap_or_default().to_owned();
-                        return self.saved.prepare(server, &account, &profile, sources);
+                        return self.saved.prepare(
+                            server,
+                            &self.viewing.places,
+                            &account,
+                            &profile,
+                            sources,
+                        );
                     }
                     Action::ActivatePlaylist { batch } => {
                         return self.saved.activate(batch);
@@ -1466,10 +1472,14 @@ impl Jellyfin {
                         {
                             let account = self.viewing.account().unwrap_or_default().to_owned();
                             // The title that was chosen opens also when its folder does not.
-                            if let Ok(queue) = self
-                                .saved
-                                .prepare_folder(server, &account, &profile, &folder, opened)
-                            {
+                            if let Ok(queue) = self.saved.prepare_folder(
+                                server,
+                                &self.viewing.places,
+                                &account,
+                                &profile,
+                                &folder,
+                                opened,
+                            ) {
                                 for key in ["playlistBatch", "playlistStreams", "playlistIndex"] {
                                     reply[key] = queue[key].clone();
                                 }

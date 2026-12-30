@@ -123,31 +123,52 @@ impl Sample {
 /// As many films as open again from Up Next.
 const MAX_OPENED: usize = 64;
 
-/// A film that was followed at `stream`, and who has its place.
-struct Opened {
-    stream: String,
+/// One file of a title, and who has its place.
+#[derive(Clone)]
+pub(in crate::jellyfin) struct PlaceOf {
     item: Uuid,
     file: SameFile,
     kept: Weak<Mutex<Kept>>,
 }
 
-/// For the thread of a shell, which asks no client: a request of that can hang.
-static OPENED: LazyLock<Mutex<VecDeque<Opened>>> = LazyLock::new(Mutex::default);
+impl PlaceOf {
+    /// The place that is kept in this file. `None` also in one that was seen to its end.
+    pub(in crate::jellyfin) fn get(&self) -> Option<f64> {
+        let places = Places {
+            kept: self.kept.upgrade()?,
+            reports: ReportCancellation::default(),
+        };
+        places.with(|kept| {
+            kept.forget_cleared();
+            let mark = kept.profile.as_ref()?.place_in(self.item, &self.file)?;
+            // It is 0 in a film that was seen to its end.
+            let inside = mark.position > 0.0 && mark.position < mark.duration;
+            inside.then_some(mark.position)
+        })
+    }
+}
+
+/// The films that were followed, by their addresses. For the thread of a shell, which asks no
+/// client: a request of that can hang.
+static OPENED: LazyLock<Mutex<VecDeque<(String, PlaceOf)>>> = LazyLock::new(Mutex::default);
 
 impl Places {
-    /// `stream` is followed from now on. Its place can be asked for with [`place_left`].
-    pub(super) fn opened(&self, stream: &str, item: Uuid, file: SameFile) {
-        let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
-        opened.retain(|film| film.stream != stream && film.kept.strong_count() > 0);
-        if opened.len() == MAX_OPENED {
-            opened.pop_front();
-        }
-        opened.push_back(Opened {
-            stream: stream.to_owned(),
+    pub(in crate::jellyfin) fn place_of(&self, item: Uuid, file: SameFile) -> PlaceOf {
+        PlaceOf {
             item,
             file,
             kept: Arc::downgrade(&self.kept),
-        });
+        }
+    }
+
+    /// `stream` is followed from now on. Its place can be asked for with [`place_left`].
+    pub(super) fn opened(&self, stream: &str, item: Uuid, file: SameFile) {
+        let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+        opened.retain(|(other, film)| other != stream && film.kept.strong_count() > 0);
+        if opened.len() == MAX_OPENED {
+            opened.pop_front();
+        }
+        opened.push_back((stream.to_owned(), self.place_of(item, file)));
     }
 }
 
@@ -158,21 +179,20 @@ pub fn place_left(stream: &str) -> Option<f64> {
     if !films::keeps_place(stream) {
         return None;
     }
-    let (item, file, kept) = {
+    let film = {
         let opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
-        let film = opened.iter().find(|film| film.stream == stream)?;
-        (film.item, film.file.clone(), film.kept.upgrade()?)
+        let mut films = opened.iter();
+        films.find(|(other, _)| other == stream)?.1.clone()
     };
-    let places = Places {
-        kept,
-        reports: ReportCancellation::default(),
-    };
-    places.with(|kept| {
-        kept.forget_cleared();
-        let mark = kept.profile.as_ref()?.place_in(item, &file)?;
-        // It is 0 in a film that was seen to its end.
-        let inside = mark.position > 0.0 && mark.position < mark.duration;
-        inside.then_some(mark.position)
+    film.get()
+}
+
+/// Like [`place_left`], and also for a row of a queue that was not opened yet: the place can be from
+/// another day (#1801).
+pub fn place_kept(stream: &str) -> Option<f64> {
+    place_left(stream).or_else(|| {
+        let film = direct::saved::place_of(stream).filter(|_| films::keeps_place(stream))?;
+        film.get()
     })
 }
 
