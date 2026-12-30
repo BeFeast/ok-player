@@ -55,7 +55,6 @@ struct TVReply: Decodable {
     var choices: [TVLibraryChoice]?
     var place: String?
     var start: Double?
-    var subtitles: Int?
     var captions: TVCaptions?
     var sounds: Int?
 }
@@ -716,7 +715,7 @@ extension TVSession {
             if let start = reply.start { place = start }
             resumed = true
             keeper = reply.place
-            lacks = TVLacks(subtitles: (reply.subtitles ?? 0) > 0, sounds: (reply.sounds ?? 0) > 1)
+            lacks = TVLacks(captions: reply.captions, sounds: (reply.sounds ?? 0) > 1)
         }
         reached(.url, request)
         return url

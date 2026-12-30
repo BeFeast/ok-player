@@ -33,7 +33,7 @@ struct Track {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(super) struct Report {
-    /// Tracks in the menu of the player.
+    /// Tracks to choose from. One with only the foreign lines of a film is not among them.
     tracks: usize,
     /// Tracks that are pictures, which this player cannot show.
     pictures: usize,
@@ -122,7 +122,11 @@ impl Subtitles {
         let loads = self.loads.lock().unwrap();
         let last = loads.last.map(|track| &loads.texts[track]);
         Report {
-            tracks: self.tracks.len(),
+            tracks: self
+                .tracks
+                .iter()
+                .filter(|track| !track.kind.forced)
+                .count(),
             pictures: self.pictures,
             loading: matches!(last, Some(Text::Asked)),
             failed: matches!(last, Some(Text::Failed(_))),
@@ -285,18 +289,25 @@ fn time(seconds: f64) -> String {
 
 /// The text as WebVTT writes it, each line laid out from its own side. A player takes the side
 /// from the first letter, and a Hebrew line can begin with a name in Latin letters. A file
-/// typed for a player that knows only left to right keeps its order that way.
+/// typed for a player that knows only left to right keeps its order that way. In a track of
+/// another language only a line that is mostly Hebrew begins at the right.
 fn direct(cues: &mut [srt::SrtCue]) {
-    let reordered =
-        subtitle_text::is_reordered_for_left_to_right(cues.iter().map(|cue| cue.lines.as_str()));
-    let side = if reordered { '\u{200e}' } else { '\u{200f}' };
+    let texts = || cues.iter().map(|cue| cue.lines.as_str());
+    let reordered = subtitle_text::is_reordered_for_left_to_right(texts());
+    let hebrew = subtitle_text::is_mostly_right_to_left(texts());
     for cue in cues {
         let lines = cue.lines.lines().map(|line| {
+            let right = hebrew || subtitle_text::is_mostly_right_to_left([line]);
             let line = line
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
             if subtitle_text::has_right_to_left(&line) {
+                let side = if right && !reordered {
+                    '\u{200f}'
+                } else {
+                    '\u{200e}'
+                };
                 format!("{side}{line}")
             } else {
                 line
@@ -441,7 +452,7 @@ mod tests {
         );
         assert!(lines[4].contains("NAME=\"Hebrew 2\""));
         assert!(lines[5].contains("NAME=\"Subtitles\"") && !lines[5].contains("LANGUAGE"));
-        assert_eq!((film.report().tracks, film.report().pictures), (6, 1));
+        assert_eq!((film.report().tracks, film.report().pictures), (5, 1));
     }
 
     #[test]
@@ -545,6 +556,39 @@ mod tests {
             "1\n00:00:01,000 --> 00:00:02,000\n?איפה היית\n\n2\n00:00:03,000 --> 00:00:04,000\n.לא יודע\n",
         );
         assert!(part(&film, 0).contains("\n\u{200e}?איפה היית\n"));
+    }
+
+    #[test]
+    fn a_hebrew_word_does_not_turn_an_english_line_around() {
+        let film = one(
+            "1\n00:00:01,000 --> 00:00:02,000\nThe word שלום means peace.\nשלום is a word.\nHe said:\nמה שלומך היום, Dan?\n& & לך\n",
+        );
+        let text = part(&film, 0);
+        assert!(
+            text.contains(
+                "\n\u{200e}The word שלום means peace.\n\u{200e}שלום is a word.\nHe said:\n\u{200f}מה שלומך היום, Dan?\n\u{200f}&amp; &amp; לך\n"
+            ),
+            "{text}"
+        );
+        // A long name does not turn a Hebrew line around either.
+        let film = one(
+            "1\n00:00:01,000 --> 00:00:02,000\nChristopher, בוא!\nאני לא יודע איפה הוא.\nDavid.\n",
+        );
+        let text = part(&film, 0);
+        assert!(
+            text.contains("\n\u{200f}Christopher, בוא!\n\u{200f}אני לא יודע איפה הוא.\nDavid.\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_track_for_the_foreign_lines_is_offered_but_is_not_a_choice() {
+        let film = film(json!([
+            {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"eng","IsForced":true},
+            {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng"},
+        ]));
+        assert!(film.media("/p").contains("FORCED=YES"));
+        assert_eq!((film.report().tracks, film.report().pictures), (0, 1));
     }
 
     #[test]

@@ -863,14 +863,12 @@ impl Jellyfin {
                             reply["start"] = start.into();
                         }
                         if iphone {
-                            // It plays the first sound and no subtitles, and says so.
-                            let count = |kind| {
-                                let streams = source["MediaStreams"].as_array();
-                                let of_kind = streams.into_iter().flatten();
-                                of_kind.filter(|stream| stream["Type"] == kind).count()
-                            };
-                            reply["subtitles"] = count("Subtitle").into();
-                            reply["sounds"] = count("Audio").into();
+                            // It plays the first sound and no pictures as subtitles, and says so.
+                            let streams = source["MediaStreams"].as_array();
+                            let streams = streams.into_iter().flatten();
+                            let sounds = streams.filter(|stream| stream["Type"] == "Audio");
+                            reply["sounds"] = sounds.count().into();
+                            reply["captions"] = json!(stream.subtitles());
                         }
                         self.tv_stream = Some(TvStream {
                             proxy: stream,

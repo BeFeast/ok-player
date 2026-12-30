@@ -36,6 +36,12 @@ final class CaptionTests: XCTestCase {
         XCTAssertNil(TVCaptions(tracks: 1, pictures: 3).absence)
         XCTAssertEqual(TVCaptions().absence, "None for this video")
         XCTAssertEqual(TVCaptions(pictures: 2).absence, "Pictures only")
+        XCTAssertNil(TVLacks().sentence)
+        XCTAssertNil(TVLacks(captions: TVCaptions(tracks: 1, pictures: 3)).sentence)
+        XCTAssertEqual(TVLacks(captions: TVCaptions()).sentence, "This video has no subtitles.")
+        XCTAssertEqual(TVLacks(captions: TVCaptions(pictures: 2), sounds: true).sentence,
+                       "The subtitles of this video are pictures, which this iPhone cannot show. "
+                           + "This iPhone plays only the first audio track yet.")
     }
 
     func testTheReplyOfTheCoreIsRead() throws {

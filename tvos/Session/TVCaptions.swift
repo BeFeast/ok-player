@@ -2,7 +2,7 @@ import Foundation
 
 /// The subtitles of the open video, as the core tells about them. AVKit has the menu.
 struct TVCaptions: Decodable, Equatable {
-    /// Tracks in the menu.
+    /// Tracks to choose from, without those for only the foreign lines of a film.
     var tracks = 0
     /// Tracks that are pictures. AVPlayer cannot show them.
     var pictures = 0

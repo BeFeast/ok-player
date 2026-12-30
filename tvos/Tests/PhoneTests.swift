@@ -49,7 +49,7 @@ final class PhoneTests: XCTestCase {
             case "tvplay":
                 let from = request["resume"] as? Bool == true ? 1500 : request["start"] as? Double
                 return TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8", copied: true, place: keepsPlaces ? "key\(actions("tvplay").count)" : nil,
-                               start: keepsPlaces ? from : nil, subtitles: 2, sounds: 1)
+                               start: keepsPlaces ? from : nil, captions: TVCaptions(pictures: 2), sounds: 1)
             default: return TVReply()
             }
         }
@@ -119,7 +119,7 @@ final class PhoneTests: XCTestCase {
         XCTAssertEqual(actions("tvplay").last?["iphone"] as? Bool, true)
         XCTAssertEqual(actions("tvplay").last?["resume"] as? Bool, true)
         XCTAssertEqual(session.place, 1500)
-        XCTAssertTrue(session.lacks.subtitles)
+        XCTAssertEqual(session.lacks.captions?.pictures, 2)
         XCTAssertFalse(session.lacks.sounds)
         player.position = 2000
         session.rememberPlace(request)
@@ -132,7 +132,7 @@ final class PhoneTests: XCTestCase {
         XCTAssertEqual(samples.map { $0["finished"] as? Bool }, [false, false])
         XCTAssertEqual(Set(samples.map { $0["stream"] as? String }), ["key1"])
         XCTAssertEqual(asked.suffix(2).map { $0["action"] as? String }, ["observe", "tvstop"])
-        XCTAssertFalse(session.lacks.subtitles)
+        XCTAssertNil(session.lacks.captions)
     }
 
     /// The core forgets a stream with `tvstop` and refuses a place that comes after it.

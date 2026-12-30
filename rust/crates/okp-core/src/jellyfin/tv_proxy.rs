@@ -287,9 +287,6 @@ impl Routes {
         // The denial has to stand on every stream or on none.
         let denies_captions = !input.contains("CLOSED-CAPTIONS");
         let mut result = String::from("#EXTM3U\n");
-        if master {
-            result.push_str(&self.subtitles.media(&self.directory()));
-        }
         while let Some(line) = lines.next() {
             if !line.starts_with('#') {
                 result.push_str(&self.register(line, false)?);
@@ -349,6 +346,10 @@ impl Routes {
         let lower = result.to_ascii_lowercase();
         if lower.contains("api_key") || lower.contains("apikey") || lower.contains("://") {
             return Err(Failure::InvalidReply);
+        }
+        // Only now: a title may name the site that a track comes from. It is text for the menu.
+        if master {
+            result.insert_str("#EXTM3U\n".len(), &self.subtitles.media(&self.directory()));
         }
         Ok(result)
     }
@@ -859,6 +860,49 @@ mod tests {
                 format!("/Videos/{id}/main.m3u8?MediaSourceId=small"),
             ]
         );
+    }
+
+    #[test]
+    fn a_track_that_names_a_web_site_is_in_the_menu_and_the_film_plays() {
+        let id = Uuid::new_v4();
+        let title = "Subtitles by https://example.org/?api_key=none";
+        let source = serde_json::json!({"RunTimeTicks": 1_300_000_000_u64, "MediaStreams": [
+            {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"eng","Title":title},
+        ]});
+        let start = |list: &'static str| {
+            Proxy::start(
+                ORIGIN,
+                id,
+                &format!("/Videos/{id}/master.m3u8"),
+                22.0,
+                Subtitles::of(&source, "edition", super::super::tv_subtitles::Clock::Film),
+                move |_, _| Ok(Response::new(ureq::Body::builder().data(list))),
+                || {},
+            )
+            .unwrap()
+        };
+        let proxy = start("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?ApiKey=secret\n");
+        let url = proxy.url().parse::<Uri>().unwrap();
+        let master = load(&url, url.path(), "");
+        assert!(master.starts_with("HTTP/1.1 200"), "{master}");
+        assert!(
+            master.contains(&format!("NAME=\"English · {title}\"")),
+            "{master}"
+        );
+        assert!(!master.contains("secret"));
+        // An address of the server itself is refused as before.
+        for line in [
+            "#EXT-X-NOTE:https://media.test/",
+            "#EXT-X-NOTE:ApiKey=secret",
+        ] {
+            let list = format!("#EXTM3U\n{line}\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8\n");
+            let proxy = start(list.leak());
+            let url = proxy.url().parse::<Uri>().unwrap();
+            assert!(
+                load(&url, url.path(), "").starts_with("HTTP/1.1 502"),
+                "{line}"
+            );
+        }
     }
 
     #[test]

@@ -35,7 +35,8 @@ CI builds neither this app nor the Apple TV app.
 - **Places.** The core keeps them on the phone, outside its backup, and Jellyfin is not told. The later of the two places counts. A Private Session neither reads nor writes one, and the lock screen then says only "OK Player".
 - **Formats.** `tv_format.rs` has a table for the iPhone. The server encodes what is not in it, AV1 and Dolby Vision 5 among them.
 - **Locked screen and Picture in Picture.** A film that plays goes on: behind the locked screen with its sound, on the Home Screen in Picture in Picture. A film that is paused out of sight gives its stream back after 20 seconds, because nothing keeps a silent app running. Play, or coming back, opens it again at its place. `VideoPresence` tells a closed film from a floating one, and `TVWatch` tells one that plays out of sight from one that got stuck.
-- **Not yet:** subtitles, the choice of the sound, AirPlay of the picture. The app says so about the first two when a film has them. After an episode the phone neither plays the next one nor offers it under Continue watching: that list asks Jellyfin only for what was begun. Telling Jellyfin of the episode would not change this by itself.
+- **Subtitles.** The text subtitles of a film are in the menu of the player, as on an Apple TV (`tvos/README.md`). The app says when they are loading, when they did not load, when a film has none, and when they are pictures, which cannot be shown.
+- **Not yet:** the choice of the sound, AirPlay of the picture. The app says so about the sound when a film has more than one. After an episode the phone neither plays the next one nor offers it under Continue watching: that list asks Jellyfin only for what was begun. Telling Jellyfin of the episode would not change this by itself.
 
 ## Without a player
 
