@@ -426,7 +426,7 @@ mod tests {
     fn the_search_for_a_guest_ends() {
         let go = AtomicBool::new(false);
         for (guests, asked, requests) in [
-            (&["403a", "403b", "403c", "good"], 3, 3),
+            (&["403a", "403b", "403c", "good"][..], 3, 3),
             (&["403a", "403a", "403a", "good"], 1, 1),
             (&["no1", "no2", "good"], 2, 0),
         ] {
