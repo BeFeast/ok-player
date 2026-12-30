@@ -481,18 +481,16 @@ fn breaks_off_and_goes_on(
         place(player).is_some_and(|at| (40.3..60.0).contains(&at))
     });
     let (stream, before) = (player.stream(), asked(server));
-    let gone = if song {
-        &server.host.hangs
-    } else {
-        &server.host.away
-    };
+    // It says nothing for a while before it refuses, and the window looks on meanwhile.
+    let gone = &server.host.hangs;
     gone.store(true, Ordering::SeqCst);
     assert!(crate::playback::seek_absolute(&player.state, 1500.0));
+    player.until("the seek waits", || {
+        look();
+        place(player).is_some_and(|at| at > 1000.0)
+    });
+    look();
     let played = if song {
-        player.until("the seek waits", || {
-            look();
-            place(player).is_some_and(|at| at > 1000.0)
-        });
         crate::music_lane::sync_loaded(&player.state, true); // as the window does
         player.play_song("over.wav");
         let parked = crate::music_lane::parked_summary(&player.state.borrow());
