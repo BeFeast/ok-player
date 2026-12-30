@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use okp_core::subtitle_sidecars::same_language;
 
 use crate::player::{MpvError, RawReader, SubtitleLayout, Track, TrackKind};
+use crate::subtitle_languages::{Languages, System, of_system};
 
 /// The layout that the engine has. The session and the hook both change it, on two threads.
 #[derive(Clone)]
@@ -57,7 +58,14 @@ pub(crate) fn prepare(reader: &RawReader, record: &LayoutRecord, offered: &[Path
         &tracks,
         &option("options/sid"),
         &option("options/secondary-sid"),
-        &option("options/slang"),
+        &Languages::of(
+            &option("options/slang"),
+            // Never empty where the engine knows it.
+            Some(option("options/subs-match-os-language"))
+                .filter(|it| !it.is_empty())
+                .map(|it| it == "yes"),
+            of_system,
+        ),
         now,
         offered,
     );
@@ -73,7 +81,7 @@ fn fitting(
     tracks: &[Track],
     first: &str,
     second: &str,
-    languages: &str,
+    languages: &Languages,
     now: SubtitleLayout,
     offered: &[PathBuf],
 ) -> Option<SubtitleLayout> {
@@ -82,59 +90,92 @@ fn fitting(
         let mut tracks = tracks.iter();
         tracks.find(|it| it.kind == TrackKind::Subtitle && it.id == id)
     };
-    let first = match first {
-        "auto" => by_itself(tracks, languages, offered),
-        id => named(id),
-    };
-    let mut layout = None;
-    for track in first.into_iter().chain(named(second)) {
+    let own = |track: &Track| {
         let codec = track.codec.as_deref()?;
-        if ["ass", "ssa"]
-            .iter()
-            .any(|own| codec.eq_ignore_ascii_case(own))
-        {
-            return Some(SubtitleLayout::KeepAuthored);
-        }
-        layout = Some(SubtitleLayout::FollowText);
-        // This file may be typed for the left like the one before. The session reads it.
-        if track.external && now == SubtitleLayout::FromTheLeft {
-            layout = Some(now);
-        }
+        let styled = |own: &&str| codec.eq_ignore_ascii_case(own);
+        Some(if ["ass", "ssa"].iter().any(styled) {
+            SubtitleLayout::KeepAuthored
+        } else if track.external && now == SubtitleLayout::FromTheLeft {
+            // This file may be typed for the left like the one before. The session reads it.
+            now
+        } else {
+            SubtitleLayout::FollowText
+        })
+    };
+    let second = named(second).map(own);
+    if second == Some(Some(SubtitleLayout::KeepAuthored)) {
+        return second?;
     }
-    layout
+    let first = match first {
+        "auto" => can_come_on(tracks, languages, offered),
+        id => named(id).into_iter().collect(),
+    };
+    let mut first = first.into_iter().map(own);
+    let Some(layout) = first.next() else {
+        return second?;
+    };
+    if first.any(|it| it != layout) {
+        return None;
+    }
+    match second {
+        Some(second) if layout != Some(SubtitleLayout::KeepAuthored) => layout.and(second),
+        _ => layout,
+    }
 }
 
-/// The subtitle that libmpv turns on when nobody has named one, in the order of its
-/// `select_default_track`. A wrong guess costs what no guess costs: the layout changes later.
-fn by_itself<'a>(tracks: &'a [Track], languages: &str, offered: &[PathBuf]) -> Option<&'a Track> {
-    let languages: Vec<_> = languages
-        .split(',')
-        .map(str::trim)
-        .filter(|it| !it.is_empty())
-        .collect();
-    let place = |track: &Track| {
-        let own = track.lang.as_deref()?;
-        let at = languages.iter().position(|it| same_language(it, own))?;
-        // `pt-BR` goes before `pt-PT` for a viewer who asks for it.
-        Some((at, !languages[at].eq_ignore_ascii_case(own)))
+/// The subtitles of which libmpv turns one on when nobody has named one, or none. This follows
+/// `select_default_track` as far as its versions agree and as the tracks tell. Where they do not,
+/// there are more: the layout is set before only if it fits them all, and later otherwise.
+fn can_come_on<'a>(
+    tracks: &'a [Track],
+    languages: &Languages,
+    offered: &[PathBuf],
+) -> Vec<&'a Track> {
+    let of_kind = tracks.iter().filter(|it| it.kind == TrackKind::Subtitle);
+    // Which forced one comes on depends on the sound, and that is chosen at the same time.
+    let (forced, usual): (Vec<_>, Vec<_>) = of_kind.partition(|track| track.forced);
+    let with_forced = |mut usual: Vec<&'a Track>| {
+        usual.extend(&forced);
+        usual
     };
-    let comes_on = |track: &Track| {
+    let is_file = |track: &Track| {
         let file = track.external_filename.as_deref().map(Path::new);
         track.external && !offered.iter().any(|it| Some(it.as_path()) == file)
     };
-    tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Subtitle)
-        .min_by_key(|track| {
-            (
-                !comes_on(track),
-                place(track).unwrap_or((usize::MAX, true)),
-                track.forced,
-                !track.default,
-                track.id,
-            )
-        })
-        .filter(|track| comes_on(track) || track.default || place(track).is_some())
+    let files: Vec<_> = usual.iter().copied().filter(|it| is_file(it)).collect();
+    let by_file = !files.is_empty();
+    let mut usual = if by_file { files } else { usual };
+
+    let wish = |track: &Track| {
+        let own = track.lang.as_deref()?;
+        let mut named = languages.named.iter();
+        named.position(|it| same_language(it, own))
+    };
+    if let Some(best) = usual.iter().filter_map(|it| wish(it)).min() {
+        usual.retain(|it| wish(it) == Some(best));
+        // `en` and `eng` are one. What `pt-BR` and `pt-PT` count differs between the engines.
+        let has_region = |code: &str| code.contains(['-', '_']);
+        let regions = |it: &&Track| it.lang.as_deref().is_some_and(has_region);
+        if has_region(&languages.named[best]) && usual.iter().any(regions) {
+            return with_forced(usual);
+        }
+    } else if languages.system == System::BeforeDefault {
+        return with_forced(usual);
+    } else if !by_file {
+        // Nobody asks for them, so only a default one comes on.
+        usual.retain(|it| it.default);
+    }
+    if usual.iter().any(|it| it.default) {
+        usual.retain(|it| it.default);
+    }
+    if languages.system != System::AfterDefault {
+        usual = usual
+            .into_iter()
+            .min_by_key(|it| it.id)
+            .into_iter()
+            .collect();
+    }
+    with_forced(usual)
 }
 
 #[cfg(test)]
@@ -269,11 +310,18 @@ mod tests {
                 Some(FollowText),
             ),
             (
-                "not the forced one",
+                "a forced one, which the sound can turn on",
                 vec![forced(default(ass(1))), default(srt(2))],
                 ["auto", "no", ""],
                 KeepAuthored,
-                Some(FollowText),
+                None,
+            ),
+            (
+                "a forced one of the same kind",
+                vec![forced(ass(1)), default(ass(2)), srt(3)],
+                ["auto", "no", ""],
+                FollowText,
+                Some(KeepAuthored),
             ),
             (
                 "a file beside the film",
@@ -297,11 +345,73 @@ mod tests {
                 None,
             ),
             (
-                "the Portuguese that was asked for",
+                "two of one language, and the region was asked for",
                 vec![of(1, "ass", "pt-PT"), of(2, "subrip", "pt-BR")],
                 ["auto", "no", "pt-BR"],
                 KeepAuthored,
+                None,
+            ),
+            (
+                "the region tells nothing where all are alike",
+                vec![of(1, "ass", "pt-PT"), of(2, "ass", "pt-BR")],
+                ["auto", "no", "pt-BR"],
+                FollowText,
+                Some(KeepAuthored),
+            ),
+            (
+                "en and eng are one language",
+                vec![default(ass(1)), of(2, "subrip", "en")],
+                ["auto", "no", "en,eng"],
+                FollowText,
+                Some(KeepAuthored),
+            ),
+            (
+                "an offered file in the language that was asked for",
+                vec![
+                    default(ass(1)),
+                    Track {
+                        lang: Some("en".to_owned()),
+                        ..beside(srt(2))
+                    },
+                ],
+                ["auto", "no", "en,eng"],
+                FollowText,
+                Some(KeepAuthored),
+            ),
+            (
+                "0.36: a language of the system before the default",
+                vec![default(srt(1)), ass(2)],
+                ["auto", "no", "auto"],
+                FollowText,
+                Some(KeepAuthored),
+            ),
+            (
+                "0.36: the first language of the system",
+                vec![srt(1), ass(2)],
+                ["auto", "no", "auto"],
+                FollowText,
+                Some(KeepAuthored),
+            ),
+            (
+                "0.36: no language of the system",
+                vec![default(of(1, "subrip", "jpn")), of(2, "ass", "fre")],
+                ["auto", "no", "auto"],
+                KeepAuthored,
                 Some(FollowText),
+            ),
+            (
+                "later ones: the default before the system",
+                vec![default(srt(1)), ass(2)],
+                ["auto", "no", ""],
+                KeepAuthored,
+                Some(FollowText),
+            ),
+            (
+                "later ones: the system chooses between two defaults",
+                vec![default(srt(1)), default(ass(2))],
+                ["auto", "no", ""],
+                KeepAuthored,
+                None,
             ),
             (
                 "an ASS as the second one",
@@ -326,9 +436,25 @@ mod tests {
             ),
         ] {
             let [first, second, languages] = options;
-            let found = fitting(&tracks, first, second, languages, now, &offered);
+            // Only libmpv 0.36 knows the word `auto`.
+            let matches_system = (languages != "auto").then_some(true);
+            let system = || Some(["en-IL", "he-IL", "ru-IL"].map(str::to_owned).to_vec());
+            let languages = Languages::of(languages, matches_system, system);
+            let found = fitting(&tracks, first, second, &languages, now, &offered);
             assert_eq!(found, expected, "{case}");
         }
+    }
+
+    #[test]
+    fn languages_of_the_system_that_are_not_known_leave_the_layout_to_the_session() {
+        let languages = Languages::of("ru,auto", None, || None);
+        let of = |tracks: &[Track], now| fitting(tracks, "auto", "no", &languages, now, &[]);
+        let two = [default(track(1, "subrip", "jpn")), track(2, "ass", "eng")];
+        assert_eq!(of(&two, KeepAuthored), None);
+        let alike = [default(track(1, "ass", "jpn")), track(2, "ass", "eng")];
+        assert_eq!(of(&alike, FollowText), Some(KeepAuthored));
+        let asked_for = [default(track(1, "ass", "jpn")), track(2, "subrip", "rus")];
+        assert_eq!(of(&asked_for, KeepAuthored), Some(FollowText));
     }
 
     #[test]

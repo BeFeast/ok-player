@@ -5,6 +5,7 @@ mod player;
 mod pump;
 mod sidecar_subtitles;
 mod subtitle_charset;
+mod subtitle_languages;
 mod subtitle_layout;
 
 pub use player::{

@@ -443,6 +443,75 @@ fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
     }
 }
 
+/// #1809: a film with a Russian text that it marks as its default, and an English ASS that it does
+/// not. libmpv 0.36 asks for the languages of the system first, later ones for the default. Whichever
+/// comes on, its layout was there before. Two such episodes in a row, and then two with an ASS inside
+/// and an English text in `Subs`, for a viewer who has chosen English.
+#[test]
+fn the_languages_that_libmpv_asks_for_are_known_before_it_chooses() {
+    use okp_mpv::SubtitleLayout::{FollowText, KeepAuthored};
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-layout-languages");
+    let both: &[u8] = include_bytes!("fixtures/both-inside.mkv");
+    let styled: &[u8] = include_bytes!("fixtures/ass-inside.mkv");
+    fs::create_dir(root.path().join("Subs")).unwrap();
+    let films = [
+        ("Both1.mkv", both, None, None),
+        ("Both2.mkv", both, None, None),
+        ("Offered1.mkv", styled, Some("en,eng"), Some("ass")),
+        ("Offered2.mkv", styled, Some("en,eng"), Some("ass")),
+        ("Russian.mkv", both, Some("ru,rus"), Some("subrip")),
+        ("English.mkv", both, Some("en,eng"), Some("ass")),
+    ];
+    let options =
+        [("vo", "null"), ("ao", "null")].map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+    if !mpv.offers_subtitle_text_direction() {
+        return;
+    }
+    mpv.start_event_pump_without_audio_devices();
+    for (name, bytes, languages, codec) in films {
+        fs::write(root.path().join(name), bytes).unwrap();
+        if name.starts_with("Offered") {
+            let text = "1\n00:00:00,000 --> 00:01:00,000\nOffered\n";
+            let file = name.replace(".mkv", ".eng.srt");
+            fs::write(root.path().join("Subs").join(file), text).unwrap();
+        }
+        if let Some(languages) = languages {
+            mpv.set_subtitle_language_preference(languages).unwrap();
+        }
+        mpv.load_file(&root.path().join(name)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !mpv
+            .take_lifecycle_events()
+            .iter()
+            .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+        {
+            assert!(Instant::now() < deadline, "{name} did not open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let layout = mpv.subtitle_layout();
+        let tracks = mpv.observed_tracks();
+        let mut tracks = tracks.iter();
+        let on = tracks.find(|it| it.kind == okp_mpv::TrackKind::Subtitle && it.selected);
+        let on = on.and_then(|it| it.codec.as_deref()).expect("a subtitle");
+        println!("{name}: {on}, {layout:?}");
+        if let Some(codec) = codec {
+            assert_eq!(on, codec, "{name}");
+        }
+        let fits = if on == "ass" {
+            KeepAuthored
+        } else {
+            FollowText
+        };
+        assert_eq!(layout, fits, "{name}: {on} came on");
+        std::thread::sleep(Duration::from_millis(300));
+        if let Ok(picture) = picture(&mpv) {
+            lines_are_there(&picture, on == "ass", name);
+        }
+    }
+}
+
 /// The three lines of SCRIPT, or two lines of white text.
 fn lines_are_there(picture: &[u8], styled: bool, name: &str) {
     if styled {
