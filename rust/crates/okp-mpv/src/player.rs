@@ -5529,6 +5529,80 @@ mod tests {
     }
 
     #[test]
+    fn languages_in_a_subs_folder_are_offered_and_only_the_preferred_one_comes_on() {
+        if !enter_real_mpv_case(
+            "subs-folder",
+            "player::tests::languages_in_a_subs_folder_are_offered_and_only_the_preferred_one_comes_on",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-subs-folder");
+        let media = root.path().join("Film.ppm");
+        write_codec_neutral_media_fixture(&media);
+        fs::create_dir(root.path().join("Subs")).unwrap();
+        for name in ["2_Arabic.srt", "3_English.srt", "4_Hebrew.srt"] {
+            let cue = "1\n00:00:00,000 --> 00:00:02,000\nCUE\n";
+            fs::write(root.path().join("Subs").join(name), cue).unwrap();
+        }
+        let cue = "1\n00:00:00,000 --> 00:00:02,000\nCUE\n";
+        let forced = root.path().join("Subs/1_Hebrew.forced.srt");
+        fs::write(&forced, cue).unwrap();
+        let beside = |name: &str| root.path().join(name);
+        for (neighbour, preferred, expected) in [
+            (None, "", None),
+            (None, "heb,he", Some("Hebrew")),
+            (Some("Film.en.srt"), "heb,he", Some("Hebrew")),
+            (Some("Film.en.srt"), "", Some("English")),
+            (Some("Film.srt"), "heb,he", Some("Film.srt")),
+            (Some("Film.scribe.srt"), "heb,he", Some("Scribe")),
+        ] {
+            for name in ["Film.en.srt", "Film.srt", "Film.scribe.srt"] {
+                if neighbour == Some(name) {
+                    fs::write(beside(name), cue).unwrap();
+                } else if beside(name).exists() {
+                    fs::remove_file(beside(name)).unwrap();
+                }
+            }
+            let options = [
+                ("vo", "null"),
+                ("ao", "null"),
+                ("pause", "yes"),
+                ("slang", preferred),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+            let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+            mpv.start_event_pump_without_audio_devices();
+            mpv.load_file(&media).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let subtitles = loop {
+                let loaded = mpv
+                    .take_lifecycle_events()
+                    .iter()
+                    .any(|event| matches!(event, MpvEvent::FileLoaded { .. }));
+                if loaded {
+                    let mut tracks = mpv.observed_tracks();
+                    tracks.retain(|track| track.kind == TrackKind::Subtitle);
+                    break tracks;
+                }
+                assert!(Instant::now() < deadline, "film failed to open");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let titles: Vec<_> = subtitles
+                .iter()
+                .filter_map(|t| t.title.as_deref())
+                .collect();
+            let folder = ["Arabic", "English", "Hebrew", "Hebrew (Forced)"];
+            assert_eq!(titles[titles.len() - 4..], folder);
+            let on = subtitles.iter().find(|track| track.selected);
+            assert_eq!(
+                on.and_then(|t| t.title.as_deref()),
+                expected,
+                "{subtitles:?}"
+            );
+        }
+    }
+
+    #[test]
     fn language_tagged_audio_sidecar_is_selectable_without_replacing_main_audio() {
         if !enter_real_mpv_case(
             "audio-sidecar",
