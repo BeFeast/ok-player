@@ -43,8 +43,12 @@ struct JellyfinTitle: Decodable, Identifiable, Equatable {
         return [kind, year.map { String($0) }].compactMap { $0 }.joined(separator: " · ")
     }
 
+    /// Whether playing it asks for the version first. The core opens the one that the place belongs
+    /// to at once, and every label has to say the same.
+    var asksForVersion: Bool { multiple == true && edition == nil }
+
     var localStart: Double {
-        (multiple != true || edition != nil) && position > 0 && (duration <= 0 || position < duration) ? position : 0
+        !asksForVersion && position > 0 && (duration <= 0 || position < duration) ? position : 0
     }
 }
 

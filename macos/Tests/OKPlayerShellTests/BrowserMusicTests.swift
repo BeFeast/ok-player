@@ -112,6 +112,69 @@ final class BrowserMusicTests: XCTestCase {
         XCTAssertEqual(app.history.welcomeView.frame.height, originalHeight, accuracy: 1)
     }
 
+    /// #1762: the reason and Retry stand above the bar, and the page gives them room.
+    @MainActor
+    func testASongThatBrokeOffShowsRetryAboveItsBar() throws {
+        _ = NSApplication.shared
+        final class Decoder: MusicDecoding {
+            var reply: ((MusicSnapshot?) -> Void)?
+            func open(_ stream: String, index: Int, count: Int, silent: Bool, volume: Double) {}
+            func stop(_ completion: @escaping () -> Void) { completion() }
+            func send(_ command: [String: Any], reply: @escaping (MusicSnapshot?) -> Void) { self.reply = reply }
+        }
+        let decoder = Decoder()
+        let library = JellyfinLibrary { _, _ in }
+        let session = library.musicSession
+        session.decoder = decoder
+        let root = NSView(frame: CGRect(x: 0, y: 0, width: 440, height: 540))
+        let window = NSWindow(contentRect: root.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = root
+        let bar = BrowserMusic()
+        var reserved: CGFloat = -1
+        bar.install(in: root, library: library, chrome: BrowserChrome(), reserve: { reserved = $0 })
+        func settle() {
+            let end = Date().addingTimeInterval(0.18)
+            repeat {
+                root.layoutSubtreeIfNeeded()
+                root.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while Date() < end
+        }
+        let album = try JSONDecoder().decode(JellyfinNode.self, from: Data("""
+        {"id":"album","title":"New Day","folder":true,"kind":"MusicAlbum"}
+        """.utf8))
+        let song = try JSONDecoder().decode(JellyfinNode.self, from: Data("""
+        {"id":"song","title":"Morning","kind":"Audio","folder":false,"duration":230}
+        """.utf8))
+        let page = JellyfinDirectory(album)
+        page.append([song])
+        session.root = page
+        session.playing = page
+        session.track = song
+        settle()
+        XCTAssertEqual(reserved, BrowserMusic.height)
+        XCTAssertNil(bar.controls["music.retry"])
+        for reason in ["The connection was lost before the end of the song.", nil] {
+            session.command(["op": "state"], library: library)
+            decoder.reply?(MusicSnapshot(index: 0, next: nil, position: 40, paused: reason != nil, failed: false,
+                                         finished: false, codec: nil, prepared: nil, order: nil, broken: reason))
+            settle()
+            let height = BrowserMusic.height + (reason == nil ? 0 : BrowserMusic.breakHeight)
+            XCTAssertEqual(reserved, height)
+            XCTAssertEqual(try XCTUnwrap(bar.host).frame.height, height, accuracy: 1)
+            XCTAssertEqual(bar.controls["music.retry"] != nil, reason != nil)
+            if let retry = bar.controls["music.retry"], let play = bar.controls["music.toggle"] {
+                XCTAssertFalse(retry.frame.intersects(play.frame))
+                XCTAssertGreaterThan(retry.frame.width, 40)
+                XCTAssertLessThanOrEqual(retry.frame.maxX, root.bounds.maxX)
+            }
+        }
+        session.stop()
+        XCTAssertEqual(reserved, 0)
+    }
+
     /// Signing out, or the server switching accounts, stops the album. The
     /// bar on Continue and History must go with it, give its space back and
     /// keep nothing of the old account's queue or Now Playing page.

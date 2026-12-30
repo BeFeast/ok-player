@@ -4250,14 +4250,14 @@ fn subtitle_search_source_reports_explicit_no_track_and_format_states() {
         kind: TrackKind::Subtitle,
         selected: true,
         external: true,
-        external_filename: Some("/tmp/Episode 1.ass".to_owned()),
+        external_filename: Some("/tmp/Episode 1.vtt".to_owned()),
         default: false,
         forced: false,
         hearing_impaired: false,
         visual_impaired: false,
         title: Some("English".to_owned()),
         lang: None,
-        codec: Some("ass".to_owned()),
+        codec: Some("webvtt".to_owned()),
         audio_channels: None,
     };
     assert_eq!(
@@ -4268,6 +4268,32 @@ fn subtitle_search_source_reports_explicit_no_track_and_format_states() {
         ),
         SubtitleSearchSource::UnsupportedFormat
     );
+}
+
+#[test]
+fn the_search_reads_a_styled_script_in_utf_16_and_refuses_a_file_that_is_too_large() {
+    let folder = tempfile::tempdir().unwrap();
+    let script = "[Events]\nFormat: Layer, Start, End, Text\n\
+        Dialogue: 0,0:00:03.00,0:00:04.00,{\\c&H0000FF&}שלום, David.\n";
+    let bytes = |text: &str| {
+        let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+        units.flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+    };
+    let path = folder.path().join("Film.he.ass");
+    fs::write(&path, bytes(script)).unwrap();
+    let index = load_subtitle_search_index(path.clone()).unwrap();
+    let found = index.search("שלום, david", 8);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].text, "שלום, David.");
+    assert_eq!(found[0].start_seconds, 3.0);
+
+    let file = fs::File::create(&path).unwrap();
+    let limit = okp_core::subtitle_search::MAX_SEARCHABLE_SUBTITLE_BYTES;
+    file.set_len(limit + 1).unwrap();
+    assert!(matches!(
+        load_subtitle_search_index(path),
+        Err(SubtitleSearchLoadError::TooLarge)
+    ));
 }
 
 #[test]

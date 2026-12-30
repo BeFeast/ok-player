@@ -1927,7 +1927,11 @@ pub(crate) fn open_subtitle_search_dialog(
                 glib::ControlFlow::Break
             }
             Ok(Err(SubtitleSearchLoadError::UnsupportedFormat)) => {
-                status_toast.show("Search supports SRT and LRC subtitle files");
+                status_toast.show("Search supports SRT, ASS and LRC subtitle files");
+                glib::ControlFlow::Break
+            }
+            Ok(Err(SubtitleSearchLoadError::TooLarge)) => {
+                status_toast.show("Subtitle file is too large to search");
                 glib::ControlFlow::Break
             }
             Ok(Err(SubtitleSearchLoadError::Empty)) => {
@@ -1944,22 +1948,29 @@ pub(crate) fn open_subtitle_search_dialog(
 }
 
 #[derive(Debug)]
-enum SubtitleSearchLoadError {
+pub(crate) enum SubtitleSearchLoadError {
     ReadFailed {
         path: PathBuf,
         error: std::io::Error,
     },
     UnsupportedFormat,
+    TooLarge,
     Empty,
 }
 
-fn load_subtitle_search_index(
+pub(crate) fn load_subtitle_search_index(
     path: PathBuf,
 ) -> Result<subtitle_search::SubtitleCueIndex, SubtitleSearchLoadError> {
-    let text = fs::read_to_string(&path).map_err(|error| SubtitleSearchLoadError::ReadFailed {
+    let failed = |error| SubtitleSearchLoadError::ReadFailed {
         path: path.clone(),
         error,
-    })?;
+    };
+    let limit = subtitle_search::MAX_SEARCHABLE_SUBTITLE_BYTES;
+    if fs::metadata(&path).map_err(failed)?.len() > limit {
+        return Err(SubtitleSearchLoadError::TooLarge);
+    }
+    // As the engine reads it: not every file is UTF-8.
+    let text = okp_core::subtitle_text::decode(&fs::read(&path).map_err(failed)?);
     let Some(index) = subtitle_search::SubtitleCueIndex::from_path_text(&path, Some(&text)) else {
         return Err(SubtitleSearchLoadError::UnsupportedFormat);
     };

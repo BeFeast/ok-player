@@ -592,7 +592,7 @@ pub enum Query {
     /// reports are still from before it. Waits a moment at most. While an earlier question is not
     /// answered there is no answer at once.
     SubtitleNow {},
-    /// Search the active external SRT/LRC subtitle track for matching cue text.
+    /// Search the active external SRT, ASS or LRC subtitle track for matching cue text.
     SubtitleSearch {
         query: String,
         #[serde(default)]
