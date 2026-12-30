@@ -745,6 +745,10 @@ impl State {
             self.playlist.library_leaves(!policy, goes)
         };
         self.follow_waiting();
+        // A list from before may be on its way to the shell, with its titles.
+        if let Some(playlist) = self.changed_playlist() {
+            self.queue.set_playlist(playlist);
+        }
         if changed {
             DispatchResult::Applied {}
         } else {

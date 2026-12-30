@@ -214,6 +214,12 @@ fn a_sign_out_takes_every_film_of_the_library_at_once() {
             play(&session, &engine);
         }
         session.drain_events();
+        {
+            // The shell has not fetched the last list yet.
+            let mut state = lock(&session.shared.state);
+            let before = state.playlist_state();
+            state.queue.set_playlist(before);
+        }
         says(&session, LibraryChange::SignedOut);
         assert_eq!(playlist(&session).items.len(), usize::from(behind));
         assert!(!waits(&session));
