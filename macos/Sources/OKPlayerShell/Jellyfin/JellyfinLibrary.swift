@@ -1659,11 +1659,10 @@ final class JellyfinLibrary {
         start(request, failed: phone?.failed) { library, reply in
             guard library.selection == item else { phone?.failed(PhoneChoice.replaced); return }
             if let versions = reply.versions, let first = versions.first {
-                // A phone has no page to choose on: Direct Play the first one listed.
+                // A phone has no page to choose on: Direct Play the first one listed. The place its list
+                // showed can be of a file that is gone, so only what the core says of this one counts.
                 if let phone, version == nil {
-                    library.play(item, version: first, fromStart: fromStart, phone: phone) { source, start in
-                        ready(source, start > 0 || fromStart || library.privateSession ? start : phone.position)
-                    }
+                    library.play(item, version: first, fromStart: fromStart, phone: phone, ready: ready)
                     return
                 }
                 library.versions = versions
@@ -1694,14 +1693,12 @@ final class JellyfinLibrary {
     /// Who waits for a play that no click on this Mac started.
     struct PhoneChoice {
         static let replaced = "Something else was chosen on the player."
-        /// The resume point the phone's list showed.
-        var position: Double
         var failed: (String) -> Void
     }
 
     /// Play a row a phone chose by its id as if it had been selected here: the same
     /// title, history and rules. A page that was open comes back if nothing opens.
-    func playChosen(_ id: String, position: Double, fromStart: Bool, wanted: @escaping () -> Bool,
+    func playChosen(_ id: String, fromStart: Bool, wanted: @escaping () -> Bool,
                     failed: @escaping (String) -> Void, ready: @escaping (MediaSource, Double) -> Void) {
         guard user != nil else { failed("Sign in to Jellyfin on the player."); return }
         guard !applyingVisibility else { failed("The library is still loading. Try again in a moment."); return }
@@ -1719,7 +1716,7 @@ final class JellyfinLibrary {
                 busy = false
             }
             selectedTitle = item
-            let phone = PhoneChoice(position: position) { [weak self] message in
+            let phone = PhoneChoice { [weak self] message in
                 if let self, epoch == account, selectedTitle?.id == item.id, page?.id != item.id { selectedTitle = page }
                 failed(message)
             }
