@@ -419,7 +419,7 @@ final class RemoteTests: XCTestCase {
         let unknown = await choose(session, "gone")
         XCTAssertEqual(unknown, "This list is out of date. Open it again.")
         let late = await choose(session, "episode", wanted: { false })
-        XCTAssertEqual(late, TVSession.replaced)
+        XCTAssertEqual(late, "Something else was chosen on the Apple TV.")
         XCTAssertEqual(session.presentation?.id, shown.id)
         await session.signOut()
         let signedOut = await choose(session, "film")

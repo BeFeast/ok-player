@@ -13,6 +13,8 @@ struct TVPresentation: Identifiable {
     let item: TVItem
     /// Where it was asked to open, in seconds from the start. `TVSession.place` goes on from there.
     var start = 0.0
+    /// It goes on at the place the core keeps, whatever `start` says.
+    var resumes = false
     /// When the viewer or a phone asked for it.
     var asked = ContinuousClock.now
 }
@@ -60,6 +62,13 @@ struct TVOpening: Encodable, Equatable {
     var server: TVServerTimes?
 }
 
+/// What a video has and this app does not offer yet.
+struct TVLacks: Equatable {
+    var subtitles = false
+    /// More than one sound. The first one plays.
+    var sounds = false
+}
+
 struct TVServerTimes: Codable, Equatable {
     var master: Int?
     var playlist: Int?
@@ -77,6 +86,25 @@ struct TVVideoProgress {
         let delta = position - previous
         // Sampling at 250 ms. Ignore seeks and discontinuities.
         if delta > 0, delta < 1 { seconds += delta }
+    }
+}
+
+/// Whether a video keeps its viewer waiting, judged by the picture. When that is out of sight on
+/// purpose, behind a locked screen or in Picture in Picture, the clock of the sound decides: it moves
+/// on by itself, and a stream that stands still is as much a failure as on the screen.
+struct TVWatch {
+    private var last: Double?
+
+    /// Whether the video has moved on by itself since the last look.
+    mutating func moves(to position: Double, playing: Bool) -> Bool {
+        defer { last = position.isFinite ? position : nil }
+        return playing && last.map { position > $0 } == true
+    }
+
+    static func begins(visible: Bool, away: Bool, moves: Bool) -> Bool { visible || (away && moves) }
+
+    static func waits(visible: Bool, playing: Bool, paused: Bool, away: Bool, moves: Bool) -> Bool {
+        away ? !paused && !moves : !visible || (!playing && !paused)
     }
 }
 

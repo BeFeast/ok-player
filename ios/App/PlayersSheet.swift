@@ -6,6 +6,7 @@ struct PlayersSheet: View {
         case pair(id: String)
         case pairAddress(PlayerAddress)
         case addAddress
+        case ownLibrary
     }
 
     @Environment(AppModel.self) private var model
@@ -15,6 +16,7 @@ struct PlayersSheet: View {
     var body: some View {
         NavigationStack(path: $path) {
             List {
+                ownSection
                 runningSection
                 if !model.missing.isEmpty { missingSection }
                 Section {
@@ -35,6 +37,7 @@ struct PlayersSheet: View {
                 case .pair(let id): PairingView(pairing: model.pairing(id: id))
                 case .pairAddress(let address): PairingView(pairing: model.pairing(address: address))
                 case .addAddress: AddressView { path.append(.pairAddress($0)) }
+                case .ownLibrary: OwnLibrarySettings()
                 }
             }
         }
@@ -45,6 +48,21 @@ struct PlayersSheet: View {
                 try? await Task.sleep(for: .seconds(5))
             }
         }
+    }
+
+    private var ownSection: some View {
+        Section {
+            Button { model.useThisPhone() } label: {
+                PlayerRow(name: model.own.player.name, platform: "ios", detail: model.own.session.privateSession ? "Private Session" : nil,
+                          isChosen: model.link.isOwn)
+            }
+            .accessibilityIdentifier("this-iphone")
+            if model.own.session.user != nil {
+                Button { path.append(.ownLibrary) } label: { Label("Jellyfin on this iPhone", systemImage: "gearshape") }
+                    .accessibilityIdentifier("own-library")
+            }
+        } footer: { Text("Plays films and episodes of your Jellyfin library on this phone.") }
+        .listRowBackground(Color(.surface))
     }
 
     private var runningSection: some View {

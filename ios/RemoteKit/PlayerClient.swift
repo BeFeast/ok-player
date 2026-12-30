@@ -1,7 +1,34 @@
 import Foundation
 
+/// What `PlayerLink` asks of a player it is connected to: one in the network, or the one inside this app.
+public protocol PlayerCalls: Sendable {
+    func state() async throws -> PlayerState
+    func browse(node: String?, cursor: String?) async throws -> BrowsePage
+    func search(source: String, text: String, cursor: String?) async throws -> BrowsePage
+    func artwork(path: String) async throws -> Data
+    func command(_ command: PlayerCommand) async throws -> PlayerState
+    func play(_ request: PlayRequest) async throws -> PlayerState
+}
+
+/// The player inside this app. It has no address, needs no pairing and is never remembered as a paired one.
+public struct OwnPlayer {
+    public let id: String
+    public let name: String
+    let calls: PlayerCalls
+
+    public init(id: String = "this-iphone", name: String = "This iPhone", calls: PlayerCalls) {
+        self.id = id
+        self.name = name
+        self.calls = calls
+    }
+
+    public var player: RememberedPlayer { RememberedPlayer(id: id, name: name, platform: "ios") }
+    /// The buttons of the phone set the volume, and its video is always full screen.
+    var info: PlayerInfo { PlayerInfo(id: id, name: name, platform: "ios", paired: true, capabilities: []) }
+}
+
 /// The calls of the protocol against one endpoint of one player.
-public struct PlayerClient: Sendable {
+public struct PlayerClient: PlayerCalls {
     static let jsonLimit = 4 * 1024 * 1024
     static let artworkLimit = 8 * 1024 * 1024
     /// In a fixed order: a repeated command is then the same to the byte.

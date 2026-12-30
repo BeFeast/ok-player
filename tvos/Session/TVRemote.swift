@@ -1,111 +1,37 @@
 import Foundation
 
-/// The playback clock and controls of the video on screen, without AVFoundation.
-@MainActor
-protocol TVTransport: AnyObject {
-    /// Where playback is, or is going while it seeks.
-    var position: Double { get }
-    var duration: Double? { get }
-    var paused: Bool { get }
-    func setPaused(_ paused: Bool)
-    func seek(to seconds: Double)
-}
-
-/// A library row as the core's `row` action returns it.
-struct TVRow: Decodable, Equatable {
-    let id: String
-    let title: String
-    let kind: String
-    var series: String?
-    var season: Int?
-    var episode: Int?
-    var year: Int?
-
-    var item: TVItem {
-        TVItem(id: id, title: title, kind: kind, folder: false, collection: nil,
-               video: TVVideo(id: id, series: series, season: season, episode: episode, year: year))
-    }
-}
-
-extension TVPlayback.FailureStage {
-    /// The sentence on the TV and on the phone. Never a server's own text.
-    var message: String {
-        switch self {
-        case .openStream: "Jellyfin could not open this video. Check the connection and try again."
-        case .audioSession: "Apple TV could not start the audio session."
-        case .timeout: "The video took too long to load."
-        case .player, .playToEnd: "The video stream could not be played."
-        }
-    }
-}
-
 extension TVSession {
-    static let replaced = "Something else was chosen on the Apple TV."
-
-    /// Play a row a phone chose by its id. It replaces what plays.
-    func playChosen(_ id: String, from start: Double, wanted: () -> Bool, failed: (String) -> Void) async {
-        guard user != nil else { failed("Sign in to Jellyfin on the Apple TV."); return }
-        let before = opens
-        let asked = ContinuousClock.now
-        let reply = await send(["action": "row", "id": id])
-        guard wanted(), before == opens, user != nil else { failed(Self.replaced); return }
-        guard reply.error == nil, let row = reply.items?.first else {
-            failed("This list is out of date. Open it again.")
-            return
-        }
-        present(row.item, from: start.isFinite ? max(0, start) : 0, asked: asked)
-    }
-
     /// What a phone sees. The core finds the picture by the item.
     func remoteState() -> RemoteHostState {
+        let now = standing
         var state = RemoteHostState()
-        guard let presentation else { return state }
-        state.title = presentation.item.title
-        state.item = presentation.item.video?.id
-        if playback.phase == .failed {
-            state.status = .error
-            state.message = streamRefusal ?? (playback.failureStage ?? .player).message
-            return state
+        switch now.status {
+        case .idle: state.status = .idle
+        case .opening: state.status = .opening
+        case .playing: state.status = .playing
+        case .paused: state.status = .paused
+        case .error: state.status = .error
         }
-        // A pause to load more later on is still playing.
-        guard let transport, playback.hasVideo || playback.phase != .loading else {
-            state.status = .opening
-            return state
-        }
-        state.status = transport.paused ? .paused : .playing
-        state.position = transport.position
-        state.duration = transport.duration
-        state.canSeek = transport.duration != nil
+        state.title = now.title
+        state.item = now.item
+        state.message = now.message
+        state.position = now.position
+        state.duration = now.duration
+        state.canSeek = now.canSeek
         return state
     }
 
     func run(_ command: PhoneCommand) -> Bool {
-        guard let presentation else { return false }
-        if command == .stop {
-            closeVideo(presentation)
-            return true
-        }
-        guard let transport, playback.phase != .failed else { return false }
         switch command {
-        case .play:
-            release()
-            transport.setPaused(false)
-        case .pause: transport.setPaused(true)
-        case .toggle:
-            release()
-            transport.setPaused(!transport.paused)
-        case .seek(let seconds): return move(transport, to: seconds)
-        case .skip(let seconds): return move(transport, to: transport.position + seconds)
+        case .stop: return stop()
+        case .play: return pause(false)
+        case .pause: return pause(true)
+        case .toggle: return pause(nil)
+        case .seek(let seconds): return move(to: seconds)
+        case .skip(let seconds): return skip(by: seconds)
         // The Siri Remote and the TV own the volume, and there is no window.
-        case .stop, .next, .previous, .volume, .mute, .fullscreen: return false
+        case .next, .previous, .volume, .mute, .fullscreen: return false
         }
-        return true
-    }
-
-    private func move(_ transport: TVTransport, to seconds: Double) -> Bool {
-        guard seconds.isFinite, let duration = transport.duration else { return false }
-        seek(transport, to: min(max(0, seconds), duration))
-        return true
     }
 }
 

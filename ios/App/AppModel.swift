@@ -7,11 +7,13 @@ import UIKit
 @MainActor @Observable
 final class AppModel {
     enum Sheet: String, Identifiable {
-        case players, addAddress, pairAgain, nowPlaying
+        case players, addAddress, pairAgain, nowPlaying, ownLibrary
         var id: String { rawValue }
     }
 
     let link: PlayerLink
+    /// The player inside this app.
+    let own: OwnLibrary
     let discovery = PlayerDiscovery()
     let artwork = ArtworkStore()
     let root: PagedList
@@ -27,17 +29,29 @@ final class AppModel {
     init() {
         let memory = PlayerMemory()
         let secrets = PlayerSecrets()
-        let link = PlayerLink(memory: memory, secrets: secrets)
+        let own = OwnLibrary()
+        let link = PlayerLink(memory: memory, secrets: secrets, own: own.player)
         self.memory = memory
         self.secrets = secrets
         self.link = link
+        self.own = own
         remembered = memory.players
         root = PagedList { try await link.browse(node: nil, cursor: $0) }
         discovery.onChange = { [weak self] in
             guard let self else { return }
             self.link.setDiscovered(self.discovery.players)
         }
-        if let id = memory.chosenID, let player = memory.players.first(where: { $0.id == id }) {
+        // Under the full-screen video SwiftUI does not tell the views that the scene has changed.
+        let center = NotificationCenter.default
+        for (name, isFront) in [(UIApplication.didEnterBackgroundNotification, false), (UIApplication.didBecomeActiveNotification, true)] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { isFront ? self?.enterForeground() : self?.enterBackground() }
+            }
+        }
+        if memory.chosenID == own.player.id {
+            link.choose(own.player.player)
+            Task { await own.session.start() }
+        } else if let id = memory.chosenID, let player = memory.players.first(where: { $0.id == id }) {
             link.choose(player)
         }
     }
@@ -50,12 +64,15 @@ final class AppModel {
     func enterForeground() {
         guard !active else { return }
         active = true
+        own.video.enterForeground()
         discovery.start()
         link.resume()
     }
 
     func enterBackground() {
+        guard active else { return }
         active = false
+        own.video.enterBackground()
         discovery.stop()
         link.suspend()
     }
@@ -111,6 +128,21 @@ final class AppModel {
         sheet = nil
     }
 
+    /// What plays on another player goes on there, and nothing about its pairing changes.
+    func useThisPhone() {
+        if !link.isOwn { root.clear() }
+        link.choose(own.player.player)
+        sheet = nil
+        Task { await own.session.start() }
+    }
+
+    /// Other libraries may be shown now, or none. What is on the screen is from before that.
+    func ownLibraryChanged() {
+        guard link.isOwn else { return }
+        root.clear()
+        if own.session.isOpen { link.resume() }
+    }
+
     func forget(_ player: RememberedPlayer) {
         if let credential = secrets.credential(for: player.id) {
             let (endpoints, phone) = (link.endpoints(for: player), memory.clientID)
@@ -141,7 +173,8 @@ final class AppModel {
 
     func play(_ item: BrowseItem, from start: PlayRequest.Start = .resume) {
         link.play(item, from: start)
-        sheet = .nowPlaying
+        // The film itself comes to the front here.
+        sheet = link.isOwn ? nil : .nowPlaying
     }
 
     /// What stands in the way of the library, if anything.

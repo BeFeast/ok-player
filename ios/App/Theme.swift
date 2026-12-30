@@ -16,6 +16,7 @@ enum PlatformIcon {
     static func name(_ platform: String) -> String {
         switch platform {
         case "macos": return "laptopcomputer"
+        case "ios": return "iphone"
         case "tvos", "androidtv": return "tv"
         default: return "desktopcomputer"
         }
@@ -42,6 +43,15 @@ struct MessageView<Actions: View>: View {
     @ViewBuilder var actions: Actions
 
     var body: some View {
+        // With large type it can be taller than the screen.
+        ViewThatFits(in: .vertical) {
+            message.frame(maxHeight: .infinity)
+            ScrollView { message }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var message: some View {
         VStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.system(size: 44))
@@ -52,9 +62,10 @@ struct MessageView<Actions: View>: View {
             Text(detail).font(.body).foregroundStyle(Color(.textMuted))
             actions.padding(.top, 12)
         }
+        .fixedSize(horizontal: false, vertical: true)
         .multilineTextAlignment(.center)
         .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -86,8 +97,10 @@ struct ProblemView: View {
             switch problem {
             case .localNetworkDenied:
                 Button("Open Settings", action: AppModel.openSettings).buttonStyle(FilledButton())
+                watchHere
             case .noPlayers:
                 Button("Add by address") { model.sheet = .addAddress }.buttonStyle(FilledButton())
+                watchHere
             case .pairAgain, .anotherDevice:
                 Button("Pair again") { model.sheet = .pairAgain }.buttonStyle(FilledButton())
             case .wrongPlayer:
@@ -98,5 +111,10 @@ struct ProblemView: View {
                 Button("Try again", action: retry).buttonStyle(FilledButton())
             }
         }
+    }
+
+    /// Needs no computer. Not where this phone is the player already.
+    @ViewBuilder private var watchHere: some View {
+        if !model.link.isOwn { Button("Watch on this iPhone") { model.useThisPhone() }.frame(minHeight: 44) }
     }
 }
