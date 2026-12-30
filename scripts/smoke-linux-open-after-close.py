@@ -216,6 +216,8 @@ int main(void) {
         lost = "queue flush completed" not in said
         late = "Background file work did not stop" in said
         took = disk_took(said, time.monotonic())
+        shown = "an unknown time" if took is None else f"{took:.3f} s"
+        print(f"The disk took {shown} for the queue", flush=True)
         if (lost or late) and took is not None and took >= SLOW_DISK_SECONDS:
             print(f"The machine was too slow: the disk took {took:.3f} s for the queue", flush=True)
             sys.exit(75)
