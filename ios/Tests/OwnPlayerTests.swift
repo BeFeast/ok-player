@@ -168,7 +168,7 @@ final class OwnPlayerTests: XCTestCase {
         let gate = Gate()
         let transport = ScriptedTransport { request, endpoint in
             let isDesk = endpoint == PlayerEndpoint(PlayerAddress(host: "192.0.2.10"))
-            if request.target == "/v1/info" { return json(infoJSON(id: isDesk ? "p1" : "p2", paired: isSigned(request))) }
+            if request.target == "/v1/info" { return json(infoJSON(id: isDesk ? "p1" : "p2", paired: Signature(request) != nil)) }
             if request.method == "POST", isDesk { await gate.wait() }
             return json(stateJSON())
         }

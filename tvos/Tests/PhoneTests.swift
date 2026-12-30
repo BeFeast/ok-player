@@ -197,7 +197,8 @@ final class PhoneTests: XCTestCase {
         order = []
         XCTAssertTrue(session.stop())
         await session.settled()
-        XCTAssertEqual(order, ["observe", "kept", "tvstop"])
+        // The times of the opening are asked for with the picture, and that can come late.
+        XCTAssertEqual(order.filter { $0 != "tvtimes" }, ["observe", "kept", "tvstop"])
     }
 
     func testASignInIsKeptAlsoWhenTheLibrariesCameOnlyAtTheSecondTry() async throws {
