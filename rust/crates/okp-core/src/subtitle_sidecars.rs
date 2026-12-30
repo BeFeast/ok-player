@@ -689,8 +689,8 @@ mod tests {
                 "Film.en.srt = English",
                 "Film.scribe.srt = Scribe",
                 "Film.2.srt = Film.2.srt",
-                "Film.en.3.srt = English 3",
                 "Film.scribe.2.srt = Scribe 2",
+                "Film.en.3.srt = English 3",
             ]
         );
         // `Film.2.mkv` is a film of its own, with its own subtitles.
@@ -767,10 +767,10 @@ mod tests {
             [
                 "Film.en.srt = English",
                 "Subs/2_English.srt = English",
-                "Subs/3_English SDH.srt = English (SDH)",
                 "Subs/Film.ru.srt = Russian",
                 "Subs/Portuguese.idx = Portuguese",
                 "Subs/heb.srt = Hebrew",
+                "Subs/3_English SDH.srt = English (SDH)",
             ]
         );
     }
