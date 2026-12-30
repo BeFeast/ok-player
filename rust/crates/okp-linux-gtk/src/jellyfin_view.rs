@@ -385,6 +385,21 @@ struct Folder {
     filter: String,
 }
 
+/// Rows already drawn for an active local filter. A later page can insert matches
+/// between them when the viewer chose a sort order.
+struct FilteredPage {
+    folder: String,
+    list: bool,
+    rows: Vec<Value>,
+}
+
+impl FilteredPage {
+    fn extended_by(&self, rows: &[Value]) -> bool {
+        let mut rest = rows.iter();
+        self.rows.iter().all(|old| rest.any(|new| new == old))
+    }
+}
+
 /// How a collection is laid out: posters in a grid, or 56 px rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryView {
@@ -911,6 +926,7 @@ pub(crate) struct LibrarySurface {
     on_open_file: RefCell<Option<Rc<dyn Fn()>>>,
     more_button: gtk::Button,
     grid: gtk::FlowBox,
+    filtered_page: RefCell<Option<FilteredPage>>,
     status: gtk::Label,
     model: RefCell<Model>,
     /// A video plays: the disk, the network and the decoder are its own, so no frames are made.
@@ -1199,6 +1215,7 @@ impl LibrarySurface {
             on_open_file: RefCell::new(None),
             more_button,
             grid,
+            filtered_page: RefCell::default(),
             status,
             model: RefCell::new(Model::default()),
             stills_wait: Arc::default(),
@@ -3006,7 +3023,9 @@ impl LibrarySurface {
             (request, folder.id.clone(), offset)
         };
         self.show_loading();
-        self.render_grid();
+        if offset == 0 || !self.model.borrow().filtering_pages() {
+            self.render_grid();
+        }
         let hidings = self.hidings.get();
         self.send(request, move |me, reply| {
             if me.hidings.get() != hidings {
@@ -3073,7 +3092,7 @@ impl LibrarySurface {
                 me.status.set_visible(true);
                 return;
             }
-            if more_rows {
+            if more_rows && !me.model.borrow().filtering_pages() {
                 me.load_more();
                 return;
             }
@@ -3263,6 +3282,7 @@ impl LibrarySurface {
     }
 
     fn clear_grid(&self) {
+        self.filtered_page.take();
         while let Some(child) = self.grid.first_child() {
             self.grid.remove(&child);
         }
@@ -3358,13 +3378,7 @@ impl LibrarySurface {
             let model = self.model.borrow();
             model.filtering_pages() && model.path.last().is_some_and(|folder| !folder.loading)
         };
-        if read_next && !self.policy_owed.get() && !self.showing_computer.get() {
-            // load_more marks the page in flight before drawing the matches so far.
-            self.load_more();
-            return;
-        }
         self.search_inside();
-        self.clear_grid();
         let (entries, heading, in_album, in_folder, more, view) = {
             let model = self.model.borrow();
             let (source, heading, in_album, more) = match model.path.last() {
@@ -3457,21 +3471,50 @@ impl LibrarySurface {
             }
             self.status.set_visible(search_error.is_some());
         }
-        self.forget_waiting_stills();
+        let local = {
+            let model = self.model.borrow();
+            !model.filter.trim().is_empty()
+                && model
+                    .path
+                    .last()
+                    .is_some_and(|folder| folder.filter_locally)
+        };
+        let folder = self.view_key();
+        let previous = self.filtered_page.take().filter(|page| {
+            local && page.folder == folder && page.list == list && page.extended_by(&entries)
+        });
+        if previous.is_none() {
+            self.clear_grid();
+            self.forget_waiting_stills();
+        }
+        let mut drawn = previous.iter().flat_map(|page| &page.rows).peekable();
         let mut wanted = Vec::new();
         let mut bare = Vec::new();
-        for entry in &entries {
+        for (index, entry) in entries.iter().enumerate() {
+            if drawn.next_if_eq(&entry).is_some() {
+                continue;
+            }
             let card = if list {
                 self.entry_row(entry)
             } else {
                 self.entry_card(entry, in_album)
             };
-            self.grid.insert(&card, -1);
+            self.grid.insert(&card, index as i32);
             wanted.extend(entry_cover(entry).map(str::to_owned));
             bare.extend(entry_without_picture(entry).map(str::to_owned));
         }
+        if local {
+            self.filtered_page.replace(Some(FilteredPage {
+                folder,
+                list,
+                rows: entries,
+            }));
+        }
         self.fetch_artwork(wanted);
         self.make_stills(bare);
+        if read_next && !self.policy_owed.get() && !self.showing_computer.get() {
+            self.load_more();
+        }
     }
 
     /// Which choice of Grid or List applies here: the open folder, or the overview.

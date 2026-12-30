@@ -2912,3 +2912,40 @@ fn the_reason_of_a_failed_sign_in_is_in_sight() {
         }
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn filtering_a_gathered_page_appends_matches_without_replacing_existing_cards() {
+    on_gtk_thread(|| {
+        let server = Server::start(Vec::new());
+        *server.host.more_views.lock().unwrap() = vec![json!({
+            "Id":MOVIES,"Name":"Lists","Type":"CollectionFolder","CollectionType":"playlists"
+        })];
+        let rows = (1..=74).map(|n| {
+            let name = if n == 1 || n == 74 { "River" } else { "Sea" };
+            json!({"Id":format!("{n:032x}"),"Name":format!("{name} {n}"),"Type":"Folder","IsFolder":true,"ParentId":MOVIES})
+        }).collect();
+        server
+            .host
+            .folders
+            .lock()
+            .unwrap()
+            .insert(MOVIES.to_owned(), rows);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let library = &player.library;
+        library.open_root(MOVIES);
+        player.settle();
+        assert_eq!(library.model.borrow().path[0].entries.len(), 36);
+        library.toolbar.filter.set_text("River");
+        library
+            .toolbar
+            .filter
+            .emit_by_name::<()>("search-changed", &[]);
+        let first = library.grid.child_at_index(0).unwrap();
+        player.settle();
+        assert_eq!(library.model.borrow().path[0].entries.len(), 74);
+        assert!(library.grid.child_at_index(1).is_some());
+        assert_eq!(library.grid.child_at_index(0).unwrap(), first);
+    });
+}
