@@ -3,6 +3,7 @@ use okp_core::url_resolver::youtube_playlist::{self, PlaylistPage};
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_core::url_start::{UrlStart, split_start_time};
 use okp_session::history::EngineReport;
+use okp_session::replay_library::ReplayOpenCause;
 
 pub(crate) const fn select_codec_environment(
     native_fedora_rpm: bool,
@@ -414,7 +415,14 @@ fn load_media_url_with_intent(
         let state = state.borrow();
         state.private_session || state.opening_from_private
     };
-    open_url_with_intent(state, split_start_time(&url), intent, arm_replay, private);
+    open_url_with_intent(
+        state,
+        split_start_time(&url),
+        intent,
+        arm_replay,
+        private,
+        intent.into(),
+    );
 }
 
 /// Pictures of the chapters and of the timeline are kept on the disk only for a file that History
@@ -447,25 +455,51 @@ fn queue_is_private(state: &PlayerState) -> bool {
     state.private_session || state.playlist.is_private()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReplayOpen {
+    pub cause: ReplayOpenCause,
+    pub remembered_directive: bool,
+}
+
+impl From<okp_core::history::HistoryOpenIntent> for ReplayOpen {
+    fn from(intent: okp_core::history::HistoryOpenIntent) -> Self {
+        Self {
+            cause: intent.into(),
+            remembered_directive: false,
+        }
+    }
+}
+
+impl ReplayOpen {
+    pub(crate) const FALLBACK: Self = Self {
+        cause: ReplayOpenCause::Fallback,
+        remembered_directive: false,
+    };
+}
+
 fn open_url_with_intent(
     state: &Rc<RefCell<PlayerState>>,
     url: UrlStart,
     intent: okp_core::history::HistoryOpenIntent,
     arm_replay: bool,
     private: bool,
+    replay: ReplayOpen,
 ) {
     let mut url = url;
     let page = PlaylistPage::parse(&url.url);
     let arm_replay = arm_replay && page.is_none();
+    if !private && page.is_none() {
+        begin_replay_open(&mut state.borrow_mut(), &url.url, replay);
+    }
     if let Some(page) = page {
         url.url = page.into_url();
     } else if !private
-        && intent == okp_core::history::HistoryOpenIntent::Explicit
-        && load_library_copy(state, &url, intent, false)
+        && replay.cause == ReplayOpenCause::User
+        && load_library_copy(state, &url, intent, false, replay)
     {
         return;
     }
-    if load_media_url_source(state, &url, intent, None, private) {
+    if load_media_url_source(state, &url, intent, None, private, replay) {
         follow_open(state, PlaylistItem::Url(url.url.clone()));
         if arm_replay {
             arm_replay_cache_candidate(state, url.url);
@@ -490,12 +524,11 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     }
     choose(state);
 
-    if !load_library_copy(
-        state,
-        &split,
-        okp_core::history::HistoryOpenIntent::Explicit,
-        false,
-    ) && !load_saved_copy(state, &split, false)
+    let explicit = okp_core::history::HistoryOpenIntent::Explicit;
+    let replay = ReplayOpen::from(explicit);
+    begin_replay_open(&mut state.borrow_mut(), &split.url, replay);
+    if !load_library_copy(state, &split, explicit, false, replay)
+        && !load_saved_copy(state, &split, false, replay)
     {
         let private = state.borrow().private_session;
         open_url_with_intent(
@@ -504,9 +537,23 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
             okp_core::history::HistoryOpenIntent::Explicit,
             true,
             private,
+            replay,
         );
     }
     true
+}
+
+pub(crate) fn begin_replay_open(state: &mut PlayerState, url: &str, replay: ReplayOpen) {
+    if !state.private_session
+        && !state.opening_from_private
+        && !state.url_resolver.isolates_replay(url)
+    {
+        state
+            .replay_cache
+            .session_cache()
+            .replay_library
+            .begin_open(url, replay.cause);
+    }
 }
 
 fn replay_start_for_open(
@@ -514,6 +561,7 @@ fn replay_start_for_open(
     split: &UrlStart,
     history: Option<f64>,
     private: bool,
+    replay: ReplayOpen,
 ) -> Option<okp_core::replay_library::ReplayStart> {
     if private
         || names_nothing(state)
@@ -525,12 +573,31 @@ fn replay_start_for_open(
     {
         return None;
     }
-    let explicit = state
+    let directive = state
         .next_launch_directives
         .as_ref()
         .and_then(|directives| directives.resume_seconds)
-        .filter(|position| position.is_finite() && *position >= 0.0)
-        .or(split.start);
+        .filter(|position| position.is_finite() && *position >= 0.0);
+    let explicit = if replay.remembered_directive {
+        split.start
+    } else {
+        directive.or(split.start)
+    };
+    let history = if replay.remembered_directive {
+        directive.or(history)
+    } else {
+        history
+    };
+    if replay.cause == ReplayOpenCause::Fallback {
+        return Some(okp_core::replay_library::select_replay_start(
+            None,
+            None,
+            history.and_then(okp_core::replay_library::milliseconds),
+            explicit.and_then(okp_core::replay_library::milliseconds),
+            true,
+        ));
+    }
+
     let resume = state.settings.resume_enabled();
     Some(
         state
@@ -541,11 +608,24 @@ fn replay_start_for_open(
     )
 }
 
+fn consume_remembered_launch_position(
+    state: &Rc<RefCell<PlayerState>>,
+    replay: ReplayOpen,
+    decision: Option<okp_core::replay_library::ReplayStart>,
+) {
+    if replay.remembered_directive
+        && decision.is_some()
+        && let Some(directive) = state.borrow_mut().next_launch_directives.as_mut()
+    {
+        directive.resume_seconds = None;
+    }
+}
+
 fn note_replay_open(
     state: &mut PlayerState,
     url: &str,
     start: Option<okp_core::replay_library::ReplayStart>,
-    intent: okp_core::history::HistoryOpenIntent,
+    replay: ReplayOpen,
 ) {
     if let Some(start) = start {
         let generation = state.source_generation;
@@ -553,12 +633,7 @@ fn note_replay_open(
             .replay_cache
             .session_cache()
             .replay_library
-            .note_opened(
-                generation,
-                url,
-                start,
-                intent == okp_core::history::HistoryOpenIntent::Explicit,
-            );
+            .note_opened(generation, url, start, replay.cause);
     }
 }
 
@@ -567,7 +642,11 @@ fn load_library_copy(
     split: &UrlStart,
     intent: okp_core::history::HistoryOpenIntent,
     keeps_queue: bool,
+    replay: ReplayOpen,
 ) -> bool {
+    if replay.cause == ReplayOpenCause::Fallback {
+        return false;
+    }
     let (video, stream) = {
         let mut state = state.borrow_mut();
         if names_nothing(&state)
@@ -591,7 +670,7 @@ fn load_library_copy(
     };
     let source = PlaylistItem::Url(split.url.clone());
     let history = prepare_history_open_at(state, &source, split.start);
-    let decision = replay_start_for_open(&mut state.borrow_mut(), split, history, false);
+    let decision = replay_start_for_open(&mut state.borrow_mut(), split, history, false, replay);
     let start = decision.and_then(|choice| choice.seconds()).or(history);
     let title = video
         .metadata
@@ -606,6 +685,7 @@ fn load_library_copy(
     let Some(Ok(entry)) = result else {
         return false;
     };
+    consume_remembered_launch_position(state, replay, decision);
     if keeps_queue {
         remember_opened_url_source(state, split.url.clone(), start, split.start, intent, false);
     } else {
@@ -617,7 +697,7 @@ fn load_library_copy(
     state.pending_resume = None;
     state.resolved_engine_url = Some(stream.url().to_owned());
     state.resolved_url_title = Some(title);
-    note_replay_open(&mut state, &split.url, decision, intent);
+    note_replay_open(&mut state, &split.url, decision, replay);
     state.replay_library_stream = Some(stream);
     true
 }
@@ -630,6 +710,7 @@ pub(crate) fn load_saved_copy(
     state: &Rc<RefCell<PlayerState>>,
     split: &UrlStart,
     keeps_queue: bool,
+    replay: ReplayOpen,
 ) -> bool {
     let url = &split.url;
     // The copy is of the track that the player takes by itself.
@@ -655,7 +736,7 @@ pub(crate) fn load_saved_copy(
     let history = prepare_history_open_at(state, &source, split.start);
     let decision = cached
         .public_download
-        .then(|| replay_start_for_open(&mut state.borrow_mut(), split, history, false))
+        .then(|| replay_start_for_open(&mut state.borrow_mut(), split, history, false, replay))
         .flatten();
     let start = decision.and_then(|choice| choice.seconds()).or(history);
     let path = cached.path.clone();
@@ -700,7 +781,12 @@ pub(crate) fn load_saved_copy(
         None => None,
     };
 
-    let intent = okp_core::history::HistoryOpenIntent::Explicit;
+    let intent = if replay.cause == ReplayOpenCause::User {
+        okp_core::history::HistoryOpenIntent::Explicit
+    } else {
+        okp_core::history::HistoryOpenIntent::Automatic
+    };
+    consume_remembered_launch_position(state, replay, decision);
     if keeps_queue {
         remember_opened_url_source(state, url.clone(), start, split.start, intent, false);
     } else {
@@ -715,7 +801,7 @@ pub(crate) fn load_saved_copy(
         state.resolved_url_title = replay_title;
         state.replay_authenticated = !cached.public_download;
         state.replay_engine_path = Some(path);
-        note_replay_open(&mut state, url, decision, intent);
+        note_replay_open(&mut state, url, decision, replay);
         state.replay_cache_pin = Some(cached.pin);
     }
     true
@@ -1417,18 +1503,23 @@ fn load_media_url_source(
     intent: okp_core::history::HistoryOpenIntent,
     playlist_request_id: Option<u64>,
     private: bool,
+    replay: ReplayOpen,
 ) -> bool {
     let url = &split.url;
     if !is_playable_playlist_url(url) || crate::queue_resume::opens_later(state, url) {
         return false;
     }
-    if !private && playlist_request_id.is_some() && load_library_copy(state, split, intent, true) {
-        return true;
+    if !private && playlist_request_id.is_some() {
+        begin_replay_open(&mut state.borrow_mut(), url, replay);
+        if load_library_copy(state, split, intent, true, replay) {
+            return true;
+        }
     }
     let source = PlaylistItem::Url(url.clone());
     let history = prepare_history_open_at(state, &source, split.start);
-    let decision = replay_start_for_open(&mut state.borrow_mut(), split, history, private);
+    let decision = replay_start_for_open(&mut state.borrow_mut(), split, history, private, replay);
     let start = decision.and_then(|choice| choice.seconds()).or(history);
+    consume_remembered_launch_position(state, replay, decision);
     let lane_start = state.borrow_mut().lane_start.take();
     if okp_core::jellyfin::is_direct_play(url)
         && okp_core::jellyfin::direct_play_title(url).is_none()
@@ -1467,7 +1558,7 @@ fn load_media_url_source(
         state.url_resolver.set_mpv_options(options);
         look_up_in_private(&mut state, private);
         let request_id = playlist_request_id.unwrap_or(state.source_generation);
-        note_replay_open(&mut state, url, decision, intent);
+        note_replay_open(&mut state, url, decision, replay);
         state
             .url_resolver
             .start_when_ready(url.clone(), None, request_id);
@@ -1510,7 +1601,7 @@ fn load_media_url_source(
     remember_opened_url_source(state, url.clone(), start, split.start, intent, private);
     let mut state = state.borrow_mut();
     state.current_engine_entry = entry;
-    note_replay_open(&mut state, url, decision, intent);
+    note_replay_open(&mut state, url, decision, replay);
     true
 }
 
@@ -1536,7 +1627,14 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
     let waits = state.borrow().history.awaiting_play();
     let held = state.borrow().history.is_held();
     let loaded = in_queue(state, || {
-        load_media_url_source(state, &split, intent, Some(request_id), private)
+        load_media_url_source(
+            state,
+            &split,
+            intent,
+            Some(request_id),
+            private,
+            intent.into(),
+        )
     });
     let mut player = state.borrow_mut();
     if player.playlist.is_private() {
@@ -2177,6 +2275,16 @@ pub(crate) fn load_chosen_item(
     intent: okp_core::history::HistoryOpenIntent,
     private: bool,
 ) -> bool {
+    load_chosen_item_with_replay(state, item, intent, private, intent.into())
+}
+
+pub(crate) fn load_chosen_item_with_replay(
+    state: &Rc<RefCell<PlayerState>>,
+    item: PlaylistItem,
+    intent: okp_core::history::HistoryOpenIntent,
+    private: bool,
+    replay: ReplayOpen,
+) -> bool {
     // An explicit open is a user-driven selection (see below), or a launch the queue applies,
     // which `choose` does not count.
     let playable = match &item {
@@ -2198,9 +2306,13 @@ pub(crate) fn load_chosen_item(
                 split.url = page.into_url();
             }
             let can_open_now = !crate::queue_resume::opens_later(state, &split.url);
-            let loaded =
-                (!private && can_open_now && load_library_copy(state, &split, intent, true))
-                    || load_media_url_source(state, &split, intent, None, private);
+            if !private && can_open_now {
+                begin_replay_open(&mut state.borrow_mut(), &split.url, replay);
+            }
+            let loaded = (!private
+                && can_open_now
+                && load_library_copy(state, &split, intent, true, replay))
+                || load_media_url_source(state, &split, intent, None, private, replay);
             // A page URL an `ok-player:` link queued arms the replay cache when it is reached,
             // exactly as it would have had the link opened it.
             // Nothing of a private queue is left on the disk.
@@ -3485,14 +3597,9 @@ pub(crate) fn reopen_url_from(player: &mut PlayerState, url: String, resume_from
         start: resume_from,
     };
     let private = player.private_session;
-    let decision = replay_start_for_open(player, &split, None, private);
+    let decision = replay_start_for_open(player, &split, None, private, ReplayOpen::FALLBACK);
     let resume_from = decision.and_then(|start| start.seconds()).or(resume_from);
-    note_replay_open(
-        player,
-        &url,
-        decision,
-        okp_core::history::HistoryOpenIntent::Automatic,
-    );
+    note_replay_open(player, &url, decision, ReplayOpen::FALLBACK);
     player.resolved_playback.clear();
     if let Some(mpv) = &player.mpv {
         let _ = mpv.stop();
@@ -3675,10 +3782,14 @@ pub(crate) fn fallback_library_copy_to_url(
         state.replay_library_stream = None;
         UrlStart { url, start }
     };
-    if load_saved_copy(state, &split, true) {
+    if load_saved_copy(state, &split, true, ReplayOpen::FALLBACK) {
         return true;
     }
-    if !crate::queue_resume::goes_on_without_copy(state, &split.url, split.start) {
+    if !crate::queue_resume::goes_on_without_copy(
+        state,
+        &split.url,
+        Some(split.start.unwrap_or(0.0)),
+    ) {
         let private = names_nothing(&state.borrow());
         open_url_with_intent(
             state,
@@ -3686,6 +3797,7 @@ pub(crate) fn fallback_library_copy_to_url(
             okp_core::history::HistoryOpenIntent::Automatic,
             !private,
             private,
+            ReplayOpen::FALLBACK,
         );
     }
     true
@@ -3729,6 +3841,7 @@ pub(crate) fn fallback_cached_replay_to_url(
             okp_core::history::HistoryOpenIntent::Automatic,
             !private,
             looked_up_in_private,
+            ReplayOpen::FALLBACK,
         );
     }
     if private {

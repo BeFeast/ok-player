@@ -42,6 +42,7 @@ pub struct ReplayLibrary {
     retained: ProgressJournal,
     deleted: HashSet<VideoId>,
     refused: HashSet<VideoId>,
+    cleared: HashSet<VideoId>,
     resolved: Option<ResolvedMetadata>,
 }
 
@@ -75,6 +76,23 @@ struct Watching {
     metadata: Metadata,
     height: Option<u64>,
     format: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayOpenCause {
+    User,
+    Automatic,
+    Fallback,
+}
+
+impl From<okp_core::history::HistoryOpenIntent> for ReplayOpenCause {
+    fn from(intent: okp_core::history::HistoryOpenIntent) -> Self {
+        if intent == okp_core::history::HistoryOpenIntent::Explicit {
+            Self::User
+        } else {
+            Self::Automatic
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -224,6 +242,7 @@ impl ReplayLibrary {
         self.retained = ProgressJournal::default();
         self.deleted.clear();
         self.refused.clear();
+        self.cleared.clear();
         if !self.private {
             self.restore_progress();
         }
@@ -251,6 +270,17 @@ impl ReplayLibrary {
         });
     }
 
+    pub fn begin_open(&mut self, url: &str, cause: ReplayOpenCause) {
+        if cause == ReplayOpenCause::User
+            && let Some(id) = VideoId::from_url(url)
+        {
+            self.deleted.remove(&id);
+            self.refused.remove(&id);
+            self.cleared.remove(&id);
+            self.upload_retry.remove(&id);
+        }
+    }
+
     pub fn select_start(
         &self,
         url: &str,
@@ -259,13 +289,25 @@ impl ReplayLibrary {
         automatic: bool,
     ) -> ReplayStart {
         let id = VideoId::from_url(url);
-        let video = id
+        let id = id
             .as_ref()
-            .and_then(|id| self.videos.iter().find(|video| &video.id == id));
-        let pending = id.as_ref().and_then(|id| self.retained.get(id));
+            .filter(|id| !self.cleared.contains(*id) && !self.deleted.contains(*id));
+        let video = id.and_then(|id| self.videos.iter().find(|video| &video.id == id));
+        let pending = id.and_then(|id| self.retained.get(id));
+        let finished = self
+            .active
+            .as_ref()
+            .filter(|active| active.completed && id == Some(&active.id))
+            .and_then(|active| {
+                Some(SavedProgress {
+                    id: active.id.clone(),
+                    cursor: active.cursor?,
+                    position: 0,
+                })
+            });
         select_replay_start(
             video,
-            pending,
+            finished.as_ref().or(pending),
             history.and_then(milliseconds),
             explicit.and_then(milliseconds),
             automatic,
@@ -345,17 +387,36 @@ impl ReplayLibrary {
 
     pub fn open(&self, url: &str) -> Option<(Video, okp_core::replay_library::PlaybackStream)> {
         let video = self.video(url)?;
+        if self.cleared.contains(&video.id) || self.deleted.contains(&video.id) {
+            return None;
+        }
         let stream =
             okp_core::replay_library::PlaybackStream::open(self.client.as_ref()?, video).ok()?;
         Some((video.clone(), stream))
     }
 
-    pub fn note_opened(&mut self, generation: u64, url: &str, start: ReplayStart, explicit: bool) {
+    pub fn note_opened(
+        &mut self,
+        generation: u64,
+        url: &str,
+        start: ReplayStart,
+        cause: ReplayOpenCause,
+    ) {
         if let Some(id) = VideoId::from_url(url) {
-            if explicit {
-                self.deleted.remove(&id);
-                self.upload_retry.remove(&id);
-            }
+            let start = if cause == ReplayOpenCause::Fallback {
+                let cursor = self
+                    .pending
+                    .iter()
+                    .chain(self.active.iter())
+                    .find(|active| active.id == id)
+                    .and_then(|active| active.cursor);
+                ReplayStart {
+                    position_ms: start.position_ms,
+                    write: cursor.map_or(ReplayWrite::None, ReplayWrite::Immediate),
+                }
+            } else {
+                start
+            };
             self.opened = Some((generation, id, start));
         }
     }
@@ -387,7 +448,16 @@ impl ReplayLibrary {
         }
     }
 
-    pub fn clear_history(&mut self, generation: u64) {
+    pub fn clear_history(&mut self, generation: u64, current_url: Option<&str>) {
+        if let Some(id) = current_url.and_then(VideoId::from_url) {
+            self.cleared.insert(id);
+        }
+        self.cleared.extend(
+            self.active
+                .iter()
+                .chain(self.pending.iter())
+                .map(|active| active.id.clone()),
+        );
         self.retained.clear();
         self.active = None;
         self.pending.clear();
@@ -399,6 +469,7 @@ impl ReplayLibrary {
         if let Some(id) = VideoId::from_url(url) {
             self.retained.forget(&id);
             self.pending.retain(|watch| watch.id != id);
+            self.cleared.insert(id);
             if let Some(generation) = current_generation {
                 self.private_generation = Some(generation);
                 self.active = None;
@@ -473,6 +544,9 @@ impl ReplayLibrary {
             match reply {
                 Reply::Collection(mut videos) => {
                     videos.retain(|video| !self.deleted.contains(&video.id));
+                    for video in &videos {
+                        self.refused.remove(&video.id);
+                    }
                     self.videos = videos;
                 }
                 Reply::Video(video, generation, synced, cursor, superseded) => {
@@ -531,6 +605,9 @@ impl ReplayLibrary {
                     self.retained.forget(&id);
                     self.videos.retain(|video| video.id != id);
                     self.upload_retry.remove(&id);
+                    self.pending.retain(|watching| {
+                        watching.id != id || watching.generation != generation || watching.eligible
+                    });
                     for watching in self.active.iter_mut().chain(self.pending.iter_mut()) {
                         if watching.id == id && watching.generation == generation {
                             watching.cursor = None;
@@ -575,7 +652,8 @@ impl ReplayLibrary {
 
         let id = (!sample.excluded && self.private_generation != Some(sample.generation))
             .then(|| sample.url.and_then(VideoId::from_url))
-            .flatten();
+            .flatten()
+            .filter(|id| !self.cleared.contains(id) && !self.deleted.contains(id));
         if self.active.as_ref().is_some_and(|active| {
             active.generation != sample.generation || id.as_ref() != Some(&active.id)
         }) {
@@ -702,6 +780,7 @@ impl ReplayLibrary {
 
         self.pending.retain(|pending| {
             !self.deleted.contains(&pending.id)
+                && !self.cleared.contains(&pending.id)
                 && !self.refused.contains(&pending.id)
                 && now.duration_since(pending.sampled_at) < PENDING_TIMEOUT
         });
@@ -988,7 +1067,7 @@ mod tests {
         });
         let start = library.select_start(url, Some(12.0), None, true);
         assert_eq!(start.seconds(), Some(30.0));
-        library.note_opened(1, url, start, true);
+        library.note_opened(1, url, start, ReplayOpenCause::User);
         let (_send, receive) = sync_channel(1);
         library.worker = Some(receive);
         library.poll(
@@ -1038,7 +1117,7 @@ mod tests {
             cursor: ProgressCursor::new(7),
             position: 40_000,
         });
-        library.clear_history(1);
+        library.clear_history(1, Some(url));
         library.poll(
             Sample {
                 generation: 1,
@@ -1051,6 +1130,21 @@ mod tests {
             None,
         );
         assert!(library.active.is_none());
+        library.begin_open(url, ReplayOpenCause::Automatic);
+        library.poll(
+            Sample {
+                generation: 2,
+                url: Some(url),
+                position: Some(46.0),
+                duration: Some(90.0),
+                playing: true,
+                excluded: false,
+            },
+            None,
+        );
+        assert!(library.active.is_none());
+        library.begin_open(url, ReplayOpenCause::User);
+        assert!(!library.cleared.contains(&id));
         let restored =
             ProgressJournal::open(library.progress_file.clone(), "https://example.invalid");
         assert!(restored.get(&id).is_none());
@@ -1063,9 +1157,11 @@ mod tests {
         let mut library = ReplayLibrary::default();
         library.deleted.insert(id.clone());
         let start = library.select_start(url, Some(30.0), None, true);
-        library.note_opened(2, url, start, false);
+        library.begin_open(url, ReplayOpenCause::Automatic);
+        library.note_opened(2, url, start, ReplayOpenCause::Automatic);
         assert!(library.deleted.contains(&id));
-        library.note_opened(3, url, start, true);
+        library.begin_open(url, ReplayOpenCause::User);
+        library.note_opened(3, url, start, ReplayOpenCause::User);
         assert!(!library.deleted.contains(&id));
     }
 

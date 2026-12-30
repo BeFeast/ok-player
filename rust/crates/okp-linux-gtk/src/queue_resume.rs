@@ -9,9 +9,11 @@
 //! stopped in a YouTube video waits for Play (#1313): a start asks YouTube for nothing.
 
 use super::*;
+use crate::playlist_ops::{ReplayOpen, load_chosen_item_with_replay};
 use okp_core::history::HistoryMarks;
 use okp_core::queue_handoff::same_row;
 use okp_session::queue_handoff::{FrontQueue, JellyfinRows};
+use okp_session::replay_library::ReplayOpenCause;
 
 /// The process started; `explicit` when its command line named anything at all.
 pub(crate) fn begin_queue_resume(state: &Rc<RefCell<PlayerState>>, explicit: bool) {
@@ -297,7 +299,15 @@ fn open_page_in_front(state: &Rc<RefCell<PlayerState>>, from: Option<f64>, chose
         crate::playlist_ops::choose(state);
         chosen_anew(&mut state.borrow_mut());
     }
-    open_page(state, row, place, chosen);
+    let replay = ReplayOpen {
+        cause: if chosen {
+            ReplayOpenCause::User
+        } else {
+            ReplayOpenCause::Fallback
+        },
+        remembered_directive: chosen && from.is_none(),
+    };
+    open_page(state, row, place, replay);
     true
 }
 
@@ -309,7 +319,8 @@ pub(crate) fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<
 
 /// Open the page `row`, the current one of the queue, and play it from `place`. `chosen`: the
 /// viewer asked for it. Otherwise its saved copy failed, and it goes on from the network.
-fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, chosen: bool) {
+fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, replay: ReplayOpen) {
+    let chosen = replay.cause == ReplayOpenCause::User;
     if chosen {
         crate::playlist_ops::choose(state);
     }
@@ -332,7 +343,8 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
     let copy = match &row {
         PlaylistItem::Url(url) if chosen => {
             let page = okp_core::url_start::split_start_time(url);
-            crate::playlist_ops::load_saved_copy(state, &page, true)
+            crate::playlist_ops::begin_replay_open(&mut state.borrow_mut(), &page.url, replay);
+            crate::playlist_ops::load_saved_copy(state, &page, true, replay)
         }
         _ => false,
     };
@@ -346,7 +358,7 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
     };
     let loads = copy
         || crate::playlist_ops::in_queue(state, || {
-            load_chosen_item(state, row.clone(), open_intent(chosen), private)
+            load_chosen_item_with_replay(state, row.clone(), open_intent(chosen), private, replay)
         });
     // It is saved while it plays, as any page the viewer opens.
     if loads
@@ -363,7 +375,16 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
     state.next_launch_directives = None;
     state.lane_opening = false;
     state.queue_resume.page_opens(false);
-    // Also when it fails now or later: Retry opens it there.
+    // Also when it fails now or later: Retry uses the actual selected place.
+    let place = match &row {
+        PlaylistItem::Url(url) if loads => state
+            .replay_cache
+            .session_cache()
+            .replay_library
+            .last_position(url)
+            .unwrap_or(place),
+        _ => place,
+    };
     state.queue_resume.restoring(row, place);
     if place <= 0.0 {
         state.pending_resume = None; // it begins there, and a live broadcast stays live
@@ -572,8 +593,17 @@ fn load_restored(
         let state = state.borrow();
         state.remote.is_unnamed(state.source_generation)
     };
-    let loaded =
-        crate::playlist_ops::in_queue(state, || load_playlist_item(state, current.clone(), false));
+    let replay = ReplayOpen {
+        cause: ReplayOpenCause::Automatic,
+        remembered_directive: true,
+    };
+    let private = {
+        let state = state.borrow();
+        names_nothing(&state) || state.opening_from_private
+    };
+    let loaded = crate::playlist_ops::in_queue(state, || {
+        load_chosen_item_with_replay(state, current.clone(), open_intent(false), private, replay)
+    });
     let shared = state;
     let mut state = state.borrow_mut();
     state.next_launch_directives = None;
@@ -1123,7 +1153,7 @@ fn open_again(
         let state = state.borrow();
         !state.history.awaiting_play() && !state.history.is_held()
     };
-    if open_page_in_front(state, None, chosen) {
+    if open_page_in_front(state, last_played, chosen) {
         return true;
     }
     if okp_core::jellyfin::is_resume_placeholder(url) {
@@ -1132,7 +1162,11 @@ fn open_again(
     let found = {
         let state = state.borrow();
         let row = current_row(&state, &PlaylistItem::Url(url.to_owned()));
-        row.and_then(|row| state.queue_resume.place_of(&row).map(|place| (row, place)))
+        row.and_then(|row| {
+            last_played
+                .or_else(|| state.queue_resume.place_of(&row))
+                .map(|place| (row, place))
+        })
     };
     let Some((row, mut place)) = found else {
         return false;
@@ -1151,7 +1185,15 @@ fn open_again(
     }
     // It has played and broke off. Its place reaches the engine only once the stream is found.
     if is_page(url) {
-        open_page(state, row.clone(), last_played.unwrap_or(place), chosen);
+        let replay = ReplayOpen {
+            cause: if chosen {
+                ReplayOpenCause::User
+            } else {
+                ReplayOpenCause::Fallback
+            },
+            remembered_directive: chosen,
+        };
+        open_page(state, row.clone(), place, replay);
         state.borrow_mut().queue_resume.keep_mark(&row, private);
         return true;
     }

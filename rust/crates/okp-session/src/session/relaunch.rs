@@ -774,13 +774,42 @@ impl State {
         }
     }
 
-    pub(super) fn play_page(&mut self, engine: &dyn Engine, position: f64) -> DispatchResult {
+    pub(super) fn play_page(
+        &mut self,
+        engine: &dyn Engine,
+        position: f64,
+        named: bool,
+    ) -> DispatchResult {
+        self.open_waiting_page(
+            engine,
+            position,
+            named,
+            crate::replay_library::ReplayOpenCause::User,
+        )
+    }
+
+    fn open_waiting_page(
+        &mut self,
+        engine: &dyn Engine,
+        position: f64,
+        named: bool,
+        cause: crate::replay_library::ReplayOpenCause,
+    ) -> DispatchResult {
         let index = self.playlist.list().current_index();
         let Some(open) = index.and_then(|index| self.playlist.jump(index)) else {
             return DispatchResult::NoOp {};
         };
         self.user_open_serial = self.user_open_serial.wrapping_add(1);
-        let result = self.open_planned(engine, open.starting_at(position), false);
+        let result = self.open_planned_with_options(
+            engine,
+            open.starting_at(position),
+            false,
+            ForwardLoadOptions {
+                replay_cause: Some(cause),
+                remembered_start: !named,
+                ..ForwardLoadOptions::default()
+            },
+        );
         // A pause outlives the media it was asked for, and this is Play.
         if matches!(result, DispatchResult::Accepted { .. }) && self.observed_paused == Some(true) {
             let _ = engine.forward(&Command::SetPaused { paused: false }, 0);
@@ -806,7 +835,12 @@ impl State {
             return;
         }
         let marks = self.history.store().marks(&row);
-        self.play_page(engine, place);
+        self.open_waiting_page(
+            engine,
+            place,
+            false,
+            crate::replay_library::ReplayOpenCause::Automatic,
+        );
         // The viewer did not choose the video again.
         self.history.restore_marks(&row, marks);
     }
@@ -1221,5 +1255,28 @@ impl Session {
             return rejected(RejectReason::Unavailable);
         }
         result
+    }
+}
+
+pub(super) fn has_named_page_start(command: &Command) -> bool {
+    match command {
+        Command::Open {
+            source,
+            resume_from,
+            ..
+        }
+        | Command::History {
+            action:
+                HistoryAction::Open {
+                    source,
+                    resume_from,
+                },
+        } => {
+            resume_from.is_some()
+                || okp_core::url_start::split_start_time(&source.location)
+                    .start
+                    .is_some()
+        }
+        _ => false,
     }
 }

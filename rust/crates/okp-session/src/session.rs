@@ -424,6 +424,8 @@ struct ForwardLoadOptions {
     paused: bool,
     bypass_replay_cache: bool,
     bypass_replay_library: bool,
+    replay_cause: Option<crate::replay_library::ReplayOpenCause>,
+    remembered_start: bool,
     disarm_replay_cache: bool,
     /// The open continues the page that is playing: the window keeps the size and
     /// place it has.
@@ -1465,7 +1467,11 @@ impl Session {
         let mut state = lock(&self.shared.state);
         let page = state.page_to_play(command);
         let result = match command.route() {
-            _ if page.is_some() => state.play_page(engine, page.unwrap_or_default()),
+            _ if page.is_some() => state.play_page(
+                engine,
+                page.unwrap_or_default(),
+                relaunch::has_named_page_start(command),
+            ),
             Route::Playlist(action) => {
                 let opens = matches!(
                     action,
@@ -3855,9 +3861,14 @@ impl State {
                 }
                 HistoryAction::Clear {} => {
                     self.url_posters.history_cleared();
+                    let snapshot = self.machine.machine().snapshot();
+                    let url = match snapshot.source.as_ref() {
+                        Some(PlaylistItem::Url(url)) => Some(url.as_str()),
+                        _ => None,
+                    };
                     self.replay_cache
                         .replay_library
-                        .clear_history(self.source_generation);
+                        .clear_history(self.source_generation, url);
                 }
                 _ => {}
             }
@@ -8056,7 +8067,7 @@ impl State {
                     subtitle_track,
                 };
                 if let Some(place) = self.page_to_play(&command) {
-                    return self.play_page(engine, place);
+                    return self.play_page(engine, place, relaunch::has_named_page_start(&command));
                 }
                 self.relaunch.replaced(!self.history.is_private());
                 let result = self.forward(engine, &command);
@@ -8138,7 +8149,7 @@ impl State {
                         subtitle_track: None,
                     };
                     if let Some(place) = self.page_to_play(&command) {
-                        self.play_page(engine, place);
+                        self.play_page(engine, place, relaunch::has_named_page_start(&command));
                     } else {
                         self.relaunch.replaced(!self.history.is_private());
                         let result = self.forward(engine, &command);
@@ -8358,9 +8369,17 @@ impl State {
             };
         }
         let explicit_resume = match &resolved {
-            Command::Open { resume_from, .. } => *resume_from,
+            Command::Open { resume_from, .. } if !load_options.remembered_start => *resume_from,
             _ => None,
         };
+        use crate::replay_library::ReplayOpenCause;
+        let replay_cause = load_options.replay_cause.unwrap_or(
+            if load_options.bypass_replay_library || load_options.replaces_copy {
+                ReplayOpenCause::Fallback
+            } else {
+                intent.into()
+            },
+        );
         let automatic_resume = self.history.resume_enabled();
         let command = self.prepare(&resolved);
         let Route::Player(core) = command.route() else {
@@ -8472,12 +8491,25 @@ impl State {
                         && needs_extractor
                         && replay_cache.is_enabled())
                     .then(|| {
-                        replay_cache.replay_library.select_start(
-                            location,
-                            history_resume,
-                            explicit_resume,
-                            automatic_resume,
-                        )
+                        replay_cache
+                            .replay_library
+                            .begin_open(location, replay_cause);
+                        if replay_cause == ReplayOpenCause::Fallback {
+                            okp_core::replay_library::select_replay_start(
+                                None,
+                                None,
+                                history_resume.and_then(okp_core::replay_library::milliseconds),
+                                explicit_resume.and_then(okp_core::replay_library::milliseconds),
+                                true,
+                            )
+                        } else {
+                            replay_cache.replay_library.select_start(
+                                location,
+                                history_resume,
+                                explicit_resume,
+                                automatic_resume,
+                            )
+                        }
                     });
                     let selected_resume = decision
                         .and_then(|choice| choice.seconds())
@@ -8487,7 +8519,7 @@ impl State {
                     }
 
                     if !load_options.bypass_replay_cache
-                        && !load_options.bypass_replay_library
+                        && replay_cause != ReplayOpenCause::Fallback
                         && !paused
                         && playlist.is_none()
                         && !open_isolated
@@ -9044,7 +9076,7 @@ impl State {
                     self.source_generation,
                     &url,
                     start,
-                    intent == HistoryOpenIntent::Explicit,
+                    replay_cause,
                 );
             }
             if engine_result.is_ok()
@@ -9409,6 +9441,16 @@ impl State {
         open: PlannedOpen,
         new_queue: bool,
     ) -> DispatchResult {
+        self.open_planned_with_options(engine, open, new_queue, ForwardLoadOptions::default())
+    }
+
+    fn open_planned_with_options(
+        &mut self,
+        engine: &dyn Engine,
+        open: PlannedOpen,
+        new_queue: bool,
+        options: ForwardLoadOptions,
+    ) -> DispatchResult {
         let guest = !new_queue && self.playlist.is_guest();
         if guest {
             // As it is loaded: a row can name a start time, which History does not know it by.
@@ -9430,7 +9472,7 @@ impl State {
             &open.command(),
             intent,
             None,
-            ForwardLoadOptions::default(),
+            options,
             Some(&open),
         );
         if let DispatchResult::Accepted { request_id } = result {

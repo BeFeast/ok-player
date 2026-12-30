@@ -1268,11 +1268,12 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     let playing = current_history_source(state);
     let removed = state.history.clear_persisted(playing.as_ref())?;
     let generation = state.source_generation;
+    let url = state.current_url.as_deref();
     state
         .replay_cache
         .session_cache()
         .replay_library
-        .clear_history(generation);
+        .clear_history(generation, url);
     crate::playlist_ops::keep_pictures_with_history(state); // none of what plays from here on
     let posters = url_posters(state);
     posters.history_cleared();
