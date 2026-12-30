@@ -132,9 +132,12 @@ pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
     };
     // The first codec is what the server would encode to if it disagreed.
     let container = if tv.fmp4 { "mp4" } else { "ts" };
+    // Only MKV has keyframe-extracted HLS playlists in Jellyfin by default; non-MKV
+    // copies use uniform SegmentLength entries that drift from sparse keyframes at 2 s.
+    let seg_len = if is_mkv(source) { 2 } else { 6 };
     let mut query = format!(
         "VideoCodec=h264,hevc&hevc-rangetype=SDR,HDR10,HDR10Plus,HLG\
-         &MaxVideoBitDepth=10&RequireAvc=true&SegmentContainer={container}&SegmentLength=6\
+         &MaxVideoBitDepth=10&RequireAvc=true&SegmentContainer={container}&SegmentLength={seg_len}\
          &MinSegments=1&BreakOnNonKeyFrames=false&EnableAutoStreamCopy=true"
     );
     // With a limit the server refuses to copy a stream of unknown bitrate.
@@ -161,6 +164,22 @@ pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
         query,
         copies_video: true,
     }
+}
+
+/// True when the source is Matroska (MKV), where Jellyfin builds keyframe-aligned HLS playlists.
+fn is_mkv(source: &Value) -> bool {
+    if let Some(container) = source["Container"].as_str()
+        && container
+            .split(',')
+            .any(|part| matches!(part.trim().to_ascii_lowercase().as_str(), "mkv" | "matroska"))
+    {
+        return true;
+    }
+    source["Path"].as_str().is_some_and(|path| {
+        path.rsplit('.')
+            .next()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"))
+    })
 }
 
 /// The server orders by index too.
@@ -314,6 +333,7 @@ mod tests {
             assert!(format.copies_video, "{video}");
             for part in [
                 "SegmentContainer=mp4",
+                "SegmentLength=6",
                 "VideoCodec=h264,hevc",
                 "MaxVideoBitDepth=10",
             ] {
@@ -330,6 +350,19 @@ mod tests {
         // A limit makes the server refuse a stream whose rate it does not know.
         let unknown = ask(with(h264(), json!({"BitRate":null})), audio("aac", 2), true);
         assert!(unknown.copies_video && !unknown.query.contains("VideoBitrate"));
+    }
+
+    #[test]
+    fn only_mkv_copies_use_short_segments_while_other_containers_keep_six_seconds() {
+        let iphone = Tv::iphone(true);
+        let mkv = json!({"Container": "mkv", "MediaStreams": [h264(), audio("aac", 2)]});
+        let mkv_path = json!({"Path": "/media/film.MKV", "MediaStreams": [hevc("SDR"), audio("eac3", 6)]});
+        let mp4 = json!({"Container": "mov,mp4,m4a,3gp,3g2,mj2", "MediaStreams": [h264(), audio("aac", 2)]});
+        let ts = json!({"Container": "mpegts", "MediaStreams": [h264(), audio("ac3", 6)]});
+        assert!(choose(&mkv, &iphone, false).query.contains("SegmentLength=2"));
+        assert!(choose(&mkv_path, &iphone, false).query.contains("SegmentLength=2"));
+        assert!(choose(&mp4, &iphone, false).query.contains("SegmentLength=6"));
+        assert!(choose(&ts, &iphone, false).query.contains("SegmentLength=6"));
     }
 
     #[test]
