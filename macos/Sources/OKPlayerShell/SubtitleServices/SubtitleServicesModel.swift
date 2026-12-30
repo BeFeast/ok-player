@@ -444,6 +444,8 @@ final class SubtitleServicesModel {
             isKnown = true
             unsent = nil
             problem = reply.message
+            // The player goes on asking about a job that is there.
+            if let id = reply.job, id > 0, reply.doubt != "failed" { sent(server, token) }
             return nil
         }
         if let known = reply.known {
@@ -497,7 +499,8 @@ final class SubtitleServicesModel {
         guard let reply = await perform("upload", "Sending audio to Scribe…",
                                         ["server": plan.origin, "token": token, "audio": clip?.url.path ?? ""],
                                         online: true) else {
-            if note == nil && problem != Self.canceled && !inDoubt {
+            // The core knows for a YouTube video whether anything has left.
+            if note == nil && problem != Self.canceled && !isYouTube {
                 note = "Check Scribe Library before retrying. The server may have received the audio."
             }
             return

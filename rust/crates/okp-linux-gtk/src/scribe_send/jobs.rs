@@ -19,13 +19,13 @@ pub(super) struct Jobs {
     pub(super) tokens: HashMap<String, String>,
     /// Something was sent, or may still be on its way from an earlier run.
     pub(super) waiting: bool,
-    /// Servers that did not take the token, in small letters.
-    denied: std::collections::HashSet<String>,
+    /// Servers that do not let the player in, in small letters, and what they said.
+    denied: HashMap<String, String>,
     directory: Option<PathBuf>,
     /// The video that is open, and whether its text has been looked for and added.
     open: Option<Opening>,
     looked: bool,
-    added: bool,
+    added: Option<PathBuf>,
 }
 
 /// One opening of a video: its page, and the number of the opening in this run.
@@ -43,6 +43,20 @@ impl Jobs {
         }
     }
 
+    /// The open video has a new job, or none: a text that comes from now on is another one.
+    pub(super) fn renew(&mut self) {
+        self.looked = false;
+        self.added = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_folder(directory: &Path) -> Self {
+        Self {
+            directory: Some(directory.to_owned()),
+            ..Self::default()
+        }
+    }
+
     /// Remove the list of sent videos and their texts.
     pub(crate) fn clear(&mut self) -> std::io::Result<()> {
         match &self.directory {
@@ -56,8 +70,7 @@ impl Jobs {
     fn open(&mut self, open: Option<Opening>) {
         if self.open != open {
             self.open = open;
-            self.looked = false;
-            self.added = false;
+            self.renew();
         }
     }
 }
@@ -97,10 +110,11 @@ fn opening(state: &PlayerState) -> Option<Opening> {
     Some((open_page(state)?, state.source_generation))
 }
 
-/// Whether the video that is open has got its text in this opening.
-pub(super) fn has_text(state: &PlayerState) -> bool {
+/// Whether the video that is open has got `text` in this opening, or any when none is named.
+pub(super) fn has_text(state: &PlayerState, text: Option<&Path>) -> bool {
     let jobs = &state.scribe_send.jobs;
-    jobs.added && jobs.open.is_some() && jobs.open == opening(state)
+    let same = |added: &PathBuf| text.is_none_or(|text| text == added);
+    jobs.added.as_ref().is_some_and(same) && jobs.open.is_some() && jobs.open == opening(state)
 }
 
 /// What the core knows of one video at one server.
@@ -114,28 +128,33 @@ pub(super) async fn look(
     ask(state, directory, of).await
 }
 
-/// A server did not take the token. It is not shown to it again.
-pub(super) fn deny(state: &mut PlayerState, server: &str) {
+/// A server does not let the player in. A token that it refused is not shown to it again.
+pub(super) fn deny(state: &mut PlayerState, server: &str, reason: &str) {
     let jobs = &mut state.scribe_send.jobs;
     jobs.tokens
         .retain(|known, _| !known.eq_ignore_ascii_case(server));
-    jobs.denied.insert(server.to_ascii_lowercase());
+    jobs.denied
+        .insert(server.to_ascii_lowercase(), reason.to_owned());
 }
 
-/// Whether the token of this server was refused since the last attempt.
-pub(super) fn take_denied(state: &Rc<RefCell<PlayerState>>, server: &str) -> bool {
-    let denied = &mut state.borrow_mut().scribe_send.jobs.denied;
-    denied.remove(&server.to_ascii_lowercase())
+/// What this server said when it did not let the player in. Every window that waits at it learns
+/// it; the next attempt at the server begins anew.
+pub(super) fn denied(state: &Rc<RefCell<PlayerState>>, server: &str) -> Option<String> {
+    let denied = &state.borrow().scribe_send.jobs.denied;
+    denied.get(&server.to_ascii_lowercase()).cloned()
 }
 
 /// Add a text to the video that is open.
 pub(super) fn add(state: &Rc<RefCell<PlayerState>>, text: PathBuf) -> bool {
-    let added = load_subtitle_path(state, text);
+    let added = load_subtitle_path(state, text.clone());
     let mut state = state.borrow_mut();
     let open = opening(&state);
     let jobs = &mut state.scribe_send.jobs;
     jobs.open(open);
-    (jobs.added, jobs.looked) = (added, added);
+    if added {
+        jobs.added = Some(text);
+    }
+    jobs.looked = added;
     added
 }
 
@@ -146,6 +165,9 @@ pub(super) async fn forget(
     page: &str,
 ) -> Result<(), String> {
     let reply = ask(state, directory, json!({"action": "forget", "video": page})).await;
+    if open_page(&state.borrow()).as_deref() == Some(page) {
+        state.borrow_mut().scribe_send.jobs.renew();
+    }
     reply["error"]
         .as_str()
         .map_or(Ok(()), |message| Err(message.to_owned()))
@@ -172,7 +194,8 @@ async fn follow(state: &Rc<RefCell<PlayerState>>, directory: &Path, toast: &Stat
     });
     let reply = ask(state, directory, request).await;
     for server in reply["denied"].as_array().into_iter().flatten() {
-        deny(&mut state.borrow_mut(), server.as_str().unwrap_or_default());
+        let text = |field: &str| server[field].as_str().unwrap_or_default().to_owned();
+        deny(&mut state.borrow_mut(), &text("server"), &text("message"));
     }
     // The window of a video looks at its job itself, and tells it.
     for ended in reply["ended"].as_array().into_iter().flatten() {
@@ -198,7 +221,7 @@ async fn offer(state: &Rc<RefCell<PlayerState>>, directory: &Path) {
         let open = opening(&state);
         let jobs = &mut state.scribe_send.jobs;
         jobs.open(open.clone());
-        if jobs.looked || jobs.added {
+        if jobs.looked || jobs.added.is_some() {
             return;
         }
         jobs.looked = true;
@@ -212,14 +235,13 @@ async fn offer(state: &Rc<RefCell<PlayerState>>, directory: &Path) {
         return;
     };
     // The core took a moment. Meanwhile the viewer may have gone on.
-    if opening(&state.borrow()).as_ref() != Some(&open) || state.borrow().scribe_send.jobs.added {
+    if opening(&state.borrow()).as_ref() != Some(&open)
+        || state.borrow().scribe_send.jobs.added.is_some()
+    {
         return;
     }
-    let added = load_subtitle_path(state, PathBuf::from(path));
-    let jobs = &mut state.borrow_mut().scribe_send.jobs;
-    jobs.added = added;
-    // The player may not have the video yet: look again.
-    jobs.looked = added;
+    // When the player does not have the video yet, it is looked at again.
+    add(state, PathBuf::from(path));
 }
 
 /// Follow the jobs in `directory` as long as the player runs.
@@ -242,6 +264,8 @@ pub(crate) fn connect_scribe_jobs(
                 let Some(state) = state.upgrade() else {
                     return;
                 };
+                // What is on this computer already does not wait for a server.
+                offer(&state, &directory).await;
                 if looks % LOOKS == 0
                     && !is_private(&state)
                     && state.borrow().scribe_send.jobs.waiting
@@ -264,12 +288,12 @@ mod tests {
     fn a_video_that_is_opened_again_gets_its_text_again() {
         let mut jobs = Jobs::default();
         jobs.open(Some(("a".to_owned(), 1)));
-        (jobs.looked, jobs.added) = (true, true);
+        (jobs.looked, jobs.added) = (true, Some("text".into()));
         jobs.open(Some(("a".to_owned(), 1)));
-        assert!(jobs.added, "the same playback");
+        assert!(jobs.added.is_some(), "the same playback");
         // Retry, or the same link: nothing else was open in between.
         jobs.open(Some(("a".to_owned(), 2)));
-        assert!(!jobs.looked && !jobs.added);
+        assert!(!jobs.looked && jobs.added.is_none());
     }
 
     #[test]
@@ -278,13 +302,48 @@ mod tests {
             current_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned()),
             ..PlayerState::default()
         };
-        assert!(!has_text(&state));
+        assert!(!has_text(&state, None));
         let open = opening(&state);
         state.scribe_send.jobs.open(open);
-        state.scribe_send.jobs.added = true;
-        assert!(has_text(&state));
+        state.scribe_send.jobs.added = Some("old".into());
+        assert!(has_text(&state, None) && has_text(&state, Some(Path::new("old"))));
+        assert!(!has_text(&state, Some(Path::new("new"))), "sent again");
         state.source_generation += 1;
-        assert!(!has_text(&state), "opened again, and not looked at yet");
+        assert!(
+            !has_text(&state, None),
+            "opened again, and not looked at yet"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_forgotten_text_makes_room_for_a_new_one_in_the_same_playback() {
+        crate::tests::on_gtk_thread(|| {
+            const PAGE: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+            let folder = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                current_url: Some(PAGE.to_owned()),
+                ..PlayerState::default()
+            }));
+            let open = opening(&state.borrow());
+            {
+                let jobs = &mut state.borrow_mut().scribe_send.jobs;
+                jobs.open(open);
+                (jobs.looked, jobs.added) = (true, Some("old".into()));
+            }
+            let done = Rc::new(std::cell::Cell::new(false));
+            let (finished, watched) = (Rc::clone(&done), Rc::clone(&state));
+            let directory = folder.path().to_owned();
+            glib::spawn_future_local(async move {
+                forget(&watched, &directory, PAGE).await.unwrap();
+                finished.set(true);
+            });
+            while !done.get() {
+                glib::MainContext::default().iteration(true);
+            }
+            let state = state.borrow();
+            assert!(!has_text(&state, None) && !state.scribe_send.jobs.looked);
+        });
     }
 
     #[test]

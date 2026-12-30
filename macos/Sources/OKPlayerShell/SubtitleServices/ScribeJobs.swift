@@ -9,13 +9,16 @@ final class ScribeJobs {
         struct Ended: Decodable, Equatable, Sendable {
             let video, message: String
         }
+        struct Denied: Decodable, Equatable, Sendable {
+            let server, message: String
+        }
         var error, state, path, message: String?
         var job: UInt64?
         var waiting: Int?
         /// Jobs that ended without a text at this question.
         var ended: [Ended]?
-        /// Servers that did not take the token.
-        var denied: [String]?
+        /// Servers that do not let the player in, and what they said.
+        var denied: [Denied]?
     }
     typealias Ask = @Sendable (Data) async -> Reply?
 
@@ -36,8 +39,10 @@ final class ScribeJobs {
     private let stopAsking: @Sendable () -> Void
     private let pause: Duration
     private var following: Task<Void, Never>?
-    /// The video that has its text already in this playback.
+    /// The text that the open video has already in this playback. A new job has another one.
     private var served: String?
+    /// What was told about a server, so that it is told once.
+    private var told: [String: String] = [:]
     private var opened: String?
 
     init(pause: Duration = .seconds(10), stopAsking: @escaping @Sendable () -> Void = {}, ask: @escaping Ask) {
@@ -76,12 +81,12 @@ final class ScribeJobs {
                         request["trusted_server"] = route.server
                         request["trusted_ip"] = route.ip
                     }
+                    // What is on this computer already does not wait for a server.
+                    await self.offer()
                     let reply = await self.send(request)
                     let waiting = reply?.waiting
                     for ended in reply?.ended ?? [] { self.tell(ended.message) }
-                    if let denied = reply?.denied, self.forgetTokens(of: denied) {
-                        self.tell("Scribe did not accept the token. Open Transcribe with Scribe and enter it again.")
-                    }
+                    self.refused(reply?.denied ?? [])
                     await self.offer()
                     if waiting == 0 { break }
                 }
@@ -107,19 +112,24 @@ final class ScribeJobs {
 
     /// The text goes only to its own video, once for each time it is opened.
     func offer() async {
-        guard !privateSession(), let video = video(), served != video,
-              let path = await send(["action": "of", "video": video])?.path,
+        guard !privateSession(), let video = video(),
+              let path = await send(["action": "of", "video": video])?.path, served != path,
               // The core took a moment. Meanwhile the viewer may have gone on.
-              !privateSession(), self.video() == video, served != video else { return }
-        if attach(URL(fileURLWithPath: path)) { served = video }
+              !privateSession(), self.video() == video else { return }
+        if attach(URL(fileURLWithPath: path)) { served = path }
     }
 
-    /// A token that was refused is not shown to the server again. True when there was one.
-    private func forgetTokens(of denied: [String]) -> Bool {
-        let before = tokens.count
+    /// A token that was refused is not shown to the server again. What the server said is told once,
+    /// until another token is entered.
+    private func refused(_ denied: [Reply.Denied]) {
         let slash = CharacterSet(charactersIn: "/").union(.whitespaces)
-        tokens = tokens.filter { !denied.contains($0.key.trimmingCharacters(in: slash).lowercased()) }
-        return tokens.count < before
+        for one in denied {
+            let before = tokens.count
+            tokens = tokens.filter { $0.key.trimmingCharacters(in: slash).lowercased() != one.server }
+            guard tokens.count < before || told[one.server] != one.message else { continue }
+            told[one.server] = one.message
+            tell("\(one.message) Open Transcribe with Scribe to enter it.")
+        }
     }
 
     /// Remove what is known of one video, and its text. Scribe keeps its own.

@@ -12,7 +12,7 @@ use std::{
     io::{self, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -25,6 +25,10 @@ const FOLLOWED: u64 = 7 * 24 * 60 * 60;
 /// A proxy may say that nothing is there while Scribe starts again. Only a second such answer
 /// after this many seconds ends a job.
 const GONE_AFTER: u64 = 60;
+/// A first such answer from an earlier day says nothing about today.
+const FORGOTTEN_AFTER: u64 = 24 * 60 * 60;
+/// Between two questions about a job that is in doubt.
+const SELDOM: u64 = 60 * 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,11 +85,19 @@ pub struct Job {
     /// When a server first said that there is no such job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     missing: Option<u64>,
+    /// When the server last did not find the job with a token. It may be the token of somebody
+    /// else, so this ends nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unfound: Option<u64>,
+    /// The server took it from this network without a token. Only that way in can say that the
+    /// job is gone.
+    #[serde(default)]
+    pub trusted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// The address of a server that let this network in without a token.
+    /// Where the server lets this network in without a token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<Ipv4Addr>,
 }
@@ -100,16 +112,35 @@ pub struct Upload<'a> {
     pub ip: Option<Ipv4Addr>,
 }
 
+/// When this player began to ask.
+fn started() -> u64 {
+    static STARTED: OnceLock<u64> = OnceLock::new();
+    *STARTED.get_or_init(now)
+}
+
 impl Job {
     fn is(&self, video: &str, server: &str) -> bool {
         self.video == video && self.server.eq_ignore_ascii_case(server)
     }
 
-    /// Scribe itself has said, more than a week after it got the sound, that it is not done. It is
-    /// not asked by itself any more. A player that was closed for that week has yet to ask.
+    /// Scribe itself has said, more than a week after it got the sound, that it is not done. A
+    /// player that was closed for that week has yet to ask. It goes on asking, only less often.
     #[must_use]
     pub fn is_silent(&self) -> bool {
         self.state == State::Waiting && self.unfinished.is_some()
+    }
+
+    /// The server did not find it with the token that was entered.
+    #[must_use]
+    pub fn is_unfound(&self) -> bool {
+        self.state == State::Waiting && self.unfound.is_some()
+    }
+
+    /// Whether to ask now. One in doubt is asked about at the start of the player and then seldom.
+    fn is_due(&self) -> bool {
+        self.unfinished
+            .max(self.unfound)
+            .is_none_or(|last| last < started() || now().saturating_sub(last) >= SELDOM)
     }
 
     /// The video by its title, for a message beside another one.
@@ -216,6 +247,8 @@ impl ScribeJobs {
                 sent: now(),
                 unfinished: None,
                 missing: None,
+                unfound: None,
+                trusted: upload.ip.is_some(),
                 transcript: None,
                 title: upload.title.map(str::to_owned),
                 ip: upload.ip,
@@ -227,14 +260,41 @@ impl ScribeJobs {
     /// Scribe has accepted the sound. False when the viewer has cleared the list or forgotten the
     /// video since it left: then it does not come back.
     pub fn accepted(&self, video: &str, server: &str, job: u64) -> io::Result<bool> {
-        self.change(|jobs| {
+        let _turn = turn();
+        let texts = self.change_in_turn(|jobs| {
             let own = |old: &&mut Job| old.is(video, server) && old.state == State::Sending;
-            let Some(own) = jobs.iter_mut().find(own) else {
-                return false;
-            };
+            let own = jobs.iter_mut().find(own)?;
             (own.job, own.state, own.sent) = (job, State::Waiting, now());
-            true
-        })
+            Some(
+                jobs.iter()
+                    .map(|job| self.text_path(job))
+                    .collect::<Vec<_>>(),
+            )
+        })?;
+        let Some(texts) = texts else {
+            return Ok(false);
+        };
+        // The text of the job that this one replaces goes with it.
+        for old in std::fs::read_dir(self.directory.join(TEXTS))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if !texts.contains(&old.path()) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+        Ok(true)
+    }
+
+    /// The server lets this network in at `ip`, so it can be asked without a token.
+    pub fn reachable_at(&self, job: &Job, ip: Ipv4Addr) -> io::Result<()> {
+        self.update(job, |own| own.ip = Some(ip))
+    }
+
+    /// Another token was entered: what the last one did not find may be there.
+    pub fn look_again(&self, job: &Job) -> io::Result<()> {
+        self.update(job, |own| (own.missing, own.unfound) = (None, None))
     }
 
     /// Both at once, for a job that somebody else has sent.
@@ -262,22 +322,33 @@ impl ScribeJobs {
     pub fn unfinished(&self, job: &Job) -> io::Result<()> {
         let old = job.sent < now().saturating_sub(FOLLOWED);
         // The usual answer changes nothing, and is not worth a write every few seconds.
-        if !old && job.missing.is_none() {
+        if !old && job.missing.is_none() && job.unfound.is_none() {
             return Ok(());
         }
         self.update(job, |own| {
-            own.missing = None;
+            (own.missing, own.unfound) = (None, None);
             own.unfinished = old.then(now);
         })
     }
 
-    /// A server has said that there is no such job. True when that is certain.
+    /// The server has said that there is no such job, to the same kind of access that sent it.
+    /// True when that is certain. With a token it never is: after a restart nobody knows whether
+    /// it is the token of the same account.
     pub fn missing(&self, job: &Job) -> io::Result<bool> {
-        match job.missing {
-            Some(first) => Ok(now().saturating_sub(first) >= GONE_AFTER),
-            None => self
-                .update(job, |own| own.missing = Some(now()))
-                .map(|()| false),
+        let passed = |first| now().saturating_sub(first);
+        match job.missing.map(passed) {
+            Some(passed) if passed < GONE_AFTER => Ok(false),
+            Some(passed) if passed <= FORGOTTEN_AFTER => {
+                if job.trusted {
+                    return Ok(true);
+                }
+                self.update(job, |own| own.unfound = Some(now()))?;
+                Ok(false)
+            }
+            _ => {
+                self.update(job, |own| own.missing = Some(now()))?;
+                Ok(false)
+            }
         }
     }
 
@@ -291,7 +362,9 @@ impl ScribeJobs {
     pub(crate) fn age(&self, seconds: u64) {
         self.edit(|job| {
             job.sent -= seconds;
-            job.missing = job.missing.map(|at| at - seconds);
+            for time in [&mut job.missing, &mut job.unfinished, &mut job.unfound] {
+                *time = time.map(|at| at - seconds);
+            }
         });
     }
 
@@ -333,12 +406,20 @@ impl ScribeJobs {
             .map(|at| jobs.remove(at))
     }
 
-    /// The jobs to ask Scribe about, the oldest first.
+    /// The jobs whose text may still come, the oldest first.
     #[must_use]
     pub fn waiting(&self) -> Vec<Job> {
         let _turn = turn();
         let mut jobs = self.read().unwrap_or_default();
-        jobs.retain(|job| job.state == State::Waiting && !job.is_silent());
+        jobs.retain(|job| job.state == State::Waiting);
+        jobs
+    }
+
+    /// Those to ask Scribe about now.
+    #[must_use]
+    pub fn due(&self) -> Vec<Job> {
+        let mut jobs = self.waiting();
+        jobs.retain(Job::is_due);
         jobs
     }
 
@@ -367,7 +448,13 @@ impl ScribeJobs {
     }
 
     fn text_path(&self, job: &Job) -> PathBuf {
-        let of = format!("{}\n{}", job.video, job.server.to_ascii_lowercase());
+        // With its number: the text of a new job is another one.
+        let of = format!(
+            "{}\n{}\n{}",
+            job.video,
+            job.server.to_ascii_lowercase(),
+            job.job
+        );
         let name = format!("{}.srt", sha256_hex(of.as_bytes()));
         self.directory.join(TEXTS).join(name)
     }
@@ -511,8 +598,14 @@ mod tests {
         jobs.age(FOLLOWED + 1);
         assert_eq!(jobs.waiting().len(), 1, "nobody has asked in that week");
         jobs.unfinished(&jobs.of(A).unwrap()).unwrap();
-        assert!(jobs.waiting().is_empty());
-        assert_eq!(jobs.of(A).unwrap().job, 7, "the viewer can still ask");
+        assert!(jobs.of(A).unwrap().is_silent());
+        assert_eq!((jobs.due().len(), jobs.waiting().len()), (0, 1));
+        jobs.age(SELDOM);
+        assert_eq!(
+            jobs.due().len(),
+            1,
+            "it is asked about again, only less often"
+        );
     }
 
     #[test]
@@ -530,6 +623,8 @@ mod tests {
                     sent: now(),
                     unfinished: None,
                     missing: None,
+                    unfound: None,
+                    trusted: false,
                     transcript: None,
                     title: None,
                     ip: None,
@@ -628,9 +723,17 @@ mod tests {
     fn only_a_second_answer_after_a_while_says_that_a_job_is_gone() {
         let folder = tempfile::tempdir().unwrap();
         let jobs = ScribeJobs::new(folder.path());
-        jobs.sent(A, SERVER, 7).unwrap();
+        let home = Some(Ipv4Addr::new(192, 0, 2, 8));
+        jobs.sending(Upload {
+            ip: home,
+            ..to(SERVER)
+        })
+        .unwrap();
+        jobs.accepted(A, SERVER, 7).unwrap();
         let ask = || jobs.missing(&jobs.of(A).unwrap()).unwrap();
         assert_eq!([ask(), ask()], [false, false], "the same moment");
+        jobs.age(FORGOTTEN_AFTER + 1);
+        assert!(!ask(), "the first one was on another day");
         jobs.age(GONE_AFTER);
         // It is there again: the count begins anew.
         jobs.unfinished(&jobs.of(A).unwrap()).unwrap();
@@ -650,5 +753,40 @@ mod tests {
         let jobs = ScribeJobs::new(&file);
         assert!(jobs.find(A, SERVER).is_err());
         assert!(jobs.sending(to(SERVER)).is_err());
+    }
+
+    #[test]
+    fn a_token_that_finds_no_job_ends_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        jobs.sent(A, SERVER, 7).unwrap();
+        let ask = || jobs.missing(&jobs.of(A).unwrap()).unwrap();
+        assert!(!ask());
+        jobs.age(GONE_AFTER);
+        assert!(!ask(), "it may be the token of somebody else");
+        let job = jobs.of(A).unwrap();
+        assert!(job.is_unfound() && jobs.due().is_empty());
+        jobs.look_again(&job).unwrap();
+        assert!(!jobs.of(A).unwrap().is_unfound());
+        assert_eq!(jobs.due().len(), 1);
+    }
+
+    #[test]
+    fn a_new_job_has_a_text_of_its_own_and_the_old_one_goes() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let finish = |text| {
+            jobs.finished(&jobs.of(A).unwrap(), Ok(text)).unwrap();
+            jobs.text(A).unwrap()
+        };
+        jobs.sent(A, SERVER, 7).unwrap();
+        let old = finish("old");
+        // Sent again, and not arrived: the old one still counts.
+        let before = jobs.sending(to(SERVER)).unwrap();
+        jobs.not_sent(A, SERVER, before).unwrap();
+        assert_eq!(jobs.text(A).as_ref(), Some(&old));
+        jobs.sent(A, SERVER, 8).unwrap();
+        assert!(!old.exists());
+        assert_ne!(finish("new"), old);
     }
 }

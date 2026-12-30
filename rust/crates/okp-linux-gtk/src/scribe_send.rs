@@ -87,6 +87,16 @@ impl ScribeSendRuntime {
     /// is stopped, or it would come back into the list.
     pub(crate) fn clear(&mut self) -> std::io::Result<()> {
         self.stop();
+        // The windows know nothing of their videos any more: the next press asks as the first did.
+        let dialogs = self.dialogs.clone();
+        for dialog in &dialogs {
+            dialog.begin();
+            dialog.sending.set(false);
+        }
+        if !dialogs.is_empty() {
+            // The player is borrowed here, and widgets may look at it.
+            glib::idle_add_local_once(move || dialogs.iter().for_each(|dialog| dialog.reset()));
+        }
         self.jobs.clear()
     }
 
@@ -219,6 +229,16 @@ impl ScribeSendDialog {
         self.attempt.get()
     }
 
+    /// As a window that has sent nothing yet.
+    fn reset(&self) {
+        self.begin();
+        self.watching.set(false);
+        self.canceled.set(false);
+        self.banner_title.set_text("");
+        self.banner.set_visible(false);
+        self.sync();
+    }
+
     fn busy(&self) -> bool {
         self.sending.get() || self.watching.get()
     }
@@ -226,12 +246,13 @@ impl ScribeSendDialog {
     fn sync(&self) {
         let sending = self.sending.get();
         let sent = self.link.borrow().is_some();
-        self.connection.set_visible(!self.busy() && !sent);
+        let again = self.again.get() && !self.busy();
+        self.connection
+            .set_visible(!self.busy() && (!sent || again));
         self.progress_box.set_visible(self.busy());
         self.stop.set_visible(sending);
         self.send
-            .set_visible(!self.busy() && (!sent || self.failed.get()));
-        let again = self.again.get() && !self.busy();
+            .set_visible(!self.busy() && (!sent || self.failed.get() || again));
         self.send.set_label(if again {
             "Send Again"
         } else if self.failed.get() {
@@ -755,12 +776,26 @@ fn connect(
             return;
         };
         // What was said about the other server says nothing about this one.
-        if !dialog.busy() && server_origin(&dialog.server.text()) != *dialog.origin.borrow() {
-            dialog.again.set(false);
-            dialog.failed.set(false);
+        if !dialog.busy()
+            && (dialog.again.get() || dialog.failed.get())
+            && server_origin(&dialog.server.text()) != *dialog.origin.borrow()
+        {
+            dialog.reset();
         }
         dialog.sync();
         glib::spawn_future_local(async move { dialog.check_server(&state).await });
+    });
+
+    let typing = Rc::downgrade(dialog);
+    dialog.token.connect_changed(move |_| {
+        // Another token may open what the last one did not. That is no new sending.
+        if let Some(dialog) = typing.upgrade()
+            && dialog.again.get()
+            && dialog.link.borrow().is_some()
+            && !dialog.busy()
+        {
+            dialog.reset();
+        }
     });
 
     let sender = Rc::downgrade(dialog);
@@ -950,7 +985,19 @@ async fn send(
         .await?;
     // Preparing clears the core's cancel flag, so a Cancel up to here counts only now.
     dialog.check_canceled()?;
-    if let Some(doubt) = ready["doubt"].as_str() {
+    let doubt = ready["doubt"].as_str();
+    if matches!(doubt, Some("silent" | "missing")) {
+        // The player goes on asking. The window shows the doubt until the text is here.
+        let (origin, id) = (access.server.clone(), ready["job"].as_u64().unwrap_or(0));
+        state.borrow_mut().scribe_send.jobs.follow_with(&access);
+        dialog.again.set(false);
+        dialog.sending.set(false);
+        dialog.watching.set(true);
+        dialog.link.replace(Some(format!("{origin}/#/jobs/{id}")));
+        dialog.open.set_label(&format!("Open Job #{id}"));
+        return watch(dialog, state, origin, id).await;
+    }
+    if let Some(doubt) = doubt {
         // The core has said what is known. Only a press on Send Again goes past it.
         return Err(Problem {
             title: if doubt == "failed" {
@@ -997,7 +1044,9 @@ async fn send(
     access.remember(dialog.config_dir.as_deref());
     let remembered = job["remembered"] == true;
     if remembered {
-        state.borrow_mut().scribe_send.jobs.follow_with(&access);
+        let jobs = &mut state.borrow_mut().scribe_send.jobs;
+        jobs.follow_with(&access);
+        jobs.renew();
     }
 
     // From here Scribe owns the audio: closing the player does not stop the job.
@@ -1047,18 +1096,21 @@ async fn watch(
         if dialog.shut.get() || dialog.attempt.get() != attempt {
             return Ok(());
         }
-        if jobs::take_denied(state, &origin) {
+        if let Some(reason) = jobs::denied(state, &origin) {
             dialog.link.replace(None);
+            dialog.again.set(false);
             return Err(Problem {
                 title: "Scribe denied access",
-                message: "Check the token and press Send. Scribe has this video already, so nothing is sent again."
-                    .to_owned(),
+                message: format!(
+                    "{reason} Then press Send: Scribe has this video already, so nothing is sent again."
+                ),
             });
         }
         match job["state"].as_str() {
             // A private session gets no answer. The job is looked at again when it ends.
             _ if job["error"].is_string() => (),
             Some("ready") => {
+                dialog.again.set(false);
                 let transcript = job["transcript"].as_u64();
                 if let Some(transcript) = transcript {
                     dialog
@@ -1073,13 +1125,26 @@ async fn watch(
                 return Ok(());
             }
             Some("failed") => {
+                dialog.again.set(false);
                 dialog.failed.set(true);
                 return Err(Problem {
                     title: "There is no transcript of this video",
                     message: job["message"].as_str().unwrap_or_default().to_owned(),
                 });
             }
-            Some(_) => (),
+            Some(_) if job["doubt"].is_string() => {
+                if !dialog.again.replace(true) {
+                    dialog.watching.set(false);
+                    let message = job["message"].as_str().unwrap_or_default();
+                    dialog.notice("warning", MAY_HAVE, message);
+                }
+            }
+            Some(_) => {
+                if dialog.again.replace(false) {
+                    dialog.watching.set(true);
+                    dialog.notice("accent", "Scribe is working on this video", "");
+                }
+            }
             // The history was cleared.
             None => {
                 dialog.begin();
@@ -1169,10 +1234,10 @@ async fn load_subtitles(
     if !current() {
         return Err(CHANGED.to_owned());
     }
-    if jobs::has_text(&state.borrow()) {
+    let text = dialog.text.borrow().clone();
+    if jobs::has_text(&state.borrow(), text.as_deref()) {
         return Ok(());
     }
-    let text = dialog.text.borrow().clone();
     if let Some(text) = text {
         if !jobs::add(state, text) {
             return Err("The player could not add the subtitles. Try again.".to_owned());
@@ -1697,6 +1762,50 @@ mod tests {
 
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
+    fn a_doubt_during_the_wait_is_shown_and_ends_when_the_text_comes() {
+        use okp_core::scribe_jobs::ScribeJobs;
+        const SERVER: &str = "https://scribe.invalid";
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let folder = tempfile::tempdir().unwrap();
+            let sent = ScribeJobs::new(folder.path());
+            let page = current_youtube_page(&state.borrow()).unwrap();
+            sent.sent(&page, SERVER, 5).unwrap();
+            let (dialog, fetched, _) = remembering(&parent, &state, folder.path(), SERVER);
+            dialog.send.emit_clicked();
+            run_until(|| dialog.watching.get() && dialog.link.borrow().is_some());
+
+            // Scribe has said after more than a week that it is not done.
+            let list = folder.path().join("scribe-jobs.json");
+            let mut jobs: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+            jobs[0]["unfinished"] = json!(1);
+            std::fs::write(&list, jobs.to_string()).unwrap();
+            run_until(|| dialog.again.get());
+            assert_eq!(dialog.banner_title.text(), MAY_HAVE);
+            assert_eq!(dialog.send.label().unwrap(), "Send Again");
+            assert!(dialog.send.get_visible() && !dialog.busy());
+
+            sent.finished(&sent.of(&page).unwrap(), Ok("1\n")).unwrap();
+            run_until(|| dialog.transcript.get().is_some());
+            assert!(!dialog.again.get() && !dialog.send.get_visible());
+            assert_eq!(dialog.banner_title.text(), "The transcript is ready");
+
+            // A cleared history leaves a window that has sent nothing.
+            state.borrow_mut().scribe_send.jobs = jobs::Jobs::in_folder(folder.path());
+            crate::playback::clear_history_state(&mut state.borrow_mut()).unwrap();
+            run_until(|| dialog.banner_title.text().is_empty());
+            assert_eq!(dialog.send.label().unwrap(), "Send");
+            assert!(dialog.text.borrow().is_none() && !dialog.load.get_visible());
+            assert!(!fetched.load(Ordering::Acquire));
+            dialog.window.destroy();
+            parent.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
     fn a_denied_token_can_be_corrected_and_a_new_attempt_outlives_the_old_one() {
         use okp_core::scribe_jobs::ScribeJobs;
         const SERVER: &str = "https://scribe.invalid";
@@ -1714,7 +1823,7 @@ mod tests {
             dialog.send.emit_clicked();
             run_until(watched);
             assert!(!dialog.connection.get_visible());
-            jobs::deny(&mut state.borrow_mut(), SERVER);
+            jobs::deny(&mut state.borrow_mut(), SERVER, "Check the token.");
             run_until(|| !dialog.busy());
             assert_eq!(dialog.banner_title.text(), "Scribe denied access");
             assert!(dialog.connection.get_visible() && dialog.send.get_visible());

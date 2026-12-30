@@ -43,6 +43,9 @@ const UNSURE: &str =
     "Scribe may have received this video. Check its library before you send it again.";
 const NOT_KEPT: &str = "Nothing was sent: the player could not write down what it sends. Check the free space and the permissions of its settings folder.";
 const DENIED: &str = "Scribe denied access. Check the token and transcript owner.";
+const LAN_UNREACHABLE: &str = "Could not reach Scribe on the trusted network.";
+const LAN_DENIED: &str =
+    "Scribe did not confirm trusted network access. Check your network or use a token.";
 const UNREACHABLE: &str = "Could not reach Scribe. Check the server and connection.";
 const PRIVATE_ADDRESS: &str = "Check the private network address for this Scribe server.";
 const TOO_LARGE: &str = "The subtitle file exceeds 8 MiB.";
@@ -508,14 +511,24 @@ impl SubtitleServices {
                 let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
                 self.cancel.store(false, Ordering::Release);
                 // It may be paid for already. The viewer sees it instead of a new question.
-                if let Some(job) = self.known(&client.base)?.filter(|_| !again) {
+                if let Some(mut job) = self.known(&client.base)?.filter(|_| !again) {
+                    if let Some(jobs) = &self.jobs {
+                        if let Some(ip) = trusted_ip.filter(|ip| job.ip != Some(*ip)) {
+                            jobs.reachable_at(&job, ip).map_err(|_| NOT_KEPT)?;
+                            job.ip = trusted_ip;
+                        } else if trusted_ip.is_none() && job.is_unfound() {
+                            // With this token it may be found.
+                            jobs.look_again(&job).map_err(|_| NOT_KEPT)?;
+                            job = self.known(&client.base)?.ok_or(NOT_KEPT)?;
+                        }
+                    }
                     if let Some(doubt) = doubt(&job) {
                         return Ok(doubt);
                     }
                     return Ok(json!({
                         "known":job.job,
                         "ready":job.state == State::Ready,
-                        "lasting":trusted_ip.is_some(),
+                        "lasting":job.ip.is_some(),
                     }));
                 }
                 if youtube {
@@ -685,6 +698,13 @@ fn doubt(job: &Job) -> Option<Value> {
                 job.job
             ),
         ),
+        (State::Waiting, _) if job.is_unfound() => (
+            "missing",
+            format!(
+                "Scribe does not find job {} with this token. Enter the token that the video was sent with, or check its queue.",
+                job.job
+            ),
+        ),
         (State::Failed, reason) => {
             ("failed", reason.unwrap_or(Reason::Failed).message("this video"))
         }
@@ -736,8 +756,12 @@ pub fn follow(
             }
         }
     };
-    if text == Err(Reason::Gone) && !jobs.missing(&job).map_err(|_| SAVE)? {
-        return Ok(State::Waiting);
+    if text == Err(Reason::Gone) {
+        // Another account does not see the job either. Only the way it was sent can tell.
+        let same_way = job.trusted == trusted_ip.is_some();
+        if !same_way || !jobs.missing(&job).map_err(|_| SAVE)? {
+            return Ok(State::Waiting);
+        }
     }
     let text = text.as_deref().map_err(|reason| *reason);
     jobs.finished(&job, text).map_err(|_| SAVE)?;
@@ -806,6 +830,10 @@ pub fn jobs_request(directory: &Path, request: &[u8], stop: &AtomicBool) -> Valu
             });
             if let Some(reason) = job.reason {
                 reply["message"] = reason.message("this video").into();
+            } else if let Some(doubt) = doubt(&job).filter(|_| job.state == State::Waiting) {
+                // The player goes on asking. The viewer need not wait for it.
+                reply["doubt"] = doubt["doubt"].clone();
+                reply["message"] = doubt["message"].clone();
             }
             reply
         }
@@ -823,33 +851,61 @@ pub fn jobs_request(directory: &Path, request: &[u8], stop: &AtomicBool) -> Valu
                 .map(|(server, token)| (name(server), token.as_str()))
                 .collect();
             let trusted = trusted_server.as_deref().map(name);
-            let (mut ended, mut denied) = (Vec::new(), Vec::new());
-            for job in jobs.waiting() {
-                if stop.load(Ordering::Acquire) {
-                    return json!({"error":PROTECTED});
-                }
+            let mut ended = Vec::new();
+            // What did not work with a server in this round, by the way in: with a token or not.
+            let mut failed = std::collections::HashMap::<(String, bool), &'static str>::new();
+            let mut denied = std::collections::BTreeMap::<String, &'static str>::new();
+            for job in jobs.due() {
                 let server = name(&job.server);
-                let (token, ip) = match tokens.get(&server) {
-                    Some(token) => (*token, None),
-                    None if trusted.as_ref() == Some(&server) && trusted_ip.is_some() => {
-                        ("", trusted_ip)
-                    }
-                    // It let this network in when it took the video. It is checked each time.
-                    None if job.ip.is_some() => ("", job.ip),
-                    // Nobody can ask that server now. The job stays.
-                    None => continue,
+                let token = tokens.get(&server).map(|token| (*token, None));
+                let here = trusted_ip.filter(|_| trusted.as_ref() == Some(&server));
+                let network = here.or(job.ip).map(|ip| ("", Some(ip)));
+                // The way it was sent comes first. Without any the job stays as it is.
+                let ways = if job.trusted {
+                    [network, token]
+                } else {
+                    [token, network]
                 };
-                if denied.contains(&server) {
-                    continue;
-                }
-                match follow(&jobs, &job, token, ip, stop) {
-                    Ok(State::Failed) => {
-                        let reason = jobs.at(&job.video, &job.server).and_then(|job| job.reason);
-                        let message = reason.unwrap_or(Reason::Failed).message(&job.name());
-                        ended.push(json!({"video":job.video,"job":job.job,"message":message}));
+                let mut refused = None;
+                for (token, ip) in ways.into_iter().flatten() {
+                    if stop.load(Ordering::Acquire) {
+                        return json!({"error":PROTECTED});
                     }
-                    Err(DENIED) => denied.push(server),
-                    _ => (),
+                    let way = (server.clone(), ip.is_none());
+                    let answer = match failed.get(&way) {
+                        Some(reason) => Err(*reason),
+                        None => follow(&jobs, &job, token, ip, stop),
+                    };
+                    match answer {
+                        Err(PROTECTED) => return json!({"error":PROTECTED}),
+                        Err(reason) => {
+                            if matches!(reason, DENIED | LAN_DENIED) {
+                                refused = Some(reason);
+                            }
+                            // The others at this server need not wait for the same answer.
+                            if matches!(reason, DENIED | LAN_DENIED | UNREACHABLE | LAN_UNREACHABLE)
+                            {
+                                failed.insert(way, reason);
+                            }
+                        }
+                        Ok(state) => {
+                            refused = None;
+                            if state == State::Failed {
+                                let now = jobs.at(&job.video, &job.server);
+                                let reason = now.and_then(|job| job.reason);
+                                let reason = reason.unwrap_or(Reason::Failed);
+                                ended.push(json!({
+                                    "video":job.video,
+                                    "job":job.job,
+                                    "message":reason.message(&job.name()),
+                                }));
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some(reason) = refused {
+                    denied.insert(server, reason);
                 }
             }
             let mut reply = json!({"waiting":jobs.waiting().len()});
@@ -857,9 +913,11 @@ pub fn jobs_request(directory: &Path, request: &[u8], stop: &AtomicBool) -> Valu
                 reply["ended"] = ended.into();
             }
             if !denied.is_empty() {
-                // The token is wrong or has run out. Asking with it again does not help.
-                reply["denied"] = denied.into();
-                reply["message"] = DENIED.into();
+                // The viewer has to do something: another token, or another network.
+                reply["denied"] = denied
+                    .into_iter()
+                    .map(|(server, message)| json!({"server":server,"message":message}))
+                    .collect();
             }
             reply
         }
@@ -1301,7 +1359,7 @@ impl Scribe {
             .timeout_global(Some(Duration::from_secs(8)))
             .build()
             .call()
-            .map_err(|_| "Could not reach Scribe on the trusted network.")?;
+            .map_err(|_| LAN_UNREACHABLE)?;
         verify_lan_identity(response)?;
         Ok(agent)
     }
@@ -1418,8 +1476,7 @@ fn verify_lan_identity(response: ureq::http::Response<ureq::Body>) -> Result<()>
         authenticated: bool,
         kind: String,
     }
-    const DENIED: &str =
-        "Scribe did not confirm trusted network access. Check your network or use a token.";
+    const DENIED: &str = LAN_DENIED;
     if response.status() != 200 {
         return Err(DENIED);
     }
@@ -2717,7 +2774,6 @@ mod youtube_transcription_tests {
         };
         let backwards = r#"{"start":5.0,"end":6.0,"text":"b"},{"start":1.0,"end":2.0,"text":"a"}"#;
         for (status, reply, reason) in [
-            ("404 Not Found", "{}".to_owned(), Some(Reason::Gone)),
             ("200 OK", done(""), Some(Reason::Silent)),
             ("200 OK", done(backwards), Some(Reason::Timing)),
             (
@@ -2734,16 +2790,6 @@ mod youtube_transcription_tests {
             jobs.sent(VIDEO, &scribe.origin, 5).unwrap();
             let ask = json!({"action":"follow","private":false,"tokens":{&scribe.origin:"t"}});
             PLAIN_HTTP.with(|allowed| allowed.set(true));
-            if reason == Some(Reason::Gone) {
-                // The first time it may be a proxy.
-                let first = jobs_request(
-                    folder.path(),
-                    ask.to_string().as_bytes(),
-                    &AtomicBool::new(false),
-                );
-                assert_eq!(first, json!({"waiting":1}));
-                jobs.age(60);
-            }
             let told = jobs_request(
                 folder.path(),
                 ask.to_string().as_bytes(),
@@ -2755,7 +2801,11 @@ mod youtube_transcription_tests {
             let Some(reason) = reason else {
                 assert_eq!((job.state, &told["waiting"]), (State::Waiting, &json!(1)));
                 let denied = status.starts_with("401");
-                assert_eq!(told["denied"][0] == scribe.origin, denied, "{told}");
+                assert_eq!(
+                    told["denied"][0]["server"] == scribe.origin,
+                    denied,
+                    "{told}"
+                );
                 continue;
             };
             assert_eq!(job.state, State::Failed);
@@ -2843,10 +2893,82 @@ mod youtube_transcription_tests {
         jobs.forget(VIDEO).unwrap();
         jobs.sent(VIDEO, &slow.origin, 5).unwrap();
         jobs.age(WEEK);
-        assert_eq!(ask(&slow.origin), json!({"waiting":0}));
+        assert_eq!(ask(&slow.origin), json!({"waiting":1}));
         let told = check(&slow.origin);
         assert_eq!(told["doubt"], "silent");
         assert!(told["message"].as_str().unwrap().contains("job 5"));
+        // The doubt ends nothing: Scribe is asked again after an hour, and the text comes.
+        ask(&slow.origin);
+        assert_eq!(slow.requests(), 1, "not every few seconds");
+        jobs.age(60 * 60);
+        ask(&slow.origin);
+        assert_eq!(slow.requests(), 2);
+        jobs.age(60 * 60);
+        jobs.edit(|job| job.server.clone_from(&done.origin));
+        assert_eq!(ask(&done.origin), json!({"waiting":0}));
+        assert_eq!(check(&done.origin)["ready"], true);
+    }
+
+    #[test]
+    fn a_token_of_another_account_does_not_end_a_job() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let scribe = FakeScribe::answering("404 Not Found", "{}", || {});
+        let ask = || {
+            let ask = json!({"action":"follow","private":false,"tokens":{&scribe.origin:"t"}});
+            PLAIN_HTTP.with(|allowed| allowed.set(true));
+            let bytes = ask.to_string();
+            let reply = jobs_request(folder.path(), bytes.as_bytes(), &AtomicBool::new(false));
+            PLAIN_HTTP.with(|allowed| allowed.set(false));
+            assert_eq!(reply, json!({"waiting":1}));
+        };
+        let of = json!({"action":"of","private":false,"video":VIDEO}).to_string();
+        let look = || jobs_request(folder.path(), of.as_bytes(), &AtomicBool::new(false));
+
+        // Taken from the trusted network, and asked about with a token from elsewhere.
+        jobs.sent(VIDEO, &scribe.origin, 5).unwrap();
+        jobs.edit(|job| job.trusted = true);
+        for _ in 0..3 {
+            ask();
+            jobs.age(120);
+        }
+        assert_eq!(
+            (&look()["state"], &look()["doubt"]),
+            (&json!("waiting"), &Value::Null)
+        );
+
+        // Sent with a token. Nobody knows whether it is the same one now: a question, no end.
+        jobs.edit(|job| job.trusted = false);
+        ask();
+        jobs.age(120);
+        ask();
+        assert_eq!(
+            (&look()["state"], &look()["doubt"]),
+            (&json!("waiting"), &json!("missing"))
+        );
+        // Another token is tried without paying again.
+        let mut client = window(&Arc::default(), &Arc::default());
+        client.remember_in(folder.path());
+        assert_eq!(send(&mut client, prepare(&scribe.origin))["known"], 5);
+        assert_eq!(jobs.due().len(), 1);
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_is_asked_once_in_a_round() {
+        const OTHER: &str = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let scribe = FakeScribe::answering("401 Unauthorized", "{}", || {});
+        jobs.sent(VIDEO, &scribe.origin, 5).unwrap();
+        jobs.sent(OTHER, &scribe.origin, 6).unwrap();
+        let ask = json!({"action":"follow","private":false,"tokens":{&scribe.origin:"t"}});
+        PLAIN_HTTP.with(|allowed| allowed.set(true));
+        let bytes = ask.to_string();
+        let reply = jobs_request(folder.path(), bytes.as_bytes(), &AtomicBool::new(false));
+        PLAIN_HTTP.with(|allowed| allowed.set(false));
+        assert_eq!(scribe.requests(), 1);
+        assert_eq!(reply["denied"].as_array().unwrap().len(), 1, "{reply}");
+        assert_eq!(reply["denied"][0]["message"], DENIED);
     }
 
     #[test]

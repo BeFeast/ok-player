@@ -55,6 +55,12 @@ final class ScribeJobsTests: XCTestCase {
         jobs.playbackChanged()
         await jobs.offer()
         XCTAssertEqual(attached.count, 1, "once for each time it is opened")
+        // Forgotten and sent again in the same playback: another job, another text.
+        await core.finish(video, "/texts/b.srt")
+        await jobs.offer()
+        XCTAssertEqual(attached.last, "/texts/b.srt")
+        attached.removeLast()
+        await core.finish(video, "/texts/a.srt")
         open = nil
         jobs.playbackChanged()
         open = video
@@ -129,7 +135,7 @@ final class ScribeJobsTests: XCTestCase {
             let ask = (try? JSONSerialization.jsonObject(with: request)) as? [String: Any]
             guard ask?["action"] as? String == "follow" else { return .init() }
             let tokens = ask?["tokens"] as? [String: String] ?? [:]
-            return tokens.count == 2 ? .init(waiting: 1, denied: ["https://scribe.example.test"]) : .init(waiting: 0)
+            return tokens.count == 2 ? .init(waiting: 1, denied: [.init(server: "https://scribe.example.test", message: "Check the token.")]) : .init(waiting: 0)
         }
         var told = 0
         jobs.privateSession = { false }
