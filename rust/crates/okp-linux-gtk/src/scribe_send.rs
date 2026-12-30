@@ -1334,7 +1334,7 @@ mod tests {
 
             // A cancel that arrives while the core prepares, just before it clears its flag.
             dialog.canceled.set(false);
-            let mut sending = Box::pin(send(&dialog, &state));
+            let mut sending = Box::pin(send(&dialog, &state, false));
             let held = dialog.services.lock().unwrap();
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(sending.as_mut().poll(&mut context).is_pending());
@@ -1415,6 +1415,61 @@ mod tests {
             dialog.server.set_text("typed.example.org");
             dialog.offer_server(found, Ok(ServerAnswer::Trusted));
             assert_eq!(dialog.server.text(), "typed.example.org");
+            dialog.window.destroy();
+            parent.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_lost_answer_is_told_and_only_send_again_or_forget_gets_past_it() {
+        const SERVER: &str = "https://scribe.invalid";
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let page = current_youtube_page(&state.borrow()).unwrap();
+            let folder = tempfile::tempdir().unwrap();
+            let sent = okp_core::scribe_jobs::ScribeJobs::new(folder.path());
+            // An earlier run began to send this video and never learned what became of it.
+            sent.sending(&page, SERVER).unwrap();
+            let fetched = Arc::new(AtomicBool::new(false));
+            let fetch = Arc::clone(&fetched);
+            let audio = Box::new(move |_: &str, _: &Path, _: &AtomicBool| {
+                fetch.store(true, Ordering::Release);
+                Err("no sound in this test")
+            });
+            let mut services = SubtitleServices::for_youtube(&page, "A talk", audio).unwrap();
+            services.remember_in(folder.path());
+            let directory = Some(folder.path().to_owned());
+            let dialog = build(&parent, page.clone(), "A talk", 19.0, services, directory);
+            show(&dialog, &state, &Rc::new(StatusToast::new()), true);
+            dialog.server.set_text(SERVER);
+            dialog.token.set_text("fixture");
+
+            dialog.send.emit_clicked();
+            run_until(|| dialog.again.get() && !dialog.busy());
+            assert!(
+                !fetched.load(Ordering::Acquire),
+                "nothing is fetched or sent"
+            );
+            assert_eq!(dialog.send.label().unwrap(), "Send Again");
+            assert!(dialog.forget.get_visible() && dialog.queue.get_visible());
+
+            dialog.send.emit_clicked();
+            run_until(|| fetched.load(Ordering::Acquire) && !dialog.busy());
+            assert!(
+                sent.at(&page, SERVER).is_some(),
+                "nothing was sent: the doubt stays"
+            );
+
+            dialog.send.emit_clicked();
+            run_until(|| dialog.again.get() && !dialog.busy());
+            dialog.forget.emit_clicked();
+            run_until(|| !dialog.again.get());
+            assert_eq!(sent.of(&page), None);
+            assert_eq!(dialog.send.label().unwrap(), "Send");
+            assert!(!dialog.forget.get_visible());
             dialog.window.destroy();
             parent.close();
         });
