@@ -13,7 +13,7 @@ enum LocalEditionText {
     }
 
     static func serverCaption(_ title: JellyfinTitle) -> String {
-        guard title.multiple != true else { return "Jellyfin · Choose a version" }
+        guard !title.asksForVersion else { return "Jellyfin · Choose a version" }
         let state = title.played == true ? "✓ Finished" : clock(title.position).map { "Resume at " + $0 }
         return ["Jellyfin", clock(title.duration), state].compactMap { $0 }.joined(separator: " · ")
     }
