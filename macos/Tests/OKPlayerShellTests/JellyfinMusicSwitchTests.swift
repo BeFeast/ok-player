@@ -299,6 +299,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         try decoder.answer(index: 2, time: 1.25, paused: true, order: [0, 2, 1])
         XCTAssertEqual(handoffs, ["movie"])
         XCTAssertNil(library.musicTrack)
+        XCTAssertTrue(library.musicIsOpen, "the album stands paused beside the film")
         XCTAssertTrue(library.musicQueue.isEmpty)
         XCTAssertTrue(library.parkedMusicTrack === song)
         XCTAssertEqual(library.parkedMusicAlbum?.id, "record")

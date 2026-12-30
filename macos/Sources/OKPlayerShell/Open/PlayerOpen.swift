@@ -188,7 +188,10 @@ extension PlayerApp {
             }
         } else if normalProfile {
             _ = lifecycle.dispatch(.restoreQueue)
-            if musicWasOpen { statusLayer.show(toast: MusicAtQuit.text, dwell: Toast.sentenceDwell) }
+            // A failed update or damaged settings, said just now, are more important.
+            if musicWasOpen, statusLayer.toast.text == nil {
+                statusLayer.show(toast: MusicAtQuit.text, dwell: Toast.sentenceDwell)
+            }
         }
     }
 

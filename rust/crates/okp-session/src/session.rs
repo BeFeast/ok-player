@@ -3829,6 +3829,7 @@ impl State {
                     .url_posters
                     .source_removed(&source.to_item(), self.history.store()),
                 HistoryAction::Clear {} => self.url_posters.history_cleared(),
+                HistoryAction::RemoveMissing { sources } => self.missing_removed(sources),
                 _ => {}
             }
         }

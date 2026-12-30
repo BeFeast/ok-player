@@ -99,7 +99,7 @@ pub(super) struct Relaunch {
     public_queue: Option<KeptQueue>,
     // The film that came back and the place it was loaded at, until the engine says where it is.
     // Its document is gone already, so a quit meanwhile writes the queue from here.
-    restoring: Option<(PlaylistItem, f64)>,
+    pub(super) restoring: Option<(PlaylistItem, f64)>,
     // The last change of the library that Up Next went through.
     library: u64,
     // There was one since the rows were asked for the last time.
@@ -302,6 +302,7 @@ impl Relaunch {
 
     pub(super) fn discard(&mut self) {
         self.cancel();
+        self.restoring = None;
         self.unshown = None;
         self.waited = None;
         self.clear(&SLOTS);
@@ -401,7 +402,10 @@ impl State {
                     None => open,
                 };
                 if self.relaunch.page.is_none() {
+                    // The place of another film is no business of this entry.
+                    let restoring = self.relaunch.restoring.take();
                     self.relaunch.discard();
+                    self.relaunch.restoring = restoring.filter(|(row, _)| !same_source(row, &item));
                 } else if around_page {
                     // It still opens in this run, the removed video itself from its start.
                     let page = self.relaunch.page.take();
@@ -1350,8 +1354,11 @@ impl State {
         };
         let page =
             matches!(&row, PlaylistItem::Url(url) if okp_core::youtube_open::is_youtube_url(url));
+        // It waited for Play and did not come to play: it goes on waiting, and opens nothing by itself.
+        let waits = matches!(&self.relaunch.page, Some((waiting, _)) if *waiting == row);
         if !self.end_failed
             || page
+            || waits
             || self.history.is_private()
             || self.playlist.is_guest()
             || self.machine.machine().snapshot().source.as_ref() != Some(&row)
@@ -1365,6 +1372,16 @@ impl State {
             .filter(|place| place.is_finite() && *place > 0.0)
             .or_else(|| self.history.saved_position(&row));
         self.relaunch.restoring = Some((row, place.unwrap_or(0.0)));
+    }
+
+    /// The entries of these files are gone from History, and the place of the one that failed with
+    /// them. One on a drive that is away keeps its entry.
+    pub(super) fn missing_removed(&mut self, sources: &[MediaSource]) {
+        if let Some((row, place)) = &mut self.relaunch.restoring
+            && sources.iter().any(|it| same_source(row, &it.to_item()))
+        {
+            *place = self.history.saved_position(row).unwrap_or(0.0);
+        }
     }
 
     /// The queue whose film has not loaded yet, could not be opened or broke off.

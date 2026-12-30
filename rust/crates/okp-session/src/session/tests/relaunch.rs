@@ -889,7 +889,7 @@ fn a_quit_beside_the_card_of_a_film_that_broke_off_keeps_the_queue_and_its_place
 
 /// The place where it broke off holds only until the film plays again.
 #[test]
-fn a_film_that_plays_again_after_its_failure_is_kept_where_it_is_then() {
+fn a_film_that_breaks_off_twice_is_kept_where_it_broke_off_last() {
     let dir = tempfile::tempdir().unwrap();
     let mut queue = fixture(dir.path());
     queue.index = 5;
@@ -902,6 +902,7 @@ fn a_film_that_plays_again_after_its_failure_is_kept_where_it_is_then() {
     report_loaded(&session, &engine);
     engine.publish(|state| state.playback.time_pos = Some(120.0), vec![]);
     assert!(wait_for(|| session.snapshot().time_pos == Some(120.0)));
+    fail(&session, &engine);
     session.dispatch(&Command::CloseForQuit {
         queue_incomplete: false,
     });
@@ -911,6 +912,95 @@ fn a_film_that_plays_again_after_its_failure_is_kept_where_it_is_then() {
         place(queue_resume::take(dir.path()).unwrap()),
         place(Some(queue))
     );
+}
+
+/// It never loaded. The queue stays at it, from its beginning.
+#[test]
+fn a_quit_beside_the_card_of_a_film_that_never_opened_keeps_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    queue.index = 4;
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Jump { index: 5 },
+    });
+    fail(&session, &engine);
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    drop(session);
+    (queue.index, queue.position) = (5, 0.0);
+    assert_eq!(
+        place(queue_resume::take(dir.path()).unwrap()),
+        place(Some(queue))
+    );
+}
+
+/// The viewer takes the film out of History beside its card, and presses Retry. The place where it
+/// broke off is gone with the entry.
+#[test]
+fn a_place_that_was_forgotten_beside_the_card_does_not_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    let film = MediaSource::local(queue.entries[0].local_path().unwrap());
+    let other = MediaSource::local(&dir.path().join("elsewhere").join("other.wav"));
+    leave_only(&queue, 0);
+    queue.entries.truncate(1);
+    queue.index = 0;
+    let remove = |source: &MediaSource| HistoryAction::Remove {
+        source: source.clone(),
+    };
+    // What is forgotten, whether Retry fails as well, and the place that is kept.
+    for (forgets, fails, kept) in [
+        (HistoryAction::Clear {}, false, None),
+        (HistoryAction::Clear {}, true, Some(0.0)),
+        (remove(&film), false, None),
+        (remove(&film), true, Some(0.0)),
+        (remove(&other), false, Some(77.0)),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (session, engine) = session_at(root.path());
+        open_queue(&session, &engine, &queue);
+        fail(&session, &engine);
+        let said = format!("{forgets:?}, fails: {fails}");
+        session.dispatch(&Command::History { action: forgets });
+        let retry = session.dispatch(&open_one(&film));
+        assert!(matches!(retry, DispatchResult::Accepted { .. }), "{said}");
+        if fails {
+            fail(&session, &engine);
+        }
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        let saved = queue_resume::take(root.path()).unwrap();
+        assert_eq!(saved.map(|queue| queue.position), kept, "{said}");
+    }
+}
+
+/// The file is gone, and the viewer confirms that its entry goes too.
+#[test]
+fn the_place_of_a_missing_file_goes_with_its_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    queue.index = 5;
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    fail(&session, &engine);
+    let kept = || {
+        let state = lock(&session.shared.state);
+        state.relaunch.restoring.as_ref().map(|(_, place)| *place)
+    };
+    assert_eq!(kept(), Some(77.0));
+    let film = queue.current_path().unwrap().to_owned();
+    fs::remove_file(&film).unwrap();
+    session.dispatch(&Command::History {
+        action: HistoryAction::RemoveMissing {
+            sources: vec![MediaSource::local(&film)],
+        },
+    });
+    assert_eq!(kept(), Some(0.0));
 }
 
 /// Retry on the failure card. An open of the same file replaces all of Up Next, so a shell jumps.

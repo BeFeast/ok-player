@@ -75,6 +75,29 @@ fn a_film_that_did_not_come_to_play_goes_on_waiting() {
     assert!(waits(&session));
 }
 
+/// Play was pressed, and the stream broke before its first picture. A quit beside the card keeps the
+/// films, and the next launch opens nothing by itself.
+#[test]
+fn a_film_that_fails_before_it_plays_goes_on_waiting_after_a_quit() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.adds(&session, SECOND);
+    player.adds(&session, FILM);
+    let result = session.dispatch(&Command::TogglePause {});
+    assert!(
+        matches!(result, DispatchResult::Accepted { .. }),
+        "{result:?}"
+    );
+    fail(&session, &engine);
+    quits(session);
+    let root = player.root.path();
+    assert!(video_document(root).exists() && !shared(root).exists());
+
+    let (session, engine) = player.starts(true);
+    assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+    assert!(waits(&session) && !opened(&engine));
+}
+
 /// The rows have other addresses after a private session. Play works, and a quit keeps them.
 #[test]
 fn films_that_wait_go_through_a_private_session() {
