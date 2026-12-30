@@ -3122,6 +3122,114 @@ fn the_waiting_video_that_a_session_tried_under_a_song_comes_back_with_its_publi
 }
 
 #[test]
+fn a_restored_youtube_queue_uses_the_shared_place_and_keeps_its_rows_on_fallback() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let service = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", service.local_addr().unwrap());
+    service.set_nonblocking(true).unwrap();
+    let closed = Arc::new(AtomicBool::new(false));
+    let server_closed = closed.clone();
+    let worker = thread::spawn(move || {
+        while !server_closed.load(Ordering::Acquire) {
+            let Ok((mut socket, _)) = service.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut first = String::new();
+            if BufReader::new(&mut socket).read_line(&mut first).is_err() {
+                continue;
+            }
+            if first.starts_with("GET /v1/videos ") {
+                let reply = r#"{"videos":[{"id":"SameVideo01","state":"ready","position_ms":80000,"progress_revision":7,"file_url":"/v1/videos/SameVideo01/file"}]}"#;
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            } else {
+                let _ = socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+    });
+    struct CloseService(Arc<AtomicBool>);
+    impl Drop for CloseService {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let close = CloseService(closed);
+
+    let folder = Folder::new();
+    folder.closed_in_a_video(31.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    run.answer_with(&folder, NEVER);
+    {
+        let mut state = run.state.borrow_mut();
+        state.settings.set_replay_cache_enabled(true);
+        state
+            .replay_cache
+            .session_cache()
+            .replay_library
+            .configure_loopback_fixture(endpoint, "synthetic-token".to_owned())
+            .unwrap();
+    }
+    run.until("the replay collection loads", |run| {
+        let mut state = run.state.borrow_mut();
+        let library = &mut state.replay_cache.session_cache().replay_library;
+        library.poll(
+            okp_session::replay_library::Sample {
+                generation: 0,
+                url: None,
+                position: None,
+                duration: None,
+                playing: false,
+                excluded: false,
+            },
+            None,
+        );
+        library.video(PAGE).is_some()
+    });
+
+    let rows = run.items();
+    let index = run.index();
+    toggle_play_pause(&run.state);
+    let stream = {
+        let mut state = run.state.borrow_mut();
+        let library = &mut state.replay_cache.session_cache().replay_library;
+        assert_eq!(library.last_position(PAGE), Some(80.0));
+        state
+            .replay_library_stream
+            .as_ref()
+            .unwrap()
+            .url()
+            .to_owned()
+    };
+    assert!(crate::playlist_ops::fallback_library_copy_to_url(
+        &run.state,
+        Some(&stream),
+        true,
+        None
+    ));
+    let state = run.state.borrow();
+    assert!(
+        state.replay_library_stream.is_none(),
+        "the failed copy was reopened"
+    );
+    assert_eq!(state.current_url.as_deref(), Some(PAGE));
+    assert_eq!(state.playlist.list().items(), rows.as_slice());
+    assert_eq!(state.playlist.list().current_index(), index);
+    drop(state);
+    drop(close);
+    worker.join().unwrap();
+}
+
+#[test]
 fn switching_to_private_reopens_the_shared_video_in_the_same_queue_row() {
     use okp_core::replay_library::{Client, Metadata, PlaybackStream, State, Video, VideoId};
     use std::sync::{Arc, atomic::AtomicBool};

@@ -314,6 +314,17 @@ impl ReplayLibrary {
         )
     }
 
+    #[cfg(feature = "loopback-fixtures")]
+    pub fn configure_loopback_fixture(
+        &mut self,
+        address: String,
+        token: String,
+    ) -> Result<(), Error> {
+        self.configure(address.clone(), token.clone());
+        self.client = Some(Client::for_loopback_fixture(&address, &token)?);
+        Ok(())
+    }
+
     fn reconnect(&mut self) {
         self.cancelled = Arc::new(AtomicBool::new(self.private));
         self.client = self

@@ -454,6 +454,85 @@ fn play_the_row_and_its_card_start_the_waiting_video_at_its_place_with_its_queue
 }
 
 #[test]
+fn a_restored_youtube_queue_uses_the_shared_place_unless_the_open_names_a_start() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    for (named, expected) in [(false, 80.0), (true, 30.0)] {
+        let service = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", service.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = service.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = String::new();
+            BufReader::new(&mut socket).read_line(&mut request).unwrap();
+            assert!(request.starts_with("GET /v1/videos "));
+            let body = r#"{"videos":[{"id":"SameVideo01","state":"ready","position_ms":80000,"progress_revision":7,"file_url":"/v1/videos/SameVideo01/file"}]}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+
+        let dir = closed_in_a_video();
+        let (session, engine) = with_the_video(dir.path());
+        {
+            let mut state = lock(&session.shared.state);
+            state.replay_cache.set_enabled(true);
+            state
+                .replay_cache
+                .replay_library
+                .configure_loopback_fixture(address, "synthetic-token".to_owned())
+                .unwrap();
+        }
+        assert!(wait_for(|| {
+            let mut state = lock(&session.shared.state);
+            let library = &mut state.replay_cache.replay_library;
+            library.poll(
+                crate::replay_library::Sample {
+                    generation: 0,
+                    url: None,
+                    position: None,
+                    duration: None,
+                    playing: false,
+                    excluded: false,
+                },
+                None,
+            );
+            library.video(PAGE).is_some()
+        }));
+        let entries = playlist(&session).items;
+        let open = if named {
+            Command::Open {
+                source: video("https://youtu.be/SameVideo01?t=30"),
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            }
+        } else {
+            Command::History {
+                action: HistoryAction::Open {
+                    source: video(PAGE),
+                    resume_from: None,
+                },
+            }
+        };
+        assert!(matches!(
+            session.dispatch(&open),
+            DispatchResult::Accepted { .. }
+        ));
+        assert_eq!(playlist(&session).items, entries);
+        assert_eq!(playlist(&session).current_index, Some(1));
+        assert!(engine.forwarded().into_iter().any(|command| matches!(
+            command,
+            Command::Open { source, resume_from: Some(position), .. }
+                if source.location.starts_with("http://127.0.0.1:") && position == expected
+        )));
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn a_cleared_history_leaves_the_waiting_video_for_this_run_from_its_start() {
     let dir = closed_in_a_video();
     let (session, _) = with_the_video(dir.path());
