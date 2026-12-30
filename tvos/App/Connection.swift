@@ -6,6 +6,14 @@ import Security
 final class TVConnection: @unchecked Sendable {
     private let worker = DispatchQueue(label: "OKPlayer.TV.Jellyfin", qos: .userInitiated)
     private let handle = okp_jellyfin_new()
+    /// On a device that keeps places. The core writes one here, while the worker may still wait for
+    /// a server. Every request passes here first then, which keeps their order.
+    private let places: DispatchQueue?
+    private let lists = DispatchQueue(label: "OKPlayer.Library", qos: .userInitiated, attributes: .concurrent)
+
+    init(keepsPlaces: Bool = false) {
+        places = keepsPlaces ? DispatchQueue(label: "OKPlayer.Places", qos: .userInitiated) : nil
+    }
 
     deinit { if let handle { okp_jellyfin_free(handle) } }
 
@@ -18,29 +26,62 @@ final class TVConnection: @unchecked Sendable {
         let failure = TVReply(error: "Could not read the server response.")
         guard let bytes = try? JSONSerialization.data(withJSONObject: request) else { return failure }
         return await withCheckedContinuation { continuation in
-            worker.async { [self] in
-                guard let handle, let raw = String(decoding: bytes, as: UTF8.self).withCString({
-                    okp_jellyfin_request(handle, $0)
-                }) else {
-                    continuation.resume(returning: failure)
-                    return
+            let answer = { (data: Data?) in
+                let reply = data.flatMap { try? JSONDecoder().decode(TVReply.self, from: $0) }
+                continuation.resume(returning: reply ?? failure)
+            }
+            guard let places else {
+                worker.async { [self] in answer(call(bytes) { okp_jellyfin_request(handle, $0) }) }
+                return
+            }
+            places.async { [self] in
+                var bytes = bytes
+                if let ahead = call(bytes, { okp_jellyfin_ahead(handle, $0) }) {
+                    guard let number = (try? JSONSerialization.jsonObject(with: ahead) as? [String: Any])?["ask"] else {
+                        answer(ahead)
+                        return
+                    }
+                    var asked = request
+                    asked["ask"] = number
+                    bytes = (try? JSONSerialization.data(withJSONObject: asked)) ?? bytes
                 }
-                defer { okp_string_free(raw) }
-                let data = Data(String(cString: raw).utf8)
-                continuation.resume(returning: (try? JSONDecoder().decode(TVReply.self, from: data)) ?? failure)
+                worker.async { [self] in answer(call(bytes) { okp_jellyfin_request(handle, $0) }) }
             }
         }
+    }
+
+    /// The library as a phone sees it, answered inside this app.
+    func ask(library question: [String: Any]) async -> Data? {
+        guard let bytes = try? JSONSerialization.data(withJSONObject: question) else { return nil }
+        return await withCheckedContinuation { continuation in
+            lists.async { [self] in continuation.resume(returning: call(bytes) { okp_jellyfin_library(handle, $0) }) }
+        }
+    }
+
+    private func call(_ request: Data, _ work: (UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?) -> Data? {
+        guard handle != nil, let raw = String(decoding: request, as: UTF8.self).withCString(work) else { return nil }
+        defer { okp_string_free(raw) }
+        return Data(String(cString: raw).utf8)
     }
 }
 
 final class TVKeychain: TVStore {
     private var importedLaunchGrant = false
+    private let service: String
+    /// An operator can hand a grant over at launch.
+    private let enrolls: Bool
+
+    init(service: String = "com.befeast.okplayer.tv.jellyfin", enrolls: Bool = true) {
+        self.service = service
+        self.enrolls = enrolls
+    }
+
     private(set) var source = TVGrantSource.none
 
     private var query: [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.befeast.okplayer.tv.jellyfin",
+            kSecAttrService as String: service,
             kSecAttrAccount as String: "current",
             kSecAttrSynchronizable as String: false,
         ]
@@ -49,7 +90,7 @@ final class TVKeychain: TVStore {
     func load() throws -> TVGrant? {
         let env = ProcessInfo.processInfo.environment
         source = .none
-        if !importedLaunchGrant && env["OKP_TV_ACCESS_TOKEN"] != nil {
+        if enrolls && !importedLaunchGrant && env["OKP_TV_ACCESS_TOKEN"] != nil {
             let grant = try TVGrant.enroll(env)
             try save(grant)
             importedLaunchGrant = true
@@ -58,7 +99,7 @@ final class TVKeychain: TVStore {
         }
         // An operator may transfer a single file to the installed app's data
         // container. Delete it as soon as Keychain takes ownership.
-        if let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+        if enrolls, let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             let url = directory.appendingPathComponent("OKPlayerEnrollment.json")
             if FileManager.default.fileExists(atPath: url.path) {
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])

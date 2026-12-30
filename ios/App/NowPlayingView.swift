@@ -76,6 +76,7 @@ struct NowPlayingView: View {
         if state.status == .error { return (state.message ?? "This video did not play.", .danger) }
         if let notice = link.notice { return (notice, .danger) }
         if state.status == .opening { return ("Opening…", .textMuted) }
+        if link.isOwn, let missing = model.own.video.missing { return (missing, .textMuted) }
         return nil
     }
 
