@@ -96,46 +96,8 @@ pub fn resume_position(position_ms: u64, duration_ms: Option<u64>) -> u64 {
     }
 }
 
-/// The revision this device watched and the last write whose reply it has not seen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProgressCursor {
-    revision: u64,
-    attempted: Option<u64>,
-}
-
-impl ProgressCursor {
-    pub fn new(revision: u64) -> Self {
-        Self {
-            revision,
-            attempted: None,
-        }
-    }
-
-    /// Adopt an acknowledged write even when the response was lost. A different newer
-    /// position belongs to another viewing session and invalidates local pending progress.
-    pub fn reconcile(&mut self, video: &Video) -> bool {
-        let Some(revision) = video.progress_revision else {
-            return false;
-        };
-        if revision == self.revision {
-            return true;
-        }
-        if revision > self.revision && self.attempted == Some(video.position_ms) {
-            *self = Self::new(revision);
-            return true;
-        }
-        false
-    }
-
-    pub fn attempt(&mut self, position_ms: u64) -> u64 {
-        self.attempted = Some(position_ms);
-        self.revision
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-}
+mod progress;
+pub use progress::{ProgressCursor, ProgressJournal, SavedProgress};
 
 impl Metadata {
     pub fn from_stream(stream: &ResolvedUrlStream) -> Self {

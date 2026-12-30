@@ -12,13 +12,19 @@ private struct ReplayConnectionSettings: Codable {
         case deviceToken = "device_token"
     }
 
-    private static func query(for account: String) -> [String: Any] {
-        [
+    private static func query(for account: String? = nil) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.befeast.okplayer.tv.replay-library",
-            kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false,
         ]
+        if let account { query[kSecAttrAccount as String] = account }
+        return query
+    }
+
+    static var progressURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("OKPlayerReplayPositions.json")
     }
 
     private struct Enrollment: Decodable {
@@ -45,9 +51,10 @@ private struct ReplayConnectionSettings: Codable {
         return grant.connection
     }
 
-    static func forget(for account: String) {
+    static func forget(for account: String? = nil) {
         SecItemDelete(query(for: account) as CFDictionary)
         if let url = grantURL { try? FileManager.default.removeItem(at: url) }
+        if let url = progressURL { try? FileManager.default.removeItem(at: url) }
     }
 
     static func load(for account: String) -> Self? {
@@ -70,6 +77,19 @@ private struct ReplayConnectionSettings: Codable {
             return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
         }
         return status == errSecSuccess
+    }
+}
+
+final class AccountStore: TVStore {
+    private let keychain = TVKeychain()
+
+    var source: TVGrantSource { keychain.source }
+
+    func load() throws -> TVGrant? { try keychain.load() }
+
+    func save(_ grant: TVGrant?) throws {
+        try keychain.save(grant)
+        if grant == nil { ReplayConnectionSettings.forget() }
     }
 }
 
@@ -115,7 +135,11 @@ private final class ReplayConnection: @unchecked Sendable {
     deinit { if let handle { okp_replay_library_free(handle) } }
 
     func configure(_ settings: ReplayConnectionSettings) async -> Bool {
-        guard let data = try? JSONEncoder().encode(settings) else { return false }
+        var configuration = ["address": settings.address, "device_token": settings.deviceToken]
+        if let url = ReplayConnectionSettings.progressURL {
+            configuration["progress_path"] = url.path
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: configuration) else { return false }
         return await withCheckedContinuation { continuation in
             worker.async { [self] in
                 if let handle { okp_replay_library_free(handle) }
@@ -188,7 +212,7 @@ struct TVReplayLibrary: View {
             || ReplayConnectionSettings.load(for: account) != nil
     }
 
-    static func forget(for account: String) {
+    static func forget(for account: String? = nil) {
         ReplayConnectionSettings.forget(for: account)
     }
 

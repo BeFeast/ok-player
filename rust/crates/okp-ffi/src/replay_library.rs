@@ -1,10 +1,13 @@
 //! Native TV bridge for the shared replay-library client.
 
 use std::ffi::{CStr, CString, c_char};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, atomic::AtomicBool};
 
-use okp_core::replay_library::{Client, Error, PlaybackStream, ProgressCursor, VideoId};
+use okp_core::replay_library::{
+    Client, Error, PlaybackStream, ProgressCursor, ProgressJournal, SavedProgress, VideoId,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -12,6 +15,7 @@ pub struct OkpReplayLibrary {
     client: Client,
     stream: Option<PlaybackStream>,
     progress: Option<(VideoId, ProgressMode)>,
+    journal: ProgressJournal,
 }
 
 enum ProgressMode {
@@ -24,6 +28,7 @@ enum ProgressMode {
 struct Configuration {
     address: String,
     device_token: String,
+    progress_path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +66,7 @@ pub unsafe extern "C" fn okp_replay_library_new(
         client,
         stream: None,
         progress: None,
+        journal: ProgressJournal::open(configuration.progress_path, &configuration.address),
     }))
 }
 
@@ -100,10 +106,34 @@ impl OkpReplayLibrary {
         let reply = match operation {
             Operation::List => json!({"videos": self.client.list().ok()?}),
             Operation::Open { id } => {
-                let video = self.client.get(&id).ok()??;
+                let mut video = self.client.get(&id).ok()??;
                 let stream = PlaybackStream::open(&self.client, &video).ok()?;
+                let mut position_ms = video.position_ms;
+                if let Some(mut saved) = self.journal.get(&id).cloned() {
+                    if !saved.cursor.reconcile(&video) || saved.position == video.position_ms {
+                        self.journal.forget(&id);
+                    } else {
+                        position_ms = saved.position;
+                        let revision = saved.cursor.attempt(position_ms);
+                        self.journal.remember(saved.clone());
+                        match self.client.conditional_progress(&id, position_ms, revision) {
+                            Ok(updated) => {
+                                self.journal.forget(&id);
+                                video = updated;
+                            }
+                            Err(Error::Status(409)) => {
+                                video = self.client.get(&id).ok()??;
+                                if !saved.cursor.reconcile(&video) {
+                                    position_ms = video.position_ms;
+                                    self.journal.forget(&id);
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
                 let position = okp_core::replay_library::resume_position(
-                    video.position_ms,
+                    position_ms,
                     video.metadata.duration_ms,
                 );
                 let reply = json!({
@@ -111,14 +141,16 @@ impl OkpReplayLibrary {
                     "duration_ms": video.metadata.duration_ms,
                     "progress_revision": video.progress_revision,
                 });
-                self.progress = Some((
-                    id,
-                    video
-                        .progress_revision
-                        .map_or(ProgressMode::Legacy, |revision| {
-                            ProgressMode::Conditional(ProgressCursor::new(revision))
-                        }),
-                ));
+                let mode = video
+                    .progress_revision
+                    .map_or(ProgressMode::Legacy, |revision| {
+                        ProgressMode::Conditional(
+                            self.journal
+                                .get(&id)
+                                .map_or(ProgressCursor::new(revision), |saved| saved.cursor),
+                        )
+                    });
+                self.progress = Some((id, mode));
                 self.stream = Some(stream);
                 reply
             }
@@ -132,20 +164,33 @@ impl OkpReplayLibrary {
                     ProgressMode::Conditional(cursor) => {
                         // A failed response can still mean that the service committed the write.
                         // Consult the stored position before reusing the previous revision.
+                        self.journal.remember(SavedProgress {
+                            id: id.clone(),
+                            cursor: *cursor,
+                            position: position_ms,
+                        });
                         let current = self.client.get(&id).ok()??;
                         if !cursor.reconcile(&current) {
+                            self.journal.forget(&id);
                             *mode = ProgressMode::Superseded;
                             return None;
                         }
                         if current.position_ms != position_ms {
                             let expected = cursor.attempt(position_ms);
+                            self.journal.remember(SavedProgress {
+                                id: id.clone(),
+                                cursor: *cursor,
+                                position: position_ms,
+                            });
                             match self.client.conditional_progress(&id, position_ms, expected) {
                                 Ok(video) => {
+                                    self.journal.forget(&id);
                                     *cursor = ProgressCursor::new(video.progress_revision?)
                                 }
                                 Err(Error::Status(409)) => {
                                     let current = self.client.get(&id).ok()??;
                                     if !cursor.reconcile(&current) {
+                                        self.journal.forget(&id);
                                         *mode = ProgressMode::Superseded;
                                         return None;
                                     }
@@ -156,6 +201,7 @@ impl OkpReplayLibrary {
                                 Err(_) => return None,
                             }
                         }
+                        self.journal.forget(&id);
                     }
                     ProgressMode::Superseded => return None,
                 }
@@ -164,6 +210,7 @@ impl OkpReplayLibrary {
             Operation::Save { id } => json!({"video": self.client.save(&id).ok()?}),
             Operation::Delete { id } => {
                 self.client.delete(&id).ok()?;
+                self.journal.forget(&id);
                 json!({})
             }
             Operation::Close => {

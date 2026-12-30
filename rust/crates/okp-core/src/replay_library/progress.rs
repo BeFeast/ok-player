@@ -1,0 +1,132 @@
+use super::{Video, VideoId};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::io::{self, Read};
+use std::path::PathBuf;
+
+const CAPACITY: usize = 128;
+
+/// The revision this device watched and the last write whose reply it has not seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressCursor {
+    revision: u64,
+    attempted: Option<u64>,
+}
+
+impl ProgressCursor {
+    pub fn new(revision: u64) -> Self {
+        Self {
+            revision,
+            attempted: None,
+        }
+    }
+
+    /// Adopt an acknowledged write even when the response was lost. A different newer
+    /// position belongs to another viewing session and invalidates local pending progress.
+    pub fn reconcile(&mut self, video: &Video) -> bool {
+        let Some(revision) = video.progress_revision else {
+            return false;
+        };
+        if revision == self.revision {
+            return true;
+        }
+        if revision > self.revision && self.attempted == Some(video.position_ms) {
+            *self = Self::new(revision);
+            return true;
+        }
+        false
+    }
+
+    pub fn attempt(&mut self, position_ms: u64) -> u64 {
+        self.attempted = Some(position_ms);
+        self.revision
+    }
+
+    pub fn awaiting_reply(&self) -> bool {
+        self.attempted.is_some()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SavedProgress {
+    pub id: VideoId,
+    pub cursor: ProgressCursor,
+    pub position: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredPositions {
+    address: String,
+    positions: VecDeque<SavedProgress>,
+}
+
+/// A bounded local journal of public progress awaiting acknowledgement.
+#[derive(Default)]
+pub struct ProgressJournal {
+    path: Option<PathBuf>,
+    address: String,
+    positions: VecDeque<SavedProgress>,
+}
+
+impl ProgressJournal {
+    pub fn open(path: Option<PathBuf>, address: &str) -> Self {
+        let positions = path
+            .as_ref()
+            .and_then(|path| std::fs::File::open(path).ok())
+            .and_then(|file| {
+                serde_json::from_reader::<_, StoredPositions>(file.take(64 * 1024)).ok()
+            })
+            .filter(|stored| stored.address == address && stored.positions.len() <= CAPACITY)
+            .map_or_else(VecDeque::new, |stored| stored.positions);
+        Self {
+            path,
+            address: address.to_owned(),
+            positions,
+        }
+    }
+
+    pub fn get(&self, id: &VideoId) -> Option<&SavedProgress> {
+        self.positions.iter().find(|saved| &saved.id == id)
+    }
+
+    pub fn remember(&mut self, progress: SavedProgress) {
+        self.positions.retain(|old| old.id != progress.id);
+        self.positions.push_back(progress);
+        if self.positions.len() > CAPACITY {
+            self.positions.pop_front();
+        }
+        let _ = self.persist();
+    }
+
+    pub fn forget(&mut self, id: &VideoId) {
+        if self.get(id).is_some() {
+            self.positions.retain(|old| &old.id != id);
+            let _ = self.persist();
+        }
+    }
+
+    fn persist(&self) -> io::Result<()> {
+        let Some((path, dir)) = self
+            .path
+            .as_deref()
+            .and_then(|path| Some((path, path.parent()?)))
+        else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(
+            temp.as_file_mut(),
+            &StoredPositions {
+                address: self.address.clone(),
+                positions: self.positions.clone(),
+            },
+        )?;
+        temp.persist(path)?;
+        Ok(())
+    }
+}

@@ -10,15 +10,14 @@ use std::time::{Duration, Instant};
 
 use okp_core::replay_cache::ReplayCache;
 use okp_core::replay_library::{
-    Client, Error, Metadata, ProgressCursor, Video, VideoId, WatchTime, milliseconds,
-    resume_position,
+    Client, Error, Metadata, ProgressCursor, ProgressJournal, SavedProgress, Video, VideoId,
+    WatchTime, milliseconds, resume_position,
 };
 use okp_core::url_resolver::{OpenUrlPlan, ResolvedUrlStream};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(12);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const PENDING_LIMIT: usize = 12;
-const SAVED_PROGRESS_LIMIT: usize = 128;
 const PENDING_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
@@ -40,22 +39,9 @@ pub struct ReplayLibrary {
     notice: Option<&'static str>,
     opened: Option<(u64, VideoId, u64)>,
     progress_file: Option<PathBuf>,
-    retained: VecDeque<SavedProgress>,
+    retained: ProgressJournal,
     deleted: std::collections::HashSet<VideoId>,
     resolved: Option<ResolvedMetadata>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-struct SavedProgress {
-    id: VideoId,
-    cursor: ProgressCursor,
-    position: u64,
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-struct SavedPositions {
-    address: String,
-    positions: VecDeque<SavedProgress>,
 }
 
 struct ResolvedMetadata {
@@ -230,7 +216,7 @@ impl ReplayLibrary {
         self.notice = None;
         self.opened = None;
         self.enabled = Some((address, token));
-        self.retained.clear();
+        self.retained = ProgressJournal::default();
         self.deleted.clear();
         if !self.private {
             self.restore_progress();
@@ -239,72 +225,34 @@ impl ReplayLibrary {
     }
 
     fn restore_progress(&mut self) {
-        let Some(((address, _), path)) = self.enabled.as_ref().zip(self.progress_file.as_ref())
-        else {
-            return;
-        };
-        if let Ok(file) = std::fs::File::open(path)
-            && let Ok(saved) =
-                serde_json::from_reader::<_, SavedPositions>(std::io::Read::take(file, 64 * 1024))
-            && &saved.address == address
-            && saved.positions.len() <= SAVED_PROGRESS_LIMIT
-        {
-            self.retained = saved.positions;
+        if let Some((address, _)) = &self.enabled {
+            self.retained = ProgressJournal::open(self.progress_file.clone(), address);
         }
-    }
-
-    fn persist_progress(&self) {
-        let Some(((address, _), path)) = self.enabled.as_ref().zip(self.progress_file.as_ref())
-        else {
-            return;
-        };
-        let Some(dir) = path.parent() else {
-            return;
-        };
-        if self.private {
-            return;
-        }
-        let _ = (|| -> Result<(), Box<dyn std::error::Error>> {
-            std::fs::create_dir_all(dir)?;
-            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-            serde_json::to_writer(
-                temp.as_file_mut(),
-                &SavedPositions {
-                    address: address.clone(),
-                    positions: self.retained.clone(),
-                },
-            )?;
-            temp.persist(path)?;
-            Ok(())
-        })();
     }
 
     fn retain_position(&mut self, active: &Watching) {
         let Some((cursor, position)) = active.cursor.zip(active.position) else {
             return;
         };
-        self.retained.retain(|old| old.id != active.id);
-        if Some(position) != active.synced_position {
-            self.retained.push_back(SavedProgress {
+        if Some(position) == active.synced_position {
+            self.retained.forget(&active.id);
+        } else {
+            self.retained.remember(SavedProgress {
                 id: active.id.clone(),
                 cursor,
                 position,
             });
-            if self.retained.len() > SAVED_PROGRESS_LIMIT {
-                self.retained.pop_front();
-            }
         }
-        self.persist_progress();
     }
 
     pub fn resume_seconds(&self, video: &Video) -> Option<f64> {
         video.progress_revision?;
         let position = self
             .retained
-            .iter()
-            .find_map(|saved| {
+            .get(&video.id)
+            .and_then(|saved| {
                 let mut cursor = saved.cursor;
-                (saved.id == video.id && cursor.reconcile(video)).then_some(saved.position)
+                cursor.reconcile(video).then_some(saved.position)
             })
             .unwrap_or(video.position_ms);
         Some(resume_position(position, video.metadata.duration_ms) as f64 / 1000.0)
@@ -416,15 +364,18 @@ impl ReplayLibrary {
     }
 
     pub fn flush_on_shutdown(&mut self) {
-        if let Some(mut active) = self.active.take() {
-            if let Some((cursor, position)) = active.cursor.as_mut().zip(active.position)
-                && Some(position) != active.synced_position
-            {
-                let revision = cursor.attempt(position);
-                self.retain_position(&active);
-                if let Some(client) = &self.client {
-                    client.final_progress(&active.id, position, revision);
-                }
+        if let Some(mut active) = self.active.take()
+            && let Some((cursor, position)) = active.cursor.as_mut().zip(active.position)
+            && Some(position) != active.synced_position
+        {
+            let revision = cursor.revision();
+            let can_send = !cursor.awaiting_reply();
+            if can_send {
+                cursor.attempt(position);
+            }
+            self.retain_position(&active);
+            if can_send && let Some(client) = &self.client {
+                client.final_progress(&active.id, position, revision);
             }
         }
     }
@@ -444,9 +395,11 @@ impl ReplayLibrary {
     }
 
     pub fn source_changed(&mut self) {
-        if let Some(active) = self.active.take().filter(|active| {
-            active.eligible || (active.has_played && self.videos.iter().any(|v| v.id == active.id))
-        }) {
+        if let Some(active) = self
+            .active
+            .take()
+            .filter(|active| active.eligible || (active.has_played && active.cursor.is_some()))
+        {
             self.retain_position(&active);
             self.pending.retain(|pending| pending.id != active.id);
             if self.pending.len() >= PENDING_LIMIT {
@@ -493,8 +446,7 @@ impl ReplayLibrary {
                     }
                     if let Some(watching) = seen {
                         if watching.superseded {
-                            self.retained.retain(|item| item.id != video.id);
-                            self.persist_progress();
+                            self.retained.forget(&video.id);
                         } else {
                             self.retain_position(&watching);
                         }
@@ -528,8 +480,7 @@ impl ReplayLibrary {
                 Reply::Saved(video) => self.upsert(video),
                 Reply::Deleted(id) => {
                     self.deleted.insert(id.clone());
-                    self.retained.retain(|item| item.id != id);
-                    self.persist_progress();
+                    self.retained.forget(&id);
                     self.videos.retain(|other| other.id != id);
                     self.pending.retain(|pending| pending.id != id);
                     self.upload_retry.remove(&id);
@@ -579,7 +530,7 @@ impl ReplayLibrary {
                 .filter(|(generation, opened, _)| *generation == sample.generation && *opened == id)
                 .map(|(_, _, revision)| *revision)
                 .or_else(|| video.and_then(|video| video.progress_revision));
-            let saved = self.retained.iter().find(|saved| saved.id == id);
+            let saved = self.retained.get(&id);
             let cursor = saved
                 .and_then(|saved| {
                     let mut cursor = saved.cursor;
@@ -689,6 +640,7 @@ impl ReplayLibrary {
         }) {
             pending.last_sync = Some(now);
             let watched = pending.clone();
+            self.checkpoint_write(&watched);
             self.worker = spawn(move || synchronize(&client, &watched));
         } else if let Some(active) = self.active.as_mut().filter(|a| {
             if a.refused || self.deleted.contains(&a.id) {
@@ -709,6 +661,7 @@ impl ReplayLibrary {
         }) {
             active.last_sync = Some(now);
             let active = active.clone();
+            self.checkpoint_write(&active);
             self.worker = spawn(move || synchronize(&client, &active));
         } else if self.refresh_at.is_none_or(|at| now >= at) {
             self.refresh_at = Some(now + SYNC_INTERVAL);
@@ -718,6 +671,17 @@ impl ReplayLibrary {
                 Err(_) => Reply::Unchanged,
             });
         }
+    }
+
+    fn checkpoint_write(&mut self, watching: &Watching) {
+        let mut saved = watching.clone();
+        if let Some((cursor, position)) = saved.cursor.as_mut().zip(saved.position)
+            && Some(position) != saved.synced_position
+            && !cursor.awaiting_reply()
+        {
+            cursor.attempt(position);
+        }
+        self.retain_position(&saved);
     }
 
     fn upsert(&mut self, mut video: Video) {
@@ -759,6 +723,7 @@ fn synchronize(client: &Client, active: &Watching) -> Reply {
         };
         if cursor.is_none() && !active.superseded && active.eligible {
             cursor = video.progress_revision.map(ProgressCursor::new);
+            return Ok(Reply::Video(video, active.generation, None, cursor, false));
         }
         let mut superseded = active.superseded;
         let mut synced = None;
@@ -766,6 +731,20 @@ fn synchronize(client: &Client, active: &Watching) -> Reply {
             if !expected.reconcile(&video) {
                 cursor = None;
                 superseded = video.progress_revision.is_some();
+            } else if expected.awaiting_reply()
+                && expected.revision() == video.progress_revision.unwrap_or_default()
+                && active.position != Some(video.position_ms)
+            {
+                // The original write did not advance the revision. Clear its acknowledgement
+                // candidate before a different position is checkpointed and attempted.
+                cursor = Some(ProgressCursor::new(expected.revision()));
+            } else if active
+                .cursor
+                .is_some_and(|old| expected.revision() != old.revision())
+            {
+                // Persist the new revision before sending a new position on it.
+                synced = Some(video.position_ms);
+                cursor = Some(expected);
             } else if let Some(position) = active
                 .position
                 .filter(|position| Some(*position) != active.synced_position)
@@ -829,12 +808,11 @@ mod tests {
         );
         let mut cursor = ProgressCursor::new(4);
         cursor.attempt(50_000);
-        library.retained.push_back(SavedProgress {
+        library.retained.remember(SavedProgress {
             id: id.clone(),
             cursor,
             position: 60_000,
         });
-        library.persist_progress();
         let mut restarted = ReplayLibrary::default();
         restarted.load_settings(directory.path());
         restarted.configure(

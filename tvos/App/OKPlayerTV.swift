@@ -26,7 +26,7 @@ struct OKPlayerTV: App {
         let config = Bundle.main.url(forResource: "Server", withExtension: "plist")
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
-        _session = State(initialValue: TVSession(store: TVKeychain(), address: config?["Server"] ?? "",
+        _session = State(initialValue: TVSession(store: AccountStore(), address: config?["Server"] ?? "",
                                                recordPlayback: TVReceipt.record,
                                                send: connection.send))
     }
@@ -109,7 +109,6 @@ struct OKPlayerTV: App {
             .alert("Sign out of Jellyfin?", isPresented: $confirmingSignOut) {
                 Button("Cancel", role: .cancel) {}
                 Button("Sign Out", role: .destructive) {
-                    if let account = replayAccount { TVReplayLibrary.forget(for: account) }
                     replayEnabled = false
                     Task { await session.signOut() }
                 }
