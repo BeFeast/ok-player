@@ -57,6 +57,35 @@ final class CaptionTests: XCTestCase {
         XCTAssertFalse(isOwn("en", forced: "en"))
     }
 
+    func testOffInTheMenuOfTheAppIsKeptUntilATrackIsOn() {
+        var memory = TVCaptionMemory()
+        XCTAssertNil(memory.keep(nil), "the settings of the device decide")
+        XCTAssertEqual(memory.keep("English"), .track("English"))
+        XCTAssertNil(memory.keep(nil), "Off in the menu of AVKit is in the settings of the device")
+        memory.applied(.off)
+        XCTAssertEqual(memory.keep(nil), .off)
+        XCTAssertEqual(memory.keep(nil), .off)
+        XCTAssertEqual(memory.keep("Russian"), .track("Russian"))
+        XCTAssertNil(memory.keep(nil))
+        memory.applied(.off)
+        memory.applied(.track("English"))
+        XCTAssertNil(memory.keep(nil), "a track that is not there any more is not Off")
+    }
+
+    func testTheMenuOfAPhonePromisesOnlyWhatItCanShow() {
+        var rows = TVCaptionRows(names: ["English", "English (SDH)"], chosen: nil, failed: true)
+        XCTAssertNil(rows.trouble, "nothing is on")
+        XCTAssertNil(rows.remark)
+        rows.chosen = "English (SDH)"
+        XCTAssertEqual(rows.trouble, "Did not load. Choose it again to retry.")
+        rows.failed = false
+        XCTAssertNil(rows.trouble)
+        rows.pictures = 1
+        XCTAssertEqual(rows.remark, "1 more is pictures, which this iPhone cannot show")
+        rows.pictures = 3
+        XCTAssertEqual(rows.remark, "3 more are pictures, which this iPhone cannot show")
+    }
+
     func testTheReplyOfTheCoreIsRead() throws {
         let reply = #"{"times":{"master":3},"captions":{"tracks":2,"pictures":1,"loading":true,"failed":false,"late":4}}"#
         let read = try JSONDecoder().decode(TVReply.self, from: Data(reply.utf8))

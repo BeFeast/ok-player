@@ -67,3 +67,39 @@ struct TVCaptionWatch {
         return (since.duration(to: now) < .seconds(8) ? Self.failed : nil, again)
     }
 }
+
+/// What the menu of a phone shows. The one of AVKit has a single row for each language there, and an
+/// app cannot put its own into it.
+struct TVCaptionRows: Equatable {
+    var names: [String]
+    var chosen: String?
+    /// The text of the chosen track did not come.
+    var failed = false
+    var pictures = 0
+
+    /// Under the row that is on.
+    var trouble: String? { failed && chosen != nil ? "Did not load. Choose it again to retry." : nil }
+
+    /// A row that cannot be chosen, about the tracks that are not there.
+    var remark: String? {
+        switch pictures {
+        case 0: nil
+        case 1: "1 more is pictures, which this iPhone cannot show"
+        default: "\(pictures) more are pictures, which this iPhone cannot show"
+        }
+    }
+}
+
+/// What to keep for a film. Off in the menu of AVKit changes the settings of the device and needs no
+/// memory. Off in the menu of the app does: the device would choose a track again for the next stream.
+struct TVCaptionMemory {
+    private var isOff = false
+
+    mutating func applied(_ choice: TVSubtitleChoice) { isOff = choice == .off }
+
+    /// `chosen`: the track that is on now, whichever menu has chosen it.
+    mutating func keep(_ chosen: String?) -> TVSubtitleChoice? {
+        if chosen != nil { isOff = false }
+        return chosen.map(TVSubtitleChoice.track) ?? (isOff ? .off : nil)
+    }
+}

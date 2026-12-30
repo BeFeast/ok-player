@@ -34,6 +34,8 @@ final class OwnVideo: NSObject {
     @ObservationIgnored private var note: UILabel?
     /// Subtitles that are loading or did not load.
     @ObservationIgnored private var captionNote: UILabel?
+    @ObservationIgnored private var notes: UIStackView?
+    @ObservationIgnored private var subtitles: SubtitleButton?
 
     init(session: TVSession, artwork: @escaping (String) async -> Data?) {
         self.session = session
@@ -102,6 +104,9 @@ final class OwnVideo: NSObject {
         isFloating = false
         note = nil
         captionNote = nil
+        notes = nil
+        subtitles?.removeFromSuperview()
+        subtitles = nil
         lockScreen.clear()
         // Nothing sounds any more, and the last place and the end of the stream are still on their way.
         if isInBackground { takeTime() }
@@ -174,6 +179,7 @@ final class OwnVideo: NSObject {
         lockScreen.show(now, session.presentation?.item)
         tellWhatIsMissing(controller)
         tellAboutCaptions(runner.note, controller)
+        offerSubtitles(runner, controller)
     }
 
     // MARK: Out of sight
@@ -257,6 +263,8 @@ final class OwnVideo: NSObject {
                 } else if let top = Self.top, !(top is AVPlayerViewController), !top.isBeingPresented, !top.isBeingDismissed,
                           top.transitionCoordinator == nil {
                     // A sheet that is just closing cannot present anything, nor can the player of the film before.
+                    // The search would get its keyboard back over the film as soon as a menu of the player closes.
+                    top.view.window?.endEditing(true)
                     top.present(controller, animated: true)
                 }
                 if !isInBackground { looks += 1 }
@@ -276,27 +284,36 @@ final class OwnVideo: NSObject {
 
     private func tellWhatIsMissing(_ controller: AVPlayerViewController) {
         guard note == nil, session.opening.picture != nil, let missing, let overlay = controller.contentOverlayView else { return }
-        let label = Self.label(over: overlay)
+        let label = addNote(over: overlay)
         label.text = missing
-        label.bottomAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.bottomAnchor, constant: -90).isActive = true
         note = label
         UIAccessibility.post(notification: .announcement, argument: missing)
-        UIView.animate(withDuration: 0.4, delay: 6, options: []) { label.alpha = 0 }
+        UIView.animate(withDuration: 0.4, delay: 6, options: []) { label.alpha = 0 } completion: { _ in label.isHidden = true }
     }
 
-    /// Below the buttons at the top: the lines themselves come at the bottom.
+    private func offerSubtitles(_ runner: VideoRunner, _ controller: AVPlayerViewController) {
+        guard let rows = runner.captionRows else {
+            subtitles?.isHidden = true
+            return
+        }
+        let button = subtitles ?? SubtitleButton(over: controller.view) { [weak runner] in runner?.choose($0) }
+        subtitles = button
+        button.isHidden = false
+        button.show(rows)
+    }
+
     private func tellAboutCaptions(_ text: String?, _ controller: AVPlayerViewController) {
         guard captionNote?.text != text, let overlay = controller.contentOverlayView else { return }
-        let label = captionNote ?? Self.label(over: overlay)
-        if captionNote == nil {
-            label.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: 70).isActive = true
-            captionNote = label
-        }
+        let label = captionNote ?? addNote(over: overlay)
+        captionNote = label
         label.text = text
+        label.isHidden = text == nil
         if let text { UIAccessibility.post(notification: .announcement, argument: text) }
     }
 
-    private static func label(over overlay: UIView) -> UILabel {
+    /// Between the buttons at the top and those in the middle, one note under the other. The buttons at
+    /// the bottom would cover them there, and so would the lines of the subtitles.
+    private func addNote(over overlay: UIView) -> UILabel {
         let label = UILabel()
         label.font = .preferredFont(forTextStyle: .footnote)
         label.textColor = .white
@@ -304,11 +321,20 @@ final class OwnVideo: NSObject {
         label.numberOfLines = 0
         label.shadowColor = .black
         label.shadowOffset = CGSize(width: 0, height: 1)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        overlay.addSubview(label)
+        let stack = notes ?? UIStackView()
+        stack.addArrangedSubview(label)
+        guard notes == nil else { return label }
+        notes = stack
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 6
+        stack.isUserInteractionEnabled = false
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(stack)
         NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
-            label.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
+            stack.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: 70),
+            stack.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
         ])
         return label
     }
