@@ -796,7 +796,7 @@ fn cue_navigation_text_search_and_reserved_providers_enforce_capabilities() {
         }]
     );
 
-    // 2. Unsupported external ASS: search unavailable with honest reason, preset_applies = false.
+    // 2. External ASS: it is searched by what is said, and keeps its own look.
     handle.publish(
         |obs| {
             obs.tracks = vec![
@@ -809,8 +809,7 @@ fn cue_navigation_text_search_and_reserved_providers_enforce_capabilities() {
     );
     assert!(wait_for(|| !sub_settings(&session).preset_applies));
     let ass_view = sub_settings(&session);
-    assert!(!ass_view.search.available);
-    assert_eq!(ass_view.search.reason, "unsupported_format");
+    assert!(ass_view.search.available, "{}", ass_view.search.message);
     assert!(ass_view.preset_hint.contains("authored native styling"));
     let forwarded_before_stale_seek = handle.forwarded().len();
     assert!(matches!(
@@ -825,6 +824,19 @@ fn cue_navigation_text_search_and_reserved_providers_enforce_capabilities() {
         }
     ));
     assert_eq!(handle.forwarded().len(), forwarded_before_stale_seek);
+
+    // A format whose text is not read: search unavailable with honest reason.
+    handle.publish(
+        |obs| {
+            let path = Some("/media/Film.ja.vtt");
+            obs.tracks = vec![mpv_sub(2, "ja", "webvtt", true, path, true)];
+        },
+        Vec::new(),
+    );
+    assert!(wait_for(
+        || sub_settings(&session).search.reason == "unsupported_format"
+    ));
+    assert!(!sub_settings(&session).search.available);
 
     // 3. Embedded track: search reports not_external, StepCue delegates to engine sub-seek.
     handle.publish(
