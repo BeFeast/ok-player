@@ -457,3 +457,42 @@ fn a_parked_film_keeps_its_files_when_the_sign_in_expires_but_not_after_sign_out
         assert_eq!(on_disk(&files), 0);
     });
 }
+
+/// The film loads again in a private session. The file that could not be read before it is asked for
+/// after it, and no other one.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_that_could_not_be_read_comes_after_a_private_session_with_a_retry() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![with_files(FILM, &[HEBREW, RUSSIAN])]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["heb", "rus"]);
+        pick(&player, TrackSlot::Subtitle, "rus");
+        has(&player, Some("rus"), None, "it is on");
+        let damaged = &server.host.damaged_subtitles;
+        damaged.lock().unwrap().insert("1".to_owned());
+        retry(&player);
+        after_polls(&player, "it could not be read", || {
+            let state = player.state.borrow();
+            state.server_subtitles.failed() == [1] && !state.server_subtitles.is_busy()
+        });
+        damaged.lock().unwrap().clear();
+        crate::playback::switch_private_session(&player.state);
+        retry(&player);
+        there(&player, &["heb"]);
+        let before = asked(&server);
+        crate::playback::switch_private_session(&player.state);
+        has(&player, Some("rus"), None, "it is back");
+        let lines = server.host.lines.lock().unwrap();
+        let files = lines.iter().filter(|line| line.contains("/Subtitles/"));
+        let later: Vec<_> = files.skip(before).collect();
+        assert!(!later.is_empty());
+        assert!(
+            later.iter().all(|it| it.contains("/Subtitles/1/")),
+            "{later:?}"
+        );
+    });
+}
