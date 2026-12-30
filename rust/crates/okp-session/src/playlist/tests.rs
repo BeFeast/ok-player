@@ -1326,13 +1326,13 @@ fn a_remembered_file_belongs_to_the_session_it_was_chosen_in() {
     assert!(on.playlist.take_open_across_private());
 }
 
-/// #1792: the viewer goes back to a film of the library that was left at 40:00.
-#[test]
-fn a_film_that_the_viewer_goes_back_to_goes_on_where_it_was_left() {
-    use serde_json::{Value, json};
+const FILM: &str = "00000000000000000000000000000003";
+
+/// A Jellyfin server with one film. It answers 503 to everything while it is `away`.
+fn server_of_one_film(away: Arc<std::sync::atomic::AtomicBool>) -> String {
+    use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
 
-    const FILM: &str = "00000000000000000000000000000003";
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -1351,6 +1351,14 @@ fn a_film_that_the_viewer_goes_back_to_goes_on_where_it_was_left() {
                 }
             }
             reader.read_exact(&mut vec![0; size]).unwrap();
+            if away.load(std::sync::atomic::Ordering::SeqCst) {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 503 Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                continue;
+            }
             if first.contains("/Videos/") {
                 socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2097155\r\nETag: \"one\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1").unwrap();
                 continue;
@@ -1375,6 +1383,15 @@ fn a_film_that_the_viewer_goes_back_to_goes_on_where_it_was_left() {
             .unwrap();
         }
     });
+    address
+}
+
+/// #1792: the viewer goes back to a film of the library that was left at 40:00.
+#[test]
+fn a_film_that_the_viewer_goes_back_to_goes_on_where_it_was_left() {
+    use serde_json::{Value, json};
+
+    let address = server_of_one_film(Arc::default());
     let dir = tempfile::tempdir().unwrap();
     let mut library = okp_core::jellyfin::Jellyfin::default();
     let mut request = |ask: Value| -> Value {
@@ -1456,4 +1473,61 @@ fn a_film_that_the_viewer_goes_back_to_goes_on_where_it_was_left() {
     assert_eq!(starts(PlaylistAction::Previous {}), place);
     assert_eq!(starts(click), place);
     assert_eq!(starts(PlaylistAction::Next {}), None);
+}
+
+/// #1793: the decoder learns that the server is away, and the title of the row stays as it was.
+#[test]
+fn a_row_that_fails_and_one_that_opens_again_are_reported_with_the_same_title() {
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let away = Arc::new(AtomicBool::new(false));
+    let address = server_of_one_film(Arc::clone(&away));
+    let dir = tempfile::tempdir().unwrap();
+    let mut library = okp_core::jellyfin::Jellyfin::default();
+    let mut request = |ask: Value| -> Value {
+        let reply = library.request(ask.to_string().as_bytes());
+        assert!(reply["error"].is_null(), "{ask}: {reply}");
+        reply
+    };
+    request(json!({"action":"login","server":address,"username":"Viewer","password":"test"}));
+    let profile = request(
+        json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false}),
+    )["playlistProfile"]
+        .clone();
+    let row = json!({"kind":"jellyfin","profile":profile,"item":FILM,"edition":FILM});
+    let reply = request(json!({"action":"prepareplaylist","sources":[row]}));
+    let stream = reply["playlistStreams"][0].as_str().unwrap().to_owned();
+
+    let mut playlist = quiet();
+    let command = PlaylistAction::OpenSaved {
+        sources: vec![source(&PlaylistItem::Url(stream.clone()))],
+        index: 0,
+        youtube_titles: Vec::new(),
+    };
+    let Step::Open(open) = playlist.dispatch(&command, None) else {
+        panic!("the film does not start")
+    };
+    playlist.opened_with(open, &accepted());
+    let before = playlist.take_changed().expect("a new list");
+    assert_eq!(before.items[0].title, "Film");
+    assert_eq!(playlist.take_changed(), None);
+
+    let opens = || okp_core::jellyfin::DirectStream::open(&stream).is_some();
+    away.store(true, Ordering::SeqCst);
+    assert!(!opens());
+    assert_eq!(playlist.take_changed().as_ref(), Some(&before));
+    let row = playlist.queue_view(Some("Film")).rows[0].clone();
+    assert_eq!(row.title, "Film");
+    assert_eq!(row.reason_beside_title(), Some("Jellyfin item unavailable"));
+    assert!(!opens(), "a Retry that fails as well");
+    assert_eq!(playlist.take_changed(), None, "it looks the same");
+
+    away.store(false, Ordering::SeqCst);
+    assert!(opens());
+    assert_eq!(playlist.take_changed().as_ref(), Some(&before));
+    let row = playlist.queue_view(Some("Film")).rows[0].clone();
+    assert_eq!(row.unavailable_reason, None);
+    assert_eq!(playlist.take_changed(), None);
 }
