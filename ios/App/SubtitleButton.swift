@@ -1,13 +1,15 @@
 import UIKit
 
-/// Every subtitle track of the film, at the top of the player. AVKit has no place for a button of an app
-/// and does not tell when its own are shown, so this one comes with a touch and goes after a while.
-final class SubtitleButton: UIButton, UIGestureRecognizerDelegate {
-    private static let stays: TimeInterval = 5
+/// Every subtitle track of the film, at the top of the player. AVKit has no place for a button of an app,
+/// so this one stands between its own and comes and goes with them.
+final class SubtitleButton: UIButton {
+    /// It shows itself at the start of a film, before anybody has touched the screen.
+    private static let greeting: TimeInterval = 5
 
     private let choose: (TVSubtitleChoice) -> Void
     private var rows: TVCaptionRows?
-    private var leaves: Timer?
+    private let made = Date()
+    private var isShown = true
     private var isOpen = false
 
     init(over player: UIView, choose: @escaping (TVSubtitleChoice) -> Void) {
@@ -24,16 +26,11 @@ final class SubtitleButton: UIButton, UIGestureRecognizerDelegate {
         translatesAutoresizingMaskIntoConstraints = false
         player.addSubview(self)
         NSLayoutConstraint.activate([
-            topAnchor.constraint(equalTo: player.safeAreaLayoutGuide.topAnchor, constant: 8),
+            topAnchor.constraint(equalTo: player.safeAreaLayoutGuide.topAnchor),
             centerXAnchor.constraint(equalTo: player.centerXAnchor),
             widthAnchor.constraint(equalToConstant: 48),
             heightAnchor.constraint(equalToConstant: 44),
         ])
-        let touch = UITapGestureRecognizer(target: self, action: #selector(touched))
-        touch.cancelsTouchesInView = false
-        touch.delegate = self
-        player.addGestureRecognizer(touch)
-        come()
     }
 
     @available(*, unavailable)
@@ -60,21 +57,13 @@ final class SubtitleButton: UIButton, UIGestureRecognizerDelegate {
 
     // MARK: Coming and going
 
-    @objc private func touched() { come() }
-
-    private func come() {
-        superview?.bringSubviewToFront(self)
-        UIView.animate(withDuration: 0.2) { self.alpha = 1 }
-        leaves?.invalidate()
-        leaves = .scheduledTimer(withTimeInterval: Self.stays, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.leave() }
-        }
-    }
-
-    private func leave() {
-        // VoiceOver finds only what is there.
-        guard !isOpen, !UIAccessibility.isVoiceOverRunning else { return }
-        UIView.animate(withDuration: 0.3) { self.alpha = 0 }
+    /// `controlsShown`: AVKit shows its buttons. VoiceOver finds only what is there, so it stays then.
+    func follow(controlsShown: Bool) {
+        let shows = controlsShown || isOpen || UIAccessibility.isVoiceOverRunning || -made.timeIntervalSinceNow < Self.greeting
+        guard shows != isShown else { return }
+        isShown = shows
+        if shows { superview?.bringSubviewToFront(self) }
+        UIView.animate(withDuration: 0.2) { self.alpha = shows ? 1 : 0 }
     }
 
     override func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willDisplayMenuFor configuration: UIContextMenuConfiguration,
@@ -87,9 +76,5 @@ final class SubtitleButton: UIButton, UIGestureRecognizerDelegate {
                                          animator: UIContextMenuInteractionAnimating?) {
         super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
         isOpen = false
-        come()
     }
-
-    /// The touch belongs to the player as well.
-    func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
 }

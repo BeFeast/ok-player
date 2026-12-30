@@ -193,6 +193,8 @@ final class OwnVideo: NSObject {
         tellWhatIsMissing(controller)
         tellAboutCaptions(runner.note, controller)
         offerSubtitles(runner, controller)
+        // As long as the player is the first responder, every menu over it brings the keyboard up.
+        if controller.isFirstResponder { controller.resignFirstResponder() }
     }
 
     // MARK: Out of sight
@@ -276,7 +278,7 @@ final class OwnVideo: NSObject {
                 } else if let top = Self.top, !(top is AVPlayerViewController), !top.isBeingPresented, !top.isBeingDismissed,
                           top.transitionCoordinator == nil {
                     // A sheet that is just closing cannot present anything, nor can the player of the film before.
-                    // The search would get its keyboard back over the film as soon as a menu of the player closes.
+                    // The keyboard of the search would stay over the film.
                     top.view.window?.endEditing(true)
                     top.present(controller, animated: true)
                 }
@@ -386,6 +388,8 @@ final class OwnVideo: NSObject {
         subtitles = button
         button.isHidden = false
         button.show(rows)
+        // AVKit hides the status bar with its buttons, and says so on its side too, where there is no bar.
+        button.follow(controlsShown: !controller.prefersStatusBarHidden)
     }
 
     private func tellAboutCaptions(_ text: String?, _ controller: AVPlayerViewController) {
