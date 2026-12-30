@@ -6,6 +6,8 @@ import Observation
 /// window so replacing a browser page never replaces the playing session.
 final class BrowserMusic {
     static let height: CGFloat = 98
+    /// More above the bar while a song that broke off waits for Retry.
+    static let breakHeight: CGFloat = 48
     private(set) var host: NSView?
     private var collapsed: NSLayoutConstraint?
     private var expanded: NSLayoutConstraint?
@@ -39,6 +41,11 @@ final class BrowserMusic {
         state.report = { [weak self] in self?.controls = $0 }
         state.showQueue = { [weak self] in self?.setQueue($0) }
         state.showDetail = { [weak self] in self?.setDetail($0) }
+        let fit = { [weak self] (present: Bool, broken: Bool) in
+            let height = Self.height + (broken ? Self.breakHeight : 0)
+            self?.collapsed?.constant = height
+            reserve(present ? height : 0)
+        }
         library.musicSession.onPresenceChange = { [weak self, weak chrome] present in
             guard let self else { return }
             if !present {
@@ -48,8 +55,9 @@ final class BrowserMusic {
                 chrome?.dismissSearch()
             }
             host?.isHidden = !present
-            reserve(present ? Self.height : 0)
+            fit(present, library.musicBreak != nil)
         }
+        library.musicSession.onBreakChange = { [weak library] broken in fit(library?.musicTrack != nil, broken) }
         library.musicSession.onPresenceChange(library.musicTrack != nil)
     }
 
@@ -122,6 +130,10 @@ private struct BrowserMusicPanel: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
+                    }
+                    if let message = library.musicBreak {
+                        MusicBreak(library: library, message: message, width: space.size.width)
+                            .frame(height: BrowserMusic.breakHeight)
                     }
                     MusicTransport(library: library, chrome: chrome, album: album, track: track,
                                    width: space.size.width, detailVisible: showCover,

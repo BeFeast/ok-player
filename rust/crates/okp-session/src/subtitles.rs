@@ -15,6 +15,7 @@ use okp_core::scribe_subtitles::{
 };
 use okp_core::settings_store::{SettingsStore, SubtitleSettingsPatch};
 use okp_core::subtitle_format::SubtitlePresetApplicability;
+use okp_core::subtitle_search::MAX_SEARCHABLE_SUBTITLE_BYTES;
 use okp_core::subtitle_search::{
     self, SubtitleCueDirection, SubtitleCueIndex, SubtitleSearchSource, SubtitleSearchTrack,
 };
@@ -27,7 +28,6 @@ use crate::protocol::{MediaSource, SessionSnapshot, Status, TrackKind};
 use crate::tracks::{SubtitleValue, TrackChoice, TrackState};
 
 /// Maximum external subtitle file size read for in-memory text search (8 MiB).
-const MAX_SEARCHABLE_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_SEARCH_LIMIT: usize = 8;
 /// The lines offered without a search, each with its own number key on the Mac.
 const NEARBY_LINES: usize = 9;
@@ -267,18 +267,28 @@ pub(crate) struct CueSync {
 }
 
 impl CueSync {
+    /// The corrected copy is plain text: it has not the look of such a file.
+    pub(crate) fn is_styled(&self) -> bool {
+        let extension = self.path.extension().and_then(|it| it.to_str());
+        extension.is_some_and(|it| {
+            ["ass", "ssa"]
+                .iter()
+                .any(|ass| it.eq_ignore_ascii_case(ass))
+        })
+    }
+
     pub(crate) fn drift_anchor(
         &mut self,
         cue_index: u64,
         position: Option<f64>,
         first: bool,
     ) -> Result<Option<String>, String> {
-        if !self
-            .path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
-        {
-            return Err("Drift correction needs an external SubRip (.srt) file.".to_owned());
+        let is = |wanted: &str| {
+            let extension = self.path.extension();
+            extension.is_some_and(|it| it.eq_ignore_ascii_case(wanted))
+        };
+        if !is("srt") && !self.is_styled() {
+            return Err("Drift correction needs an external SRT or ASS file.".to_owned());
         }
         let cue = self
             .hits
@@ -549,7 +559,7 @@ fn load_with_revision(path: &Path) -> Result<(SubtitleCueIndex, u64), String> {
     }
     let text = okp_core::subtitle_text::decode(&bytes);
     let Some(index) = SubtitleCueIndex::from_path_text(path, Some(&text)) else {
-        return Err("Search supports SRT and LRC subtitle files".to_owned());
+        return Err("Search supports SRT, ASS and LRC subtitle files".to_owned());
     };
     if index.is_empty() {
         return Err("No searchable subtitle cues".to_owned());

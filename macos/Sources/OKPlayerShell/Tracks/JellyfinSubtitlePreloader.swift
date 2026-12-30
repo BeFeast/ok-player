@@ -76,8 +76,8 @@ final class JellyfinSubtitlePreloader {
                 guard !Task.isCancelled else { return }
                 guard files.file(for: track.index, at: source) == nil else { continue }
                 var file: JellyfinSubtitleFile?
-                if let srt = await read(source, track.index)?.srt, !Task.isCancelled, !srt.isEmpty {
-                    file = await JellyfinSubtitleFile.write(srt, for: track)
+                if let content = await read(source, track.index)?.content, !Task.isCancelled {
+                    file = await JellyfinSubtitleFile.write(content.text, type: content.type, for: track)
                 }
                 guard !Task.isCancelled else { return }
                 guard let file else {

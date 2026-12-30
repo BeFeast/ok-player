@@ -249,7 +249,8 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
 
 /// The same for an engine that draws ASS: such a file comes as it was written, under `ass`. When
 /// that cannot be read, its text still comes as SRT.
-pub(super) fn subtitle_as_written(location: &str, index: Option<i32>) -> Option<Value> {
+#[must_use]
+pub fn subtitle_as_written(location: &str, index: Option<i32>) -> Option<Value> {
     let styled = index.is_some_and(|index| {
         current(location).is_some_and(|source| {
             let mut tracks = source.tracks.iter();

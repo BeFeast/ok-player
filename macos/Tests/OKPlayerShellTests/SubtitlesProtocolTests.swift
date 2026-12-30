@@ -113,7 +113,7 @@ final class SubtitlesProtocolTests: XCTestCase {
         view.search = SubtitleSearchCapabilityView(
             available: false,
             reason: "unsupported_format",
-            message: "Search is only supported for external SRT and LRC subtitles"
+            message: "Search supports SRT, ASS and LRC subtitle files"
         )
 
         let items = TrackMenus.extendedSubtitleItems(view)

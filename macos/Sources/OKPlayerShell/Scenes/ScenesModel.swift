@@ -36,7 +36,7 @@ final class ScenesModel {
     }
 
     private static let guidance = "Find words or a described event in subtitles up to the playhead."
-    private static let unavailable = "Select an external SRT or LRC file as the primary subtitle track."
+    private static let unavailable = "Select an external SRT, ASS or LRC file as the primary subtitle track."
 
     func refresh() {
         let current = readPlayback()
@@ -118,7 +118,7 @@ final class ScenesModel {
     private func failed(_ token: UInt64) {
         guard valid(token) else { return }
         isBusy = false
-        status = "No readable timed text. Choose a local UTF-8 SRT or LRC file up to 8 MB."
+        status = "No readable timed text. Choose a local UTF-8 SRT, ASS or LRC file up to 8 MB."
     }
 
     private func present(_ excerpt: SceneExcerpt, token: UInt64, pending: Bool,

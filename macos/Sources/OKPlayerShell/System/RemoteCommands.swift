@@ -354,7 +354,7 @@ extension JellyfinLibrary {
         switch route {
         case .session(.togglePause): toggleMusic()
         case .session(.setPaused(let paused)):
-            musicSession.command(["op": "pause", "paused": paused], library: self)
+            setMusicPaused(paused)
         case .session(.seek(let seconds, let mode, _)):
             let target = (mode == .relative ? musicPosition : 0) + seconds
             guard target.isFinite else { return nil }
