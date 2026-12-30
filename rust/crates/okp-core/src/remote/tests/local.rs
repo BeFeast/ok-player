@@ -919,12 +919,27 @@ fn every_chosen_library_with_videos_can_be_opened_and_other_kinds_are_not_offere
         .iter()
         .map(|it| it["title"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["Movies", "Shows", "Home Videos", "Everything"]);
+    assert_eq!(
+        names,
+        [
+            "Movies",
+            "Shows",
+            "Home Videos",
+            "Collections",
+            "Everything"
+        ]
+    );
 
     let top = phone.answer(&json!({"browse":{}}));
     assert_eq!(
         titles(&top),
-        ["Continue watching", "Movies", "TV shows", "Home Videos"]
+        [
+            "Continue watching",
+            "Movies",
+            "TV shows",
+            "Home Videos",
+            "Collections"
+        ]
     );
     let home = &top["items"][3];
     assert_eq!(
@@ -1090,7 +1105,7 @@ fn a_marked_video_and_a_marked_folder_stay_out_of_home_videos() {
 }
 
 #[test]
-fn collections_are_listed_only_while_nothing_is_hidden() {
+fn collections_reveal_only_sets_with_visible_members() {
     let within = |mut film: Value| {
         film["In"] = hex(70).into();
         film
@@ -1115,19 +1130,14 @@ fn collections_are_listed_only_while_nothing_is_hidden() {
     assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
     assert_eq!(remote.opens(7, 70).unwrap(), ["Low Tide", "Lecture"]);
 
-    // Its name alone could tell of what is hidden: a library, or anything for adults. An id from
-    // before opens nothing.
-    for hidden in [&[][..], &[2]] {
-        remote.shows(&[], true);
-        assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
-        remote.shows(hidden, false);
-        assert!(remote.others().is_empty());
-        assert_eq!(
-            (remote.opens(7, 7), remote.opens(7, 70)),
-            (Err(404), Err(404))
-        );
-        assert!(!remote.plays(OTHER_FILM));
-    }
+    remote.shows(&[2], false);
+    assert_eq!(remote.others(), ["Collections"]);
+    assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
+    assert_eq!(remote.opens(7, 70).unwrap(), ["Low Tide"]);
+    assert!(!remote.plays(OTHER_FILM));
+    remote.shows(&[1, 2], false);
+    assert!(remote.opens(7, 7).unwrap().is_empty());
+    assert_eq!(remote.opens(7, 70), Err(404));
 }
 
 /// A collection can also lie in a library itself, and gather films from the others.

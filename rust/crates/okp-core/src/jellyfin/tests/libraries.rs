@@ -665,7 +665,7 @@ fn a_server_that_ignores_the_text_inside_a_collection_is_not_asked() {
         login(&mut client, &address);
         request(
             &mut client,
-            json!({"action":"visibility","libraries":true,"show_adult":false,
+            json!({"action":"visibility","libraries":true,"show_adult":true,
             "private_libraries":[]}),
         );
         children(&mut client, 1, 1, 0);

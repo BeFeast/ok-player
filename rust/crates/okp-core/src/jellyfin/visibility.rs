@@ -211,9 +211,9 @@ impl Visibility {
                 if policy.forbidden.contains(&root) || !listed.insert(root) {
                     continue;
                 }
-                // Such a device plays videos only, and an aggregate would be empty there.
+                // Collections filter their members individually, including on a video-only device.
                 let collection = view["CollectionType"].as_str();
-                let own_folder = matches!(collection, Some("movies" | "tvshows"));
+                let own_folder = matches!(collection, Some("movies" | "tvshows" | "boxsets"));
                 let kind = view["Type"].as_str().unwrap_or("");
                 if !own_folder
                     && !(super::libraries::holds_videos(collection)
@@ -287,14 +287,16 @@ impl Visibility {
         id(row).is_ok_and(|root| self.physical.contains(&root))
     }
 
-    /// Whether a phone gets this library. An aggregate such as the collections is only for a viewer
-    /// from whom nothing is hidden: it can name a title of any library and any folder.
+    /// Whether a phone gets this library. Collections prove visibility before naming each set.
     pub(super) fn can_list(&self, root: Uuid) -> bool {
         self.physical.contains(&root)
             || self.roots.iter().any(|view| {
                 id(view).is_ok_and(|view| view == root)
                     && (self.shows_all()
-                        || matches!(view["CollectionType"].as_str(), Some("movies" | "tvshows")))
+                        || matches!(
+                            view["CollectionType"].as_str(),
+                            Some("movies" | "tvshows" | "boxsets")
+                        ))
             })
     }
 
@@ -432,7 +434,10 @@ impl Visibility {
                 };
             }
             let mut unique = HashSet::new();
-            for row in rows.iter().filter(|row| self.permits(row)) {
+            for row in rows
+                .iter()
+                .filter(|row| row["Type"] != "BoxSet" && self.permits(row))
+            {
                 if let (Ok(item), Some(place)) = (id(row), Place::of(row))
                     && !known.open.contains_key(&place)
                     && unique.insert(place)

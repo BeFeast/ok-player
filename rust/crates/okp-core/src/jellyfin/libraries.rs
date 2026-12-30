@@ -15,6 +15,7 @@ const MAX_SERIES: usize = 20;
 #[derive(Clone, Copy)]
 struct Folder {
     virtual_parent: bool,
+    box_set: bool,
     music: bool,
     /// Seasons, series, playlists and albums have an intrinsic item order.
     ordered: bool,
@@ -333,6 +334,74 @@ fn entry(row: &Value, is_folder: bool) -> Option<Value> {
     Some(node)
 }
 
+fn page_rows(page: &Value, offset: u32) -> Result<(&[Value], u32, Option<u32>), Failure> {
+    let rows = page["Items"]
+        .as_array()
+        .filter(|rows| rows.len() <= PAGE_SIZE)
+        .ok_or(Failure::InvalidReply)?;
+    let end = offset
+        .checked_add(rows.len() as u32)
+        .ok_or(Failure::InvalidReply)?;
+    let total = page["TotalRecordCount"]
+        .as_u64()
+        .filter(|n| *n <= i32::MAX as u64 && *n >= u64::from(end))
+        .ok_or(Failure::InvalidReply)?;
+    if page
+        .get("StartIndex")
+        .is_some_and(|v| v.as_u64() != Some(u64::from(offset)))
+        || (rows.is_empty() && u64::from(end) < total)
+    {
+        return Err(Failure::InvalidReply);
+    }
+    let next = (u64::from(end) < total).then_some(end);
+    Ok((rows, end, next))
+}
+
+/// A BoxSet has no physical library of its own. Read its members by page, without
+/// issuing grants, and stop at the first title whose ancestry permits display.
+fn visible_set(server: &Server, visibility: &Visibility, set: Uuid) -> Result<bool, Failure> {
+    let parent = set.simple().to_string();
+    let mut offset = 0;
+    loop {
+        let page = match server.get(
+            "/Items",
+            &[
+                ("parentId", &parent),
+                ("recursive", "false"),
+                ("collapseBoxSetItems", "false"),
+                ("startIndex", &offset.to_string()),
+                ("limit", &PAGE_SIZE.to_string()),
+                ("enableTotalRecordCount", "true"),
+                ("enableUserData", "false"),
+                ("enableImages", "false"),
+                ("fields", "Genres,Tags,CustomRating,ParentId"),
+            ],
+        ) {
+            Ok(page) => page,
+            Err(Failure::Denied | Failure::NotListed) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let (members, _, next) = page_rows(&page, offset)?;
+        for member in members {
+            if id(member) == Some(set)
+                || !visibility.permits_child(member)
+                || !(super::item(member).is_some()
+                    || (member["Type"] == "Series" && field(member, "Name").is_ok()))
+            {
+                continue;
+            }
+            if !visibility.permits_found(member) {
+                visibility.prepare_found(server, std::slice::from_ref(member))?;
+            }
+            if visibility.permits_found(member) {
+                return Ok(true);
+            }
+        }
+        let Some(start) = next else { return Ok(false) };
+        offset = start;
+    }
+}
+
 /// How many titles each folder of a listing holds. The server's own number includes titles the
 /// content policy hides, so with a policy in force the contents are read and counted here. A
 /// folder that is not in the answer has no number to show.
@@ -430,6 +499,7 @@ impl Libraries {
                 Folder {
                     virtual_parent: !visibility.physical_root(row),
                     gathered: gathered_folder(row),
+                    box_set: row["Type"] == "BoxSet",
                     music: row["CollectionType"]
                         .as_str()
                         .is_some_and(|s| s.eq_ignore_ascii_case("music")),
@@ -626,6 +696,7 @@ impl Libraries {
             self.folders.entry((root, series)).or_insert(Folder {
                 virtual_parent: scope.virtual_parent || virtual_folder(row),
                 gathered: gathered_folder(row),
+                box_set: row["Type"] == "BoxSet",
                 music: false,
                 ordered: true,
                 next: [None; READERS],
@@ -733,25 +804,7 @@ impl Libraries {
             self.shut.remove(&root);
             visibility.retry_absent();
         }
-        let rows = page["Items"]
-            .as_array()
-            .filter(|rows| rows.len() <= PAGE_SIZE)
-            .ok_or(Failure::InvalidReply)?;
-        let end = offset
-            .checked_add(rows.len() as u32)
-            .ok_or(Failure::InvalidReply)?;
-        let total = page["TotalRecordCount"]
-            .as_u64()
-            .filter(|n| *n <= i32::MAX as u64 && *n >= u64::from(end))
-            .ok_or(Failure::InvalidReply)?;
-        if page
-            .get("StartIndex")
-            .is_some_and(|v| v.as_u64() != Some(u64::from(offset)))
-            || (rows.is_empty() && u64::from(end) < total)
-        {
-            return Err(Failure::InvalidReply);
-        }
-        let next = (u64::from(end) < total).then_some(end);
+        let (rows, end, next) = page_rows(&page, offset)?;
         // A CollectionFolder exposes the children of one or more storage
         // directories. Their display ParentId can be the physical directory,
         // not the user view. A different known library is never such an alias.
@@ -797,8 +850,10 @@ impl Libraries {
                             && visibility.not_denied(p))
                 })
         };
+        let check_set = |row: &Value| !visibility.shows_all() && row["Type"] == "BoxSet";
         let needs_proof = |row: &Value| {
             visibility.restricted()
+                && !check_set(row)
                 && (scope.virtual_parent
                     || row["LocationType"] == "Virtual"
                     || display_parent(row) != Some(parent))
@@ -823,7 +878,10 @@ impl Libraries {
             .any(|row| id(row) == Some(root) && row["CollectionType"] == "movies");
         // A collection gathers titles from everywhere. While adult content is off, one of them can lie
         // in a folder that browsing hides, and its row does not say so.
-        let gathers = reader == Reader::Phone && scope.virtual_parent && !visibility.restricted();
+        let gathers = (reader == Reader::Phone || scope.box_set)
+            && scope.virtual_parent
+            && !visibility.restricted()
+            && !visibility.shows_all();
         if gathers {
             visibility.prepare_found(server, rows)?;
         }
@@ -839,13 +897,14 @@ impl Libraries {
             if child == parent
                 || child == root
                 || !visibility.permits_child(row)
-                || (gathers && !visibility.permits_found(row))
+                || (gathers && !check_set(row) && !visibility.permits_found(row))
                 || !in_scope(row)
                 || (needs_proof(row)
                     && !visibility
                         .proven_root(child)
                         .is_some_and(|matched| matched == root || aggregate))
                 || !seen.insert(child)
+                || (check_set(row) && !visible_set(server, visibility, child)?)
             {
                 continue;
             }
@@ -867,6 +926,7 @@ impl Libraries {
                     Folder {
                         virtual_parent: scope.virtual_parent || virtual_folder(row),
                         gathered: gathered_folder(row),
+                        box_set: row["Type"] == "BoxSet",
                         music: albums,
                         ordered: scope.ordered || ordered_folder(row),
                         next: [None; READERS],
