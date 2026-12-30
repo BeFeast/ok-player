@@ -95,7 +95,7 @@ fn the_parts_of_a_real_server_begin_where_the_list_says() {
     for film in films {
         let title = film["title"].as_str().unwrap_or("?").to_owned();
         // Opened at the beginning, and at a kept place.
-        for start in [0.0, 200.0] {
+        for start in [0.0, 120.0] {
             let play = json!({"action":"tvplay","id":film["video"]["id"],"start":start});
             let reply = request(&mut client, play);
             assert_eq!(reply["copied"], true, "{title}: {reply}");
@@ -129,8 +129,14 @@ fn the_parts_of_a_real_server_begin_where_the_list_says() {
                 last / 2,
                 last / 2 + 1,
             ];
-            for part in 0..last {
-                order.extend([part, (part + last / 2) % last]);
+            // Each jump makes the server begin again.
+            if start == 0.0 {
+                // As it was seen on a television: played for a while, and then back.
+                let at = |time: f64| parts.iter().rposition(|part| part.0 <= time).unwrap();
+                order.extend(0..=at(157.0));
+                order.extend([at(80.0), at(80.0) + 1, at(60.0), 0]);
+                let half = last / 2;
+                order.extend((0..half).flat_map(|part| [part, part + half]));
             }
             for part in order {
                 let (listed, path) = parts[part];
