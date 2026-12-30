@@ -821,15 +821,16 @@ impl SessionPlaylist {
     }
 
     /// Whether a row of the current queue is named by something else than its file or
-    /// address: a title from a playlist lookup, or why it cannot open.
+    /// address: a title from a playlist lookup or of a server, or why it cannot open. The rows of
+    /// the last start have only the title of the server, once the account is there (#1812).
     #[must_use]
     pub fn has_entry_titles(&self) -> bool {
         !self.url_titles.is_empty()
-            || self
-                .list
-                .items()
-                .iter()
-                .any(|item| unavailable_reason(item).is_some())
+            || self.list.items().iter().any(|item| {
+                unavailable_reason(item).is_some()
+                    || matches!(item, PlaylistItem::Url(url)
+                        if okp_core::jellyfin::direct_play_title(url).is_some())
+            })
     }
 
     pub fn set_url_title(&mut self, url: String, title: String) {
