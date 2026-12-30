@@ -1,7 +1,7 @@
 //! The viewer plays one YouTube video in AV1 (#797).
 
 use super::*;
-use crate::av1_choice::{row, toggle};
+use crate::av1_choice::{Av1Choice, row, toggle};
 use okp_core::url_resolver::{Av1Video, ResolvedUrlStream, UrlResolverMode, parse_yt_dlp_json};
 
 const PAGE: &str = "https://www.youtube.com/watch?v=fixture0797";
@@ -108,14 +108,28 @@ fn a_private_session_leaves_no_choice_of_av1() {
     on_gtk_thread(|| {
         let root = tempfile::tempdir().unwrap();
         let state = player(root.path());
-        let toast = StatusToast::new();
-        set_private_session(&mut state.borrow_mut(), true);
-        assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
-        assert_eq!(plays(&state).0, "h264");
-        toggle(&state, &toast);
-        assert_eq!(plays(&state).0, "av1");
+        // A private session asks yt-dlp, and this one never leaves the computer.
+        let refuses = root.path().join("yt-dlp");
+        okp_test_fixtures::write_executable(&refuses, "#!/bin/sh\nexit 1\n");
+        let refuses = refuses.to_string_lossy().into_owned();
+        let change = |private| {
+            let mut player = state.borrow_mut();
+            let mode = UrlResolverMode::Executable;
+            let resolver = &mut player.url_resolver;
+            resolver
+                .configure(mode, Some(refuses.clone()), Some(3000))
+                .unwrap();
+            set_private_session(&mut player, private);
+        };
+        change(true);
+        route_open_url_text(&state, PAGE.to_owned());
+        state.borrow_mut().av1 = Av1Choice::offered(PAGE);
+        toggle(&state, &StatusToast::new());
+        assert_eq!(state.borrow().choices.av1(), Some(true), "it holds for now");
         assert_eq!(remembered(&state, PAGE), None);
+        change(false);
         state.borrow_mut().history.save_progress();
+        assert_eq!(remembered(&state, PAGE), None);
         let file = fs::read_to_string(root.path().join("history.json")).unwrap_or_default();
         assert!(!file.contains("av1"), "{file}");
     });

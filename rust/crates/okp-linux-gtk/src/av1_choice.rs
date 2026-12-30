@@ -29,6 +29,19 @@ struct Offer {
 }
 
 impl Av1Choice {
+    #[cfg(test)]
+    pub(crate) fn offered(page: &str) -> Self {
+        Self {
+            offer: Some(Offer {
+                page: page.to_owned(),
+                height: Some(1080),
+                on: false,
+                from: None,
+            }),
+            ..Self::default()
+        }
+    }
+
     fn of(&self, page: Option<&str>) -> Option<&Offer> {
         self.offer
             .as_ref()
