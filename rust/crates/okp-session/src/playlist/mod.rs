@@ -612,7 +612,7 @@ impl KeptQueue {
     }
 
     /// Its films of Play Next that have not played, in their order.
-    fn films(&self) -> Vec<(PlaylistItem, Added)> {
+    pub(crate) fn films(&self) -> Vec<(PlaylistItem, Added)> {
         let ahead = self.list.current().into_iter().chain(self.list.upcoming());
         let ahead: Vec<_> = ahead.collect();
         let passed = self.list.items().iter().filter(|row| !ahead.contains(row));
@@ -621,6 +621,18 @@ impl KeptQueue {
         let marked =
             films.filter_map(|row| Some((row.clone(), self.added.get(row.url()?)?.clone())));
         marked.collect()
+    }
+
+    /// The films with these names are added again elsewhere, or have been. False when nothing is left.
+    pub(crate) fn forget_films(&mut self, named: &HashSet<String>) -> bool {
+        let goes: Vec<_> = self
+            .films()
+            .into_iter()
+            .filter(|(_, mark)| named.contains(&mark.film))
+            .map(|(row, _)| row)
+            .collect();
+        remove_rows(&mut self.list, |row| goes.contains(row));
+        !self.list.is_empty()
     }
 
     /// Play Next for these films, as if the queue had been here when they were added.
@@ -749,7 +761,9 @@ impl SessionPlaylist {
         &mut self,
         open: Option<&PlaylistItem>,
     ) -> Option<(PlaylistItem, KeptQueue)> {
-        let films = self.play_next_films();
+        let films = self.films_to_keep().into_iter();
+        let films: Vec<_> = films.map(|(row, _)| row).collect();
+        self.waiting.retain(|row| !films.contains(row));
         let first = films.first()?.clone();
         let mut list = Playlist::default();
         list.reset(films, &first);
@@ -2181,6 +2195,29 @@ impl SessionPlaylist {
             && let Some(added) = self.added.get_mut(url)
         {
             added.waits = false;
+        }
+    }
+
+    /// Which films wait here now.
+    pub(crate) fn films_named(&self) -> HashSet<String> {
+        let films = self.films_left();
+        films.iter().filter_map(|row| self.film_of(row)).collect()
+    }
+
+    /// The private session is over, and `open` may play on. The films that wait here were added in it: the
+    /// ones from before were put aside. The library may not have heard of that session yet, so nothing
+    /// in a row tells.
+    pub(crate) fn private_films_leave(&mut self, open: Option<&PlaylistItem>) {
+        let rows = self.list.items().iter().chain(&self.waiting);
+        let goes = rows.filter(|row| self.waits(row) && Some(*row) != open);
+        let goes: Vec<_> = goes.cloned().collect();
+        self.waiting.clear();
+        if self
+            .list
+            .remove_unavailable_matching(|row| goes.contains(row))
+            > 0
+        {
+            self.touch();
         }
     }
 

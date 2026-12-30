@@ -387,3 +387,251 @@ fn a_page_that_waited_before_a_private_session_stays_in_front() {
     assert_eq!(after.waiting_at, before.waiting_at);
     assert_eq!(after.items[before.current_index.unwrap() + 1].title, "Film");
 }
+
+/// The private session begins with nothing open. A film is added there, and then a file is opened, in
+/// each way there is. The file plays on after that session, and nothing of it is written down.
+#[test]
+fn a_file_of_a_private_session_stays_one_when_the_films_of_it_leave() {
+    for (kind, told) in (0..3).flat_map(|it| [(it, false), (it, true)]) {
+        let said = format!("kind {kind}, told: {told}");
+        let player = Player::new();
+        let (session, engine) = player.starts(true);
+        switches(&player, &session, true, told);
+        player.adds(&session, FILM);
+        let folder = player.root.path().join("private");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("secret.wav");
+        fs::write(&file, b"media").unwrap();
+        let command = match kind {
+            0 => Command::Open {
+                source: MediaSource::local(&file),
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            },
+            1 => Command::Playlist {
+                action: PlaylistAction::Open {
+                    sources: sources(&[file]),
+                    subtitles: Vec::new(),
+                },
+            },
+            _ => Command::Playlist {
+                action: PlaylistAction::OpenSaved {
+                    sources: sources(&[file]),
+                    index: 0,
+                    youtube_titles: Vec::new(),
+                },
+            },
+        };
+        session.dispatch(&command);
+        report_loaded(&session, &engine);
+        assert_eq!(behind_the_first(&session), ["Film"], "{said}");
+        switches(&player, &session, false, told);
+        assert!(session.snapshot().source.is_some(), "{said}");
+        assert_eq!(playlist(&session).items.len(), 1, "{said}");
+        assert!(
+            lock(&session.shared.state).playlist.is_guest(),
+            "{said}: the file is still one of the private session"
+        );
+
+        player.adds(&session, SECOND);
+        assert_eq!(behind_the_first(&session), ["Second"], "{said}");
+        quits(session);
+        for entry in fs::read_dir(player.root.path()).unwrap().flatten() {
+            if entry.path().is_file() && entry.file_name() != "secret.wav" {
+                let written = fs::read(entry.path()).unwrap();
+                let written = String::from_utf8_lossy(&written);
+                assert!(!written.contains("secret"), "{said}: {entry:?}");
+            }
+        }
+        let (session, _) = player.starts(true);
+        assert!(wait_for(|| titles(&session) == ["Second"]), "{said}");
+    }
+}
+
+/// The private session on or off. `told`: the library hears of it, as on a Mac.
+fn switches(player: &Player, session: &Session, on: bool, told: bool) {
+    match (on, told) {
+        (true, true) => begins(player, session),
+        (false, true) => ends(player, session),
+        _ => {
+            session.dispatch(&private(on));
+        }
+    }
+}
+
+/// A film is added between two private sessions, while the same file plays. The second one puts it aside
+/// as well. `before`: another film waits from before the first one.
+#[test]
+fn a_film_added_between_two_private_sessions_is_not_lost() {
+    for (told, before) in [(false, false), (false, true), (true, false), (true, true)] {
+        for end in ["close in it", "quit in it", "close", "quit", "open"] {
+            let said = format!("told: {told}, before: {before}, {end}");
+            let all: &[&str] = if before {
+                &["Film", "Second"]
+            } else {
+                &["Film"]
+            };
+            let player = Player::new();
+            let (session, engine) = player.starts(true);
+            player.opens_a_file(&session, &engine);
+            if before {
+                player.adds(&session, SECOND);
+            }
+            switches(&player, &session, true, told);
+            if !before {
+                player.opens_a_file(&session, &engine);
+            }
+            switches(&player, &session, false, told);
+            player.adds(&session, FILM);
+            assert_eq!(behind_the_first(&session), ["Film"], "{said}");
+            switches(&player, &session, true, told);
+            // Nothing of them is seen there.
+            assert_eq!(playlist(&session).items.len(), 1, "{said}");
+            if end == "close in it" {
+                session.dispatch(&Command::Close {});
+                assert!(!titles(&session).concat().contains("Film"), "{said}");
+            }
+            if end != "quit in it" {
+                switches(&player, &session, false, told);
+            }
+            if end == "open" {
+                player.opens_a_file(&session, &engine);
+                let shown = wait_for(|| behind_the_first(&session) == all);
+                assert!(shown, "{said}: {:?}", titles(&session));
+                continue;
+            }
+            if end == "close" {
+                session.dispatch(&Command::Close {});
+            }
+            let session = if end.starts_with("quit") {
+                quits(session);
+                player.library.lock().unwrap().policy(false);
+                player.starts(true).0
+            } else {
+                session
+            };
+            let shown = wait_for(|| titles(&session) == all);
+            assert!(shown, "{said}: {:?}", titles(&session));
+            assert!(waits(&session), "{said}");
+        }
+    }
+}
+
+/// A film that was put aside is added again, and plays. No copy of it waits after that.
+#[test]
+fn a_film_that_is_added_again_and_plays_leaves_no_copy() {
+    for (told, both) in [(false, false), (true, false), (true, true)] {
+        for end in ["close", "open", "quit"] {
+            let said = format!("told: {told}, both: {both}, {end}");
+            let rest: &[&str] = if both { &["Film"] } else { &[] };
+            let (player, session, engine) = plays_through(told, both);
+            player.adds(&session, SECOND);
+            act(&session, PlaylistAction::Next {});
+            report_loaded(&session, &engine);
+            if end == "open" {
+                player.opens_a_file(&session, &engine);
+                let shown = wait_for(|| behind_the_first(&session) == rest);
+                assert!(shown, "{said}: {:?}", titles(&session));
+                continue;
+            }
+            session.dispatch(&Command::Close {});
+            assert!(wait_for(|| titles(&session) == rest), "{said}");
+            if end == "quit" {
+                quits(session);
+                let (session, _) = player.starts(true);
+                assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
+                assert!(wait_for(|| titles(&session) == rest), "{said}");
+            }
+        }
+    }
+}
+
+/// What was to be opened is refused at once. The films have their titles back when the file is closed.
+#[test]
+fn a_refused_open_after_a_private_session_leaves_no_film_without_a_title() {
+    for kind in ["text", "nothing", "title"] {
+        let (player, session, _) = plays_through(true, true);
+        let text = player.root.path().join("notes.txt");
+        fs::write(&text, b"x").unwrap();
+        let saved = |sources| PlaylistAction::OpenSaved {
+            sources,
+            index: 0,
+            youtube_titles: Vec::new(),
+        };
+        let action = match kind {
+            "text" => saved(sources(&[text])),
+            "nothing" => saved(Vec::new()),
+            _ => PlaylistAction::OpenTitle {
+                source: MediaSource::url(""),
+                resume_from: None,
+            },
+        };
+        let result = act(&session, action);
+        assert!(
+            matches!(
+                result,
+                DispatchResult::Rejected { .. } | DispatchResult::NoOp {}
+            ),
+            "{kind}: {result:?}"
+        );
+        session.dispatch(&Command::Close {});
+        assert!(
+            wait_for(|| titles(&session) == ["Film", "Second"]),
+            "{kind}"
+        );
+        assert!(waits(&session));
+    }
+}
+
+/// The films are put aside, the file plays on, and the viewer signs out or changes what the library shows.
+#[test]
+fn films_put_aside_go_with_a_sign_out_and_stay_with_a_new_policy() {
+    for change in [LibraryChange::SignedOut, LibraryChange::Policy] {
+        let left = change == LibraryChange::SignedOut;
+        let (player, session, _) = plays_through(true, true);
+        act(&session, PlaylistAction::LibraryChanged { change });
+        if left {
+            player.library.lock().unwrap().signs_out();
+        } else {
+            player.library.lock().unwrap().policy(false);
+        }
+        assert!(session.snapshot().source.is_some());
+        session.dispatch(&Command::Close {});
+        if left {
+            thread::sleep(Duration::from_millis(100));
+            assert!(playlist(&session).items.is_empty());
+            quits(session);
+            assert!(!video_document(player.root.path()).exists());
+        } else {
+            assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+            assert!(waits(&session));
+        }
+    }
+}
+
+/// A film waits from before, and another one is added behind a file of the private session. Only the one
+/// from before comes back, also when the library has not heard of that session.
+#[test]
+fn a_film_of_a_private_session_does_not_join_the_ones_from_before() {
+    for (told, closes) in [(false, false), (false, true), (true, false), (true, true)] {
+        let said = format!("told: {told}, closes: {closes}");
+        let player = Player::new();
+        let (session, engine) = player.starts(true);
+        player.opens_a_file(&session, &engine);
+        player.adds(&session, SECOND);
+        switches(&player, &session, true, told);
+        player.opens_a_file(&session, &engine);
+        player.adds(&session, FILM);
+        assert_eq!(behind_the_first(&session), ["Film"], "{said}");
+        if closes {
+            session.dispatch(&Command::Close {});
+        }
+        switches(&player, &session, false, told);
+        session.dispatch(&Command::Close {});
+        assert!(wait_for(|| titles(&session) == ["Second"]), "{said}");
+        quits(session);
+        let (session, _) = player.starts(true);
+        assert!(wait_for(|| titles(&session) == ["Second"]), "{said}");
+    }
+}

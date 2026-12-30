@@ -9338,6 +9338,9 @@ impl State {
         if opening {
             self.new_queue_open(&result);
         }
+        if matches!(action, PlaylistAction::Queue { .. }) {
+            self.added_again();
+        }
         self.follow_waiting();
         if let Some(count) = saved_count {
             self.queue.push(Event::Notice {
