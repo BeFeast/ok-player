@@ -2348,6 +2348,8 @@ final class JellyfinLibrary {
         // Cancelling Quick Connect also uses logout but does not remove a saved hint.
         let discard = !privateSession && (user != nil || restoring || canForgetSignIn)
         if discard { hintCache()?.clear() }
+        // "Forget sign-in" while the server is away: the account that would have come back does not.
+        if discard, user == nil { accountEnds += 1 }
         reset()
         if discard { forgetSignIn() }
         send(["action": "logout"]) { _ in }

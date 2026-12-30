@@ -569,8 +569,12 @@ fn the_tracks_of_the_page_wait_for_a_film_that_is_hidden() {
         okp_core::jellyfin::is_unavailable_playlist_stream(&row)
             && !okp_core::jellyfin::is_resume_placeholder(&row)
     }));
+    // Nothing opens with it yet, so what was picked before may go along.
+    let names = |row: String| okp_core::jellyfin::names_tracks(&row);
+    assert_eq!(names(row()), (false, false));
     player.library.lock().unwrap().hides("");
     assert!(wait_for(|| titles(&session) == ["Film"]));
+    assert_eq!(names(row()), (false, true));
     let options = okp_core::jellyfin::load_options(&row(), None);
     assert!(options.contains(&("sid", "no".to_owned())), "{options:?}");
 }
