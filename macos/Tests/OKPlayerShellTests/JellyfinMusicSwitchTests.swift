@@ -281,7 +281,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         let decoder = Decoder()
         let library = try playing(decoder)
         try decoder.answer()
-        XCTAssertFalse(library.primaryQueueIsComplete)
+        XCTAssertTrue(library.musicIsOpen)
         var handoffs: [String] = []
         library.musicSession.restorePlayer = { handoffs.append("movie") }
         library.musicSession.suspendPlayer = { handoffs.append("album"); return .paused }

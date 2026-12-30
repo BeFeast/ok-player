@@ -83,7 +83,7 @@ enum Command: Codable, Equatable {
     case close
     case restoreQueue
     case discardQueueResume
-    /// `queueIncomplete`: an album plays beside what the session has open, or the server holds its next titles.
+    /// `queueIncomplete`: the shell knows that the open queue is not all of it. This one never says so.
     case closeForQuit(queueIncomplete: Bool? = nil)
     case cancelUrlOpen(requestId: UInt64)
     case setPaused(paused: Bool)

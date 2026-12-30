@@ -47,9 +47,20 @@ final class WaitingVideoTests: XCTestCase {
         XCTAssertNil(state.media)
     }
 
-    func testAQuitTellsTheSessionWhetherItsQueueIsTheWholeOne() {
-        XCTAssertEqual(PlayerApp.quitCommand(queueComplete: true), .closeForQuit())
-        XCTAssertEqual(PlayerApp.quitCommand(queueComplete: false), .closeForQuit(queueIncomplete: true))
+    func testTheNextLaunchSaysOnceThatTheMusicIsGone() throws {
+        let suite = "music-at-quit-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MusicAtQuit.note(playing: true, privateSession: false, in: defaults)
+        XCTAssertTrue(MusicAtQuit.take(from: defaults))
+        XCTAssertFalse(MusicAtQuit.take(from: defaults))
+
+        MusicAtQuit.note(playing: true, privateSession: true, in: defaults)
+        XCTAssertFalse(MusicAtQuit.take(from: defaults))
+
+        MusicAtQuit.note(playing: true, privateSession: false, in: defaults)
+        MusicAtQuit.note(playing: false, privateSession: false, in: defaults)
+        XCTAssertFalse(MusicAtQuit.take(from: defaults))
     }
 
     func testPlayNextStartsAtOnceOnlyWithNothingToFollow() {

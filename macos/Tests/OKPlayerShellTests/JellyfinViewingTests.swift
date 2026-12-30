@@ -845,8 +845,8 @@ final class JellyfinViewingTests: XCTestCase {
         XCTAssertEqual(library.nextEpisode, episodes[1])
     }
 
-    /// Only a song of the library, which has a decoder of its own, leaves the queue incomplete.
-    func testAFilmThatWasAddedDoesNotMakeTheQueueIncomplete() {
+    /// Only a song of the library has a decoder of its own.
+    func testAFilmThatWasAddedIsNoMusic() {
         let title = movie()
         var answers: [(JellyfinReply) -> Void] = []
         let library = session { request, reply in
@@ -857,9 +857,9 @@ final class JellyfinViewingTests: XCTestCase {
             }
         }
         library.queueNext(title)
-        XCTAssertTrue(library.primaryQueueIsComplete)
+        XCTAssertFalse(library.musicIsOpen)
         answers.first?(JellyfinReply(queueStream: "okpjellyfin://row/A.mkv"))
-        XCTAssertTrue(library.primaryQueueIsComplete)
+        XCTAssertFalse(library.musicIsOpen)
     }
 }
 

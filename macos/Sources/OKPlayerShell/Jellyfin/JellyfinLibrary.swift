@@ -760,9 +760,8 @@ final class JellyfinLibrary {
     private var nextRow: String?
     /// The viewer has chosen what comes next: a film of Play Next, or whatever waits with nothing open.
     @ObservationIgnored private var nextIsChosen = false
-    /// The primary session cannot see an
-    /// independent album decoder. Never save a partial queue as the whole one.
-    var primaryQueueIsComplete: Bool { musicTrack == nil && !musicLoading }
+    /// An album plays or opens, in a decoder that the session does not see.
+    var musicIsOpen: Bool { musicTrack != nil || musicLoading }
     private(set) var viewingProblem: String?
     struct ContinueRemoval: Equatable {
         let title: String

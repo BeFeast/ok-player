@@ -1171,10 +1171,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let verification { verification.finish(status: "blocked_environment", error: message) }
         if smoke { shutdown(); exit(1) }
     }
-    /// The session keeps a video that waits for Play whatever an album or the server's queue does.
-    static func quitCommand(queueComplete: Bool) -> Command {
-        .closeForQuit(queueIncomplete: queueComplete ? nil : true)
-    }
     /// Play Next starts at once only when it has nothing to follow, not even a video that waits.
     static func playNextStarts(_ store: SessionStore) -> Bool {
         store.snapshot.source == nil && store.playlist.waitingAt == nil
@@ -1187,9 +1183,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusLayer.query = nil
         statusLayer.refresh()
         windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)
-        // The primary session owns this handoff. Never substitute a parked
-        // movie for the active, independently decoded Music queue.
-        if usesQueueResume { client?.dispatch(Self.quitCommand(queueComplete: jellyfinLibrary.primaryQueueIsComplete)) }
+        // The session keeps the queue of the film under an album. The album has a decoder of its
+        // own and does not come back: the next launch says so.
+        if usesQueueResume {
+            MusicAtQuit.note(playing: jellyfinLibrary.musicIsOpen, privateSession: client?.store.privateSession ?? true)
+            client?.dispatch(.closeForQuit())
+        }
         jellyfinLibrary.musicSession.stop()
         saveVideo.shutdown()
         MainActor.assumeIsolated {
