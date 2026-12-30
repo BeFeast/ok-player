@@ -5544,7 +5544,25 @@ mod tests {
             let cue = "1\n00:00:00,000 --> 00:00:02,000\nCUE\n";
             fs::write(root.path().join("Subs").join(name), cue).unwrap();
         }
-        for (preferred, expected) in [("", None), ("heb,he", Some("Hebrew"))] {
+        let cue = "1\n00:00:00,000 --> 00:00:02,000\nCUE\n";
+        let forced = root.path().join("Subs/1_Hebrew.forced.srt");
+        fs::write(&forced, cue).unwrap();
+        let beside = |name: &str| root.path().join(name);
+        for (neighbour, preferred, expected) in [
+            (None, "", None),
+            (None, "heb,he", Some("Hebrew")),
+            (Some("Film.en.srt"), "heb,he", Some("Hebrew")),
+            (Some("Film.en.srt"), "", Some("English")),
+            (Some("Film.srt"), "heb,he", Some("Film.srt")),
+            (Some("Film.scribe.srt"), "heb,he", Some("Scribe")),
+        ] {
+            for name in ["Film.en.srt", "Film.srt", "Film.scribe.srt"] {
+                if neighbour == Some(name) {
+                    fs::write(beside(name), cue).unwrap();
+                } else if beside(name).exists() {
+                    fs::remove_file(beside(name)).unwrap();
+                }
+            }
             let options = [
                 ("vo", "null"),
                 ("ao", "null"),
@@ -5573,7 +5591,8 @@ mod tests {
                 .iter()
                 .filter_map(|t| t.title.as_deref())
                 .collect();
-            assert_eq!(titles, ["Arabic", "English", "Hebrew"]);
+            let folder = ["Arabic", "English", "Hebrew", "Hebrew (Forced)"];
+            assert_eq!(titles[titles.len() - 4..], folder);
             let on = subtitles.iter().find(|track| track.selected);
             assert_eq!(
                 on.and_then(|t| t.title.as_deref()),

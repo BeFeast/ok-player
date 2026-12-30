@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::subtitle_kind::{SubtitleKind, kind_of};
 use crate::{media_formats, scribe_subtitles};
 
 #[derive(Debug, Default)]
@@ -18,7 +19,8 @@ pub struct Sidecar {
     pub title: String,
     pub language: Option<Language>,
     /// From a folder of subtitles, which often holds a dozen languages: it is
-    /// offered, but does not come on unless its language is preferred.
+    /// offered, but does not come on unless its language is preferred. See also
+    /// [`prefer_language`].
     pub offered_only: bool,
 }
 
@@ -126,14 +128,13 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
         return Sidecars::default();
     };
     let mut media_stems = HashSet::new();
+    let mut other_films = false;
     let mut folded_media_stems = HashSet::new();
     let mut index_stems = HashSet::new();
     let mut candidates = Vec::new();
     let mut audio_tracks = Vec::new();
     let generated = scribe_subtitles::generated_srt_sidecar_path(media_path);
-    let generated_stem = generated
-        .as_deref()
-        .and_then(|path| path.file_stem()?.to_str());
+    let generated_name = generated.as_deref().and_then(Path::file_name);
     for entry in entries.flatten() {
         let path = entry.path();
         let is_media = media_formats::is_media(&path);
@@ -167,27 +168,38 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
                 ));
             }
         } else if is_media {
+            other_films |= candidate_stem != stem && may_be_a_film(&path, candidate_stem);
             media_stems.insert(candidate_stem.to_owned());
             folded_media_stems.insert(candidate_stem.to_ascii_lowercase());
         } else if let Some(tags) = stem_suffix(stem, candidate_stem) {
             // Only the exact generated SRT name identifies Scribe. It is
             // neither a language nor a general-purpose suffix for other files.
-            let (exact, number) = further_copy(candidate_stem);
-            let is_generated = extension_is(&path, "srt")
-                && generated_stem.is_some_and(|expected| {
-                    expected.eq_ignore_ascii_case(candidate_stem)
-                        || (number.is_some() && expected.eq_ignore_ascii_case(exact))
-                });
-            let (title, language) = if is_generated {
-                let number = number
-                    .map(|number| format!(" {number}"))
-                    .unwrap_or_default();
-                (format!("Scribe{number}"), None)
-            } else if let Some((title, language)) = numbered_metadata(tags) {
-                // Without a language the file's own name says more than any word for it.
+            let is_generated = generated_name
+                .zip(path.file_name())
+                .is_some_and(|(expected, name)| expected.eq_ignore_ascii_case(name));
+            // Without a language the file's own name says more than any word for it.
+            let named = |(title, language): (String, Option<Language>)| {
                 let own = path.file_name().filter(|_| language.is_none());
                 let title = own.map_or(title, |name| name.to_string_lossy().into_owned());
                 (title, language)
+            };
+            let mut place = Place::Beside {
+                is_generated,
+                is_tagged: !tags.is_empty(),
+            };
+            let (title, language) = if is_generated {
+                ("Scribe".to_owned(), None)
+            } else if let Some(found) = metadata(tags) {
+                named(found)
+            } else if let Some((rest, number)) = further_copy(tags) {
+                place = Place::Copy(number);
+                if extension_is(&path, "srt") && rest.eq_ignore_ascii_case(GENERATED_TAG) {
+                    (format!("Scribe {number}"), None)
+                } else if let Some((title, language)) = metadata(rest) {
+                    named((format!("{title} {number}"), language))
+                } else {
+                    continue;
+                }
             } else {
                 continue;
             };
@@ -195,15 +207,7 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
                 index_stems.insert(candidate_stem.to_owned());
             }
             candidates.push((
-                (
-                    if number.is_some() {
-                        Found::Copy
-                    } else {
-                        Found::Beside
-                    },
-                    is_generated,
-                    !tags.is_empty(),
-                ),
+                place,
                 candidate_stem.to_owned(),
                 Sidecar {
                     path,
@@ -234,11 +238,10 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
     });
     audio_tracks.retain(|(_, candidate, _)| belongs_to_movie(candidate));
     if subtitles && !media_formats::is_audio(media_path) {
-        let alone = media_stems.iter().all(|other| other == stem);
         candidates.extend(in_subtitle_folders(
             directory,
             stem,
-            alone,
+            !other_films,
             belongs_to_movie,
         ));
     }
@@ -260,21 +263,41 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
 }
 
 /// Where a subtitle was found. This is also the order of the tracks: History keeps a track by its
-/// number, so what was found by earlier versions stays in front of what was not.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Found {
-    Beside,
-    Copy,
-    Folder,
+/// number, so what earlier versions found stays in front of what they did not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    Beside {
+        is_generated: bool,
+        is_tagged: bool,
+    },
+    /// A further download, by its number.
+    Copy(u8),
+    /// In a folder of subtitles, by [`order_in_folder`].
+    Folder(u8),
 }
 
-/// Order in the menu, stem and file of one found subtitle.
-type Candidate = ((Found, bool, bool), String, Sidecar);
+/// Place in the menu, stem and file of one found subtitle.
+type Candidate = (Place, String, Sidecar);
 
+/// What [`scribe_subtitles::generated_srt_sidecar_path`] puts after the name of the film.
+const GENERATED_TAG: &str = "scribe";
 /// Folders beside a film that hold its subtitles.
 const FOLDERS: [&str; 4] = ["subs", "subtitles", "sub", "subtitle"];
-/// Far more than any film has; a folder is not read further.
-const MAX_ENTRIES: usize = 2000;
+/// Far more than any film has.
+const MAX_IN_FOLDER: usize = 2000;
+
+/// Whether another file in the folder can be a film with subtitles of its own. What a Mac leaves on
+/// other disks, music and samples cannot.
+fn may_be_a_film(path: &Path, stem: &str) -> bool {
+    let name = stem.to_ascii_lowercase();
+    let is_sample = name
+        .strip_prefix("sample")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.', '_']))
+        || ["-sample", ".sample", "_sample"]
+            .iter()
+            .any(|end| name.ends_with(end));
+    !(media_formats::is_hidden_file(path) || media_formats::is_audio(path) || is_sample)
+}
 
 /// Subtitles in `Subs` and the like beside the film. A file there belongs to the
 /// film when it bears its name, or lies in a folder of that name (`Subs/Film/2_English.srt`).
@@ -286,61 +309,106 @@ fn in_subtitle_folders(
     belongs_to_movie: impl Fn(&str) -> bool,
 ) -> Vec<Candidate> {
     let mut found = Vec::new();
-    for folder in directories(directory) {
-        let name = folder.file_name().unwrap_or_default().to_string_lossy();
-        if !FOLDERS.iter().any(|known| name.eq_ignore_ascii_case(known)) {
-            continue;
-        }
-        let own = directories(&folder).into_iter().find(|path| {
-            path.file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case(stem))
-        });
-        for (folder, all) in [(Some(folder), alone), (own, true)] {
-            let Some(folder) = folder else { continue };
+    let is_known = |name: &str| FOLDERS.iter().any(|known| name.eq_ignore_ascii_case(known));
+    for folder in directories(directory, is_known) {
+        let own = directories(&folder, |name| name.eq_ignore_ascii_case(stem));
+        let folders =
+            std::iter::once((folder, alone)).chain(own.into_iter().map(|own| (own, true)));
+        for (folder, all) in folders {
             let files = subtitle_files(&folder);
-            let has_index = |stem: &str| {
-                files.iter().any(|path| {
-                    extension_is(path, "idx") && path.file_stem().is_some_and(|it| it == stem)
-                })
-            };
+            let indexes: HashSet<_> = files
+                .iter()
+                .filter(|path| extension_is(path, "idx"))
+                .filter_map(|path| path.file_stem())
+                .collect();
             for path in &files {
                 let Some(file_stem) = path.file_stem().and_then(|value| value.to_str()) else {
                     continue;
                 };
-                if extension_is(path, "sub") && has_index(file_stem) {
+                if extension_is(path, "sub")
+                    && path.file_stem().is_some_and(|it| indexes.contains(it))
+                {
                     continue;
                 }
                 let tagged = stem_suffix(stem, file_stem)
                     .filter(|_| belongs_to_movie(file_stem))
                     .and_then(numbered_metadata);
-                let Some((title, language)) =
-                    tagged.or_else(|| all.then(|| loose_metadata(file_stem)).flatten())
-                else {
+                let known = tagged.or_else(|| all.then(|| loose_metadata(file_stem)).flatten());
+                // `Brazilian.por.srt`: the language is clear, and what else it says is not.
+                let is_variant = known.is_none();
+                let Some((title, language)) = known.or_else(|| {
+                    let language = all.then(|| variant_language(file_stem)).flatten()?;
+                    Some((String::new(), Some(language)))
+                }) else {
                     continue;
                 };
-                let title = match language {
-                    Some(_) => title,
-                    None => path
-                        .file_name()
+                let title = if is_variant || language.is_none() {
+                    path.file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
-                        .into(),
-                };
-                let sidecar = Sidecar {
-                    path: path.clone(),
-                    title,
-                    language,
-                    offered_only: true,
+                        .into()
+                } else {
+                    title
                 };
                 found.push((
-                    (Found::Folder, false, language.is_some()),
+                    Place::Folder(order_in_folder(&title, is_variant)),
                     file_stem.to_owned(),
-                    sidecar,
+                    Sidecar {
+                        path: path.clone(),
+                        title,
+                        language,
+                        offered_only: true,
+                    },
                 ));
+                if found.len() >= MAX_IN_FOLDER {
+                    return found;
+                }
             }
         }
     }
     found
+}
+
+/// Of one language the full text goes first, then the one for the hard of hearing, then one whose
+/// name says more than we understand, and the forced one last.
+fn order_in_folder(title: &str, is_variant: bool) -> u8 {
+    match kind_of(SubtitleKind::default(), Some(title)).rank() {
+        2 => 3,
+        _ if is_variant => 2,
+        rank => rank,
+    }
+}
+
+/// Subtitles from a folder do not come on by themselves, but one in a language of `preferred` goes
+/// before files beside the film that are all in known languages. A file that does not tell its
+/// language, or a transcript, stays the first choice.
+pub fn prefer_language(sidecars: &mut [Sidecar], preferred: &str) {
+    let mut beside = sidecars
+        .iter()
+        .filter(|sidecar| !sidecar.offered_only)
+        .peekable();
+    if beside.peek().is_none() || beside.any(|sidecar| sidecar.language.is_none()) {
+        return;
+    }
+    for sidecar in sidecars {
+        let wanted = |language: Language| {
+            let mut codes = preferred.split(',').map(str::trim);
+            codes.any(|code| language.matches_code(code))
+        };
+        if sidecar.language.is_some_and(wanted) {
+            sidecar.offered_only = false;
+        }
+    }
+}
+
+fn variant_language(stem: &str) -> Option<Language> {
+    let mut tags = stem.rsplit('.').map(str::to_lowercase);
+    let language = tags.find(|tag| !["forced", "sdh", "cc", "hi"].contains(&tag.as_str()))?;
+    // The rest of the name must say something, or it was no variant.
+    tags.next()?;
+    (language.len() > 2)
+        .then(|| Language::from_tag(&language))
+        .flatten()
 }
 
 /// A name without the film in it: `English`, `2_English`, `eng.forced`, `3_Hebrew SDH`.
@@ -364,12 +432,13 @@ fn loose_metadata(stem: &str) -> Option<(String, Option<Language>)> {
     .find_map(|tags| numbered_metadata(&tags).filter(|(_, language)| language.is_some()))
 }
 
-fn directories(directory: &Path) -> Vec<PathBuf> {
+fn directories(directory: &Path, wanted: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut found: Vec<_> = entries(directory)
         .filter(|entry| {
-            entry
-                .file_type()
-                .is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()))
+            wanted(&entry.file_name().to_string_lossy())
+                && entry
+                    .file_type()
+                    .is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()))
         })
         .map(|entry| entry.path())
         .collect();
@@ -381,6 +450,7 @@ fn subtitle_files(directory: &Path) -> Vec<PathBuf> {
     entries(directory)
         .filter(|entry| {
             is_subtitle(&entry.path())
+                && !media_formats::is_hidden_file(entry.path())
                 && entry.file_type().is_ok_and(|kind| {
                     kind.is_file() || (kind.is_symlink() && entry.path().is_file())
                 })
@@ -390,11 +460,7 @@ fn subtitle_files(directory: &Path) -> Vec<PathBuf> {
 }
 
 fn entries(directory: &Path) -> impl Iterator<Item = fs::DirEntry> {
-    fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .take(MAX_ENTRIES)
+    fs::read_dir(directory).into_iter().flatten().flatten()
 }
 
 fn audio_metadata(tags: &str) -> Option<(String, Option<Language>)> {
@@ -476,28 +542,20 @@ pub fn named(media: Option<&Path>, path: &Path) -> Option<(String, Language)> {
         })
 }
 
-/// The name without the number of a further copy, and that number.
-fn further_copy(name: &str) -> (&str, Option<&str>) {
-    let (rest, number) = name.rsplit_once('.').unwrap_or(("", name));
-    let copy = !number.starts_with(['0', '+'])
-        && number.parse::<u8>().is_ok_and(|n| (2..=100).contains(&n));
-    if copy {
-        (rest, Some(number))
-    } else {
-        (name, None)
-    }
+/// The tags without the number of a further copy, and that number: a second download is saved as
+/// `Film.2.srt`, and `Film.en.2.srt` is a second one in English.
+fn further_copy(tags: &str) -> Option<(&str, u8)> {
+    let (rest, number) = tags.rsplit_once('.').unwrap_or(("", tags));
+    let copy = number.parse().ok().filter(|n| (2..=100).contains(n))?;
+    (!number.starts_with(['0', '+'])).then_some((rest, copy))
 }
 
-/// Like [`metadata`], for a file that may be a further copy: a second download
-/// is saved as `Film.2.srt`, and a server can send `Film.en.2.srt`.
 fn numbered_metadata(tags: &str) -> Option<(String, Option<Language>)> {
-    if let Some(found) = metadata(tags) {
-        return Some(found);
-    }
-    let (rest, number) = further_copy(tags);
-    let number = number?;
-    let (title, language) = metadata(rest)?;
-    Some((format!("{title} {number}"), language))
+    metadata(tags).or_else(|| {
+        let (rest, number) = further_copy(tags)?;
+        let (title, language) = metadata(rest)?;
+        Some((format!("{title} {number}"), language))
+    })
 }
 
 fn metadata(tags: &str) -> Option<(String, Option<Language>)> {
@@ -654,6 +712,7 @@ mod tests {
         let known = found(&library(&before), "Film.mkv");
         assert_eq!(known.len(), 4);
         let new = [
+            "Film.10.srt",
             "Film.2.srt",
             "Film.en.2.srt",
             "Film.scribe.2.srt",
@@ -661,7 +720,31 @@ mod tests {
         ];
         let now = found(&library(&[before.as_slice(), &new].concat()), "Film.mkv");
         assert_eq!(now[..4], known);
-        assert_eq!(now.len(), 8);
+        assert_eq!(
+            now[4..],
+            [
+                "Film.2.srt = Film.2.srt",
+                "Film.en.2.srt = English 2",
+                "Film.scribe.2.srt = Scribe 2",
+                "Film.10.srt = Film.10.srt",
+                "Subs/2_Arabic.srt = Arabic",
+            ]
+        );
+        // A film whose own name ends like a further copy.
+        let root = library(&[
+            "Movie.2.mkv",
+            "Movie.2.en.srt",
+            "Movie.2.srt",
+            "Movie.2.2.srt",
+        ]);
+        assert_eq!(
+            found(&root, "Movie.2.mkv"),
+            [
+                "Movie.2.srt = Movie.2.srt",
+                "Movie.2.en.srt = English",
+                "Movie.2.2.srt = Movie.2.2.srt",
+            ]
+        );
     }
 
     #[test]
@@ -690,6 +773,117 @@ mod tests {
                 "Subs/heb.srt = Hebrew",
             ]
         );
+    }
+
+    #[test]
+    fn in_a_folder_the_full_text_goes_before_the_one_for_the_deaf_and_the_forced_one() {
+        let root = library(&[
+            "Film.mkv",
+            "Film.en.forced.srt",
+            "Film.en.srt",
+            "Subs/English.forced.srt",
+            "Subs/English (SDH).srt",
+            "Subs/English.srt",
+            "Subs/Brazilian.por.srt",
+            "Subs/Simplified.chi.forced.srt",
+        ]);
+        assert_eq!(
+            found(&root, "Film.mkv"),
+            [
+                "Film.en.forced.srt = English (Forced)",
+                "Film.en.srt = English",
+                "Subs/English.srt = English",
+                "Subs/English (SDH).srt = English (SDH)",
+                "Subs/Brazilian.por.srt = Brazilian.por.srt",
+                "Subs/English.forced.srt = English (Forced)",
+                "Subs/Simplified.chi.forced.srt = Simplified.chi.forced.srt",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_another_film_makes_the_languages_in_subs_ambiguous() {
+        let one = [
+            "Film.mkv",
+            "Subs/2_English.srt",
+            "Subs/._3_Hebrew.srt",
+            "Subs/._Hebrew.srt",
+        ];
+        let english = ["Subs/2_English.srt = English"];
+        for other in [
+            "._Film.mkv",
+            ".Other.mkv",
+            "sample.mkv",
+            "Sample-Film.mkv",
+            "film-sample.mkv",
+            "theme.mp3",
+            "Film.ru.m4a",
+            "Film.mp4",
+        ] {
+            assert_eq!(
+                found(&library(&[one.as_slice(), &[other]].concat()), "Film.mkv"),
+                english,
+                "{other}"
+            );
+        }
+        for other in ["Other.mkv", "Sampler.mkv", "Free Sample.mkv"] {
+            assert!(
+                found(&library(&[one.as_slice(), &[other]].concat()), "Film.mkv").is_empty(),
+                "{other}"
+            );
+        }
+        assert!(
+            found(
+                &library(&[one.as_slice(), &["sample.mkv"]].concat()),
+                "sample.mkv"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_large_folder_of_a_series_loses_no_episode() {
+        let mut names = vec!["Show.E300.mkv".to_owned(), "Show.E1.mkv".to_owned()];
+        names.extend((1..=300).flat_map(|n| {
+            ["en", "he", "ru", "fr", "de", "es", "ja", "it"]
+                .map(|it| format!("Subs/Show.E{n}.{it}.srt"))
+        }));
+        let root = library(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        for film in ["Show.E1.mkv", "Show.E300.mkv"] {
+            assert_eq!(found(&root, film).len(), 8, "{film}");
+        }
+    }
+
+    #[test]
+    fn a_preferred_language_from_the_folder_wins_only_over_files_of_other_known_languages() {
+        for (beside, preferred, wins) in [
+            (&["Film.en.srt"][..], "he,heb", true),
+            (&["Film.en.srt", "Film.ru.srt"], "heb", true),
+            (&["Film.en.srt"], "", false),
+            (&["Film.en.srt"], "fr", false),
+            (&["Film.en.srt", "Film.srt"], "he", false),
+            (&["Film.en.srt", "Film.scribe.srt"], "he", false),
+            (&["Film.en.srt", "Film.2.srt"], "he", false),
+            (&[], "he", false),
+        ] {
+            let names = [&["Film.mkv", "Subs/Hebrew.srt", "Subs/Arabic.srt"], beside].concat();
+            let root = library(&names);
+            let mut sidecars = discover(&root.path().join("Film.mkv"));
+            prefer_language(&mut sidecars, preferred);
+            for sidecar in &sidecars[beside.len()..] {
+                let on = wins && sidecar.title == "Hebrew";
+                assert_eq!(
+                    sidecar.offered_only, !on,
+                    "{beside:?} {preferred} {}",
+                    sidecar.title
+                );
+            }
+            assert!(
+                sidecars[..beside.len()]
+                    .iter()
+                    .all(|sidecar| !sidecar.offered_only)
+            );
+        }
     }
 
     #[test]
