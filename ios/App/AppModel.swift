@@ -41,6 +41,13 @@ final class AppModel {
             guard let self else { return }
             self.link.setDiscovered(self.discovery.players)
         }
+        // Under the full-screen video SwiftUI does not tell the views that the scene has changed.
+        let center = NotificationCenter.default
+        for (name, isFront) in [(UIApplication.didEnterBackgroundNotification, false), (UIApplication.didBecomeActiveNotification, true)] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { isFront ? self?.enterForeground() : self?.enterBackground() }
+            }
+        }
         if memory.chosenID == own.player.id {
             link.choose(own.player.player)
             Task { await own.session.start() }
@@ -63,6 +70,7 @@ final class AppModel {
     }
 
     func enterBackground() {
+        guard active else { return }
         active = false
         own.video.enterBackground()
         discovery.stop()
