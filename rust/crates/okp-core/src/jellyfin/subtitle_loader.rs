@@ -290,9 +290,11 @@ impl SubtitleLoader {
     }
 
     /// The same film loads once more, and the engine has none of the files then. They stay, and are
-    /// given to it again. Nothing is asked for: that is for [`Self::begin`] or [`Self::resume`].
+    /// given to it again. Nothing is asked for: that is for [`Self::begin`] or [`Self::resume`], which
+    /// ask once more for a file that could not be read.
     pub fn loads_again(&mut self) {
         self.stop();
+        self.complete &= self.failed.is_empty();
         (self.given, self.given_at) = (0, None);
         self.unchecked = true;
     }
@@ -313,9 +315,9 @@ impl SubtitleLoader {
         self.files.retain(is_listed);
         self.failed
             .retain(|failed| listed.iter().any(|(index, _)| index == failed));
-        self.complete &= listed.iter().all(|(index, _)| {
-            self.failed.contains(index) || self.files.iter().any(|file| file.index == *index)
-        });
+        self.complete &= listed
+            .iter()
+            .all(|(index, _)| self.files.iter().any(|file| file.index == *index));
     }
 
     /// The film is gone, and its files with it.
@@ -533,6 +535,30 @@ mod tests {
         });
         assert_eq!(all(&mut loader), [0]);
         assert_eq!(log.try_iter().collect::<Vec<_>>(), [None, Some(0)]);
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_asked_for_when_the_film_has_loaded_again() {
+        for listed in [Some([(0, "heb"), (1, "rus"), (3, "eng")]), None] {
+            let mut loader = SubtitleLoader::default();
+            loader.begin_with(|index| match index {
+                None => Some(listing()),
+                Some(1) => None,
+                Some(_) => Some(json!({"srt":SRT})),
+            });
+            assert_eq!(all(&mut loader), [0, 3]);
+            assert_eq!(loader.failed(), [1]);
+            loader.loads_again();
+            loader.keep_only(listed.as_ref().map(|it| &it[..]));
+            assert_eq!(all(&mut loader), [0, 3]);
+            let (asked, log) = mpsc::channel();
+            loader.resume_with(move |index: Option<i32>, _: &dyn Fn() -> bool| {
+                let _ = asked.send(index);
+                Some(index.map_or_else(listing, |_| json!({"srt":SRT})))
+            });
+            assert_eq!(all(&mut loader), [1], "{listed:?}");
+            assert_eq!(log.try_iter().collect::<Vec<_>>(), [None, Some(1)]);
+        }
     }
 
     /// A styled file can take two requests, and the second is not made after a stop.
