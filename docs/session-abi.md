@@ -679,6 +679,11 @@ snapshot from a query gives the session's state as of the drain.
 `film_repeated {}` says that a film of a server played to its end and begins
 again in the same open stream: the source stays and `status` never says `ended`.
 A shell that keeps the place in the film marks it as watched and follows it on.
+`film_ended {source, duration?}` says that `source` played to its honest end,
+before any event of what follows. The queue can open the next item at once:
+`status` then never says `ended`, and the snapshot already shows that item. An
+item that failed, broke off, was left with Next, or repeats in its open stream
+has no such event.
 `film_cut_short {place}` says that the connection to the server broke, with the
 place that was last played: `time_pos` can have been the target of a seek that
 never arrived.

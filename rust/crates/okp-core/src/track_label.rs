@@ -9,7 +9,11 @@ use crate::subtitle_format::{self, SubtitlePresetFormat};
 
 /// The primary name shown for a track: its title, else its language code, else
 /// a `Track {id}` placeholder. Blank or whitespace-only values count as absent.
+/// A transcript that came from Scribe is named by that: its file has a code for a name (#1814).
 pub fn primary_track_name(id: i64, title: Option<&str>, lang: Option<&str>) -> String {
+    if title.is_some_and(crate::scribe_jobs::is_text_file) {
+        return "Scribe".to_owned();
+    }
     clean(title)
         .or_else(|| clean(lang))
         .unwrap_or_else(|| format!("Track {id}"))
@@ -415,6 +419,19 @@ mod tests {
             audio_track_label(2, Some("Commentary"), Some("en"), None, None),
             "Commentary · EN"
         );
+    }
+
+    #[test]
+    fn a_transcript_of_scribe_is_named_by_it() {
+        let file = format!("{}.srt", "4e36a49a996de7b7".repeat(4));
+        let label = |title: &str, lang| {
+            subtitle_track_label(2, Some(title), lang, Some("subrip"), None, true, false)
+        };
+        assert_eq!(label(&file, None), "Scribe · SRT · External");
+        assert_eq!(label(&file, Some("rus")), "Scribe · RUS · SRT · External");
+        assert_eq!(primary_track_name(2, Some(&file), None), "Scribe");
+        // A file of the viewer keeps its name.
+        assert_eq!(label("4e36a49a.srt", None), "4e36a49a.srt · SRT · External");
     }
 
     #[test]

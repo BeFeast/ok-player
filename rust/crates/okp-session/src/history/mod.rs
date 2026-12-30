@@ -35,7 +35,7 @@ mod writer;
 
 pub(crate) use karaoke_badges::KaraokeBadges;
 pub use okp_core::settings::HistoryRetention;
-pub use shell::{ShellHistory, apply_mpv_file_choices};
+pub use shell::{ShellHistory, apply_mpv_file_choices, mpv_file_choices};
 pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore, OpenRestore, media_is_there};
 pub use wire::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
@@ -924,6 +924,7 @@ impl SessionHistory {
         engine: &dyn Engine,
         queue: &mut Coalescer,
         now: Instant,
+        before_subtitles: &mut dyn FnMut(&FileChoices),
     ) {
         let snapshot = machine.snapshot();
         let title = match (&self.current, report.title) {
@@ -941,7 +942,7 @@ impl SessionHistory {
         };
         let followed = self.observe(observed, queue, now);
         if let Some(choices) = followed.apply {
-            apply_file_choices(&choices, &snapshot.tracks, engine, queue);
+            apply_file_choices(&choices, &snapshot.tracks, engine, queue, before_subtitles);
         }
     }
 
@@ -2177,12 +2178,14 @@ fn apply_file_choices(
     tracks: &[TrackInfo],
     engine: &dyn Engine,
     queue: &mut Coalescer,
+    before_subtitles: &mut dyn FnMut(&FileChoices),
 ) {
     let choices = FileChoices::for_loaded_file(choices, |kind, id| {
         tracks
             .iter()
             .any(|track| track.kind == kind && track.id == id)
     });
+    before_subtitles(&choices);
     for (kind, selection) in [
         (TrackKind::Audio, choices.audio),
         (TrackKind::Subtitle, choices.subtitle),

@@ -412,6 +412,8 @@ struct PlayerState {
     playlist: SessionPlaylist,
     /// A film of a server that repeats in its open stream.
     round: okp_session::repeat_round::RepeatRound,
+    /// The page of this source generation has ended while it repeats, and begins again or not.
+    page_end: Option<(u64, okp_session::repeat_round::PageEnd)>,
     /// Hands Up Next over from one start to the next (#993).
     queue_resume: okp_session::queue_handoff::ShellQueueResume,
     /// The queue that waited when a private session began, as it was.

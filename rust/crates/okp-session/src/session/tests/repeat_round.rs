@@ -100,6 +100,8 @@ fn each_round_counts_once_and_nothing_is_opened_or_shown_as_ended() {
             events.extend(session.drain_events());
         }
         assert_eq!(rounds(&events), 3);
+        let ended = |event: &Event| matches!(event, Event::FilmEnded { .. });
+        assert!(!events.iter().any(ended), "a round is not told twice");
         assert!(!told_ended(&events), "{events:?}");
         assert_eq!(session.snapshot().status, Status::Playing);
         assert_eq!(opens(&engine), 1);
@@ -115,6 +117,8 @@ fn fails_with(session: &Session, engine: &FakeState, message: &str) {
     assert!(wait_for(|| session.snapshot().status == Status::Ended));
     assert_eq!(session.snapshot().end_reason, Some(EndReason::Error));
     let events = session.drain_events();
+    let ended = |event: &Event| matches!(event, Event::FilmEnded { .. });
+    assert!(!events.iter().any(ended), "it broke off");
     let failures: Vec<_> = events
         .iter()
         .filter_map(|event| match event {

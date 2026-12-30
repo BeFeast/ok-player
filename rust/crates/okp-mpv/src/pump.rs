@@ -31,6 +31,7 @@ use crate::player::{
     VideoDimensions, WaylandPresentationFeedback, audio_device_selected,
     audio_devices_from_entries, end_file_reason, media_info_with_source, played_end_reason,
 };
+use crate::subtitle_layout::LayoutRecord;
 
 /// Properties the pump observes so mpv wakes it (and refreshes the snapshot)
 /// whenever any of them changes. Most use `MPV_FORMAT_NONE` and are re-read on
@@ -280,6 +281,7 @@ struct PumpShared {
     decoder_warning_reported: AtomicBool,
     auto_load_external_subtitles: Arc<AtomicBool>,
     software_rotation: Arc<SoftwareRotation>,
+    subtitle_layout: LayoutRecord,
     /// The highest playlist entry id known or reserved for this engine. libmpv
     /// allocates entry ids in increasing order, so the next queued load gets at
     /// least `entry_floor + 1` (#769, #1162).
@@ -321,12 +323,14 @@ impl EventPump {
         handle: NonNull<ffi::mpv_handle>,
         auto_load_external_subtitles: Arc<AtomicBool>,
         software_rotation: Arc<SoftwareRotation>,
+        subtitle_layout: LayoutRecord,
     ) -> Self {
         Self::start_with_audio_devices(
             handle,
             true,
             auto_load_external_subtitles,
             software_rotation,
+            subtitle_layout,
         )
     }
 
@@ -334,12 +338,14 @@ impl EventPump {
         handle: NonNull<ffi::mpv_handle>,
         auto_load_external_subtitles: Arc<AtomicBool>,
         software_rotation: Arc<SoftwareRotation>,
+        subtitle_layout: LayoutRecord,
     ) -> Self {
         Self::start_with_audio_devices(
             handle,
             false,
             auto_load_external_subtitles,
             software_rotation,
+            subtitle_layout,
         )
     }
 
@@ -348,6 +354,7 @@ impl EventPump {
         observe_audio_devices: bool,
         auto_load_external_subtitles: Arc<AtomicBool>,
         software_rotation: Arc<SoftwareRotation>,
+        subtitle_layout: LayoutRecord,
     ) -> Self {
         let shared = Arc::new(PumpShared {
             presentation_log: std::env::var_os("OKP_PRESENT_LOG").is_some(),
@@ -367,6 +374,7 @@ impl EventPump {
             decoder_warning_reported: AtomicBool::new(false),
             auto_load_external_subtitles,
             software_rotation,
+            subtitle_layout,
             entry_floor: AtomicI64::new(0),
             subtitles_asked: Mutex::new(Vec::new()),
             subtitle_loaders: Mutex::new(Vec::new()),
@@ -851,6 +859,7 @@ fn drain_events(
                 &shared.reader,
                 event,
                 shared.auto_load_external_subtitles.load(Ordering::Acquire),
+                &shared.subtitle_layout,
             ),
             ffi::MPV_EVENT_SHUTDOWN => {
                 lifecycle.push(MpvEvent::Shutdown);

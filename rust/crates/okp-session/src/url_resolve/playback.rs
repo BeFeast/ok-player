@@ -793,4 +793,101 @@ printf '%s\n' '{{"title":"Initial","duration":1800,"url":"http://127.0.0.1:9/ini
             "private session must never pass cookies: {calls}"
         );
     }
+
+    /// Answers with the part of `file` that is asked for.
+    fn range_host(file: Vec<u8>) -> u16 {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+                let (mut from, mut to) = (0, file.len() - 1);
+                while let Some(Ok(line)) = lines.next()
+                    && !line.is_empty()
+                {
+                    let line = line.to_ascii_lowercase();
+                    if let Some(range) = line.strip_prefix("range: bytes=") {
+                        let (first, last) = range.split_once('-').unwrap();
+                        from = first.parse().unwrap();
+                        to = last.trim().parse().unwrap_or(to).min(to);
+                    }
+                }
+                let part = file.get(from..=to).unwrap_or_default();
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\n\
+                     Content-Range: bytes {from}-{to}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    file.len(),
+                    part.len()
+                );
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(part);
+            }
+        });
+        port
+    }
+
+    /// Repeat One of the Linux app (#1764): the same addresses go through the loader of this
+    /// player once more, and every time the video plays to its end.
+    #[test]
+    fn a_stream_that_is_loaded_again_from_the_same_addresses_plays_to_its_end() {
+        let samples = 8_000 * 2 * 2_u32;
+        let mut sound = b"RIFF".to_vec();
+        sound.extend((36 + samples).to_le_bytes());
+        sound.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        sound.extend(8_000_u32.to_le_bytes());
+        sound.extend(16_000_u32.to_le_bytes());
+        sound.extend(b"\x02\0\x10\0data");
+        sound.extend(samples.to_le_bytes());
+        sound.resize(44 + samples as usize, 0);
+        let port = range_host(sound);
+        let stream = parse_yt_dlp_json(
+            &format!(
+                r#"{{"title":"Video","duration":2,"requested_formats":[{{"url":"http://127.0.0.1:{port}/v","vcodec":"avc1","acodec":"none"}},{{"url":"http://127.0.0.1:{port}/a","vcodec":"none","acodec":"opus"}}]}}"#
+            ),
+            PAGE,
+        )
+        .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let silent = [("ao".to_owned(), "null".to_owned())];
+        let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+        mpv.start_event_pump();
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), vec![]);
+        let mut playback = ResolvedPlayback::default();
+        playback.configure(&mpv, folder.path());
+        for round in 0..3 {
+            playback.clear();
+            let mut completion = ResolveCompletion {
+                generation: 0,
+                original_url: PAGE.to_owned(),
+                resume_from: None,
+                request_id: 1,
+                outcome: Ok(stream.clone()),
+                signed_in: false,
+                probed_tracks: None,
+            };
+            let target = playback.load(&mpv, &resolver, &mut completion).unwrap();
+            assert!(target.unwrap().contains("okpyt://"), "round {round}");
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            let ended = 'end: loop {
+                assert!(Instant::now() < deadline, "round {round} never ended");
+                for event in playback.take_entry_events(&mpv, &mut resolver) {
+                    if let MpvEvent::EndFile {
+                        reason,
+                        last_duration,
+                        ..
+                    } = event.event
+                    {
+                        assert!(reason.is_eof(), "round {round}: {reason:?}");
+                        break 'end last_duration;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert_eq!(playback.end(&mut resolver, ended), VodEnd::Complete);
+            let place = mpv.last_place().unwrap_or_default();
+            assert!(place > 1.0, "round {round} played to {place} only");
+        }
+    }
 }
