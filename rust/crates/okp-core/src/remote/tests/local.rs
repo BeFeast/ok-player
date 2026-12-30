@@ -104,6 +104,9 @@ impl Server {
             return json!({"User":{"Name":"Viewer","Id":Uuid::from_u128(21)},
                 "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"});
         }
+        if line.contains("/Users/Me") {
+            return json!({"Name":"Viewer","Id":Uuid::from_u128(21)});
+        }
         if line.contains("/UserViews") {
             return list(libraries.to_vec());
         }
