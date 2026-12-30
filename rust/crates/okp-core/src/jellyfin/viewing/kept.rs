@@ -170,8 +170,9 @@ pub fn place_left(stream: &str) -> Option<f64> {
     places.with(|kept| {
         kept.forget_cleared();
         let mark = kept.profile.as_ref()?.place_in(item, &file)?;
+        // It is 0 in a film that was seen to its end.
         let inside = mark.position > 0.0 && mark.position < mark.duration;
-        (!mark.finished && inside).then_some(mark.position)
+        inside.then_some(mark.position)
     })
 }
 
