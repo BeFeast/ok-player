@@ -22,6 +22,11 @@ impl Selection {
             subtitle: None,
         }
     }
+
+    /// Whether it names a sound, and whether it names subtitles or none of them.
+    pub(super) fn names(&self) -> (bool, bool) {
+        (self.audio.is_some(), self.subtitle.is_some())
+    }
 }
 
 /// A subtitle file of the server that was chosen on the page of the film.

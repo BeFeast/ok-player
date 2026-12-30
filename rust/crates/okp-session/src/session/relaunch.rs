@@ -243,6 +243,9 @@ impl Relaunch {
             for slot in slots {
                 let _ = queue_resume::clear_in(profile, *slot);
             }
+            if slots.len() == SLOTS.len() {
+                let _ = okp_core::jellyfin::forget_viewers(profile);
+            }
         }
     }
 
@@ -533,11 +536,13 @@ impl State {
             unshown = Some(document);
             Box::new(move || stored.read())
         };
+        let folder = profile.clone();
         let send = self.relaunch.start_read();
         self.relaunch.unshown = unshown;
         let result = thread::Builder::new()
             .name("queue-resume".into())
             .spawn(move || {
+                okp_core::jellyfin::learn_viewers(&folder);
                 if let Ok(answer) = read() {
                     let _ = send.send(answer.map_or(Read::Stale, Read::Queue));
                 }
@@ -745,6 +750,10 @@ impl State {
         }
         if policy {
             self.playlist.hold_added();
+            // An answer on its way is one from before this policy.
+            if self.relaunch.rows.take().is_some() {
+                self.relaunch.asks_again = true;
+            }
         }
         let closes = open.as_ref().is_some_and(goes);
         let changed = if closes {
@@ -1252,7 +1261,14 @@ impl State {
         let mut of_others = Vec::new();
         for (row, stream) in result.unwrap_or_default() {
             if waits_for_account(&stream) {
-                of_others.push(row);
+                if okp_core::jellyfin::is_row_of_another_viewer(&stream) {
+                    of_others.push(row);
+                }
+                continue;
+            }
+            // A policy has ended it since it was given out.
+            if self.playlist.is_added(&row) && okp_core::jellyfin::resume_pin(&stream).is_none() {
+                self.relaunch.asks_again = true;
                 continue;
             }
             let stream = PlaylistItem::Url(stream);
@@ -1619,6 +1635,7 @@ impl Session {
         // waiting for the worker. A cancelled or late save cannot be published.
         let written = if waits { Slot::YouTube } else { slot(&queue) };
         let folder = profile.clone();
+        let films = queue.jellyfin_refs();
         let (send, receive) = mpsc::channel();
         let _ = thread::Builder::new()
             .name("queue-quit".into())
@@ -1632,6 +1649,8 @@ impl Session {
                     return rejected(RejectReason::Unavailable);
                 }
                 let _ = queue_resume::clear_others(&folder, written);
+                let profiles = films.iter().map(|film| &*film.profile);
+                let _ = okp_core::jellyfin::save_viewers(&folder, profiles);
             }
         } else {
             return rejected(RejectReason::Unavailable);

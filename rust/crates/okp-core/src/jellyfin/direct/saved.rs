@@ -300,10 +300,15 @@ struct Ticket {
     place: Option<PlaceOf>,
     /// The tracks that were chosen on the page of the film. They are kept here and written nowhere.
     chosen: Option<Chosen>,
+    /// Those that the server has not told the addresses of yet.
+    wanted: Option<options::Selection>,
     /// The viewer added it with Play Next. It lives on its own, and no replacement of the queue ends it.
     own: Option<Arc<()>>,
     /// A new content policy has not looked at it yet. Until then it says nothing and opens nothing.
     held: bool,
+    /// How often the player has changed the rules since the row is there, and how many of these changes
+    /// the client had heard of when its last policy began. The end of an earlier one releases nothing.
+    changes: (u64, u64),
     /// Goes up with each policy. An open that began before does not write over what came since.
     policies: u64,
     /// The client that gave it out.
@@ -358,9 +363,18 @@ pub fn hold_added_rows<'a>(locations: impl Iterator<Item = &'a str>) {
     for location in locations {
         if let Some(entry) = map.get_mut(location).filter(|entry| entry.own.is_some()) {
             entry.held = true;
+            entry.changes.0 += 1;
             entry.policies += 1;
         }
     }
+}
+
+/// Whether the viewer has chosen the sound of this row on the page of the film, and the subtitles. What
+/// was picked in the film before it does not go before that.
+pub fn names_tracks(location: &str) -> (bool, bool) {
+    let map = registry();
+    let selection = map.get(location).and_then(Ticket::selection);
+    selection.map_or((false, false), options::Selection::names)
 }
 
 /// The tracks that were chosen on the page of a film of Play Next, for when its row gets another
@@ -376,26 +390,27 @@ impl std::fmt::Debug for RowTracks {
 
 pub fn row_tracks(location: &str) -> Option<RowTracks> {
     let map = registry();
-    let chosen = map.get(location)?.chosen.as_ref()?;
-    Some(RowTracks(chosen.selection.clone()))
+    map.get(location)?.selection().cloned().map(RowTracks)
 }
 
-/// Choose them once more for the address that the row has now. Asks the server.
+/// Choose them once more for the address that the row has now. Asks the server. When that says nothing
+/// or refuses the film, they are chosen with the next policy that allows it.
 pub fn choose_row_tracks(location: &str, tracks: &RowTracks) -> bool {
-    let Some(entry) = ticket(location).filter(|entry| entry.state == State::Ready) else {
-        return false;
-    };
-    let Some(server) = entry.server.upgrade() else {
-        return false;
-    };
-    let pin = &entry.pin;
-    let Ok((initial, audio)) = options::chosen(&server, pin.item, &pin.edition, &tracks.0) else {
-        return false;
-    };
+    let chosen = ticket(location)
+        .filter(|entry| entry.state == State::Ready)
+        .and_then(|entry| {
+            let (server, pin) = (entry.server.upgrade()?, &entry.pin);
+            options::chosen(&server, pin.item, &pin.edition, &tracks.0).ok()
+        });
     let mut map = registry();
     let Some(entry) = map.get_mut(location).filter(|entry| entry.lives()) else {
         return false;
     };
+    let Some((initial, audio)) = chosen else {
+        entry.wanted = Some(tracks.0.clone());
+        return false;
+    };
+    entry.wanted = None;
     entry.chosen = Some(Chosen {
         selection: tracks.0.clone(),
         initial: Arc::new(initial),
@@ -690,8 +705,10 @@ impl Batch {
                     None
                 },
                 chosen: None,
+                wanted: None,
                 own: None,
                 held: false,
+                changes: (0, 0),
                 policies: 0,
                 client: owner.client.clone(),
                 server: Arc::downgrade(server),
@@ -827,6 +844,7 @@ impl Playlists {
         let mut held = false;
         for entry in self.client.added(&mut registry()) {
             entry.held = true;
+            entry.changes.1 = entry.changes.0;
             entry.policies += 1;
             held = true;
         }
@@ -854,6 +872,9 @@ impl Playlists {
         }
         let (rows, away) = allowed_rows(server, &items)?;
         for entry in self.client.added(&mut registry()) {
+            if entry.changes.0 != entry.changes.1 {
+                continue; // the viewer has changed the rules once more, and the next policy looks at it
+            }
             entry.held = false;
             entry.policies += 1;
             entry.profile = profile.unwrap_or_default().to_owned();
@@ -872,7 +893,22 @@ impl Playlists {
             entry.pin.title.clear();
             entry.open_error = away.contains(&item).then_some(OpenError::Away);
         }
+        self.choose_wanted();
         Ok(())
+    }
+
+    /// The tracks of the page for the films that could not have them before.
+    fn choose_wanted(&self) {
+        let client = Arc::downgrade(&self.client.0);
+        let wanted: Vec<_> = registry()
+            .iter()
+            .filter(|(_, entry)| entry.own.is_some() && entry.client.ptr_eq(&client))
+            .filter(|(_, entry)| !entry.held && entry.state == State::Ready)
+            .filter_map(|(row, entry)| Some((row.clone(), RowTracks(entry.wanted.clone()?))))
+            .collect();
+        for (row, tracks) in wanted {
+            choose_row_tracks(&row, &tracks);
+        }
     }
 
     pub(in crate::jellyfin) fn prepare(
@@ -882,6 +918,8 @@ impl Playlists {
         account: &str,
         profile: &str,
         sources: Vec<PlaylistSource>,
+        // One film that is refused now keeps none of the others from opening.
+        one_by_one: bool,
     ) -> Result<Value, Failure> {
         if !(1..=MAX_ENTRIES).contains(&sources.len()) {
             return Err(Failure::InvalidRequest);
@@ -902,7 +940,15 @@ impl Playlists {
             pins.push((*item, edition));
         }
         let ids = pins.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-        let rows = listed_rows(server, &ids)?;
+        let rows = if one_by_one {
+            let (rows, away) = allowed_rows(server, &ids)?;
+            if !away.is_empty() {
+                return Err(Failure::Unavailable); // asked again once the server is there
+            }
+            rows
+        } else {
+            listed_rows(server, &ids)?
+        };
         let owner = Owner {
             profile,
             account,
@@ -962,7 +1008,7 @@ impl Playlists {
         let index = index
             .filter(|_| sources.len() > 1)
             .ok_or(Failure::NoDirectPlay)?;
-        let mut reply = self.prepare(server, places, account, profile, sources)?;
+        let mut reply = self.prepare(server, places, account, profile, sources, false)?;
         // It may have gone between the two answers.
         if reply["playlistStreams"][index]
             .as_str()
@@ -1031,8 +1077,9 @@ fn allowed_rows(
 ) -> Result<(HashMap<Uuid, Value>, HashSet<Uuid>), Failure> {
     let mut rows = HashMap::new();
     let mut away = HashSet::new();
-    let one_by_one: Vec<_> = items.iter().map(std::slice::from_ref).collect();
-    for asked in std::iter::once(items).chain(one_by_one) {
+    // The half that one refused title stands in is asked for again in halves.
+    let mut owed = vec![items];
+    while let Some(asked) = owed.pop() {
         match listed_rows(server, asked) {
             Ok(found) => rows.extend(found),
             Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
@@ -1041,11 +1088,11 @@ fn allowed_rows(
                 away.extend(items.iter().filter(|item| !rows.contains_key(item)));
                 break;
             }
-            Err(_) if items.len() > 1 => continue,
+            Err(_) if asked.len() > 1 => {
+                let (first, second) = asked.split_at(asked.len() / 2);
+                owed.extend([second, first]);
+            }
             Err(_) => {}
-        }
-        if asked.len() == items.len() {
-            break;
         }
     }
     Ok((rows, away))
@@ -1058,6 +1105,12 @@ impl Ticket {
                 .server
                 .upgrade()
                 .is_some_and(|server| !server.stopped())
+    }
+
+    /// The tracks of the page, whether the server has told their addresses or not.
+    fn selection(&self) -> Option<&options::Selection> {
+        let chosen = self.chosen.as_ref().map(|chosen| &chosen.selection);
+        chosen.or(self.wanted.as_ref())
     }
 
     fn keep(&mut self) {

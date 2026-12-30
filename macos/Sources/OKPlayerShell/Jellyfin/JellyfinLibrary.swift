@@ -469,6 +469,14 @@ final class JellyfinLibrary {
     @ObservationIgnored private(set) var policyTurn = 0
     /// Titles of Play Next whose rows the core has not given out yet.
     @ObservationIgnored private var pendingRows = 0
+    /// Rows that came while a policy was on its way. The session holds the titles that it has by then, and
+    /// would show these by name.
+    @ObservationIgnored private var lateRows: [() -> Void] = []
+    /// Goes up when the viewer signs out or the sign-in has ended. An account that is only put aside, as
+    /// for a private session, comes back, and what waits for it stays.
+    @ObservationIgnored private(set) var accountEnds = 0
+    /// The account of a private session is another sign-in than the one from before it.
+    var detachesInPrivate: Bool { sessionStore != nil }
     /// The viewer asked for a refresh while it was on its way, perhaps after a library was hidden.
     @ObservationIgnored private var refreshesAgain = false
     @ObservationIgnored private var afterPolicy: [(request: [String: Any], reply: (JellyfinReply) -> Void)] = []
@@ -897,7 +905,7 @@ final class JellyfinLibrary {
         // Closing the local client is different from revoking the device on
         // the server. Keep the saved sign-in through temporary failures.
         let disconnect = applyingVisibility || user != nil
-        reset()
+        reset(returns: true)
         if disconnect { send(["action": "disconnect"]) { _ in } }
         canRetryRestore = retry
         needsFreshLogin = !retry
@@ -1047,6 +1055,7 @@ final class JellyfinLibrary {
         policyProblem = nil
         applyingVisibility = false
         busy = false
+        addLateRows()
         guard let film = followed, !privateSession, viewingWritable else { return }
         followed = nil
         guard armed == nil, film.sample.stream != clearedStream else { return }
@@ -1072,6 +1081,7 @@ final class JellyfinLibrary {
         policyProblem = (error ?? "Couldn’t verify access to your library.") + " You are still signed in to Jellyfin."
         applyingVisibility = false
         busy = false
+        addLateRows()
         policyTries += 1
         later(Self.policyRetry) { [weak self, epoch = account, tries = policyTries] in
             guard let self, epoch == account, tries == policyTries else { return }
@@ -1153,7 +1163,7 @@ final class JellyfinLibrary {
         } catch {
             if restoring || usingSavedLogin {
                 send(["action": "disconnect"]) { _ in }
-                reset()
+                reset(returns: true)
                 canRetryRestore = true
                 sessionNotice = "Couldn’t read the Jellyfin private library list. Check its configuration, then retry."
                 return
@@ -2342,8 +2352,11 @@ final class JellyfinLibrary {
         send(["action": "logout"]) { _ in }
     }
 
-    private func reset() {
+    /// `returns`: the same sign-in is still there, and is taken up again.
+    private func reset(returns: Bool = false) {
         sessionGeneration += 1
+        if user != nil, !returns { accountEnds += 1 }
+        lateRows = []
         restoring = false
         usingSavedLogin = false
         canRetryRestore = false
@@ -2696,13 +2709,13 @@ extension JellyfinLibrary {
             } else if sessionStore != nil {
                 // Detach even a fully restored account before entering Private.
                 // Only the regular profile can read and reverify its grant.
-                reset()
+                reset(returns: true)
                 send(["action": "disconnect"]) { _ in }
                 server = ""
                 useConfiguredServerIfEmpty()
                 if !guest { restoreSignIn() }
             } else if previewing {
-                reset()
+                reset(returns: true)
             }
         }
         var rounds = batch?.events.filter { $0 == .filmRepeated }.count ?? 0
@@ -2990,9 +3003,20 @@ extension JellyfinLibrary {
                 problem = reply.error ?? "Could not add this title to Up Next."
                 return
             }
-            nextTitles[stream] = item
-            playNext(MediaSource(kind: .url, location: stream))
+            let add = { [weak self] in
+                guard let self else { return }
+                nextTitles[stream] = item
+                playNext(MediaSource(kind: .url, location: stream))
+            }
+            if applyingVisibility || payingPolicy { lateRows.append(add) } else { add() }
         }
+    }
+
+    /// The core has looked at them by now, or holds them until it has.
+    private func addLateRows() {
+        let rows = lateRows
+        lateRows = []
+        rows.forEach { $0() }
     }
 
     /// The session tells its queue. `row`: the one after what plays, or the one that waits for Play.

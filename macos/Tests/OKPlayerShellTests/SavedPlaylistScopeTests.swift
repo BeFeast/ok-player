@@ -2,7 +2,76 @@ import AppKit
 import XCTest
 @testable import OKPlayerShell
 
+private final class SavedSignIn: JellyfinSessionStore {
+    func read(_ completion: @escaping (Result<JellyfinSavedSession?, Error>) -> Void) {
+        completion(.success(JellyfinSavedSession(server: "https://media.example", credential: "saved")))
+    }
+    func save(_: JellyfinSavedSession, completion: @escaping (Bool) -> Void) { completion(true) }
+    func forget(_ completion: @escaping (Bool) -> Void) { completion(true) }
+}
+
 final class SavedPlaylistScopeTests: XCTestCase {
+    /// The installed player keeps its sign-in, and puts the account aside for a private session. That is no
+    /// sign-out: what waits for the account comes back with it.
+    @MainActor
+    func testAPrivateSessionIsNoSignOut() throws {
+        let ended = Command.playlist(action: .libraryChanged(change: .signedOut))
+        let entered = Command.playlist(action: .libraryChanged(change: .privateSession))
+        for (syncsFirst, signsIn) in [(false, false), (true, false), (false, true), (true, true)] {
+            let fixture = try Fixture()
+            defer { fixture.close() }
+            let app = fixture.app, library = app.jellyfinLibrary, rows = fixture.live
+            library.signOut()
+            library.configureSignInStore(SavedSignIn())
+            XCTAssertEqual(library.user, "Viewer")
+            app.browser.playlists.syncScope()
+            func turn(private guest: Bool) {
+                fixture.live = rows
+                fixture.commands = []
+                let batch = EventBatch(schemaVersion: 1, events: [.history(event: .privateSession(enabled: guest))])
+                app.client?.store.apply(batch)
+                if syncsFirst { app.browser.playlists.syncScope() }
+                // As every batch of the session does.
+                library.observePlayback(SessionSnapshot(), privateSession: guest)
+                app.browser.playlists.syncScope()
+            }
+            turn(private: true)
+            XCTAssertNil(library.user)
+            XCTAssertEqual(fixture.commands, [entered], "syncs first: \(syncsFirst)")
+            if signsIn {
+                library.connect(password: "fixture")
+                XCTAssertNotNil(library.user)
+                app.browser.playlists.syncScope()
+            }
+            turn(private: false)
+            XCTAssertEqual(library.user, "Viewer", "the sign-in from before is back")
+            XCTAssertFalse(fixture.commands.contains(ended), "syncs first: \(syncsFirst), signs in: \(signsIn)")
+            fixture.live = rows
+            fixture.commands = []
+            library.signOut()
+            XCTAssertEqual(fixture.commands, [ended], "and this is one")
+        }
+    }
+
+    /// Another sign-in, made in the private session, ends there. The films from before wait for theirs.
+    @MainActor
+    func testASignOutInAPrivateSessionIsNotToldOfTheAccountFromBefore() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let app = fixture.app, library = app.jellyfinLibrary, rows = fixture.live
+        library.signOut()
+        library.configureSignInStore(SavedSignIn())
+        let batch = EventBatch(schemaVersion: 1, events: [.history(event: .privateSession(enabled: true))])
+        app.client?.store.apply(batch)
+        library.observePlayback(SessionSnapshot(), privateSession: true)
+        library.connect(password: "fixture")
+        app.browser.playlists.syncScope()
+        fixture.live = rows
+        fixture.commands = []
+        library.signOut()
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .privateSession))])
+    }
+
     @MainActor
     func testSignOutPurgesPriorAndUpcomingEditionsWithoutRestartingLocalPlayback() throws {
         let fixture = try Fixture()
@@ -399,7 +468,7 @@ private final class Fixture {
         app.client = client
         app.jellyfinLibrary = JellyfinLibrary { [weak self] request, reply in
             switch request["action"] as? String {
-            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "login", "restore": reply(JellyfinReply(user: "Viewer"))
             case "visibility":
                 self?.visibilityRequests += 1
                 self?.beforePolicy?()
