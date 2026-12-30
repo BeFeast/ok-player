@@ -195,7 +195,15 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
                 index_stems.insert(candidate_stem.to_owned());
             }
             candidates.push((
-                (is_generated, false, !tags.is_empty()),
+                (
+                    if number.is_some() {
+                        Found::Copy
+                    } else {
+                        Found::Beside
+                    },
+                    is_generated,
+                    !tags.is_empty(),
+                ),
                 candidate_stem.to_owned(),
                 Sidecar {
                     path,
@@ -235,7 +243,8 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
         ));
     }
     // Keep the untagged track first for libmpv's default tie-break. Append
-    // generated subtitles last so existing sidecars keep their track IDs.
+    // generated subtitles, then further copies and those of a folder, so
+    // existing sidecars keep their track IDs.
     candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.path.cmp(&b.2.path)));
     audio_tracks.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.path.cmp(&b.2.path)));
     Sidecars {
@@ -250,8 +259,17 @@ pub fn discover_tracks(media_path: &Path, subtitles: bool, audio: bool) -> Sidec
     }
 }
 
+/// Where a subtitle was found. This is also the order of the tracks: History keeps a track by its
+/// number, so what was found by earlier versions stays in front of what was not.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Found {
+    Beside,
+    Copy,
+    Folder,
+}
+
 /// Order in the menu, stem and file of one found subtitle.
-type Candidate = ((bool, bool, bool), String, Sidecar);
+type Candidate = ((Found, bool, bool), String, Sidecar);
 
 /// Folders beside a film that hold its subtitles.
 const FOLDERS: [&str; 4] = ["subs", "subtitles", "sub", "subtitle"];
@@ -315,7 +333,7 @@ fn in_subtitle_folders(
                     offered_only: true,
                 };
                 found.push((
-                    (false, true, language.is_some()),
+                    (Found::Folder, false, language.is_some()),
                     file_stem.to_owned(),
                     sidecar,
                 ));
@@ -610,17 +628,40 @@ mod tests {
             found(&root, "Film.mkv"),
             [
                 "Film.srt = Film.srt",
+                "Film.en.srt = English",
+                "Film.scribe.srt = Scribe",
                 "Film.2.srt = Film.2.srt",
                 "Film.en.3.srt = English 3",
-                "Film.en.srt = English",
                 "Film.scribe.2.srt = Scribe 2",
-                "Film.scribe.srt = Scribe",
             ]
         );
         // `Film.2.mkv` is a film of its own, with its own subtitles.
         let root = library(&["Film.mkv", "Film.2.mkv", "Film.2.srt"]);
         assert!(found(&root, "Film.mkv").is_empty());
         assert_eq!(found(&root, "Film.2.mkv"), ["Film.2.srt = Film.2.srt"]);
+    }
+
+    /// History keeps the subtitle of a film by the number of its track.
+    #[test]
+    fn newly_found_files_do_not_renumber_the_tracks_of_a_film_seen_before() {
+        let before = [
+            "Film.mkv",
+            "Film.srt",
+            "Film.en.srt",
+            "Film.ru.srt",
+            "Film.scribe.srt",
+        ];
+        let known = found(&library(&before), "Film.mkv");
+        assert_eq!(known.len(), 4);
+        let new = [
+            "Film.2.srt",
+            "Film.en.2.srt",
+            "Film.scribe.2.srt",
+            "Subs/2_Arabic.srt",
+        ];
+        let now = found(&library(&[before.as_slice(), &new].concat()), "Film.mkv");
+        assert_eq!(now[..4], known);
+        assert_eq!(now.len(), 8);
     }
 
     #[test]
