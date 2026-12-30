@@ -67,6 +67,7 @@ impl Player {
                 loads: Loads::Yes,
                 failed: vec![],
                 carried: false,
+                carried_second: None,
                 delay: 0.0,
                 asked_delay: 0.0,
                 film: known("film"),

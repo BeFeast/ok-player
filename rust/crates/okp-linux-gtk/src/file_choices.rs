@@ -40,6 +40,8 @@ struct OfFile {
     /// Some of them were made in a private session.
     private: bool,
     chosen: Preferences,
+    /// The second subtitle that came along the queue, for the rules of a server.
+    carried_second: Option<Option<i64>>,
     /// The row before in the queue was a film of a server too.
     follows: bool,
     ab_loop: AbLoopState,
@@ -134,6 +136,8 @@ pub(crate) struct ServerFilm {
     /// The first subtitle, or Off, came along the queue.
     carried: bool,
     listing: Option<SubtitleListing>,
+    /// What the rules were told last, for a choice while the film does not play.
+    last: Option<Playing>,
     /// So often it was asked and did not answer.
     asked: u32,
 }
@@ -305,7 +309,10 @@ pub(crate) fn loaded(
         let known = state.history.own_tracks(&tracks).map(without_named);
         let mut given = without_named(state.choices.hand_picked.loaded(&tracks, known));
         if has_film_of_server(state) {
-            given.secondary_subtitle = None; // the rules take it along
+            // The engine would refuse a track that it has turned on as the first. The rules wait.
+            // The queue tells of it once: a film that loads again still has it.
+            let second = given.secondary_subtitle.take();
+            state.choices.file.carried_second = second.or(state.choices.file.carried_second);
         }
         named_by_link = subtitle;
         let given = Preferences::from(given.fitting(&tracks));
@@ -379,7 +386,9 @@ pub(crate) fn pick_track(
         if is_second || of_server {
             // History keeps a track by its number in the engine, which this one has only now.
             state.choices.file.private |= private;
-            if slot == TrackSlot::Subtitle {
+            if is_second {
+                state.choices.file.carried_second = None;
+            } else if slot == TrackSlot::Subtitle {
                 state.choices.file.first_has_no_number();
             }
         } else {
@@ -514,6 +523,7 @@ pub(crate) fn add_server_subtitles(state: &mut PlayerState) {
     }
     if let Some(now) = playing(state) {
         let actions = state.server_film.memory.observe(&now);
+        state.server_film.last = Some(now);
         carry_out(state, actions);
     }
 }
@@ -661,6 +671,7 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
         loads: loads(state),
         failed: state.server_subtitles.failed().to_vec(),
         carried: state.server_film.carried,
+        carried_second: state.choices.file.carried_second,
         delay: mpv.observed_subtitle_delay(),
         asked_delay: subtitle_delay(state),
         film,
@@ -726,7 +737,18 @@ fn playing_now(state: &mut PlayerState) -> Option<Playing> {
 fn asked_for(state: &mut PlayerState, request: SubtitleRequest) {
     if let Some(now) = playing_now(state) {
         let actions = state.server_film.memory.asked(request, &now);
+        state.server_film.last = Some(now);
         carry_out(state, actions);
+    } else if state.choices.file.seen
+        && has_film_of_server(state)
+        && let Some(mut last) = state.server_film.last.take()
+    {
+        // The same film is on its way back. A private session can have begun since.
+        if in_private(state) {
+            last.film = SubtitleFilm::Nobody;
+        }
+        state.server_film.memory.asked_away(&request, &last);
+        state.server_film.last = Some(last);
     }
 }
 

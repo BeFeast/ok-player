@@ -59,14 +59,17 @@ fn asked(server: &Server) -> usize {
     files.count()
 }
 
+/// The stream broke off.
+fn breaks_off(player: &Player) {
+    let state = &mut *player.state.borrow_mut();
+    let film = state.current_url.clone().unwrap();
+    state.media_load_state = network_media::MediaLoadState::Failed;
+    state.retry_load_source = Some(network_media::LoadFailureSource::Url(film));
+}
+
 /// The stream broke off, and the viewer presses Retry.
 fn retry(player: &Player) {
-    {
-        let state = &mut *player.state.borrow_mut();
-        let film = state.current_url.clone().unwrap();
-        state.media_load_state = network_media::MediaLoadState::Failed;
-        state.retry_load_source = Some(network_media::LoadFailureSource::Url(film));
-    }
+    breaks_off(player);
     crate::playlist_ops::retry_failed_media(&player.state);
     player.settle();
     film_has_loaded(player);
@@ -750,5 +753,73 @@ fn a_second_subtitle_chosen_right_before_the_player_closes_is_kept() {
             let expected = json!({"sidecar":{"index":index,"language":language}});
             assert_eq!(film["second"], expected);
         }
+    });
+}
+
+/// Two subtitles inside the episodes, which both have the same tracks. Nothing is written down.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn both_subtitles_go_on_to_the_next_episode_in_a_private_session() {
+    on_gtk_thread(|| {
+        let films = [FILM, OTHER].map(|id| with_files(id, &[]));
+        let server = Server::start_with(films.to_vec(), matroska(LENGTH as u32, "eng"));
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM, OTHER]);
+        film_has_loaded(&player);
+        crate::playback::switch_private_session(&player.state);
+        let first = subtitle_on(&player).expect("the engine turns one on by itself");
+        let mut tracks = crate::track_popovers::read_tracks(&player.state);
+        tracks.retain(|it| it.kind == TrackKind::Subtitle && it.id != first);
+        let (first, second) = (Some(first), Some(tracks[0].id));
+        let on = |what: &str| {
+            after_polls(&player, what, || {
+                let state = player.state.borrow();
+                let mpv = state.mpv.as_ref().unwrap();
+                mpv.observed_secondary_subtitle_id() == second
+            });
+        };
+        assert!(crate::file_choices::pick_track(
+            &player.state,
+            TrackSlot::Subtitle,
+            first
+        ));
+        let slot = TrackSlot::SecondarySubtitle;
+        assert!(crate::file_choices::pick_track(&player.state, slot, second));
+        on("both are on");
+        go_to_next_row(&player);
+        film_has_loaded(&player);
+        on("in the next episode");
+        retry(&player);
+        on("after Retry there");
+        assert!(!folder.path().join("jellyfin-subtitles.json").exists());
+    });
+}
+
+/// The card is on the screen, and the pages of Settings still offer the subtitles.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn subtitles_that_are_chosen_on_the_card_are_there_after_retry() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![with_files(FILM, &[HEBREW, RUSSIAN])]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["heb", "rus"]);
+        pick(&player, TrackSlot::Subtitle, "rus");
+        pick(&player, TrackSlot::SecondarySubtitle, "heb");
+        has(&player, Some("rus"), Some("heb"), "both are on");
+        breaks_off(&player);
+        let slot = TrackSlot::SecondarySubtitle;
+        assert!(crate::file_choices::pick_track(&player.state, slot, None));
+        pick(&player, TrackSlot::Subtitle, "heb");
+        retry(&player);
+        there(&player, &["heb", "rus"]);
+        has(&player, Some("heb"), None, "as it was chosen on the card");
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["heb", "rus"]);
+        has(&player, Some("heb"), None, "and it is remembered");
     });
 }

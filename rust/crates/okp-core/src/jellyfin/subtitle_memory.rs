@@ -212,6 +212,9 @@ pub struct Playing {
     pub failed: Vec<i32>,
     /// The track that is on, or Off, was carried on from the row of the queue before.
     pub carried: bool,
+    /// What came along the queue for the second one: a track that this film has as well, or Off. It is
+    /// the very same track, also where its language is not known or another one has it too.
+    pub carried_second: Option<Option<i64>>,
     /// The delay that the engine has, and the one it was asked for.
     pub delay: f64,
     pub asked_delay: f64,
@@ -442,6 +445,8 @@ struct Playback {
     ready: bool,
     /// The viewer has asked for a subtitle, or for a delay, in this playback.
     decided: bool,
+    /// See [`Rules::gives_way`]. It stays so when the film loads again.
+    gave_way: bool,
     delayed: bool,
     wish: Wish,
     /// The wish from before a private session, in which only what is there can be turned on.
@@ -575,9 +580,28 @@ impl SubtitleMemory {
             let second = self.second.asked(&mut self.choices, request, &now_second);
             return self.both(now, first, second);
         }
+        if request != Request::Delay {
+            self.second.gives_way();
+        }
         let first = self.first.asked(&mut self.choices, request, now);
         let second = self.second.observe(&mut self.choices, &now.of_second());
         self.both(now, first, second)
+    }
+
+    /// The viewer asked for a subtitle while the film does not play: its stream broke off, or loads
+    /// again. `last` is what the film was like before that. It has this one once it is back.
+    pub fn asked_away(&mut self, request: &Request, last: &Playing) {
+        match request {
+            Request::Second(id) => {
+                let last = last.of_second();
+                self.second.asked_away(&mut self.choices, *id, &last);
+            }
+            Request::Track(id) => {
+                self.second.gives_way();
+                self.first.asked_away(&mut self.choices, *id, last);
+            }
+            Request::File(_) | Request::Delay => {}
+        }
     }
 
     /// With every poll of the engine.
@@ -613,6 +637,46 @@ impl Rules {
     fn is_unfound(&self) -> bool {
         let playback = self.playback.as_ref();
         playback.is_some_and(|it| it.wish.unfound && !it.decided)
+    }
+
+    /// It waits for a track that is on in the first place, and the viewer has just chosen what is
+    /// there. Off means no text, and not the same one in the other place.
+    fn gives_way(&mut self) {
+        if let Some(playback) = &mut self.playback
+            && playback.wish.taken.is_some()
+        {
+            playback.wish = Wish::default();
+            (playback.held, playback.begun, playback.habit) = (None, None, None);
+            playback.gave_way = true;
+        }
+    }
+
+    fn asked_away(&mut self, choices: &mut SubtitleChoices, id: Option<i64>, last: &Playing) {
+        let Some(playback) = self.playback.as_mut().filter(|it| it.is_of(last)) else {
+            return;
+        };
+        playback.wish = Wish::default();
+        (playback.held, playback.begun, playback.asked) = (None, None, None);
+        playback.failed.clear();
+        playback.gave_way = false;
+        playback.owed = false;
+        playback.own = last.pick_of(id);
+        playback.own_rank = last.rank_of(id);
+        playback.habit = match last.track(id) {
+            _ if last.film == Film::Nobody => None,
+            None => Some(Habit::Off),
+            Some(track) => Habit::language(
+                track.language.as_deref(),
+                track.file.is_none(),
+                playback.own_rank,
+            ),
+        };
+        // No engine will tell that it has it.
+        if let Some(film) = last.film.key().filter(|_| !playback.cleared)
+            && let Some(own) = playback.own.clone()
+        {
+            choices.keep_pick(self.place, film, own, playback.own_rank);
+        }
     }
 
     fn follow(&mut self, location: &str) {
@@ -678,6 +742,7 @@ impl Rules {
             }
         } else {
             playback.decided = true;
+            playback.gave_way = false;
             playback.wish = Wish::default();
             (playback.held, playback.begun) = (None, None);
             playback.failed.clear();
@@ -733,6 +798,7 @@ impl Rules {
             let habit = playback.habit.filter(|_| now.again);
             let begun = playback.begun.filter(|_| now.again);
             let begun_delay = playback.begun_delay.filter(|_| now.again);
+            let gave_way = playback.gave_way && now.again;
             self.playback = Some(Playback {
                 cleared: playback.cleared && now.again,
                 delayed: delay.is_some(),
@@ -743,6 +809,7 @@ impl Rules {
                 habit,
                 begun,
                 begun_delay,
+                gave_way,
                 ..Playback::default()
             });
         }
@@ -782,7 +849,7 @@ impl Rules {
             playback.begun_delay = Some(delay);
             actions.push(Action::Delay(delay));
         }
-        if playback.decided {
+        if playback.decided || playback.gave_way {
             return;
         }
         // The film was opened with it, but for the last one. It is the viewer's own choice, so it
@@ -826,7 +893,12 @@ impl Rules {
             choice.of(self.place)
         };
         let own = playback.own.clone().map(|pick| (pick, playback.own_rank));
-        let known = own.or_else(saved);
+        let is_second = self.place == Place::Second;
+        let carried = || {
+            let track = now.carried_second.filter(|_| is_second)?;
+            Some((now.pick_of(track)?, now.rank_of(track)))
+        };
+        let known = own.or_else(saved).or_else(carried);
         let preferred = now.preferred.as_deref().unwrap_or_default().split(',');
         let languages = preferred
             .filter_map(|it| Language::name_of_tag(Some(it)))

@@ -414,3 +414,131 @@ fn what_is_kept_is_known_without_an_engine() {
         "never both"
     );
 }
+
+/// The film has its own English track on as the first one, which is what the second waits for.
+#[test]
+fn off_does_not_bring_the_same_text_back_as_the_second_one() {
+    let waits_in_the_next_episode = || {
+        let mut player = episode_before("en,eng");
+        player.server = vec![listed(HEBREW, 0)];
+        player.next("next", &["eng"]);
+        player.arrive(HEBREW);
+        player
+    };
+    let waits_for_the_first_file = || {
+        let mut player = Player::new("");
+        player.open(&["eng"]);
+        player.arrive_all(&[HEBREW, RUSSIAN]);
+        player.choose(Some(3));
+        player.choose_second(Some(1));
+        player.open(&["eng"]);
+        player.arrive(HEBREW);
+        player
+    };
+    for waits in [
+        &waits_in_the_next_episode as &dyn Fn() -> Player,
+        &waits_for_the_first_file,
+    ] {
+        for first in [None, Some(2)] {
+            let mut player = waits();
+            assert_eq!(player.both(), (Some(1), None));
+            player.choose(first);
+            player.look();
+            assert_eq!(player.both(), (first, None));
+            // Neither when the film loads again, nor in the next episode.
+            player.load_again_with(&[HEBREW]);
+            assert_eq!(player.both(), (first, None));
+            player.now.again = false;
+            player.next("third", &["eng"]);
+            player.arrive(HEBREW);
+            assert_eq!(player.both().1, None);
+        }
+    }
+    // A delay is no choice of a text, and the viewer can still turn it on.
+    let mut player = waits_for_the_first_file();
+    player.set_delay(0.5);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.both(), (Some(3), Some(1)));
+    let mut player = waits_for_the_first_file();
+    player.choose(None);
+    player.choose_second(Some(1));
+    player.load_again_with(&[HEBREW]);
+    assert_eq!(player.both(), (None, Some(1)));
+}
+
+/// The episodes have the same tracks, and the queue knows which one it was.
+#[test]
+fn the_very_same_track_goes_along_whatever_its_language_says() {
+    for (tracks, first, second) in [
+        // Two translations in one language, and the other one can be the first subtitle.
+        (["eng", "rus", "rus"], 1, 3),
+        (["eng", "rus", "rus"], 2, 3),
+        (["eng", "und", "und"], 1, 3),
+    ] {
+        for private in [false, true] {
+            let mut player = Player::new("");
+            if private {
+                player.private_session();
+            }
+            player.now.carried = true;
+            player.now.carried_second = Some(Some(second));
+            player.now.selected = None;
+            player.open(&tracks);
+            player.now.selected = Some(first); // it has come along too
+            player.look();
+            assert_eq!(player.both(), (Some(first), Some(second)), "{tracks:?}");
+            assert_eq!(player.memory.choices.choice("film"), None);
+            // Off goes along as well.
+            player.now.carried_second = Some(None);
+            player.open(&tracks);
+            assert_eq!(player.both().1, None);
+        }
+    }
+    // What the film has of its own goes before it, and so does a later choice of the viewer.
+    let mut player = Player::new("");
+    player.open(&["eng", "rus", "rus"]);
+    player.choose_second(Some(2));
+    player.now.carried_second = Some(Some(3));
+    player.open(&["eng", "rus", "rus"]);
+    assert_eq!(player.both(), (Some(1), Some(2)));
+    player.film("another");
+    player.open(&["eng", "rus", "rus"]);
+    assert_eq!(player.both(), (Some(1), Some(3)));
+    // Where the tracks are others its language is looked for.
+    player.now.carried_second = None;
+    player.next("next", &["eng", "rus"]);
+    assert_eq!(player.both().1, Some(2));
+}
+
+/// The stream broke off, and the viewer chooses on the card, or while the film loads again.
+#[test]
+fn a_choice_while_the_film_is_away_holds_when_it_is_back() {
+    for private in [false, true] {
+        let mut player = Player::new("");
+        player.open(&["eng"]);
+        player.arrive_all(&[HEBREW, RUSSIAN]);
+        player.choose(Some(2));
+        player.choose_second(Some(3));
+        if private {
+            player.private_session();
+        }
+        let last = player.now.clone();
+        player.memory.asked_away(&Request::Second(None), &last);
+        player.memory.asked_away(&Request::Track(Some(1)), &last);
+        let kept = [player.kept("film"), player.kept_second("film")];
+        let expected = if private {
+            [sidecar(HEBREW), sidecar(RUSSIAN)]
+        } else {
+            [embedded(1, "eng"), Some(Pick::Off)]
+        };
+        assert_eq!(kept, expected);
+        player.load_again_with(&[HEBREW, RUSSIAN]);
+        assert_eq!(player.both(), (Some(1), None));
+
+        let last = player.now.clone();
+        player.memory.asked_away(&Request::Track(None), &last);
+        player.memory.asked_away(&Request::Second(Some(2)), &last);
+        player.load_again_with(&[HEBREW, RUSSIAN]);
+        assert_eq!(player.both(), (None, Some(2)));
+    }
+}
