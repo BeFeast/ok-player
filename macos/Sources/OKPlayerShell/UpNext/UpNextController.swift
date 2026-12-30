@@ -87,10 +87,16 @@ final class UpNextController: NSObject {
         width.priority = NSLayoutConstraint.Priority(rawValue: NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 1)
         standardRoot = root
         standardBar = bar
+        // Let a stacked card shorten the queue down to its tabs and one row.
+        // Keep both preferences below windowSizeStayPut during live resize.
+        let bottom = panel.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10)
+        bottom.priority = .init(495)
+        let oneRow = panel.heightAnchor.constraint(greaterThanOrEqualToConstant: 96)
+        oneRow.priority = .init(499)
         standardLayout = [
             panel.topAnchor.constraint(equalTo: strip?.bottomAnchor ?? root.safeAreaLayoutGuide.topAnchor, constant: 4),
             panel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            panel.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10),
+            bottom, oneRow,
             panel.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor),
             panel.widthAnchor.constraint(lessThanOrEqualToConstant: 352),
             panel.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, multiplier: 0.68),

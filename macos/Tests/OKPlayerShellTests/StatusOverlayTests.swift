@@ -74,6 +74,78 @@ final class StatusOverlayTests: XCTestCase {
         hit(at: view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: root))
     }
 
+    func testFailureCardReservesBothMarginsBesideTheQueue() {
+        for width: CGFloat in [440, 498, 560, 700, 817] {
+            XCTAssertEqual(FailureCardPlacement.layout(width: width, panelVisible: true), .below)
+            XCTAssertEqual(FailureCardPlacement.layout(width: width, panelVisible: false), .centered)
+        }
+        for width: CGFloat in [818, 900, 1280] {
+            guard case .beside(let offset) = FailureCardPlacement.layout(width: width, panelVisible: true)
+            else { return XCTFail("Expected room alongside Up Next") }
+            let center = width / 2 + offset
+            XCTAssertGreaterThanOrEqual(center - 210, 16)
+            XCTAssertLessThanOrEqual(center + 210, width - 14 - 352 - 16)
+        }
+    }
+
+    func testFailureAndCurrentRowStayReachableAsWindowShrinks() throws {
+        let strip = NSView()
+        let bar = NSView()
+        for view in [strip, bar] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(view, positioned: .below, relativeTo: video)
+            view.leadingAnchor.constraint(equalTo: root.leadingAnchor).isActive = true
+            view.trailingAnchor.constraint(equalTo: root.trailingAnchor).isActive = true
+        }
+        NSLayoutConstraint.activate([
+            strip.topAnchor.constraint(equalTo: root.topAnchor),
+            strip.heightAnchor.constraint(equalToConstant: BrowserToolbar.height),
+            bar.topAnchor.constraint(equalTo: root.bottomAnchor, constant: -118),
+            bar.heightAnchor.constraint(equalToConstant: 104),
+        ])
+        let controller = UpNextController()
+        controller.install(in: root, below: strip, above: bar)
+        let panel = controller.panel
+        var queue = upNextView(upNextPlaylist((0..<20).map { "Film \($0)" }, current: 12))
+        queue.rows[12].unavailableReason = "Jellyfin server unavailable"
+        panel.show(queue)
+        panel.select(.upNext)
+        controller.registryCommandRan()
+        let overlay = layer.overlay
+        overlay.queuePanel = panel
+        var failure = StatusTests.card
+        failure.source = MediaSource(kind: .url, location: "https://example.org/film")
+        failure.message = "The Jellyfin server is unavailable. You can retry or choose another."
+        failure.detail = "Server unavailable"
+        show(.failed(card: failure))
+        let table = panel.tableView
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+        func checkRow() {
+            let seen = scroll.documentVisibleRect
+            let row = table.rect(ofRow: 12)
+            XCTAssertGreaterThanOrEqual(row.minY, seen.minY - 1)
+            XCTAssertLessThanOrEqual(row.maxY, seen.maxY + 1)
+        }
+        for (width, height) in [(900, 600), (700, 500), (560, 420), (440, 360), (498, 280), (440, 280)] {
+            window.setContentSize(NSSize(width: CGFloat(width), height: CGFloat(height)))
+            root.layoutSubtreeIfNeeded()
+            XCTAssertEqual(root.bounds.height, CGFloat(height), accuracy: 1)
+            let card = overlay.cardPanel.frame
+            XCTAssertTrue(overlay.bounds.contains(card))
+            XCTAssertFalse(card.intersects(overlay.convert(panel.bounds, from: panel)))
+            checkRow()
+            for button in [overlay.closeButton] + overlay.buttons.map({ $0.button }) {
+                XCTAssertTrue(hit(button) === button, "Unreachable action at \(width) × \(height)")
+            }
+        }
+        show(.clear)
+        checkRow()
+        controller.hide()
+        overlay.queuePanel = nil
+        show(.failed(card: failure))
+        XCTAssertEqual(overlay.cardPanel.frame.midX, overlay.bounds.midX, accuracy: 1)
+    }
+
     func testLongLocalPathUsesAvailableWidthAndWrapsInsteadOfElidingTheMiddle() {
         var failure = StatusTests.card
         let path = "/Movies/" + String(repeating: "sample-folder/", count: 9) + "episode.ts"
