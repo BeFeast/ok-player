@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use okp_core::hand_picked_tracks::PickedTracks;
+use okp_core::hand_picked_tracks::{HandPickedTracks, PickedTracks};
 use okp_core::history::{HistoryMarks, HistoryOpenIntent, Preferences};
 use okp_core::history_format::{self, LocalDateTime};
 use okp_core::nfo_metadata::HistoryTitleUpdate;
@@ -59,6 +59,7 @@ use okp_core::player::{
 use okp_core::playlist::PlaylistItem;
 use okp_core::recents_shelf::{HistoryItem, WelcomeShelf};
 use okp_core::watch_activity::{Edit, HistoryCandidate, PreviewGuard, WatchFeed, WatchRow};
+use okp_mpv::SeekUnderWay;
 
 use crate::coalesce::Coalescer;
 use crate::engine::Engine;
@@ -102,6 +103,8 @@ pub(crate) struct Report<'a> {
     pub(crate) loaded: bool,
     /// The end of file that ended the current media carried an error.
     pub(crate) end_failed: bool,
+    /// See [`EngineReport::arriving`].
+    pub(crate) arriving: Option<SeekUnderWay>,
     /// The engine's title for the current media.
     pub(crate) title: Option<&'a str>,
 }
@@ -115,6 +118,10 @@ pub struct EngineReport {
     pub loaded: bool,
     pub status: PlaybackStatus,
     pub time_pos: Option<f64>,
+    /// `time_pos` is the target of a seek that is under way. A server can keep it waiting for long and
+    /// then be gone, so it is no place yet, unless the viewer leaves the media now: see
+    /// [`SeekUnderWay::is_place_on_leaving`].
+    pub arriving: Option<SeekUnderWay>,
     pub duration: Option<f64>,
     /// Why the current media ended, once it has (`status` is `Ended`).
     pub end_reason: Option<EndReason>,
@@ -160,6 +167,8 @@ struct Current {
     file_choices: Option<Preferences>,
     /// The last position and duration seen while it played.
     sample: Option<(f64, f64)>,
+    /// The target of the seek that is under way, with the duration.
+    target: Option<(SeekUnderWay, f64, f64)>,
     preview: PreviewGuard,
     /// The title a progress write carries.
     title: HistoryTitleUpdate,
@@ -560,7 +569,7 @@ impl SessionHistory {
         queue: &mut Coalescer,
     ) -> Option<f64> {
         self.prepared_resume = None;
-        self.save_progress(queue, Instant::now());
+        self.save_on_leaving(queue, Instant::now());
         if start.is_some() {
             return None;
         }
@@ -570,6 +579,63 @@ impl SessionHistory {
             .resume_from?;
         self.prepared_resume = Some(position);
         Some(position)
+    }
+
+    /// What `source` will get of its subtitles once it has loaded, told before the engine has it:
+    /// the choices that [`Self::open_dispatched`] would find now, and over them what the queue gives
+    /// it. `hand_picked` has been told of this open already.
+    pub(crate) fn will_give(
+        &self,
+        source: &PlaylistItem,
+        hand_picked: HandPickedTracks,
+    ) -> okp_mpv::AskGiven {
+        let waited = self.current.as_ref();
+        let waited = waited
+            .filter(|it| it.source == *source)
+            .map(|it| &it.choices);
+        let behind = self.behind_refusal.as_ref();
+        let behind = behind
+            .filter(|it| it.source == *source)
+            .map(|it| &it.choices);
+        let mut choices = self
+            .store
+            .restore_for_open(source, self.private_session, self.resume_enabled)
+            .choices
+            .unwrap_or_default();
+        if !self.private_session
+            && let Some(waited) = waited.or(behind)
+        {
+            choices.merge(waited.clone());
+        }
+        let known = !self.private_session && self.store.knows(source);
+        let own = known.then(|| {
+            let own = self.store.playback_preferences_for_source(source);
+            own.unwrap_or_default()
+        });
+        std::sync::Arc::new(move |tracks| {
+            let tracks: Vec<_> = tracks.iter().map(crate::tracks::core_track).collect();
+            let of_file = |choices: &Preferences| {
+                FileChoices::for_loaded_file(choices, |kind, id| {
+                    let mut tracks = tracks.iter();
+                    tracks.any(|track| track.kind == kind && track.id == id)
+                })
+            };
+            let own = own.as_ref().map(|own| {
+                let own = of_file(own);
+                PickedTracks {
+                    audio: own.audio,
+                    subtitle: own.subtitle,
+                    secondary_subtitle: own.secondary_subtitle,
+                }
+            });
+            let picked = hand_picked.clone().loaded(&tracks, own);
+            let picked = picked.fitting(&tracks);
+            let choices = of_file(&choices);
+            [
+                picked.subtitle.or(choices.subtitle),
+                picked.secondary_subtitle.or(choices.secondary_subtitle),
+            ]
+        })
     }
 
     /// Follow an open of `source` the engine was handed (`accepted`) or that
@@ -639,6 +705,7 @@ impl SessionHistory {
             resumed_at,
             file_choices: remembered.clone(),
             sample: None,
+            target: None,
             title: HistoryTitleUpdate::Preserve,
             last_saved: Instant::now(),
             ended: false,
@@ -786,7 +853,7 @@ impl SessionHistory {
         let choice = match command {
             Command::Open { .. } => return,
             Command::Close {} => {
-                self.save_progress(queue, now);
+                self.save_on_leaving(queue, now);
                 self.current = None;
                 self.behind_refusal = None;
                 return;
@@ -935,6 +1002,7 @@ impl SessionHistory {
             loaded: report.loaded,
             status: snapshot.status,
             time_pos: snapshot.time_pos,
+            arriving: report.arriving,
             duration: snapshot.duration,
             end_reason: snapshot.end_reason,
             end_failed: report.end_failed,
@@ -973,6 +1041,7 @@ impl SessionHistory {
             loaded,
             status,
             time_pos,
+            arriving,
             duration,
             end_reason,
             end_failed,
@@ -1047,10 +1116,13 @@ impl SessionHistory {
                     && duration.is_finite()
                     && duration > 0.0
                 {
-                    current
-                        .preview
-                        .observe(now, position, status == PlaybackStatus::Playing);
-                    current.sample = Some((position, duration));
+                    current.target = arriving.map(|seek| (seek, position, duration));
+                    if arriving.is_none() {
+                        current
+                            .preview
+                            .observe(now, position, status == PlaybackStatus::Playing);
+                        current.sample = Some((position, duration));
+                    }
                 }
                 if status == PlaybackStatus::Playing
                     && now >= current.last_saved + PROGRESS_SAVE_INTERVAL
@@ -1094,9 +1166,42 @@ impl SessionHistory {
     /// Save the current media's progress and everything else unsaved because
     /// the session is closing, and wait until the file is written.
     pub(crate) fn quit(&mut self, queue: &mut Coalescer) {
-        self.save_progress(queue, Instant::now());
+        self.save_on_leaving(queue, Instant::now());
         if let Some(writer) = &self.writer {
             writer.wait_idle();
+        }
+    }
+
+    /// The connection was lost, and the open media was last played at `place`. What was seen of it
+    /// later is the target of a seek that never arrived.
+    pub(crate) fn cut_short(&mut self, place: f64) {
+        let Some(current) = self.current.as_mut() else {
+            return;
+        };
+        current.target = None;
+        if let Some((position, _)) = current.sample.as_mut().filter(|_| place.is_finite()) {
+            *position = place;
+        }
+    }
+
+    /// [`Self::save_progress`] when the viewer leaves the current media: closes it, opens another or
+    /// quits. The clock can be ahead of the picture then.
+    fn save_on_leaving(&mut self, queue: &mut Coalescer, now: Instant) {
+        let mut played = None;
+        if let Some(current) = self.current.as_mut()
+            && let Some((seek, position, duration)) = current.target
+            && seek.is_place_on_leaving(now)
+        {
+            played = Some((current.sample, current.preview.clone()));
+            current.preview.observe(now, position, false);
+            current.sample = Some((position, duration));
+        }
+        self.save_progress(queue, now);
+        // A window that was to close can stay, and then the server can turn out to be gone.
+        if let Some(current) = self.current.as_mut()
+            && let Some((sample, preview)) = played
+        {
+            (current.sample, current.preview) = (sample, preview);
         }
     }
 

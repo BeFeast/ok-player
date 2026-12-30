@@ -44,6 +44,8 @@ pub(crate) struct Observation {
     pub(crate) buffering: bool,
     /// Whether libmpv currently reports an active demuxer/seek transition.
     pub(crate) seeking: bool,
+    /// The position is no place yet: the target of a seek that has not arrived, or never did.
+    pub(crate) arriving: Option<okp_mpv::SeekUnderWay>,
     /// Playback can be pending without a cache pause during a demuxer seek.
     pub(crate) waiting_for_playback: bool,
     /// How far the cache has refilled towards resuming, in percent, when the
@@ -172,8 +174,18 @@ pub(crate) trait Engine: Send + Sync {
         crate::repeat_round::broke_off(source)
     }
 
+    /// Whether the file that has just ended is a web address whose server went away.
+    fn cut_short(&self) -> bool {
+        false
+    }
+
     /// Where the open file, or the one that has just ended, was last played.
     fn last_place(&self) -> Option<f64> {
+        None
+    }
+
+    /// See [`okp_mpv::Mpv::place_before_seek`].
+    fn place_before_seek(&self) -> Option<f64> {
         None
     }
 
@@ -363,9 +375,24 @@ pub(crate) trait Engine: Send + Sync {
         Ok(())
     }
 
+    /// What the next film gets of its subtitles once it has loaded, for the layout that is there
+    /// before that. See [`okp_mpv::Mpv::expect_subtitles`].
+    fn expect_subtitles(&self, _given: Option<okp_mpv::AskGiven>) {}
+
     /// Whether `set_subtitle_layout` changes anything. No file is read otherwise.
     fn offers_subtitle_text_direction(&self) -> bool {
         false
+    }
+
+    /// The same while another subtitle is on the screen and stays there, see
+    /// [`okp_mpv::Mpv::set_subtitle_layout_beside`].
+    fn set_subtitle_layout_beside(
+        &self,
+        layout: SubtitleLayout,
+        _staying: okp_mpv::SubtitlePlace,
+        _choosing: Option<i64>,
+    ) -> Result<(), String> {
+        self.set_subtitle_layout(layout)
     }
 
     /// Which way the lines of the subtitles on the screen are laid out.
@@ -2013,8 +2040,16 @@ impl Engine for MpvEngine {
         }
     }
 
+    fn cut_short(&self) -> bool {
+        self.mpv.cut_short()
+    }
+
     fn last_place(&self) -> Option<f64> {
         self.mpv.last_place()
+    }
+
+    fn place_before_seek(&self) -> Option<f64> {
+        self.mpv.place_before_seek()
     }
 
     fn start_again(&self) -> Result<(), String> {
@@ -2180,6 +2215,10 @@ impl Engine for MpvEngine {
             .map_err(|error| error.to_string())
     }
 
+    fn expect_subtitles(&self, given: Option<okp_mpv::AskGiven>) {
+        self.mpv.expect_subtitles(given);
+    }
+
     fn offers_subtitle_text_direction(&self) -> bool {
         self.mpv.offers_subtitle_text_direction()
     }
@@ -2187,6 +2226,17 @@ impl Engine for MpvEngine {
     fn set_subtitle_layout(&self, layout: SubtitleLayout) -> Result<(), String> {
         self.mpv
             .set_subtitle_layout(layout)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_subtitle_layout_beside(
+        &self,
+        layout: SubtitleLayout,
+        staying: okp_mpv::SubtitlePlace,
+        choosing: Option<i64>,
+    ) -> Result<(), String> {
+        self.mpv
+            .set_subtitle_layout_beside(layout, staying, choosing)
             .map_err(|error| error.to_string())
     }
 
@@ -2280,6 +2330,7 @@ impl Engine for MpvEngine {
             secondary_subtitle_id,
             buffering: diagnostics.paused_for_cache,
             seeking: diagnostics.seeking,
+            arriving: diagnostics.arriving(),
             waiting_for_playback: diagnostics.seeking || diagnostics.core_idle,
             buffering_percent: diagnostics.cache_buffering_state,
             tracks,

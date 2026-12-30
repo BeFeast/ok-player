@@ -141,6 +141,8 @@ fn webvtt_comes_as_srt_and_ass_as_written_only_for_an_engine_that_draws_it() {
         text(ASS),
         text("<html>no</html>"),
         text(SRT),
+        text("<html>no</html>"),
+        text(SRT),
     ]);
     let (_client, uri, _reader) = open(&address);
     let tracks = json!([{"index":0,"language":"eng"},{"index":1,"language":"jpn"}]);
@@ -152,6 +154,11 @@ fn webvtt_comes_as_srt_and_ass_as_written_only_for_an_engine_that_draws_it() {
     assert_eq!(as_written(&uri, Some(1)).unwrap(), json!({"ass": ASS}));
     // An answer that is no script: the text is better than nothing.
     assert_eq!(as_written(&uri, Some(1)).unwrap(), json!({"srt": SRT}));
+    // The reader was stopped meanwhile, for a private session: nothing more is asked for.
+    let stopped = crate::jellyfin::subtitles::subtitle_as_written_while(&uri, Some(1), &|| false);
+    assert_eq!(stopped, None);
+    // So the last answer of the server is still there.
+    assert_eq!(as_written(&uri, Some(0)).unwrap(), json!({"srt": SRT}));
     let formats: Vec<_> = calls.join().unwrap()[4..]
         .iter()
         .map(|call| {
@@ -172,7 +179,9 @@ fn webvtt_comes_as_srt_and_ass_as_written_only_for_an_engine_that_draws_it() {
             "Stream.srt 0 1",
             "Stream.ass 0 1",
             "Stream.ass 0 1",
-            "Stream.srt 0 1"
+            "Stream.srt 0 1",
+            "Stream.ass 0 1",
+            "Stream.srt 0 0"
         ]
     );
 }

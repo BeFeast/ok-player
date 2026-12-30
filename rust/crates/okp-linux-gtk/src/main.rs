@@ -458,6 +458,8 @@ struct PlayerState {
     parked_choices: file_choices::ViewerChoices,
     /// The subtitle files beside the open film on its server.
     server_subtitles: okp_core::jellyfin::SubtitleLoader,
+    /// The same for the film that is parked.
+    parked_subtitles: Option<file_choices::ParkedSubtitles>,
     server_film: file_choices::ServerFilm,
     /// Which way the engine lays the subtitle lines out.
     text_direction: Option<okp_session::text_direction::TextDirection>,
