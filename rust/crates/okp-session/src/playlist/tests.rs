@@ -1383,7 +1383,8 @@ fn server_of_films(
                     "SupportsDirectPlay":true,"RunTimeTicks":72_000_000_000_u64,"MediaStreams":[]}])
             };
             // Whoever asks for none by its number gets the first.
-            let mut asked: Vec<_> = [(FILM, "Film"), (SECOND, "Second")].to_vec();
+            let mut asked: Vec<_> =
+                [(FILM, "Film"), (SECOND, "Second"), (LABELLED, "Labelled")].to_vec();
             asked.retain(|(film, _)| first.contains(film));
             if asked.is_empty() {
                 asked.push((FILM, "Film"));
@@ -1398,7 +1399,13 @@ fn server_of_films(
                     .iter()
                     .filter(|(film, _)| *film != hidden)
                     .map(|(film, name)| {
-                        json!({"Id":film,"Name":name,"Type":"Movie","MediaSources":sources(film)})
+                        let genres = if *film == LABELLED {
+                            &["Adult"][..]
+                        } else {
+                            &[]
+                        };
+                        json!({"Id":film,"Name":name,"Type":"Movie","Genres":genres,
+                            "MediaSources":sources(film)})
                     })
                     .collect();
                 json!({"TotalRecordCount":items.len(),"Items":items})
@@ -1578,7 +1585,12 @@ pub(crate) struct Library {
     directory: tempfile::TempDir,
     fails: Arc<std::sync::atomic::AtomicU16>,
     hidden: Arc<std::sync::Mutex<String>>,
+    /// Whether adult content is shown.
+    pub(crate) adult: bool,
 }
+
+/// The server labels this film as adult content.
+pub(crate) const LABELLED: &str = "00000000000000000000000000000005";
 
 impl Library {
     pub(crate) fn new() -> Self {
@@ -1592,6 +1604,7 @@ impl Library {
             directory: tempfile::tempdir().unwrap(),
             fails: Arc::default(),
             hidden: Arc::default(),
+            adult: true,
         };
         let address = server_of_films(
             Arc::clone(&library.fails),
@@ -1616,6 +1629,11 @@ impl Library {
     pub(crate) fn hides(&mut self, film: &str) {
         film.clone_into(&mut self.hidden.lock().unwrap());
         self.policy(false);
+    }
+
+    /// The server says nothing for as long as somebody holds this.
+    pub(crate) fn answers(&self) -> Arc<std::sync::Mutex<String>> {
+        Arc::clone(&self.hidden)
     }
 
     pub(crate) fn signs_out(&mut self) {
@@ -1655,7 +1673,7 @@ impl Library {
 
     fn ask_policy(&self, private: bool) -> serde_json::Value {
         let directory = self.directory.path().to_owned();
-        serde_json::json!({"action":"visibility","show_adult":true,
+        serde_json::json!({"action":"visibility","show_adult":self.adult,
             "private_libraries":[],"viewing":{"directory":directory},"private_session":private})
     }
 
@@ -1717,6 +1735,55 @@ fn a_film_of_play_next_is_the_next_row_of_the_queue() {
         QueueMode::PlayNext,
     );
     assert_eq!(step, no_op());
+}
+
+/// #1827: the viewer presses Next, and the folder of the file before is still being read. The film that
+/// is being opened stays in front, and the other one behind it.
+#[test]
+fn a_folder_that_arrives_while_a_film_is_being_opened_costs_no_film() {
+    let mut library = Library::new();
+    let (mut playlist, current) = playing_local(vec![local("/media/current.mkv")]);
+    let [first, second] = [FILM, SECOND].map(|film| library.play_next(film));
+    for row in [&second, &first] {
+        let rows = vec![row.clone()];
+        queue(&mut playlist, Some(&current), rows, QueueMode::PlayNext);
+    }
+    let Step::Open(open) = playlist.dispatch(&PlaylistAction::Next {}, Some(&current)) else {
+        panic!("no film")
+    };
+    playlist.opened_with(open, &accepted());
+    let siblings = ["/media/a.mkv", "/media/current.mkv"].map(PathBuf::from);
+    playlist.merge_folder(Path::new("/media/current.mkv"), siblings.to_vec(), &[]);
+    assert_eq!(playlist.list.current(), Some(&first));
+    let upcoming = playlist.list.upcoming();
+    assert_eq!(upcoming.first(), Some(&&second));
+    playlist.take_changed();
+    for row in [&first, &second] {
+        assert!(okp_core::jellyfin::added_row_lives(row.url().unwrap()));
+    }
+}
+
+/// #1827: with Shuffle a row is moved while a film of Play Next is still being opened. The files that
+/// were not heard yet are all still to come.
+#[test]
+fn a_drag_while_a_film_is_being_opened_deals_no_order() {
+    let mut library = Library::new();
+    let files: Vec<_> = (0..20).map(|n| local(&format!("/media/{n}.mkv"))).collect();
+    let mut playlist = quiet();
+    playlist.list = Playlist::from_items(files.clone(), Some(&files[10]), false);
+    playlist.list.set_shuffle(true);
+    let film = library.play_next(FILM);
+    let rows = vec![film.clone()];
+    queue(&mut playlist, Some(&files[10]), rows, QueueMode::PlayNext);
+    let Step::Open(open) = playlist.dispatch(&PlaylistAction::Next {}, Some(&files[10])) else {
+        panic!("no film")
+    };
+    playlist.opened_with(open, &accepted());
+    let turns = |list: &Playlist| list.upcoming().into_iter().cloned().collect::<Vec<_>>();
+    let before = turns(&playlist.list);
+    assert_eq!(before.len(), 19);
+    assert!(playlist.reorder(2, 15));
+    assert_eq!(turns(&playlist.list), before);
 }
 
 /// #1827: Play Next while a folder is still being read. The film stands right behind what opens, and

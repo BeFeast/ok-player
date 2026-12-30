@@ -2,6 +2,7 @@
 //! lost, and ways in which one could be seen by somebody who must not see it.
 use super::*;
 use crate::playlist::LibraryChange;
+use crate::playlist::tests::LABELLED;
 
 fn act(session: &Session, action: PlaylistAction) -> DispatchResult {
     session.dispatch(&Command::Playlist { action })
@@ -373,4 +374,260 @@ fn a_film_from_before_a_private_session_follows_nothing_in_it() {
     session.dispatch(&private(false));
     player.library.lock().unwrap().policy(false);
     assert!(wait_for(|| titles(&session) == ["Film"]));
+}
+
+/// The viewer shows adult content, adds films and quits. The next start does not show it. They are still
+/// this viewer's films.
+#[test]
+fn the_same_viewer_with_another_filter_keeps_the_films() {
+    for through_private in [false, true] {
+        let player = Player::new();
+        let (session, _) = player.starts(true);
+        player.adds(&session, SECOND);
+        player.adds(&session, FILM);
+        let session = if through_private {
+            session.dispatch(&private(true));
+            player.library.lock().unwrap().policy(true);
+            player.library.lock().unwrap().adult = false;
+            session.dispatch(&private(false));
+            player.library.lock().unwrap().policy(false);
+            session
+        } else {
+            quits(session);
+            player.library.lock().unwrap().adult = false;
+            player.library.lock().unwrap().policy(false);
+            player.starts(true).0
+        };
+        assert!(
+            wait_for(|| titles(&session) == ["Film", "Second"]),
+            "{through_private}: {:?}",
+            titles(&session)
+        );
+        assert!(waits(&session));
+        // And back, over one more quit.
+        quits(session);
+        player.library.lock().unwrap().adult = true;
+        player.library.lock().unwrap().policy(false);
+        let (session, _) = player.starts(true);
+        assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+    }
+}
+
+/// One of the films is adult content, and that is switched off before the quit. The other one opens in
+/// the next start, and the hidden one says nothing until it may.
+#[test]
+fn a_refused_film_keeps_no_other_from_opening_after_a_quit() {
+    let player = Player::new();
+    let (session, _) = player.starts(true);
+    player.adds(&session, SECOND);
+    player.adds(&session, LABELLED);
+    player.adds(&session, FILM);
+    act(
+        &session,
+        PlaylistAction::LibraryChanged {
+            change: LibraryChange::Policy,
+        },
+    );
+    player.library.lock().unwrap().adult = false;
+    player.library.lock().unwrap().policy(false);
+    let shown = |session: &Session| {
+        let titles = titles(session);
+        let hidden = titles.get(1).is_some_and(|it| it != "Labelled");
+        titles.len() == 3 && titles[0] == "Film" && hidden && titles[2] == "Second"
+    };
+    assert!(wait_for(|| shown(&session)), "{:?}", titles(&session));
+    quits(session);
+
+    let (session, _) = player.starts(true);
+    assert!(wait_for(|| shown(&session)), "{:?}", titles(&session));
+    let row = playlist(&session).items[0].source.location.clone();
+    assert!(okp_core::jellyfin::DirectStream::open(&row).is_some());
+    assert!(!format!("{:?}", session.drain_events()).contains("Labelled"));
+    player.library.lock().unwrap().adult = true;
+    player.library.lock().unwrap().policy(false);
+    assert!(wait_for(
+        || titles(&session) == ["Film", "Labelled", "Second"]
+    ));
+}
+
+/// The saved queue names a profile that nobody has signed in with in this run. Only the file beside it
+/// can say whose it is.
+#[test]
+fn films_leave_only_when_it_is_known_that_they_are_another_viewers() {
+    for known in [false, true] {
+        let player = Player::new();
+        let (session, _) = player.starts(true);
+        player.adds(&session, FILM);
+        quits(session);
+        let root = player.root.path();
+        let viewers = root.join("queue-resume-viewers.json");
+        let written = fs::read_to_string(&viewers).unwrap();
+        assert!(!written.contains("Viewer") && !written.contains(FILM));
+        let of: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&written).unwrap();
+        let (profile, viewer) = of.into_iter().next().unwrap();
+        // The same document of somebody else.
+        let digit = if known { "7" } else { "8" };
+        let (other, somebody) = (digit.repeat(64), "9".repeat(64));
+        let document = fs::read_to_string(video_document(root)).unwrap();
+        fs::write(video_document(root), document.replace(&profile, &other)).unwrap();
+        if known {
+            let mine = written
+                .replace(&profile, &other)
+                .replace(&viewer, &somebody);
+            fs::write(&viewers, mine).unwrap();
+        } else {
+            fs::remove_file(&viewers).unwrap();
+        }
+        let (session, _) = player.starts(true);
+        if known {
+            assert!(wait_for(|| !viewers.exists()));
+            assert!(playlist(&session).items.is_empty());
+            assert!(!video_document(root).exists());
+        } else {
+            assert!(wait_for(|| playlist(&session).items.len() == 1));
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(playlist(&session).items.len(), 1);
+            assert!(waits(&session));
+        }
+    }
+}
+
+/// The viewer changes the rules once more while the library still works at the change before. The end
+/// of that one gives no title back.
+#[test]
+fn the_end_of_an_earlier_policy_gives_no_title_back() {
+    let player = Player::new();
+    let (session, _) = player.starts(true);
+    player.adds(&session, FILM);
+    let says = || {
+        let change = LibraryChange::Policy;
+        act(&session, PlaylistAction::LibraryChanged { change });
+    };
+    says();
+    let server = player.library.lock().unwrap().answers();
+    let busy = server.lock().unwrap();
+    let library = Arc::clone(&player.library);
+    let first = thread::spawn(move || library.lock().unwrap().policy(false));
+    assert!(wait_for(|| player.library.try_lock().is_err()));
+    thread::sleep(Duration::from_millis(100)); // it has begun, and asks the server
+    says();
+    drop(busy);
+    first.join().unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert!(!titles(&session).contains(&"Film".to_owned()));
+    player.library.lock().unwrap().policy(false);
+    assert!(wait_for(|| titles(&session) == ["Film"]));
+}
+
+/// The films get their addresses after a quit, and a new policy ends those before the player has them.
+#[test]
+fn addresses_that_a_policy_has_ended_are_asked_for_again() {
+    let player = Player::new();
+    let (session, _) = player.starts(true);
+    player.adds(&session, FILM);
+    quits(session);
+    let (session, _) = player.starts(false);
+    let library = Arc::clone(&player.library);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    session.set_jellyfin_authorizer(Some(Arc::new(move |refs| {
+        let mut library = library.lock().unwrap();
+        let streams = library.client.authorize_resume_pins(refs);
+        if first.swap(false, Ordering::SeqCst) {
+            library.policy(false);
+        }
+        streams
+    })));
+    assert!(wait_for(|| titles(&session) == ["Film"]));
+    let row = playlist(&session).items[0].source.location.clone();
+    assert!(okp_core::jellyfin::DirectStream::open(&row).is_some());
+}
+
+/// The film is hidden when its row gets a new address, and is allowed again later. The choice of its page
+/// has waited for that.
+#[test]
+fn the_tracks_of_the_page_wait_for_a_film_that_is_hidden() {
+    let player = Player::new();
+    let (session, _) = player.starts(true);
+    let row = player
+        .library
+        .lock()
+        .unwrap()
+        .play_next_without_subtitles(FILM);
+    let add = PlaylistAction::Queue {
+        sources: vec![MediaSource::from_item(&row)],
+        mode: QueueMode::PlayNext,
+    };
+    act(&session, add);
+    session.dispatch(&private(true));
+    player.library.lock().unwrap().policy(true);
+    session.dispatch(&private(false));
+    player.library.lock().unwrap().hides(FILM);
+    let row = || playlist(&session).items[0].source.location.clone();
+    assert!(wait_for(|| {
+        let row = row();
+        okp_core::jellyfin::is_unavailable_playlist_stream(&row)
+            && !okp_core::jellyfin::is_resume_placeholder(&row)
+    }));
+    player.library.lock().unwrap().hides("");
+    assert!(wait_for(|| titles(&session) == ["Film"]));
+    let options = okp_core::jellyfin::load_options(&row(), None);
+    assert!(options.contains(&("sid", "no".to_owned())), "{options:?}");
+}
+
+/// The viewer picked subtitles in the film before. The next one has a choice of its own, made on its page.
+#[test]
+fn tracks_picked_before_do_not_go_before_the_page_of_a_film() {
+    for chosen in [false, true] {
+        let player = Player::new();
+        let (session, engine) = player.starts(true);
+        let tracks = |state: &mut Observation| {
+            let track = |id| okp_mpv::Track {
+                id,
+                kind: okp_mpv::TrackKind::Subtitle,
+                selected: id == 1,
+                external: false,
+                external_filename: None,
+                default: id == 1,
+                forced: false,
+                hearing_impaired: false,
+                visual_impaired: false,
+                title: None,
+                lang: Some("eng".to_owned()),
+                codec: Some("subrip".to_owned()),
+                audio_channels: None,
+            };
+            state.tracks = vec![track(1), track(2)];
+        };
+        engine.publish(tracks, vec![]);
+        player.opens_a_file(&session, &engine);
+        let pick = Command::SelectTrack {
+            kind: TrackKind::Subtitle,
+            id: Some(2),
+        };
+        assert!(wait_for(|| session.snapshot().tracks.len() == 2));
+        session.dispatch(&pick);
+        let mut library = player.library.lock().unwrap();
+        let row = if chosen {
+            library.play_next_without_subtitles(FILM)
+        } else {
+            library.play_next(FILM)
+        };
+        drop(library);
+        let add = PlaylistAction::Queue {
+            sources: vec![MediaSource::from_item(&row)],
+            mode: QueueMode::PlayNext,
+        };
+        act(&session, add);
+        act(&session, PlaylistAction::Next {});
+        let picks = || {
+            let sent = engine.forwarded().into_iter();
+            sent.filter(|it| *it == pick).count()
+        };
+        assert_eq!(picks(), 1);
+        engine.publish(tracks, vec![file_loaded()]);
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        session.snapshot();
+        assert_eq!(picks(), if chosen { 1 } else { 2 }, "chosen: {chosen}");
+    }
 }

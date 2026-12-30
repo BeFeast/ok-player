@@ -1615,23 +1615,25 @@ impl SessionPlaylist {
 
     /// Move the item at `from` to `to` (a position after its removal).
     pub fn reorder(&mut self, from: usize, to: usize) -> bool {
+        // Films that wait with nothing open stand in the order in which they will play.
+        let order = self.list.shuffled_order();
+        let as_shown = order.is_some_and(|order| order.iter().copied().eq(0..order.len()));
         let changed = self.list.reorder(from, to);
         if changed {
-            self.films_play_as_shown();
+            self.films_play_as_shown(as_shown);
         }
         self.changed(changed)
     }
 
     /// With Shuffle a drag moves no turn. The films of Play Next keep the turns they have together, and
     /// take them in the order in which they stand now.
-    fn films_play_as_shown(&mut self) {
+    fn films_play_as_shown(&mut self, all: bool) {
         let Some(mut order) = self.list.shuffled_order().map(<[usize]>::to_vec) else {
             return;
         };
         let waits = |index: &usize| self.list.get(*index).is_some_and(|row| self.waits(row));
         let current = self.list.current_index();
-        if current.as_ref().is_some_and(waits) {
-            // Nothing plays, and all of it stands in the order in which it will.
+        if all {
             order = (0..self.list.len()).collect();
         } else {
             let at = order.iter().position(|index| Some(*index) == current);
@@ -1820,6 +1822,11 @@ impl SessionPlaylist {
         if self.list.replace_item(row, stream) {
             self.touch();
         }
+    }
+
+    /// Whether the viewer added it with Play Next, played or not.
+    pub(crate) fn is_added(&self, item: &PlaylistItem) -> bool {
+        item.url().is_some_and(|url| self.added.contains_key(url))
     }
 
     pub(crate) fn waits(&self, item: &PlaylistItem) -> bool {
@@ -2052,6 +2059,9 @@ impl SessionPlaylist {
     /// Put them behind the film that has taken the place of the queue. One that is in the new queue
     /// already, as it is itself or in a saved copy, does not come twice.
     fn follow_with_waiting(&mut self) {
+        if self.list.current().is_none() {
+            return;
+        }
         let rows = self.list.items().iter();
         let here: Vec<_> = rows.filter_map(|row| self.film_of(row)).collect();
         let mut films = std::mem::take(&mut self.waiting);
@@ -2536,7 +2546,8 @@ impl SessionPlaylist {
             .current()
             .cloned()
             .unwrap_or_else(|| PlaylistItem::Local(file.to_path_buf()));
-        let waiting = self.play_next_films();
+        let mut waiting = self.play_next_films();
+        waiting.retain(|item| *item != current); // it is being opened, and stays in front
         items.retain(|item| !waiting.contains(item));
         self.list.reset(items, &current);
         // They follow the film at once, before the rest of its folder.

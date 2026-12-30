@@ -2111,9 +2111,11 @@ mod tests {
     #[test]
     fn a_row_that_goes_or_moves_deals_no_new_shuffled_order() {
         let rows: Vec<_> = (0..12).map(|n| local(&format!("/media/{n}.mkv"))).collect();
-        let mut playlist = Playlist::from_items(rows.clone(), Some(&rows[3]), true);
+        let mut playlist = Playlist::from_items(rows.clone(), Some(&rows[3]), false);
+        playlist.set_shuffle(true);
         let turns = |list: &Playlist| list.upcoming().into_iter().cloned().collect::<Vec<_>>();
         let mut before = turns(&playlist);
+        assert_eq!(before.len(), 11);
         assert!(playlist.reorder(0, 7) && playlist.reorder(9, 2));
         assert_eq!(turns(&playlist), before);
         let index = playlist.items().iter().position(|it| it == &rows[5]);

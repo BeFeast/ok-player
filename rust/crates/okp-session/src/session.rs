@@ -8455,6 +8455,7 @@ impl State {
             ..
         } = &*command
             && engine.offers_subtitle_text_direction()
+            && !page_names_tracks(&source.to_item()).1
         {
             let mut hand_picked = self.hand_picked.clone();
             hand_picked.opening(opens, is_private);
@@ -9574,6 +9575,9 @@ impl State {
     /// What its own open named still wins.
     fn give_hand_picked_tracks(&mut self, engine: &dyn Engine, now: Instant) {
         let tracks = &self.machine.machine().snapshot().tracks;
+        // A film of Play Next brings those that were chosen on its page.
+        let source = self.machine.machine().snapshot().source.as_ref();
+        let page = source.map_or((false, false), page_names_tracks);
         let without_named = |mut picks: PickedTracks| {
             for (kind, _) in &self.pending_tracks {
                 match kind {
@@ -9581,12 +9585,19 @@ impl State {
                     TrackKind::Subtitle => picks.subtitle = None,
                 }
             }
+            if page.0 {
+                picks.audio = None;
+            }
+            if page.1 {
+                picks.subtitle = None;
+            }
             picks
         };
         let known = self.history.own_tracks(tracks).map(without_named);
         let picked = without_named(self.hand_picked.loaded(tracks, known)).fitting(tracks);
         let mut named = self.pending_tracks.iter().map(|(kind, _)| *kind);
         if known.is_none()
+            && !page.1
             && !named.any(|kind| kind == TrackKind::Subtitle)
             && self.hand_picked.subtitles_stay_off()
         {
@@ -10717,6 +10728,13 @@ impl State {
             seeking: loaded && observation.seeking,
         }
     }
+}
+
+/// Whether the sound and the subtitles of this row were chosen on the page of the film.
+fn page_names_tracks(source: &PlaylistItem) -> (bool, bool) {
+    source
+        .url()
+        .map_or((false, false), okp_core::jellyfin::names_tracks)
 }
 
 fn is_loaded(status: PlaybackStatus) -> bool {

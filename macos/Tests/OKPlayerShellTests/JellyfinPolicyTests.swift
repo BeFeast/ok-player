@@ -20,6 +20,12 @@ final class JellyfinPolicyTests: XCTestCase {
     private var policy = JellyfinReply()
     private var holds = false
     private var held: [() -> Void] = []
+    private var rowIsHeld = false
+    private var heldRow: (() -> Void)?
+    /// What the server finds for "The Sea".
+    private let found = JellyfinTitle(
+        id: "found", title: "The Sea", kind: "Movie", series: nil, overview: nil, year: 2026,
+        season: nil, episode: nil, duration: 7200, position: 0, progress: 0, artwork: false)
     private var stops = 0
     private var places: [Double] = []
     /// What the library put off, and for how long.
@@ -43,6 +49,8 @@ final class JellyfinPolicyTests: XCTestCase {
             places.append(request["position"] as? Double ?? -1)
             reply(JellyfinReply(saved: true))
         case "playlistentries": reply(JellyfinReply(playlistEntries: []))
+        case "queuerow" where rowIsHeld:
+            heldRow = { reply(JellyfinReply(queueStream: "okpjellyfin://row/A.mkv")) }
         default: reply(JellyfinReply(items: []))
         }
     }
@@ -90,6 +98,30 @@ final class JellyfinPolicyTests: XCTestCase {
         XCTAssertTrue(library.policyOwed)
         actions = []
         policies = []
+    }
+
+    /// The viewer presses Play Next and changes the rules before the answer. The session does not get the
+    /// row before the core has looked at it, or it would show a title that may be hidden now.
+    func testARowThatComesDuringANewPolicyWaitsForItsAnswer() throws {
+        for answers in [true, false] {
+            library = JellyfinLibrary(send: server)
+            policy = there
+            signIn()
+            library.searchCatalogue("The Sea") { _ in }
+            var added: [MediaSource] = []
+            library.playNext = { added.append($0) }
+            rowIsHeld = true
+            library.queueNext(found)
+            holds = true
+            library.setShowAdult(true)
+            try XCTUnwrap(heldRow)()
+            XCTAssertTrue(added.isEmpty, "the policy is on its way")
+            policy = answers ? there : away
+            holds = false
+            try answerHeld()
+            XCTAssertEqual(added.map(\.location), ["okpjellyfin://row/A.mkv"], "answers: \(answers)")
+            (rowIsHeld, heldRow) = (false, nil)
+        }
     }
 
     func testAServerThatIsAwayCostsNeitherTheSignInNorTheFilm() {
