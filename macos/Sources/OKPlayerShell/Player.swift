@@ -105,6 +105,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard case .accepted? = self?.tracks.addSubtitle(url) else { return false }
             return true
         }
+        jobs.tell = { [weak self] in self?.statusLayer.show(toast: $0) }
         return jobs
     }()
     /// The commands now sent are the memory's own, not the viewer's.

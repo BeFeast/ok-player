@@ -6,9 +6,14 @@ import Foundation
 @MainActor
 final class ScribeJobs {
     struct Reply: Decodable, Equatable, Sendable {
-        var error, state, path: String?
+        struct Ended: Decodable, Equatable, Sendable {
+            let video, message: String
+        }
+        var error, state, path, message: String?
         var job: UInt64?
         var waiting: Int?
+        /// Jobs that ended without a text at this question.
+        var ended: [Ended]?
     }
     typealias Ask = @Sendable (Data) async -> Reply?
 
@@ -21,23 +26,34 @@ final class ScribeJobs {
     /// Adds a subtitle file to the open video.
     var attach: (URL) -> Bool = { _ in false }
 
+    /// Tells the viewer that no text will come.
+    var tell: (String) -> Void = { _ in }
+
     private let ask: Ask
+    /// Stops the question that is being asked.
+    private let stopAsking: @Sendable () -> Void
     private let pause: Duration
     private var following: Task<Void, Never>?
     /// The video that has its text already in this playback.
     private var served: String?
     private var opened: String?
 
-    init(pause: Duration = .seconds(10), ask: @escaping Ask) {
+    init(pause: Duration = .seconds(10), stopAsking: @escaping @Sendable () -> Void = {}, ask: @escaping Ask) {
         self.pause = pause
+        self.stopAsking = stopAsking
         self.ask = ask
     }
 
     convenience init(directory: String) {
-        self.init { request in
+        let running = Running()
+        self.init(stopAsking: { running.stop() }) { request in
             await Task.detached(priority: .utility) {
+                let token = running.begin()
                 let raw = directory.withCString { directory in
-                    String(decoding: request, as: UTF8.self).withCString { okp_scribe_jobs_request(directory, $0) }
+                    String(decoding: request, as: UTF8.self).withCString { request in
+                        token?.use { okp_scribe_jobs_request(directory, request, $0) }
+                            ?? okp_scribe_jobs_request(directory, request, nil)
+                    }
                 }
                 guard let raw else { return nil }
                 defer { okp_string_free(raw) }
@@ -58,7 +74,9 @@ final class ScribeJobs {
                         request["trusted_server"] = route.server
                         request["trusted_ip"] = route.ip
                     }
-                    let waiting = await self.send(request)?.waiting
+                    let reply = await self.send(request)
+                    let waiting = reply?.waiting
+                    for ended in reply?.ended ?? [] { self.tell(ended.message) }
                     await self.offer()
                     if waiting == 0 { break }
                 }
@@ -91,10 +109,52 @@ final class ScribeJobs {
         if attach(URL(fileURLWithPath: path)) { served = video }
     }
 
+    /// Remove what is known of one video, and its text. Scribe keeps its own.
+    func forget(_ video: String) async -> Bool {
+        let reply = await send(["action": "forget", "video": video])
+        return reply != nil && reply?.error == nil
+    }
+
+    /// The history is cleared: the list of sent videos and their texts go too.
+    func clear() async -> Bool {
+        let reply = await send(["action": "clear"])
+        return reply != nil && reply?.error == nil
+    }
+
     private func send(_ request: [String: Any]) async -> Reply? {
         var request = request
         request["private"] = privateSession()
         guard let bytes = try? JSONSerialization.data(withJSONObject: request) else { return nil }
+        // A private session that begins while the core asks stops the rest of it.
+        let removes = request["action"] as? String == "forget" || request["action"] as? String == "clear"
+        let watch = Task { [weak self] in
+            while !removes, !Task.isCancelled, let self {
+                if self.privateSession() {
+                    self.stopAsking()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        defer { watch.cancel() }
         return await ask(bytes)
     }
+}
+
+/// The tokens of the questions that run now.
+private final class Running: @unchecked Sendable {
+    private struct Weak { weak var token: TranscriptionCancel? }
+    private let lock = NSLock()
+    private var tokens: [Weak] = []
+
+    func begin() -> TranscriptionCancel? {
+        let token = TranscriptionCancel()
+        lock.withLock {
+            tokens.removeAll { $0.token == nil }
+            tokens.append(Weak(token: token))
+        }
+        return token
+    }
+
+    func stop() { lock.withLock { tokens.compactMap(\.token) }.forEach { $0.fire() } }
 }

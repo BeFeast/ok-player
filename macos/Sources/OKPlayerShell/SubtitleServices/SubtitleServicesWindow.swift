@@ -52,6 +52,7 @@ final class SubtitleServicesWindow: NSPanel, NSWindowDelegate {
                 if !token.isEmpty { player?.scribeJobs.tokens[server] = token }
                 player?.scribeJobs.follow()
             },
+            forgetVideo: { [weak player] in await player?.scribeJobs.forget(source.location) ?? false },
             send: { await service.request($0) }
         )
         let directory = URL(fileURLWithPath: SessionConfig.forApp().configDir, isDirectory: true)
@@ -207,8 +208,8 @@ private struct SubtitleServicesView: View {
             Button("Cancel", role: .cancel) {}
             Button("Send & Archive", role: .destructive) { Task { await model.generate(plan) } }
         } message: { plan in
-            Text("\(plan.label) · \(plan.start.formatted())–\(plan.end.formatted()) s\n\(plan.origin)\n\nScribe adds this audio to Library and archives it in R2. External transcription providers may process it and charge your account. Closing the player will not delete it or cancel the job."
-                 + (plan.youtube ? " The text comes to this video by itself, also when you open it later." : ""))
+            Text((plan.earlier.map { "\($0)\n\n" } ?? "") + "\(plan.label) · \(plan.start.formatted())–\(plan.end.formatted()) s\n\(plan.origin)\n\nScribe adds this audio to Library and archives it in R2. External transcription providers may process it and charge your account. Closing the player will not delete it or cancel the job."
+                 + (plan.youtube ? "\n\n" + SubtitleServicesModel.comesByItself(lasting: model.trustedIP != nil) : ""))
         }
     }
 
@@ -341,10 +342,20 @@ private struct SubtitleServicesView: View {
                     Label(SubtitleServicesModel.notConfigured, systemImage: "exclamationmark.circle")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                Button(model.unsent == nil ? "Transcribe with Scribe…" : "Try Again") {
-                    Task { if model.unsent == nil { await model.prepare() } else { await model.tryAgain() } }
-                }
+                HStack {
+                    Button(model.inDoubt ? "Send Again…" : model.unsent == nil ? "Transcribe with Scribe…" : "Try Again") {
+                        Task {
+                            if model.inDoubt { await model.sendAgain() }
+                            else if model.unsent == nil { await model.prepare() }
+                            else { await model.tryAgain() }
+                        }
+                    }
                     .buttonStyle(.borderedProminent).disabled(model.watching != nil || model.duration < 1)
+                    if model.isKnown {
+                        Button("Forget") { Task { await model.forget() } }
+                            .help("Remove this video and its transcript from this computer. Scribe keeps its own.")
+                    }
+                }
             } else if !model.isJellyfin && model.tracks.isEmpty {
                 Button("Read Local Audio Tracks") { Task { await model.inspectTracks() } }
                     .disabled(model.duration <= 0)

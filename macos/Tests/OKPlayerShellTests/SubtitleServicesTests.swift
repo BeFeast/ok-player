@@ -688,13 +688,78 @@ extension SubtitleServicesTests {
         await model.prepare()
         await model.generate(try XCTUnwrap(model.confirmation))
         XCTAssertNil(model.watching)
-        XCTAssertTrue(model.note?.contains(SubtitleServicesModel.comesByItself) == true)
+        XCTAssertTrue(model.note?.contains(SubtitleServicesModel.comesByItself(lasting: false)) == true)
+        XCTAssertTrue(model.note?.contains("enter the token") == true)
         known = true
         actions = []
         await model.prepare()
         XCTAssertNil(model.confirmation, "nothing to confirm")
         XCTAssertEqual(actions, ["prepare"])
         XCTAssertTrue(model.note?.contains("Nothing is sent again") == true)
+    }
+
+    @MainActor
+    func testAnUploadWithoutAnAnswerIsSentAgainOnlyByChoiceAndCanBeForgotten() async throws {
+        var asked: [String] = []
+        var forgotten = 0
+        let source = Self.youtube
+        let model = SubtitleServicesModel(
+            source: source, mediaTitle: "A Talk", duration: 754, page: .generate, current: { source.location },
+            privacy: { false }, attach: { _ in false }, forgetVideo: { forgotten += 1; return true },
+            send: { data in
+                let request = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                let action = request["action"] as? String ?? ""
+                let again = request["again"] as? Bool == true
+                asked.append(again ? "again" : action)
+                switch action {
+                case "prepare": return again ? .init(origin: "https://scribe.example.invalid", start: 0, end: 754) : .init(doubt: "unsure")
+                case "extract": return .init(ready: true)
+                case "upload": return .init(error: "Scribe may have received this video.", doubt: "unsure")
+                default: return .init()
+                }
+            }
+        )
+        model.server = "https://scribe.example.invalid"
+        model.token = "fixture"
+        await model.sendAgain()
+        XCTAssertTrue(asked.isEmpty, "there is no doubt yet")
+        await model.prepare()
+        XCTAssertNil(model.confirmation)
+        XCTAssertTrue(model.inDoubt && model.isKnown)
+        await model.sendAgain()
+        XCTAssertEqual(asked, ["prepare", "again"])
+        await model.generate(try XCTUnwrap(model.confirmation))
+        XCTAssertTrue(model.inDoubt, "the answer was lost again")
+        XCTAssertNil(model.unsent, "no way around the question")
+        await model.forget()
+        XCTAssertEqual(forgotten, 1)
+        XCTAssertFalse(model.inDoubt || model.isKnown)
+    }
+
+    @MainActor
+    func testAJobThatIsAcceptedAfterTheVideoChangedIsFollowed() async throws {
+        let source = Self.youtube
+        var current = source.location
+        var followed: [[String]] = []
+        let model = SubtitleServicesModel(
+            source: source, mediaTitle: "A Talk", duration: 754, page: .generate, current: { current },
+            privacy: { false }, attach: { _ in false }, sent: { followed.append([$0, $1]) },
+            send: { data in
+                let request = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+                switch request["action"] as? String {
+                case "prepare": return .init(origin: "https://scribe.example.invalid", start: 0, end: 754)
+                case "extract": return .init(ready: true)
+                default:
+                    current = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+                    return .init(job: 5, remembered: true, status: "queued")
+                }
+            }
+        )
+        model.server = "https://scribe.example.invalid"
+        model.token = "fixture"
+        await model.prepare()
+        await model.generate(try XCTUnwrap(model.confirmation))
+        XCTAssertEqual(followed, [["https://scribe.example.invalid", "fixture"]])
     }
 
     @MainActor

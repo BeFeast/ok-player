@@ -93,4 +93,34 @@ final class ScribeJobsTests: XCTestCase {
         await wait("after the private session") { attached == 1 }
         jobs.stop()
     }
+
+    func testAJobWithoutATextIsToldAndAPrivateSessionStopsTheRunningQuestion() async {
+        let stopped = expectation(description: "the running question is stopped")
+        stopped.assertForOverFulfill = false
+        var isPrivate = false
+        let jobs = ScribeJobs(pause: .milliseconds(5), stopAsking: { stopped.fulfill() }) { request in
+            let ask = (try? JSONSerialization.jsonObject(with: request)) as? [String: Any]
+            guard ask?["action"] as? String == "follow" else { return .init() }
+            await MainActor.run { isPrivate = true }
+            try? await Task.sleep(for: .milliseconds(400))
+            return .init(waiting: 0, ended: [.init(video: "a", message: "Scribe found no speech in this video.")])
+        }
+        var told: [String] = []
+        jobs.privateSession = { isPrivate }
+        jobs.tell = { told.append($0) }
+        jobs.follow()
+        await fulfillment(of: [stopped], timeout: 3)
+        await wait("the reason reaches the viewer") { told == ["Scribe found no speech in this video."] }
+        jobs.stop()
+    }
+
+    func testForgettingAndClearingGoToTheCore() async {
+        let core = Core(waiting: [0])
+        let jobs = ScribeJobs { await core.answer($0) }
+        jobs.privateSession = { false }
+        let done = [await jobs.forget(video), await jobs.clear()]
+        XCTAssertEqual(done, [true, true])
+        let asked = await core.asked
+        XCTAssertEqual(asked, [["action": "forget", "video": video], ["action": "clear"]])
+    }
 }

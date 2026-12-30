@@ -24,6 +24,12 @@ struct SubtitleServicesReply: Decodable, Sendable {
     var known: UInt64?
     /// Whether the player will find the job again after it was closed.
     var remembered: Bool?
+    /// Whether the text can also come after a restart. A token is kept only while the player runs.
+    var lasting: Bool?
+    /// Scribe may have this video already: `unsure`, or `silent` for a job without an answer.
+    var doubt: String?
+    /// Why an earlier job of this video brought no text.
+    var earlier: String?
     var status, origin: String?
     var start, end: Double?
 }
@@ -38,7 +44,15 @@ final class TranscriptionCancel: @unchecked Sendable {
         self.token = token
     }
 
+    /// One of its own, for the questions about the remembered jobs.
+    init?() {
+        guard let token = okp_transcription_cancel_new() else { return nil }
+        self.token = token
+    }
+
     func fire() { okp_transcription_cancel(token) }
+
+    func use<T>(_ body: (OpaquePointer) -> T) -> T { body(token) }
 
     deinit { okp_transcription_cancel_free(token) }
 }
