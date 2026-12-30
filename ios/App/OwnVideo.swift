@@ -182,8 +182,8 @@ final class OwnVideo: NSObject {
     // MARK: Out of sight
 
     func enterBackground() {
-        // Without this the app stops at once when the video is paused.
-        if runner != nil { takeTime() }
+        // Without this the app stops at once when the video is paused. One that failed needs nothing.
+        if let runner, runner.failure == nil { takeTime() }
     }
 
     func enterForeground() {
@@ -250,7 +250,7 @@ final class OwnVideo: NSObject {
         Task {
             defer {
                 isComing = false
-                done(controller.presentingViewController != nil)
+                done(runner?.controller === controller && controller.presentingViewController != nil && !controller.isBeingDismissed)
             }
             var looks = 0
             while looks < 100 {
