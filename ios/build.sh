@@ -51,6 +51,7 @@ case "${1:-simulator}" in
                    "DEVELOPMENT_TEAM=$OKP_IOS_TEAM_ID") ;;
   *) echo 'Usage: build.sh [library|simulator|device]' >&2; exit 2 ;;
 esac
+options+=("OKP_SOURCE_SHA=$(git describe --always --abbrev=40 --dirty --exclude '*')")
 if [[ -n "${OKP_IOS_BUILD:-}" ]]; then options+=("CURRENT_PROJECT_VERSION=$OKP_IOS_BUILD"); fi
 xcodebuild -quiet -project OKPlayerRemote.xcodeproj -scheme OKPlayerRemote -derivedDataPath .build-xcode "${options[@]}" build
 app="$PWD/.build-xcode/Build/Products/$products/OKPlayerRemote.app"

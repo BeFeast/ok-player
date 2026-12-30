@@ -82,12 +82,9 @@ fn follow_place(state: &mut PlayerState) {
     if plays_live_page(state) {
         return; // its place means nothing later
     }
-    let time = |mpv: &Mpv| {
-        // One report: the place and whether it is one go together.
-        let (playback, it) = mpv.observed_playback_with_diagnostics();
-        playback.time_pos.filter(|_| !it.arriving())
-    };
-    let Some(position) = state.mpv.as_ref().and_then(time).filter(|at| *at > 0.0) else {
+    // The next look takes back the target of a seek that its server does not answer.
+    let position = state.mpv.as_ref().and_then(place_to_keep);
+    let Some(position) = position.filter(|at| *at > 0.0) else {
         return;
     };
     if state.queue_resume.place_of(&row).is_some() {
@@ -1321,8 +1318,8 @@ fn address(item: PlaylistItem) -> Option<String> {
     }
 }
 
-/// Where the open title is, for a queue that is kept. While a seek waits for its server the clock is
-/// at the target, and nobody has been there.
+/// Where the open title is, for a queue that is kept. While a seek waits for a server that has gone the
+/// clock is at the target, and nobody has been there.
 pub(crate) fn place_to_keep(mpv: &Mpv) -> Option<f64> {
     let at = mpv.observed_playback_state().time_pos?;
     Some(mpv.place_before_seek().unwrap_or(at))

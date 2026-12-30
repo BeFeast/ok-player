@@ -44,8 +44,8 @@ pub(crate) struct Observation {
     pub(crate) buffering: bool,
     /// Whether libmpv currently reports an active demuxer/seek transition.
     pub(crate) seeking: bool,
-    /// The position is no place: the target of a seek that has not arrived, or never did.
-    pub(crate) arriving: bool,
+    /// The position is no place yet: the target of a seek that has not arrived, or never did.
+    pub(crate) arriving: Option<okp_mpv::SeekUnderWay>,
     /// Playback can be pending without a cache pause during a demuxer seek.
     pub(crate) waiting_for_playback: bool,
     /// How far the cache has refilled towards resuming, in percent, when the
@@ -184,7 +184,7 @@ pub(crate) trait Engine: Send + Sync {
         None
     }
 
-    /// Where the open file was played before a seek that has not arrived.
+    /// See [`okp_mpv::Mpv::place_before_seek`].
     fn place_before_seek(&self) -> Option<f64> {
         None
     }

@@ -494,6 +494,7 @@ fn breaks_off_and_goes_on(
     });
     look();
     let played = if song {
+        player.waits_in_vain(look);
         crate::music_lane::sync_loaded(&player.state, true); // as the window does
         player.play_song("over.wav");
         let parked = crate::music_lane::parked_summary(&player.state.borrow());

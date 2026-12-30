@@ -135,6 +135,11 @@ final class TVSession {
     @ObservationIgnored var showsHDR: () -> Bool = { false }
     /// How the current video opened. Every report of its playback carries it.
     @ObservationIgnored private(set) var opening = TVOpening()
+    /// What the times of `opening` count from: the choice of the viewer, or a later attempt.
+    @ObservationIgnored private var countsFrom = ContinuousClock.now
+    /// The next stream is an attempt of its own: after a sleep, a lost stream or a failure that was told.
+    @ObservationIgnored private var countsAnew = false
+    @ObservationIgnored var clock: () -> ContinuousClock.Instant = { .now }
     /// Where the current video opens, now and after a failure: the resume point until there
     /// is a picture, then the last position.
     @ObservationIgnored private(set) var place = 0.0
@@ -267,6 +272,7 @@ final class TVSession {
     private func clearAccount() {
         if let presentation { closeVideo(presentation) }
         playback = TVPlayback()
+        opening = TVOpening()
         source = .none
         user = nil
         verifiedLAN = false
@@ -383,6 +389,7 @@ final class TVSession {
     /// Show these libraries and no others. One that comes to the server later is not among them.
     func show(_ libraries: [String]) async {
         allowed = libraries
+        warning = nil
         do {
             if var grant = try store.load() {
                 grant.allowedLibraries = libraries
@@ -398,6 +405,8 @@ final class TVSession {
     func setPrivate(_ on: Bool) async {
         guard on != privateSession else { return }
         if let presentation { closeVideo(presentation) }
+        // Nor does a report say how long such a film took.
+        opening = TVOpening()
         privateSession = on
         chosenSubtitles = [:]
         if user != nil { await refresh() }
@@ -581,6 +590,8 @@ extension TVSession {
                  asked: ContinuousClock.Instant = .now) {
         if let presentation { closeVideo(presentation) }
         opening = TVOpening()
+        countsFrom = asked
+        countsAnew = false
         place = start
         holds = asleep
         playback = TVPlayback(phase: .loading)
@@ -592,7 +603,7 @@ extension TVSession {
     /// Keeps the first time of each stage.
     func reached(_ stage: OpeningStage, _ request: TVPresentation) {
         guard presentation?.id == request.id else { return }
-        let passed = request.asked.duration(to: .now).components
+        let passed = countsFrom.duration(to: clock()).components
         let time = Int(passed.seconds) * 1000 + Int(passed.attoseconds / 1_000_000_000_000_000)
         switch stage {
         case .url: opening.url = opening.url ?? time
@@ -657,6 +668,7 @@ extension TVSession {
         holds = transport?.paused ?? holds
         releaseStream(request)
         opening = TVOpening()
+        countsAnew = true
     }
 
     /// tvOS may suspend the app and close its loopback server at any time from here on. The
@@ -670,6 +682,7 @@ extension TVSession {
         transport?.setPaused(true)
         releaseStream(presentation)
         opening = TVOpening()
+        countsAnew = true
     }
 
     /// The viewer wants it to play.
@@ -708,10 +721,12 @@ extension TVSession {
 
     /// `safe` asks for the encoded stream after a copied one has failed.
     func stream(_ request: TVPresentation, safe: Bool = false) async -> URL? {
+        let begun = clock()
         await stopping?.value
         guard presentation?.id == request.id, !Task.isCancelled, !asleep, streamOwner == nil,
               let video = request.item.video else { return nil }
         streamOwner = request.id
+        if countsAnew { (countsFrom, countsAnew) = (begun, false) }
         opening = TVOpening(retried: safe)
         playback = TVPlayback(phase: .loading, opening: opening)
         var play: [String: Any] = [
@@ -764,6 +779,8 @@ extension TVSession {
     func reportFailure(_ request: TVPresentation, at stage: TVPlayback.FailureStage,
                        error: Error? = nil, streamCode: Int? = nil) {
         guard presentation?.id == request.id else { return }
+        // The viewer is told, and has to ask for another attempt. A copy that fails is not told.
+        countsAnew = true
         let cause = error as NSError?
         let underlying = cause?.userInfo[NSUnderlyingErrorKey] as? NSError
         playback = TVPlayback(phase: .failed, playedSeconds: playback.playedSeconds,

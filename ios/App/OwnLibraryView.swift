@@ -22,9 +22,7 @@ struct OwnLibraryView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if session.user != nil, session.error == nil {
-            NavigationStack {
-                LibraryChoice(session: session, action: "Show these libraries").navigationTitle("Choose libraries")
-            }
+            LibraryChoice(session: session, action: "Show these libraries").navigationTitle("Choose libraries")
         } else if session.user != nil || session.saved {
             MessageView(icon: "wifi.exclamationmark", title: "Can’t open your library", detail: session.error ?? "Jellyfin did not answer.") {
                 Button("Try again") { Task { session.user == nil ? await session.retry() : await session.refresh() } }.buttonStyle(FilledButton())
@@ -64,7 +62,7 @@ private struct SignInForm: View {
                 }
             }
             .listRowBackground(Color(.surface))
-            Section { Button("Quick Connect", action: connect).disabled(address.isEmpty).accessibilityIdentifier("connect") }
+            Section { Button("Sign in with Quick Connect", action: connect).disabled(address.isEmpty).accessibilityIdentifier("connect") }
                 .listRowBackground(Color(.surface))
         }
         .scrollContentBackground(.hidden)
@@ -82,6 +80,7 @@ private struct SignInForm: View {
 private struct LibraryChoice: View {
     let session: TVSession
     var action: String
+    var saved: () -> Void = {}
     @State private var chosen: Set<String> = []
 
     private var shown: Set<String> { Set(session.choices.filter(\.shown).map(\.id)) }
@@ -100,9 +99,18 @@ private struct LibraryChoice: View {
             }
             .listRowBackground(Color(.surface))
             Section {
-                Button(action) { Task { await session.show(session.choices.map(\.id).filter(chosen.contains)) } }
+                Button(action) {
+                    Task {
+                        await session.show(session.choices.map(\.id).filter(chosen.contains))
+                        if session.error == nil, session.warning == nil { saved() }
+                    }
+                }
                     .disabled(chosen.isEmpty || (session.isOpen && chosen == shown))
                     .accessibilityIdentifier("show-libraries")
+            } footer: {
+                if let text = session.error ?? session.warning {
+                    Text(text).foregroundStyle(Color(session.error == nil ? .warning : .danger)).accessibilityIdentifier("libraries-problem")
+                }
             }
             .listRowBackground(Color(.surface))
         }
@@ -112,40 +120,88 @@ private struct LibraryChoice: View {
     }
 }
 
-struct OwnLibrarySettings: View {
+/// The libraries that this phone shows, from Home.
+struct OwnLibraries: View {
     @Environment(AppModel.self) private var model
-    @State private var isLeaving = false
+
+    var body: some View {
+        let session = model.own.session
+        Group {
+            if session.error != nil, session.choices.isEmpty {
+                MessageView(icon: "wifi.exclamationmark", title: "Can’t open your library", detail: session.error ?? "") {
+                    Button("Try again") { Task { await session.refresh() } }.buttonStyle(FilledButton())
+                }
+            } else {
+                LibraryChoice(session: session, action: "Save") { model.homePath = NavigationPath() }.disabled(session.status != nil)
+            }
+        }
+        .background(Color(.canvas).ignoresSafeArea())
+        .navigationTitle("Choose Libraries")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// The server of this phone's library: which one, who is signed in, and the way out.
+struct OwnServerSettings: View {
+    private enum Leaving { case changes, signsOut }
+
+    @Environment(AppModel.self) private var model
+    @State private var leaving: Leaving?
 
     var body: some View {
         let session = model.own.session
         List {
             Section {
-                Toggle("Private Session", isOn: Binding(get: { session.privateSession }, set: { on in Task { await session.setPrivate(on) } }))
-                    .accessibilityIdentifier("private-session")
-            } footer: {
-                Text("What you watch on this iPhone is not kept, and places kept before are not shown. A film that plays is closed. It ends when the app is closed.")
-            }
-            .listRowBackground(Color(.surface))
-            Section {
-                NavigationLink("Libraries") {
-                    LibraryChoice(session: session, action: "Save").navigationTitle("Libraries").navigationBarTitleDisplayMode(.inline)
-                }
+                LabeledContent("Server", value: session.host ?? session.address)
                 if let user = session.user { LabeledContent("Signed in as", value: user) }
-                Button("Sign out", role: .destructive) { isLeaving = true }
+                if session.user == nil, session.saved {
+                    Button("Try again") { Task { await session.retry() } }
+                }
             } footer: {
                 if let text = session.warning ?? session.error { Text(text).foregroundStyle(Color(.warning)) }
+            }
+            .listRowBackground(Color(.surface))
+            if session.user != nil {
+                Section {
+                    Toggle("Private Session", isOn: Binding(get: { session.privateSession }, set: { on in Task { await session.setPrivate(on) } }))
+                        .accessibilityIdentifier("private-session")
+                } footer: {
+                    Text("What you watch on this iPhone is not kept, and places kept before are not shown. A film that plays is closed. It ends when the app is closed.")
+                }
+                .listRowBackground(Color(.surface))
+            }
+            Section {
+                Button("Use Another Server") { leaving = .changes }.accessibilityIdentifier("change-server")
+                Button("Sign Out", role: .destructive) { leaving = .signsOut }.accessibilityIdentifier("sign-out")
             }
             .listRowBackground(Color(.surface))
         }
         .disabled(session.status != nil)
         .scrollContentBackground(.hidden)
         .background(Color(.canvas))
-        .navigationTitle("Jellyfin on this iPhone")
+        .navigationTitle("Jellyfin Server")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("Sign out of Jellyfin on this iPhone?", isPresented: $isLeaving, titleVisibility: .visible) {
-            Button("Sign out", role: .destructive) { Task { await session.signOut() } }
+        .confirmationDialog(leaving == .changes ? "Use another server?" : "Sign out of Jellyfin on this iPhone?",
+                            isPresented: Binding(get: { leaving != nil }, set: { if !$0 { leaving = nil } }),
+                            titleVisibility: .visible, presenting: leaving) { way in
+            Button(way == .changes ? "Sign Out and Continue" : "Sign Out", role: .destructive) { leave(way) }
+        } message: { _ in
+            Text("This iPhone forgets the sign-in and where you stopped in films on it.")
         }
     }
+
+    private func leave(_ way: Leaving) {
+        Task {
+            await model.own.session.signOut()
+            // The form for the next server stands in the tabs of the library.
+            if way == .changes { model.useThisPhone() } else { model.goHome() }
+        }
+    }
+}
+
+extension TVSession {
+    /// The name of the server, without the rest of its address.
+    var host: String? { URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines))?.host() }
 }
 
 struct OwnVideoFailure: ViewModifier {

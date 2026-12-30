@@ -381,7 +381,10 @@ source needs no new phone app.
 
 Several folders can share a role. A player with more than one film library lists
 each as its own `movies` folder, the main one first, and the phone offers them as
-a choice. `continue` covers the main film library and the shows.
+a choice. `continue` covers the main film library and the shows. Any other library that
+can hold videos, such as home videos, is a folder with the role `library` and its own name.
+Collections are listed only while the player hides nothing, adult content included, because a
+collection can name a title of any library and folder. A phone lists a folder whose role it does not know by its title.
 
 An item: `id` (opaque), `type` (`folder` or `video`), `source`, `title`, and when known
 `subtitle`, `duration` in seconds, `progress` from 0 to 1, `artwork`. `layout` is
