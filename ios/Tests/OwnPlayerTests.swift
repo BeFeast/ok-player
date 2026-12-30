@@ -6,6 +6,18 @@ private actor FakeOwn: PlayerCalls {
     private(set) var commands: [PlayerAction] = []
     private(set) var plays: [PlayRequest] = []
     var status = PlaybackStatus.playing
+    /// Jellyfin takes its time to open a film.
+    private var isSlow = false
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var refusal: PlayerFault?
+
+    func beSlow() { isSlow = true }
+    func answer(_ refusal: PlayerFault? = nil) {
+        self.refusal = refusal
+        isSlow = false
+        waiting?.resume()
+        waiting = nil
+    }
 
     func state() async throws -> PlayerState { PlayerState(status: status, item: NowPlayingItem(title: "Own film"), position: 5, duration: 100) }
     func browse(node: String?, cursor: String?) async throws -> BrowsePage {
@@ -22,6 +34,8 @@ private actor FakeOwn: PlayerCalls {
     }
     func play(_ request: PlayRequest) async throws -> PlayerState {
         plays.append(request)
+        if isSlow { await withCheckedContinuation { waiting = $0 } }
+        if let refusal { throw refusal }
         return try await state()
     }
 }
@@ -75,6 +89,53 @@ final class OwnPlayerTests: XCTestCase {
         XCTAssertFalse(transport.requests.contains { $0.request.method == "POST" }, "and nothing was asked of the computer")
         XCTAssertEqual(items.values, kept)
         XCTAssertEqual(memory.players, players, "this phone is not in the list of paired players")
+        link.suspend()
+    }
+
+    /// The film was chosen on this phone, and then a computer that is off or on.
+    private func lateAnswer(_ refusal: PlayerFault?, computerIsOn: Bool) async -> (PlayerLink, ScriptedTransport, FakeOwn) {
+        let memory = PlayerMemory(defaults: freshDefaults())
+        memory.save(desk)
+        let transport = ScriptedTransport { request, _ in
+            guard computerIsOn else { throw ConnectionFailure.refused }
+            return request.target == "/v1/info" ? json(infoJSON(paired: isSigned(request))) : json(stateJSON())
+        }
+        let own = FakeOwn()
+        let link = PlayerLink(memory: memory, secrets: PlayerSecrets(MemoryItems(tokens: ["p1": "secret"])), own: OwnPlayer(calls: own),
+                              transport: transport, sleep: { _ in try await Task.sleep(for: .milliseconds(10)) })
+        link.choose(OwnPlayer(calls: own).player)
+        _ = await eventually { link.phase == .connected }
+        await own.beSlow()
+        link.play(BrowseItem(id: "v", kind: .video, title: "Own film"))
+        link.play(BrowseItem(id: "w", kind: .video, title: "Another"))
+        var plays = 0
+        for _ in 0..<500 where plays == 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+            plays = await own.plays.count
+        }
+        link.choose(desk)
+        _ = await eventually { computerIsOn ? link.phase == .connected : link.phase != .connecting }
+        await own.answer(refusal)
+        try? await Task.sleep(for: .milliseconds(100))
+        return (link, transport, own)
+    }
+
+    func testALateAnswerOfThisPhoneIsNotTakenForTheComputerChosenMeanwhile() async {
+        for refusal in [nil, PlayerFault(status: 409, code: "refused", message: "This list is out of date.")] {
+            let (link, _, own) = await lateAnswer(refusal, computerIsOn: false)
+            XCTAssertEqual(link.player?.id, "p1")
+            XCTAssertNil(link.state, "nobody has heard of the computer yet")
+            XCTAssertNil(link.notice)
+            let plays = await own.plays.map(\.item)
+            XCTAssertEqual(plays, ["v"])
+            link.suspend()
+        }
+    }
+
+    func testAChoiceThatStillWaitsIsNotSentToTheComputerChosenMeanwhile() async {
+        let (link, transport, _) = await lateAnswer(nil, computerIsOn: true)
+        XCTAssertNotEqual(link.state?.item?.title, "Own film")
+        XCTAssertFalse(transport.requests.contains { $0.request.method == "POST" })
         link.suspend()
     }
 
@@ -149,6 +210,28 @@ final class PhoneVideoTests: XCTestCase {
         XCTAssertFalse(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 25))
         XCTAssertFalse(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 44))
         XCTAssertTrue(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 45))
+    }
+
+    func testAVideoWhoseStreamIsBeingOpenedOutOfSightNeedsTime() {
+        XCTAssertTrue(VideoErrand.needsTime(isPaused: false, isOpening: true, isAsleep: false), "Play on the lock screen after a rest")
+        XCTAssertTrue(VideoErrand.needsTime(isPaused: true, isOpening: false, isAsleep: false))
+        XCTAssertFalse(VideoErrand.needsTime(isPaused: false, isOpening: false, isAsleep: false), "its sound keeps the app running")
+        XCTAssertFalse(VideoErrand.needsTime(isPaused: false, isOpening: true, isAsleep: true), "nothing is being opened")
+    }
+
+    func testAStreamIsAskedForOnceAndAgainAfterARestThatNobodySaw() {
+        var turns = VideoTurns()
+        XCTAssertTrue(turns.isDue(attempt: 0, isAsleep: false))
+        XCTAssertFalse(turns.isDue(attempt: 0, isAsleep: false))
+        XCTAssertTrue(turns.isDue(attempt: 1, isAsleep: false), "after a failure")
+        // The stream is given back, and Play comes before the next look.
+        turns.rested()
+        XCTAssertTrue(turns.isDue(attempt: 1, isAsleep: false))
+        XCTAssertFalse(turns.isDue(attempt: 1, isAsleep: false))
+        turns.rested()
+        XCTAssertTrue(turns.isDue(attempt: 1, isAsleep: true))
+        XCTAssertFalse(turns.isDue(attempt: 1, isAsleep: true))
+        XCTAssertTrue(turns.isDue(attempt: 1, isAsleep: false))
     }
 
     private func card(series: String? = nil, position: Double = 60, playing: Bool = true, isPrivate: Bool = false) -> LockScreenCard {

@@ -24,6 +24,10 @@ final class PhoneTests: XCTestCase {
     private var keepsPlaces = true
     /// What reached the core, and when it was done with a place. It takes its time for one.
     private var order: [String] = []
+    /// The server does not answer the question for the libraries.
+    private var isAway = false
+    /// Jellyfin has ended the sign-in.
+    private var isRevoked = false
     private let store = MemoryStore()
 
     private func actions(_ name: String) -> [[String: Any]] { asked.filter { $0["action"] as? String == name } }
@@ -40,6 +44,8 @@ final class PhoneTests: XCTestCase {
                 return TVReply()
             case "connect", "restore": return TVReply(user: "Ada")
             case "credential": return TVReply(server: "https://example.org", credential: "opaque")
+            case "tvtimes" where isRevoked: return TVReply(error: "Sign in to Jellyfin again.", expired: true)
+            case "visibility" where isAway: return TVReply(error: "Jellyfin did not answer.")
             case "visibility":
                 let allowed = request["allowed_libraries"] as? [String] ?? []
                 return TVReply(libraries: [], choices: ["films", "lectures"].map {
@@ -166,6 +172,73 @@ final class PhoneTests: XCTestCase {
             XCTAssertEqual(actions("observe").last?["stopped"] as? Bool, true, name)
             XCTAssertEqual(actions("observe").last?["stream"] as? String, "key1", name)
         }
+    }
+
+    func testSigningOutKeepsTheLastPlaceOfAFilmFirst() async throws {
+        let (session, request, player) = try await playing()
+        player.position = 2000
+        session.rememberPlace(request)
+        order = []
+        await session.signOut()
+        XCTAssertEqual(order.filter { ["observe", "kept", "logout"].contains($0) }, ["observe", "kept", "logout"])
+        XCTAssertEqual(actions("observe").last?["position"] as? Double, 2000)
+        XCTAssertEqual(actions("observe").last?["stopped"] as? Bool, true)
+        XCTAssertNil(session.user)
+        XCTAssertNil(session.presentation)
+        XCTAssertFalse(session.isOpen)
+        XCTAssertNil(session.status)
+        XCTAssertNil(store.grant)
+    }
+
+    func testAClosedFilmIsSettledOnceTheCoreHasItsPlaceAndItsStream() async throws {
+        let (session, request, player) = try await playing()
+        player.position = 2000
+        session.rememberPlace(request)
+        order = []
+        XCTAssertTrue(session.stop())
+        await session.settled()
+        XCTAssertEqual(order, ["observe", "kept", "tvstop"])
+    }
+
+    func testASignInIsKeptAlsoWhenTheLibrariesCameOnlyAtTheSecondTry() async throws {
+        let session = makeSession()
+        isAway = true
+        await session.pair()
+        XCTAssertEqual(session.user, "Ada")
+        XCTAssertNotNil(session.error)
+        XCTAssertNil(store.grant)
+        await session.refresh()
+        XCTAssertNil(store.grant, "it failed again")
+        isAway = false
+        await session.refresh() // Try again
+        XCTAssertNotNil(store.grant)
+        await session.show(["films"])
+        XCTAssertEqual(store.grant?.allowedLibraries, ["films"])
+        XCTAssertEqual(actions("credential").count, 1)
+
+        let later = makeSession()
+        await later.start()
+        XCTAssertEqual(later.user, "Ada")
+        XCTAssertTrue(later.isOpen)
+    }
+
+    func testARefusedListFindsOutThatJellyfinHasEndedTheSignIn() async throws {
+        let (session, _, _) = try await playing()
+        await session.checkSignIn()
+        XCTAssertTrue(session.isOpen, "something else was wrong")
+        XCTAssertNotNil(session.presentation)
+        isRevoked = true
+        await session.checkSignIn()
+        XCTAssertNil(session.user)
+        XCTAssertFalse(session.isOpen)
+        XCTAssertFalse(session.saved)
+        XCTAssertNil(store.grant)
+        XCTAssertNil(session.presentation)
+        XCTAssertNil(session.status, "the form is there")
+        XCTAssertEqual(session.error, "Sign in to Jellyfin again.")
+        let count = asked.count
+        await session.checkSignIn()
+        XCTAssertEqual(asked.count, count, "nobody is signed in")
     }
 
     func testAFilmThatEndedIsSaidToBeFinished() async throws {

@@ -299,7 +299,7 @@ public final class PlayerLink {
             while let wanted = volumeDraft, wanted != sent {
                 sent = wanted
                 let command = PlayerCommand(.volume(wanted))
-                await execute { try await $0.command(command) }
+                await execute(on: player?.id) { try await $0.command(command) }
             }
             volumeDraft = nil
             volumeTask = nil
@@ -309,13 +309,16 @@ public final class PlayerLink {
     /// Actions run in the order they were tapped.
     private func enqueue(_ call: @escaping (PlayerCalls) async throws -> PlayerState) {
         let earlier = lastCommand
+        let chosen = player?.id
         lastCommand = Task {
             await earlier?.value
-            await execute(call)
+            await execute(on: chosen, call)
         }
     }
 
-    private func execute(_ call: (PlayerCalls) async throws -> PlayerState) async {
+    /// `chosen`: the player it was meant for. Another one neither gets the command nor its answer.
+    private func execute(on chosen: String?, _ call: (PlayerCalls) async throws -> PlayerState) async {
+        guard player?.id == chosen else { return }
         guard let client else {
             notice = "Not connected to \(player?.name ?? "a player")."
             return
@@ -324,10 +327,11 @@ public final class PlayerLink {
         defer { epoch += 1 }
         do {
             let state = try await call(client.calls)
-            guard self.client?.endpoint == client.endpoint else { return }
+            guard player?.id == chosen, self.client?.endpoint == client.endpoint else { return }
             clock = PlaybackClock(state: state, receivedAt: Date())
             notice = nil
         } catch {
+            guard player?.id == chosen, !(error is CancellationError) else { return }
             let problem = note(error, from: client)
             switch problem {
             case .unavailable(let message), .other(let message): notice = message

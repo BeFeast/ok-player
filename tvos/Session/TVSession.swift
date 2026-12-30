@@ -115,6 +115,8 @@ final class TVSession {
     /// Grows with every change of what may be shown. An answer to an older question is void.
     private(set) var policies = 0
     private(set) var privateSession = false
+    /// Somebody signed in on this phone, and that is not in the store yet.
+    @ObservationIgnored private var unsaved = false
     private(set) var presentation: TVPresentation? {
         didSet {
             guard presentation?.id != oldValue?.id else { return }
@@ -240,6 +242,13 @@ final class TVSession {
 
     func signOut() async {
         let current = begin("Signing out…")
+        if device.own != nil {
+            close()
+            // The core forgets the places with the account. The last one has to be there first.
+            if let presentation { closeVideo(presentation) }
+            await samples?.value
+            guard current == epoch else { return }
+        }
         clearAccount()
         do {
             try store.save(nil)
@@ -267,6 +276,7 @@ final class TVSession {
         loaded = false
         choices = []
         allowed = nil
+        unsaved = false
         close()
         resetNavigation()
     }
@@ -298,6 +308,7 @@ final class TVSession {
         }
         user = name
         verifiedLAN = reply.verifiedLAN == true
+        unsaved = remember && device.own != nil
         await refresh(remember: remember)
     }
 
@@ -331,7 +342,8 @@ final class TVSession {
             return
         }
         choices = result.choices ?? []
-        if remember && !address.lowercased().hasPrefix("http://") {
+        // The first load may have failed, and this is the one after it.
+        if remember || unsaved, !address.lowercased().hasPrefix("http://") {
             status = "Saving this account…"
             let grant = await send(["action": "credential"])
             guard current == epoch else { return }
@@ -340,6 +352,7 @@ final class TVSession {
                 try store.save(TVGrant(server: origin, credential: data, privateLibraries: privateLibraries,
                                        allowedLibraries: allowed))
                 saved = true
+                unsaved = false
             } catch {
                 warning = "Could not save this connection. Sign in again next time."
             }
@@ -353,6 +366,15 @@ final class TVSession {
         if let root = roots.first(where: { $0.id == selected }) ?? roots.first {
             await open([root])
         }
+    }
+
+    /// The core's lists were refused. When that was because Jellyfin has ended the sign-in, the core
+    /// says so to any request, without asking a server.
+    func checkSignIn() async {
+        guard user != nil, status == nil else { return }
+        let current = epoch
+        let reply = await send(["action": "tvtimes"])
+        if reply.expired == true { _ = accept(reply, current) }
     }
 
     /// Show these libraries and no others. One that comes to the server later is not among them.
@@ -743,6 +765,12 @@ extension TVSession {
             await last?.value
             _ = await send(["action": "tvstop"])
         }
+    }
+
+    /// The last place and the end of the stream have reached the core.
+    func settled() async {
+        await samples?.value
+        await stopping?.value
     }
 
     func closeVideo(_ request: TVPresentation, phase: TVPlayback.Phase = .stopped) {
