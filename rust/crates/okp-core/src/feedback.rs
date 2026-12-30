@@ -53,6 +53,42 @@ pub struct Diagnostics {
     pub fullscreen: bool,
     pub width: u32,
     pub height: u32,
+    /// How long the last film took to begin, on a device that plays from its own server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<Opening>,
+}
+
+/// Milliseconds from the choice of a film to each stage of opening it. Numbers and marks only: a
+/// shell cannot send a title or an address here.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Opening {
+    /// The picture came as it is on the server.
+    pub copied: bool,
+    /// A copy failed first.
+    pub retried: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerTimes>,
+}
+
+/// What the server needed for its parts.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ServerTimes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub master: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub init: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment: Option<u64>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -506,6 +542,7 @@ mod tests {
                 fullscreen: false,
                 width: 960,
                 height: 580,
+                opening: None,
             }),
             screenshot: Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ0sAAAAASUVORK5CYII=".into()),
         }
@@ -522,6 +559,38 @@ mod tests {
         assert!(sent(published).get("test_build").is_none());
         let marked = published.replace('}', r##","test_build":"main 42 (01234567) + #7"}"##);
         assert_eq!(sent(&marked)["test_build"], "main 42 (01234567) + #7");
+    }
+
+    #[test]
+    fn the_times_of_a_film_are_sent_as_numbers_and_nothing_that_names_it() {
+        let (port, requests, worker) = fixture(vec![CREATED]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut report = report();
+        let shell = r#"{"playback":"idle","fullscreen":false,"width":402,"height":874,"opening":{
+            "copied":true,"retried":false,"url":120,"ready":900,"picture":1450,"title":"Low Tide",
+            "server":{"master":40,"segment":700,"address":"https://jellyfin.example"}}}"#;
+        report.diagnostics = Some(serde_json::from_str(shell).unwrap());
+        Outbox::loopback(dir.path(), port)
+            .submit(None, report)
+            .unwrap();
+        let (headers, body) = requests.recv().unwrap();
+        let log: serde_json::Value =
+            serde_json::from_slice(&field(&headers, &body, "log")).unwrap();
+        let times = serde_json::json!({"copied":true,"retried":false,"url":120,"ready":900,
+            "picture":1450,"server":{"master":40,"segment":700}});
+        assert_eq!(log["opening"], times);
+        let sent = String::from_utf8_lossy(&body);
+        assert!(!sent.contains("Low Tide") && !sent.contains("jellyfin.example"));
+        // A shell without such times, and a report kept by an older version, stay as they were.
+        let before = r#"{"playback":"idle","fullscreen":false,"width":1,"height":1}"#;
+        let before: Diagnostics = serde_json::from_str(before).unwrap();
+        assert!(
+            serde_json::to_value(before)
+                .unwrap()
+                .get("opening")
+                .is_none()
+        );
+        worker.join().unwrap();
     }
 
     type Request = (String, Vec<u8>);
