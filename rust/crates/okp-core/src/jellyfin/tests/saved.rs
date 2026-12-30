@@ -1111,6 +1111,8 @@ fn held_queue_retries_unchecked_tail_on_next_policy() {
         (403, vec![]),
         views(),
         (429, vec![]),
+        body(&rows["Items"][0].to_string()),
+        (503, vec![]),
         views(),
         body(&rows["Items"][1].to_string()),
         body(&rows["Items"][0].to_string()),
@@ -1133,7 +1135,13 @@ fn held_queue_retries_unchecked_tail_on_next_policy() {
         Failure::AccountClosed.message()
     );
     let first = request(&mut client, settings.clone());
-    assert_eq!(first["queued"], json!([]));
+    assert_eq!(first["queueWaiting"], 1, "{first}");
+    assert_eq!(first["queued"][0]["id"], ID);
+    assert_eq!(first["queueRetryAfter"], 30);
+    let second = request(&mut client, json!({"action":"retryqueue"}));
+    assert_eq!(second["queueWaiting"], 1, "{second}");
+    assert_eq!(second["queueRetryAfter"], 60);
+    assert_eq!(second["queued"][0]["id"], ID);
     assert!(client.queue.next(&other).is_err());
     let retry = request(&mut client, settings);
     assert_eq!(retry["queued"][0]["id"], other, "{retry}");

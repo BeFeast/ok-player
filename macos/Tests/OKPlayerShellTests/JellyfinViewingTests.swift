@@ -767,6 +767,30 @@ final class JellyfinViewingTests: XCTestCase {
         XCTAssertTrue(library.historyCandidates.isEmpty)
     }
 
+    func testPlayNextRetriesPendingRowsWithoutAnotherPolicy() {
+        let title = movie()
+        var attempts = 0
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(queued: [], queueWaiting: 1, queueRetryAfter: 0.01))
+            case "retryqueue":
+                attempts += 1
+                if attempts == 1 {
+                    reply(JellyfinReply(queued: [], queueWaiting: 1, queueRetryAfter: 0.02))
+                } else {
+                    reply(JellyfinReply(queued: [title], queueWaiting: 0))
+                }
+            case "resume", "recent": reply(JellyfinReply(items: []))
+            default: XCTFail("Unexpected request")
+            }
+        }
+        library.connect(password: "fixture")
+        XCTAssertTrue(library.queued.isEmpty)
+        wait(until: "the retry restores the verified row") { library.queued == [title] }
+        XCTAssertEqual(attempts, 2)
+    }
+
     func testLookupLeavesFiltersAloneAndQueueHasNoStoredStream() {
         let title = movie()
         var actions: [String] = []

@@ -240,6 +240,7 @@ enum Action {
         version: Option<String>,
         selection: Option<direct::options::Selection>,
     },
+    RetryQueue,
     Unqueue {
         id: String,
     },
@@ -562,7 +563,7 @@ impl Jellyfin {
             Err(error) => (Err(error), None),
         };
         let polling = matches!(action, Ok(Action::Poll));
-        let reply = match action.and_then(|action| self.dispatch(action, ask)) {
+        let mut reply = match action.and_then(|action| self.dispatch(action, ask)) {
             Ok(response) => response,
             Err(error) => {
                 // Retryable polls return the current code. A terminal failure
@@ -581,6 +582,9 @@ impl Jellyfin {
                 reply
             }
         };
+        if reply["queued"].is_array() {
+            self.queue.describe_wait(&mut reply);
+        }
         if let Some(number) = ask {
             self.viewing.places.settle(number);
         }
@@ -1030,6 +1034,17 @@ impl Jellyfin {
                         return self
                             .queue
                             .insert(server, &self.catalogue, id, version, selection);
+                    }
+                    Action::RetryQueue => {
+                        if let Err(error) = self.queue.retry(server) {
+                            if matches!(error, Failure::AccountClosed) {
+                                self.policy_refused = true;
+                                self.held_queue = Some(std::mem::take(&mut self.queue));
+                                server.set_visibility(Visibility::closed())?;
+                            }
+                            return Err(error);
+                        }
+                        return Ok(json!({"queued":self.queue.rows()}));
                     }
                     Action::Unqueue { id } => return Ok(json!({"queued":self.queue.remove(&id)})),
                     Action::CapturePlaylist {

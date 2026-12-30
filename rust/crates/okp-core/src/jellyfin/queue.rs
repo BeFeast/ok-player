@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub(super) struct Entry {
     pub(super) row: Value,
     source: Source,
+    order: u64,
     pub(super) id: String,
     pub(super) version: String,
     pub(super) selection: Selection,
@@ -21,7 +22,9 @@ pub(super) struct Entry {
 #[derive(Default)]
 pub(super) struct Queue {
     ready: Vec<Entry>,
-    // A transient failure leaves this tail out of playback, display and playlist exports.
+    order: u64,
+    retry_after: u64,
+    // Unchecked rows stay out of playback, display and playlist exports.
     waiting: Vec<Entry>,
 }
 
@@ -30,12 +33,27 @@ impl Queue {
         !self.waiting.is_empty()
     }
 
+    pub(super) fn describe_wait(&self, reply: &mut Value) {
+        reply["queueWaiting"] = self.waiting.len().into();
+        if self.needs_retry() {
+            reply["queueRetryAfter"] = self.retry_after.into();
+        }
+    }
+
     pub(super) fn recheck(&mut self, server: &Server) -> Result<(), Failure> {
+        self.waiting.append(&mut self.ready);
+        self.waiting
+            .sort_by_key(|entry| std::cmp::Reverse(entry.order));
+        self.retry_after = 0;
+        self.retry(server)
+    }
+
+    pub(super) fn retry(&mut self, server: &Server) -> Result<(), Failure> {
         let policy = server.visibility()?;
-        self.ready.append(&mut self.waiting);
         let mut allowed = HashSet::new();
-        let mut checked = self.ready.len();
-        for (index, entry) in self.ready.iter().enumerate() {
+        let mut pending = HashSet::new();
+        // Do not change either list until we know the account is still open.
+        for entry in &self.waiting {
             let Ok(id) = Uuid::parse_str(&entry.id) else {
                 continue;
             };
@@ -44,19 +62,25 @@ impl Queue {
                 .and_then(|row| super::allowed(server, &policy, id, &row))
             {
                 Ok(_) => {
-                    allowed.insert(id);
+                    allowed.insert(entry.order);
                 }
                 Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
                 Err(Failure::Unavailable | Failure::RateLimited) => {
-                    checked = index;
-                    break;
+                    pending.insert(entry.order);
                 }
                 Err(_) => {}
             }
         }
-        self.waiting = self.ready.split_off(checked);
+        for entry in std::mem::take(&mut self.waiting) {
+            if allowed.contains(&entry.order) {
+                self.ready.push(entry);
+            } else if pending.contains(&entry.order) {
+                self.waiting.push(entry);
+            }
+        }
         self.ready
-            .retain(|entry| Uuid::parse_str(&entry.id).is_ok_and(|id| allowed.contains(&id)));
+            .sort_by_key(|entry| std::cmp::Reverse(entry.order));
+        self.retry_after = (self.retry_after * 2).clamp(30, 600);
         Ok(())
     }
 
@@ -141,10 +165,12 @@ impl Queue {
         };
         self.waiting.retain(|entry| entry.id != id);
         self.ready.retain(|entry| entry.id != id);
+        self.order += 1;
         self.ready.insert(
             0,
             Entry {
                 row: row.clone(),
+                order: self.order,
                 source: catalogue.source(&id),
                 id,
                 version,

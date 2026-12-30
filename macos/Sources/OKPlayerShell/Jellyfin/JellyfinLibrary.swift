@@ -135,6 +135,8 @@ struct JellyfinReply: Decodable {
     var viewing, writable, sync, saved, reported, revokePending, watching, unknown: Bool?
     var resumeAt, previewFrom: Double?
     var queued: [JellyfinTitle]?
+    var queueWaiting: Int?
+    var queueRetryAfter: Double?
     var playlistProfile: String?
     var playlistEntries: [SavedPlaylistEntry]?
     var playlistStreams: [String]?
@@ -752,6 +754,7 @@ final class JellyfinLibrary {
     private(set) var revokePending = false
     @ObservationIgnored private var pendingQueueChanges = 0
     private(set) var queued: [JellyfinTitle] = []
+    @ObservationIgnored private var queueRetryTurn = 0
     private(set) var playingQueued = false
     /// The primary session cannot see a server-side Play Next tail or an
     /// independent album decoder. Never save a partial queue as the whole one.
@@ -1027,6 +1030,7 @@ final class JellyfinLibrary {
 
     private func policyApplied(_ reply: JellyfinReply, showsAdult: Bool, roots: Set<String>) {
         if let restored = reply.queued { queued = restored }
+        scheduleQueueRetry(reply)
         preferenceProfile = privateSession ? nil : reply.preferenceProfile
         viewingAvailable = !privateSession && reply.viewing == true
         playlistProfile = viewingAvailable ? reply.playlistProfile : nil
@@ -3020,6 +3024,17 @@ extension JellyfinLibrary {
         }
     }
 
+    /// Retry only the rows the server could not check. An account or policy change ends this timer.
+    private func scheduleQueueRetry(_ reply: JellyfinReply) {
+        queueRetryTurn += 1
+        guard let waiting = reply.queueWaiting, waiting > 0, let delay = reply.queueRetryAfter else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, epoch = account, turn = queueRetryTurn] in
+            guard let self, account == epoch, queueRetryTurn == turn, user != nil,
+                  !applyingVisibility, !policyOwed else { return }
+            updateQueue(["action": "retryqueue"])
+        }
+    }
+
     private func updateQueue(_ request: [String: Any]) {
         pendingQueueChanges += 1
         send(request) { [weak self, epoch = account] reply in
@@ -3027,6 +3042,7 @@ extension JellyfinLibrary {
             pendingQueueChanges -= 1
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             if let entries = reply.queued { queued = entries; viewingChanged?() }
+            if request["action"] as? String == "retryqueue" { scheduleQueueRetry(reply) }
             if let error = reply.error { problem = error }
         }
     }
