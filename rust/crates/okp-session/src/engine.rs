@@ -2335,7 +2335,8 @@ impl Engine for MpvEngine {
             buffering_percent: diagnostics.cache_buffering_state,
             tracks,
             chapters: engine.observed_chapters(),
-            title: media.map(|info| info.title),
+            // With nothing loaded there is no title, but the info always has a text for one (#1833).
+            title: engine.inspected_media_info().map(|(_, info)| info.title),
             video_codec,
             video_decoder: diagnostics.hwdec_current,
             video_transfer,

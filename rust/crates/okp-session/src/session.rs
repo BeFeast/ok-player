@@ -10687,10 +10687,9 @@ impl State {
                     .clone()
                     .filter(|title| cached_filename.is_none_or(|name| title != name));
                 if loaded {
-                    let ended = core.status == PlaybackStatus::Ended;
                     observed_title
                         .or_else(|| self.resolved_title.clone())
-                        .or_else(|| self.played_title.clone().filter(|_| ended))
+                        .or_else(|| self.played_title.clone())
                         .or_else(opening_title)
                 } else {
                     self.resolved_title

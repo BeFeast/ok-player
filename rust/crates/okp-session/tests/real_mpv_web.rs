@@ -6,7 +6,7 @@ use common::{engine_lock, headless_config, wait_for};
 use okp_session::Session;
 use okp_session::playlist::{PlaylistAction, RepeatMode};
 use okp_session::protocol::{
-    Command, EndReason, Event, MediaSource, SeekMode, SeekPrecision, Status,
+    Command, EndReason, Event, MediaSource, Query, QueryResult, SeekMode, SeekPrecision, Status,
 };
 use okp_session::repeat_round::WEB_BROKE_OFF;
 use okp_test_fixtures::unique_temp_dir;
@@ -316,6 +316,54 @@ fn breaks_at(seconds: usize, at: usize) -> Page {
         wall: Some(44 + at * SECOND),
         ..whole(seconds)
     }
+}
+
+/// `page` with a title in the file, which is not the name in its address.
+fn titled(mut page: Page, title: &str) -> Page {
+    let mut text = title.as_bytes().to_vec();
+    text.resize(title.len().next_multiple_of(2).max(title.len() + 1), 0);
+    text.resize(text.len().next_multiple_of(2), 0);
+    let size = |bytes: usize| u32::try_from(bytes).unwrap().to_le_bytes();
+    let mut tag = b"LIST".to_vec();
+    tag.extend(size(4 + 8 + text.len()));
+    tag.extend(b"INFOINAM");
+    tag.extend(size(text.len()));
+    tag.extend(text);
+    page.wall = page.wall.map(|at| at + tag.len());
+    page.body.splice(36..36, tag);
+    let whole = page.body.len() - 8;
+    page.body[4..8].copy_from_slice(&size(whole));
+    page
+}
+
+/// #1833: the card of a broken address, and its row, have the title that it played with.
+#[test]
+fn an_address_that_breaks_off_keeps_its_title() {
+    let _lock = engine_lock();
+    let first = titled(breaks_at(200, 60), "The Long One");
+    let mut web = Web::plays(vec![first, whole(3)], RepeatMode::Off);
+    let title = |web: &Web| web.session.snapshot().title;
+    web.seek(57.0);
+    web.until("it plays", |web| web.at() > 57.4);
+    assert_eq!(title(&web).as_deref(), Some("The Long One"));
+    web.until("a card", |web| {
+        assert_eq!(title(web).as_deref(), Some("The Long One"));
+        !web.failures.is_empty() && web.ended()
+    });
+    // The player has unloaded it by now.
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(title(&web).as_deref(), Some("The Long One"));
+    }
+    let QueryResult::QueueView { view } = web.session.query(&Query::QueueView {}) else {
+        panic!("no queue view");
+    };
+    assert_eq!(view.rows[0].title, "The Long One");
+    // The next one does not take the name over.
+    let action = PlaylistAction::Jump { index: 1 };
+    web.session.dispatch(&Command::Playlist { action });
+    web.until("the next one", |web| web.row() == 1);
+    assert_ne!(title(&web).as_deref(), Some("The Long One"));
 }
 
 #[test]
