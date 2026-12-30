@@ -135,14 +135,20 @@ final class ScribeJobsTests: XCTestCase {
             let ask = (try? JSONSerialization.jsonObject(with: request)) as? [String: Any]
             guard ask?["action"] as? String == "follow" else { return .init() }
             let tokens = ask?["tokens"] as? [String: String] ?? [:]
-            return tokens.count == 2 ? .init(waiting: 1, denied: [.init(server: "https://scribe.example.test", message: "Check the token.")]) : .init(waiting: 0)
+            return tokens.count == 2 ? .init(waiting: 1, denied: [.init(server: "https://scribe.example.test", message: "Scribe denied access. Check the token and transcript owner.")]) : .init(waiting: 0)
         }
-        var told = 0
+        var told: [String] = []
         jobs.privateSession = { false }
-        jobs.tell = { _ in told += 1 }
+        jobs.tell = { told.append($0) }
         jobs.tokens = ["https://Scribe.example.test/": "wrong", "https://other.example.test": "right"]
         jobs.follow()
-        await wait("the token goes") { jobs.tokens.count == 1 && told == 1 }
+        await wait("the token goes") { jobs.tokens.count == 1 && told.count == 1 }
+        // The toast is one line and cuts what does not fit out of its middle.
+        let view = ToastView(frame: NSRect(x: 0, y: 0, width: 900, height: 60))
+        view.show(told.first)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(view.label.frame.width, 0)
+        XCTAssertGreaterThanOrEqual(view.label.frame.width + 1, view.label.intrinsicContentSize.width, "the whole sentence can be read")
         XCTAssertEqual(jobs.tokens["https://other.example.test"], "right")
         jobs.stop()
     }

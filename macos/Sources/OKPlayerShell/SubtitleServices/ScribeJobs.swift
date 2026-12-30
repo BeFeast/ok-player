@@ -20,6 +20,8 @@ final class ScribeJobs {
         /// Servers that do not let the player in, and what they said.
         var denied: [Denied]?
     }
+    /// Short enough for the one line of a toast. The window says what the server answered.
+    static let refusedNotice = "Scribe denied access. Enter a token in Transcribe with Scribe."
     typealias Ask = @Sendable (Data) async -> Reply?
 
     /// Tokens that the viewer entered in this run. They are never written anywhere.
@@ -128,7 +130,7 @@ final class ScribeJobs {
             tokens = tokens.filter { $0.key.trimmingCharacters(in: slash).lowercased() != one.server }
             guard tokens.count < before || told[one.server] != one.message else { continue }
             told[one.server] = one.message
-            tell("\(one.message) Open Transcribe with Scribe to enter it.")
+            tell(Self.refusedNotice)
         }
     }
 
