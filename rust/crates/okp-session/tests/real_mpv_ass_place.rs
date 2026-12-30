@@ -453,13 +453,16 @@ fn the_languages_that_libmpv_asks_for_are_known_before_it_chooses() {
     let _engine = engine_lock();
     let root = unique_temp_dir("okp-session-layout-languages");
     let both: &[u8] = include_bytes!("fixtures/both-inside.mkv");
-    let styled: &[u8] = include_bytes!("fixtures/ass-inside.mkv");
+    let styled: &[u8] = include_bytes!("fixtures/ass-inside-eng.mkv");
+    let unnamed: &[u8] = include_bytes!("fixtures/ass-inside.mkv");
     fs::create_dir(root.path().join("Subs")).unwrap();
     let films = [
         ("Both1.mkv", both, None, None),
         ("Both2.mkv", both, None, None),
         ("Offered1.mkv", styled, Some("en,eng"), Some("ass")),
         ("Offered2.mkv", styled, Some("en,eng"), Some("ass")),
+        // The film names no language: the text that was asked for comes on.
+        ("Offered3.mkv", unnamed, Some("en,eng"), Some("subrip")),
         ("Russian.mkv", both, Some("ru,rus"), Some("subrip")),
         ("English.mkv", both, Some("en,eng"), Some("ass")),
     ];
