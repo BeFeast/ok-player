@@ -10,20 +10,72 @@ use okp_core::subtitle_sidecars::same_language;
 
 use crate::player::{MpvError, RawReader, SubtitleLayout, Track, TrackKind};
 
+/// What a film gets of the first and of the second subtitle when it has loaded: None leaves the
+/// choice of libmpv, `Some(None)` is Off.
+pub type GivenSubtitles = [Option<Option<i64>>; 2];
+
+/// One of the two places on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitlePlace {
+    First,
+    Second,
+}
+
+/// Tells that for the tracks of the film. It runs in the hook, on the thread of the event pump, so
+/// it must neither wait nor take a lock of its caller.
+pub type AskGiven = Arc<dyn Fn(&[Track]) -> GivenSubtitles + Send + Sync>;
+
+/// What was said about the load that comes next, and about the one that libmpv was asked for last.
+#[derive(Default)]
+struct Expected {
+    next: Option<AskGiven>,
+    loading: Option<(String, AskGiven)>,
+}
+
 /// The layout that the engine has. The session and the hook both change it, on two threads.
 #[derive(Clone)]
-pub(crate) struct LayoutRecord(Arc<Mutex<SubtitleLayout>>);
+pub(crate) struct LayoutRecord(Arc<Mutex<SubtitleLayout>>, Arc<Mutex<Expected>>);
 
 impl Default for LayoutRecord {
     /// What every engine begins with.
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(SubtitleLayout::FollowText)))
+        Self(
+            Arc::new(Mutex::new(SubtitleLayout::FollowText)),
+            Arc::default(),
+        )
     }
 }
 
 impl LayoutRecord {
     fn lock(&self) -> MutexGuard<'_, SubtitleLayout> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn expected(&self) -> MutexGuard<'_, Expected> {
+        self.1.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For the next load only. None takes back what was said.
+    pub(crate) fn expect(&self, given: Option<AskGiven>) {
+        self.expected().next = given;
+    }
+
+    /// libmpv is asked to load `target`. What was said goes with it, and nothing said for an earlier
+    /// load is left.
+    pub(crate) fn loads(&self, target: &str) {
+        let mut expected = self.expected();
+        expected.loading = expected.next.take().map(|given| (target.to_owned(), given));
+    }
+
+    /// The film `path` has its tracks. One that was asked for before it can still come here first: it
+    /// takes nothing away from the later one, not even when both are the same film.
+    fn given(&self, path: Option<&str>, tracks: &[Track]) -> GivenSubtitles {
+        let expected = self.expected();
+        let loading = expected.loading.as_ref();
+        let asked = loading.filter(|(target, _)| Some(target.as_str()) == path);
+        let asked = asked.map(|(_, given)| Arc::clone(given));
+        drop(expected);
+        asked.map_or([None, None], |given| given(tracks))
     }
 
     pub(crate) fn now(&self) -> SubtitleLayout {
@@ -83,15 +135,22 @@ impl<'a> Languages<'a> {
 /// come on by themselves.
 pub(crate) fn prepare(reader: &RawReader, record: &LayoutRecord, offered: &[PathBuf]) {
     let Ok(tracks) = reader.tracks() else { return };
+    let given = record.given(reader.path().as_deref(), &tracks);
     if !tracks.iter().any(|it| it.kind == TrackKind::Subtitle) {
         return;
     }
     let option = |name: &str| reader.get_string(name).ok().flatten().unwrap_or_default();
     let now = record.now();
+    let [first, second] = given;
+    let slot = |given: Option<Option<i64>>, name: &str| match given {
+        Some(Some(id)) => id.to_string(),
+        Some(None) => "no".to_owned(),
+        None => option(name),
+    };
     let wanted = fitting(
         &tracks,
-        &option("options/sid"),
-        &option("options/secondary-sid"),
+        &slot(first, "options/sid"),
+        &slot(second, "options/secondary-sid"),
         &Languages::of(
             &option("options/slang"),
             option("options/subs-match-os-language") == "yes",
@@ -236,6 +295,48 @@ mod tests {
             default: true,
             ..track
         }
+    }
+
+    #[test]
+    fn what_was_said_belongs_to_one_load_of_one_film() {
+        let record = LayoutRecord::default();
+        let say = |id| record.expect(Some(Arc::new(move |_| [None, Some(Some(id))])));
+        let nothing = [None, None];
+        let of = |path| record.given(Some(path), &[]);
+
+        say(2);
+        assert_eq!(of("/a.mkv"), nothing, "it is not loading yet");
+        record.loads("/a.mkv");
+        assert_eq!(of("/a.mkv"), [None, Some(Some(2))]);
+        let again = "the engine loads it once more by itself";
+        assert_eq!(of("/a.mkv"), [None, Some(Some(2))], "{again}");
+
+        // The viewer opens it twice, and the first load comes to the hook only after that.
+        say(2);
+        record.loads("/a.mkv");
+        say(4);
+        record.loads("/a.mkv");
+        for load in ["the first", "the second"] {
+            assert_eq!(of("/a.mkv"), [None, Some(Some(4))], "{load}");
+        }
+
+        // The film before comes to the hook after the next one was asked for.
+        say(2);
+        record.loads("/a.mkv");
+        say(3);
+        record.loads("/b.mkv");
+        assert_eq!(of("/a.mkv"), nothing);
+        assert_eq!(of("/b.mkv"), [None, Some(Some(3))]);
+
+        // A load of which nothing was said, and one whose word was taken back.
+        say(2);
+        record.loads("/a.mkv");
+        record.loads("/a.mkv");
+        assert_eq!(of("/a.mkv"), nothing);
+        say(2);
+        record.expect(None);
+        record.loads("/a.mkv");
+        assert_eq!(of("/a.mkv"), nothing);
     }
 
     #[test]

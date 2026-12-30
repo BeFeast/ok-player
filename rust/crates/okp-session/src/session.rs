@@ -109,6 +109,7 @@ use crate::url_resolve::{SessionUrlResolver, StreamRecovery, UrlOpenUpdate};
 use crate::video::{self, DecoderPolicy, VideoSignal};
 use crate::window;
 use okp_core::youtube_stream::{GuestStart, premature_vod_end};
+use okp_mpv::SubtitlePlace;
 
 /// Called from the session's event thread when a new batch of events is ready.
 /// It should only schedule a drain on the shell's own thread.
@@ -8202,14 +8203,14 @@ impl State {
         let second = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
-        self.before_choice(engine, choice, second);
+        self.before_choice(engine, choice, second, SubtitlePlace::Second);
     }
 
     /// The same for the second subtitle, which shares the layout with the first.
     fn before_second_subtitle(&mut self, engine: &dyn Engine, id: Option<i64>) {
         let choice = id.map(|id| self.subtitle_choice(id));
         let first = subtitles::primary_track_id(&self.tracks, self.queue.published());
-        self.before_choice(engine, choice, first);
+        self.before_choice(engine, choice, first, SubtitlePlace::First);
     }
 
     /// Both at once, for a film that gets back what was chosen: one change of the layout is enough.
@@ -8241,8 +8242,16 @@ impl State {
         Choice::Track { id, codec }
     }
 
-    /// `other` is the subtitle in the other place, first or second.
-    fn before_choice(&mut self, engine: &dyn Engine, choice: Option<Choice>, other: Option<i64>) {
+    /// `other` is the subtitle in the `staying` place as it was last seen. The one that the engine has
+    /// there now keeps its lines when the layout changes for the new one. That is between the engine and this place only: neither History nor
+    /// what goes along the queue hears of it, for the viewer has not touched that subtitle.
+    fn before_choice(
+        &mut self,
+        engine: &dyn Engine,
+        choice: Option<Choice>,
+        other: Option<i64>,
+        staying: SubtitlePlace,
+    ) {
         if !engine.offers_subtitle_text_direction() {
             return;
         }
@@ -8250,12 +8259,23 @@ impl State {
             Some(Choice::Track { id, .. }) => Some(*id),
             _ => None,
         };
-        let beside = other.is_some() && other != taken;
+        let beside = other.is_some() && other != taken; // one track is not both
+        let mut failed = None;
         self.text_direction.engine_has(engine.subtitle_layout());
         self.text_direction
             .before(self.source_generation, choice, beside, |layout| {
-                engine.set_subtitle_layout(layout)
+                engine
+                    .set_subtitle_layout_beside(layout, staying, taken)
+                    .inspect_err(|message| failed = Some(message.clone()))
             });
+        // It may be off now, and the viewer did not ask for that.
+        if let Some(message) = failed {
+            self.queue.push(Event::Error {
+                kind: ErrorKind::CommandFailed,
+                message,
+                request_id: None,
+            });
+        }
     }
 
     fn forward_load(
@@ -8400,6 +8420,34 @@ impl State {
         };
         let partial_seek_leaves =
             matches!(partial_seek, Some((PartialReplayStep::Reopen { .. }, _)));
+        // Everything but a new choice of the viewer's belongs to the queue in front: the first video
+        // of a page, and what the player opens by itself.
+        let in_queue = match planned {
+            Some(open) => !open.opens_new_queue(),
+            None => intent != HistoryOpenIntent::Explicit || playlist_request_id.is_some(),
+        };
+        let opens = if load_options.same_page || load_options.replaces_copy {
+            Opens::Again
+        } else if in_queue {
+            Opens::InQueue
+        } else {
+            Opens::NewQueue
+        };
+        // What the open itself names is not told: the layout changes for it later, as it always did.
+        // So it does for the address of a page that is resolved first: that load comes later, from
+        // somewhere else, and the word is taken back below.
+        if let Command::Open {
+            source,
+            subtitle_track: None,
+            ..
+        } = &*command
+            && engine.offers_subtitle_text_direction()
+        {
+            let mut hand_picked = self.hand_picked.clone();
+            hand_picked.opening(opens, is_private);
+            let given = self.history.will_give(&source.to_item(), hand_picked);
+            engine.expect_subtitles(Some(given));
+        }
         let (outcome, engine_result) = {
             let machine = &mut self.machine;
             let url_resolver = &mut self.url_resolver;
@@ -8818,6 +8866,10 @@ impl State {
         if matches!(outcome, CommandOutcome::Accepted { .. }) {
             self.history_dispatched(&command, engine_result.is_ok(), intent, engine);
         }
+        if matches!(*command, Command::Open { .. }) {
+            // For a load that did not come: the next one may be another film.
+            engine.expect_subtitles(None);
+        }
         if let CommandOutcome::Accepted { request_id } = outcome
             && matches!(*command, Command::Open { .. } | Command::Close {})
         {
@@ -8833,19 +8885,6 @@ impl State {
                 self.hand_picked.closed();
                 self.subtitle_run += 1;
             } else {
-                // Everything but a new choice of the viewer's belongs to the queue in front: the
-                // first video of a page, and what the player opens by itself.
-                let in_queue = match planned {
-                    Some(open) => !open.opens_new_queue(),
-                    None => intent != HistoryOpenIntent::Explicit || playlist_request_id.is_some(),
-                };
-                let opens = if load_options.same_page || load_options.replaces_copy {
-                    Opens::Again
-                } else if in_queue {
-                    Opens::InQueue
-                } else {
-                    Opens::NewQueue
-                };
                 self.hand_picked.opening(opens, is_private);
                 // The queue of a private session is private to its end, so it ends with a new one.
                 if opens == Opens::NewQueue || is_private {
@@ -10926,8 +10965,16 @@ mod tests {
         on_question: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         subtitle_styles: Mutex<Vec<Vec<(String, String)>>>,
         subtitle_layouts: Mutex<Vec<okp_mpv::SubtitleLayout>>,
+        /// What was said of the next load, and what the last load took of it.
+        expects: Mutex<Option<okp_mpv::AskGiven>>,
+        expected: Mutex<Option<okp_mpv::AskGiven>>,
         /// What the engine has, also when a film that loaded has set it.
         layout_now: Mutex<Option<okp_mpv::SubtitleLayout>>,
+        /// The subtitles that stayed on the screen while the layout changed.
+        stayed: Mutex<Vec<(SubtitlePlace, i64)>>,
+        /// The first subtitle that this engine was asked for since it opened the film. What it reports
+        /// is only what a test publishes, and that can be older.
+        asked_first: Mutex<Option<Option<i64>>>,
         refuse_layout: AtomicBool,
         /// What the engine takes for the next film before anybody looks again.
         guess_at_open: Mutex<Option<okp_mpv::SubtitleLayout>>,
@@ -11066,6 +11113,17 @@ mod tests {
             // libmpv reports its mute flag back, as the pump observes it.
             if let Command::SetMute { muted } = command {
                 lock(&self.0.observation).playback.mute = *muted;
+            }
+            if matches!(command, Command::Open { .. }) {
+                *lock(&self.0.expected) = lock(&self.0.expects).take();
+                *lock(&self.0.asked_first) = None;
+            }
+            if let Command::SelectTrack {
+                kind: TrackKind::Subtitle,
+                id,
+            } = command
+            {
+                *lock(&self.0.asked_first) = Some(*id);
             }
             if matches!(command, Command::Open { .. })
                 && let Some(guess) = lock(&self.0.guess_at_open).take()
@@ -11239,6 +11297,10 @@ mod tests {
             Ok(())
         }
 
+        fn expect_subtitles(&self, given: Option<okp_mpv::AskGiven>) {
+            *lock(&self.0.expects) = given;
+        }
+
         fn offers_subtitle_text_direction(&self) -> bool {
             !self.0.no_text_direction.load(Ordering::SeqCst)
         }
@@ -11250,6 +11312,33 @@ mod tests {
             lock(&self.0.subtitle_layouts).push(layout);
             *lock(&self.0.layout_now) = Some(layout);
             Ok(())
+        }
+
+        fn set_subtitle_layout_beside(
+            &self,
+            layout: okp_mpv::SubtitleLayout,
+            staying: SubtitlePlace,
+            choosing: Option<i64>,
+        ) -> Result<(), String> {
+            let on = {
+                let seen = lock(&self.0.observation);
+                let second = seen.secondary_subtitle_id;
+                let first = || {
+                    let mut shown = seen
+                        .tracks
+                        .iter()
+                        .filter(|it| it.kind == okp_mpv::TrackKind::Subtitle && it.selected);
+                    shown.find(|it| Some(it.id) != second).map(|it| it.id)
+                };
+                match staying {
+                    SubtitlePlace::First => lock(&self.0.asked_first).unwrap_or_else(first),
+                    SubtitlePlace::Second => second,
+                }
+            };
+            if let Some(id) = on.filter(|id| Some(*id) != choosing) {
+                lock(&self.0.stayed).push((staying, id));
+            }
+            self.set_subtitle_layout(layout)
         }
 
         fn subtitle_layout(&self) -> okp_mpv::SubtitleLayout {

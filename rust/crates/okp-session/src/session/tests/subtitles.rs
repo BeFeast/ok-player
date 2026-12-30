@@ -1497,6 +1497,8 @@ fn the_engine_has_the_layout_of_an_ass_file_before_it_is_asked_to_show_it() {
             ));
         }),
     ];
+    // Only a second one leaves the text on the screen: that one has to keep its lines.
+    let stays = [&[][..], &[(SubtitlePlace::First, 1)], &[]];
     for (count, (way, go)) in ways.into_iter().enumerate() {
         let film = format!("/media/{count}.mkv");
         let text = mpv_sub(1, "en", "subrip", false, None, true);
@@ -1504,7 +1506,13 @@ fn the_engine_has_the_layout_of_an_ass_file_before_it_is_asked_to_show_it() {
         load_file(&session, &fake, &film, vec![text, styled]);
         assert!(wait_for(|| sub_settings(&session).primary_tracks.len() == 3));
         lock(&fake.subtitle_layouts).clear();
+        lock(&fake.stayed).clear();
+        lock(&fake.forwarded).clear();
         go();
+        assert_eq!(*lock(&fake.stayed), stays[count], "{way}");
+        // Nobody has touched the text: no choice of it is made, so none is written down.
+        let off = |command: &Command| matches!(command, Command::SelectTrack { id: None, .. });
+        assert!(!fake.forwarded().iter().any(off), "{way}");
         // The engine of this test goes on showing the text.
         for _ in 0..5 {
             session.snapshot();
@@ -1513,6 +1521,76 @@ fn the_engine_has_the_layout_of_an_ass_file_before_it_is_asked_to_show_it() {
         choose(None);
         choose(Some(1));
     }
+}
+
+/// #1809: the viewer chooses another text, or Off, and at once the ASS as the second one. The engine
+/// still reports the text before: that one must not come back in the place of the choice. The same for
+/// what was chosen while the player went over to a copy of the page.
+#[test]
+fn a_subtitle_chosen_just_before_the_second_one_is_the_one_that_stays() {
+    for chosen in [Some(3), None] {
+        for queued in [false, true] {
+            let case = format!("{chosen:?}, queued: {queued}");
+            let dir = unique_temp_dir("okp-session-just-before");
+            let (session, fake) = session_with_profile(dir.path());
+            let tracks = vec![
+                mpv_sub(1, "en", "subrip", false, None, true),
+                mpv_sub(2, "en", "ass", false, None, false),
+                mpv_sub(3, "ru", "subrip", false, None, false),
+            ];
+            load_file(&session, &fake, "/media/film.mkv", tracks);
+            assert!(wait_for(|| sub_settings(&session).primary_tracks.len() == 4));
+            lock(&fake.stayed).clear();
+            let (kind, id) = (TrackKind::Subtitle, chosen);
+            if queued {
+                let actions = vec![
+                    PendingSwitchAction::SelectTrack {
+                        kind,
+                        id,
+                        request_id: 1,
+                    },
+                    PendingSwitchAction::SelectSecondarySubtitle {
+                        id: Some(2),
+                        request_id: 2,
+                    },
+                ];
+                let engine = FakeEngine(Arc::clone(&fake));
+                let mut state = lock(&session.shared.state);
+                state.replay_switch_actions_and_seeks(&engine, 0.0, actions, Vec::new());
+            } else {
+                session.dispatch(&Command::SelectTrack { kind, id });
+                subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
+            }
+            let expected: Vec<_> = chosen
+                .map(|id| (SubtitlePlace::First, id))
+                .into_iter()
+                .collect();
+            assert_eq!(*lock(&fake.stayed), expected, "{case}");
+            assert_eq!(*lock(&fake.secondary_subtitles), [Some(2)], "{case}");
+        }
+    }
+}
+
+/// #1809: the text stays on while the ASS comes on as the second one. When the engine fails there, the
+/// viewer hears of it, and the text that was chosen is still the one that is kept.
+#[test]
+fn a_subtitle_that_did_not_stay_is_told() {
+    let dir = unique_temp_dir("okp-session-stays");
+    let (session, fake) = session_with_profile(dir.path());
+    let text = mpv_sub(1, "en", "subrip", false, None, true);
+    let styled = mpv_sub(2, "en", "ass", false, None, false);
+    load_file(&session, &fake, "/media/film.mkv", vec![text, styled]);
+    assert!(wait_for(|| sub_settings(&session).primary_tracks.len() == 3));
+    let errors = || {
+        let events = session.drain_events();
+        let is_error = |event: &&Event| matches!(event, Event::Error { .. });
+        events.iter().filter(is_error).count()
+    };
+    errors();
+    fake.refuse_layout.store(true, Ordering::SeqCst);
+    subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
+    assert_eq!(errors(), 1);
+    assert_eq!(*lock(&fake.secondary_subtitles), [Some(2)]);
 }
 
 /// #1809: the engine takes the layout of the track that the film turns on by itself, and then the
@@ -1599,6 +1677,150 @@ fn what_the_viewer_chose_changes_the_layout_at_most_once_after_the_engines_guess
         });
         assert!(asked, "{case}: the choice came back");
     }
+}
+
+/// #1809: the layout of two subtitles is there before the film begins, so the engine is told before
+/// the load which ones the film gets back, or gets along the queue.
+#[test]
+fn the_engine_is_told_with_the_load_which_subtitles_the_film_will_get() {
+    let dir = unique_temp_dir("okp-session-expected");
+    let films = ["first", "second", "third", "own"];
+    let films = films.map(|it| dir.path().join(it).join("film.mkv"));
+    for film in &films {
+        fs::create_dir(film.parent().unwrap()).unwrap();
+        fs::write(film, "film").unwrap();
+    }
+    let films = films.map(|film| film.to_str().unwrap().to_owned());
+    let (session, fake) = session_with_profile(dir.path());
+    let tracks = |shown: &[i64]| {
+        let of_film = [(1, "subrip"), (2, "ass")];
+        of_film
+            .map(|(id, codec)| mpv_sub(id, "en", codec, false, None, shown.contains(&id)))
+            .to_vec()
+    };
+    let said = |tracks: &[okp_mpv::Track]| lock(&fake.expected).take().map(|ask| ask(tracks));
+    let nothing = Some([None, None]);
+    let both = Some([Some(Some(1)), Some(Some(2))]);
+    let load = |film: &str| {
+        load_file(&session, &fake, film, tracks(&[1]));
+        assert!(wait_for(|| sub_settings(&session).primary_tracks.len() == 3));
+    };
+
+    load(&films[0]);
+    assert_eq!(said(&tracks(&[])), nothing, "nobody has chosen anything");
+    let (kind, id) = (TrackKind::Subtitle, Some(1));
+    session.dispatch(&Command::SelectTrack { kind, id });
+    let result = subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
+    assert!(
+        !matches!(result, SubtitleActionResult::Unavailable { .. }),
+        "{result:?}"
+    );
+
+    // The next one of the queue has the same tracks, and History does not know it.
+    let next = |film: &str| {
+        let queued = session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Queue {
+                sources: vec![MediaSource::local(Path::new(film))],
+                mode: QueueMode::Append,
+            },
+        });
+        assert_eq!(queued, DispatchResult::Applied {});
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        });
+    };
+    next(&films[1]);
+    assert_eq!(said(&tracks(&[])), both, "along the queue");
+
+    // What the viewer opens next has nothing of that queue.
+    load(&films[2]);
+    assert_eq!(said(&tracks(&[])), nothing, "a queue of its own");
+
+    // Back from History, and only the tracks that the film has.
+    load(&films[0]);
+    assert_eq!(said(&tracks(&[])), both, "from History");
+    load(&films[2]);
+    session.dispatch(&open(&films[0]));
+    assert_eq!(
+        said(&tracks(&[])[..1]),
+        Some([Some(Some(1)), None]),
+        "the ASS is gone"
+    );
+
+    // A link that names a subtitle has its own way, and nothing is left for the load after it.
+    let named = match open(&films[0]) {
+        Command::Open { source, .. } => Command::Open {
+            source,
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: Some(2),
+        },
+        other => panic!("{other:?}"),
+    };
+    session.dispatch(&named);
+    assert!(said(&tracks(&[])).is_none(), "named by the link");
+    assert!(lock(&fake.expects).is_none());
+
+    // The engine refuses the film, or the address of a page is looked up first: what was said for
+    // those does not wait for another load.
+    *lock(&fake.refuse_with) = Some("refused".to_owned());
+    session.dispatch(&open(&films[0]));
+    assert!(lock(&fake.expects).is_none(), "refused");
+    session.dispatch(&Command::Open {
+        source: MediaSource {
+            kind: SourceKind::Url,
+            location: "https://www.youtube.com/watch?v=aaaaaaaaaaa".to_owned(),
+            path_bytes: None,
+        },
+        resume_from: None,
+        audio_track: None,
+        subtitle_track: None,
+    });
+    assert!(lock(&fake.expects).is_none(), "a page");
+
+    // One of the queue that has choices of its own in History keeps to them.
+    load(&films[3]);
+    let (kind, id) = (TrackKind::Subtitle, None);
+    session.dispatch(&Command::SelectTrack { kind, id });
+    load(&films[0]);
+    next(&films[3]);
+    let own = said(&tracks(&[]));
+    assert_eq!(own, Some([Some(None), None]), "its own choices");
+
+    // Off is a choice too.
+    load(&films[2]);
+    load(&films[0]);
+    let (kind, id) = (TrackKind::Subtitle, None);
+    session.dispatch(&Command::SelectTrack { kind, id });
+    load(&films[2]);
+    session.dispatch(&open(&films[0]));
+    let off = said(&tracks(&[])).unwrap();
+    assert_eq!(off[0], Some(None), "Off");
+
+    // A private session takes nothing from History, and so nothing is said.
+    session.dispatch(&Command::History {
+        action: HistoryAction::SetPrivate { enabled: true },
+    });
+    session.dispatch(&open(&films[0]));
+    assert_eq!(said(&tracks(&[])), nothing, "a private session");
+
+    // The page that is open is opened once more: it had its turn, and gets nothing of the queue.
+    load(&films[2]);
+    let (kind, id) = (TrackKind::Subtitle, Some(1));
+    session.dispatch(&Command::SelectTrack { kind, id });
+    subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
+    lock(&session.shared.state).forward_load_with_options(
+        &FakeEngine(Arc::clone(&fake)),
+        &open(&films[2]),
+        HistoryOpenIntent::Automatic,
+        None,
+        ForwardLoadOptions {
+            same_page: true,
+            ..ForwardLoadOptions::default()
+        },
+        None,
+    );
+    assert_eq!(said(&tracks(&[])), nothing, "the same page");
 }
 
 /// #1809: two episodes in a row whose tracks are alike. While the second one opens, the engine still

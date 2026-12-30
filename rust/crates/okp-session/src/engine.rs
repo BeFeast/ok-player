@@ -375,9 +375,24 @@ pub(crate) trait Engine: Send + Sync {
         Ok(())
     }
 
+    /// What the next film gets of its subtitles once it has loaded, for the layout that is there
+    /// before that. See [`okp_mpv::Mpv::expect_subtitles`].
+    fn expect_subtitles(&self, _given: Option<okp_mpv::AskGiven>) {}
+
     /// Whether `set_subtitle_layout` changes anything. No file is read otherwise.
     fn offers_subtitle_text_direction(&self) -> bool {
         false
+    }
+
+    /// The same while another subtitle is on the screen and stays there, see
+    /// [`okp_mpv::Mpv::set_subtitle_layout_beside`].
+    fn set_subtitle_layout_beside(
+        &self,
+        layout: SubtitleLayout,
+        _staying: okp_mpv::SubtitlePlace,
+        _choosing: Option<i64>,
+    ) -> Result<(), String> {
+        self.set_subtitle_layout(layout)
     }
 
     /// Which way the lines of the subtitles on the screen are laid out.
@@ -2200,6 +2215,10 @@ impl Engine for MpvEngine {
             .map_err(|error| error.to_string())
     }
 
+    fn expect_subtitles(&self, given: Option<okp_mpv::AskGiven>) {
+        self.mpv.expect_subtitles(given);
+    }
+
     fn offers_subtitle_text_direction(&self) -> bool {
         self.mpv.offers_subtitle_text_direction()
     }
@@ -2207,6 +2226,17 @@ impl Engine for MpvEngine {
     fn set_subtitle_layout(&self, layout: SubtitleLayout) -> Result<(), String> {
         self.mpv
             .set_subtitle_layout(layout)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_subtitle_layout_beside(
+        &self,
+        layout: SubtitleLayout,
+        staying: okp_mpv::SubtitlePlace,
+        choosing: Option<i64>,
+    ) -> Result<(), String> {
+        self.mpv
+            .set_subtitle_layout_beside(layout, staying, choosing)
             .map_err(|error| error.to_string())
     }
 

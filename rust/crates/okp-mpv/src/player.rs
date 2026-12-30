@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::ffi;
 use crate::pump::EventPump;
-use crate::subtitle_layout::LayoutRecord;
+use crate::subtitle_layout::{LayoutRecord, SubtitlePlace};
 
 mod album;
 pub use album::{AlbumPlayer, AlbumState};
@@ -2438,6 +2438,13 @@ impl Mpv {
         Ok(())
     }
 
+    /// Say what the next film gets of its subtitles once it has loaded, to be called before that
+    /// load. Their layout is there then before libmpv turns the first of them on (#1809). It is
+    /// about that load only, and a load of which nothing is said has nothing of an earlier one.
+    pub fn expect_subtitles(&self, given: Option<crate::AskGiven>) {
+        self.subtitle_layout.expect(given);
+    }
+
     pub fn load_file(&self, path: &Path) -> Result<(), MpvError> {
         self.load_file_entry(path).map(|_| ())
     }
@@ -2474,6 +2481,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(Some(path));
         }
+        self.subtitle_layout.loads(&path.to_string_lossy());
         let command = CString::new("loadfile")?;
         let path = path_to_cstring(path)?;
         let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
@@ -2510,6 +2518,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.subtitle_layout.loads(url);
 
         let args = load_url_command_args(url, ytdl_format, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
@@ -2529,6 +2538,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.subtitle_layout.loads(target);
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         self.reserve_entry_and_submit(|| self.command_async(&args))
@@ -2544,6 +2554,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.subtitle_layout.loads(target);
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let (_c_args, ptrs) = command_args(&args)?;
@@ -2965,6 +2976,51 @@ impl Mpv {
         }
         self.subtitle_layout
             .set(layout, |layout| self.reader().set_subtitle_layout(layout))
+    }
+
+    /// [`Self::set_subtitle_layout`] before `choosing` comes on, while there may be a subtitle in the
+    /// `staying` place, which stays. An older libmpv builds that one anew without the lines that have
+    /// begun. Turned off before the change and on after it, it reads them again (#1809); in a pause
+    /// they are drawn when the film plays on.
+    pub fn set_subtitle_layout_beside(
+        &self,
+        layout: SubtitleLayout,
+        staying: SubtitlePlace,
+        choosing: Option<i64>,
+    ) -> Result<(), MpvError> {
+        let later = format!("options/{FROM_THE_LEFT_OPTION}");
+        let keeps_lines = matches!(self.reader().get_string(&later), Ok(Some(_)));
+        if keeps_lines || !self.offers_subtitle_text_direction() {
+            return self.set_subtitle_layout(layout);
+        }
+        self.set_subtitle_layout_and_read_again(layout, staying, choosing)
+    }
+
+    /// Whatever happens to the layout, the one that stays is asked to come back, and an error of that
+    /// is returned.
+    fn set_subtitle_layout_and_read_again(
+        &self,
+        layout: SubtitleLayout,
+        staying: SubtitlePlace,
+        choosing: Option<i64>,
+    ) -> Result<(), MpvError> {
+        let slot = match staying {
+            SubtitlePlace::First => "sid",
+            SubtitlePlace::Second => "secondary-sid",
+        };
+        // Asked now: what the pump has seen is older than a choice that was made just before.
+        let on = self.reader().get_string(slot).ok().flatten();
+        let on = on.and_then(|id| id.parse::<i64>().ok());
+        let Some(id) = on.filter(|id| *id > 0 && Some(*id) != choosing) else {
+            return self.set_subtitle_layout(layout);
+        };
+        if self.command(&["set", slot, "no"]).is_err() {
+            return self.set_subtitle_layout(layout);
+        }
+        let changed = self.set_subtitle_layout(layout);
+        let on = || self.command(&["set", slot, &id.to_string()]);
+        on().or_else(|_| on())?;
+        changed
     }
 
     /// What the engine has now. It sets the layout itself when a film loads.
@@ -6094,6 +6150,70 @@ mod tests {
             let both = draw(pair, &[(compat, "yes")], &[]);
             assert!(both == draw(pair, &[], &[KeepAuthored, FromTheLeft]));
             assert!(both != draw(pair, &[], &[KeepAuthored]));
+        }
+    }
+
+    /// #1809: the viewer chose another text, or Off, just before the layout changes. Every libmpv can
+    /// do this, though only an older one needs it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_subtitle_that_stays_is_the_one_that_the_engine_has() {
+        if !enter_real_mpv_case(
+            "staying-subtitle",
+            "player::tests::the_subtitle_that_stays_is_the_one_that_the_engine_has",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-staying");
+        let media = root.path().join("Film.ppm");
+        write_picture(&media, 640, 360);
+        let files = ["a.srt", "b.srt", "c.srt"].map(|name| {
+            let path = root.path().join(name);
+            fs::write(&path, "1\n00:00:00,000 --> 00:01:00,000\nA line\n").unwrap();
+            path.to_str().unwrap().to_owned()
+        });
+        let files = files.join(":");
+        let options = [
+            ("vo", "null"),
+            ("ao", "null"),
+            ("pause", "yes"),
+            ("image-display-duration", "inf"),
+            ("sub-auto", "no"),
+            ("sub-files", files.as_str()),
+            ("sid", "1"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_file(&media).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mpv
+            .take_lifecycle_events()
+            .iter()
+            .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+        {
+            assert!(Instant::now() < deadline, "film failed to open");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let has = |slot: &str| mpv.reader().get_string(slot).unwrap().unwrap();
+        let mut layouts = [SubtitleLayout::KeepAuthored, SubtitleLayout::FollowText]
+            .into_iter()
+            .cycle();
+        for (first, second) in [("2", "no"), ("no", "no"), ("1", "3"), ("no", "3")] {
+            mpv.command(&["set", "secondary-sid", "no"]).unwrap();
+            mpv.command(&["set", "sid", first]).unwrap();
+            mpv.command(&["set", "secondary-sid", second]).unwrap();
+            for place in [SubtitlePlace::First, SubtitlePlace::Second] {
+                let layout = layouts.next().unwrap();
+                mpv.set_subtitle_layout_and_read_again(layout, place, None)
+                    .unwrap();
+                assert_eq!(mpv.subtitle_layout(), layout);
+                assert_eq!(
+                    (&*has("sid"), &*has("secondary-sid")),
+                    (first, second),
+                    "{place:?}"
+                );
+            }
         }
     }
 
