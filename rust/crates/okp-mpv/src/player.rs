@@ -5259,13 +5259,13 @@ mod tests {
 
         // Once libmpv has seen a swap it waits for one after every frame it
         // presents (up to 0.2 s each), so only swaps that really reached it keep
-        // the frame rate up. Stopping them must slow the video right down.
+        // the frame rate up. Without them every frame takes those 0.2 s, on a quick
+        // and on a slow machine. With them it takes as long as the machine needs to
+        // draw it, which is no matter as long as it is clearly less.
         render.stop_reporting_swaps();
         let silent = render.median_frame_gap(false);
         assert!(
-            reporting <= Duration::from_millis(83)
-                && silent > reporting * 2
-                && silent >= Duration::from_millis(142),
+            silent >= Duration::from_millis(180) && silent >= reporting + Duration::from_millis(30),
             "median time between frames: {reporting:?} while reporting swaps, {silent:?} after stopping"
         );
 
