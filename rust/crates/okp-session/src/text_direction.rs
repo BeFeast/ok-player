@@ -81,9 +81,9 @@ impl TextDirection {
     /// To be called before the engine gets `choice`; None for Off. `beside`: another subtitle stays
     /// on the screen.
     ///
-    /// A change of the layout builds the track on the screen anew, and an ASS file that is built
-    /// anew loses lines: libmpv reads it again from its last line at the time 0, so the ones before
-    /// it with the same time are gone. So the layout for such a file is there before the file.
+    /// A change of the layout builds the track on the screen anew. On the Mac, with libmpv 0.36 and a
+    /// film of a server, an ASS file then lost lines: of those that begin at the time 0 together,
+    /// only the last was left (#1806). So the layout for such a file is there before the file.
     pub fn before(
         &mut self,
         generation: u64,
