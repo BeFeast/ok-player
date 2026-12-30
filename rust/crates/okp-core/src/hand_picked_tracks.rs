@@ -330,10 +330,12 @@ impl HandPickedTracks {
         }
     }
 
-    /// The same for the second subtitle.
+    /// The same for the second subtitle. A file of the server can come late: a track inside the film
+    /// stands in for it until then, and the last one counts.
     pub fn remembered_second(&mut self, id: Option<i64>, private: bool) {
         if self.first_for_second {
             self.picked(TrackSlot::SecondarySubtitle, id, private);
+            self.first_for_second = true;
         }
     }
 
@@ -487,6 +489,18 @@ mod tests {
                 (Some(Some(1)), None)
             );
         }
+        // A track inside the film stood in for a file of the server, which was added late. No other
+        // entry has that file: the next one gets one by its language, and not the track.
+        let mut picked = HandPickedTracks::default();
+        picked.opening(Opens::NewQueue, false);
+        picked.loaded(&episode(1), None);
+        picked.remembered(Some(1), false);
+        picked.remembered_second(Some(2), false);
+        picked.remembered_second(Some(9), false);
+        picked.opening(Opens::InQueue, false);
+        let next = picked.loaded(&episode(2), None);
+        let subtitles = (next.subtitle, next.secondary_subtitle);
+        assert_eq!(subtitles, (Some(Some(1)), None));
         // The choice of the viewer came before the player remembered.
         let mut picked = HandPickedTracks::default();
         picked.opening(Opens::NewQueue, false);
