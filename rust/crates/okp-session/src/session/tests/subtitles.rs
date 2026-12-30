@@ -1707,7 +1707,8 @@ fn the_engine_is_told_with_the_load_which_subtitles_the_film_will_get() {
     };
 
     load(&films[0]);
-    assert_eq!(said(&tracks(&[])), nothing, "nobody has chosen anything");
+    let none = Some([Some(None), None]);
+    assert_eq!(said(&tracks(&[])), none, "nobody has chosen anything");
     let (kind, id) = (TrackKind::Subtitle, Some(1));
     session.dispatch(&Command::SelectTrack { kind, id });
     let result = subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });

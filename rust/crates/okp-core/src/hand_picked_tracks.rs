@@ -549,6 +549,7 @@ impl HandPickedTracks {
             }
             TrackSlot::Subtitle => {
                 self.first = false;
+                self.gave_last = false;
                 self.picks.subtitle = pick;
                 // One track is not both.
                 if pick.is_some_and(|id| id.is_some()) && self.picks.secondary_subtitle == pick {
@@ -687,6 +688,13 @@ mod tests {
         tracks.opening(Opens::NewQueue, false);
         assert_eq!(tracks.loaded(&film, None).subtitle, Some(Some(2)));
         assert_eq!(tracks.loaded(&film, None).subtitle, None);
+
+        // What the viewer picks in it is a choice of its own.
+        assert!(tracks.gave_last());
+        tracks.picked(TrackSlot::SecondarySubtitle, Some(1), false);
+        assert!(tracks.gave_last());
+        tracks.picked(TrackSlot::Subtitle, Some(1), false);
+        assert!(!tracks.gave_last());
     }
 
     #[test]
