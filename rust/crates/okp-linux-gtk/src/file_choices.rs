@@ -14,8 +14,8 @@ use super::*;
 use okp_core::hand_picked_tracks::{HandPickedTracks, Opens, PickedTracks, TrackSlot};
 use okp_core::history::{HistoryOpenIntent, Preferences};
 use okp_core::jellyfin::{
-    OpenTrack, Playing, SubtitleAction, SubtitleFilm, SubtitleListing, SubtitleMemory,
-    SubtitleRequest,
+    OpenTrack, Playing, SubtitleAction, SubtitleFilm, SubtitleListing, SubtitleLoader,
+    SubtitleLoads, SubtitleMemory, SubtitleRequest,
 };
 use okp_core::media_lanes::MediaLane;
 use okp_core::subtitle_kind::SubtitleKind;
@@ -44,6 +44,10 @@ struct OfFile {
     server_secondary: Option<i32>,
     /// It waits for its file: the engine has loaded the film again without it.
     awaited_secondary: Option<i32>,
+    /// The second subtitle, when it is a track inside a film of a server. The engine can have
+    /// begun with that track as the first one, and then it is free only once the first subtitle has
+    /// come from the server.
+    awaited_inside: Option<i64>,
     /// The row before in the queue was a film of a server too.
     follows: bool,
     ab_loop: AbLoopState,
@@ -116,6 +120,9 @@ impl OfFile {
     /// `index` is a file of the server, which has another number in the engine each time and is
     /// there only some time after the film. So the choice of the file does not name its number.
     fn pick_of_server(&mut self, slot: TrackSlot, index: Option<i32>) {
+        if slot != TrackSlot::Audio {
+            self.awaited_inside = None;
+        }
         let chosen = &mut self.chosen;
         let (enabled, id) = match slot {
             TrackSlot::Audio => return,
@@ -132,6 +139,13 @@ impl OfFile {
             (*enabled, *id) = (None, None);
         }
     }
+}
+
+/// The files of a film that a song has parked. They wait with it, and go with it.
+#[derive(Debug)]
+pub(crate) struct ParkedSubtitles {
+    film: String,
+    pub(crate) loader: SubtitleLoader,
 }
 
 /// The film of a server that is open: what it says of its subtitles, and which it begins with.
@@ -237,6 +251,11 @@ pub(crate) fn opens(
         && current_history_source(state)
             .is_some_and(|open| crate::queue_resume::same_title(&open, source));
     crate::av1_choice::opens(state);
+    if again {
+        state.server_subtitles.loads_again();
+    } else {
+        state.server_subtitles.clear();
+    }
     let queue_step = state.queue_step;
     let before = state.current_url.as_deref();
     // A film that the viewer opens in the Library loads as a row of its new queue too.
@@ -318,7 +337,12 @@ pub(crate) fn loaded(
         state.choices.file.added.give_back(mpv, &mut choices);
     }
     state.choices.file.chosen = per_file(&choices);
-    state.choices.file.awaited_secondary = state.choices.file.server_secondary;
+    let of_server = state.current_url.as_deref();
+    let of_server = of_server.is_some_and(okp_core::jellyfin::is_direct_play);
+    let file = &mut state.choices.file;
+    file.awaited_secondary = file.server_secondary;
+    let inside = file.chosen.secondary_subtitle_track_id;
+    file.awaited_inside = inside.filter(|_| of_server);
     // Also when the film loads once more: what came along the queue is among them. Off holds before
     // the film has any subtitles: the files of its server come later.
     let carried = named_by_link
@@ -403,11 +427,50 @@ fn server_index(state: &PlayerState, id: i64) -> Option<i32> {
 }
 
 /// The engine has loaded the open media. When that is a film of a Jellyfin server, its subtitle
-/// files are asked for, but never in a private session.
+/// files are asked for, but never in a private session. A film that loads again in one still has the
+/// files from before it: see [`opens`].
 pub(crate) fn ask_for_server_subtitles(state: &mut PlayerState) {
-    match film_to_ask_for(state) {
-        Some(film) => state.server_subtitles.begin(&film),
-        None => state.server_subtitles.clear(),
+    match loads(state) {
+        SubtitleLoads::Yes => {
+            if let Some(film) = &state.current_url {
+                state.server_subtitles.begin(film);
+            }
+        }
+        SubtitleLoads::NotNow => {}
+        SubtitleLoads::No => state.server_subtitles.clear(),
+    }
+}
+
+/// A song takes the place of the film, whose files wait with it.
+pub(crate) fn park_server_subtitles(state: &mut PlayerState) {
+    let mut loader = std::mem::take(&mut state.server_subtitles);
+    loader.stop();
+    let film = state.current_url.clone();
+    let film = film.filter(|film| okp_core::jellyfin::is_direct_play(film));
+    state.parked_subtitles = film.map(|film| ParkedSubtitles { film, loader });
+}
+
+/// The files of a parked film go when it is not the one that would come back. One of the last start
+/// can wait there for its account to sign in again, but its files are of the account that has gone.
+/// One that was opened since keeps its files when the server has ended the sign-in: it is still the
+/// same viewing, and only the same account brings it back. Sign out ends it.
+pub(crate) fn drop_files_of_gone_film(state: &mut PlayerState) {
+    let row = state.lanes.parked().map(|parked| parked.queue.list());
+    let row = row.and_then(|list| list.current());
+    let waits = |film: &str| {
+        let film = PlaylistItem::Url(film.to_owned());
+        row.is_some_and(|row| {
+            matches!(row, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url)
+                && !okp_core::jellyfin::is_resume_placeholder(url))
+                && crate::queue_resume::same_title(row, &film)
+        })
+    };
+    if state
+        .parked_subtitles
+        .as_ref()
+        .is_some_and(|files| !waits(&files.film))
+    {
+        state.parked_subtitles = None;
     }
 }
 
@@ -416,30 +479,52 @@ pub(crate) fn ask_for_the_other_server_subtitles(state: &mut PlayerState) {
     // One that is still loading asks for its files when it has loaded.
     if state.mpv.is_some()
         && state.media_load_state == network_media::MediaLoadState::Playing
-        && let Some(film) = film_to_ask_for(state)
+        && loads(state) == SubtitleLoads::Yes
+        && let Some(film) = &state.current_url
     {
-        state.server_subtitles.resume(&film);
+        state.server_subtitles.resume(film);
     }
 }
 
 /// Only the session itself forbids it, as on macOS. What was open in one stays out of History
 /// afterwards, but its server knows of the film anyway.
-fn film_to_ask_for(state: &PlayerState) -> Option<String> {
-    let film = state.current_url.as_deref()?;
-    let asks = okp_core::jellyfin::is_direct_play(film)
-        && !state.private_session
-        && state.settings.subtitle_auto_load_external();
-    asks.then(|| film.to_owned())
+fn loads(state: &PlayerState) -> SubtitleLoads {
+    let film = state.current_url.as_deref();
+    if !film.is_some_and(okp_core::jellyfin::is_direct_play)
+        || !state.settings.subtitle_auto_load_external()
+    {
+        SubtitleLoads::No
+    } else if state.private_session {
+        SubtitleLoads::NotNow
+    } else {
+        SubtitleLoads::Yes
+    }
 }
 
 /// Give the engine the files that have come, and the film the subtitles it begins with. Runs with
 /// every engine poll.
 pub(crate) fn add_server_subtitles(state: &mut PlayerState) {
+    drop_files_of_gone_film(state);
     if state.private_session {
         state.server_subtitles.stop();
     }
     if state.media_load_state != network_media::MediaLoadState::Playing {
         return;
+    }
+    if !state.choices.file.loaded {
+        return; // the engine still has the film before
+    }
+    if state.server_subtitles.is_unchecked()
+        && let Some(film) = state.current_url.as_deref()
+    {
+        state.server_film.ask(film);
+        if let Some(listing) = &state.server_film.listing {
+            let tracks = listing.tracks.as_ref().map(|tracks| {
+                let named = tracks.iter().map(|it| (it.index, it.language.as_str()));
+                named.collect::<Vec<_>>()
+            });
+            state.server_subtitles.keep_only(tracks.as_deref());
+        }
     }
     if state.server_subtitles.is_busy() || state.choices.file.awaited_secondary.is_some() {
         hand_over(state);
@@ -447,6 +532,38 @@ pub(crate) fn add_server_subtitles(state: &mut PlayerState) {
     if let Some(now) = playing(state) {
         let actions = state.server_film.memory.observe(&now);
         carry_out(state, actions);
+    }
+    turn_on_second_inside(state);
+}
+
+fn subtitle_tracks(mpv: &Mpv) -> Vec<Track> {
+    let mut tracks = mpv.observed_tracks();
+    tracks.retain(|track| track.kind == TrackKind::Subtitle);
+    tracks
+}
+
+/// The first subtitle, and not the second one, which the engine calls selected too.
+fn first_subtitle(mpv: &Mpv) -> Option<i64> {
+    let second = mpv.observed_secondary_subtitle_id();
+    let tracks = subtitle_tracks(mpv);
+    let mut on = tracks.iter().filter(|track| track.selected);
+    on.find(|track| Some(track.id) != second)
+        .map(|track| track.id)
+}
+
+/// The film has loaded again, and its second subtitle is a track inside it: see
+/// [`OfFile::awaited_inside`].
+fn turn_on_second_inside(state: &mut PlayerState) {
+    let (Some(id), Some(mpv)) = (state.choices.file.awaited_inside, state.mpv.as_ref()) else {
+        return;
+    };
+    if mpv.observed_secondary_subtitle_id() == Some(id) {
+        state.choices.file.awaited_inside = None;
+    } else if first_subtitle(mpv) != Some(id)
+        && subtitle_tracks(mpv).iter().any(|track| track.id == id)
+        && let Err(error) = mpv.select_secondary_subtitle(Some(id))
+    {
+        eprintln!("Failed to turn on the second subtitle again: {error}");
     }
 }
 
@@ -586,28 +703,24 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
             _ => SubtitleFilm::Unknown,
         }
     };
-    let secondary = mpv.observed_secondary_subtitle_id();
-    let tracks = mpv.observed_tracks().into_iter();
-    let tracks: Vec<_> = tracks.filter(|it| it.kind == TrackKind::Subtitle).collect();
-    let mut selected = tracks.iter().filter(|track| track.selected);
-    let selected = selected.find(|track| Some(track.id) != secondary);
     let served = state.server_subtitles.given();
     let served = served.filter_map(|it| Some((it.index(), it.path().to_str()?.to_owned())));
     Some(Playing {
         location,
         opening: state.server_film.opening,
         again: state.server_film.again,
-        selected: selected.map(|track| track.id),
+        selected: first_subtitle(mpv),
         served: served.collect(),
+        waiting: state.server_subtitles.waiting().collect(),
         listing,
-        loads: film_to_ask_for(state).is_some(),
+        loads: loads(state),
         failed: state.server_subtitles.failed().to_vec(),
         carried: state.server_film.carried,
         delay: mpv.observed_subtitle_delay(),
         asked_delay: subtitle_delay(state),
         film,
         preferred: crate::mpv_bridge::subtitle_languages(&state.settings),
-        tracks: tracks
+        tracks: subtitle_tracks(mpv)
             .into_iter()
             .map(|track| OpenTrack {
                 id: track.id,

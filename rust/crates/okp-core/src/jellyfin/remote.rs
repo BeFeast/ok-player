@@ -70,6 +70,12 @@ impl RemoteShows {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RemoteLibraries {
+    pub(crate) films: Vec<Value>,
+    pub(crate) others: Vec<Value>,
+}
+
 pub(crate) struct RemotePage {
     pub(crate) rows: Vec<Value>,
     pub(crate) next: Option<u32>,
@@ -135,9 +141,28 @@ impl Jellyfin {
         })
     }
 
-    /// The visible film libraries, the main one first.
-    pub(crate) fn remote_movie_libraries(&mut self) -> Result<Vec<Value>, RemoteFailure> {
-        self.remote(|_, _, policy| Ok(library_roots(policy, "movies")))
+    /// The visible film libraries, the main one first, and those that are neither for films nor for
+    /// shows and can still hold videos.
+    pub(crate) fn remote_libraries(&mut self) -> Result<RemoteLibraries, RemoteFailure> {
+        self.remote(|_, _, policy| {
+            let mut others = libraries::root_entries(policy);
+            others.retain(|root| {
+                let kind = root["collection"].as_str();
+                let has_own_folder = kind.is_some_and(|kind| {
+                    ["movies", "tvshows"]
+                        .iter()
+                        .any(|own| kind.eq_ignore_ascii_case(own))
+                });
+                let id = root["id"].as_str().and_then(|id| Uuid::try_parse(id).ok());
+                !has_own_folder
+                    && libraries::holds_videos(kind)
+                    && id.is_some_and(|id| policy.can_list(id))
+            });
+            Ok(RemoteLibraries {
+                films: library_roots(policy, "movies"),
+                others,
+            })
+        })
     }
 
     /// Films of one library, or of the main one.
@@ -246,6 +271,10 @@ impl Jellyfin {
         offset: u32,
     ) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
+            // Also an id from before something was hidden.
+            if !policy.can_list(root) {
+                return Err(Failure::InvalidRequest);
+            }
             let page = me
                 .libraries
                 .continue_at(root, parent, offset)

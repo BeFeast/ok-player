@@ -142,6 +142,7 @@ pub mod visual_search;
 pub mod volume;
 pub mod watch_activity;
 pub mod web_page;
+pub mod web_stream;
 pub mod window_fit;
 #[cfg(windows)]
 pub mod windows_job;

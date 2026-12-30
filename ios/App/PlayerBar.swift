@@ -1,17 +1,28 @@
 import RemoteKit
 import SwiftUI
 
-/// The bar above the tabs: what plays, and always the button that opens the list of players.
+/// The bar above the tabs: what plays, and the button that leads to the choice of players.
 struct PlayerBar: View {
     @Environment(AppModel.self) private var model
+    /// Not on Home, which has the choice itself.
+    var namesPlayer = true
+
+    private var playing: (NowPlayingItem, PlayerState)? {
+        guard model.link.hasItem, let state = model.link.state, let item = state.item else { return nil }
+        return (item, state)
+    }
 
     var body: some View {
+        if namesPlayer || playing != nil { bar }
+    }
+
+    private var bar: some View {
         VStack(spacing: 0) {
-            if model.link.hasItem, let state = model.link.state, let item = state.item {
+            if let (item, state) = playing {
                 nowPlaying(item, state)
-                Divider().overlay(Color(.borderSubtle))
+                if namesPlayer { Divider().overlay(Color(.borderSubtle)) }
             }
-            playerButton
+            if namesPlayer { playerButton }
             // Not twice: without a library the page above says it, with the same button.
             if let advice = model.link.advice, !(model.tabs.isEmpty && model.obstacle?.title == advice.text) { note(advice) }
         }
@@ -68,7 +79,7 @@ struct PlayerBar: View {
             Image(systemName: model.link.phase == .connected ? "lock.open" : "exclamationmark.triangle").accessibilityHidden(true)
             Text(advice.text).frame(maxWidth: .infinity, alignment: .leading)
             if advice.canPair {
-                Button("Pair again") { model.sheet = .pairAgain }.fontWeight(.semibold).foregroundStyle(Color(.link)).frame(minHeight: 44)
+                Button("Pair again") { model.pairAgain() }.fontWeight(.semibold).foregroundStyle(Color(.link)).frame(minHeight: 44)
                     .accessibilityIdentifier("pair-again")
             }
         }
@@ -81,9 +92,9 @@ struct PlayerBar: View {
     }
 
     private var playerButton: some View {
-        Button { model.sheet = .players } label: { PlayerLabel().padding(.horizontal, 12).frame(height: 44).contentShape(Rectangle()) }
+        Button { model.goHome() } label: { PlayerLabel().padding(.horizontal, 12).frame(height: 44).contentShape(Rectangle()) }
             .buttonStyle(.plain)
-            .accessibilityHint("Shows the list of players")
+            .accessibilityHint("Goes to Home, where another one can be chosen")
             .accessibilityIdentifier("player-button")
     }
 }
@@ -94,27 +105,20 @@ struct PlayerLabel: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: PlatformIcon.name(model.link.player?.platform ?? ""))
-            Text(model.link.player?.name ?? "Choose a player").fontWeight(.semibold)
-            if let status { Text(status).foregroundStyle(Color(.textMuted)) }
+            Image(systemName: model.link.player.map { PlatformIcon.name($0.platform) } ?? "house")
+            Text(model.link.player?.name ?? "Nothing chosen yet").fontWeight(.semibold)
+            if let status = model.linkStatus { Text(status).foregroundStyle(Color(.textMuted)) }
             if model.link.isOwn, model.own.session.privateSession {
                 Image(systemName: "eye.slash").foregroundStyle(Color(.textMuted)).accessibilityLabel("Private Session")
             }
             Spacer(minLength: 0)
-            Image(systemName: "chevron.up").font(.caption.weight(.semibold)).foregroundStyle(Color(.textMuted))
+            Text(model.link.player == nil ? "Choose" : "Change").foregroundStyle(Color(.link))
         }
         .font(.subheadline)
         .lineLimit(1)
         .foregroundStyle(Color(model.link.phase == .connected ? .link : .text))
-    }
-
-    private var status: String? {
-        switch model.link.phase {
-        case .noPlayer, .connected: return nil
-        case .connecting: return "Connecting…"
-        case .needsPairing: return "Pair again"
-        case .lost: return "Not connected"
-        }
+        // One line like the tabs below it. Larger, it would lose the name.
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
 }
 

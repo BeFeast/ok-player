@@ -251,6 +251,16 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
 /// that cannot be read, its text still comes as SRT.
 #[must_use]
 pub fn subtitle_as_written(location: &str, index: Option<i32>) -> Option<Value> {
+    subtitle_as_written_while(location, index, &|| true)
+}
+
+/// The same, for a reader that can be stopped: the server is asked for the text only when it still
+/// `goes_on`.
+pub(super) fn subtitle_as_written_while(
+    location: &str,
+    index: Option<i32>,
+    goes_on: &dyn Fn() -> bool,
+) -> Option<Value> {
     let styled = index.is_some_and(|index| {
         current(location).is_some_and(|source| {
             let mut tracks = source.tracks.iter();
@@ -260,7 +270,10 @@ pub fn subtitle_as_written(location: &str, index: Option<i32>) -> Option<Value> 
     styled
         .then(|| answer(location, index, true))
         .flatten()
-        .or_else(|| answer(location, index, false))
+        .or_else(|| {
+            let asks = !styled || goes_on();
+            asks.then(|| answer(location, index, false)).flatten()
+        })
 }
 
 fn answer(location: &str, index: Option<i32>, as_written: bool) -> Option<Value> {

@@ -194,6 +194,11 @@ impl HistoryStore {
         self.0.save_progress();
     }
 
+    /// See [`ShellHistory::cut_short`].
+    pub fn cut_short(&mut self, place: f64) {
+        self.0.cut_short(place);
+    }
+
     /// The open media closed; see [`ShellHistory::close`].
     pub fn close(&mut self) {
         self.0.close();

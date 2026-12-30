@@ -268,9 +268,64 @@ pub struct PlaybackDiagnostics {
     pub paused_for_cache: bool,
     /// A seek can wait for a remote keyframe without pausing for cache.
     pub seeking: bool,
+    /// The file is being closed in the middle of a seek. `seeking` is over by then, and the clock can
+    /// still be at the target, which was never reached.
+    pub never_arrived: bool,
+    /// The file is on this computer, with no server that could go away. A seek in it arrives as soon as
+    /// the pictures up to its target are decoded.
+    pub on_disk: bool,
+    /// Since when the last seek is under way.
+    pub seek_since: Option<Instant>,
     /// mpv's `cache-buffering-state`: how far, in percent (0-100), the cache
     /// has refilled towards resuming playback; `None` without a cache.
     pub cache_buffering_state: Option<i64>,
+}
+
+impl PlaybackDiagnostics {
+    /// The clock is at the target of a seek that is under way, or that never arrived: nobody has been
+    /// there yet. In a file on this computer the target is the place at once, however long the picture
+    /// takes.
+    #[must_use]
+    pub fn arriving(&self) -> Option<SeekUnderWay> {
+        let waits = !self.on_disk && (self.seeking || self.never_arrived);
+        waits.then_some(SeekUnderWay {
+            since: self.seek_since,
+        })
+    }
+}
+
+/// A seek whose target a server has still to send.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SeekUnderWay {
+    since: Option<Instant>,
+}
+
+impl SeekUnderWay {
+    /// A server that is there answers a seek within half a second or so, and a slow line takes longer.
+    /// After this long it has most likely gone away, and nobody will ever be at the target.
+    pub const ANSWERS_WITHIN: Duration = Duration::from_secs(3);
+
+    /// `since`: when the viewer asked for the last seek.
+    #[must_use]
+    pub fn since(since: Instant) -> Self {
+        Self { since: Some(since) }
+    }
+
+    /// Whether the target is the place of a viewer who leaves the film now: they see it on the clock
+    /// and do not wait for the picture. Not for what is written while the film stays open, nor for a
+    /// film whose connection broke.
+    #[must_use]
+    pub fn is_place_on_leaving(self, now: Instant) -> bool {
+        let waited = |since| now.saturating_duration_since(since);
+        self.since
+            .is_some_and(|since| waited(since) < Self::ANSWERS_WITHIN)
+    }
+}
+
+/// `gone`: a seek waits for a server that does not answer. `starts_again`: a film that repeats is on its
+/// way to its start, and was watched to its end before.
+fn place_before_seek(gone: bool, starts_again: bool, played: Option<f64>) -> Option<f64> {
+    played.filter(|_| gone && !starts_again)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -559,6 +614,9 @@ impl RawReader {
             core_idle: self.get_flag("core-idle")?.unwrap_or(false),
             paused_for_cache: self.get_flag("paused-for-cache")?.unwrap_or(false),
             seeking: self.get_flag("seeking")?.unwrap_or(false),
+            never_arrived: false, // takes the look before this one, so the pump knows
+            on_disk: false,       // the pump knows the file as well
+            seek_since: None,     // and when the seek was asked for
             cache_buffering_state: self.get_i64("cache-buffering-state")?,
         })
     }
@@ -1945,6 +2003,23 @@ impl Mpv {
         self.pump.as_ref()?.place()
     }
 
+    /// Where the open file was played before a seek that its server does not answer: that is its place
+    /// still, whatever the clock shows. `None` when the clock is right or will be in a moment, see
+    /// [`SeekUnderWay::is_place_on_leaving`], and before anything has played: the clock is then where the
+    /// file opens.
+    pub fn place_before_seek(&self) -> Option<f64> {
+        let seek = self.observed_playback_diagnostics().arriving();
+        let gone = seek.is_some_and(|seek| !seek.is_place_on_leaving(Instant::now()));
+        let starts_again = self.back_to_start.load(Ordering::Acquire);
+        place_before_seek(gone, starts_again, self.last_place())
+    }
+
+    /// Whether the file that ended last is a web address that libmpv read by itself, and its server
+    /// went away before the end: see [`okp_core::web_stream`].
+    pub fn cut_short(&self) -> bool {
+        self.pump.as_ref().is_some_and(EventPump::cut_short)
+    }
+
     fn shown(&self, mut playback: PlaybackState) -> PlaybackState {
         if self.back_to_start.load(Ordering::Acquire) {
             playback.time_pos = playback.time_pos.map(|_| 0.0);
@@ -2241,6 +2316,16 @@ impl Mpv {
     /// Ask the pump for another statistics sample without blocking this caller.
     pub fn inspect_media_info(&self) -> Option<(i64, MediaInfo)> {
         self.pump.as_ref().and_then(EventPump::inspect_media_info)
+    }
+
+    /// The last sample, without asking for another.
+    pub fn inspected_media_info(&self) -> Option<(i64, MediaInfo)> {
+        self.pump.as_ref().and_then(EventPump::inspected_media_info)
+    }
+
+    /// Whether the sample that [`Self::inspect_media_info`] asked for is still being taken.
+    pub fn is_inspecting(&self) -> bool {
+        self.pump.as_ref().is_some_and(EventPump::is_inspecting)
     }
 
     /// Drain the lifecycle events (`FileLoaded`/`EndFile`/`Shutdown`) the pump
@@ -4378,6 +4463,32 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| *value))
         }
+    }
+
+    #[test]
+    fn the_target_is_the_place_on_leaving_until_the_server_should_have_answered() {
+        let asked = Instant::now();
+        let after = |millis| asked + Duration::from_millis(millis);
+        let limit = SeekUnderWay::ANSWERS_WITHIN;
+        let seek = SeekUnderWay::since(asked);
+        assert!(seek.is_place_on_leaving(asked));
+        assert!(seek.is_place_on_leaving(asked + limit - Duration::from_millis(1)));
+        assert!(!seek.is_place_on_leaving(asked + limit));
+        // Another seek begins anew.
+        let next = SeekUnderWay::since(after(2900));
+        assert!(next.is_place_on_leaving(after(5800)));
+        assert!(!SeekUnderWay::default().is_place_on_leaving(asked));
+    }
+
+    #[test]
+    fn only_a_seek_that_waits_leaves_the_film_where_it_was_played() {
+        assert_eq!(place_before_seek(true, false, Some(600.0)), Some(600.0));
+        // It has arrived: the clock is right.
+        assert_eq!(place_before_seek(false, false, Some(600.0)), None);
+        // It has not played: the clock is where it opens.
+        assert_eq!(place_before_seek(true, false, None), None);
+        // It repeats, and `played` is its end.
+        assert_eq!(place_before_seek(true, true, Some(5400.0)), None);
     }
 
     #[test]

@@ -97,24 +97,23 @@ struct ProblemView: View {
             switch problem {
             case .localNetworkDenied:
                 Button("Open Settings", action: AppModel.openSettings).buttonStyle(FilledButton())
-                watchHere
+                goHome
             case .noPlayers:
-                Button("Add by address") { model.sheet = .addAddress }.buttonStyle(FilledButton())
-                watchHere
+                Button("Add by address") { model.goHome(.addAddress) }.buttonStyle(FilledButton())
+                goHome
             case .pairAgain, .anotherDevice:
-                Button("Pair again") { model.sheet = .pairAgain }.buttonStyle(FilledButton())
+                Button("Pair again") { model.pairAgain() }.buttonStyle(FilledButton())
             case .wrongPlayer:
-                Button("Show players") { model.sheet = .players }.buttonStyle(FilledButton())
+                Button("Go to Home") { model.goHome() }.buttonStyle(FilledButton())
             case .updateNeeded, .updatePlayer:
-                EmptyView()
+                goHome
             default:
                 Button("Try again", action: retry).buttonStyle(FilledButton())
+                goHome
             }
         }
     }
 
-    /// Needs no computer. Not where this phone is the player already.
-    @ViewBuilder private var watchHere: some View {
-        if !model.link.isOwn { Button("Watch on this iPhone") { model.useThisPhone() }.frame(minHeight: 44) }
-    }
+    /// Another player, or this phone itself.
+    private var goHome: some View { Button("Go to Home") { model.goHome() }.frame(minHeight: 44) }
 }

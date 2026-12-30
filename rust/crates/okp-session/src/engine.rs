@@ -44,6 +44,8 @@ pub(crate) struct Observation {
     pub(crate) buffering: bool,
     /// Whether libmpv currently reports an active demuxer/seek transition.
     pub(crate) seeking: bool,
+    /// The position is no place yet: the target of a seek that has not arrived, or never did.
+    pub(crate) arriving: Option<okp_mpv::SeekUnderWay>,
     /// Playback can be pending without a cache pause during a demuxer seek.
     pub(crate) waiting_for_playback: bool,
     /// How far the cache has refilled towards resuming, in percent, when the
@@ -172,8 +174,18 @@ pub(crate) trait Engine: Send + Sync {
         crate::repeat_round::broke_off(source)
     }
 
+    /// Whether the file that has just ended is a web address whose server went away.
+    fn cut_short(&self) -> bool {
+        false
+    }
+
     /// Where the open file, or the one that has just ended, was last played.
     fn last_place(&self) -> Option<f64> {
+        None
+    }
+
+    /// See [`okp_mpv::Mpv::place_before_seek`].
+    fn place_before_seek(&self) -> Option<f64> {
         None
     }
 
@@ -2028,8 +2040,16 @@ impl Engine for MpvEngine {
         }
     }
 
+    fn cut_short(&self) -> bool {
+        self.mpv.cut_short()
+    }
+
     fn last_place(&self) -> Option<f64> {
         self.mpv.last_place()
+    }
+
+    fn place_before_seek(&self) -> Option<f64> {
+        self.mpv.place_before_seek()
     }
 
     fn start_again(&self) -> Result<(), String> {
@@ -2310,6 +2330,7 @@ impl Engine for MpvEngine {
             secondary_subtitle_id,
             buffering: diagnostics.paused_for_cache,
             seeking: diagnostics.seeking,
+            arriving: diagnostics.arriving(),
             waiting_for_playback: diagnostics.seeking || diagnostics.core_idle,
             buffering_percent: diagnostics.cache_buffering_state,
             tracks,

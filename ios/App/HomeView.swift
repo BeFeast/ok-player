@@ -1,72 +1,102 @@
 import RemoteKit
 import SwiftUI
 
-struct PlayersSheet: View {
+/// Where the app starts: watch on this phone, or control a player in the network. It has its own tab, so
+/// it is one tap away from every list.
+struct HomeView: View {
     enum Route: Hashable {
         case pair(id: String)
         case pairAddress(PlayerAddress)
         case addAddress
-        case ownLibrary
+        case server
+        case libraries
     }
 
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    @State var path: [Route] = []
 
     var body: some View {
-        NavigationStack(path: $path) {
+        @Bindable var model = model
+        NavigationStack(path: $model.homePath) {
             List {
                 ownSection
+                if model.link.isOwn { otherLibraries }
                 runningSection
                 if !model.missing.isEmpty { missingSection }
+                if !model.link.isOwn { otherLibraries }
                 Section {
-                    Button { path.append(.addAddress) } label: { Label("Add by address", systemImage: "plus") }
-                        .accessibilityIdentifier("add-by-address")
-                } footer: {
-                    Text("For a player the phone can’t find by itself, for example over a VPN.")
+                    Button(action: model.openFeedback) { Label("Send Feedback", systemImage: "exclamationmark.bubble") }
+                        .accessibilityIdentifier("home-feedback")
                 }
                 .listRowBackground(Color(.surface))
             }
             .scrollContentBackground(.hidden)
             .background(Color(.canvas))
-            .navigationTitle("Players")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .refreshable { await model.reloadRoot() }
+            .navigationTitle("Home")
             .navigationDestination(for: Route.self) { route in
                 switch route {
                 case .pair(let id): PairingView(pairing: model.pairing(id: id))
                 case .pairAddress(let address): PairingView(pairing: model.pairing(address: address))
-                case .addAddress: AddressView { path.append(.pairAddress($0)) }
-                case .ownLibrary: OwnLibrarySettings()
+                case .addAddress: AddressView { model.homePath.append(Route.pairAddress($0)) }
+                case .server: OwnServerSettings()
+                case .libraries: OwnLibraries()
                 }
             }
+            .navigationDestination(for: BrowseItem.self) { item in
+                FolderView(folder: item).navigationTitle(item.title).navigationBarTitleDisplayMode(.inline).toolbar { FeedbackButton() }
+                    // Another player was chosen, or other libraries. This folder belongs to those before.
+                    .onChange(of: model.root.items.isEmpty) { _, isGone in if isGone { model.homePath = NavigationPath() } }
+            }
         }
-        .tint(Color(.link))
         .task {
+            // Another library may have come since.
+            await model.reloadRoot()
             while !Task.isCancelled {
-                await model.lookForRemembered()
+                // Under a film that floats the app goes on in the background.
+                if model.active { await model.lookForRemembered() }
                 try? await Task.sleep(for: .seconds(5))
             }
         }
     }
 
+    // MARK: This phone
+
     private var ownSection: some View {
-        Section {
+        let session = model.own.session
+        return Section {
             Button { model.useThisPhone() } label: {
-                PlayerRow(name: model.own.player.name, platform: "ios", detail: model.own.session.privateSession ? "Private Session" : nil,
-                          isChosen: model.link.isOwn)
+                PlayerRow(name: model.own.player.name, platform: "ios", detail: ownDetail, isChosen: model.link.isOwn)
             }
             .accessibilityIdentifier("this-iphone")
-            if model.own.session.user != nil {
-                Button { path.append(.ownLibrary) } label: { Label("Jellyfin on this iPhone", systemImage: "gearshape") }
-                    .accessibilityIdentifier("own-library")
+            if session.user != nil {
+                NavigationLink(value: Route.libraries) { Label("Choose Libraries", systemImage: "books.vertical") }
+                    .accessibilityIdentifier("own-libraries")
             }
-        } footer: { Text("Plays films and episodes of your Jellyfin library on this phone.") }
+            if session.user != nil || session.saved {
+                NavigationLink(value: Route.server) { Label("Jellyfin Server", systemImage: "server.rack") }
+                    .accessibilityIdentifier("own-server")
+            }
+        } header: { Text("Watch on this iPhone") }
         .listRowBackground(Color(.surface))
     }
 
+    private var ownDetail: String {
+        let session = model.own.session
+        if session.code != nil { return "Waiting for the Quick Connect code" }
+        if let status = session.status { return status }
+        if session.user != nil || session.saved {
+            if session.error != nil { return "Can’t open your library" }
+            if session.user != nil, !session.isOpen { return "Choose the libraries to show" }
+            let server = session.host.map { "Jellyfin on \($0)" } ?? "Jellyfin"
+            return session.privateSession ? server + " · Private Session" : server
+        }
+        return "Sign in to your Jellyfin server"
+    }
+
+    // MARK: Players in the network
+
     private var runningSection: some View {
-        Section("Running now") {
+        Section {
             if model.discovery.status == .denied {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(RemoteProblem.localNetworkDenied.title).font(.headline)
@@ -83,6 +113,10 @@ struct PlayersSheet: View {
             ForEach(model.running) { entry in
                 Button { open(entry) } label: { row(entry) }
             }
+            NavigationLink(value: Route.addAddress) { Label("Add by address", systemImage: "plus") }
+                .accessibilityIdentifier("add-by-address")
+        } header: { Text("Control a player") } footer: {
+            if model.running.isEmpty { Text(RemoteProblem.noPlayers.detail) }
         }
         .listRowBackground(Color(.surface))
     }
@@ -91,7 +125,7 @@ struct PlayersSheet: View {
         Section {
             ForEach(model.missing) { player in
                 Button { model.use(player) } label: {
-                    PlayerRow(name: player.name, platform: player.platform, detail: "Not found now", isChosen: model.link.player?.id == player.id)
+                    PlayerRow(name: player.name, platform: player.platform, detail: (isChosen(player.id) ? model.linkStatus : nil) ?? "Not found now", isChosen: isChosen(player.id))
                 }
                 .swipeActions { forget(player) }
                 .contextMenu { forget(player) }
@@ -100,13 +134,15 @@ struct PlayersSheet: View {
         .listRowBackground(Color(.surface))
     }
 
+    private func isChosen(_ id: String) -> Bool { model.link.player?.id == id }
+
     private func forget(_ player: RememberedPlayer) -> some View {
         Button("Forget", systemImage: "trash", role: .destructive) { model.forget(player) }
     }
 
     @ViewBuilder private func row(_ entry: AppModel.PlayerEntry) -> some View {
-        let row = PlayerRow(name: entry.name, platform: entry.platform, detail: entry.isPaired ? nil : "Tap to pair",
-                            isChosen: entry.isPaired && model.link.player?.id == entry.id)
+        let row = PlayerRow(name: entry.name, platform: entry.platform, detail: !entry.isPaired ? "Tap to pair" : isChosen(entry.id) ? model.linkStatus : nil,
+                            isChosen: entry.isPaired && isChosen(entry.id))
         if let known = model.remembered.first(where: { $0.id == entry.id }) {
             row.swipeActions { forget(known) }.contextMenu { forget(known) }
         } else {
@@ -118,7 +154,33 @@ struct PlayersSheet: View {
         if entry.isPaired, let player = model.remembered.first(where: { $0.id == entry.id }) {
             model.use(player)
         } else {
-            path.append(.pair(id: entry.id))
+            model.homePath.append(Route.pair(id: entry.id))
+        }
+    }
+
+    // MARK: What has no tab
+
+    @ViewBuilder private var otherLibraries: some View {
+        // Not while the player is away: nothing in them would open.
+        if model.link.phase == .connected, !model.otherFolders.isEmpty {
+            Section("More on \(model.chosenName)") {
+                ForEach(model.otherFolders) { folder in
+                    NavigationLink(value: folder) { Label(folder.title, systemImage: "folder") }
+                }
+            }
+            .listRowBackground(Color(.surface))
+        }
+    }
+}
+
+/// The button that every list has in its corner.
+struct FeedbackButton: ToolbarContent {
+    @Environment(AppModel.self) private var model
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("Send Feedback", systemImage: "exclamationmark.bubble", action: model.openFeedback)
+                .labelStyle(.iconOnly).accessibilityIdentifier("feedback")
         }
     }
 }
