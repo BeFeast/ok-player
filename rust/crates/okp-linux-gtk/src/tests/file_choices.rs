@@ -1,5 +1,6 @@
 //! Tracks, delays and the A-B loop belong to one file (#1662), over the real libmpv.
 
+mod live_statistics;
 mod page_repeat;
 
 use super::*;
