@@ -274,6 +274,26 @@ fn films_added_after_a_private_session_join_the_ones_from_before() {
     }
 }
 
+/// Nothing waited before the private session. The file of that session plays on after it, which no quit
+/// writes down, and a film is added behind it. The film is kept, and nothing of the private session.
+#[test]
+fn a_film_behind_a_file_of_a_private_session_is_kept_over_a_quit() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    begins(&player, &session);
+    player.opens_a_file(&session, &engine);
+    ends(&player, &session);
+    player.adds(&session, FILM);
+    assert_eq!(behind_the_first(&session), ["Film"]);
+    quits(session);
+    let root = player.root.path();
+    let written = fs::read_to_string(video_document(root)).unwrap();
+    assert!(!written.contains("current.wav") && !shared(root).exists());
+    let (session, engine) = player.starts(true);
+    assert!(wait_for(|| titles(&session) == ["Film"]));
+    assert!(waits(&session) && !opened(&engine));
+}
+
 /// What was to be opened is a folder without media, or does not load. No film is lost by that.
 #[test]
 fn an_open_that_fails_after_a_private_session_loses_no_film() {
