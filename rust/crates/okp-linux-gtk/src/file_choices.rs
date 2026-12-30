@@ -391,6 +391,9 @@ pub(crate) fn pick_track(
     });
     if picked {
         let mut state = state.borrow_mut();
+        if slot == TrackSlot::Subtitle {
+            state.youtube_captions.forget(); // the later choice counts
+        }
         let private = in_private(&state);
         state.choices.hand_picked.picked(slot, id, private);
         let file = id.and_then(|id| subtitle_file(&state, id));
