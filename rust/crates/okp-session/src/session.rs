@@ -10118,6 +10118,7 @@ impl State {
                     if let Some(source) = self.machine.machine().snapshot().source.clone() {
                         let diagnostic = if let PlaylistItem::Url(url) = &source
                             && let Some(refusal) = okp_core::jellyfin::saved_open_failure(url)
+                                .or_else(|| okp_core::jellyfin::server_unavailable(url))
                         {
                             message.clone_from(&refusal.message);
                             refusal

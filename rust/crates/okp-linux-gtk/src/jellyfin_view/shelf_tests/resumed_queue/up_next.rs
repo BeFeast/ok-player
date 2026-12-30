@@ -233,13 +233,29 @@ fn saved_row(status: usize, automatic: bool) {
         // Its row says which film it is, unless the viewer may not see that (#1793).
         let row = state.borrow().playlist.queue_view(None).rows[1].clone();
         let unavailable = "Jellyfin item unavailable";
-        assert_eq!(row.unavailable_reason.as_deref(), Some(unavailable));
+        let reason = if status == 404 {
+            unavailable
+        } else {
+            "Jellyfin server unavailable"
+        };
+        assert_eq!(row.unavailable_reason.as_deref(), Some(reason));
         let title = if status == 404 { unavailable } else { "Second" };
         assert_eq!(row.title, title);
         if status == 404 {
             assert!(player.card().contains("not in your Jellyfin library"));
         } else {
-            assert!(!player.card().contains("not in your Jellyfin library"));
+            assert!(
+                player
+                    .card()
+                    .contains("The Jellyfin server is unavailable.")
+            );
+            // The narrowest panel shows the reason without cutting it short (#1822).
+            let item = PlaylistItem::Url(second);
+            let line = crate::up_next_view::playlist_row_content(&item, &row, true, true, state);
+            let (_, natural, _, _) = line.measure(gtk::Orientation::Horizontal, -1);
+            // The list keeps 8 pixels on each side, and so does the row.
+            let room = crate::SIDE_PANEL_WIDTH - 32;
+            assert!(natural <= room, "{natural} in {room}");
         }
     }
 }

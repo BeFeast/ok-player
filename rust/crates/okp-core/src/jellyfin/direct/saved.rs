@@ -270,6 +270,8 @@ enum State {
 enum OpenError {
     Closed,
     Missing,
+    /// The server did not answer, or had no time. It says nothing about the title.
+    Away,
 }
 
 #[derive(Clone)]
@@ -312,6 +314,29 @@ pub fn saved_account_closed(location: &str) -> bool {
     ticket(location).is_some_and(|entry| matches!(entry.open_error, Some(OpenError::Closed)))
 }
 
+/// Why a row that is unavailable did not open, in few words. A title that is gone, one in a library
+/// that is closed to the account and one that the content policy hides read the same. So does a
+/// sign-in that has ended: the server answers 401 for a closed library as well (#1822).
+pub fn unavailable_reason(location: &str) -> &'static str {
+    match ticket(location).and_then(|entry| entry.open_error) {
+        Some(OpenError::Away) => "Jellyfin server unavailable",
+        _ => "Jellyfin item unavailable",
+    }
+}
+
+/// The card of a row whose server is away. Kept apart from [`saved_open_failure`]: nobody has
+/// refused the title, so the queue does not go on past it.
+pub fn server_unavailable(
+    location: &str,
+) -> Option<crate::playback_failure::PlaybackFailureDiagnostic> {
+    let away = matches!(ticket(location)?.open_error, Some(OpenError::Away));
+    let message = "The Jellyfin server is unavailable. You can retry or choose another.";
+    away.then(|| crate::playback_failure::PlaybackFailureDiagnostic {
+        message: message.into(),
+        ..crate::playback_failure::PlaybackFailureDiagnostic::application(message)
+    })
+}
+
 /// A failed decoder request, including a missing row explicitly chosen by the viewer.
 pub fn saved_open_failure(
     location: &str,
@@ -324,6 +349,7 @@ pub fn saved_open_failure(
         Some(ticket) => match ticket.open_error? {
             OpenError::Closed => Failure::AccountClosed.message(),
             OpenError::Missing => Failure::NotListed.message(),
+            OpenError::Away => return None,
         },
         // A film of the library that has been open before.
         None => super::again::refusal(location)?,
@@ -741,7 +767,11 @@ pub(super) fn open(location: &str) -> Option<Pending> {
                 if !says_nothing_of_access(&error) {
                     entry.pin.title.clear();
                 }
-                matches!(error, Failure::NotListed).then_some(OpenError::Missing)
+                match error {
+                    Failure::NotListed => Some(OpenError::Missing),
+                    Failure::Unavailable | Failure::RateLimited => Some(OpenError::Away),
+                    _ => None,
+                }
             }
         };
     }

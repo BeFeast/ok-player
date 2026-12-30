@@ -466,8 +466,8 @@ pub struct SessionPlaylist {
     /// Bumped on every change a shell can see.
     revision: u64,
     published: u64,
-    /// The rows that could not play then, with their titles.
-    published_refusals: Vec<(usize, String)>,
+    /// The rows that could not play then, with why and with their titles.
+    published_refusals: Vec<(usize, &'static str, String)>,
     fs: Arc<dyn Filesystem>,
     inbox: Inbox,
     notify: Notify,
@@ -1066,10 +1066,10 @@ impl SessionPlaylist {
         Some(self.state())
     }
 
-    fn refusals(&self) -> Vec<(usize, String)> {
+    fn refusals(&self) -> Vec<(usize, &'static str, String)> {
         let rows = self.list.items().iter().enumerate();
         rows.filter_map(|(index, item)| {
-            unavailable_reason(item).map(|reason| (index, title_or(reason, item)))
+            unavailable_reason(item).map(|reason| (index, reason, title_or(reason, item)))
         })
         .collect()
     }
@@ -2137,7 +2137,7 @@ fn unavailable_reason(item: &PlaylistItem) -> Option<&'static str> {
             Some("Jellyfin title: needs its sign-in and server")
         }
         PlaylistItem::Url(url) if okp_core::jellyfin::is_unavailable_playlist_stream(url) => {
-            Some("Jellyfin item unavailable")
+            Some(okp_core::jellyfin::unavailable_reason(url))
         }
         _ => None,
     }

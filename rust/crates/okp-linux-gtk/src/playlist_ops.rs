@@ -113,7 +113,11 @@ pub(crate) fn apply_endfile_error_with_marker(
             return None;
         }
     }
-    let diagnostic = saved_failure.unwrap_or_else(|| {
+    let away = || {
+        let state = state.borrow();
+        okp_core::jellyfin::server_unavailable(state.current_url.as_deref()?)
+    };
+    let diagnostic = saved_failure.or_else(away).unwrap_or_else(|| {
         okp_core::playback_failure::diagnose_mpv_failure(
             error,
             diagnostic_messages,

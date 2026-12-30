@@ -589,7 +589,7 @@ fn add_files_content() -> gtk::Box {
     row_box
 }
 
-fn playlist_row_content(
+pub(crate) fn playlist_row_content(
     item: &PlaylistItem,
     entry: &QueueRow,
     can_move_down: bool,
