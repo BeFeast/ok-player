@@ -396,7 +396,13 @@ pub(crate) fn pick_track(
         }
         match slot {
             TrackSlot::Audio => {}
-            TrackSlot::Subtitle => asked_for(&mut state, SubtitleRequest::Track(id)),
+            TrackSlot::Subtitle => {
+                asked_for(&mut state, SubtitleRequest::Track(id));
+                if has_film_of_server(&state) && state.server_film.memory.second_gave_way() {
+                    state.choices.hand_picked.second_gave_way();
+                    state.choices.file.carried_second = None;
+                }
+            }
             TrackSlot::SecondarySubtitle => asked_for(&mut state, SubtitleRequest::Second(id)),
         }
     }
@@ -709,7 +715,9 @@ fn carry_out(state: &mut PlayerState, actions: Vec<SubtitleAction>) {
             SubtitleAction::Restore(id) => mpv.select_subtitle(id).inspect(|()| {
                 state.choices.hand_picked.remembered(id, private);
             }),
-            SubtitleAction::Second(id) => mpv.select_secondary_subtitle(id),
+            SubtitleAction::Second(id) => mpv.select_secondary_subtitle(id).inspect(|()| {
+                state.choices.hand_picked.remembered_second(id, private);
+            }),
             // A film that loads once more has its own already.
             SubtitleAction::Delay(_) if state.choices.file.chosen.subtitle_delay.is_some() => {
                 Ok(())

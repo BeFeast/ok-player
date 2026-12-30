@@ -823,3 +823,97 @@ fn subtitles_that_are_chosen_on_the_card_are_there_after_retry() {
         has(&player, Some("heb"), None, "and it is remembered");
     });
 }
+
+/// The second subtitle on the screen, by its number in the engine.
+fn second_on(player: &Player) -> Option<i64> {
+    crate::track_popovers::read_secondary_subtitle_id(&player.state)
+}
+
+/// Nothing but its number tells the track: both are without a language. A new player gives it to the
+/// film, and the next episode has it too.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_very_same_second_subtitle_goes_on_after_a_new_start() {
+    on_gtk_thread(|| {
+        let films = [FILM, OTHER, EPISODE].map(|id| with_files(id, &[]));
+        let server = Server::start_with(films.to_vec(), matroska(LENGTH as u32, "und"));
+        let folder = tempfile::tempdir().unwrap();
+        let open = || {
+            let player = start_player(&server, folder.path());
+            open_on_page(&player, &[FILM, OTHER, EPISODE]);
+            film_has_loaded(&player);
+            player
+        };
+        let player = open();
+        let tracks = crate::track_popovers::read_tracks(&player.state).into_iter();
+        let tracks = tracks.filter(|it| it.kind == TrackKind::Subtitle);
+        let tracks: Vec<_> = tracks.map(|it| it.id).collect();
+        let (first, second) = (Some(tracks[0]), Some(tracks[1]));
+        for (slot, id) in [
+            (TrackSlot::Subtitle, first),
+            (TrackSlot::SecondarySubtitle, second),
+        ] {
+            assert!(crate::file_choices::pick_track(&player.state, slot, id));
+        }
+        after_polls(&player, "it is on", || second_on(&player) == second);
+        player.state.borrow_mut().mpv.take();
+        drop(player);
+
+        let player = open();
+        after_polls(&player, "after a new start", || {
+            second_on(&player) == second
+        });
+        for what in ["in the next episode", "and in the one behind it"] {
+            go_to_next_row(&player);
+            film_has_loaded(&player);
+            after_polls(&player, what, || second_on(&player) == second);
+        }
+    });
+}
+
+/// Settings name English, so the track inside is the first subtitle of the second episode, and the second
+/// one waits for it. The viewer presses Off there, and the third episode has the same tracks.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_text_that_was_turned_off_is_not_the_second_one_of_the_next_episode() {
+    on_gtk_thread(|| {
+        let films = vec![
+            with_files(FILM, &[RUSSIAN]),
+            with_files(OTHER, &[]),
+            with_files(EPISODE, &[]),
+        ];
+        let server = Server::start_with(films, matroska(LENGTH as u32, "eng"));
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        let languages = Some("en,eng");
+        player
+            .state
+            .borrow_mut()
+            .settings
+            .set_subtitle_default_language(languages);
+        open_on_page(&player, &[FILM, OTHER, EPISODE]);
+        film_has_loaded(&player);
+        there(&player, &["rus"]);
+        let inside = subtitle_on(&player);
+        assert!(inside.is_some());
+        pick(&player, TrackSlot::Subtitle, "rus");
+        has(&player, Some("rus"), None, "the first is on");
+        let slot = TrackSlot::SecondarySubtitle;
+        assert!(crate::file_choices::pick_track(&player.state, slot, inside));
+        after_polls(&player, "both are on", || second_on(&player) == inside);
+        go_to_next_row(&player);
+        film_has_loaded(&player);
+        after_polls(&player, "it is the first one there", || {
+            subtitle_on(&player) == inside && second_on(&player).is_none()
+        });
+        assert!(crate::file_choices::pick_track(
+            &player.state,
+            TrackSlot::Subtitle,
+            None
+        ));
+        has(&player, None, None, "nothing is on");
+        go_to_next_row(&player);
+        film_has_loaded(&player);
+        has(&player, None, None, "nor in the next episode");
+    });
+}

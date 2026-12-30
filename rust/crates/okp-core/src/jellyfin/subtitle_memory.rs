@@ -604,6 +604,13 @@ impl SubtitleMemory {
         }
     }
 
+    /// Whether what the viewer chose for the first place has ended the wait of the second one.
+    #[must_use]
+    pub fn second_gave_way(&self) -> bool {
+        let playback = self.second.playback.as_ref();
+        playback.is_some_and(|it| it.gave_way)
+    }
+
     /// With every poll of the engine.
     pub fn observe(&mut self, now: &Playing) -> Vec<Action> {
         let first = self.first.observe(&mut self.choices, now);
@@ -647,6 +654,7 @@ impl Rules {
         {
             playback.wish = Wish::default();
             (playback.held, playback.begun, playback.habit) = (None, None, None);
+            playback.failed.clear();
             playback.gave_way = true;
         }
     }

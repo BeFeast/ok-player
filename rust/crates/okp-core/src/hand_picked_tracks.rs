@@ -201,6 +201,8 @@ pub struct HandPickedTracks {
     /// The open file is the first of this queue, History does not know it, and the viewer has not
     /// picked a subtitle in it.
     first: bool,
+    /// The same for the second subtitle.
+    first_for_second: bool,
     /// The tracks that the open file had when it loaded, before anything was added to it.
     open: Option<Vec<Track>>,
     open_sounds: Vec<Sound>,
@@ -226,7 +228,7 @@ impl HandPickedTracks {
             };
         } else if opens == Opens::InQueue {
             self.open = None;
-            self.first = false;
+            (self.first, self.first_for_second) = (false, false);
         }
     }
 
@@ -252,6 +254,7 @@ impl HandPickedTracks {
         }
         let begins = !std::mem::replace(&mut self.begun, true);
         self.first = begins && known.is_none();
+        self.first_for_second = self.first;
         let gets = match known {
             Some(own) => {
                 if begins {
@@ -327,6 +330,19 @@ impl HandPickedTracks {
         }
     }
 
+    /// The same for the second subtitle.
+    pub fn remembered_second(&mut self, id: Option<i64>, private: bool) {
+        if self.first_for_second {
+            self.picked(TrackSlot::SecondarySubtitle, id, private);
+        }
+    }
+
+    /// The second subtitle waited for the track of the first one, and what the viewer chose there has
+    /// ended that. No entry further on gets it.
+    pub fn second_gave_way(&mut self) {
+        self.picks.secondary_subtitle = None;
+    }
+
     /// The viewer added a file of subtitles, which is selected with that. No other file has it.
     pub fn subtitle_added(&mut self, private: bool) {
         self.pick(TrackSlot::Subtitle, private, |_| None);
@@ -380,7 +396,10 @@ impl HandPickedTracks {
                     self.picks.secondary_subtitle = None;
                 }
             }
-            TrackSlot::SecondarySubtitle => self.picks.secondary_subtitle = pick,
+            TrackSlot::SecondarySubtitle => {
+                self.first_for_second = false;
+                self.picks.secondary_subtitle = pick;
+            }
         }
         self.private |= private;
     }
@@ -440,6 +459,43 @@ mod tests {
             secondary_subtitle: Some(Some(2)),
         };
         (picked, all)
+    }
+
+    /// The first film of a queue is given what a shell remembers for it: both go on, in any order.
+    #[test]
+    fn both_subtitles_that_were_remembered_for_the_first_entry_go_on() {
+        for second_first in [false, true] {
+            let mut picked = HandPickedTracks::default();
+            picked.opening(Opens::NewQueue, false);
+            picked.loaded(&episode(1), None);
+            if second_first {
+                picked.remembered_second(Some(2), false);
+            }
+            picked.remembered(Some(1), false);
+            picked.remembered_second(Some(2), false);
+            picked.opening(Opens::InQueue, false);
+            let next = picked.loaded(&episode(2), None);
+            let subtitles = (next.subtitle, next.secondary_subtitle);
+            assert_eq!(subtitles, (Some(Some(1)), Some(Some(2))));
+            // What is remembered for one further on is its own, and what gave way goes no further.
+            picked.remembered_second(None, false);
+            picked.second_gave_way();
+            picked.opening(Opens::InQueue, false);
+            let next = picked.loaded(&episode(3), None);
+            assert_eq!(
+                (next.subtitle, next.secondary_subtitle),
+                (Some(Some(1)), None)
+            );
+        }
+        // The choice of the viewer came before the player remembered.
+        let mut picked = HandPickedTracks::default();
+        picked.opening(Opens::NewQueue, false);
+        picked.loaded(&episode(1), None);
+        picked.picked(TrackSlot::SecondarySubtitle, Some(1), false);
+        picked.remembered_second(Some(2), false);
+        picked.opening(Opens::InQueue, false);
+        let next = picked.loaded(&episode(2), None);
+        assert_eq!(next.secondary_subtitle, Some(Some(1)));
     }
 
     #[test]

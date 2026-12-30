@@ -542,3 +542,31 @@ fn a_choice_while_the_film_is_away_holds_when_it_is_back() {
         assert_eq!(player.both(), (None, Some(2)));
     }
 }
+
+/// The remembered file could not be read, so the second one waits for the track inside that the film has
+/// turned on. The file comes after all, but the viewer has pressed Off meanwhile.
+#[test]
+fn a_late_file_does_not_undo_that_the_second_one_gave_way() {
+    for off in [false, true] {
+        let mut player = Player::new("");
+        player.open(&["rus"]);
+        player.arrive_all(&[HEBREW, RUSSIAN]);
+        player.choose_second(Some(3));
+        player.open(&["rus"]);
+        player.arrive(HEBREW);
+        player.fail(&[RUSSIAN.0]);
+        assert_eq!(player.both(), (Some(1), None));
+        if off {
+            player.choose(None);
+        }
+        assert_eq!(player.memory.second_gave_way(), off);
+        player.fail(&[]);
+        player.arrive(RUSSIAN);
+        let both = if off {
+            (None, None)
+        } else {
+            (Some(1), Some(3))
+        };
+        assert_eq!(player.both(), both);
+    }
+}
