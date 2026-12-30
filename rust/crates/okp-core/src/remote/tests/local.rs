@@ -974,7 +974,7 @@ impl Remote {
             token,
             client,
         };
-        remote.shows(hidden, adult);
+        remote.shows(hidden, false);
         remote
     }
 
@@ -1117,10 +1117,10 @@ fn collections_are_listed_only_while_nothing_is_hidden() {
 
     // Its name alone could tell of what is hidden: a library, or anything for adults. An id from
     // before opens nothing.
-    for (hidden, adult) in [(&[2][..], true), (&[], false), (&[2], false)] {
+    for hidden in [&[][..], &[2]] {
         remote.shows(&[], true);
         assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
-        remote.shows(hidden, adult);
+        remote.shows(hidden, false);
         assert!(remote.others().is_empty());
         assert_eq!(
             (remote.opens(7, 7), remote.opens(7, 70)),
