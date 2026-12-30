@@ -5907,6 +5907,10 @@ mod tests {
                     let slot = if number == 1 { "sid" } else { "secondary-sid" };
                     mpv.command(&["set", slot, &number.to_string()]).unwrap();
                 }
+                // With only one file libmpv 0.41 shows nothing in a pause once it has built that track
+                // anew twice, until the film plays or a track is chosen.
+                mpv.command(&["sub-add", from_left.to_str().unwrap(), "auto"])
+                    .unwrap();
                 let picture = root.path().join("shown.png");
                 let shot = || {
                     mpv.command(&["screenshot-to-file", picture.to_str().unwrap(), "subtitles"])
