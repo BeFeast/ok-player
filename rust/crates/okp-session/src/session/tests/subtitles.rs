@@ -1732,9 +1732,10 @@ fn the_engine_is_told_with_the_load_which_subtitles_the_film_will_get() {
     next(&films[1]);
     assert_eq!(said(&tracks(&[])), both, "along the queue");
 
-    // What the viewer opens next has nothing of that queue.
+    // What the viewer opens next has nothing of that queue but the language that was chosen last.
     load(&films[2]);
-    assert_eq!(said(&tracks(&[])), nothing, "a queue of its own");
+    let last = Some([Some(Some(1)), None]);
+    assert_eq!(said(&tracks(&[])), last, "a queue of its own");
 
     // Back from History, and only the tracks that the film has.
     load(&films[0]);
@@ -1797,12 +1798,16 @@ fn the_engine_is_told_with_the_load_which_subtitles_the_film_will_get() {
     let off = said(&tracks(&[])).unwrap();
     assert_eq!(off[0], Some(None), "Off");
 
-    // A private session takes nothing from History, and so nothing is said.
+    // A private session takes nothing from History. That the subtitles are off counts there too.
     session.dispatch(&Command::History {
         action: HistoryAction::SetPrivate { enabled: true },
     });
     session.dispatch(&open(&films[0]));
-    assert_eq!(said(&tracks(&[])), nothing, "a private session");
+    assert_eq!(
+        said(&tracks(&[])),
+        Some([Some(None), None]),
+        "a private session"
+    );
 
     // The page that is open is opened once more: it had its turn, and gets nothing of the queue.
     load(&films[2]);

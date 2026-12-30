@@ -120,6 +120,17 @@ that begins with a file History knows goes on with the choices of its entry.
 Tracks are the same when number, language, title and origin agree. The choices
 of a private session stay in its queue.
 
+A file that neither its History entry nor the queue says anything about gets its
+first subtitles by the language of the last `select_track` for a subtitle, in
+whatever file that was, or none after `null`. The settings keep it as
+`subtitles.last_choice`, so it holds after a restart. Until there is one, and
+after a change of the default language, that language counts. Of one language the
+full text goes first, then the one for the hard of hearing, and a forced one only
+when there is nothing else. A file without that language keeps libmpv's choice.
+What a file got this way is no choice of its own, `scene_selection` does not call it
+carried, and the next choice counts for it too. `add_subtitle` ends a `null`. A
+private session uses the last choice and does not change it.
+
 A position before the start of the media (a negative `resume_from` or absolute
 `seek`) means the start.
 

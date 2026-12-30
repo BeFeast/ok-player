@@ -206,6 +206,21 @@ impl Season {
         );
     }
 
+    /// The language that was chosen last goes to every new film (#1848). Without it the tests below
+    /// see what the queue and History do.
+    fn forget_the_last_choice(&self) {
+        self.dispatch(Command::Subtitles {
+            action: SubtitleAction::UpdateSettings {
+                scale: None,
+                position: None,
+                style: None,
+                default_language: None,
+                clear_default_language: true,
+                auto_load_external: None,
+            },
+        });
+    }
+
     /// What libmpv chooses for an episode that nobody has touched.
     fn own(&self) -> Selected {
         self.queue(&[&self.episode("untouched")]);
@@ -264,9 +279,62 @@ fn tracks_picked_by_hand_go_on_and_the_delay_does_not() {
     // Episode 2 has them as its own when it is opened by itself, and a film has nothing of them.
     season.queue(&[&two]);
     season.has((None, None, None), "episode 2 again");
+    season.forget_the_last_choice();
     season.queue(&[&season.episode("film")]);
     assert_eq!(season.selected(), own, "a film opened by itself");
     assert!(!season.carried());
+}
+
+/// #1848: the engine takes the first file by its name, which is the German one. A film that is opened
+/// by itself has the language that was chosen last, also after the player was started anew.
+#[test]
+fn a_new_film_has_the_language_that_was_chosen_last_or_none() {
+    let _lock = engine_lock();
+    let mut season = Season::new();
+    let films: Vec<_> = ["one", "two", "three", "four", "five", "six"]
+        .iter()
+        .map(|name| season.episode(name))
+        .collect();
+    let subtitle = |season: &Season, id| {
+        season.dispatch(Command::SelectTrack {
+            kind: TrackKind::Subtitle,
+            id,
+        });
+        assert!(wait_for(|| season.selected().1 == id));
+    };
+    season.queue(&[&films[0]]);
+    let first = season.selected().1;
+    let other = other_subtitle(season.selected());
+    assert_ne!(first, Some(other));
+    subtitle(&season, Some(other));
+    season.queue(&[&films[1]]);
+    assert_eq!(season.selected().1, Some(other), "a new film");
+
+    let restart = |season: Season| {
+        let Season { root, session } = season;
+        drop(session);
+        let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
+        Season { root, session }
+    };
+    season = restart(season);
+    season.queue(&[&films[2]]);
+    assert_eq!(season.selected().1, Some(other), "after a restart");
+
+    subtitle(&season, None);
+    season.queue(&[&films[3]]);
+    assert_eq!(season.selected().1, None, "turned off");
+    // That one was given its subtitles and nobody chose them there, so Off counts for it too.
+    season.queue(&[&films[1]]);
+    assert_eq!(season.selected().1, None, "a film seen before");
+
+    // A private session has the choice, and leaves none.
+    season.private(true);
+    season.queue(&[&films[4]]);
+    assert_eq!(season.selected().1, None);
+    subtitle(&season, Some(other));
+    season = restart(season);
+    season.queue(&[&films[5]]);
+    assert_eq!(season.selected().1, None, "nothing of the private session");
 }
 
 #[test]
@@ -281,6 +349,7 @@ fn an_entry_that_history_knows_has_its_own_tracks_and_leaves_them_to_nobody() {
     season.has((Some(2), None, None), "it is left like that");
 
     // In the middle of a queue its numbers end with it.
+    season.forget_the_last_choice();
     let before = season.episode("before");
     season.queue(&[&before, &known, &one]);
     assert_eq!(season.selected(), own);
@@ -445,6 +514,7 @@ fn a_series_that_is_continued_goes_on_with_the_tracks_of_its_episode() {
     season.has((Some(2), None, None), "from History");
     season.next(&two);
     season.has((Some(2), None, None), "the next one");
+    season.forget_the_last_choice();
     season.queue(&[&season.episode("film")]);
     assert_eq!(season.selected(), own, "a film opened by itself");
 }
@@ -499,6 +569,7 @@ fn an_episode_that_goes_to_the_trash_leaves_the_picks_to_its_queue() {
     season.pick(TrackKind::Audio, Some(1));
     season.pick(TrackKind::Subtitle, None);
     season.has((Some(1), None, None), "it is left like that");
+    season.forget_the_last_choice();
     season.queue(&[&one, &known, &three]);
     season.pick(TrackKind::Audio, Some(2));
     season.has((Some(2), own.1, None), "episode 1");
