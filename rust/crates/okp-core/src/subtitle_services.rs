@@ -728,44 +728,47 @@ pub fn follow(
     let mut job = job.clone();
     let get = |path: String| match client.get(&path) {
         _ if stop.load(Ordering::Acquire) => Err(PROTECTED),
-        Err(MISSING) => Ok(Err(Reason::Gone)),
-        answer => answer.map(Ok),
+        answer => answer,
     };
-    let text = match get(format!("/jobs/{}", job.job))? {
-        Err(gone) => Err(gone),
-        Ok(bytes) => {
-            let reply = job_reply(&bytes, Some(job.job))?;
-            match (reply["transcript"].as_u64(), reply["status"].as_str()) {
-                (Some(id), _) => {
-                    job.transcript = Some(id);
-                    match get(format!("/transcripts/{id}/segments.json"))? {
-                        Err(gone) => Err(gone),
-                        Ok(bytes) => {
-                            convert(&bytes, Some(id), 0.0).map_err(|reason| match reason {
-                                NO_CUES => Reason::Silent,
-                                _ => Reason::Timing,
-                            })
-                        }
-                    }
-                }
-                (None, Some("failed" | "done")) => Err(Reason::Failed),
-                _ => {
-                    jobs.unfinished(&job).map_err(|_| SAVE)?;
-                    return Ok(State::Waiting);
-                }
-            }
+    let reply = job_reply(&get(format!("/jobs/{}", job.job))?, Some(job.job))?;
+    let text = match (reply["transcript"].as_u64(), reply["status"].as_str()) {
+        (Some(id), _) => {
+            job.transcript = Some(id);
+            let bytes = get(format!("/transcripts/{id}/segments.json"))?;
+            convert(&bytes, Some(id), 0.0).map_err(|reason| match reason {
+                NO_CUES => Reason::Silent,
+                _ => Reason::Timing,
+            })
         }
-    };
-    if text == Err(Reason::Gone) {
-        // Another account does not see the job either. Only the way it was sent can tell.
-        let same_way = job.trusted == trusted_ip.is_some();
-        if !same_way || !jobs.missing(&job).map_err(|_| SAVE)? {
+        (None, Some("failed" | "done")) => Err(Reason::Failed),
+        _ => {
+            jobs.unfinished(&job).map_err(|_| SAVE)?;
             return Ok(State::Waiting);
         }
-    }
+    };
     let text = text.as_deref().map_err(|reason| *reason);
     jobs.finished(&job, text).map_err(|_| SAVE)?;
     Ok(text.map_or(State::Failed, |_| State::Ready))
+}
+
+/// A way into a server: with a token, or from the network that it trusts, at this address.
+type Way<'a> = (&'a str, Option<std::net::Ipv4Addr>);
+
+/// Ask by one way after another until one gets an answer about the job. Another account, a wrong
+/// token or a network that is away says nothing about the other way. Without an answer: what each
+/// way said, and whether it was the trusted network.
+fn by_any_way<'a>(
+    ways: [Option<Way<'a>>; 2],
+    mut ask: impl FnMut(Way<'a>) -> Result<State>,
+) -> std::result::Result<State, Vec<(bool, &'static str)>> {
+    let mut said = Vec::new();
+    for way in ways.into_iter().flatten() {
+        match ask(way) {
+            Ok(state) => return Ok(state),
+            Err(reason) => said.push((way.1.is_some(), reason)),
+        }
+    }
+    Err(said)
 }
 
 /// What a shell asks about the remembered jobs of the player in `directory`. Blocking when it
@@ -828,10 +831,9 @@ pub fn jobs_request(directory: &Path, request: &[u8], stop: &AtomicBool) -> Valu
             let mut reply = json!({
                 "job":job.job, "state":job.state, "path":jobs.text_of(&job), "transcript":job.transcript,
             });
-            if let Some(reason) = job.reason {
-                reply["message"] = reason.message("this video").into();
-            } else if let Some(doubt) = doubt(&job).filter(|_| job.state == State::Waiting) {
-                // The player goes on asking. The viewer need not wait for it.
+            // In the same words as before another sending. The player goes on asking about a job that
+            // is still there; one on its way has no answer yet.
+            if let Some(doubt) = doubt(&job).filter(|_| job.state != State::Sending) {
                 reply["doubt"] = doubt["doubt"].clone();
                 reply["message"] = doubt["message"].clone();
             }
@@ -866,47 +868,54 @@ pub fn jobs_request(directory: &Path, request: &[u8], stop: &AtomicBool) -> Valu
                 } else {
                     [token, network]
                 };
-                let mut refused = None;
-                for (token, ip) in ways.into_iter().flatten() {
+                let answer = by_any_way(ways, |(token, ip)| {
                     if stop.load(Ordering::Acquire) {
-                        return json!({"error":PROTECTED});
+                        return Err(PROTECTED);
                     }
                     let way = (server.clone(), ip.is_none());
-                    let answer = match failed.get(&way) {
-                        Some(reason) => Err(*reason),
-                        None => follow(&jobs, &job, token, ip, stop),
-                    };
-                    match answer {
-                        Err(PROTECTED) => return json!({"error":PROTECTED}),
-                        Err(reason) => {
-                            if matches!(reason, DENIED | LAN_DENIED) {
-                                refused = Some(reason);
-                            }
-                            // The others at this server need not wait for the same answer.
-                            if matches!(reason, DENIED | LAN_DENIED | UNREACHABLE | LAN_UNREACHABLE)
-                            {
-                                failed.insert(way, reason);
-                            }
-                        }
-                        Ok(state) => {
-                            refused = None;
-                            if state == State::Failed {
-                                let now = jobs.at(&job.video, &job.server);
-                                let reason = now.and_then(|job| job.reason);
-                                let reason = reason.unwrap_or(Reason::Failed);
-                                ended.push(json!({
-                                    "video":job.video,
-                                    "job":job.job,
-                                    "message":reason.message(&job.name()),
-                                }));
-                            }
-                            break;
-                        }
+                    if let Some(reason) = failed.get(&way) {
+                        return Err(*reason);
                     }
+                    let answer = follow(&jobs, &job, token, ip, stop);
+                    // The others at this server need not wait for the same answer.
+                    if let Err(reason @ (DENIED | LAN_DENIED | UNREACHABLE | LAN_UNREACHABLE)) =
+                        answer
+                    {
+                        failed.insert(way, reason);
+                    }
+                    answer
+                });
+                if stop.load(Ordering::Acquire) {
+                    return json!({"error":PROTECTED});
                 }
-                if let Some(reason) = refused {
-                    denied.insert(server, reason);
-                }
+                let reason = match answer {
+                    Ok(State::Failed) => {
+                        let now = jobs.at(&job.video, &job.server);
+                        now.and_then(|job| job.reason).unwrap_or(Reason::Failed)
+                    }
+                    Ok(_) => continue,
+                    Err(said) => {
+                        let refusal = |(_, reason): &&(bool, &'static str)| {
+                            matches!(*reason, DENIED | LAN_DENIED)
+                        };
+                        if let Some((_, reason)) = said.iter().rfind(refusal) {
+                            denied.insert(server, *reason);
+                        }
+                        // Only the way it was sent can tell that the job is gone.
+                        if !said.contains(&(job.trusted, MISSING))
+                            || !jobs.missing(&job).unwrap_or(false)
+                            || jobs.finished(&job, Err(Reason::Gone)).is_err()
+                        {
+                            continue;
+                        }
+                        Reason::Gone
+                    }
+                };
+                ended.push(json!({
+                    "video":job.video,
+                    "job":job.job,
+                    "message":reason.message(&job.name()),
+                }));
             }
             let mut reply = json!({"waiting":jobs.waiting().len()});
             if !ended.is_empty() {
@@ -2951,6 +2960,36 @@ mod youtube_transcription_tests {
         client.remember_in(folder.path());
         assert_eq!(send(&mut client, prepare(&scribe.origin))["known"], 5);
         assert_eq!(jobs.due().len(), 1);
+    }
+
+    #[test]
+    fn the_other_way_is_tried_when_one_does_not_find_the_job() {
+        let home = Some(std::net::Ipv4Addr::new(192, 168, 0, 8));
+        let ways = [Some(("token", None)), Some(("", home))];
+        for first in [MISSING, DENIED, UNREACHABLE] {
+            let mut asked = Vec::new();
+            let answer = by_any_way(ways, |way| {
+                asked.push(way);
+                if way.1.is_some() {
+                    Ok(State::Ready)
+                } else {
+                    Err(first)
+                }
+            });
+            assert_eq!((answer, asked.len()), (Ok(State::Ready), 2), "{first}");
+        }
+        // The first answer is enough.
+        let mut asked = 0;
+        let answer = by_any_way(ways, |_| {
+            asked += 1;
+            Ok(State::Waiting)
+        });
+        assert_eq!((answer, asked), (Ok(State::Waiting), 1));
+        // Nobody knows: what each way said, and which one it was.
+        let answer = by_any_way(ways, |way| {
+            Err(if way.1.is_some() { LAN_DENIED } else { MISSING })
+        });
+        assert_eq!(answer, Err(vec![(false, MISSING), (true, LAN_DENIED)]));
     }
 
     #[test]

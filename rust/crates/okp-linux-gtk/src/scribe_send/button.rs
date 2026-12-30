@@ -285,9 +285,6 @@ impl ScribeButton {
                 if stage == Stage::Ready {
                     self.row(&body, "Show as Subtitles", &dialog, press(&dialog.load));
                 }
-                if dialog.failed.get() {
-                    self.row(&body, "Try Again", &dialog, press(&dialog.send));
-                }
                 let open = dialog.open.label().unwrap_or_default();
                 self.row(&body, &open, &dialog, press(&dialog.open));
                 self.row(&body, "Open Scribe Queue", &dialog, press(&dialog.queue));

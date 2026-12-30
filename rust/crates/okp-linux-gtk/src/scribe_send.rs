@@ -156,8 +156,6 @@ struct ScribeSendDialog {
     canceled: Cell<bool>,
     /// The window is gone or the player quits: follow nothing any more.
     shut: Cell<bool>,
-    /// Scribe has the audio but made no transcript of it; it can be sent again.
-    failed: Cell<bool>,
     /// Scribe may have this video already. The viewer has been told; Send sends it all the same.
     again: Cell<bool>,
     /// Counts the attempts and what ends them. An earlier one changes nothing any more.
@@ -224,7 +222,6 @@ impl ScribeSendDialog {
         self.link.replace(None);
         self.transcript.set(None);
         self.text.replace(None);
-        self.failed.set(false);
         self.again.set(false);
         self.attempt.get()
     }
@@ -251,15 +248,9 @@ impl ScribeSendDialog {
             .set_visible(!self.busy() && (!sent || again));
         self.progress_box.set_visible(self.busy());
         self.stop.set_visible(sending);
+        self.send.set_visible(!self.busy() && (!sent || again));
         self.send
-            .set_visible(!self.busy() && (!sent || self.failed.get() || again));
-        self.send.set_label(if again {
-            "Send Again"
-        } else if self.failed.get() {
-            "Try Again"
-        } else {
-            "Send"
-        });
+            .set_label(if again { "Send Again" } else { "Send" });
         self.send
             .set_sensitive(!self.server.text().trim().is_empty());
         self.open.set_visible(sent);
@@ -735,7 +726,6 @@ fn build(
         cancel,
         canceled: Cell::new(false),
         shut: Cell::new(false),
-        failed: Cell::new(false),
         again: Cell::new(false),
         attempt: Cell::new(0),
         text: RefCell::default(),
@@ -777,7 +767,7 @@ fn connect(
         };
         // What was said about the other server says nothing about this one.
         if !dialog.busy()
-            && (dialog.again.get() || dialog.failed.get())
+            && dialog.again.get()
             && server_origin(&dialog.server.text()) != *dialog.origin.borrow()
         {
             dialog.reset();
@@ -810,7 +800,7 @@ fn connect(
         }
         dialog.canceled.set(false);
         // A job that Scribe gave up on is no reason to ask first.
-        let again = dialog.again.get() || dialog.failed.get();
+        let again = dialog.again.get();
         let attempt = dialog.begin();
         dialog.sending.set(true);
         dialog.banner.set_visible(false);
@@ -1125,8 +1115,8 @@ async fn watch(
                 return Ok(());
             }
             Some("failed") => {
-                dialog.again.set(false);
-                dialog.failed.set(true);
+                // The core says why, and what another sending may cost.
+                dialog.again.set(true);
                 return Err(Problem {
                     title: "There is no transcript of this video",
                     message: job["message"].as_str().unwrap_or_default().to_owned(),
@@ -1178,9 +1168,9 @@ async fn follow(
     for _ in 0..JOB_POLLS {
         let status = job["status"].as_str().unwrap_or_default();
         if status == "failed" {
-            dialog.failed.set(true);
+            dialog.again.set(true);
             return Err(unfinished(format!(
-                "Scribe job {id} failed. Check it in Scribe."
+                "Scribe job {id} failed. Check it in Scribe. Sending it again may cost money again."
             )));
         }
         if let Some(transcript) = job["transcript"].as_u64() {
@@ -1194,9 +1184,9 @@ async fn follow(
             return Ok(());
         }
         if status == "done" {
-            dialog.failed.set(true);
+            dialog.again.set(true);
             return Err(unfinished(format!(
-                "Scribe job {id} ended without a transcript."
+                "Scribe job {id} ended without a transcript. Sending it again may cost money again."
             )));
         }
         dialog.step(&format!("Scribe job {id}: {status}…"));
@@ -1729,7 +1719,15 @@ mod tests {
                 .unwrap();
             run_until(|| !dialog.busy());
             assert!(dialog.banner_detail.text().contains("no speech"));
-            assert_eq!(dialog.send.label().unwrap(), "Try Again");
+            assert!(dialog.banner_detail.text().contains("may cost money again"));
+            assert_eq!(dialog.send.label().unwrap(), "Send Again");
+            // The button over the video opens the window and sends nothing by itself.
+            let button = gtk::Button::new();
+            parent.set_child(Some(&button));
+            connect_scribe_button(&button, &parent, &state, &Rc::new(StatusToast::new()));
+            assert!(labels(button.upcast_ref()).contains(&"Check Scribe".to_owned()));
+            button.emit_clicked();
+            assert!(!dialog.busy() && !fetched.load(Ordering::Acquire));
             dialog.window.destroy();
             state.borrow_mut().scribe_send.dialogs.clear();
 
@@ -1964,17 +1962,18 @@ mod tests {
             // A job without a transcript can be sent again.
             dialog.window.close();
             dialog.transcript.set(None);
-            dialog.failed.set(true);
+            dialog.again.set(true);
             dialog.notice(
                 "danger",
                 "Scribe did not finish this video",
                 "Job 5 failed.",
             );
-            run_until(|| says("Open in Scribe"));
-            // Its window is hidden, so ask the button itself.
-            assert!(dialog.send.get_visible());
+            run_until(|| says("Check Scribe"));
+            // The button opens the window, and only a press there sends it.
             button.emit_clicked();
-            press_row(&popover, "Try Again");
+            assert!(dialog.window.is_visible() && dialog.send.get_visible());
+            assert_eq!(fetches.load(Ordering::Acquire), 2);
+            dialog.send.emit_clicked();
             run_until(|| fetches.load(Ordering::Acquire) == 3);
             assert!(dialog.link.borrow().is_none());
             dialog.cancel_sending();
