@@ -87,6 +87,7 @@ pub const SONG_BROKE_OFF: &str = "The connection was lost before the end of the 
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
 pub use subtitle_audio::subtitle_audio;
 pub use subtitle_choices::{Choice as SubtitleChoice, Pick as SubtitlePick, SubtitleChoices};
+pub(crate) use subtitle_loader::SubtitleFile;
 #[cfg(unix)]
 pub use subtitle_loader::remove_left_behind as remove_left_behind_subtitles;
 pub use subtitle_loader::{SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader};
