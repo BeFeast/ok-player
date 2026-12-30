@@ -118,7 +118,7 @@ pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
     let Some(video) = video.filter(|video| !safe && plays(video, tv)) else {
         let mut query = "VideoCodec=h264&AudioCodec=aac&VideoBitrate=12000000&AudioBitrate=192000\
                     &MaxAudioChannels=2&MaxWidth=1920&MaxHeight=1080&SegmentContainer=ts\
-                    &SegmentLength=2&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=true\
+                    &SegmentLength=4&MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=true\
                     &MaxVideoBitDepth=8&EnableAutoStreamCopy=true"
             .to_owned();
         // Without it the server could still copy a faster H.264 film.
@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn everything_else_keeps_the_h264_request() {
         let today = "VideoCodec=h264&AudioCodec=aac&VideoBitrate=12000000&AudioBitrate=192000\
-            &MaxAudioChannels=2&MaxWidth=1920&MaxHeight=1080&SegmentContainer=ts&SegmentLength=2\
+            &MaxAudioChannels=2&MaxWidth=1920&MaxHeight=1080&SegmentContainer=ts&SegmentLength=4\
             &MinSegments=1&BreakOnNonKeyFrames=true&RequireAvc=true&MaxVideoBitDepth=8\
             &EnableAutoStreamCopy=true";
         for video in [
