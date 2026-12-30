@@ -15,7 +15,7 @@ const MAX_SERIES: usize = 20;
 #[derive(Clone, Copy)]
 struct Folder {
     virtual_parent: bool,
-    box_set: bool,
+    mixed_sources: bool,
     music: bool,
     /// Seasons, series, playlists and albums have an intrinsic item order.
     ordered: bool,
@@ -503,7 +503,7 @@ impl Libraries {
                 Folder {
                     virtual_parent: !visibility.physical_root(row),
                     gathered: gathered_folder(row),
-                    box_set: row["Type"] == "BoxSet",
+                    mixed_sources: matches!(row["Type"].as_str(), Some("BoxSet" | "Playlist")),
                     music: row["CollectionType"]
                         .as_str()
                         .is_some_and(|s| s.eq_ignore_ascii_case("music")),
@@ -700,7 +700,7 @@ impl Libraries {
             self.folders.entry((root, series)).or_insert(Folder {
                 virtual_parent: scope.virtual_parent || virtual_folder(row),
                 gathered: gathered_folder(row),
-                box_set: row["Type"] == "BoxSet",
+                mixed_sources: matches!(row["Type"].as_str(), Some("BoxSet" | "Playlist")),
                 music: false,
                 ordered: true,
                 next: [None; READERS],
@@ -882,7 +882,7 @@ impl Libraries {
             .any(|row| id(row) == Some(root) && row["CollectionType"] == "movies");
         // A collection gathers titles from everywhere. While adult content is off, one of them can lie
         // in a folder that browsing hides, and its row does not say so.
-        let gathers = (reader == Reader::Phone || scope.box_set)
+        let gathers = (reader == Reader::Phone || scope.mixed_sources)
             && scope.virtual_parent
             && !visibility.restricted()
             && !visibility.shows_all();
@@ -930,7 +930,7 @@ impl Libraries {
                     Folder {
                         virtual_parent: scope.virtual_parent || virtual_folder(row),
                         gathered: gathered_folder(row),
-                        box_set: row["Type"] == "BoxSet",
+                        mixed_sources: matches!(row["Type"].as_str(), Some("BoxSet" | "Playlist")),
                         music: albums,
                         ordered: scope.ordered || ordered_folder(row),
                         next: [None; READERS],

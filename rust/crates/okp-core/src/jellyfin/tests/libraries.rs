@@ -1941,3 +1941,33 @@ fn gathered_filter_needs_every_page_before_reporting_no_match() {
         calls.join().unwrap();
     }
 }
+
+#[test]
+fn window_playlist_filters_hidden_ancestry() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Lists", "playlists"),
+            root(2, "Films", "movies"),
+        ]),
+        page(vec![child(1, 3, "Both", "Playlist")]),
+        page(vec![
+            child(4, 5, "Secret", "Movie"),
+            child(2, 6, "Public", "Movie"),
+        ]),
+        body(&json!([node(4, "Adult", "Folder"), root(2, "Films", "movies")]).to_string()),
+        body(&json!([root(2, "Films", "movies")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    children(&mut client, 1, 1, 0);
+    let rows = children(&mut client, 1, 3, 0);
+    assert_eq!(rows["entries"][0]["title"], "Public", "{rows}");
+    assert_eq!(rows["entries"].as_array().unwrap().len(), 1);
+    assert!(client.catalogue.title(&format!("{:032x}", 5)).is_err());
+    calls.join().unwrap();
+}
