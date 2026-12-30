@@ -159,6 +159,16 @@ pub struct ScribeJobs {
     directory: PathBuf,
 }
 
+/// Whether `name` is that of a file with a finished text, as [`ScribeJobs`] calls it.
+pub(crate) fn is_text_file(name: &str) -> bool {
+    name.strip_suffix(".srt").is_some_and(|code| {
+        code.len() == 64
+            && code
+                .bytes()
+                .all(|it| matches!(it, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// Two windows of one player may finish at once.
 fn turn() -> MutexGuard<'static, ()> {
     static TURN: Mutex<()> = Mutex::new(());
@@ -566,6 +576,17 @@ mod tests {
         assert_eq!((jobs.of(A), jobs.text(A)), (None, None));
         let texts = std::fs::read_dir(folder.path().join(TEXTS)).unwrap();
         assert_eq!(texts.count(), 0);
+    }
+
+    #[test]
+    fn the_file_of_a_text_is_known_by_its_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        jobs.sent(A, SERVER, 7).unwrap();
+        jobs.finished(&jobs.of(A).unwrap(), Ok("text")).unwrap();
+        let file = jobs.text(A).unwrap();
+        assert!(is_text_file(file.file_name().unwrap().to_str().unwrap()));
+        assert!(!is_text_file("film.srt"));
     }
 
     #[test]

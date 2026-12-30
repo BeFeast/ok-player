@@ -76,13 +76,13 @@ pub(crate) fn populate_subtitle_popover(
     });
     content.append(&off_button);
 
-    for track in &tracks {
+    for (track, label) in tracks.iter().zip(track_labels(&tracks)) {
         let selected = okp_core::subtitle_tracks::is_primary_subtitle(
             track.id,
             track.selected,
             secondary_subtitle_id,
         );
-        let button = track_button(&track_label(track), selected);
+        let button = track_button(&label, selected);
         let track_state = Rc::clone(&state);
         let track_popover = popover.clone();
         let track_id = track.id;
@@ -2437,6 +2437,26 @@ pub(crate) fn track_label(track: &Track) -> String {
         track.external,
         track.default,
     )
+}
+
+/// The descriptors of the rows of one list. Two that read the same are told apart by the number of
+/// their track, as two transcripts of one video are.
+pub(crate) fn track_labels(tracks: &[Track]) -> Vec<String> {
+    let labels: Vec<_> = tracks.iter().map(track_label).collect();
+    let rows: Vec<_> = tracks
+        .iter()
+        .map(|track| track.id)
+        .zip(labels.iter().map(String::as_str))
+        .collect();
+    let suffixes = okp_core::track_label::duplicate_label_suffixes(&rows);
+    let told_apart = labels
+        .iter()
+        .zip(suffixes)
+        .map(|(label, suffix)| match suffix {
+            Some(suffix) => format!("{label} · {suffix}"),
+            None => label.clone(),
+        });
+    told_apart.collect()
 }
 
 pub(crate) fn track_base_label(track: &Track) -> String {
