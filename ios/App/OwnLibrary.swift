@@ -20,9 +20,14 @@ final class OwnLibrary {
         player = OwnPlayer(calls: calls)
     }
 
-    /// Places in films say what was watched, so they are in no backup.
-    private static func places() -> URL {
-        var folder = URL.applicationSupportDirectory.appending(path: "Places", directoryHint: .isDirectory)
+    /// Places in films say what was watched.
+    private static func places() -> URL { .inNoBackup("Places") }
+}
+
+extension URL {
+    /// A folder of the app for what is to stay on this phone.
+    static func inNoBackup(_ name: String) -> URL {
+        var folder = URL.applicationSupportDirectory.appending(path: name, directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                  attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
         var values = URLResourceValues()

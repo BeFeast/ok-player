@@ -34,6 +34,7 @@ fn a_phone_pairs_browses_plays_and_unpairs() {
             "continue",
             "movies",
             "shows",
+            "library",
             "subscriptions",
             "watch_later"
         ]
