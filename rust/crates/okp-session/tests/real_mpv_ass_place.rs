@@ -444,9 +444,9 @@ fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
 }
 
 /// #1809: a film with a Russian text that it marks as its default, and an English ASS that it does
-/// not. libmpv 0.36 asks for the languages of the system first, later ones for the default. Whichever
-/// comes on, its layout was there before. Two such episodes in a row, and then two with an ASS inside
-/// and an English text in `Subs`, for a viewer who has chosen English.
+/// not. The default comes on, or the language that the viewer has chosen, and its layout was there
+/// before. Two alike in a row are two episodes. An English text in `Subs` is only offered, and comes
+/// on for want of a better one.
 #[test]
 fn the_languages_that_libmpv_asks_for_are_known_before_it_chooses() {
     use okp_mpv::SubtitleLayout::{FollowText, KeepAuthored};
@@ -457,8 +457,8 @@ fn the_languages_that_libmpv_asks_for_are_known_before_it_chooses() {
     let unnamed: &[u8] = include_bytes!("fixtures/ass-inside.mkv");
     fs::create_dir(root.path().join("Subs")).unwrap();
     let films = [
-        ("Both1.mkv", both, None, None),
-        ("Both2.mkv", both, None, None),
+        ("Both1.mkv", both, None, Some("subrip")),
+        ("Both2.mkv", both, None, Some("subrip")),
         ("Offered1.mkv", styled, Some("en,eng"), Some("ass")),
         ("Offered2.mkv", styled, Some("en,eng"), Some("ass")),
         // The film names no language: the text that was asked for comes on.

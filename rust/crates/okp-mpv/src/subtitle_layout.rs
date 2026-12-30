@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use okp_core::subtitle_sidecars::same_language;
 
 use crate::player::{MpvError, RawReader, SubtitleLayout, Track, TrackKind};
-use crate::subtitle_languages::{Languages, System, of_system};
 
 /// The layout that the engine has. The session and the hook both change it, on two threads.
 #[derive(Clone)]
@@ -44,6 +43,41 @@ impl LayoutRecord {
     }
 }
 
+/// Where the languages of the system stand in the choice of libmpv. They are not known here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum System {
+    /// They have no say.
+    Out,
+    /// They count more than what a film marks as its default.
+    BeforeDefault,
+    /// They only choose among tracks that the film marks alike.
+    AfterDefault,
+}
+
+struct Languages<'a> {
+    /// In the order of the wish.
+    named: Vec<&'a str>,
+    system: System,
+}
+
+impl<'a> Languages<'a> {
+    /// `slang` as the engine has it: empty, unless a language was chosen or an mpv.conf sets it.
+    /// `matches_system`: the option `subs-match-os-language`, which libmpv 0.36 does not have. There
+    /// the word `auto` stands for the languages of the system, or for none: that depends on the build.
+    fn of(slang: &'a str, matches_system: bool) -> Self {
+        let words = slang.split(',').map(str::trim).filter(|it| !it.is_empty());
+        let mut named: Vec<_> = words.collect();
+        let mut system = System::Out;
+        if let Some(at) = named.iter().position(|it| *it == "auto") {
+            named.truncate(at);
+            system = System::BeforeDefault;
+        } else if named.is_empty() && matches_system {
+            system = System::AfterDefault;
+        }
+        Self { named, system }
+    }
+}
+
 /// Runs in the hook, on the thread of the event pump. Whatever cannot be read leaves the layout as
 /// it is, and the session changes it later, when it sees the tracks. `offered`: files that do not
 /// come on by themselves.
@@ -60,11 +94,7 @@ pub(crate) fn prepare(reader: &RawReader, record: &LayoutRecord, offered: &[Path
         &option("options/secondary-sid"),
         &Languages::of(
             &option("options/slang"),
-            // Never empty where the engine knows it.
-            Some(option("options/subs-match-os-language"))
-                .filter(|it| !it.is_empty())
-                .map(|it| it == "yes"),
-            of_system,
+            option("options/subs-match-os-language") == "yes",
         ),
         now,
         offered,
@@ -156,7 +186,7 @@ fn can_come_on<'a>(
         // `en` and `eng` are one. What `pt-BR` and `pt-PT` count differs between the engines.
         let has_region = |code: &str| code.contains(['-', '_']);
         let regions = |it: &&Track| it.lang.as_deref().is_some_and(has_region);
-        if has_region(&languages.named[best]) && usual.iter().any(regions) {
+        if has_region(languages.named[best]) && usual.iter().any(regions) {
             return with_forced(usual);
         }
     } else if languages.system == System::BeforeDefault {
@@ -379,35 +409,35 @@ mod tests {
                 Some(KeepAuthored),
             ),
             (
-                "0.36: a language of the system before the default",
+                "auto: the languages of the system can come before the default",
                 vec![default(srt(1)), ass(2)],
                 ["auto", "no", "auto"],
-                FollowText,
-                Some(KeepAuthored),
+                KeepAuthored,
+                None,
             ),
             (
-                "0.36: the first language of the system",
-                vec![srt(1), ass(2)],
+                "auto, and whichever comes on is an ASS",
+                vec![default(of(1, "ass", "jpn")), ass(2)],
                 ["auto", "no", "auto"],
                 FollowText,
                 Some(KeepAuthored),
             ),
             (
-                "0.36: no language of the system",
-                vec![default(of(1, "subrip", "jpn")), of(2, "ass", "fre")],
-                ["auto", "no", "auto"],
+                "a language before auto",
+                vec![default(ass(1)), srt(2)],
+                ["auto", "no", "ru,auto"],
                 KeepAuthored,
                 Some(FollowText),
             ),
             (
-                "later ones: the default before the system",
+                "the default before the system",
                 vec![default(srt(1)), ass(2)],
                 ["auto", "no", ""],
                 KeepAuthored,
                 Some(FollowText),
             ),
             (
-                "later ones: the system chooses between two defaults",
+                "the system chooses between two defaults",
                 vec![default(srt(1)), default(ass(2))],
                 ["auto", "no", ""],
                 KeepAuthored,
@@ -436,25 +466,21 @@ mod tests {
             ),
         ] {
             let [first, second, languages] = options;
-            // Only libmpv 0.36 knows the word `auto`.
-            let matches_system = (languages != "auto").then_some(true);
-            let system = || Some(["en-IL", "he-IL", "ru-IL"].map(str::to_owned).to_vec());
-            let languages = Languages::of(languages, matches_system, system);
+            let languages = Languages::of(languages, true);
             let found = fitting(&tracks, first, second, &languages, now, &offered);
             assert_eq!(found, expected, "{case}");
         }
     }
 
     #[test]
-    fn languages_of_the_system_that_are_not_known_leave_the_layout_to_the_session() {
-        let languages = Languages::of("ru,auto", None, || None);
-        let of = |tracks: &[Track], now| fitting(tracks, "auto", "no", &languages, now, &[]);
-        let two = [default(track(1, "subrip", "jpn")), track(2, "ass", "eng")];
-        assert_eq!(of(&two, KeepAuthored), None);
-        let alike = [default(track(1, "ass", "jpn")), track(2, "ass", "eng")];
-        assert_eq!(of(&alike, FollowText), Some(KeepAuthored));
-        let asked_for = [default(track(1, "ass", "jpn")), track(2, "subrip", "rus")];
-        assert_eq!(of(&asked_for, KeepAuthored), Some(FollowText));
+    fn the_first_of_two_defaults_comes_on_where_the_system_has_no_say() {
+        let two = [
+            default(track(1, "subrip", "rus")),
+            default(track(2, "ass", "eng")),
+        ];
+        let languages = Languages::of("", false);
+        let found = fitting(&two, "auto", "no", &languages, KeepAuthored, &[]);
+        assert_eq!(found, Some(FollowText));
     }
 
     #[test]
