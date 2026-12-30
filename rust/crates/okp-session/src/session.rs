@@ -3480,6 +3480,13 @@ impl State {
                 }
             }
         }
+        let second = self
+            .tracks
+            .effective_secondary_subtitle_id(self.queue.published());
+        let mut shown = self.tracks.shown_subtitles().into_iter();
+        let first = shown.find(|it| Some(it.id) != second).map(|it| it.id);
+        let (tracks, generation) = (&self.tracks, self.source_generation);
+        let direction = &mut self.text_direction;
         self.history.refresh(
             Report {
                 loaded,
@@ -3490,11 +3497,41 @@ impl State {
             engine,
             &mut self.queue,
             now,
+            &mut |chosen| {
+                if (chosen.subtitle, chosen.secondary_subtitle) == (None, None)
+                    || !engine.offers_subtitle_text_direction()
+                {
+                    return;
+                }
+                let shown = [
+                    chosen.subtitle.unwrap_or(first),
+                    chosen.secondary_subtitle.unwrap_or(second),
+                ];
+                let choices = shown.map(|id| {
+                    let id = id?;
+                    let codec = tracks.subtitle_codec(id).map(str::to_owned);
+                    Some(Choice::Track { id, codec })
+                });
+                direction.engine_has(engine.subtitle_layout());
+                direction.before_both(generation, choices, |layout| {
+                    engine.set_subtitle_layout(layout)
+                });
+            },
         );
         if loaded {
             self.give_hand_picked_tracks(engine, now);
             self.select_pending_tracks(engine);
             self.add_pending_subtitles(engine);
+        }
+        // After what the viewer had chosen: a track that the film turned on by itself may go again
+        // at once, and must not change the layout on its way (#1809).
+        if engine.offers_subtitle_text_direction() && is_loaded(self.machine.machine().status()) {
+            let shown = self.tracks.shown_subtitles();
+            self.text_direction.engine_has(engine.subtitle_layout());
+            self.text_direction
+                .update(self.source_generation, shown, |layout| {
+                    engine.set_subtitle_layout(layout)
+                });
         }
         self.advance_playlist(engine);
         self.sync_round(engine);
@@ -8174,6 +8211,30 @@ impl State {
         self.before_choice(engine, choice, first);
     }
 
+    /// Both at once, for a film that gets back what was chosen: one change of the layout is enough.
+    /// None leaves the first or the second one as it is.
+    fn before_both_subtitles(
+        &mut self,
+        engine: &dyn Engine,
+        first: Option<Option<i64>>,
+        second: Option<Option<i64>>,
+    ) {
+        if (first, second) == (None, None) || !engine.offers_subtitle_text_direction() {
+            return;
+        }
+        let published = self.queue.published();
+        let second_now = self.tracks.effective_secondary_subtitle_id(published);
+        let mut shown = self.tracks.shown_subtitles().into_iter();
+        let first_now = shown.find(|it| Some(it.id) != second_now).map(|it| it.id);
+        let shown = [first.unwrap_or(first_now), second.unwrap_or(second_now)];
+        let choices = shown.map(|id| id.map(|id| self.subtitle_choice(id)));
+        self.text_direction.engine_has(engine.subtitle_layout());
+        self.text_direction
+            .before_both(self.source_generation, choices, |layout| {
+                engine.set_subtitle_layout(layout)
+            });
+    }
+
     fn subtitle_choice(&self, id: i64) -> Choice {
         let codec = self.tracks.subtitle_codec(id).map(str::to_owned);
         Choice::Track { id, codec }
@@ -8189,6 +8250,7 @@ impl State {
             _ => None,
         };
         let beside = other.is_some() && other != taken;
+        self.text_direction.engine_has(engine.subtitle_layout());
         self.text_direction
             .before(self.source_generation, choice, beside, |layout| {
                 engine.set_subtitle_layout(layout)
@@ -9457,6 +9519,7 @@ impl State {
             // Also without a track to turn off: the files of a server come later.
             self.subtitle_carried = Some(self.source_generation);
         }
+        self.before_both_subtitles(engine, picked.subtitle, picked.secondary_subtitle);
         let mut failed = None;
         for (kind, pick) in [
             (TrackKind::Audio, picked.audio),
@@ -9464,7 +9527,6 @@ impl State {
         ] {
             let Some(id) = pick else { continue };
             let select = Command::SelectTrack { kind, id };
-            self.before_subtitle(engine, &select);
             if let Err(message) = engine.forward(&select, 0) {
                 failed = Some(message);
                 continue;
@@ -9483,7 +9545,6 @@ impl State {
             self.history.record_choice(choice, now);
         }
         if let Some(id) = picked.secondary_subtitle {
-            self.before_second_subtitle(engine, id);
             match engine.select_secondary_subtitle(id) {
                 Ok(()) => {
                     self.tracks.set_asked_secondary(id);
@@ -10348,13 +10409,6 @@ impl State {
     fn reconcile_observation(&mut self, engine: &dyn Engine, observation: &Observation) {
         self.tracks
             .observe(observation, is_loaded(self.machine.machine().status()));
-        if engine.offers_subtitle_text_direction() {
-            let shown = self.tracks.shown_subtitles();
-            self.text_direction
-                .update(self.source_generation, shown, |layout| {
-                    engine.set_subtitle_layout(layout)
-                });
-        }
         let playback = observation.playback;
         self.volume.observe(playback.volume);
         if self.pending_speed == playback.speed {
@@ -10851,6 +10905,11 @@ mod tests {
         on_question: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         subtitle_styles: Mutex<Vec<Vec<(String, String)>>>,
         subtitle_layouts: Mutex<Vec<okp_mpv::SubtitleLayout>>,
+        /// What the engine has, also when a film that loaded has set it.
+        layout_now: Mutex<Option<okp_mpv::SubtitleLayout>>,
+        refuse_layout: AtomicBool,
+        /// What the engine takes for the next film before anybody looks again.
+        guess_at_open: Mutex<Option<okp_mpv::SubtitleLayout>>,
         no_text_direction: AtomicBool,
         subtitle_positions: Mutex<Vec<f64>>,
         subtitle_languages: Mutex<Vec<String>>,
@@ -10984,6 +11043,11 @@ mod tests {
             // libmpv reports its mute flag back, as the pump observes it.
             if let Command::SetMute { muted } = command {
                 lock(&self.0.observation).playback.mute = *muted;
+            }
+            if matches!(command, Command::Open { .. })
+                && let Some(guess) = lock(&self.0.guess_at_open).take()
+            {
+                *lock(&self.0.layout_now) = Some(guess);
             }
             if matches!(command, Command::Open { .. } | Command::Close {}) {
                 lock(&self.0.observation).ab_loop = okp_mpv::AbLoopState::default();
@@ -11153,8 +11217,17 @@ mod tests {
         }
 
         fn set_subtitle_layout(&self, layout: okp_mpv::SubtitleLayout) -> Result<(), String> {
+            if self.0.refuse_layout.load(Ordering::SeqCst) {
+                return Err("refused".to_owned());
+            }
             lock(&self.0.subtitle_layouts).push(layout);
+            *lock(&self.0.layout_now) = Some(layout);
             Ok(())
+        }
+
+        fn subtitle_layout(&self) -> okp_mpv::SubtitleLayout {
+            let now = *lock(&self.0.layout_now);
+            now.unwrap_or(okp_mpv::SubtitleLayout::FollowText)
         }
 
         fn set_subtitle_position(&self, position: f64) -> Result<(), String> {

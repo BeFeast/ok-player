@@ -17,6 +17,7 @@ use thiserror::Error;
 
 use crate::ffi;
 use crate::pump::EventPump;
+use crate::subtitle_layout::LayoutRecord;
 
 mod album;
 pub use album::{AlbumPlayer, AlbumState};
@@ -468,6 +469,21 @@ unsafe impl Send for RawReader {}
 unsafe impl Sync for RawReader {}
 
 impl RawReader {
+    pub(crate) fn set_subtitle_layout(&self, layout: SubtitleLayout) -> Result<(), MpvError> {
+        let is_from_the_left = layout == SubtitleLayout::FromTheLeft;
+        let from_the_left = if is_from_the_left { "yes" } else { "no" };
+        let follows_by_itself = self
+            .set_string_property(&format!("options/{FROM_THE_LEFT_OPTION}"), from_the_left)
+            .is_ok();
+        let style = match (follows_by_itself, layout) {
+            (true, SubtitleLayout::FromTheLeft) => BUILD_ANEW,
+            // An older libmpv has only the style, and it reaches ASS files too.
+            (false, SubtitleLayout::FollowText) => FOLLOW_TEXT_DIRECTION,
+            _ => "",
+        };
+        self.command(&["set", TEXT_DIRECTION_OPTIONS[0], style])
+    }
+
     pub(crate) fn new(handle: NonNull<ffi::mpv_handle>) -> Self {
         Self { handle }
     }
@@ -1493,6 +1509,9 @@ pub struct Mpv {
     usual_scaling: Vec<(&'static str, String)>,
     viewer_chose_scaling: bool,
     viewer_chose_direction: bool,
+    subtitle_layout: LayoutRecord,
+    /// An album has no subtitles, and its engine changes songs without a break.
+    prepare_subtitle_layout: bool,
     light_scaling: AtomicBool,
     discover_subtitles: bool,
     discover_audio: bool,
@@ -1676,6 +1695,8 @@ impl Mpv {
             usual_scaling: Vec::new(),
             viewer_chose_scaling: false,
             viewer_chose_direction: false,
+            subtitle_layout: LayoutRecord::default(),
+            prepare_subtitle_layout: true,
             light_scaling: AtomicBool::new(false),
             discover_subtitles: true,
             discover_audio: true,
@@ -1843,12 +1864,14 @@ impl Mpv {
                     self.handle,
                     Arc::clone(&self.auto_load_external_subtitles),
                     Arc::clone(&self.software_rotation),
+                    self.subtitle_layout.clone(),
                 )
             } else {
                 EventPump::start_without_audio_devices(
                     self.handle,
                     Arc::clone(&self.auto_load_external_subtitles),
                     Arc::clone(&self.software_rotation),
+                    self.subtitle_layout.clone(),
                 )
             });
         }
@@ -1867,6 +1890,7 @@ impl Mpv {
                 self.handle,
                 Arc::clone(&self.auto_load_external_subtitles),
                 Arc::clone(&self.software_rotation),
+                self.subtitle_layout.clone(),
             ));
         }
     }
@@ -1876,6 +1900,7 @@ impl Mpv {
             self.handle,
             self.discover_subtitles,
             self.discover_audio,
+            self.prepare_subtitle_layout && self.offers_subtitle_text_direction(),
         );
         self.discover_subtitles &= registered;
         if self.discover_subtitles
@@ -2895,18 +2920,13 @@ impl Mpv {
         if !self.offers_subtitle_text_direction() {
             return Ok(());
         }
-        let is_from_the_left = layout == SubtitleLayout::FromTheLeft;
-        let from_the_left = if is_from_the_left { "yes" } else { "no" };
-        let follows_by_itself = self
-            .set_string_property(&format!("options/{FROM_THE_LEFT_OPTION}"), from_the_left)
-            .is_ok();
-        let style = match (follows_by_itself, layout) {
-            (true, SubtitleLayout::FromTheLeft) => BUILD_ANEW,
-            // An older libmpv has only the style, and it reaches ASS files too.
-            (false, SubtitleLayout::FollowText) => FOLLOW_TEXT_DIRECTION,
-            _ => "",
-        };
-        self.command(&["set", TEXT_DIRECTION_OPTIONS[0], style])
+        self.subtitle_layout
+            .set(layout, |layout| self.reader().set_subtitle_layout(layout))
+    }
+
+    /// What the engine has now. It sets the layout itself when a film loads.
+    pub fn subtitle_layout(&self) -> SubtitleLayout {
+        self.subtitle_layout.now()
     }
 
     pub fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), MpvError> {
