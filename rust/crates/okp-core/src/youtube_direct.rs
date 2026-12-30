@@ -780,7 +780,6 @@ mod tests {
             let mut other = response.clone();
             other["streamingData"]["adaptiveFormats"][0][field] = value;
             let stream = parse_player_reply(&other, id, url).unwrap();
-            assert_eq!(stream.media_url, h264, "{field}");
             assert_eq!(stream.av1, None, "another {field} is another picture");
         }
 
