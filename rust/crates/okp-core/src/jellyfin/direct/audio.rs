@@ -96,7 +96,10 @@ fn sources() -> MutexGuard<'static, Sources> {
     SOURCES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(super) struct Lease(String);
+pub(super) struct Lease {
+    location: String,
+    source: Arc<Source>,
+}
 impl Lease {
     pub(super) fn register(
         location: &str,
@@ -107,21 +110,27 @@ impl Lease {
             return None;
         }
         let version = Uuid::parse_str(&original.version).ok()?;
-        sources().insert(
-            location.into(),
-            Arc::new(Source {
-                server: original.server.clone(),
-                item: original.item,
-                version,
-                tracks,
-            }),
-        );
-        Some(Self(location.into()))
+        let source = Arc::new(Source {
+            server: original.server.clone(),
+            item: original.item,
+            version,
+            tracks,
+        });
+        sources().insert(location.into(), source.clone());
+        Some(Self {
+            location: location.into(),
+            source,
+        })
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        sources().remove(&self.0);
+        // The row can be open again already.
+        let mut sources = sources();
+        let own = |it: &Arc<Source>| Arc::ptr_eq(it, &self.source);
+        if sources.get(&self.location).is_some_and(own) {
+            sources.remove(&self.location);
+        }
     }
 }
 /// Menu lookup only. No HTTP request, file lookup or player callback.

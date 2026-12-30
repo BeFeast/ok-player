@@ -108,6 +108,7 @@ pub mod shortcuts;
 pub mod signed_update_state;
 #[cfg(feature = "signed-updates")]
 pub mod signed_updates;
+pub mod sound_kind;
 pub mod srt;
 pub mod subtitle_delay;
 pub mod subtitle_format;

@@ -38,6 +38,7 @@ pub fn core_track(track: &okp_mpv::Track) -> okp_core::player::TrackInfo {
         default: track.default,
         forced: track.forced,
         hearing_impaired: track.hearing_impaired,
+        visual_impaired: track.visual_impaired,
         title: track.title.clone(),
         lang: track.lang.clone(),
     }
@@ -466,6 +467,7 @@ mod tests {
             default: false,
             forced: false,
             hearing_impaired: false,
+            visual_impaired: false,
             title: None,
             lang: None,
             codec: None,

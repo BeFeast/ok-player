@@ -207,6 +207,7 @@ fn clean_title(title: &str) -> String {
 
 fn recording(source: Original, title: &str) -> Pending {
     Pending {
+        leave: None,
         verified_scenes: false,
         source,
         subtitles: Vec::new(),
