@@ -380,11 +380,11 @@ fn in_subtitle_folders(
 }
 
 /// Of one language the full text goes first, then the one for the hard of hearing, then a variant
-/// such as `Brazilian.por`, and the forced one last.
+/// such as `Brazilian.por`, and the forced one last. The variants have the same order.
 fn order_in_folder(title: &str, is_variant: bool) -> u8 {
     match kind_of(SubtitleKind::default(), Some(title)).rank() {
-        2 => 3,
-        _ if is_variant => 2,
+        2 => 4,
+        rank if is_variant => rank + 2,
         rank => rank,
     }
 }
@@ -434,27 +434,47 @@ const VARIANTS: [&str; 20] = [
     "taiwanese",
     "traditional",
 ];
+/// The same as a place. It can be the name of a film too, so it counts only beside the name of a
+/// language: `Portuguese (Brazil).por`, `Chinese (Taiwan)`.
+const PLACES: [&str; 17] = [
+    "america",
+    "argentina",
+    "australia",
+    "austria",
+    "belgium",
+    "brazil",
+    "canada",
+    "china",
+    "france",
+    "germany",
+    "hong",
+    "kong",
+    "mexico",
+    "portugal",
+    "spain",
+    "switzerland",
+    "taiwan",
+];
 
-/// The language of `Brazilian.por`, `Latin American.spa` and `3_Simplified.chi.forced`. Every other
-/// word is refused: `Show.S01E01.eng` beside another episode is in English too, but not of this film.
+/// The language of `Brazilian.por`, `Latin American (SDH).spa` and `3_Simplified.chi.forced`. Every
+/// other word is refused: `Show.S01E01.eng` beside another episode is in English too, but not of
+/// this film.
 fn variant_language(stem: &str) -> Option<Language> {
     let words = stem.to_lowercase();
-    let mut words: Vec<_> = without_number(&words)
+    let (variants, rest): (Vec<_>, Vec<_>) = without_number(&words)
         .split(['.', ' ', '_', '-', '(', ')', '[', ']'])
-        .filter(|word| !word.is_empty())
-        .collect();
-    while words
-        .pop_if(|word| ["forced", "sdh", "cc", "hi"].contains(word))
-        .is_some()
-    {}
-    let language = Language::from_tag(words.pop().filter(|word| word.len() > 2)?)?;
-    let is_language =
-        |word: &str| Language::from_tag(word).is_some_and(|it| it.alpha3 == language.alpha3);
-    (words.iter().any(|word| VARIANTS.contains(word))
-        && words
-            .iter()
-            .all(|word| VARIANTS.contains(word) || is_language(word)))
-    .then_some(language)
+        .filter(|word| !word.is_empty() && !["forced", "sdh", "cc", "hi"].contains(word))
+        .partition(|word| VARIANTS.contains(word) || PLACES.contains(word));
+    let language = Language::from_tag(rest.first().filter(|word| word.len() > 2)?)?;
+    let same =
+        |word: &&str| Language::from_tag(word).is_some_and(|other| other.alpha3 == language.alpha3);
+    let is_named = rest
+        .iter()
+        .any(|word| language.name.eq_ignore_ascii_case(word));
+    let is_variant = variants
+        .iter()
+        .any(|word| is_named || VARIANTS.contains(word));
+    (is_variant && rest.iter().all(same)).then_some(language)
 }
 
 /// The number in front of `2_English` says nothing about the text.
@@ -834,6 +854,8 @@ mod tests {
             "Subs/English.forced.srt",
             "Subs/English (SDH).srt",
             "Subs/English.srt",
+            "Subs/Brazilian (Forced).por.srt",
+            "Subs/Brazilian (SDH).por.srt",
             "Subs/Brazilian.por.srt",
             "Subs/Simplified.chi.forced.srt",
         ]);
@@ -845,6 +867,8 @@ mod tests {
                 "Subs/English.srt = English",
                 "Subs/English (SDH).srt = English (SDH)",
                 "Subs/Brazilian.por.srt = Brazilian.por.srt",
+                "Subs/Brazilian (SDH).por.srt = Brazilian (SDH).por.srt",
+                "Subs/Brazilian (Forced).por.srt = Brazilian (Forced).por.srt",
                 "Subs/English.forced.srt = English (Forced)",
                 "Subs/Simplified.chi.forced.srt = Simplified.chi.forced.srt",
             ]
@@ -902,6 +926,10 @@ mod tests {
             "Subs/S01E01.eng.srt",
             "Subs/Other Film.eng.srt",
             "Subs/The Brazilian.por.srt",
+            "Subs/Brazil.eng.srt",
+            "Subs/Brazil (SDH).por.srt",
+            "Subs/Brazilian German.por.srt",
+            "Subs/Taiwan.srt",
         ];
         // The name in `Subs` is shorter than that of the film: nothing tells which one it is for.
         let long = library(&[&["Show.S01E02.1080p.mkv"], subs.as_slice()].concat());
@@ -928,6 +956,13 @@ mod tests {
             "3_Traditional.chi",
             "Castilian.spa.sdh",
             "Portuguese (Brazilian).por",
+            "Brazilian (SDH).por",
+            "Latin American (SDH).spa",
+            "[Forced] Traditional.chi",
+            "Portuguese (Brazil).por",
+            "Spanish (Latin America) (SDH).spa",
+            "Chinese (Taiwan)",
+            "Chinese (Hong Kong).chi",
         ] {
             let root = library(&["Film.mkv", &format!("Subs/{name}.srt")]);
             assert_eq!(
