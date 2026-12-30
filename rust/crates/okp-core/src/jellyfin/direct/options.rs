@@ -1,5 +1,6 @@
 //! Translate a server stream index to a file-local mpv track ID only after
 //! re-reading PlaybackInfo. External streams never count as embedded tracks.
+use super::same_file::SameFile;
 use super::*;
 use crate::jellyfin::subtitle_loader::SubtitleFile;
 use sha2::{Digest, Sha256};
@@ -144,11 +145,23 @@ pub(in crate::jellyfin) fn revision(source: &Value, multiple: bool) -> String {
     base64::engine::general_purpose::STANDARD.encode(Sha256::digest(projection.to_string()))
 }
 
+/// `place`: the name of the last place kept in the title. The version it is in says so.
 pub(in crate::jellyfin) fn details(
     server: &Server,
     item: Uuid,
+    place: Option<&str>,
 ) -> Result<(Vec<Value>, bool), Failure> {
-    describe(&media_sources(server, item)?)
+    let sources = media_sources(server, item)?;
+    let (mut versions, multiple) = describe(&sources)?;
+    if let Some(place) = place {
+        for version in &mut versions {
+            let mut same = sources.iter().filter(|source| source["Id"] == version["id"]);
+            if same.any(|source| SameFile::of(source, multiple).has(place)) {
+                version["kept"] = true.into();
+            }
+        }
+    }
+    Ok((versions, multiple))
 }
 
 /// The edition that plays when nobody chose one.

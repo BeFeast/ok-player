@@ -15,6 +15,7 @@ pub(super) mod again;
 mod audio;
 mod music;
 pub(super) mod options;
+pub(super) mod same_file;
 pub(super) mod saved;
 mod still;
 pub use again::{chosen_in_private, opens_again, played, private_session_over, starts_over};
@@ -461,7 +462,7 @@ pub(super) fn prepare(
     let kept = match wanted {
         Wanted::Kept(edition) => sources
             .iter()
-            .filter(|source| options::revision(source, multiple) == edition)
+            .filter(|source| same_file::SameFile::of(source, multiple).has(edition))
             .find_map(|source| versions.iter().find(|v| source["Id"] == v.id))
             .map(|v| v.id),
         _ => None,

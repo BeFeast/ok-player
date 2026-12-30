@@ -7,6 +7,7 @@ use super::{
     timestamp, uuid,
 };
 use crate::jellyfin::direct::options::revision;
+use crate::jellyfin::direct::same_file::SameFile;
 use crate::local_catalog::identity::VerifiedFile;
 use crate::watch_activity::PreviewGuard;
 use serde_json::{Value, json};
@@ -91,7 +92,7 @@ impl Viewing {
         self.places.with(|kept| {
             let Some(profile) = &kept.profile else { return };
             for open in kept.active.iter_mut().filter(|it| it.stream == stream) {
-                let mark = profile.edition(open.item, &open.revision);
+                let mark = profile.place_in(open.item, &open.file);
                 if mark.is_some_and(|mark| mark.finished) {
                     open.guard = PreviewGuard::after_the_end();
                 }
@@ -165,7 +166,11 @@ impl Viewing {
         } = original;
         let lists_its_own = own.is_some();
         let edition = own.and_then(|own| own.edition);
-        let revision = edition.unwrap_or_else(|| revision(source, multiple));
+        let mut file = SameFile::of(source, multiple);
+        if let Some(edition) = edition {
+            file.also(edition);
+        }
+        let revision = revision(source, multiple);
         let report_generation = self.places.reports.generation();
         let ticks = source["RunTimeTicks"].as_u64().filter(|n| *n > 0);
         let baseline = if shares
@@ -186,14 +191,14 @@ impl Viewing {
             let Some(profile) = kept.profile.as_ref() else {
                 return Ok(());
             };
-            let local = profile.edition(item, &revision);
+            let local = profile.place_in(item, &file);
             // UserData belongs to the item. After an edition change it cannot
             // establish a point or authorise a report for the new timeline.
             let same_original = !multiple
                 && row["multiple"] != true
                 && profile
                     .latest(item)
-                    .is_none_or(|mark| mark.revision == revision)
+                    .is_none_or(|mark| file.has(&mark.revision))
                 && (!row["device"].is_string() || local.is_some());
             let baseline = baseline.filter(|_| same_original);
             let raw_date = baseline
@@ -222,7 +227,7 @@ impl Viewing {
                 main = if alone && last.is_none_or(|mark| mark.when < raw_date) {
                     row["position"].as_f64().unwrap_or(0.0)
                 } else {
-                    let here = last.filter(|mark| !mark.finished && mark.revision == revision);
+                    let here = last.filter(|mark| !mark.finished && file.has(&mark.revision));
                     here.map_or(0.0, |mark| mark.position)
                 };
             }
@@ -234,6 +239,7 @@ impl Viewing {
                 stream: super::field(reply, "stream")?.to_owned(),
                 item,
                 source: super::field(source, "Id")?.to_owned(),
+                file,
                 revision,
                 ticks,
                 sync: baseline.is_some(),
@@ -281,7 +287,7 @@ impl Viewing {
                 playback.item,
                 CopyProof {
                     file: proof.clone(),
-                    revision: playback.revision.clone(),
+                    original: playback.file.clone(),
                 },
             );
             playback.local = Some(proof);
@@ -300,7 +306,7 @@ impl Viewing {
         })?;
         if self.private
             || row["multiple"] == true
-            || mark.revision != proof.revision
+            || !proof.original.has(&mark.revision)
             || row["lastPlayed"].as_u64() != Some(mark.when)
             || row["device"] != "Mac"
             || !proof.file.unchanged()

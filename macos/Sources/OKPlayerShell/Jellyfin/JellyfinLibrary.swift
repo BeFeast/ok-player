@@ -51,6 +51,8 @@ struct JellyfinTitle: Decodable, Identifiable, Equatable {
 struct JellyfinVersion: Decodable, Identifiable {
     let id, label: String
     var name, revision: String?
+    /// The last place in the title is one in this file. Its name in `edition` can be a former one.
+    var kept: Bool? = nil
     var audio, subtitles: [MovieStream]?
 }
 
@@ -440,7 +442,7 @@ final class JellyfinLibrary {
             multipleSources = reply.multiple == true
             // A place kept here names its edition. Nothing else picks one of several.
             selectedVersion = multipleSources
-                ? movieVersions.first(where: { item.edition != nil && $0.revision == item.edition })?.id
+                ? movieVersions.first(where: { item.edition != nil && ($0.kept == true || $0.revision == item.edition) })?.id
                 : movieVersions.first?.id
             versions = []
         }
