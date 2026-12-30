@@ -79,6 +79,8 @@ struct Page {
     chunked: bool,
     gzip: bool,
     to: Option<String>,
+    /// The server sends a minute at first and no more, and takes so long for anything behind it.
+    slow: Duration,
 }
 
 #[derive(Default)]
@@ -141,6 +143,9 @@ fn answer(mut stream: std::net::TcpStream, host: &Mutex<Host>) -> std::io::Resul
         }
         return Ok(());
     }
+    if from > 0 {
+        std::thread::sleep(page.slow);
+    }
     if from >= page.body.len() {
         return write!(
             stream,
@@ -169,6 +174,11 @@ fn answer(mut stream: std::net::TcpStream, host: &Mutex<Host>) -> std::io::Resul
         "{head}Content-Type: audio/x-any\r\nConnection: close\r\n\r\n"
     )?;
     let end = page.wall.unwrap_or(usize::MAX).clamp(from, page.body.len());
+    if from == 0 && !page.slow.is_zero() {
+        stream.write_all(&page.body[..end.min(60 * SECOND)])?;
+        // Until the player hangs up.
+        return stream.read(&mut [0]).map(drop);
+    }
     stream.write_all(&page.body[from..end])
 }
 
@@ -578,7 +588,57 @@ fn a_seek_that_arrives_is_a_place_when_the_address_is_closed_at_once() {
     }
 }
 
-/// #1825: the player quits while a seek waits for a server that has gone, or right after one that
+/// The server is there and needs a moment. Whoever leaves in that moment has seen the clock at the
+/// target, and that is their place.
+#[test]
+fn a_seek_that_a_server_is_about_to_answer_is_a_place_on_leaving() {
+    let _lock = engine_lock();
+    for leaves in ["close", "next", "quit"] {
+        for paused in [false, true] {
+            let page = Page {
+                slow: Duration::from_millis(700),
+                ..whole(900)
+            };
+            let mut web = Web::plays(vec![page, whole(60)], RepeatMode::Off);
+            web.session.set_quit_save_timeout(common::WAIT_LIMIT);
+            web.until("it plays", |web| web.at() > 0.3);
+            web.session.dispatch(&Command::SetPaused { paused });
+            web.seek(800.0);
+            web.until("the clock is there and the song is not", |web| {
+                let shown = web.session.snapshot();
+                shown.seeking && shown.time_pos.is_some_and(|at| (at - 800.0).abs() < 1.0)
+            });
+            match leaves {
+                "close" => drop(web.session.dispatch(&Command::Close {})),
+                "next" => {
+                    let action = PlaylistAction::Next {};
+                    drop(web.session.dispatch(&Command::Playlist { action }));
+                }
+                _ => drop(web.session.dispatch(&Command::CloseForQuit {
+                    queue_incomplete: false,
+                })),
+            }
+            let near = |at: f64| (at - 800.0).abs() < 2.0;
+            let there = || web.history(0).is_some_and(|(_, at)| near(at));
+            assert!(
+                wait_for(there),
+                "{leaves}, paused {paused}: {:?}",
+                web.history(0)
+            );
+            if leaves == "quit" {
+                web.host.lock().unwrap().pages[0].slow = Duration::ZERO;
+                web.session = Session::new(&headless_config(web.dir.path())).unwrap();
+                web.session.dispatch(&Command::RestoreQueue {});
+                web.until("it is back", |web| {
+                    web.session.snapshot().status == Status::Paused && web.at() > 1.0
+                });
+                assert!(near(web.at()), "paused {paused}: {}", web.at());
+            }
+        }
+    }
+}
+
+/// #1825: the player quits when a seek has waited for a server that has gone, or right after one that
 /// arrived. The next start goes on where the film was played.
 #[test]
 fn a_quit_keeps_the_place_that_was_played() {
@@ -599,6 +659,10 @@ fn a_quit_keeps_the_place_that_was_played() {
             let shown = web.session.snapshot();
             shown.time_pos.is_some_and(|at| at > 700.0) && !(arrives && shown.seeking)
         });
+        if !arrives {
+            // Until then the server could still answer.
+            std::thread::sleep(okp_mpv::SeekUnderWay::ANSWERS_WITHIN + Duration::from_millis(100));
+        }
         web.session.dispatch(&Command::CloseForQuit {
             queue_incomplete: false,
         });

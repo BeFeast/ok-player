@@ -304,7 +304,8 @@ impl ShellHistory {
     /// Save the progress of the media the history follows now (the shell is
     /// about to restart, or the window closes).
     pub fn save_progress(&mut self) {
-        self.history.save_progress(&mut self.queue, Instant::now());
+        self.history
+            .save_on_leaving(&mut self.queue, Instant::now());
     }
 
     /// The connection was lost at `place`, which is saved now.
@@ -315,7 +316,8 @@ impl ShellHistory {
 
     /// The media closed: save its progress and follow nothing.
     pub fn close(&mut self) {
-        self.history.save_progress(&mut self.queue, Instant::now());
+        self.history
+            .save_on_leaving(&mut self.queue, Instant::now());
         self.history.current = None;
         self.history.behind_refusal = None;
         self.status = PlaybackStatus::Idle;
@@ -530,6 +532,7 @@ mod tests {
     use okp_test_fixtures::unique_temp_dir;
 
     use super::*;
+    use okp_mpv::SeekUnderWay;
 
     fn local(path: &str) -> PlaylistItem {
         PlaylistItem::Local(PathBuf::from(path))
@@ -812,7 +815,7 @@ mod tests {
                 let paused = pauses && seconds > 4;
                 let status = [PlaybackStatus::Playing, PlaybackStatus::Paused][usize::from(paused)];
                 let waits = EngineReport {
-                    arriving: true,
+                    arriving: Some(SeekUnderWay::since(after(seconds))),
                     ..at(status, 3600.0)
                 };
                 let _ = history.refresh_at(waits, after(seconds));
@@ -832,7 +835,7 @@ mod tests {
             let _ = history.refresh_at(at(PlaybackStatus::Playing, 600.0), after(1));
             let _ = history.refresh_at(at(status, 600.0), after(2));
             let waits = EngineReport {
-                arriving: true,
+                arriving: Some(SeekUnderWay::since(after(3))),
                 ..at(status, 3600.0)
             };
             let _ = history.refresh_at(waits, after(3));
@@ -844,6 +847,40 @@ mod tests {
             let _ = history.refresh_at(at(PlaybackStatus::Playing, 101.0), after(22));
             history.cut_short(101.0);
             assert_eq!(place(&history), Some(3600.0), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_shell_that_leaves_during_a_seek_saves_its_target_until_the_server_should_have_answered() {
+        let film = PlaylistItem::Url("https://example.org/film.mp4".into());
+        for leaves in ["close", "window", "another"] {
+            for (waited, place) in [
+                (Duration::ZERO, 3600.0),
+                (SeekUnderWay::ANSWERS_WITHIN, 600.0),
+            ] {
+                let mut history = ShellHistory::in_memory();
+                let report = |at| EngineReport {
+                    status: PlaybackStatus::Paused,
+                    time_pos: Some(at),
+                    duration: Some(7200.0),
+                    ..EngineReport::default()
+                };
+                history.prepare(&film, None);
+                history.dispatched(film.clone(), true, HistoryOpenIntent::Explicit);
+                let _ = history.refresh(loaded());
+                let _ = history.refresh(report(600.0));
+                let _ = history.refresh(EngineReport {
+                    arriving: Some(SeekUnderWay::since(Instant::now() - waited)),
+                    ..report(3600.0)
+                });
+                match leaves {
+                    "close" => history.close(),
+                    "window" => history.save_progress(),
+                    _ => drop(history.prepare(&local("/media/other.mkv"), None)),
+                }
+                let kept = history.store().resume_position_for_source(&film);
+                assert_eq!(kept, Some(place), "{leaves} {waited:?}");
+            }
         }
     }
 

@@ -2957,7 +2957,7 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
             .map(Mpv::observed_playback_with_diagnostics)
             .map(|(playback, it)| (playback, it.arriving()))
             .unzip();
-        let seeking = seeking == Some(true);
+        let seeking: Option<okp_mpv::SeekUnderWay> = seeking.flatten();
         let status = match (source.is_some(), state.media_load_state, &playback) {
             (false, _, _) => okp_core::player::PlaybackStatus::Idle,
             (true, network_media::MediaLoadState::Loading, _) => {
@@ -2986,7 +2986,7 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
                 | okp_core::player::PlaybackStatus::Paused => {
                     // The target of a seek is no place yet: the server can hang, and then refuse it.
                     crate::jellyfin_viewing::Playhead::new(
-                        time_pos.filter(|_| !seeking),
+                        time_pos.filter(|_| seeking.is_none()),
                         duration,
                         status == okp_core::player::PlaybackStatus::Playing,
                     )

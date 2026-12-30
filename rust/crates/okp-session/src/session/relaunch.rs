@@ -1002,7 +1002,7 @@ impl State {
         };
         // The engine drops the position of a copy that ran out before it reports the end.
         // Nor does it know the place while another stream takes over from a broken one.
-        // While a seek waits for its server the clock is at the target. Nobody has been there.
+        // While a seek waits for a server that has gone the clock is at a target nobody will reach.
         let position = current
             .time_pos
             .map(|at| engine.place_before_seek().unwrap_or(at))
