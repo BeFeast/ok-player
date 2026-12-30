@@ -130,6 +130,34 @@ final class ScribeJobsTests: XCTestCase {
         XCTAssertEqual(asked, [["action": "forget", "video": video], ["action": "clear"]])
     }
 
+    func testATokenEnteredWhileTheOldOneIsRefusedStays() async {
+        let server = "https://scribe.example.test"
+        var jobs: ScribeJobs!
+        var asked: [String] = []
+        jobs = ScribeJobs(pause: .milliseconds(5)) { request in
+            let ask = (try? JSONSerialization.jsonObject(with: request)) as? [String: Any]
+            guard ask?["action"] as? String == "follow" else { return .init() }
+            let token = (ask?["tokens"] as? [String: String])?[server] ?? ""
+            return await MainActor.run {
+                asked.append(token)
+                // The viewer enters it while the question with the old one is on its way.
+                if token == "old" { jobs.tokens[server] = "new" }
+                return token == "new" ? .init(waiting: 0)
+                    : .init(waiting: 1, denied: [.init(server: server, message: "Scribe denied access.")])
+            }
+        }
+        var told: [String] = []
+        jobs.privateSession = { false }
+        jobs.tell = { told.append($0) }
+        jobs.tokens = [server: "old"]
+        jobs.follow()
+        await wait("another question goes out") { asked.count > 1 }
+        XCTAssertEqual(asked, ["old", "new"])
+        XCTAssertEqual(jobs.tokens, [server: "new"])
+        XCTAssertEqual(told, [])
+        jobs.stop()
+    }
+
     func testARefusedTokenIsToldOnceAndNotShownAgain() async {
         let jobs = ScribeJobs(pause: .milliseconds(5)) { request in
             let ask = (try? JSONSerialization.jsonObject(with: request)) as? [String: Any]

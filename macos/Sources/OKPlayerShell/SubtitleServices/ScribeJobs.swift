@@ -78,7 +78,8 @@ final class ScribeJobs {
         following = Task { [weak self] in
             while let self, !Task.isCancelled {
                 if !self.privateSession() {
-                    var request: [String: Any] = ["action": "follow", "tokens": self.tokens]
+                    let asked = self.tokens
+                    var request: [String: Any] = ["action": "follow", "tokens": asked]
                     if let route = self.route() {
                         request["trusted_server"] = route.server
                         request["trusted_ip"] = route.ip
@@ -88,7 +89,7 @@ final class ScribeJobs {
                     let reply = await self.send(request)
                     let waiting = reply?.waiting
                     for ended in reply?.ended ?? [] { self.tell(ended.message) }
-                    self.refused(reply?.denied ?? [])
+                    self.refused(reply?.denied ?? [], asked: asked)
                     await self.offer()
                     if waiting == 0 { break }
                 }
@@ -122,12 +123,15 @@ final class ScribeJobs {
     }
 
     /// A token that was refused is not shown to the server again. What the server said is told once,
-    /// until another token is entered.
-    private func refused(_ denied: [Reply.Denied]) {
+    /// until another token is entered. One that was entered after the question with `asked` went out
+    /// was not refused: it stays, and the next question tells.
+    private func refused(_ denied: [Reply.Denied], asked: [String: String]) {
         let slash = CharacterSet(charactersIn: "/").union(.whitespaces)
         for one in denied {
+            let its = tokens.filter { $0.key.trimmingCharacters(in: slash).lowercased() == one.server }
+            guard its.allSatisfy({ asked[$0.key] == $0.value }) else { continue }
             let before = tokens.count
-            tokens = tokens.filter { $0.key.trimmingCharacters(in: slash).lowercased() != one.server }
+            its.keys.forEach { tokens[$0] = nil }
             guard tokens.count < before || told[one.server] != one.message else { continue }
             told[one.server] = one.message
             tell(Self.refusedNotice)
