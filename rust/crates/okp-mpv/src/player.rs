@@ -2014,10 +2014,13 @@ impl Mpv {
         place_before_seek(gone, starts_again, self.last_place())
     }
 
-    /// Whether the file that ended last is a web address that libmpv read by itself, and its server
-    /// went away before the end: see [`okp_core::web_stream`].
-    pub fn cut_short(&self) -> bool {
-        self.pump.as_ref().is_some_and(EventPump::cut_short)
+    /// How the file that ended last did it, when it is a web address that libmpv read by itself: see
+    /// [`okp_core::web_stream`].
+    pub fn web_end(&self) -> okp_core::web_stream::WebEnd {
+        self.pump
+            .as_ref()
+            .map(EventPump::web_end)
+            .unwrap_or_default()
     }
 
     fn shown(&self, mut playback: PlaybackState) -> PlaybackState {
@@ -2041,6 +2044,23 @@ impl Mpv {
             self.command_async(&["set", "keep-open", open])?;
             self.command_async(&["set", "keep-open-pause", pause])
         }
+    }
+
+    /// Options of a load of `url`, a web address that libmpv is to read by itself: it is held at its end
+    /// for one look at it, see [`okp_core::web_stream`]. None for a viewer who keeps files open.
+    pub fn held_end(&self, url: &str) -> Vec<(&'static str, String)> {
+        let usual = self
+            .usual_end
+            .as_ref()
+            .is_some_and(|[open, _]| open == "no");
+        if !usual || self.pump.is_none() || !okp_core::web_stream::is_web_address(url) {
+            return Vec::new();
+        }
+        // The engine must not pause there: nobody has asked for that.
+        vec![
+            (crate::pump::KEEP_OPEN, crate::pump::HOLDS.to_owned()),
+            ("keep-open-pause", "no".to_owned()),
+        ]
     }
 
     /// Since when the file stands still at its end. None while it plays, and without a file.
@@ -2581,6 +2601,13 @@ impl Mpv {
             pump.begin_media_load(None);
         }
         self.subtitle_layout.loads(target);
+        if let Some(pump) = self.pump.as_ref() {
+            pump.holds(
+                options
+                    .iter()
+                    .any(|(name, _)| *name == crate::pump::KEEP_OPEN),
+            );
+        }
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         self.reserve_entry_and_submit(|| self.command_async(&args))
@@ -2597,6 +2624,13 @@ impl Mpv {
             pump.begin_media_load(None);
         }
         self.subtitle_layout.loads(target);
+        if let Some(pump) = self.pump.as_ref() {
+            pump.holds(
+                options
+                    .iter()
+                    .any(|(name, _)| *name == crate::pump::KEEP_OPEN),
+            );
+        }
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let (_c_args, ptrs) = command_args(&args)?;
@@ -3352,7 +3386,7 @@ impl Mpv {
         if matches!(args.first(), Some(&"seek" | &"sub-seek"))
             && let Some(pump) = &self.pump
         {
-            pump.seeks();
+            pump.seeks(args);
         }
         check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), request_id, ptrs.as_ptr()) })
     }
@@ -8459,6 +8493,94 @@ mod tests {
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(torn, 0, "a running clock was paired with a cache pause");
         });
+    }
+
+    /// A web address of two seconds of silence, asked for as often as you like.
+    fn two_seconds() -> String {
+        use std::io::{Read, Write};
+        let data = vec![0u8; 32_000];
+        let mut body = b"RIFF".to_vec();
+        body.extend((36 + data.len() as u32).to_le_bytes());
+        body.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        body.extend(8_000u32.to_le_bytes());
+        body.extend(16_000u32.to_le_bytes());
+        body.extend(b"\x02\0\x10\0data");
+        body.extend((data.len() as u32).to_le_bytes());
+        body.extend(data);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/short.wav", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        url
+    }
+
+    /// The end of a web address is held for one look. It is let go in the same pass, and when that does
+    /// not work it is stopped soon after, as an honest end. Nothing of the hold is left for the next file.
+    #[test]
+    fn a_held_end_never_stays() {
+        if !enter_real_mpv_case("held-end", "player::tests::a_held_end_never_stays") {
+            return;
+        }
+        let url = two_seconds();
+        let mut usual = Duration::ZERO;
+        for (held, stuck) in [(false, false), (true, false), (true, true)] {
+            let case = format!("held {held}, stuck {stuck}");
+            let mut mpv =
+                Mpv::new_headless_with_options(&[("ao".to_owned(), "null".to_owned())]).unwrap();
+            mpv.start_event_pump();
+            let mut options = mpv.held_end(&url);
+            // An engine that pauses there would show that to everybody.
+            let names = [("keep-open", "always"), ("keep-open-pause", "no")];
+            assert_eq!(options, names.map(|(name, value)| (name, value.to_owned())));
+            assert!(mpv.held_end("/media/film.mkv").is_empty());
+            if !held {
+                options.clear();
+            }
+            if stuck {
+                mpv.pump.as_ref().unwrap().keep_its_end();
+            }
+            let since = Instant::now();
+            mpv.load_with_file_options_sync(&url, &options).unwrap();
+            let reason = 'end: loop {
+                assert!(
+                    since.elapsed() < Duration::from_secs(10),
+                    "{case}: it stays"
+                );
+                for event in mpv.take_lifecycle_events() {
+                    if let MpvEvent::EndFile { reason, .. } = event {
+                        break 'end reason;
+                    }
+                }
+                assert!(!mpv.observed_playback_state().paused, "{case}");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let took = since.elapsed();
+            assert!(reason.is_eof(), "{case}: {reason:?}");
+            assert_eq!(mpv.web_end(), okp_core::web_stream::WebEnd::Whole);
+            if !held {
+                usual = took;
+            }
+            let late = took.saturating_sub(usual);
+            let most = Duration::from_millis(if stuck { 3_500 } else { 150 });
+            assert!(late < most, "{case}: {took:?}, not {usual:?}");
+            let option = mpv.reader().get_string("options/keep-open").unwrap();
+            assert_eq!(option.as_deref(), Some("no"), "{case}");
+        }
+        // A viewer who keeps files open has that.
+        let own = [("keep-open".to_owned(), "yes".to_owned())];
+        let mut mpv = Mpv::new_headless_with_options(&own).unwrap();
+        mpv.start_event_pump();
+        assert!(mpv.held_end(&url).is_empty());
     }
 
     #[test]

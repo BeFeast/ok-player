@@ -316,7 +316,7 @@ fn the_place_of_a_broken_film_is_where_it_was_played() {
 /// #1762: only an address that the engine reads itself asks the engine how it ended.
 #[test]
 fn a_lost_web_server_is_no_end_and_concerns_nothing_else() {
-    use crate::repeat_round::WEB_BROKE_OFF;
+    use crate::repeat_round::{WEB_BROKE_OFF, WEB_STOPPED};
     for (location, card) in [
         ("http://example.org/film.mkv", true),
         (OTHER, true),
@@ -338,7 +338,13 @@ fn a_lost_web_server_is_no_end_and_concerns_nothing_else() {
         (MediaSource::url(FILM), false),
         (local, false),
     ] {
-        for mode in [RepeatMode::Off, RepeatMode::One, RepeatMode::All] {
+        for (mode, end) in [
+            (RepeatMode::Off, WebEnd::Lost),
+            (RepeatMode::One, WebEnd::Lost),
+            (RepeatMode::All, WebEnd::Lost),
+            (RepeatMode::Off, WebEnd::Stopped),
+            (RepeatMode::All, WebEnd::Stopped),
+        ] {
             let (session, engine) = fake_session();
             plays(&session, &engine, source.clone());
             // The end is held for a film that repeats, which has tests of its own.
@@ -347,7 +353,7 @@ fn a_lost_web_server_is_no_end_and_concerns_nothing_else() {
             }
             repeat(&session, mode);
             *lock(&engine.last_place) = Some(40.0);
-            engine.cut_short.store(true, Ordering::SeqCst);
+            *lock(&engine.web_end) = end;
             session.drain_events();
             let before = opens(&engine);
             engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
@@ -365,8 +371,13 @@ fn a_lost_web_server_is_no_end_and_concerns_nothing_else() {
                     _ => None,
                 })
                 .collect();
-            let expected: &[&str] = if card { &[WEB_BROKE_OFF] } else { &[] };
-            assert_eq!(failures, expected, "{source:?}, {mode:?}");
+            let said = if end == WebEnd::Lost {
+                WEB_BROKE_OFF
+            } else {
+                WEB_STOPPED
+            };
+            let expected: &[&str] = if card { &[said] } else { &[] };
+            assert_eq!(failures, expected, "{source:?}, {mode:?}, {end:?}");
             assert_eq!(
                 opens(&engine),
                 before,
@@ -395,7 +406,7 @@ fn a_whole_web_address_opens_the_next_one_in_the_same_look() {
     plays_at(&session, &engine, 99.4);
     session.drain_events();
     let before = opens(&engine);
-    assert!(!engine.cut_short.load(Ordering::SeqCst));
+    assert_eq!(*lock(&engine.web_end), WebEnd::Whole);
     let since = Instant::now();
     engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
     session.next_wake();

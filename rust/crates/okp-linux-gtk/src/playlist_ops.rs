@@ -2,6 +2,7 @@ use super::*;
 use okp_core::url_resolver::youtube_playlist::{self, PlaylistPage};
 use okp_core::url_resolver::{self, UrlResolveError};
 use okp_core::url_start::{UrlStart, split_start_time};
+use okp_core::web_stream::WebEnd;
 use okp_session::history::EngineReport;
 
 pub(crate) const fn select_codec_environment(
@@ -1740,7 +1741,11 @@ fn load_new_url_source(
     url: &str,
     lane_start: Option<f64>,
 ) -> Option<Result<Option<i64>, okp_mpv::MpvError>> {
-    let options = url_load_file_options(url, lane_start);
+    let mut options = url_load_file_options(url, lane_start);
+    let plain = okp_session::repeat_round::is_plain_address(&PlaylistItem::Url(url.to_owned()));
+    if let Some(mpv) = state.mpv.as_ref().filter(|_| plain) {
+        options.extend(mpv.held_end(url));
+    }
     load_new_source(state, |mpv| mpv.load_with_file_options(url, &options))
 }
 
@@ -2382,12 +2387,14 @@ fn keep_the_place(state: &Rc<RefCell<PlayerState>>) {
     }
 }
 
-/// Whether the engine read the address of `source` itself, and lost its server before the end.
-fn web_address_broke_off(state: &PlayerState, source: &PlaylistItem) -> bool {
-    okp_session::repeat_round::is_plain_address(source)
-        && state.resolved_engine_url.is_none()
-        && state.replay_engine_path.is_none()
-        && state.mpv.as_ref().is_some_and(Mpv::cut_short)
+/// How `source` ended, when the engine read its web address itself.
+fn web_end(state: &PlayerState, source: &PlaylistItem) -> WebEnd {
+    let mpv = state.mpv.as_ref().filter(|_| {
+        okp_session::repeat_round::is_plain_address(source)
+            && state.resolved_engine_url.is_none()
+            && state.replay_engine_path.is_none()
+    });
+    mpv.map(Mpv::web_end).unwrap_or_default()
 }
 
 /// The connection to the server broke, and the engine took that for the end of the film (#1762).
@@ -2397,10 +2404,16 @@ pub(crate) fn film_broke_off(
     entry: Option<i64>,
     path: Option<&str>,
 ) -> bool {
-    use okp_session::repeat_round::{broke_off, failure, reason};
+    use okp_session::repeat_round::{broke_off, failure, reason, web_reason};
     let card = current_history_source(&state.borrow())
-        .filter(|source| broke_off(source) || web_address_broke_off(&state.borrow(), source))
-        .and_then(|source| failure(reason(&source)));
+        .and_then(|source| {
+            if broke_off(&source) {
+                Some(reason(&source))
+            } else {
+                web_reason(web_end(&state.borrow(), &source))
+            }
+        })
+        .and_then(failure);
     if !card.is_some_and(|card| apply_endfile_diagnostic(state, entry, path, card)) {
         return false;
     }
