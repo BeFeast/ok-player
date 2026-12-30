@@ -255,41 +255,45 @@ struct TVReplayLibrary: View {
             } else {
                 ScrollViewReader { scroller in
                     ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 20) {
-                        ForEach(videos) { video in
-                            Button {
-                                Task { await play(video) }
-                            } label: {
-                                VStack(alignment: .leading) {
-                                    Text(video.metadata.title ?? "YouTube video")
-                                    if let channel = video.metadata.channel {
-                                        Text(channel).font(.caption)
+                        LazyVStack(alignment: .leading, spacing: 20) {
+                            ForEach(videos) { video in
+                                Button {
+                                    Task { await play(video) }
+                                } label: {
+                                    VStack(alignment: .leading) {
+                                        Text(video.metadata.title ?? "YouTube video")
+                                        if let channel = video.metadata.channel {
+                                            Text(channel).font(.caption)
+                                        }
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .systemLabel()
+                                .focused($focusedVideo, equals: video.id)
+                                .onChange(of: targetFocus, initial: true) { _, target in
+                                    guard target == video.id else { return }
+                                    focusedVideo = video.id
+                                    targetFocus = nil
+                                }
+                                .id(video.id)
+                                .disabled(opening)
+                                .contextMenu {
+                                    if video.state == "ready" {
+                                        Button("Save to YouTube Library") { Task { await change("save", video) } }
+                                    }
+                                    Button("Delete…", role: .destructive) { removing = video }
                                 }
                             }
-                            .systemLabel()
-                            .focused($focusedVideo, equals: video.id)
-                            .onChange(of: targetFocus, initial: true) { _, target in
-                                guard target == video.id else { return }
-                                focusedVideo = video.id
-                                targetFocus = nil
-                            }
-                            .id(video.id)
-                            .disabled(opening)
-                            .contextMenu {
-                                if video.state == "ready" {
-                                    Button("Save to YouTube Library") { Task { await change("save", video) } }
-                                }
-                                Button("Delete…", role: .destructive) { removing = video }
-                            }
+                            if videos.isEmpty && problem == nil { Text("No shared videos yet.") }
                         }
-                        if videos.isEmpty && problem == nil { Text("No shared videos yet.") }
                     }
-                    }
-                    .task {
-                        if let lastPlayed {
+                    .onChange(of: videos.isEmpty, initial: true) { _, isEmpty in
+                        guard !isEmpty else { return }
+                        if let lastPlayed, videos.contains(where: { $0.id == lastPlayed }) {
                             targetFocus = lastPlayed
                             scroller.scrollTo(lastPlayed, anchor: .center)
+                        } else {
+                            targetFocus = videos.first?.id
                         }
                     }
                 }
