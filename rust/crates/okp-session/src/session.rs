@@ -9264,6 +9264,7 @@ impl State {
                     self.status.failed(&request.source, &diagnostic);
                     self.end_failed = true;
                     self.failed_at = request.resume_from;
+                    self.keep_failed_row();
                 }
                 self.queue.push(Event::Error {
                     kind: if matches!(core, PlayerCommand::Open(_)) {
@@ -10159,6 +10160,7 @@ impl State {
                     None if broke => engine.last_place(),
                     None => self.end_failed.then(|| self.place_of_failure()).flatten(),
                 };
+                self.keep_failed_row();
                 if (reason == EndFileReason::Eof || skipped)
                     && error.is_none()
                     && !self.history.awaiting_play()

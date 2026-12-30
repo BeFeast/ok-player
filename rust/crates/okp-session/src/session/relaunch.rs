@@ -444,7 +444,7 @@ impl State {
         }
     }
 
-    /// The film that came back, while it is the current row, and where it starts.
+    /// The film that came back or failed, while it is the current row, and where it starts.
     fn restoring_row(&self) -> Option<(PlaylistItem, f64)> {
         let restoring = self.relaunch.restoring.clone();
         restoring.filter(|(row, _)| self.playlist.list().current() == Some(row))
@@ -1341,7 +1341,33 @@ impl State {
         ))
     }
 
-    /// The queue that came back, whose film has not loaded yet or could not be opened.
+    /// A film or address failed, and Up Next stays around its card. A quit keeps that queue, also
+    /// after Retry, as it keeps one that came back. A YouTube page has a document of its own.
+    pub(super) fn keep_failed_row(&mut self) {
+        let list = self.playlist.list();
+        let Some(row) = list.current().cloned() else {
+            return;
+        };
+        let page =
+            matches!(&row, PlaylistItem::Url(url) if okp_core::youtube_open::is_youtube_url(url));
+        if !self.end_failed
+            || page
+            || self.history.is_private()
+            || self.playlist.is_guest()
+            || self.machine.machine().snapshot().source.as_ref() != Some(&row)
+            || self.restoring_row().is_some()
+        {
+            return;
+        }
+        // Not a guess of 0: the next launch would write that over the place in History.
+        let place = self
+            .failed_at
+            .filter(|place| place.is_finite() && *place > 0.0)
+            .or_else(|| self.history.saved_position(&row));
+        self.relaunch.restoring = Some((row, place.unwrap_or(0.0)));
+    }
+
+    /// The queue whose film has not loaded yet, could not be opened or broke off.
     fn capture_restoring(&self) -> Option<(PathBuf, ResumeQueue)> {
         let (row, position) = self.relaunch.restoring.as_ref()?;
         let list = self.playlist.list();

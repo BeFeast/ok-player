@@ -856,6 +856,63 @@ fn relaunch_a_quit_after_retry_of_the_restored_film_keeps_the_queue_and_its_plac
     }
 }
 
+/// #1678: a film broke off while it played, and a quit beside its failure card lost Up Next.
+#[test]
+fn a_quit_beside_the_card_of_a_film_that_broke_off_keeps_the_queue_and_its_place() {
+    let jump = |index| Command::Playlist {
+        action: PlaylistAction::Jump { index },
+    };
+    // What the viewer does before the quit, and whether the queue is kept at that film.
+    for (step, stays) in [
+        (None, true),
+        (Some(jump(5)), true),  // Retry, and the server is still silent
+        (Some(jump(4)), false), // another row, which has not loaded
+        (Some(private(true)), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = fixture(dir.path());
+        queue.index = 5;
+        let (session, engine) = session_at(dir.path());
+        open_queue(&session, &engine, &queue);
+        fail(&session, &engine);
+        if let Some(step) = &step {
+            session.dispatch(step);
+        }
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        let saved = place(queue_resume::take(dir.path()).unwrap());
+        assert_eq!(saved, place(stays.then_some(queue)), "{step:?}");
+    }
+}
+
+/// The place where it broke off holds only until the film plays again.
+#[test]
+fn a_film_that_plays_again_after_its_failure_is_kept_where_it_is_then() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    queue.index = 5;
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    fail(&session, &engine);
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Jump { index: 5 },
+    });
+    report_loaded(&session, &engine);
+    engine.publish(|state| state.playback.time_pos = Some(120.0), vec![]);
+    assert!(wait_for(|| session.snapshot().time_pos == Some(120.0)));
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    drop(session);
+    queue.position = 120.0;
+    assert_eq!(
+        place(queue_resume::take(dir.path()).unwrap()),
+        place(Some(queue))
+    );
+}
+
 /// Retry on the failure card. An open of the same file replaces all of Up Next, so a shell jumps.
 #[test]
 fn retry_of_a_local_file_keeps_up_next_only_as_a_jump() {
