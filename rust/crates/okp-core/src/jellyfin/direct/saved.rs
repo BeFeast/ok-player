@@ -343,10 +343,65 @@ pub fn is_unavailable_playlist_stream(location: &str) -> bool {
 }
 
 /// The film, when the viewer added this row with Play Next. It follows whatever plays: a queue that
-/// takes the place of the one it stands in does not take it away (#1827).
+/// takes the place of the one it stands in does not take it away (#1827). Also while a new policy is on
+/// its way: this only tells one film from another.
 pub fn added_film(location: &str) -> Option<String> {
-    let entry = ticket(location).filter(|entry| entry.own.is_some())?;
-    Some(entry.pin.item.simple().to_string())
+    let map = registry();
+    let entry = map.get(location)?;
+    (entry.own.is_some() && entry.lives()).then(|| entry.pin.item.simple().to_string())
+}
+
+/// The viewer has changed the rules, and the client will hear of it once it is free. Until it has
+/// looked at these rows of Play Next they say nothing and open nothing.
+pub fn hold_added_rows<'a>(locations: impl Iterator<Item = &'a str>) {
+    let mut map = registry();
+    for location in locations {
+        if let Some(entry) = map.get_mut(location).filter(|entry| entry.own.is_some()) {
+            entry.held = true;
+            entry.policies += 1;
+        }
+    }
+}
+
+/// The tracks that were chosen on the page of a film of Play Next, for when its row gets another
+/// address. They stay in memory.
+#[derive(Clone)]
+pub struct RowTracks(options::Selection);
+
+impl std::fmt::Debug for RowTracks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowTracks")
+    }
+}
+
+pub fn row_tracks(location: &str) -> Option<RowTracks> {
+    let map = registry();
+    let chosen = map.get(location)?.chosen.as_ref()?;
+    Some(RowTracks(chosen.selection.clone()))
+}
+
+/// Choose them once more for the address that the row has now. Asks the server.
+pub fn choose_row_tracks(location: &str, tracks: &RowTracks) -> bool {
+    let Some(entry) = ticket(location).filter(|entry| entry.state == State::Ready) else {
+        return false;
+    };
+    let Some(server) = entry.server.upgrade() else {
+        return false;
+    };
+    let pin = &entry.pin;
+    let Ok((initial, audio)) = options::chosen(&server, pin.item, &pin.edition, &tracks.0) else {
+        return false;
+    };
+    let mut map = registry();
+    let Some(entry) = map.get_mut(location).filter(|entry| entry.lives()) else {
+        return false;
+    };
+    entry.chosen = Some(Chosen {
+        selection: tracks.0.clone(),
+        initial: Arc::new(initial),
+        audio,
+    });
+    true
 }
 
 /// Whether the row of Play Next is still one of this client, also while a new policy is on its way.

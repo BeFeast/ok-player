@@ -5,6 +5,7 @@ use crate::playlist::tests::{FILM, Library, SECOND};
 use std::sync::Mutex;
 
 mod chains;
+mod kept;
 
 struct Player {
     root: tempfile::TempDir,

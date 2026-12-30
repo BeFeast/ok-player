@@ -56,9 +56,10 @@ use uuid::Uuid;
 use visibility::Visibility;
 
 pub use direct::saved::{
-    add_row, added_film, added_row_lives, is_saved_playlist_stream, is_unavailable_playlist_stream,
-    release_added_row, row_changes, saved_account_closed, saved_open_failure, server_unavailable,
-    unavailable_reason, unavailable_title, watch_rows,
+    RowTracks, add_row, added_film, added_row_lives, choose_row_tracks, hold_added_rows,
+    is_saved_playlist_stream, is_unavailable_playlist_stream, release_added_row, row_changes,
+    row_tracks, saved_account_closed, saved_open_failure, server_unavailable, unavailable_reason,
+    unavailable_title, watch_rows,
 };
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
@@ -533,6 +534,26 @@ impl Jellyfin {
     ) -> Option<Vec<String>> {
         if refs.is_empty() {
             return Some(Vec::new());
+        }
+        // Rows of another account go on waiting, and do not keep the ones of this account from opening.
+        let Session::Ready(server) = &self.session else {
+            return None;
+        };
+        let profile = self
+            .viewing
+            .playlist_profile(server.visibility().ok()?.as_ref())?;
+        let (own, others): (Vec<_>, Vec<_>) = refs.iter().partition(|film| film.profile == profile);
+        if !others.is_empty() {
+            let own: Vec<_> = own.into_iter().cloned().collect();
+            let mut streams = self.authorize_resume_pins(&own)?.into_iter();
+            let row = |film: &crate::queue_resume::JellyfinRef| {
+                if film.profile == profile {
+                    streams.next()
+                } else {
+                    Some(film.unavailable_row())
+                }
+            };
+            return refs.iter().map(row).collect();
         }
         let sources = refs
             .iter()

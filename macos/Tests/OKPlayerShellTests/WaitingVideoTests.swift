@@ -31,7 +31,7 @@ final class WaitingVideoTests: XCTestCase {
         XCTAssertEqual(waits("").waiting?.title, "Jellyfin title")
         XCTAssertTrue(waits("The Sea").canRemoveWaiting)
         XCTAssertEqual(waits("The Sea").next, film)
-        XCTAssertFalse(queue().canRemoveWaiting, "the page of YouTube stays")
+        XCTAssertTrue(queue().canRemoveWaiting, "a page of YouTube as well")
         let file = PlaylistEntry(source: MediaSource(kind: .local, location: "/Films/Harbour.mkv"), title: "Harbour.mkv")
         XCTAssertTrue(PlaylistState(items: [file], currentIndex: 0, waitingAt: 40).canRemoveWaiting, "it was behind a film")
         XCTAssertEqual(queue(waitingAt: nil).next?.location, "/tmp/0.mkv")
