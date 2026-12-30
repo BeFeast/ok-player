@@ -98,12 +98,9 @@ impl LibrarySurface {
         waits || !(ends || crate::music_lane::holds_library_songs(&state))
     }
 
-    /// Whether [`Self::resume_queue`] would send a policy that did not get through.
+    /// Whether browsing can retry a policy that did not get through.
     pub(super) fn sends_owed_policy(&self) -> bool {
-        self.policy_owed.get()
-            && self.is_signed_in()
-            && !self.state.borrow().private_session
-            && self.takes_a_policy()
+        self.policy_owed.get() && self.is_signed_in() && self.takes_a_policy()
     }
 
     /// A title whose address came during a private session did not load then.
@@ -260,9 +257,8 @@ impl LibrarySurface {
         if self.policy_sent.get().is_none()
             && failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
             && (film || self.viewing.followed().is_some() || self.albums_failed.get().is_some())
-            && self.sends_owed_policy()
         {
-            self.resume_queue(None);
+            self.send_owed_policy();
         }
     }
 
@@ -315,6 +311,7 @@ impl LibrarySurface {
     pub(super) fn renew_client(&self) {
         if self.unusable_client.take() {
             self.client.take();
+            self.album_reads.borrow_mut().clear();
             self.plays_asked.set(0); // nobody hears the answers
         }
     }
