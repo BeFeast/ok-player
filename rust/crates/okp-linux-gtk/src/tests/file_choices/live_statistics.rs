@@ -45,8 +45,9 @@ impl Window {
                 .map(|it| it.text().to_string())
         };
         let rows = self.all("okp-info-row").into_iter();
-        let mut rows = rows.filter(|row| text(row.first_child()).as_deref() == Some(name));
-        text(rows.next()?.last_child())
+        let rows = rows.filter(|row| text(row.first_child()).as_deref() == Some(name));
+        // About, which comes first, is of the page and not of the stream.
+        text(rows.last()?.last_child())
     }
 
     fn position(&self) -> f64 {
@@ -196,25 +197,83 @@ fn the_numbers_follow_playback_while_somebody_looks() {
     });
 }
 
+/// The viewer changes the codec of a page, or a file is replaced on the disk. The window is still about
+/// the same item, and tells of one stream only.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn a_window_that_was_opened_before_the_file_loads_fills_itself() {
+fn another_stream_of_the_same_item_is_told_of_as_a_whole() {
+    fn changes(player: &Player, change: impl Fn()) {
+        let name = "Duration";
+        for tab in ["Streams", "Stats for nerds"] {
+            let window = Window::of(player);
+            window.tab(tab);
+            let row = || window.row(name);
+            let (before, path) = (row().expect(name), window.path().text());
+            let line = |value: &str| format!("{name}: {value}\n");
+            assert!(window.copied().contains(&line(&before)));
+            change();
+            until("the streams are new", || {
+                row().is_some_and(|it| it != before)
+            });
+            let copied = window.copied();
+            assert!(copied.contains(&line(&row().unwrap())), "{copied}");
+            assert!(!copied.contains(&line(&before)), "{copied}");
+            assert!(!window.is_stopped());
+            assert_eq!(window.path().text(), path);
+            window.close();
+        }
+    }
+    on_gtk_thread(|| {
+        let player = Player::with_pages(false);
+        player.open_page(PAGE);
+        let on = Cell::new(false);
+        changes(&player, || {
+            on.set(!on.get());
+            player.change_codec(if on.get() { "av1" } else { "h264" });
+        });
+
+        let player = Player::new();
+        let (PlaylistItem::Local(film), PlaylistItem::Local(song)) =
+            (&player.films[0], &player.song)
+        else {
+            unreachable!()
+        };
+        player.queue(&[0]);
+        let length = Cell::new(60);
+        changes(&player, || {
+            length.set(length.get() - 10);
+            let (sound, length) = (song.to_str().unwrap(), length.get());
+            let track = format!("%{}%{sound},0,{length}\n", sound.len());
+            fs::write(film, format!("# mpv EDL v0\n{track}")).unwrap();
+            player.queue(&[0]);
+        });
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn no_window_opens_before_there_is_something_to_tell() {
     on_gtk_thread(|| {
         let player = Player::new();
         let PlaylistItem::Local(film) = &player.films[0] else {
             unreachable!()
         };
         player.state.borrow_mut().current_file = Some(film.clone());
-        // As right after the load was asked for: the engine has told nothing of it.
+        // As right after the load was asked for: the engine tells only of itself.
         player.mpv(|mpv| mpv.set_media_source(None));
-        assert!(player.mpv(Mpv::observed_media_info).is_none());
-        let window = Window::of(&player);
-        assert_eq!(window.row("Duration"), None);
+        player.until("the engine tells", || {
+            player.mpv(Mpv::observed_media_info).is_some()
+        });
+        let app = test_application();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        parent.present();
+        open_media_info_window(&parent, &player.state, Rc::new(StatusToast::new()));
+        let kind = CompanionWindowKind::MediaInfo;
+        assert!(existing_companion_window(&player.state, kind).is_none());
+        parent.destroy();
         player.queue(&[0]);
-        until("the streams are there", || window.row("Duration").is_some());
-        assert!(window.path().text().contains("episode-1"));
-        window.tab("Stats for nerds");
-        until("so are the numbers", || window.position() > 0.5);
+        let window = Window::of(&player);
+        assert!(window.row("Duration").is_some());
         window.close();
     });
 }
