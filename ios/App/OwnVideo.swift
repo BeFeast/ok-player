@@ -335,7 +335,7 @@ final class OwnVideo: NSObject {
             stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 24),
             stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -24),
             pill.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
-            pill.centerYAnchor.constraint(equalTo: overlay.centerYAnchor),
+            pill.topAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.topAnchor, constant: 88),
             pill.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
         ])
         loadingOverlay = pill
