@@ -134,10 +134,13 @@ impl Season {
         self.engine_has_answered();
     }
 
+    /// Twice: the first answer can be reported one look before the tracks that changed ahead of it.
     fn engine_has_answered(&self) {
-        let scale = if self.scale() == Some(1.5) { 1.25 } else { 1.5 };
-        self.dispatch(Command::SetSubtitleScale { scale });
-        assert!(wait_for(|| self.scale() == Some(scale)));
+        for _ in 0..2 {
+            let scale = if self.scale() == Some(1.5) { 1.25 } else { 1.5 };
+            self.dispatch(Command::SetSubtitleScale { scale });
+            assert!(wait_for(|| self.scale() == Some(scale)));
+        }
     }
 
     fn scale(&self) -> Option<f64> {
