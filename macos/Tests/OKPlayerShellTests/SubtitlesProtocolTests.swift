@@ -120,6 +120,10 @@ final class SubtitlesProtocolTests: XCTestCase {
         XCTAssertEqual(controls.menuItems(.subtitle)[3].title, "Portuguese · YouTube — YouTube refused. Click to try again.")
         controls.choose(.loadCaption(language: "pt-BR", automatic: false))
         XCTAssertEqual(sent, [.selectCaption(language: "pt-BR", automatic: false)])
+        let written = try JSONSerialization.jsonObject(with: SessionJSON.makeEncoder().encode(sent[0]))
+        XCTAssertEqual(written as? NSDictionary, ["select_caption": ["language": "pt-BR", "automatic": false]])
+        let told = Data(#"{"schema_version":1,"events":[{"captions_changed":{}}]}"#.utf8)
+        XCTAssertEqual(try SessionJSON.makeDecoder().decode(EventBatch.self, from: told).events, [.captionsChanged])
     }
 
     func testExtendedSubtitleMenuIsolatesPrimaryFromSecondaryAndGatesUnsupportedActions() {
