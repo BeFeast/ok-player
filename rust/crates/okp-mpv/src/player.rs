@@ -284,6 +284,11 @@ impl PlaybackDiagnostics {
     }
 }
 
+/// `starts_again`: a film that repeats is on its way to its start, and was watched to its end before.
+fn place_before_seek(arriving: bool, starts_again: bool, played: Option<f64>) -> Option<f64> {
+    played.filter(|_| arriving && !starts_again)
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct AbLoopState {
     pub a: Option<f64>,
@@ -1931,6 +1936,15 @@ impl Mpv {
     /// arrived.
     pub fn last_place(&self) -> Option<f64> {
         self.pump.as_ref()?.place()
+    }
+
+    /// Where the open file was played before a seek that has not arrived: that is its place still,
+    /// whatever the clock shows. `None` when the clock is right, and before anything has played: the
+    /// clock is then where the file opens.
+    pub fn place_before_seek(&self) -> Option<f64> {
+        let arriving = self.observed_playback_diagnostics().arriving();
+        let starts_again = self.back_to_start.load(Ordering::Acquire);
+        place_before_seek(arriving, starts_again, self.last_place())
     }
 
     /// Whether the file that ended last is a web address that libmpv read by itself, and its server
@@ -4321,6 +4335,17 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| *value))
         }
+    }
+
+    #[test]
+    fn only_a_seek_that_waits_leaves_the_film_where_it_was_played() {
+        assert_eq!(place_before_seek(true, false, Some(600.0)), Some(600.0));
+        // It has arrived: the clock is right.
+        assert_eq!(place_before_seek(false, false, Some(600.0)), None);
+        // It has not played: the clock is where it opens.
+        assert_eq!(place_before_seek(true, false, None), None);
+        // It repeats, and `played` is its end.
+        assert_eq!(place_before_seek(true, true, Some(5400.0)), None);
     }
 
     #[test]
