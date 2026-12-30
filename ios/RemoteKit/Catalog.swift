@@ -84,6 +84,8 @@ public final class PagedList {
     public init(_ fetch: @escaping Fetch) { self.fetch = fetch }
 
     public var hasMore: Bool { next != nil }
+    /// Pages without anything to show that are passed over at once, for example with photos only.
+    private static let emptyPages = 20
 
     /// Loads the first page. What is on screen stays until the answer is there.
     public func reload() async { await load(cursor: nil) }
@@ -117,14 +119,23 @@ public final class PagedList {
         isLoading = true
         problem = nil
         do {
-            let page = try await fetch(cursor)
+            var page = try await fetch(cursor)
             guard current == run else { return }
+            var asked = cursor
             // A page can repeat an item when the library changed in between.
             var known = Set(cursor == nil ? [] : items.map(\.id))
-            let fresh = page.items.filter { known.insert($0.id).inserted }
+            var fresh = page.items.filter { known.insert($0.id).inserted }
+            var passed = 0
+            while fresh.isEmpty, let further = page.next, further != asked, passed < Self.emptyPages {
+                passed += 1
+                asked = further
+                page = try await fetch(further)
+                guard current == run else { return }
+                fresh = page.items.filter { known.insert($0.id).inserted }
+            }
             items = cursor == nil ? fresh : items + fresh
             layout = cursor == nil ? page.layout : layout
-            next = page.next == cursor ? nil : page.next
+            next = page.next == asked ? nil : page.next
             isLoaded = true
             isLoading = false
         } catch {

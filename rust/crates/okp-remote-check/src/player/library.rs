@@ -219,6 +219,8 @@ pub(super) fn browse(
                 ),
                 folder("movies", "Movies", "jellyfin", Some("movies")),
                 folder("shows", "TV shows", "jellyfin", Some("shows")),
+                // Neither films nor shows, as home videos are.
+                folder("tapes", "Family Tapes", "jellyfin", Some("library")),
             ];
             if youtube != YouTube::None {
                 let (id, title) = ("subscriptions", "Subscriptions");
@@ -239,6 +241,11 @@ pub(super) fn browse(
         }
         Some("movies") => ("Movies".into(), "posters", films()),
         Some("shows") => ("TV shows".into(), "posters", shows()),
+        Some("tapes") => (
+            "Family Tapes".into(),
+            "videos",
+            clips().drain(5..8).collect(),
+        ),
         Some(node @ ("subscriptions" | "later")) => {
             youtube.open()?;
             let mut clips = clips();

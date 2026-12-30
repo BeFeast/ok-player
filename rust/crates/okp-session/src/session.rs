@@ -3501,6 +3501,7 @@ impl State {
             Report {
                 loaded,
                 end_failed: self.end_failed,
+                arriving: observation.arriving,
                 title: history_title,
             },
             self.machine.machine(),
@@ -10050,7 +10051,10 @@ impl State {
                         let source = self.machine.machine().snapshot().source.as_ref();
                         source
                             .filter(|_| reason == EndFileReason::Eof)
-                            .filter(|source| engine.broke_off(source))
+                            .filter(|source| {
+                                engine.broke_off(source)
+                                    || self.reads_plain_address(source) && engine.cut_short()
+                            })
                             .map(|source| repeat_round::reason(source).to_owned())
                     });
                 let current =
@@ -10103,7 +10107,11 @@ impl State {
                 // A film of the server whose connection broke has the same end as a whole one (#1762).
                 let broke = matches!(
                     error.as_deref(),
-                    Some(repeat_round::BROKE_OFF | repeat_round::SONG_BROKE_OFF)
+                    Some(
+                        repeat_round::BROKE_OFF
+                            | repeat_round::SONG_BROKE_OFF
+                            | repeat_round::WEB_BROKE_OFF
+                    )
                 );
                 let end_failure = self.end_failure.take();
                 engine.started_again();
@@ -10178,6 +10186,9 @@ impl State {
                     None if broke => engine.last_place(),
                     None => self.end_failed.then(|| self.place_of_failure()).flatten(),
                 };
+                if broke && let Some(place) = self.failed_at {
+                    self.history.cut_short(place);
+                }
                 if (reason == EndFileReason::Eof || skipped)
                     && error.is_none()
                     && !self.history.awaiting_play()
@@ -10363,6 +10374,15 @@ impl State {
             }
         }
         false
+    }
+
+    /// Whether the engine plays the address of `source` itself, and neither a stream that was looked
+    /// up for it nor a copy.
+    fn reads_plain_address(&self, source: &PlaylistItem) -> bool {
+        repeat_round::is_plain_address(source)
+            && self.resolved_engine_url.is_none()
+            && self.replay_engine_path.is_none()
+            && !self.resolved_is_live
     }
 
     fn stream_broke_off(&self, engine: &dyn Engine) -> bool {
@@ -11044,6 +11064,8 @@ mod tests {
         last_place: Mutex<Option<f64>>,
         /// The last read of the stream failed.
         broke: AtomicBool,
+        /// The web address that ended last had lost its server.
+        cut_short: AtomicBool,
     }
 
     impl FakeState {
@@ -11212,6 +11234,10 @@ mod tests {
 
         fn last_place(&self) -> Option<f64> {
             *lock(&self.0.last_place)
+        }
+
+        fn cut_short(&self) -> bool {
+            self.0.cut_short.load(Ordering::SeqCst)
         }
 
         fn broke_off(&self, _source: &PlaylistItem) -> bool {

@@ -1,5 +1,6 @@
 //! Tracks, delays and the A-B loop belong to one file (#1662), over the real libmpv.
 
+mod live_statistics;
 mod page_repeat;
 
 use super::*;
@@ -530,24 +531,28 @@ const PAGE: &str = "https://www.youtube.com/watch?v=fixture1804";
 const OTHER: &str = "https://www.youtube.com/watch?v=fixture1805";
 
 /// Answers every request with a part of `file`, as a host of streams does.
-fn stream_host(file: Vec<u8>) -> u16 {
+/// `av1` is what it has under that address, and `file` all the rest.
+fn stream_host(file: Vec<u8>, av1: Vec<u8>) -> u16 {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let file = Arc::new(file);
+    let files = Arc::new([file, av1]);
     thread::spawn(move || {
         for socket in listener.incoming() {
             let Ok(mut socket) = socket else { return };
-            let file = Arc::clone(&file);
+            let files = Arc::clone(&files);
             thread::spawn(move || {
                 let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
-                let mut from = 0;
+                let (mut from, mut file) = (0, &files[0]);
                 while let Some(Ok(line)) = lines.next()
                     && !line.is_empty()
                 {
                     let line = line.to_ascii_lowercase();
                     if let Some(range) = line.strip_prefix("range: bytes=") {
                         from = range.split('-').next().unwrap().parse().unwrap();
+                    }
+                    if line.starts_with("get /av1") {
+                        file = &files[1];
                     }
                 }
                 let (size, rest) = (file.len(), &file[from.min(file.len())..]);
@@ -567,7 +572,7 @@ fn stream_host(file: Vec<u8>) -> u16 {
 }
 
 impl Player {
-    /// Pages that all have the same picture in H.264 and in AV1. yt-dlp knows them only in H.264,
+    /// Pages that all have one picture in H.264 and one in AV1, which is longer. yt-dlp knows them only in H.264,
     /// or not at all.
     fn with_pages(yt_dlp_answers: bool) -> Self {
         use okp_core::url_resolver::{Av1Video, UrlResolverMode, parse_yt_dlp_json};
@@ -575,7 +580,9 @@ impl Player {
         let PlaylistItem::Local(song) = &player.song else {
             unreachable!()
         };
-        let port = stream_host(fs::read(song).unwrap());
+        let av1 = player.root.path().join("av1.wav");
+        silence(&av1, 70);
+        let port = stream_host(fs::read(song).unwrap(), fs::read(av1).unwrap());
         let root = player.root.path().join("data");
         super::av1_choice::install_tools(&root);
         let reply = format!(

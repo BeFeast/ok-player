@@ -21,7 +21,7 @@ struct NowPlayingView: View {
             if link.phase == .connected, let advice = link.advice {
                 Label(advice.text, systemImage: "lock.open").font(.footnote).foregroundStyle(Color(.warning)).padding(.bottom, 8)
             }
-            Button { model.sheet = .players } label: {
+            Button { model.goHome() } label: {
                 PlayerLabel().padding(.horizontal, 14).frame(height: 44)
                     .background(Color(.surfaceRaised), in: Capsule()).contentShape(Capsule())
             }
@@ -40,7 +40,8 @@ struct NowPlayingView: View {
             Spacer()
             Text("Now Playing").font(.subheadline.weight(.semibold)).foregroundStyle(Color(.textMuted))
             Spacer()
-            Color.clear.frame(width: 44, height: 44)
+            Button(action: model.openFeedback) { Image(systemName: "exclamationmark.bubble").font(.headline).frame(width: 44, height: 44) }
+                .accessibilityLabel("Send Feedback")
         }
         .padding(.top, 16)
         .padding(.horizontal, -10)

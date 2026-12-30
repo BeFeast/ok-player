@@ -672,6 +672,7 @@ fn report(loaded: bool) -> Report<'static> {
     Report {
         loaded,
         end_failed: false,
+        arriving: None,
         title: None,
     }
 }
@@ -2849,6 +2850,7 @@ fn only_a_file_that_another_one_leads_to_and_that_loads_loses_the_mark_of_a_priv
             loaded: true,
             status: PlaybackStatus::Playing,
             time_pos: Some(0.0),
+            arriving: None,
             duration: Some(7200.0),
             end_reason: None,
             end_failed: false,
@@ -3038,6 +3040,7 @@ fn waiting_report(loaded: bool, status: PlaybackStatus) -> EngineReport {
         loaded,
         status,
         time_pos: Some(0.0),
+        arriving: None,
         duration: Some(300.0),
         end_reason: None,
         end_failed: false,
@@ -3460,6 +3463,125 @@ fn what_was_chosen_for_a_waiting_page_outlives_an_open_that_was_refused() {
     history.record_choice(speed, Instant::now());
     history.open_dispatched(other.clone(), false, Explicit);
     assert_eq!(history.open_dispatched(other, true, Explicit), None);
+}
+
+/// #1762: the last look at a file that closes. The engine is not seeking any more by then.
+#[test]
+fn a_file_that_closes_keeps_the_place_that_was_reached() {
+    let root = unique_temp_dir("okp-history-closes");
+    let film = "/media/film.mkv";
+    let opened = |name: &str| {
+        let dir = root.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let harness = Harness::new(&dir);
+        harness.open(film);
+        harness.load(7200.0, vec![]);
+        harness.play_to(600.0);
+        harness
+    };
+    // Its server should have answered by then.
+    let seek = || SeekUnderWay::since(Instant::now() - SeekUnderWay::ANSWERS_WITHIN);
+    let seeks = |harness: &Harness, arriving: bool| {
+        harness.publish(
+            |now| {
+                now.playback.time_pos = Some(3600.0);
+                now.seeking = arriving;
+                now.arriving = arriving.then(seek);
+            },
+            vec![],
+        );
+    };
+    let place = |harness: &Harness| harness.saved(film).map(|entry| entry.position);
+
+    // It never arrived: `seeking` alone is over.
+    let harness = opened("never");
+    seeks(&harness, true);
+    harness.publish(|now| now.seeking = false, vec![]);
+    let _ = harness.dispatch(Command::Close {});
+    assert_eq!(place(&harness), Some(600.0));
+
+    // It arrived, and the listener closes at once.
+    let harness = opened("arrived");
+    seeks(&harness, true);
+    seeks(&harness, false);
+    let _ = harness.dispatch(Command::Close {});
+    assert_eq!(place(&harness), Some(3600.0));
+
+    // The honest end after a seek.
+    let harness = opened("ends");
+    seeks(&harness, true);
+    seeks(&harness, false);
+    harness.play_to(7199.5);
+    harness.publish(|_| {}, vec![end_of_file(vec![])]);
+    assert!(harness.saved(film).is_some_and(|entry| entry.finished));
+}
+
+/// The clock is at the target before the picture is there. A viewer who leaves then has the target as
+/// their place, but not while the film stays open and not from a server that has gone.
+#[test]
+fn a_viewer_who_leaves_during_a_seek_has_its_target_as_their_place() {
+    let root = unique_temp_dir("okp-history-leaves");
+    let film = "https://example.org/film.mp4";
+    let other = "https://example.org/other.mp4";
+    let limit = SeekUnderWay::ANSWERS_WITHIN;
+    let seeks = |harness: &Harness, status_paused: bool, waited: Duration| {
+        harness.publish(
+            |now| {
+                now.playback.time_pos = Some(3600.0);
+                now.playback.paused = status_paused;
+                now.seeking = true;
+                now.arriving = Some(SeekUnderWay::since(Instant::now() - waited));
+            },
+            vec![],
+        );
+    };
+    for (number, leaves) in ["close", "another", "quit"].into_iter().enumerate() {
+        for paused in [false, true] {
+            // The room before the limit is for a busy machine.
+            for (waited, place) in [
+                (Duration::ZERO, 3600.0),
+                (limit - Duration::from_secs(1), 3600.0),
+                (limit, 600.0),
+            ] {
+                let what = format!("{number}-{paused}-{}", waited.as_millis());
+                let dir = root.path().join(&what);
+                fs::create_dir(&dir).unwrap();
+                let harness = Harness::new(&dir);
+                harness.open(film);
+                harness.load(7200.0, vec![]);
+                harness.play_to(600.0);
+                // An earlier seek has waited for longer. The last one counts.
+                seeks(&harness, paused, limit * 2);
+                seeks(&harness, paused, waited);
+                match leaves {
+                    "close" => drop(harness.dispatch(Command::Close {})),
+                    "another" => harness.open(other),
+                    _ => drop(harness.dispatch(Command::CloseForQuit {
+                        queue_incomplete: false,
+                    })),
+                }
+                let saved = harness.saved(film).map(|entry| entry.position);
+                assert_eq!(saved, Some(place), "{leaves} {what}");
+            }
+        }
+    }
+    // The connection breaks at once: the viewer has not left.
+    let dir = root.path().join("breaks");
+    fs::create_dir(&dir).unwrap();
+    let harness = Harness::new(&dir);
+    harness.open(film);
+    harness.load(7200.0, vec![]);
+    harness.play_to(600.0);
+    seeks(&harness, false, Duration::ZERO);
+    let failed = okp_mpv::MpvEvent::EndFile {
+        reason: okp_mpv::EndFileReason::Error(-13),
+        path: None,
+        diagnostic_messages: vec![],
+        last_duration: None,
+    };
+    harness.publish(|_| {}, vec![failed]);
+    let _ = harness.dispatch(Command::Close {});
+    assert_eq!(harness.saved(film).map(|entry| entry.position), Some(600.0));
 }
 
 /// #1809: what the viewer chose for a film that waited for Play is stored nowhere, and comes with its

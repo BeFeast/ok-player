@@ -323,6 +323,67 @@ final class PhoneTests: XCTestCase {
         XCTAssertTrue(session.isOpen)
     }
 
+    /// A report of the viewer has these times.
+    func testTheTimesOfAFilmFromAPrivateSessionOrAnotherAccountAreForgotten() async throws {
+        let (session, _, _) = try await playing()
+        XCTAssertNotNil(session.opening.picture)
+        XCTAssertTrue(session.stop())
+        XCTAssertNotNil(session.opening.picture, "those of the last film stay")
+        await session.setPrivate(true)
+        XCTAssertEqual(session.opening, TVOpening())
+        _ = try await film(session)
+        XCTAssertNotNil(session.opening.picture)
+        await session.setPrivate(false)
+        XCTAssertEqual(session.opening, TVOpening(), "of the film in the private session")
+        _ = try await film(session)
+        await session.signOut()
+        XCTAssertEqual(session.opening, TVOpening())
+    }
+
+    func testAFilmThatOpensAgainCountsFromThatAttempt() async throws {
+        let session = makeSession()
+        let start = ContinuousClock.now
+        var now = start
+        session.clock = { now }
+        await session.pair()
+        await session.show(["films"])
+        await session.playChosen("film", from: 0, resumes: true, wanted: { true }) { XCTFail($0) }
+        let request = try XCTUnwrap(session.presentation)
+
+        // A copy fails and the encoded stream follows: the viewer waits for both.
+        now = start + .seconds(1)
+        _ = await session.stream(request)
+        now = start + .seconds(9)
+        XCTAssertEqual(session.answer(.player, request, safe: false), .encode)
+        session.releaseStream(request)
+        _ = await session.stream(request, safe: true)
+        now = start + .seconds(12)
+        session.reached(.picture, request)
+        XCTAssertEqual(session.opening.url, 9000)
+        XCTAssertEqual(session.opening.picture, 12_000)
+
+        // Hours later it goes on, after a sleep, and then with a stream that was lost.
+        for (hours, leave) in [(2, { session.setAsleep(true); session.setAsleep(false) }), (5, { session.lostStream(request) })] {
+            now = start + .seconds(hours * 3600)
+            leave()
+            now += .seconds(600)
+            _ = await session.stream(request)
+            now += .seconds(2)
+            session.reached(.picture, request)
+            XCTAssertEqual(session.opening.url, 0)
+            XCTAssertEqual(session.opening.picture, 2000)
+        }
+
+        // It fails, the viewer reads that, and tries again.
+        session.reportFailure(request, at: .player)
+        session.releaseStream(request)
+        now += .seconds(60)
+        _ = await session.stream(request)
+        now += .seconds(3)
+        session.reached(.picture, request)
+        XCTAssertEqual(session.opening.picture, 3000)
+    }
+
     func testAnAppleTVSaysNothingOfAllThat() async throws {
         let session = makeSession(own: false)
         await session.pair()
