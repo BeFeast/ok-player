@@ -340,7 +340,13 @@ struct TVReplayLibrary: View {
             case .active:
                 foreground = true
                 if let backgroundTime, let suspended {
-                    let shouldPlay = backgroundTime.shouldPlay(wasPlaying: suspended.wasPlaying)
+                    let (elapsed, awake) = backgroundTime.durations()
+                    let shouldPlay = TVReplayResume.shouldPlay(
+                        wasPlaying: suspended.wasPlaying, elapsed: elapsed, awake: awake
+                    )
+                    Self.log.notice(
+                        "Foreground replay: elapsed \(String(describing: elapsed), privacy: .public), awake \(String(describing: awake), privacy: .public), play \(shouldPlay, privacy: .public)"
+                    )
                     self.suspended = (suspended.video, suspended.seconds, shouldPlay)
                 }
                 backgroundTime = nil

@@ -35,10 +35,10 @@ enum TVReplayResume {
         private let awake = SuspendingClock.now
         private let elapsed = ContinuousClock.now
 
-        func shouldPlay(wasPlaying: Bool) -> Bool {
+        func durations() -> (elapsed: Duration, awake: Duration) {
             let elapsed = self.elapsed.duration(to: .now)
             let awake = self.awake.duration(to: .now)
-            return TVReplayResume.shouldPlay(wasPlaying: wasPlaying, elapsed: elapsed, awake: awake)
+            return (elapsed, awake)
         }
     }
 
