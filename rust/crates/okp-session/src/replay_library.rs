@@ -1024,13 +1024,17 @@ mod tests {
         }
 
         fn poll(&mut self, generation: u64, seconds: f64) {
+            self.poll_playback(generation, seconds, true);
+        }
+
+        fn poll_playback(&mut self, generation: u64, seconds: f64, playing: bool) {
             self.library.poll_at(
                 Sample {
                     generation,
                     url: Some(URL),
                     position: Some(seconds),
                     duration: Some(7200.0),
-                    playing: true,
+                    playing,
                     excluded: false,
                 },
                 None,
@@ -1148,19 +1152,36 @@ mod tests {
         fixture.library.videos = vec![playable(30_000, 7)];
         fixture.library.refresh_at = Some(fixture.now + Duration::from_secs(3600));
         fixture.poll(1, 30.0);
-        fixture.poll(2, 5.0);
         fixture.video(30_000, 7);
-        fixture.until(2, 5.0, |library| {
-            library
-                .active
-                .as_ref()
-                .is_some_and(|watching| watching.last_sync.is_some())
-        });
-        assert_eq!(fixture.cursor(), None);
+        fixture.until(1, 30.0, |library| library.worker.is_none());
+        assert_eq!(fixture.cursor(), Some(7));
+
+        fixture.now += RETRY_INTERVAL;
+        fixture.poll(1, 35.0);
+        fixture.poll_playback(2, 0.0, false);
         fixture.video(30_000, 7);
-        fixture.until(2, 5.0, |library| library.worker.is_none());
+        let body = fixture.answer(
+            "PUT /v1/videos/abcdefghijk/progress ",
+            "200 OK",
+            serde_json::json!(playable(35_000, 8)),
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"position_ms": 35000, "expected_revision": 7})
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fixture.library.worker.is_some() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+            fixture.poll_playback(2, 0.0, false);
+        }
         assert_eq!(fixture.cursor(), None);
         assert_eq!(fixture.library.active.as_ref().unwrap().generation, 2);
+
+        fixture.poll(2, 1.0);
+        fixture.video(35_000, 8);
+        fixture.until(2, 1.0, |library| library.worker.is_none());
+        assert_eq!(fixture.cursor(), None);
     }
 
     #[test]
