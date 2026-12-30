@@ -1821,7 +1821,8 @@ mod tests {
             dialog.send.emit_clicked();
             run_until(watched);
             assert!(!dialog.connection.get_visible());
-            jobs::deny(&mut state.borrow_mut(), SERVER, "Check the token.");
+            let asked = state.borrow().scribe_send.jobs.tokens.clone();
+            jobs::deny(&mut state.borrow_mut(), &asked, SERVER, "Check the token.");
             run_until(|| !dialog.busy());
             assert_eq!(dialog.banner_title.text(), "Scribe denied access");
             assert!(dialog.connection.get_visible() && dialog.send.get_visible());
