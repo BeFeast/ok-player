@@ -3602,3 +3602,78 @@ fn only_what_was_added_after_an_album_was_chosen_goes_behind_it() {
         }
     });
 }
+
+/// #1762: with a real engine and the polls of the window. The server goes away in the middle of a
+/// song: a card, and Play begins where it stopped, as Retry does.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_song_that_is_cut_short_goes_on_with_play() {
+    use network_media::MediaLoadState::{Failed, Playing};
+    on_gtk_thread(|| {
+        // More than the engine and the system hold on the way.
+        let films = vec![film(FILM, "A Night at Sea")];
+        let server = Server::start_with(films, matroska(1800, "eng"));
+        server.host.music.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        let small = [
+            ("demuxer-max-bytes".to_owned(), "65536".to_owned()),
+            ("demuxer-max-back-bytes".to_owned(), "0".to_owned()),
+        ];
+        let state = player.state.borrow();
+        state.mpv.as_ref().unwrap().apply_options(&small).unwrap();
+        drop(state);
+        let song = player.play_album();
+        let toast = crate::StatusToast::new();
+        let look = || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
+            crate::playlist_ops::refresh_history(&player.state);
+            crate::playlist_ops::poll_playlist(&player.state);
+            crate::playlist_ops::sync_round(&player.state, Instant::now());
+        };
+        let load = || player.state.borrow().media_load_state;
+        let place = || player.playback().time_pos;
+        player.until("the song plays", || {
+            look();
+            load() == Playing && place().is_some_and(|at| at > 0.2)
+        });
+        assert!(crate::playback::seek_absolute(&player.state, 20.0));
+        player.until("further on", || {
+            look();
+            place().is_some_and(|at| at > 20.3)
+        });
+        server.host.away.store(true, Ordering::SeqCst);
+        assert!(crate::playback::seek_absolute(&player.state, 1500.0));
+        player.until("the card", || {
+            look();
+            load() == Failed
+        });
+        assert_eq!(player.card(), okp_core::jellyfin::SONG_BROKE_OFF);
+        assert_eq!(player.stream(), song);
+        let played = {
+            let state = player.state.borrow();
+            state.mpv.as_ref().unwrap().last_place().unwrap()
+        };
+        assert!(played > 20.0 && played < 60.0, "{played}");
+        // Pause of the desktop has nothing to pause, and does not try again.
+        crate::mpris::set_playback_paused(&player.state, true);
+        assert_eq!(load(), Failed);
+        // The server is still away. Play says so again.
+        assert!(crate::playback::play_or_pause(&player.state));
+        assert_ne!(load(), Failed);
+        player.until("another card", || {
+            look();
+            load() == Failed
+        });
+        server.host.away.store(false, Ordering::SeqCst);
+        crate::mpris::set_playback_paused(&player.state, false);
+        player.until("it goes on", || {
+            look();
+            load() == Playing && place().is_some_and(|at| at > 0.0)
+        });
+        let at = place().unwrap();
+        assert!((at - played).abs() < 1.5, "{at}, not {played}");
+        assert_eq!(player.stream(), song);
+        server.never_heard_of_playback();
+    });
+}

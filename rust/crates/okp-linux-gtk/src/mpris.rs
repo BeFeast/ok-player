@@ -224,6 +224,13 @@ pub(crate) fn route_mpris_open_uri(state: &Rc<RefCell<PlayerState>>, uri: String
 }
 
 pub(crate) fn set_playback_paused(state: &Rc<RefCell<PlayerState>>, paused: bool) {
+    // The engine is idle then and says nothing of a pause, and the desktop shows one.
+    if crate::playback::is_failed_song(&state.borrow()) {
+        if !paused {
+            crate::playback::play_failed_song(state);
+        }
+        return;
+    }
     let should_toggle = {
         let state = state.borrow();
         let Some(mpv) = state.mpv.as_ref() else {

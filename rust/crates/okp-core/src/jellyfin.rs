@@ -64,10 +64,10 @@ pub use direct::saved::{
 pub use direct::stream_read;
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening, broke_off,
-    chosen_in_private, direct_play_title, discard_music_stream, goes_on, initial_tracks,
-    is_direct_play, is_resume_placeholder, is_sidecar_choice, is_withdrawn_song, load_options,
-    opens_again, outlives_policy, played, private_session_over, queued_music_album,
-    queued_music_track, resume_pin, starts_over,
+    chosen_in_private, direct_play_title, discard_music_stream, goes_on, hold_break,
+    initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice, is_song,
+    is_withdrawn_song, load_options, opens_again, outlives_policy, played, private_session_over,
+    queued_music_album, queued_music_track, resume_pin, starts_over,
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
@@ -81,6 +81,8 @@ use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
 pub use viewing::{Places, place_kept, place_left};
 
+/// What the listener reads when the server went away in the middle of a song.
+pub const SONG_BROKE_OFF: &str = "The connection was lost before the end of the song.";
 /// What the viewer reads when the place in the open film is not kept any more.
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
 pub use subtitle_audio::subtitle_audio;

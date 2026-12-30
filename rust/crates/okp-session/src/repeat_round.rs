@@ -24,15 +24,17 @@ const SETTLED: Duration = Duration::from_secs(2);
 
 /// The connection ended before the film did.
 pub const BROKE_OFF: &str = "The connection was lost before the end of the film.";
+/// The same for a song of the library.
+pub use okp_core::jellyfin::SONG_BROKE_OFF;
 /// The film did not start again.
 pub const NOT_STARTED: &str =
     "The film could not start again. Open it again from where you found it.";
 
-/// What the card says of [`BROKE_OFF`] and [`NOT_STARTED`]: the reason itself, and not that the
-/// film could not be opened. None for any other text.
+/// What the card says of a break and of [`NOT_STARTED`]: the reason itself, and not that the film
+/// could not be opened. None for any other text.
 #[must_use]
 pub fn failure(message: &str) -> Option<PlaybackFailureDiagnostic> {
-    [BROKE_OFF, NOT_STARTED]
+    [BROKE_OFF, SONG_BROKE_OFF, NOT_STARTED]
         .contains(&message)
         .then(|| PlaybackFailureDiagnostic {
             message: message.to_owned(),
@@ -52,6 +54,15 @@ pub fn repeats_in_place(source: &PlaylistItem) -> bool {
 #[must_use]
 pub fn broke_off(source: &PlaylistItem) -> bool {
     matches!(source, PlaylistItem::Url(url) if okp_core::jellyfin::broke_off(url))
+}
+
+/// [`BROKE_OFF`] or [`SONG_BROKE_OFF`].
+#[must_use]
+pub fn reason(source: &PlaylistItem) -> &'static str {
+    match source {
+        PlaylistItem::Url(url) if okp_core::jellyfin::is_song(url) => SONG_BROKE_OFF,
+        _ => BROKE_OFF,
+    }
 }
 
 /// One look at the engine.

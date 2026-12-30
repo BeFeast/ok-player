@@ -90,6 +90,12 @@ unsafe extern "C" fn read(cookie: *mut c_void, buffer: *mut c_char, count: u64) 
         return -1;
     };
     let Ok(data) = reader.read_chunk(count.min(isize::MAX as u64) as usize) else {
+        let held = reader.held();
+        // Nothing of the stream is locked while the player is waited for.
+        drop(reader);
+        if let Some(held) = held {
+            held.wait(|| cookie.cancelled.load(Ordering::Acquire));
+        }
         return -1;
     };
     if cookie.cancelled.load(Ordering::Acquire) {
