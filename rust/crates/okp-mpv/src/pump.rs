@@ -23,6 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use libc::{c_char, c_void};
+use okp_core::web_stream::{LastSeen, is_lost_connection, is_web_address};
 
 use crate::ffi;
 use crate::player::{
@@ -130,6 +131,10 @@ pub(crate) struct Snapshot {
     sought: Option<Instant>,
     /// When libmpv last came to an end that was none, because the stream had broken.
     false_end: Option<Instant>,
+    /// The last of a web address that libmpv reads by itself, until the next file starts.
+    web: LastSeen,
+    /// The file that ended last was one, and its connection was lost before the end.
+    cut_short: bool,
 }
 
 /// A clock that shows the same for longer stands still.
@@ -190,8 +195,10 @@ impl Snapshot {
             let plays = self.run.map(|(since, last, _)| (since, last));
             okp_core::jellyfin::goes_on(location, self.sought, plays);
         }
-        // One step can also be the last picture that libmpv looks for at a false end.
-        if !self.broke_off() || self.run.is_some_and(|(_, _, steps)| steps > 1) {
+        // One step can also be the last picture that libmpv looks for at a false end. A web server that
+        // was lost once can be so again, and then a seek arrives where nothing ever plays.
+        let doubtful = self.broke_off() || self.web.lost;
+        if !doubtful || self.run.is_some_and(|(_, _, steps)| steps > 1) {
             self.place = Some(at);
             if let Some(location) = &self.location {
                 let second = self.secondary_subtitle_id;
@@ -230,6 +237,8 @@ impl Default for Snapshot {
             run: None,
             sought: None,
             false_end: None,
+            web: LastSeen::default(),
+            cut_short: false,
         }
     }
 }
@@ -435,6 +444,11 @@ impl EventPump {
     /// Where the open file, or the one that has just ended, was last played or put.
     pub(crate) fn place(&self) -> Option<f64> {
         lock(&self.shared.snapshot).place
+    }
+
+    /// Whether the file that has just ended is a web address whose connection was lost.
+    pub(crate) fn cut_short(&self) -> bool {
+        lock(&self.shared.snapshot).cut_short
     }
 
     /// The open film goes back to its beginning.
@@ -893,6 +907,9 @@ fn drain_events(
                     }
                 }
                 if let Some(message) = log_message(event) {
+                    if is_lost_connection(&message) {
+                        lock(&shared.snapshot).web.lost = true;
+                    }
                     {
                         let mut messages = lock(&shared.diagnostic_messages);
                         if messages.len() == 24 {
@@ -945,6 +962,8 @@ fn drain_events(
                     snapshot.run = None;
                     snapshot.sought = None;
                     snapshot.false_end = None;
+                    snapshot.web = LastSeen::default();
+                    snapshot.cut_short = false;
                 }
                 if let Some(start_file) =
                     unsafe { event.data.cast::<ffi::mpv_event_start_file>().as_ref() }
@@ -1067,6 +1086,13 @@ fn drain_events(
                     .and_then(|playback| playback.duration)
                     .filter(|duration| duration.is_finite() && *duration > 0.0)
                     .or_else(|| lock(&shared.last_duration).take());
+                {
+                    let mut snapshot = lock(&shared.snapshot);
+                    snapshot.web.duration = last_duration;
+                    snapshot.cut_short = reason.is_eof()
+                        && snapshot.location.as_deref().is_some_and(is_web_address)
+                        && snapshot.web.cut_short();
+                }
                 lifecycle.push_for(
                     MpvEvent::EndFile {
                         reason,
@@ -1392,6 +1418,13 @@ fn is_settled(seeking: bool, eof_reached: Option<&str>) -> bool {
     !seeking && eof_reached == Some("no")
 }
 
+/// Whether the file closes before its last seek has arrived. `arriving`: the seek was under way at the
+/// look before this one. A seek that had arrived by then leaves the clock at a real place, and so does
+/// a file that is closed while it plays. No seek at all is left once a file answers again.
+fn never_arrived(arriving: bool, eof_reached: Option<&str>) -> bool {
+    arriving && eof_reached.is_none()
+}
+
 /// Read the current values off the background thread and publish them. Scalars
 /// are cheap and refreshed on every wakeup; the heavier lists are only re-read
 /// when a change flagged them, so playback ticks stay lightweight.
@@ -1420,6 +1453,13 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
     // Read after the clock: one that has jumped to the end is already seeking or at the end then.
     let at_end = reader.get_string("eof-reached").ok().flatten();
     let settled = is_settled(playback_diagnostics.seeking, at_end.as_deref());
+    // Only here is anybody interested: libmpv unloads the file before it says that it has ended.
+    let web = lock(&shared.snapshot)
+        .location
+        .as_deref()
+        .is_some_and(is_web_address);
+    let [read, size] = ["stream-pos", "file-size"]
+        .map(|name| web.then(|| reader.get_i64(name).ok().flatten()).flatten());
     let subtitle_scale = reader.subtitle_scale().unwrap_or(1.0);
     let speed = reader.speed().unwrap_or(1.0);
     let secondary_subtitle_id = reader.secondary_subtitle_id().unwrap_or_default();
@@ -1442,9 +1482,17 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
                 trace = Some(sample);
             }
         }
+        if web {
+            let seen = &mut snapshot.web;
+            seen.position = playback.time_pos.or(seen.position);
+            seen.read = read.or(seen.read);
+            seen.size = size.or(seen.size);
+        }
         snapshot.playback = playback;
         snapshot.moves_to(playback.time_pos, settled, Instant::now());
+        let before = snapshot.playback_diagnostics.arriving();
         snapshot.playback_diagnostics = playback_diagnostics;
+        snapshot.playback_diagnostics.never_arrived = never_arrived(before, at_end.as_deref());
         snapshot.avsync = avsync;
         snapshot.ab_loop = ab_loop;
         snapshot.ab_loop_writes = ab_loop_writes;
@@ -1952,6 +2000,35 @@ mod tests {
         assert!(!is_settled(true, Some("no")));
         assert!(!is_settled(false, Some("yes")));
         assert!(!is_settled(false, None));
+    }
+
+    /// While it closes, the engine is not seeking any more and its clock is still at the target.
+    #[test]
+    fn a_file_that_closes_in_the_middle_of_a_seek_never_got_there() {
+        let mut arriving = false;
+        let mut look = |seeking: bool, eof: Option<&str>| {
+            let now = PlaybackDiagnostics {
+                seeking,
+                never_arrived: never_arrived(arriving, eof),
+                ..PlaybackDiagnostics::default()
+            };
+            arriving = now.arriving();
+            arriving
+        };
+        assert!(!look(false, Some("no")), "it plays");
+        assert!(look(true, Some("no")), "the seek waits");
+        assert!(look(false, None), "and the file closes");
+        assert!(look(false, None), "however often one looks");
+        assert!(!look(false, Some("no")), "the next file plays");
+        assert!(!look(false, None), "closed while it plays");
+        look(false, Some("no"));
+        assert!(look(true, Some("no")));
+        assert!(!look(false, Some("no")), "this one arrives");
+        assert!(!look(false, None), "and is closed at once");
+        look(false, Some("no"));
+        look(true, Some("no"));
+        assert!(!look(false, Some("yes")), "a seek to the end arrives there");
+        assert!(!look(false, None));
     }
 
     /// The server refuses a seek and is back at once. libmpv says that this is the end, takes it

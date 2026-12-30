@@ -307,6 +307,12 @@ impl ShellHistory {
         self.history.save_progress(&mut self.queue, Instant::now());
     }
 
+    /// The connection was lost at `place`, which is saved now.
+    pub fn cut_short(&mut self, place: f64) {
+        self.history.cut_short(place);
+        self.save_progress();
+    }
+
     /// The media closed: save its progress and follow nothing.
     pub fn close(&mut self) {
         self.history.save_progress(&mut self.queue, Instant::now());
@@ -781,6 +787,64 @@ mod tests {
             Some(80.0),
             "a pause saves at once"
         );
+    }
+
+    /// #1762: the server hangs on a seek for longer than two saves are apart, and is gone then.
+    #[test]
+    fn the_target_of_a_seek_is_no_place_before_it_is_reached() {
+        let film = PlaylistItem::Url("https://example.org/film.mp4".into());
+        let at = |status, at| EngineReport {
+            status,
+            time_pos: Some(at),
+            duration: Some(7200.0),
+            ..EngineReport::default()
+        };
+        let place = |history: &ShellHistory| history.store().resume_position_for_source(&film);
+        for pauses in [false, true] {
+            let mut history = ShellHistory::in_memory();
+            let start = Instant::now();
+            let after = |seconds| start + Duration::from_secs(seconds);
+            history.prepare(&film, None);
+            history.dispatched(film.clone(), true, HistoryOpenIntent::Explicit);
+            let _ = history.refresh_at(loaded(), start);
+            let _ = history.refresh_at(at(PlaybackStatus::Playing, 600.0), after(1));
+            for seconds in 2..30 {
+                let paused = pauses && seconds > 4;
+                let status = [PlaybackStatus::Playing, PlaybackStatus::Paused][usize::from(paused)];
+                let waits = EngineReport {
+                    arriving: true,
+                    ..at(status, 3600.0)
+                };
+                let _ = history.refresh_at(waits, after(seconds));
+            }
+            assert_eq!(place(&history), Some(600.0), "pauses {pauses}");
+            history.cut_short(600.0);
+            assert_eq!(place(&history), Some(600.0), "pauses {pauses}");
+        }
+        // One that arrives is a place, on a pause too.
+        for status in [PlaybackStatus::Playing, PlaybackStatus::Paused] {
+            let mut history = ShellHistory::in_memory();
+            let start = Instant::now();
+            let after = |seconds| start + Duration::from_secs(seconds);
+            history.prepare(&film, None);
+            history.dispatched(film.clone(), true, HistoryOpenIntent::Explicit);
+            let _ = history.refresh_at(loaded(), start);
+            let _ = history.refresh_at(at(PlaybackStatus::Playing, 600.0), after(1));
+            let _ = history.refresh_at(at(status, 600.0), after(2));
+            let waits = EngineReport {
+                arriving: true,
+                ..at(status, 3600.0)
+            };
+            let _ = history.refresh_at(waits, after(3));
+            let _ = history.refresh_at(at(status, 3600.0), after(20));
+            history.save_progress();
+            assert_eq!(place(&history), Some(3600.0), "{status:?}");
+            // A short look back, and a break there, leave it alone.
+            let _ = history.refresh_at(at(PlaybackStatus::Playing, 100.0), after(21));
+            let _ = history.refresh_at(at(PlaybackStatus::Playing, 101.0), after(22));
+            history.cut_short(101.0);
+            assert_eq!(place(&history), Some(3600.0), "{status:?}");
+        }
     }
 
     #[test]

@@ -102,6 +102,8 @@ pub(crate) struct Report<'a> {
     pub(crate) loaded: bool,
     /// The end of file that ended the current media carried an error.
     pub(crate) end_failed: bool,
+    /// See [`EngineReport::arriving`].
+    pub(crate) arriving: bool,
     /// The engine's title for the current media.
     pub(crate) title: Option<&'a str>,
 }
@@ -115,6 +117,9 @@ pub struct EngineReport {
     pub loaded: bool,
     pub status: PlaybackStatus,
     pub time_pos: Option<f64>,
+    /// `time_pos` is the target of a seek that is under way. A server can keep it waiting for long and
+    /// then be gone, so it is no place of the viewer yet.
+    pub arriving: bool,
     pub duration: Option<f64>,
     /// Why the current media ended, once it has (`status` is `Ended`).
     pub end_reason: Option<EndReason>,
@@ -935,6 +940,7 @@ impl SessionHistory {
             loaded: report.loaded,
             status: snapshot.status,
             time_pos: snapshot.time_pos,
+            arriving: report.arriving,
             duration: snapshot.duration,
             end_reason: snapshot.end_reason,
             end_failed: report.end_failed,
@@ -973,6 +979,7 @@ impl SessionHistory {
             loaded,
             status,
             time_pos,
+            arriving,
             duration,
             end_reason,
             end_failed,
@@ -1043,6 +1050,7 @@ impl SessionHistory {
         match status {
             PlaybackStatus::Playing | PlaybackStatus::Paused => {
                 if let (Some(position), Some(duration)) = (time_pos, duration)
+                    && !arriving
                     && position.is_finite()
                     && duration.is_finite()
                     && duration > 0.0
@@ -1097,6 +1105,15 @@ impl SessionHistory {
         self.save_progress(queue, Instant::now());
         if let Some(writer) = &self.writer {
             writer.wait_idle();
+        }
+    }
+
+    /// The connection was lost, and the open media was last played at `place`. What was seen of it
+    /// later is the target of a seek that never arrived.
+    pub(crate) fn cut_short(&mut self, place: f64) {
+        let sample = self.current.as_mut().and_then(|it| it.sample.as_mut());
+        if let Some((position, _)) = sample.filter(|_| place.is_finite()) {
+            *position = place;
         }
     }
 

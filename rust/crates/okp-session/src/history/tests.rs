@@ -672,6 +672,7 @@ fn report(loaded: bool) -> Report<'static> {
     Report {
         loaded,
         end_failed: false,
+        arriving: false,
         title: None,
     }
 }
@@ -2849,6 +2850,7 @@ fn only_a_file_that_another_one_leads_to_and_that_loads_loses_the_mark_of_a_priv
             loaded: true,
             status: PlaybackStatus::Playing,
             time_pos: Some(0.0),
+            arriving: false,
             duration: Some(7200.0),
             end_reason: None,
             end_failed: false,
@@ -3038,6 +3040,7 @@ fn waiting_report(loaded: bool, status: PlaybackStatus) -> EngineReport {
         loaded,
         status,
         time_pos: Some(0.0),
+        arriving: false,
         duration: Some(300.0),
         end_reason: None,
         end_failed: false,
@@ -3460,4 +3463,53 @@ fn what_was_chosen_for_a_waiting_page_outlives_an_open_that_was_refused() {
     history.record_choice(speed, Instant::now());
     history.open_dispatched(other.clone(), false, Explicit);
     assert_eq!(history.open_dispatched(other, true, Explicit), None);
+}
+
+/// #1762: the last look at a file that closes. The engine is not seeking any more by then.
+#[test]
+fn a_file_that_closes_keeps_the_place_that_was_reached() {
+    let root = unique_temp_dir("okp-history-closes");
+    let film = "/media/film.mkv";
+    let opened = |name: &str| {
+        let dir = root.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let harness = Harness::new(&dir);
+        harness.open(film);
+        harness.load(7200.0, vec![]);
+        harness.play_to(600.0);
+        harness
+    };
+    let seeks = |harness: &Harness, arriving: bool| {
+        harness.publish(
+            |now| {
+                now.playback.time_pos = Some(3600.0);
+                now.seeking = arriving;
+                now.arriving = arriving;
+            },
+            vec![],
+        );
+    };
+    let place = |harness: &Harness| harness.saved(film).map(|entry| entry.position);
+
+    // It never arrived: `seeking` alone is over.
+    let harness = opened("never");
+    seeks(&harness, true);
+    harness.publish(|now| now.seeking = false, vec![]);
+    let _ = harness.dispatch(Command::Close {});
+    assert_eq!(place(&harness), Some(600.0));
+
+    // It arrived, and the listener closes at once.
+    let harness = opened("arrived");
+    seeks(&harness, true);
+    seeks(&harness, false);
+    let _ = harness.dispatch(Command::Close {});
+    assert_eq!(place(&harness), Some(3600.0));
+
+    // The honest end after a seek.
+    let harness = opened("ends");
+    seeks(&harness, true);
+    seeks(&harness, false);
+    harness.play_to(7199.5);
+    harness.publish(|_| {}, vec![end_of_file(vec![])]);
+    assert!(harness.saved(film).is_some_and(|entry| entry.finished));
 }

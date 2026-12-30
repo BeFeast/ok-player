@@ -268,9 +268,21 @@ pub struct PlaybackDiagnostics {
     pub paused_for_cache: bool,
     /// A seek can wait for a remote keyframe without pausing for cache.
     pub seeking: bool,
+    /// The file is being closed in the middle of a seek. `seeking` is over by then, and the clock can
+    /// still be at the target, which was never reached.
+    pub never_arrived: bool,
     /// mpv's `cache-buffering-state`: how far, in percent (0-100), the cache
     /// has refilled towards resuming playback; `None` without a cache.
     pub cache_buffering_state: Option<i64>,
+}
+
+impl PlaybackDiagnostics {
+    /// The clock is at the target of a seek that is under way, or that never arrived: nobody has been
+    /// there yet.
+    #[must_use]
+    pub fn arriving(&self) -> bool {
+        self.seeking || self.never_arrived
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -559,6 +571,7 @@ impl RawReader {
             core_idle: self.get_flag("core-idle")?.unwrap_or(false),
             paused_for_cache: self.get_flag("paused-for-cache")?.unwrap_or(false),
             seeking: self.get_flag("seeking")?.unwrap_or(false),
+            never_arrived: false, // takes the look before this one, so the pump knows
             cache_buffering_state: self.get_i64("cache-buffering-state")?,
         })
     }
@@ -1943,6 +1956,12 @@ impl Mpv {
     /// arrived.
     pub fn last_place(&self) -> Option<f64> {
         self.pump.as_ref()?.place()
+    }
+
+    /// Whether the file that ended last is a web address that libmpv read by itself, and its server
+    /// went away before the end: see [`okp_core::web_stream`].
+    pub fn cut_short(&self) -> bool {
+        self.pump.as_ref().is_some_and(EventPump::cut_short)
     }
 
     fn shown(&self, mut playback: PlaybackState) -> PlaybackState {
