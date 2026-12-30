@@ -1156,6 +1156,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         state.private_switches += 1;
     }
     state.private_session = enabled;
+    state.replay_cache.set_private(enabled);
     state.remote.set_private(enabled);
     if enabled {
         crate::thumbnails::suspend_poster_generation();
@@ -1260,6 +1261,11 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     let subtitles = state.server_film.memory.lock_to_clear()?;
     let playing = current_history_source(state);
     let removed = state.history.clear_persisted(playing.as_ref())?;
+    state
+        .replay_cache
+        .session_cache()
+        .replay_library
+        .clear_history(state.source_generation, state.current_url.as_deref());
     crate::playlist_ops::keep_pictures_with_history(state); // none of what plays from here on
     let posters = url_posters(state);
     posters.history_cleared();

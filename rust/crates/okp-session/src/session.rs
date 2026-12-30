@@ -414,6 +414,7 @@ struct YoutubeHandoff {
 struct ActiveCachedReplay {
     format_selector: Option<String>,
     version: QuarantineVersion,
+    public_download: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -726,6 +727,10 @@ impl Session {
             Some(config.cache_dir.clone()),
             mpv_options,
         );
+        lock(&session.shared.state)
+            .replay_cache
+            .replay_library
+            .load_settings(&config.config_dir);
         let prewarm = !okp_core::queue_resume::may_have_pending_queue(&config.config_dir);
         {
             let mut state = lock(&session.shared.state);
@@ -1078,6 +1083,9 @@ impl Session {
             wakeup: Mutex::new(None),
             running: AtomicBool::new(true),
         });
+        lock(&shared.state)
+            .replay_cache
+            .set_private(private_at_init);
         // Publish the engine's initial state (volume, speed) without waiting for
         // the first engine change.
         shared.signal.notify();
@@ -1277,6 +1285,29 @@ impl Session {
                     };
                     self.shared.signal.notify();
                     if cancelled {
+                        DispatchResult::Applied {}
+                    } else {
+                        DispatchResult::NoOp {}
+                    }
+                }
+                ReplayCacheAction::SaveSharedCopy { url }
+                | ReplayCacheAction::DeleteSharedCopy { url } => {
+                    let mut state = lock(&self.shared.state);
+                    let source = state.machine.machine().snapshot().source.clone();
+                    if matches!(source, Some(PlaylistItem::Url(ref active)) if active == url)
+                        && !state.is_replay_policy_isolated(Some(url))
+                    {
+                        let operation = match action {
+                            ReplayCacheAction::SaveSharedCopy { .. } => {
+                                crate::replay_library::Action::Save
+                            }
+                            _ => crate::replay_library::Action::Delete,
+                        };
+                        state
+                            .replay_cache
+                            .replay_library
+                            .manage_copy(url, operation);
+                        self.shared.signal.notify();
                         DispatchResult::Applied {}
                     } else {
                         DispatchResult::NoOp {}
@@ -3712,6 +3743,7 @@ impl State {
                 _ => None,
             },
             self.next_replay_wake(now),
+            self.replay_cache.replay_library.next_wake(now),
         ]
         .into_iter()
         .flatten()
@@ -3778,10 +3810,28 @@ impl State {
         let result = self.history.act(action, &mut self.queue);
         if !matches!(result, HistoryActionResult::Failed { .. }) {
             match action {
-                HistoryAction::Remove { source } => self
-                    .url_posters
-                    .source_removed(&source.to_item(), self.history.store()),
-                HistoryAction::Clear {} => self.url_posters.history_cleared(),
+                HistoryAction::Remove { source } => {
+                    let item = source.to_item();
+                    self.url_posters.source_removed(&item, self.history.store());
+                    if let PlaylistItem::Url(url) = &item {
+                        let active =
+                            self.machine.machine().snapshot().source.as_ref() == Some(&item);
+                        self.replay_cache
+                            .replay_library
+                            .forget_history(url, active.then_some(self.source_generation));
+                    }
+                }
+                HistoryAction::Clear {} => {
+                    self.url_posters.history_cleared();
+                    let snapshot = self.machine.machine().snapshot();
+                    let url = match snapshot.source.as_ref() {
+                        Some(PlaylistItem::Url(url)) => Some(url.as_str()),
+                        _ => None,
+                    };
+                    self.replay_cache
+                        .replay_library
+                        .clear_history(self.source_generation, url);
+                }
                 _ => {}
             }
         }
@@ -5007,7 +5057,7 @@ impl State {
             self.queue.push(Event::YoutubeAccess { event });
         }
         if self.machine.machine().status().is_active()
-            && let Some(metadata) = self.url_resolver.take_guest_metadata()
+            && let Some((metadata, signed_in)) = self.url_resolver.take_guest_metadata()
             && matches!(self.machine.machine().snapshot().source.as_ref(),
                 Some(PlaylistItem::Url(url)) if url == &metadata.original_url)
         {
@@ -5023,7 +5073,20 @@ impl State {
             {
                 current.update_details(full);
             }
-            if !self.is_replay_policy_isolated(Some(&metadata.original_url)) {
+            if signed_in {
+                if let Some(active) = self.active_resolved_meta.as_mut() {
+                    active.authenticated_or_isolated = true;
+                }
+                self.replay_cache.disarm_generation(self.source_generation);
+            }
+            if !signed_in && !self.is_replay_policy_isolated(Some(&metadata.original_url)) {
+                self.replay_cache.replay_library.remember_metadata(
+                    self.source_generation,
+                    &metadata,
+                    self.url_resolver
+                        .replay_format_for(&metadata.original_url)
+                        .as_deref(),
+                );
                 self.page_details.record(&metadata.original_url, &metadata);
             }
             if !self.history.is_private() && !self.playlist.is_guest() {
@@ -5219,6 +5282,15 @@ impl State {
                         self.load = entry;
                         if resolved.is_live {
                             self.handle_policy_flip(engine, "resolved stream is live");
+                        }
+                        if !policy_isolated {
+                            self.replay_cache.replay_library.remember_metadata(
+                                self.source_generation,
+                                &resolved,
+                                self.url_resolver
+                                    .replay_format_for(&completion.original_url)
+                                    .as_deref(),
+                            );
                         }
                         self.active_resolved_meta = Some(ActiveResolvedMeta {
                             url: completion.original_url.clone(),
@@ -5668,6 +5740,7 @@ impl State {
                                 self.replay_active_candidate = Some(ActiveCachedReplay {
                                     format_selector: effective_selector.clone(),
                                     version: candidate_version,
+                                    public_download: verified.acquired.public_download,
                                 });
                                 self.replay_cache
                                     .note_acquired(&verify.url, effective_selector);
@@ -5861,6 +5934,30 @@ impl State {
             &demand,
             self.resolved_is_live,
         );
+        self.replay_cache
+            .poll_replay_library(crate::replay_library::Sample {
+                generation: self.source_generation,
+                url: current_url.as_deref(),
+                position: snapshot_time_pos,
+                duration: demand.duration,
+                playing: self.machine.machine().status() == PlaybackStatus::Playing
+                    && !self.end_failed
+                    && !demand.buffering
+                    && !demand.waiting_for_playback
+                    && !demand.resolving
+                    && !demand.guest_start_held,
+                excluded: isolated
+                    || self.resolved_is_live
+                    || self
+                        .replay_active_candidate
+                        .as_ref()
+                        .is_some_and(|cached| !cached.public_download),
+            });
+        if let Some(notice) = self.replay_cache.replay_library.take_notice() {
+            self.queue.push(Event::Notice {
+                text: notice.to_owned(),
+            });
+        }
         for notice in outcome.notices {
             self.queue.push(Event::Notice { text: notice });
         }
@@ -6867,6 +6964,7 @@ impl State {
             self.replay_active_candidate = Some(ActiveCachedReplay {
                 format_selector: effective_selector,
                 version: candidate_version,
+                public_download: verified.acquired.public_download,
             });
             self.pending_ab_loop_restore = preserved
                 .ab_loop
@@ -7413,6 +7511,7 @@ impl State {
         self.replay_active_candidate = Some(ActiveCachedReplay {
             format_selector: effective_selector,
             version: commit.candidate_version,
+            public_download: verified.acquired.public_download,
         });
         self.ab_loop = commit.preserved.ab_loop;
         self.pending_ab_loop_restore = commit.preserved.ab_loop.is_active().then(|| {
@@ -8265,12 +8364,42 @@ impl State {
         };
         let resolved = self.volume.resolve(command, observed_volume, muted);
         // And a subtitle size nudge becomes the size it stands for.
-        let resolved = self.tracks.resolve(&resolved).into_owned();
+        let mut resolved = self.tracks.resolve(&resolved).into_owned();
         if let Some(message) = tracks::invalid_argument(&resolved) {
             return DispatchResult::Rejected {
                 reason: RejectReason::InvalidArgument,
                 message,
             };
+        }
+        let mut shared_start = None;
+        if intent == HistoryOpenIntent::Explicit
+            && !paused
+            && !load_options.same_page
+            && !load_options.replaces_copy
+            && self.relaunch.page.is_none()
+            && let Command::Open {
+                source,
+                resume_from,
+                ..
+            } = &mut resolved
+            && source.kind == SourceKind::Url
+            && self.replay_cache.is_enabled()
+            && !self.is_open_policy_isolated(self.history.is_private(), Some(&source.location))
+            && !(self.end_failed
+                && self.machine.machine().snapshot().source.as_ref() == Some(&source.to_item()))
+        {
+            let library = &mut self.replay_cache.replay_library;
+            library.begin_open(
+                &source.location,
+                crate::replay_library::ReplayOpenCause::User,
+            );
+            if resume_from.is_none()
+                && let Some(start) =
+                    library.start_for_user_open(&source.location, self.history.resume_enabled())
+            {
+                *resume_from = start.seconds();
+                shared_start = Some((source.location.clone(), start));
+            }
         }
         let command = self.prepare(&resolved);
         let Route::Player(core) = command.route() else {
@@ -8895,6 +9024,13 @@ impl State {
                 {
                     self.url_resolver.lookup_title(video_id);
                 }
+            }
+            if engine_result.is_ok()
+                && let Some((url, start)) = shared_start.take()
+            {
+                self.replay_cache
+                    .replay_library
+                    .note_opened(self.source_generation, &url, start);
             }
             if engine_result.is_ok()
                 && let Some(partial) = partial_open.take()
@@ -10033,6 +10169,9 @@ impl State {
                     && error.is_none()
                     && !self.history.awaiting_play()
                 {
+                    self.replay_cache
+                        .replay_library
+                        .finished(self.source_generation);
                     self.playlist.end_of_file();
                 }
                 // No library keeps the place of a song.

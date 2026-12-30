@@ -171,6 +171,8 @@ struct Entry {
     file_revision: Option<FileRevision>,
     #[serde(default)]
     companion_tracks: Option<CompanionTracks>,
+    #[serde(default)]
+    public_download: bool,
 }
 
 impl Entry {
@@ -361,6 +363,7 @@ pub struct AcquiredReplay {
     pub path: PathBuf,
     pub extension: String,
     pub byte_len: u64,
+    pub public_download: bool,
     pub pin: ReplayCachePin,
 }
 
@@ -385,6 +388,7 @@ pub struct PinnedReplayCandidate {
     pub version: QuarantineVersion,
     pub content_fingerprint: Option<String>,
     pub metadata: Option<CachedMediaMetadata>,
+    pub public_download: bool,
     pub companion_tracks: Option<PinnedCompanionTracks>,
     pub pin: ReplayCachePin,
 }
@@ -406,6 +410,7 @@ impl PinnedReplayCandidate {
                 path: self.path,
                 extension: self.extension,
                 byte_len: self.bytes,
+                public_download: self.public_download,
                 pin: self.pin,
             },
             metadata: self.metadata,
@@ -673,9 +678,14 @@ pub struct ReplayCacheStaging {
     source_url: String,
     format_selector: Option<String>,
     max_bytes: u64,
+    public_download: bool,
 }
 
 impl ReplayCacheStaging {
+    pub fn record_public_download(&mut self, public: bool) {
+        self.public_download = public;
+    }
+
     pub fn download_target(&self) -> DownloadTarget {
         DownloadTarget {
             staging_directory: self.directory.clone(),
@@ -806,6 +816,7 @@ impl ReplayCache {
             source_url: source_url.into(),
             format_selector: format_selector.map(str::to_owned),
             max_bytes: available,
+            public_download: false,
         })
     }
 
@@ -1038,6 +1049,7 @@ impl ReplayCache {
             quarantined: false,
             file_revision: Some(committed_rev),
             companion_tracks: companion_records,
+            public_download: staging.public_download,
         };
         let new_version = entry.version();
         let canonical_key = replay_source_key(&staging.source_url);
@@ -1220,6 +1232,7 @@ impl ReplayCache {
             version,
             content_fingerprint: entry.content_fingerprint,
             metadata: entry.media_meta,
+            public_download: entry.public_download,
             companion_tracks,
             pin: ReplayCachePin {
                 inner: Arc::clone(&self.inner),

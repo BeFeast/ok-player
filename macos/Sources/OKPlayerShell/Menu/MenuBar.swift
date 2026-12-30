@@ -20,6 +20,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// The registry command each provider-filled submenu stands for.
     private var dynamic: [ObjectIdentifier: String] = [:]
     private var primaryRows: [NSMenuItem] = []
+    private var replayLibraryRows: [NSMenuItem] = []
 
     /// `openRecent` and `history` are the items other parts of the app provide for
     /// File > Open Recent and File > History…; nil leaves them out.
@@ -145,6 +146,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// session's state now, and a provider's submenu is filled again.
     func menuNeedsUpdate(_ menu: NSMenu) {
         commands.invalidate()
+        if menu === menus[.file] {
+            replayLibraryRows.forEach { item in
+                if item.menu === menu { menu.removeItem(item) }
+            }
+            replayLibraryRows = playerTarget?.replayLibraryMenuItems() ?? []
+            replayLibraryRows.forEach { menu.addItem($0) }
+        }
         if menu === menus[.subtitles] {
             for entry in primaryRows where entry.menu === menu { menu.removeItem(entry) }
             primaryRows = []

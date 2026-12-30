@@ -331,6 +331,7 @@ pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     state.current_file = None;
     state.current_url = None;
     state.server_subtitles.clear();
+    state.replay_authenticated = false;
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
@@ -402,6 +403,62 @@ pub(crate) fn load_link_url(state: &Rc<RefCell<PlayerState>>, url: String) {
     );
 }
 
+fn shared_position_for_user_open(
+    state: &mut PlayerState,
+    split: &mut UrlStart,
+    intent: okp_core::history::HistoryOpenIntent,
+    private: bool,
+) -> Option<okp_core::replay_library::ReplayStart> {
+    if intent != okp_core::history::HistoryOpenIntent::Explicit
+        || private
+        || state.private_session
+        || state.opening_from_private
+        || state.lane_opening
+        || state.url_resolver.isolates_replay(&split.url)
+        || !state.settings.replay_cache_enabled()
+        || state.media_load_state == network_media::MediaLoadState::Failed
+            && state.current_url.as_deref() == Some(split.url.as_str())
+    {
+        return None;
+    }
+    let explicit = split.start.is_some()
+        || state
+            .next_launch_directives
+            .as_ref()
+            .is_some_and(|directive| directive.resume_seconds.is_some());
+    let resume = state.settings.resume_enabled();
+    let library = &mut state.replay_cache.session_cache().replay_library;
+    library.begin_open(
+        &split.url,
+        okp_session::replay_library::ReplayOpenCause::User,
+    );
+    if explicit {
+        return None;
+    }
+    let start = library.start_for_user_open(&split.url, resume)?;
+    split.start = start.seconds();
+    Some(start)
+}
+
+fn note_shared_position(
+    state: &Rc<RefCell<PlayerState>>,
+    before: u64,
+    start: Option<okp_core::replay_library::ReplayStart>,
+) {
+    let mut state = state.borrow_mut();
+    if let Some(start) = start
+        && state.source_generation != before
+        && let Some(url) = state.current_url.clone()
+    {
+        let generation = state.source_generation;
+        state
+            .replay_cache
+            .session_cache()
+            .replay_library
+            .note_opened(generation, &url, start);
+    }
+}
+
 fn load_media_url_with_intent(
     state: &Rc<RefCell<PlayerState>>,
     url: String,
@@ -412,7 +469,11 @@ fn load_media_url_with_intent(
         let state = state.borrow();
         state.private_session || state.opening_from_private
     };
-    open_url_with_intent(state, split_start_time(&url), intent, arm_replay, private);
+    let mut split = split_start_time(&url);
+    let before = state.borrow().source_generation;
+    let start = shared_position_for_user_open(&mut state.borrow_mut(), &mut split, intent, private);
+    open_url_with_intent(state, split, intent, arm_replay, private);
+    note_shared_position(state, before, start);
 }
 
 /// Pictures of the chapters and of the timeline are kept on the disk only for a file that History
@@ -477,11 +538,18 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     if !is_media_url(&url) {
         return false;
     }
-    let split = split_start_time(&url);
+    let mut split = split_start_time(&url);
     if crate::queue_resume::plays_waiting_page(state, &split.url, split.start) {
         return true;
     }
     choose(state);
+    let before = state.borrow().source_generation;
+    let start = shared_position_for_user_open(
+        &mut state.borrow_mut(),
+        &mut split,
+        okp_core::history::HistoryOpenIntent::Explicit,
+        false,
+    );
 
     if !load_saved_copy(state, &split, false) {
         let private = state.borrow().private_session;
@@ -493,6 +561,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
             private,
         );
     }
+    note_shared_position(state, before, start);
     true
 }
 
@@ -579,6 +648,7 @@ pub(crate) fn load_saved_copy(
             mpv.set_media_source(None);
         }
         state.resolved_url_title = replay_title;
+        state.replay_authenticated = !cached.public_download;
         state.replay_engine_path = Some(path);
         state.replay_cache_pin = Some(cached.pin);
     }
@@ -1548,11 +1618,24 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                 Ok(())
             });
             state.resolved_playback = playback;
+            let authenticated = completion.is_authenticated();
             if matches!(result, Some(Ok(())))
                 && let Ok(resolved) = completion.outcome
             {
+                state.replay_authenticated = authenticated;
                 state.current_engine_entry = state.resolved_playback.active_entry();
                 state.resolved_engine_url = target;
+                if !authenticated && !names_nothing(&state) {
+                    let generation = state.source_generation;
+                    let format = configured_url_load_options(&state.settings, &url)
+                        .ytdl_format()
+                        .map(str::to_owned);
+                    state
+                        .replay_cache
+                        .session_cache()
+                        .replay_library
+                        .remember_metadata(generation, &resolved, format.as_deref());
+                }
                 state.resolved_url_title = resolved.title;
                 state.resolved_youtube = resolved.youtube;
                 state.resolved_web_page = resolved.web_page;
@@ -1636,9 +1719,22 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
 
 fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
     let guest_metadata = state.borrow_mut().url_resolver.take_guest_metadata();
-    if let Some(metadata) = guest_metadata {
+    if let Some((metadata, signed_in)) = guest_metadata {
         let mut player = state.borrow_mut();
         if player.current_url.as_deref() == Some(metadata.original_url.as_str()) {
+            player.replay_authenticated |= signed_in;
+            if !names_nothing(&player)
+                && !player.replay_authenticated
+                && !player.url_resolver.isolates_replay(&metadata.original_url)
+            {
+                let generation = player.source_generation;
+                let options = configured_url_load_options(&player.settings, &metadata.original_url);
+                player
+                    .replay_cache
+                    .session_cache()
+                    .replay_library
+                    .remember_metadata(generation, &metadata, options.ytdl_format());
+            }
             if !metadata.chapters.is_empty()
                 && let Some(mpv) = player.mpv.as_ref()
             {
@@ -1988,6 +2084,7 @@ pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: 
 
 /// Load an item the playlist chose. `save_previous` marks a user's choice; an automatic advance
 /// passes false.
+#[cfg(test)]
 pub(crate) fn load_playlist_item(
     state: &Rc<RefCell<PlayerState>>,
     item: PlaylistItem,
@@ -2027,7 +2124,11 @@ pub(crate) fn load_chosen_item(
             if let Some(page) = page {
                 split.url = page.into_url();
             }
+            let before = state.borrow().source_generation;
+            let start =
+                shared_position_for_user_open(&mut state.borrow_mut(), &mut split, intent, private);
             let loaded = load_media_url_source(state, &split, intent, None, private);
+            note_shared_position(state, before, start);
             // A page URL an `ok-player:` link queued arms the replay cache when it is reached,
             // exactly as it would have had the link opened it.
             // Nothing of a private queue is left on the disk.
@@ -2259,6 +2360,22 @@ pub(crate) fn current_item_ended(
             refresh_history(state);
         }
         finish_current_progress(state, entry, path, duration);
+    }
+    let path_matches = path.is_none_or(|path| current_engine_path_matches(state, path));
+    {
+        let mut state = state.borrow_mut();
+        if entry.is_none_or(|entry| state.current_engine_entry == Some(entry))
+            && path_matches
+            && !names_nothing(&state)
+            && !state.history.awaiting_play()
+        {
+            let generation = state.source_generation;
+            state
+                .replay_cache
+                .session_cache()
+                .replay_library
+                .finished(generation);
+        }
     }
     advance_playlist_on_eof(state)
 }
@@ -2594,6 +2711,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.resolved_web_page = None;
     reset_storyboard_state(state);
     state.presented_generation = None;
+    state.replay_authenticated = false;
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.replay_cache.source_changed();

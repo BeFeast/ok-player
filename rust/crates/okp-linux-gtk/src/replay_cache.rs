@@ -15,10 +15,14 @@ pub(crate) struct ReplayCacheRuntime {
 
 impl Default for ReplayCacheRuntime {
     fn default() -> Self {
-        Self::new(
+        let mut runtime = Self::new(
             thumbnails::cache_base(),
             find_executable(youtube_open::YOUTUBE_RESOLVER),
-        )
+        );
+        if let Some(folder) = crate::settings::settings_path().parent() {
+            runtime.cache.replay_library.load_settings(folder);
+        }
+        runtime
     }
 }
 
@@ -155,7 +159,7 @@ impl ReplayCacheRuntime {
         self.cache.set_enabled(enabled);
     }
 
-    fn set_private(&mut self, private_session: bool) {
+    pub(crate) fn set_private(&mut self, private_session: bool) {
         self.cache.set_private(private_session);
     }
 
@@ -220,6 +224,47 @@ pub(crate) fn poll_replay_cache(state: &Rc<RefCell<PlayerState>>, status_toast: 
         snapshot.4,
         snapshot.5,
     );
+    {
+        let mut state = state.borrow_mut();
+        let observed = state
+            .mpv
+            .as_ref()
+            .map(|mpv| mpv.observed_playback_with_diagnostics());
+        let playback = observed.as_ref().map(|(playback, _)| playback);
+        let blocked = crate::playlist_ops::names_nothing(&state)
+            || state.opening_from_private
+            || state.replay_authenticated
+            || !state.settings.replay_cache_enabled()
+            || snapshot
+                .1
+                .as_deref()
+                .is_some_and(|url| state.url_resolver.isolates_replay(url));
+        let generation = state.source_generation;
+        let playing = snapshot.3
+            && observed.as_ref().is_some_and(|(p, d)| {
+                !p.paused && !d.core_idle && !d.paused_for_cache && !d.seeking
+            });
+        state
+            .replay_cache
+            .cache
+            .poll_replay_library(okp_session::replay_library::Sample {
+                generation,
+                url: snapshot.1.as_deref(),
+                position: playback.and_then(|p| p.time_pos),
+                duration: snapshot.2,
+                playing,
+                excluded: blocked || playback.is_some_and(|p| p.seekable == Some(false)),
+            });
+    }
+    if let Some(notice) = state
+        .borrow_mut()
+        .replay_cache
+        .cache
+        .replay_library
+        .take_notice()
+    {
+        status_toast.show(notice);
+    }
     report_replay_cache_status(state);
     if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
         for notice in &notices {
@@ -283,6 +328,96 @@ pub(crate) fn set_replay_cache_private_session(
 
 pub(crate) fn shutdown_replay_cache(state: &Rc<RefCell<PlayerState>>) {
     state.borrow_mut().replay_cache.shutdown();
+}
+
+pub(crate) fn append_library_actions(
+    rows: &gtk::Box,
+    focus_rows: &Rc<RefCell<Vec<gtk::Button>>>,
+    popover: &gtk::Popover,
+    parent: &gtk::ApplicationWindow,
+    state: &Rc<RefCell<PlayerState>>,
+) {
+    use okp_core::replay_library::State;
+    use okp_session::replay_library::Action;
+
+    let (url, saved) = {
+        let state = state.borrow();
+        if crate::playlist_ops::names_nothing(&state) || !state.settings.replay_cache_enabled() {
+            return;
+        }
+        let Some(url) = state.current_url.clone() else {
+            return;
+        };
+        match state
+            .replay_cache
+            .cache
+            .replay_library
+            .video(&url)
+            .map(|video| video.state)
+        {
+            Some(State::Ready) => (url, false),
+            Some(State::Saved) => (url, true),
+            _ => return,
+        }
+    };
+    let label = gtk::Label::new(Some(if saved {
+        "Saved in YouTube Library"
+    } else {
+        "On Replay Server"
+    }));
+    label.set_xalign(0.0);
+    rows.append(&label);
+    for (title, action) in [
+        ("Save to YouTube Library", Action::Save),
+        ("Delete from Replay Server…", Action::Delete),
+    ] {
+        if saved && matches!(action, Action::Save) {
+            continue;
+        }
+        let row = gtk::Button::with_label(title);
+        let state = Rc::clone(state);
+        let url = url.clone();
+        let popover = popover.clone();
+        let parent = parent.clone();
+        row.connect_clicked(move |_| {
+            popover.popdown();
+            let state = Rc::clone(&state);
+            let url = url.clone();
+            let submit = move || {
+                let mut state = state.borrow_mut();
+                if !crate::playlist_ops::names_nothing(&state) {
+                    state
+                        .replay_cache
+                        .cache
+                        .replay_library
+                        .manage_copy(&url, action);
+                }
+            };
+            if matches!(action, Action::Delete) {
+                gtk::AlertDialog::builder()
+                    .modal(true)
+                    .message("Delete this video from the replay server?")
+                    .detail("The shared copy will be removed for every device.")
+                    .buttons(["Cancel", "Delete"])
+                    .cancel_button(0)
+                    .default_button(0)
+                    .build()
+                    .choose(
+                        Some(&parent),
+                        None::<&gtk::gio::Cancellable>,
+                        move |choice| {
+                            if choice == Ok(1) {
+                                submit();
+                            }
+                        },
+                    );
+            } else {
+                submit();
+            }
+        });
+        rows.append(&row);
+        focus_rows.borrow_mut().push(row);
+    }
 }
 
 #[cfg(test)]

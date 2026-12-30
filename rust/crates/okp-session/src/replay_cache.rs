@@ -51,13 +51,23 @@ use crate::replay_share::{
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReplayCacheAction {
     /// Turn replay caching on or off and persist the preference.
-    SetEnabled { enabled: bool },
+    SetEnabled {
+        enabled: bool,
+    },
     /// Set the replay cache byte budget, persist it, and evict excess unpinned entries.
-    SetLimit { max_bytes: u64 },
+    SetLimit {
+        max_bytes: u64,
+    },
     /// Cancel an active background replay download, if one is running.
     CancelDownload {},
     /// Remove all unpinned owned replay files and abandoned partials.
     Clear {},
+    SaveSharedCopy {
+        url: String,
+    },
+    DeleteSharedCopy {
+        url: String,
+    },
 }
 
 /// High-level replay-cache state projected to Settings → Integration.
@@ -126,6 +136,8 @@ pub struct ReplayCacheView {
     pub active_source_state: ReplayCacheSourceState,
     pub active_source_label: String,
     pub last_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_copy_state: Option<okp_core::replay_library::State>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -231,6 +243,7 @@ impl ActiveReplayDownload {
 /// Replay cache runtime: policy, lazy storage, background `yt-dlp` downloads,
 /// eviction, and view projection.
 pub struct SessionReplayCache {
+    pub replay_library: crate::replay_library::ReplayLibrary,
     root: Option<PathBuf>,
     enabled: bool,
     capacity_bytes: u64,
@@ -343,6 +356,7 @@ impl SessionReplayCache {
             temporarily_rejected_versions: Vec::new(),
             cancelled_by_viewer: None,
             cancel_to_report: false,
+            replay_library: crate::replay_library::ReplayLibrary::from_environment(),
         };
         cache.status = cache.resting_status();
         cache
@@ -488,6 +502,8 @@ impl SessionReplayCache {
             return false;
         }
         self.private_session = private;
+        self.replay_library
+            .set_private(private, self.current_generation);
         if private {
             self.candidate = None;
             self.resumable = None;
@@ -506,6 +522,7 @@ impl SessionReplayCache {
 
     /// Called when the active media source is replaced or closed.
     pub fn source_changed(&mut self) {
+        self.replay_library.source_changed();
         self.candidate = None;
         self.ineligible_generation = None;
         self.disarmed_generation = None;
@@ -1403,6 +1420,10 @@ impl SessionReplayCache {
         PollOutcome { changed, notices }
     }
 
+    pub fn poll_replay_library(&mut self, sample: crate::replay_library::Sample<'_>) {
+        self.replay_library.poll(sample, self.cache.as_ref());
+    }
+
     /// The URL armed for a background save, if any.
     #[must_use]
     pub fn armed_url(&self) -> Option<&str> {
@@ -1529,12 +1550,19 @@ impl SessionReplayCache {
             active_source_state,
             active_source_label: active_source_state.label().to_owned(),
             last_notice: self.last_notice.clone(),
+            shared_copy_state: match current_source {
+                Some(PlaylistItem::Url(url)) if !self.private_session && self.enabled => {
+                    self.replay_library.video(url).map(|video| video.state)
+                }
+                _ => None,
+            },
         }
     }
 
     /// Cancel any active download, wait for the worker thread, and clean up staging. One
     /// that a Save waits for ends with that Save.
     pub fn shutdown(&mut self) {
+        self.replay_library.flush_on_shutdown();
         self.candidate = None;
         self.resumable = None;
         self.ready_for_handoff = None;
@@ -2026,6 +2054,7 @@ impl SessionReplayCache {
                                 };
                             let container_verified =
                                 media_meta.as_ref().is_some_and(|m| m.container_verified);
+                            active.staging.record_public_download(!active.with_cookies);
                             let completed = self.open_cache().map(|cache| {
                                 cache.commit_with_metadata_and_companions(
                                     active.staging,

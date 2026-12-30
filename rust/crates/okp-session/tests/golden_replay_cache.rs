@@ -119,6 +119,7 @@ fn replay_cache_commands_queries_and_events_match_their_fixtures() {
                     active_source_state: ReplayCacheSourceState::PlayingCached,
                     active_source_label: "Playing from replay cache".to_owned(),
                     last_notice: Some("Replay ready for History".to_owned()),
+                    shared_copy_state: None,
                 },
             },
         },

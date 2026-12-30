@@ -85,6 +85,7 @@ pub mod reconcile;
 pub mod repeat_round;
 #[cfg(feature = "engine")]
 pub mod replay_cache;
+pub mod replay_library;
 #[cfg_attr(not(feature = "engine"), allow(dead_code))]
 pub mod replay_share;
 pub mod save_video;
