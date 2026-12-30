@@ -143,9 +143,27 @@ final class UpNextPanelTests: XCTestCase {
         let hidden = try cell(2)
         XCTAssertEqual(hidden.textField?.stringValue, "Jellyfin item unavailable")
         XCTAssertTrue(hidden.reason.isHidden)
+        for cell in [named, hidden] {
+            let retry = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Retry" })
+            XCTAssertEqual(retry.alignmentRect(forFrame: retry.frame).width, retry.intrinsicContentSize.width, accuracy: 1)
+            XCTAssertGreaterThan(try XCTUnwrap(cell.textField).frame.width, 100)
+        }
         // The cell is used again for another row.
         named.show(upNextView(upNextPlaylist(["a.mkv", "b.mkv"], current: 0)).rows[1])
         XCTAssertTrue(named.reason.isHidden)
+    }
+
+    func testALongTitleLeavesRoomForTheReasonInACompactRow() throws {
+        let row = try unavailableRow(title: "A Night at Sea and the Long Way Home Through the Harbour of the Northern Islands")
+        for height in [40.0, 48.0] {
+            let cell = UpNextCellView()
+            cell.frame = NSRect(x: 0, y: 0, width: 300, height: height)
+            cell.show(row)
+            cell.layoutSubtreeIfNeeded()
+            XCTAssertFalse(cell.reason.isHidden)
+            XCTAssertTrue(cell.bounds.contains(cell.reason.frame), "\(cell.reason.frame) in \(height)")
+            XCTAssertTrue(cell.bounds.contains(try XCTUnwrap(cell.textField).frame))
+        }
     }
 
     func testRetrySurvivesCompactLayoutAndRejectsCommandsFromAnEarlierQueue() throws {

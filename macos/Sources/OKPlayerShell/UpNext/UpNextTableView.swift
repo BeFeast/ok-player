@@ -102,6 +102,7 @@ final class UpNextCellView: NSTableCellView {
         reason.stringValue = row.reasonBesideTitle ?? ""
         reason.isHidden = row.reasonBesideTitle == nil
         titleCenter.constant = reason.isHidden ? 0 : -8
+        title.maximumNumberOfLines = reason.isHidden ? 2 : 1 // a compact row has room for two lines in all
         if let reason = row.unavailableReason {
             stateIcon.contentTintColor = UpNextMaterial.muted
             stateIcon.image = UpNextMaterial.symbol("exclamationmark.triangle")
@@ -135,6 +136,9 @@ final class UpNextCellView: NSTableCellView {
         let button = NSButton(title: "Retry", target: self, action: #selector(retryChosen(_:)))
         button.bezelStyle = .rounded
         button.controlSize = .small
+        // The text takes the room that is left, however short it is.
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
         button.translatesAutoresizingMaskIntoConstraints = false
         addSubview(button)
         NSLayoutConstraint.activate([
