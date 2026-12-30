@@ -78,6 +78,8 @@ pub struct EngineTrack {
     pub forced: bool,
     /// By its flag, or by its title.
     pub hearing_impaired: bool,
+    /// By its flag: it also tells what is to be seen.
+    pub visual_impaired: bool,
     pub title: Option<String>,
     pub lang: Option<String>,
     pub codec: Option<String>,
@@ -207,6 +209,8 @@ pub struct TrackInfo {
     pub forced: bool,
     /// By its flag, or by its title.
     pub hearing_impaired: bool,
+    /// By its flag: it also tells what is to be seen.
+    pub visual_impaired: bool,
     pub title: Option<String>,
     pub lang: Option<String>,
 }
@@ -1074,6 +1078,7 @@ mod tests {
             default: true,
             forced: false,
             hearing_impaired: false,
+            visual_impaired: false,
             title: Some("English".to_owned()),
             lang: Some("eng".to_owned()),
         }]));
