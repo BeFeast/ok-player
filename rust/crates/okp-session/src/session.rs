@@ -102,7 +102,7 @@ use crate::seek_details::{
 use crate::settings::{self, PlaybackSettingsView, SettingsView};
 use crate::status::{self, StatusState, TimedUrlStep, UrlOpenStep};
 use crate::subtitles::{self, SubtitleAction, SubtitleActionResult, SubtitleCueStep};
-use crate::text_direction::TextDirection;
+use crate::text_direction::{Choice, TextDirection};
 use crate::tracks::{self, TrackState};
 use crate::transport::{TransportView, VolumeTarget};
 use crate::url_resolve::{SessionUrlResolver, StreamRecovery, UrlOpenUpdate};
@@ -2530,7 +2530,9 @@ impl Session {
                 if !(2..=3).contains(&language.len())
                     || !language.bytes().all(|b| b.is_ascii_lowercase())
                     || !file.is_absolute()
-                    || file.extension().is_none_or(|ext| ext != "srt")
+                    || file
+                        .extension()
+                        .is_none_or(|ext| ext != "srt" && ext != "ass")
                     || !file.is_file()
                 {
                     return rejected(RejectReason::InvalidArgument);
@@ -2644,10 +2646,13 @@ impl Session {
                         id: *id,
                         request_id: 0,
                     });
-                } else if let Err(message) = engine.select_secondary_subtitle(*id) {
-                    return DispatchResult::Subtitles {
-                        result: SubtitleActionResult::Failed { message },
-                    };
+                } else {
+                    state.before_second_subtitle(engine, *id);
+                    if let Err(message) = engine.select_secondary_subtitle(*id) {
+                        return DispatchResult::Subtitles {
+                            result: SubtitleActionResult::Failed { message },
+                        };
+                    }
                 }
                 state.interrupt_dialogue(engine);
                 state.tracks.set_asked_secondary(*id);
@@ -7183,6 +7188,7 @@ impl State {
                         self.explicit_audio_off = id.is_none();
                     }
                     let cmd = Command::SelectTrack { kind, id };
+                    self.before_subtitle(engine, &cmd);
                     match engine.forward(&cmd, request_id) {
                         Ok(_) => {
                             self.tracks.forwarded(&cmd);
@@ -7200,6 +7206,7 @@ impl State {
                     }
                 }
                 PendingSwitchAction::SelectSecondarySubtitle { id, request_id } => {
+                    self.before_second_subtitle(engine, id);
                     match engine.select_secondary_subtitle(id) {
                         Ok(()) => {
                             self.tracks.set_asked_secondary(id);
@@ -7216,6 +7223,7 @@ impl State {
                 }
                 PendingSwitchAction::AddSubtitle { path, request_id } => {
                     let cmd = Command::AddSubtitle { path };
+                    self.before_subtitle(engine, &cmd);
                     if let Err(err) = engine.forward(&cmd, request_id) {
                         Self::emit_switch_action_err(
                             &mut self.queue,
@@ -8129,6 +8137,7 @@ impl State {
         intent: HistoryOpenIntent,
         playlist_request_id: Option<u64>,
     ) -> DispatchResult {
+        self.before_subtitle(engine, command);
         self.forward_load_with_options(
             engine,
             command,
@@ -8137,6 +8146,53 @@ impl State {
             ForwardLoadOptions::default(),
             None,
         )
+    }
+
+    /// An ASS file needs its layout before the engine has it, see [`TextDirection::before`].
+    fn before_subtitle(&mut self, engine: &dyn Engine, command: &Command) {
+        let choice = match command {
+            Command::SelectTrack {
+                kind: TrackKind::Subtitle,
+                id,
+            } => id.map(|id| self.subtitle_choice(id)),
+            Command::AddSubtitle { path } => Some(match self.tracks.subtitle_from(path) {
+                Some(id) => self.subtitle_choice(id),
+                None => Choice::File(path.into()),
+            }),
+            _ => return,
+        };
+        let second = self
+            .tracks
+            .effective_secondary_subtitle_id(self.queue.published());
+        self.before_choice(engine, choice, second);
+    }
+
+    /// The same for the second subtitle, which shares the layout with the first.
+    fn before_second_subtitle(&mut self, engine: &dyn Engine, id: Option<i64>) {
+        let choice = id.map(|id| self.subtitle_choice(id));
+        let first = subtitles::primary_track_id(&self.tracks, self.queue.published());
+        self.before_choice(engine, choice, first);
+    }
+
+    fn subtitle_choice(&self, id: i64) -> Choice {
+        let codec = self.tracks.subtitle_codec(id).map(str::to_owned);
+        Choice::Track { id, codec }
+    }
+
+    /// `other` is the subtitle in the other place, first or second.
+    fn before_choice(&mut self, engine: &dyn Engine, choice: Option<Choice>, other: Option<i64>) {
+        if !engine.offers_subtitle_text_direction() {
+            return;
+        }
+        let taken = match &choice {
+            Some(Choice::Track { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let beside = other.is_some() && other != taken;
+        self.text_direction
+            .before(self.source_generation, choice, beside, |layout| {
+                engine.set_subtitle_layout(layout)
+            });
     }
 
     fn forward_load(
@@ -9407,7 +9463,9 @@ impl State {
             (TrackKind::Subtitle, picked.subtitle),
         ] {
             let Some(id) = pick else { continue };
-            if let Err(message) = engine.forward(&Command::SelectTrack { kind, id }, 0) {
+            let select = Command::SelectTrack { kind, id };
+            self.before_subtitle(engine, &select);
+            if let Err(message) = engine.forward(&select, 0) {
                 failed = Some(message);
                 continue;
             }
@@ -9425,6 +9483,7 @@ impl State {
             self.history.record_choice(choice, now);
         }
         if let Some(id) = picked.secondary_subtitle {
+            self.before_second_subtitle(engine, id);
             match engine.select_secondary_subtitle(id) {
                 Ok(()) => {
                     self.tracks.set_asked_secondary(id);
@@ -9443,9 +9502,9 @@ impl State {
     }
 
     fn select_pending_tracks(&mut self, engine: &dyn Engine) {
-        let available = &self.machine.machine().snapshot().tracks;
         for (kind, id) in std::mem::take(&mut self.pending_tracks) {
             if let Some(track_id) = id {
+                let available = &self.machine.machine().snapshot().tracks;
                 let core_kind = match kind {
                     TrackKind::Audio => CoreTrackKind::Audio,
                     TrackKind::Subtitle => CoreTrackKind::Subtitle,
@@ -9458,6 +9517,7 @@ impl State {
                 }
             }
             let select = Command::SelectTrack { kind, id };
+            self.before_subtitle(engine, &select);
             match engine.forward(&select, 0) {
                 Ok(_) => {
                     if kind == TrackKind::Audio {
@@ -9838,8 +9898,11 @@ impl State {
                 let mut error = endfile_error(reason, &diagnostic_messages)
                     .or_else(|| self.end_failure.map(|(message, _)| message.to_owned()))
                     .or_else(|| {
-                        let broke = reason == EndFileReason::Eof && self.stream_broke_off(engine);
-                        broke.then(|| repeat_round::BROKE_OFF.to_owned())
+                        let source = self.machine.machine().snapshot().source.as_ref();
+                        source
+                            .filter(|_| reason == EndFileReason::Eof)
+                            .filter(|source| engine.broke_off(source))
+                            .map(|source| repeat_round::reason(source).to_owned())
                     });
                 let current =
                     self.ends_current_media(entry, reason, error.is_some(), path.as_deref());
@@ -9889,7 +9952,10 @@ impl State {
                 }
                 self.guest_start = None;
                 // A film of the server whose connection broke has the same end as a whole one (#1762).
-                let broke = error.as_deref() == Some(repeat_round::BROKE_OFF);
+                let broke = matches!(
+                    error.as_deref(),
+                    Some(repeat_round::BROKE_OFF | repeat_round::SONG_BROKE_OFF)
+                );
                 let end_failure = self.end_failure.take();
                 engine.started_again();
                 self.round.opened();
@@ -9969,7 +10035,10 @@ impl State {
                 {
                     self.playlist.end_of_file();
                 }
-                if broke && let Some(place) = self.failed_at {
+                // No library keeps the place of a song.
+                if error.as_deref() == Some(repeat_round::BROKE_OFF)
+                    && let Some(place) = self.failed_at
+                {
                     self.queue.push(Event::FilmCutShort { place });
                 }
                 if let Some(mut message) = error {

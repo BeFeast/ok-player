@@ -42,7 +42,7 @@ pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
 /// chosen before, and is not there yet, does not open over it.
 pub(crate) fn play_or_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
     if is_over_a_failure(state) {
-        return false;
+        return play_failed_song(state);
     }
     if would_start_what_waits(state) {
         crate::playlist_ops::choose(state);
@@ -54,6 +54,22 @@ pub(crate) fn play_or_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
 /// the last choice.
 pub(crate) fn click_on_the_picture(state: &Rc<RefCell<PlayerState>>) -> bool {
     !is_over_a_failure(state) && switch_pause(state)
+}
+
+/// Play over the card of a song of the library is its Retry: its bar stays under the listener's hand,
+/// and says that the song is paused. Returns whether that is what failed.
+pub(crate) fn play_failed_song(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let song = is_failed_song(&state.borrow());
+    if song {
+        crate::playlist_ops::retry_failed_media(state);
+    }
+    song
+}
+
+pub(crate) fn is_failed_song(state: &PlayerState) -> bool {
+    state.media_load_state == network_media::MediaLoadState::Failed
+        && matches!(&state.retry_load_source, Some(network_media::LoadFailureSource::Url(url))
+            if okp_core::jellyfin::is_song(url) && state.current_url.as_ref() == Some(url))
 }
 
 /// Behind a failure card the engine has nothing to pause or to play. It would keep a pause without a

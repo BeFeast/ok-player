@@ -214,26 +214,47 @@ extension VerifyRun {
         app.tracks.dismissPopover()
         let folder = options.fixture.deletingLastPathComponent()
         let assFile = folder.appendingPathComponent("authored-native.ass")
+        let vttFile = folder.appendingPathComponent("unsearched-external.vtt")
         let srtFile = folder.appendingPathComponent("searchable-external.srt")
 
-        // 1. Add unsupported ASS external track -> search unavailable + preset applicability note.
+        // 1. An external ASS file is searched by what is said, and the presets leave its look alone.
         _ = app.tracks.addSubtitle(assFile)
         try await wait("external ASS track selected") {
-            guard let view = self.app.tracks.querySubtitles?() else { return false }
-            return view.primaryLabel.contains("ASS") || view.search.reason == "unsupported_format"
+            self.app.tracks.querySubtitles?()?.primaryLabel.contains("ASS") == true
         }
-        if let assView = app.tracks.querySubtitles?() {
-            if assView.search.available || assView.search.reason != "unsupported_format" || assView.presetApplies {
-                failures.append("subtitle_extended:unsupported_ass_gating")
+        let assView = app.tracks.querySubtitles?()
+        if assView?.search.available != true || assView?.presetApplies != false {
+            failures.append("subtitle_extended:ass_search_and_presets")
+        }
+        app.tracks.openSubtitleSearch()
+        try await wait("subtitle search panel presented for the ASS track") {
+            self.app.tracks.searchPanel?.isVisible == true
+        }
+        if let assPanel = app.tracks.searchPanel {
+            assPanel.queryField.stringValue = "native"
+            assPanel.runSearch()
+            if assPanel.matches.map(\.text) != ["NATIVE ASS LINE"] {
+                failures.append("subtitle_extended:ass_search_match")
             }
-        } else {
-            failures.append("subtitle_extended:unsupported_ass_gating")
+            assPanel.closePanel()
         }
 
-        // 2. Add supported external SRT track -> search becomes available.
+        // 2. The text of an external WebVTT file is not read: no search, with the reason.
+        _ = app.tracks.addSubtitle(vttFile)
+        try await wait("external VTT track selected") {
+            self.app.tracks.querySubtitles?()?.primaryLabel.contains("VTT") == true
+        }
+        let vttSearch = app.tracks.querySubtitles?()?.search
+        if vttSearch?.available != false || vttSearch?.reason != "unsupported_format" {
+            failures.append("subtitle_extended:unsupported_format_gating")
+        }
+
+        // An external SRT track is searched again. The search was on for the ASS track too, so the
+        // label tells that this one is selected.
         _ = app.tracks.addSubtitle(srtFile)
         try await wait("external SRT track selected and searchable") {
-            self.app.tracks.querySubtitles?()?.search.available == true
+            guard let view = self.app.tracks.querySubtitles?() else { return false }
+            return view.primaryLabel.contains("SRT") && view.search.available
         }
 
         // The indexed SRT has deterministic next and previous cues while paused.

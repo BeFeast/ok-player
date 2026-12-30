@@ -35,10 +35,18 @@ fn perform(p: &mut AlbumPlayer, req: &Value) -> Option<Value> {
             let index = usize::try_from(req["index"].as_u64()?).ok()?;
             let stream = req["stream"].as_str()?;
             // A grant can arrive behind a queue change on the serial worker.
-            if p.queue().next_request() != Some(index) {
+            if p.next_request() != Some(index) {
                 okp_core::jellyfin::discard_music_stream(stream);
             } else if !p.append(index, stream) {
+                okp_core::jellyfin::discard_music_stream(stream);
                 return None;
+            }
+        }
+        "retry" => {
+            let stream = req["stream"].as_str()?;
+            // The listener can have gone on before this grant arrived.
+            if !p.retry(stream) {
+                okp_core::jellyfin::discard_music_stream(stream);
             }
         }
         "edit" => {
@@ -66,7 +74,7 @@ fn perform(p: &mut AlbumPlayer, req: &Value) -> Option<Value> {
     let order = matches!(op, "edit" | "pause").then(|| p.queue().order());
     Some(
         json!({"order":order,"prepared":p.queue().prepared(),"index":s.index,"next":s.next,"position":s.position,"paused":s.paused,
-        "codec":s.codec,"finished":s.finished,"failed":s.failed}),
+        "codec":s.codec,"finished":s.finished,"failed":s.failed,"broken":s.broken.then_some(okp_core::jellyfin::SONG_BROKE_OFF)}),
     )
 }
 
@@ -90,6 +98,19 @@ pub unsafe extern "C" fn okp_music_request(
         .and_then(|r| perform(&mut p.0, &r))
         .and_then(|v| CString::new(v.to_string()).ok())
         .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+/// Give back a grant that no player was given: the listener has gone on before it arrived.
+///
+/// # Safety
+/// Stream must be null or valid NUL-terminated text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_music_discard(stream: *const c_char) {
+    if !stream.is_null()
+        && let Ok(stream) = unsafe { CStr::from_ptr(stream) }.to_str()
+    {
+        okp_core::jellyfin::discard_music_stream(stream);
+    }
 }
 
 /// # Safety

@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 pub(super) mod again;
 mod audio;
+mod held;
 mod music;
 pub(super) mod options;
 pub(super) mod same_file;
@@ -20,6 +21,8 @@ pub(super) mod saved;
 mod still;
 pub use again::{chosen_in_private, opens_again, played, private_session_over, starts_over};
 pub use audio::{AudioChoice, audio_choices, is_sidecar_choice};
+pub(super) use held::Held;
+pub use held::hold_break;
 pub(super) use music::Music;
 pub(super) use still::still;
 mod clip;
@@ -226,6 +229,11 @@ pub fn awaits_opening(location: &str) -> bool {
     pending()
         .get(location)
         .is_some_and(|entry| entry.created.elapsed() <= LIFETIME)
+}
+
+/// Whether `location` is a song of the library, and not a film.
+pub fn is_song(location: &str) -> bool {
+    is_direct_play(location) && (location.contains("/Music.") || saved::is_music(location))
 }
 
 /// A queued song of the library whose address a content policy or a sign-out has withdrawn.
@@ -787,6 +795,11 @@ fn remember(location: &str, began: Instant, offset: u64, count: Option<usize>) {
     }
 }
 
+/// Nothing broke at `location`.
+fn forget(location: &str) {
+    broken().retain(|it| it.location != location);
+}
+
 /// For the tests of the engine, which have no server: see [`remember`].
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
@@ -812,7 +825,7 @@ impl Opening {
         static NUMBERS: AtomicU64 = AtomicU64::new(0);
         let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
         openings().insert(location.to_owned(), number);
-        broken().retain(|it| it.location != location);
+        forget(location);
         Self {
             location: location.to_owned(),
             number,
@@ -823,6 +836,14 @@ impl Opening {
         let openings = openings();
         if openings.get(&self.location) == Some(&self.number) {
             remember(&self.location, began, offset, count);
+        }
+    }
+
+    /// The song was taken away, which is no lost connection.
+    fn refused(&self) {
+        let openings = openings();
+        if openings.get(&self.location) == Some(&self.number) {
+            forget(&self.location);
         }
     }
 }
@@ -866,11 +887,20 @@ pub fn goes_on(location: &str, sought: Option<Instant>, plays: Option<(Instant, 
     broken().retain(|it| it.location != location || !over(it));
 }
 
+/// Why a read brought nothing.
+enum Stop {
+    /// The account or its content policy has left.
+    Withdrawn,
+    Failed(Failure),
+}
+
 /// Absolute seek with a per-original RAM cache. The reader never keeps a
 /// session alive. Signing out also prevents further reads of buffered bytes.
 pub struct DirectStream {
     /// None for a sidecar or a still: nobody asks how it ended.
     opening: Option<Opening>,
+    /// The last read lost the connection.
+    failed: bool,
     _initial_subtitle: Option<super::subtitle_loader::SubtitleFile>,
     source: Original,
     offset: u64,
@@ -887,6 +917,7 @@ impl DirectStream {
     fn audio_only(source: Original) -> Self {
         Self {
             opening: None,
+            failed: false,
             source,
             _initial_subtitle: None,
             offset: 0,
@@ -923,11 +954,14 @@ impl DirectStream {
         // A queued song can wait through a long track or pause. Its bounded
         // grant follows this profile and is retired on replacement or logout.
         if matches!(entry.source.grant, Grant::Music(_)) {
-            return entry
-                .source
-                .grant
-                .active()
-                .then(|| Self::audio_only(entry.source));
+            if !entry.source.grant.active() {
+                return None;
+            }
+            again::opened(location, &entry);
+            return Some(Self {
+                opening: Some(Opening::begin(location)),
+                ..Self::audio_only(entry.source)
+            });
         }
         if entry.created.elapsed() > LIFETIME {
             return None;
@@ -961,6 +995,7 @@ impl DirectStream {
         );
         Some(Self {
             opening: Some(opening),
+            failed: false,
             _initial_subtitle: entry.initial.file,
             _audio: audio::Lease::register(location, &entry.source, entry.audio),
             _clip: clip::ClipLease::register(location, &entry.source),
@@ -992,18 +1027,47 @@ impl DirectStream {
         let read = self.read_next(limit);
         // An empty one, at the end or for nothing, says nothing about the server.
         let count = read.as_ref().ok().map(|(_, count)| *count);
+        self.failed = count.is_none();
         if count != Some(0)
             && let Some(opening) = &self.opening
         {
-            opening.remember(began, from, count);
+            if read.as_ref().is_err_and(|stop| self.is_refusal(stop)) {
+                self.failed = false;
+                opening.refused();
+            } else {
+                opening.remember(began, from, count);
+            }
         }
-        let (start, count) = read?;
+        let (start, count) = read.map_err(|stop| match stop {
+            Stop::Withdrawn => io::Error::from(io::ErrorKind::PermissionDenied),
+            Stop::Failed(failure) => io::Error::other(failure.message()),
+        })?;
         Ok(&self.cache.newest()[start..start + count])
     }
 
+    /// A song that the server or the content policy does not give any more ends as before. Only a
+    /// server that is not reached, or has no time, is a lost connection. A film does not ask.
+    fn is_refusal(&self, stop: &Stop) -> bool {
+        matches!(self.source.grant, Grant::Music(_))
+            && !matches!(
+                stop,
+                Stop::Failed(Failure::Unavailable | Failure::RateLimited)
+            )
+    }
+
+    /// The last read of this song lost the connection: see [`hold_break`].
+    pub(super) fn held(&self) -> Option<Held> {
+        let opening = self.opening.as_ref().filter(|_| self.failed)?;
+        matches!(self.source.grant, Grant::Music(_)).then(|| Held {
+            location: opening.location.clone(),
+            grant: self.source.grant.clone(),
+            server: self.source.server.clone(),
+        })
+    }
+
     /// Where the window is in the newest block of the cache, and how long it is.
-    fn read_next(&mut self, limit: usize) -> io::Result<(usize, usize)> {
-        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+    fn read_next(&mut self, limit: usize) -> Result<(usize, usize), Stop> {
+        let denied = || Stop::Withdrawn;
         let server = self
             .source
             .server
@@ -1021,7 +1085,7 @@ impl DirectStream {
             .read(self.offset, || {
                 self.reader.fetch(&mut self.source, &server, self.offset)
             })
-            .map_err(|failure| io::Error::other(failure.message()))?;
+            .map_err(Stop::Failed)?;
         if server.stopped() || !self.source.grant.active() {
             return Err(denied());
         }
