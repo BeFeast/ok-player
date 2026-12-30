@@ -3,6 +3,7 @@
 //! With libmpv 0.36 a change while a film plays builds the track on the screen anew, and the lines
 //! that have begun are gone (#1809). In the hook the tracks are known and none is on yet.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use okp_core::subtitle_sidecars::same_language;
@@ -43,8 +44,9 @@ impl LayoutRecord {
 }
 
 /// Runs in the hook, on the thread of the event pump. Whatever cannot be read leaves the layout as
-/// it is, and the session changes it later, when it sees the tracks.
-pub(crate) fn prepare(reader: &RawReader, record: &LayoutRecord) {
+/// it is, and the session changes it later, when it sees the tracks. `offered`: files that do not
+/// come on by themselves.
+pub(crate) fn prepare(reader: &RawReader, record: &LayoutRecord, offered: &[PathBuf]) {
     let Ok(tracks) = reader.tracks() else { return };
     if !tracks.iter().any(|it| it.kind == TrackKind::Subtitle) {
         return;
@@ -57,6 +59,7 @@ pub(crate) fn prepare(reader: &RawReader, record: &LayoutRecord) {
         &option("options/secondary-sid"),
         &option("options/slang"),
         now,
+        offered,
     );
     if let Some(layout) = wanted.filter(|layout| *layout != now)
         && let Err(error) = record.set(layout, |layout| reader.set_subtitle_layout(layout))
@@ -72,6 +75,7 @@ fn fitting(
     second: &str,
     languages: &str,
     now: SubtitleLayout,
+    offered: &[PathBuf],
 ) -> Option<SubtitleLayout> {
     let named = |id: &str| {
         let id = id.parse::<i64>().ok()?;
@@ -79,7 +83,7 @@ fn fitting(
         tracks.find(|it| it.kind == TrackKind::Subtitle && it.id == id)
     };
     let first = match first {
-        "auto" => by_itself(tracks, languages),
+        "auto" => by_itself(tracks, languages, offered),
         id => named(id),
     };
     let mut layout = None;
@@ -102,7 +106,7 @@ fn fitting(
 
 /// The subtitle that libmpv turns on when nobody has named one, in the order of its
 /// `select_default_track`. A wrong guess costs what no guess costs: the layout changes later.
-fn by_itself<'a>(tracks: &'a [Track], languages: &str) -> Option<&'a Track> {
+fn by_itself<'a>(tracks: &'a [Track], languages: &str, offered: &[PathBuf]) -> Option<&'a Track> {
     let languages: Vec<_> = languages
         .split(',')
         .map(str::trim)
@@ -110,21 +114,27 @@ fn by_itself<'a>(tracks: &'a [Track], languages: &str) -> Option<&'a Track> {
         .collect();
     let place = |track: &Track| {
         let own = track.lang.as_deref()?;
-        languages.iter().position(|it| same_language(it, own))
+        let at = languages.iter().position(|it| same_language(it, own))?;
+        // `pt-BR` goes before `pt-PT` for a viewer who asks for it.
+        Some((at, !languages[at].eq_ignore_ascii_case(own)))
+    };
+    let comes_on = |track: &Track| {
+        let file = track.external_filename.as_deref().map(Path::new);
+        track.external && !offered.iter().any(|it| Some(it.as_path()) == file)
     };
     tracks
         .iter()
         .filter(|track| track.kind == TrackKind::Subtitle)
         .min_by_key(|track| {
             (
-                !track.external,
-                place(track).unwrap_or(usize::MAX),
+                !comes_on(track),
+                place(track).unwrap_or((usize::MAX, true)),
                 track.forced,
                 !track.default,
                 track.id,
             )
         })
-        .filter(|track| track.external || track.default || place(track).is_some())
+        .filter(|track| comes_on(track) || track.default || place(track).is_some())
 }
 
 #[cfg(test)]
@@ -169,6 +179,12 @@ mod tests {
             forced: true,
             ..track
         };
+        let offered = [PathBuf::from("/films/Subs/English.srt")];
+        let beside = |track: Track| Track {
+            external_filename: Some("/films/Subs/English.srt".to_owned()),
+            ..file(track)
+        };
+        let of = |id, codec, lang| track(id, codec, lang);
         let sound = Track {
             kind: TrackKind::Audio,
             ..default(track(1, "ass", "eng"))
@@ -267,6 +283,27 @@ mod tests {
                 Some(FollowText),
             ),
             (
+                "a file that is only offered",
+                vec![default(ass(1)), beside(srt(2))],
+                ["auto", "no", ""],
+                FollowText,
+                Some(KeepAuthored),
+            ),
+            (
+                "only a file that is offered",
+                vec![beside(srt(1))],
+                ["auto", "no", ""],
+                KeepAuthored,
+                None,
+            ),
+            (
+                "the Portuguese that was asked for",
+                vec![of(1, "ass", "pt-PT"), of(2, "subrip", "pt-BR")],
+                ["auto", "no", "pt-BR"],
+                KeepAuthored,
+                Some(FollowText),
+            ),
+            (
                 "an ASS as the second one",
                 vec![default(srt(1)), ass(2)],
                 ["auto", "2", ""],
@@ -289,7 +326,7 @@ mod tests {
             ),
         ] {
             let [first, second, languages] = options;
-            let found = fitting(&tracks, first, second, languages, now);
+            let found = fitting(&tracks, first, second, languages, now, &offered);
             assert_eq!(found, expected, "{case}");
         }
     }

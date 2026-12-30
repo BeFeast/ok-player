@@ -1601,6 +1601,116 @@ fn what_the_viewer_chose_changes_the_layout_at_most_once_after_the_engines_guess
     }
 }
 
+/// #1809: two episodes in a row whose tracks are alike. While the second one opens, the engine still
+/// reports the tracks of the first, and has taken the layout of the second already.
+#[test]
+fn what_is_seen_while_a_film_opens_is_not_taken_for_its_own_tracks() {
+    use okp_mpv::SubtitleLayout::{self, FollowText, KeepAuthored};
+    type Case = (
+        &'static str,
+        [&'static str; 2],
+        bool,
+        SubtitleLayout,
+        &'static [SubtitleLayout],
+    );
+    // The codecs of both, whether the engine guesses before anybody looks, its guess, what is sent.
+    let cases: [Case; 6] = [
+        (
+            "an ASS after an ASS, guessed wrong",
+            ["ass", "ass"],
+            false,
+            FollowText,
+            &[KeepAuthored],
+        ),
+        (
+            "a text after a text, guessed wrong",
+            ["subrip", "subrip"],
+            false,
+            KeepAuthored,
+            &[FollowText],
+        ),
+        (
+            "the same at once",
+            ["ass", "ass"],
+            true,
+            FollowText,
+            &[KeepAuthored],
+        ),
+        (
+            "a text after an ASS, guessed right",
+            ["ass", "subrip"],
+            true,
+            FollowText,
+            &[],
+        ),
+        (
+            "an ASS after a text, guessed right",
+            ["subrip", "ass"],
+            true,
+            KeepAuthored,
+            &[],
+        ),
+        (
+            "a text after an ASS, looked at before",
+            ["ass", "subrip"],
+            false,
+            FollowText,
+            &[],
+        ),
+    ];
+    for (case, [first, second], at_once, guess, expected) in cases {
+        let dir = unique_temp_dir("okp-session-layout-opening");
+        let (session, fake) = session_with_profile(dir.path());
+        let tracks = |codec| vec![mpv_sub(2, "en", codec, false, None, true)];
+        load_file(&session, &fake, "/media/first.mkv", tracks(first));
+        let right = if first == "ass" {
+            KeepAuthored
+        } else {
+            FollowText
+        };
+        assert!(wait_for(|| {
+            session.snapshot();
+            lock(&fake.layout_now).unwrap_or(FollowText) == right
+        }));
+        lock(&fake.subtitle_layouts).clear();
+        if at_once {
+            *lock(&fake.guess_at_open) = Some(guess);
+        }
+        let _ = session.dispatch(&open("/media/second.mkv"));
+        let look = |times: usize| {
+            for _ in 0..times {
+                fake.publish(|obs| obs.playback.time_pos = None, Vec::new());
+                session.next_wake();
+                session.snapshot();
+            }
+        };
+        look(3);
+        *lock(&fake.layout_now) = Some(guess);
+        look(3);
+        assert!(
+            lock(&fake.subtitle_layouts).is_empty(),
+            "{case}, while it opens"
+        );
+        fake.publish(
+            |obs| {
+                obs.tracks = tracks(second);
+                obs.playback.duration = Some(60.0);
+                obs.playback.time_pos = Some(0.1);
+            },
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(
+            wait_for(|| session.snapshot().status == Status::Playing),
+            "{case}"
+        );
+        session.next_wake();
+        session.next_wake();
+        assert_eq!(*lock(&fake.subtitle_layouts), expected, "{case}");
+    }
+}
+
 #[test]
 fn a_layout_that_the_engine_refused_is_asked_for_again() {
     use okp_mpv::SubtitleLayout::KeepAuthored;

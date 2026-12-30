@@ -3525,7 +3525,7 @@ impl State {
         }
         // After what the viewer had chosen: a track that the film turned on by itself may go again
         // at once, and must not change the layout on its way (#1809).
-        if engine.offers_subtitle_text_direction() {
+        if engine.offers_subtitle_text_direction() && is_loaded(self.machine.machine().status()) {
             let shown = self.tracks.shown_subtitles();
             self.text_direction.engine_has(engine.subtitle_layout());
             self.text_direction
@@ -10896,6 +10896,8 @@ mod tests {
         /// What the engine has, also when a film that loaded has set it.
         layout_now: Mutex<Option<okp_mpv::SubtitleLayout>>,
         refuse_layout: AtomicBool,
+        /// What the engine takes for the next film before anybody looks again.
+        guess_at_open: Mutex<Option<okp_mpv::SubtitleLayout>>,
         no_text_direction: AtomicBool,
         subtitle_positions: Mutex<Vec<f64>>,
         subtitle_languages: Mutex<Vec<String>>,
@@ -11029,6 +11031,11 @@ mod tests {
             // libmpv reports its mute flag back, as the pump observes it.
             if let Command::SetMute { muted } = command {
                 lock(&self.0.observation).playback.mute = *muted;
+            }
+            if matches!(command, Command::Open { .. })
+                && let Some(guess) = lock(&self.0.guess_at_open).take()
+            {
+                *lock(&self.0.layout_now) = Some(guess);
             }
             if matches!(command, Command::Open { .. } | Command::Close {}) {
                 lock(&self.0.observation).ab_loop = okp_mpv::AbLoopState::default();

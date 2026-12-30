@@ -2,7 +2,7 @@
 //! selects tracks.
 
 use std::ffi::CString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 
 use okp_core::subtitle_sidecars;
@@ -57,22 +57,28 @@ pub(crate) fn handle_hook(
         let _held = Held(reader, hook.id);
         let subtitles = event.reply_userdata & SUBTITLES != 0 && auto_load_subtitles;
         let audio = event.reply_userdata & AUDIO != 0;
-        if subtitles || audio {
-            load(reader, subtitles, audio);
-        }
+        let offered = if subtitles || audio {
+            load(reader, subtitles, audio)
+        } else {
+            Vec::new()
+        };
         // After the files beside the film: libmpv prefers those.
         if event.reply_userdata & LAYOUT != 0 {
-            subtitle_layout::prepare(reader, record);
+            subtitle_layout::prepare(reader, record, &offered);
         }
     }
 }
 
-fn load(reader: &RawReader, subtitles: bool, audio: bool) {
-    let Some(path) = reader.path() else { return };
+/// Returns the subtitles that are only offered: libmpv does not turn them on for being files.
+fn load(reader: &RawReader, subtitles: bool, audio: bool) -> Vec<PathBuf> {
+    let mut offered = Vec::new();
+    let Some(path) = reader.path() else {
+        return offered;
+    };
     if path.contains("://")
         || reader.get_flag("options/autoload-files").ok().flatten() == Some(false)
     {
-        return;
+        return offered;
     }
     let native_off = |option| reader.get_string(option).ok().flatten().as_deref() == Some("no");
     let subtitles = subtitles && native_off("options/sub-auto");
@@ -85,22 +91,36 @@ fn load(reader: &RawReader, subtitles: bool, audio: bool) {
             != Some(true);
     let sidecars = subtitle_sidecars::discover_tracks(Path::new(&path), subtitles, audio);
     if sidecars.subtitles.is_empty() && sidecars.audio.is_empty() {
-        return;
+        return offered;
     }
     // File-local sub-files/audio-files may already have loaded a path.
     let existing = reader.tracks().unwrap_or_default();
     if !sidecars.audio.is_empty() {
-        add(reader, &existing, sidecars.audio, TrackKind::Audio);
+        add(
+            reader,
+            &existing,
+            sidecars.audio,
+            TrackKind::Audio,
+            &mut offered,
+        );
     }
     if !sidecars.subtitles.is_empty()
         && let Some(sid) = reader.get_string("options/sid").ok().flatten()
     {
-        add(reader, &existing, sidecars.subtitles, TrackKind::Subtitle);
+        let subtitles = sidecars.subtitles;
+        add(
+            reader,
+            &existing,
+            subtitles,
+            TrackKind::Subtitle,
+            &mut offered,
+        );
         // Restore auto/Off/the requested ID before mpv selects tracks using slang.
         if let Err(error) = reader.set_string_property("options/sid", &sid) {
             eprintln!("[okp-mpv] could not restore subtitle selection: {error}");
         }
     }
+    offered
 }
 
 fn add(
@@ -108,6 +128,7 @@ fn add(
     existing: &[Track],
     mut sidecars: Vec<subtitle_sidecars::Sidecar>,
     kind: TrackKind,
+    offered: &mut Vec<PathBuf>,
 ) {
     let (command, flag, languages, untagged) = match kind {
         // "auto" removes mpv's external-track priority. Keep the embedded
@@ -145,6 +166,9 @@ fn add(
         // As for audio: such a track does not come on for being external. A file beside the film
         // does, whatever its language; `prefer_language` has seen to that above.
         let flag = if sidecar.offered_only { c"auto" } else { flag };
+        if sidecar.offered_only && kind == TrackKind::Subtitle {
+            offered.push(sidecar.path.clone());
+        }
         let args = [
             command.as_ptr(),
             path.as_ptr(),

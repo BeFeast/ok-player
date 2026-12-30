@@ -543,6 +543,10 @@ pub(crate) fn before_subtitles(
 /// the full stop before the sentence. Those get that layout, and all others follow their text. The
 /// file is read on another thread. Runs with every engine poll.
 pub(crate) fn follow_text_direction(state: &mut PlayerState) {
+    // While a file opens, the engine still reports the tracks of the one before.
+    if state.media_load_state != network_media::MediaLoadState::Playing {
+        return;
+    }
     let generation = state.source_generation;
     let Some(mpv) = state.mpv.as_ref() else {
         return;

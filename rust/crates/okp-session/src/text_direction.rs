@@ -87,12 +87,13 @@ impl TextDirection {
     }
 
     /// To be called with the layout of the engine before [`Self::before`] and [`Self::update`]. The
-    /// engine changes it by itself when a film loads (#1809), and then it fits the tracks to come:
-    /// the ones before have no say any more.
+    /// engine changes it by itself when a film loads (#1809), by a guess about its tracks. So the
+    /// next look compares the tracks with it, also when they are the same as the ones before.
     pub fn engine_has(&mut self, layout: SubtitleLayout) {
         if layout != self.layout {
             (self.layout, self.wanted) = (layout, layout);
             self.reading = None;
+            self.shown.clear();
         }
     }
 
@@ -155,7 +156,9 @@ impl TextDirection {
         self.before(generation, deciding, both && styled.is_some(), set);
     }
 
-    /// Tell the engine through `set` when the subtitles on the screen need the other setting.
+    /// Tell the engine through `set` when the subtitles on the screen need the other setting. Not to
+    /// be called while an item opens: `shown` is of the one before then, and the engine has the
+    /// layout of the next already.
     pub fn update(
         &mut self,
         generation: u64,
@@ -331,34 +334,51 @@ mod tests {
     }
 
     #[test]
-    fn a_layout_that_the_engine_took_for_the_next_film_stays_while_the_last_one_is_still_seen() {
+    fn a_guess_of_the_engine_is_compared_with_the_track_also_when_that_is_the_same_as_before() {
+        use SubtitleLayout::{FollowText, KeepAuthored};
+        for (codec, right, wrong) in [
+            ("ass", KeepAuthored, FollowText),
+            ("subrip", FollowText, KeepAuthored),
+        ] {
+            let mut direction = TextDirection::new(Arc::new(|| {}));
+            let shown = || vec![track(2, codec, None)];
+            let refuse = |layout| panic!("{layout:?} is not needed");
+            direction.engine_has(right);
+            direction.update(1, shown(), refuse);
+            direction.engine_has(right);
+            direction.update(1, shown(), refuse);
+            // Asked again after a refusal, and only once after that.
+            let mut sent = Vec::new();
+            for answer in [Err("refused".to_owned()), Ok(())] {
+                direction.engine_has(wrong);
+                direction.update(1, shown(), |layout| {
+                    sent.push(layout);
+                    answer.clone()
+                });
+            }
+            direction.engine_has(right);
+            direction.update(1, shown(), refuse);
+            assert_eq!(sent, [right, right], "{codec}");
+        }
+    }
+
+    #[test]
+    fn a_choice_on_its_way_outlives_a_look_at_the_engine() {
         use SubtitleLayout::{FollowText, KeepAuthored};
         let mut direction = TextDirection::new(Arc::new(|| {}));
-        let ass = || vec![track(1, "ass", None)];
-        let refuse = |layout| panic!("{layout:?} is not needed");
         direction.engine_has(KeepAuthored);
-        direction.update(1, ass(), refuse);
-        // The next film has a text inside, and the engine has seen to that.
-        direction.update(2, ass(), refuse);
-        direction.engine_has(FollowText);
-        direction.update(2, ass(), refuse);
-        direction.update(2, Vec::new(), refuse);
-        direction.update(2, vec![track(1, "subrip", None)], refuse);
-        // The engine guessed wrong: the layout follows what is shown, as it did before.
-        direction.engine_has(KeepAuthored);
+        direction.update(1, vec![track(2, "ass", None)], |_| Ok(()));
+        let (id, codec) = (1, Some("subrip".to_owned()));
         let mut sent = Vec::new();
-        for _ in 0..2 {
-            direction.update(3, vec![track(1, "subrip", None)], |layout| {
-                sent.push(layout);
-                Err("refused".to_owned())
-            });
-            direction.engine_has(KeepAuthored);
+        direction.before(1, Some(Choice::Track { id, codec }), false, |layout| {
+            sent.push(layout);
+            Ok(())
+        });
+        assert_eq!(sent, [FollowText]);
+        for shown in [track(2, "ass", None), track(1, "subrip", None)] {
+            direction.engine_has(FollowText);
+            direction.update(1, vec![shown], |layout| panic!("{layout:?} is not needed"));
         }
-        assert_eq!(
-            sent,
-            [FollowText, FollowText],
-            "asked again after a refusal"
-        );
     }
 
     #[test]

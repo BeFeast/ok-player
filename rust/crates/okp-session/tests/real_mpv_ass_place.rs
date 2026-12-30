@@ -371,6 +371,7 @@ fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
         ("Other.mkv", styled, KeepAuthored),
         ("Last.mkv", text, FollowText),
         ("Beside.y4m", &[], KeepAuthored),
+        ("Offered.mkv", styled, KeepAuthored),
     ];
     let bare = film(root.path(), 5, 150);
     for (name, bytes, _) in films {
@@ -382,6 +383,10 @@ fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
         }
     }
     fs::write(root.path().join("Beside.ass"), SCRIPT).unwrap();
+    // It is in the menu and does not come on, though it is a file.
+    fs::create_dir(root.path().join("Subs")).unwrap();
+    let offered = "1\n00:00:00,000 --> 00:01:00,000\nOffered\n";
+    fs::write(root.path().join("Subs/Offered.eng.srt"), offered).unwrap();
     let options =
         [("vo", "null"), ("ao", "null")].map(|(name, value)| (name.to_owned(), value.to_owned()));
     let mut mpv = Mpv::new_with_options("no", &options).unwrap();
@@ -402,6 +407,14 @@ fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
             std::thread::sleep(Duration::from_millis(5));
         }
         let as_it_loaded = mpv.subtitle_layout();
+        let subtitles = |it: &okp_mpv::Track| it.kind == okp_mpv::TrackKind::Subtitle;
+        let count = mpv.observed_tracks().into_iter().filter(subtitles).count();
+        let wanted = match name {
+            "Offered.mkv" => 2,
+            "Bare.y4m" => 0,
+            _ => 1,
+        };
+        assert_eq!(count, wanted, "{name}: its subtitles");
         std::thread::sleep(Duration::from_millis(300));
         let mut sent = Vec::new();
         for _ in 0..40 {
