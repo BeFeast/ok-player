@@ -271,6 +271,9 @@ pub struct PlaybackDiagnostics {
     /// The file is being closed in the middle of a seek. `seeking` is over by then, and the clock can
     /// still be at the target, which was never reached.
     pub never_arrived: bool,
+    /// The file is on this computer, with no server that could go away. A seek in it arrives as soon as
+    /// the pictures up to its target are decoded.
+    pub on_disk: bool,
     /// mpv's `cache-buffering-state`: how far, in percent (0-100), the cache
     /// has refilled towards resuming playback; `None` without a cache.
     pub cache_buffering_state: Option<i64>,
@@ -278,10 +281,11 @@ pub struct PlaybackDiagnostics {
 
 impl PlaybackDiagnostics {
     /// The clock is at the target of a seek that is under way, or that never arrived: nobody has been
-    /// there yet.
+    /// there yet. In a file on this computer the target is the place at once: the viewer sees it on the
+    /// clock and can close the file before the picture is there.
     #[must_use]
     pub fn arriving(&self) -> bool {
-        self.seeking || self.never_arrived
+        !self.on_disk && (self.seeking || self.never_arrived)
     }
 }
 
@@ -577,6 +581,7 @@ impl RawReader {
             paused_for_cache: self.get_flag("paused-for-cache")?.unwrap_or(false),
             seeking: self.get_flag("seeking")?.unwrap_or(false),
             never_arrived: false, // takes the look before this one, so the pump knows
+            on_disk: false,       // the pump knows the file as well
             cache_buffering_state: self.get_i64("cache-buffering-state")?,
         })
     }

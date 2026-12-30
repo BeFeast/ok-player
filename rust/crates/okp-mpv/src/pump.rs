@@ -1418,6 +1418,14 @@ fn is_settled(seeking: bool, eof_reached: Option<&str>) -> bool {
     !seeking && eof_reached == Some("no")
 }
 
+/// Whether libmpv reads this file from the computer itself. Its own protocols are not taken apart: what
+/// they lead to can be on a server.
+fn is_on_disk(location: &str) -> bool {
+    location
+        .split_once("://")
+        .is_none_or(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+}
+
 /// Whether the file closes before its last seek has arrived. `arriving`: the seek was under way at the
 /// look before this one. A seek that had arrived by then leaves the clock at a real place, and so does
 /// a file that is closed while it plays. No seek at all is left once a file answers again.
@@ -1449,15 +1457,17 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
         *lock(&shared.last_duration) = Some(duration);
     }
     let avsync = shared.presentation_log.then(|| reader.avsync()).flatten();
-    let playback_diagnostics = reader.playback_diagnostics().unwrap_or_default();
+    let mut playback_diagnostics = reader.playback_diagnostics().unwrap_or_default();
     // Read after the clock: one that has jumped to the end is already seeking or at the end then.
     let at_end = reader.get_string("eof-reached").ok().flatten();
     let settled = is_settled(playback_diagnostics.seeking, at_end.as_deref());
     // Only here is anybody interested: libmpv unloads the file before it says that it has ended.
-    let web = lock(&shared.snapshot)
-        .location
-        .as_deref()
-        .is_some_and(is_web_address);
+    let web = {
+        let snapshot = lock(&shared.snapshot);
+        let location = snapshot.location.as_deref();
+        playback_diagnostics.on_disk = location.is_some_and(is_on_disk);
+        location.is_some_and(is_web_address)
+    };
     let [read, size] = ["stream-pos", "file-size"]
         .map(|name| web.then(|| reader.get_i64(name).ok().flatten()).flatten());
     let subtitle_scale = reader.subtitle_scale().unwrap_or(1.0);
@@ -2029,6 +2039,26 @@ mod tests {
         look(true, Some("no"));
         assert!(!look(false, Some("yes")), "a seek to the end arrives there");
         assert!(!look(false, None));
+    }
+
+    #[test]
+    fn a_seek_in_a_file_on_this_computer_is_a_place_at_once() {
+        for (location, on_disk) in [
+            ("/films/a.mkv", true),
+            ("C:\\films\\a.mkv", true),
+            ("FILE:///films/a.mkv", true),
+            ("https://example.org/a.mkv", false),
+            ("okpjellyfin://film/Jellyfin.mkv", false),
+            ("edl://!new_stream;https://example.org/a", false),
+        ] {
+            assert_eq!(is_on_disk(location), on_disk, "{location}");
+            let seeks = PlaybackDiagnostics {
+                seeking: true,
+                on_disk,
+                ..PlaybackDiagnostics::default()
+            };
+            assert_eq!(seeks.arriving(), !on_disk, "{location}");
+        }
     }
 
     /// The server refuses a seek and is back at once. libmpv says that this is the end, takes it
