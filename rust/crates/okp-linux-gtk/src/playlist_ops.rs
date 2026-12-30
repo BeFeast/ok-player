@@ -2049,34 +2049,61 @@ pub(crate) fn load_chosen_item(
 pub(crate) fn load_m3u_playlist(
     state: &Rc<RefCell<PlayerState>>,
     path: &Path,
-    status_toast: &StatusToast,
-) -> bool {
-    let playlist = match okp_session::playlist::read_titled_m3u(path) {
-        Ok(playlist) => playlist,
-        Err(M3uReadError::NotPlaylist) => {
-            status_toast.show("Choose an M3U playlist");
-            return false;
+    status_toast: &Rc<StatusToast>,
+) {
+    let toast = Rc::downgrade(status_toast);
+    read_playlist(state, path, move |_, message| {
+        if let Some(toast) = toast.upgrade() {
+            toast.show(&message);
         }
-        Err(M3uReadError::ReadFailed) => {
-            status_toast.show("Could not read playlist");
-            return false;
-        }
-        Err(M3uReadError::Empty) => {
-            status_toast.show("Playlist has no playable media");
-            return false;
-        }
-    };
-
-    let count = playlist.items.len();
-    if play_saved(state, playlist) {
-        status_toast.show(&format!("Playlist opened: {count} item{}", plural_s(count)));
-        return true;
-    }
-
-    status_toast.show("Could not open playlist media");
-    false
+    });
 }
 
+/// Keep launch options with this read. Another open may take its place before the disk answers.
+pub(crate) fn read_playlist(
+    state: &Rc<RefCell<PlayerState>>,
+    path: &Path,
+    finished: impl FnOnce(&Rc<RefCell<PlayerState>>, String) + 'static,
+) {
+    let choice = choose(state);
+    let private = state.borrow().private_session;
+    let directives = state.borrow_mut().next_launch_directives.take();
+    let state = Rc::downgrade(state);
+    let path = path.to_owned();
+    glib::spawn_future_local(async move {
+        let result =
+            gtk::gio::spawn_blocking(move || okp_session::playlist::read_titled_m3u(&path))
+                .await
+                .unwrap_or(Err(M3uReadError::ReadFailed));
+        let Some(state) = state
+            .upgrade()
+            .filter(|state| is_last_choice(state, choice))
+        else {
+            return;
+        };
+        let message = match result {
+            Ok(playlist) => {
+                let count = playlist.items.len();
+                let over = private && !state.borrow().private_session;
+                state.borrow_mut().next_launch_directives = directives;
+                let played = opens_late_after(&state, over, || play_saved(&state, playlist));
+                state.borrow_mut().next_launch_directives = None;
+                if played {
+                    format!("Playlist opened: {count} item{}", plural_s(count))
+                } else {
+                    "Could not open playlist media".to_owned()
+                }
+            }
+            Err(M3uReadError::NotPlaylist) => "Choose an M3U playlist".to_owned(),
+            Err(M3uReadError::ReadFailed) => "Could not read playlist".to_owned(),
+            Err(M3uReadError::Empty) => "Playlist has no playable media".to_owned(),
+        };
+        finished(&state, message);
+    });
+}
+
+/// Synchronous oracle for the selection tests.
+#[cfg(test)]
 pub(crate) fn load_m3u_playlist_silent(state: &Rc<RefCell<PlayerState>>, path: &Path) -> bool {
     okp_session::playlist::read_titled_m3u(path).is_ok_and(|playlist| play_saved(state, playlist))
 }
@@ -4392,6 +4419,72 @@ mod folder_up_next_tests {
             count,
             "the folder read runs in the background"
         );
+    }
+
+    #[test]
+    fn m3u_launch_cannot_replace_a_later_choice() {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let folder = folder_with(&["first.mkv", "second.mkv"]);
+                let path = folder.path().join("list.m3u");
+                std::fs::write(&path, "first.mkv").unwrap();
+                let state = state_reading_through(folder.path(), HeldReader::new(folder.path()));
+                let finished = Rc::new(());
+                let pending = Rc::clone(&finished);
+                read_playlist(&state, &path, move |_, _| {
+                    drop(pending);
+                    panic!("stale read was applied");
+                });
+                let second = folder.path().join("second.mkv");
+                load_media_path(&state, second.clone());
+                let deadline = Instant::now() + READ_LIMIT;
+                while Rc::strong_count(&finished) > 1 {
+                    assert!(Instant::now() < deadline);
+                    context.iteration(false);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(state.borrow().current_file, Some(second));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn m3u_launch_yields_before_opening_and_keeps_titles() {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let folder = folder_with(&["first.mkv"]);
+                let path = folder.path().join("list.m3u");
+                std::fs::write(
+                    &path,
+                    "#EXTM3U\nfirst.mkv\n#EXTINF:-1,Second\nhttps://example.org/b.mp4\n",
+                )
+                .unwrap();
+                let state = state_reading_through(folder.path(), HeldReader::new(folder.path()));
+                let launch = LaunchArgs {
+                    playlists: vec![path],
+                    explicit: true,
+                    ..Default::default()
+                };
+                assert!(apply_launch_args(&state, &launch));
+                assert!(state.borrow().current_file.is_none(), "the read ran on GTK");
+                assert!(state.borrow().next_launch_directives.is_none());
+                let deadline = Instant::now() + READ_LIMIT;
+                while state.borrow().current_file.is_none() {
+                    assert!(Instant::now() < deadline);
+                    context.iteration(false);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let state = state.borrow();
+                assert_eq!(state.current_file, Some(folder.path().join("first.mkv")));
+                let second = &state.playlist.list().items()[1];
+                assert_eq!(
+                    state.playlist.entry_title(second).as_deref(),
+                    Some("Second")
+                );
+            })
+            .unwrap();
     }
 
     #[test]

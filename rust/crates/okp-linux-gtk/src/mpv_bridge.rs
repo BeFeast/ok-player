@@ -2079,6 +2079,9 @@ pub(crate) fn apply_launch_args(
     if !loaded {
         state.borrow_mut().next_launch_directives = None;
     }
+    if launch_args.items.is_empty() && !launch_args.playlists.is_empty() {
+        return loaded;
+    }
     let subtitles_loaded = apply_launch_subtitles(state, &launch_args.subtitles);
     loaded || subtitles_loaded
 }
@@ -2093,10 +2096,13 @@ pub(crate) fn load_launch_args(state: &Rc<RefCell<PlayerState>>, launch_args: &L
             load_media_url(state, url.clone());
             true
         }
-        [] => launch_args
-            .playlists
-            .first()
-            .is_some_and(|path| load_m3u_playlist_silent(state, path)),
+        [] => launch_args.playlists.first().is_some_and(|path| {
+            let subtitles = launch_args.subtitles.clone();
+            read_playlist(state, path, move |state, _| {
+                apply_launch_subtitles(state, &subtitles);
+            });
+            true
+        }),
         items => play_list(state, items.to_vec()),
     }
 }

@@ -219,7 +219,8 @@ fn decode_frame(media_path: &Path, seconds: f64) -> Option<Vec<u8>> {
     let filter = format!(
         "scale={THUMB_WIDTH}:{THUMB_HEIGHT}:force_original_aspect_ratio=increase,crop={THUMB_WIDTH}:{THUMB_HEIGHT}"
     );
-    let output = Command::new("ffmpeg")
+    let mut command = Command::new("ffmpeg");
+    command
         .arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")
@@ -233,25 +234,21 @@ fn decode_frame(media_path: &Path, seconds: f64) -> Option<Vec<u8>> {
         .arg(filter)
         .arg("-q:v")
         .arg("4")
-        .args(["-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output();
+        .args(["-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"]);
+    timeline_output(&mut command, Duration::from_secs(5))
+}
 
-    match output {
-        Ok(output) if output.status.success() && !output.stdout.is_empty() => Some(output.stdout),
-        Ok(output) => {
-            eprintln!(
-                "ffmpeg thumbnail generation failed with status {}",
-                output.status
-            );
-            None
-        }
-        Err(error) => {
-            eprintln!("ffmpeg thumbnail generation failed: {error}");
-            None
-        }
+fn timeline_output(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    let mut cancel = Arc::new(PosterController::default()).token();
+    cancel.limit = limit;
+    let picture = run_poster_command_with_output(command, &cancel);
+    if let Some(mut hung) = cancel.take_hung() {
+        // A kernel read may outlive SIGKILL. Reap it without holding up the next preview.
+        thread::spawn(move || {
+            let _ = hung.wait();
+        });
     }
+    picture.filter(|bytes| !bytes.is_empty())
 }
 
 const PICTURES_DIR: &str = "chapter-thumbnails";
@@ -1391,6 +1388,19 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn timeline_decoder_gives_way_to_the_next_preview() {
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 2; printf late"]);
+        assert_eq!(timeline_output(&mut slow, Duration::from_millis(100)), None);
+        let mut next = Command::new("printf");
+        next.arg("frame");
+        assert_eq!(
+            timeline_output(&mut next, Duration::from_secs(5)),
+            Some(b"frame".to_vec())
+        );
+    }
 
     // ---- Continue Watching / History posters ----
 
