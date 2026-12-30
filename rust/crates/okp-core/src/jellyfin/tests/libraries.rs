@@ -1347,7 +1347,7 @@ fn a_tv_stream_ends_only_with_the_folder_it_came_from() {
                 "Container":"mov","MediaStreams":[{"Type":"Video","Codec":"prores"}]}]})
             .to_string(),
         ),
-        (503, vec![]),
+        body("#EXTM3U\n"),
         refusal(),
         refusal(),
     ]);
