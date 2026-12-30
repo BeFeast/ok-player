@@ -87,6 +87,8 @@ pub(super) struct Subtitles {
 pub(super) enum Asked {
     Playlist(usize),
     Part(usize, u32),
+    Tracks,
+    Cues(usize),
 }
 
 impl Subtitles {
@@ -160,18 +162,69 @@ impl Subtitles {
 
     /// `name` without the local directory.
     pub(super) fn asked(&self, name: &str) -> Option<Asked> {
+        if name == "subtitles.json" {
+            return Some(Asked::Tracks);
+        }
         let name = name.strip_prefix("subtitles-")?;
         let track = |text: &str| {
             text.parse::<usize>()
                 .ok()
                 .filter(|track| *track < self.tracks.len())
         };
+        if let Some(at) = name.strip_suffix(".json") {
+            return track(at).map(Asked::Cues);
+        }
         if let Some(at) = name.strip_suffix(".m3u8") {
             return track(at).map(Asked::Playlist);
         }
         let (at, part) = name.strip_suffix(".vtt")?.split_once('-')?;
         let part = part.parse().ok().filter(|part| *part < self.parts())?;
         Some(Asked::Part(track(at)?, part))
+    }
+
+    /// JSON list of selectable (non-forced) text subtitle tracks for direct play.
+    pub(super) fn tracks_json(&self) -> String {
+        let rows: Vec<_> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| !track.kind.forced)
+            .map(|(index, track)| {
+                serde_json::json!({
+                    "index": index,
+                    "name": track.name,
+                    "language": track.language,
+                })
+            })
+            .collect();
+        serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    /// Plain-text JSON cues for a loaded direct-play track, if already available.
+    pub(super) fn cues_json(&self, track: usize) -> Option<String> {
+        let cues = {
+            let loads = self.loads.lock().unwrap();
+            match loads.texts.get(track) {
+                Some(Text::Here(cues)) => Arc::clone(cues),
+                _ => return None,
+            }
+        };
+        let rows: Vec<_> = cues
+            .iter()
+            .map(|cue| {
+                let text = cue
+                    .lines
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&");
+                serde_json::json!({
+                    "start": cue.start_seconds,
+                    "end": cue.end_seconds,
+                    "text": text,
+                })
+            })
+            .collect();
+        serde_json::to_string(&rows).ok()
     }
 
     fn parts(&self) -> u32 {

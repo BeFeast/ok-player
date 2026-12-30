@@ -26,7 +26,10 @@ enum TVStream {
               parts.scheme == "http", parts.host == "127.0.0.1",
               let port = parts.port, (1...65535).contains(port),
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
-              parts.path.hasSuffix("/master.m3u8") else { return nil }
+              parts.path.hasSuffix("/master.m3u8")
+                || parts.path.hasSuffix("/stream.mp4")
+                || parts.path.hasSuffix("/stream.m4v")
+                || parts.path.hasSuffix("/stream.mov") else { return nil }
         return parts.url
     }
 }

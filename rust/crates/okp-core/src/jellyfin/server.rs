@@ -662,6 +662,23 @@ impl Server {
         safe: bool,
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
         let id = super::direct::file_source_id(source).ok_or(Failure::NoDirectPlay)?;
+        if let Some(ext) = super::tv_format::direct_container(source, tv, safe) {
+            let subtitles = Subtitles::of(source, id, super::tv_subtitles::Clock::Film);
+            let upstream = format!(
+                "/Videos/{}/stream?static=true&mediaSourceId={id}",
+                item.simple()
+            );
+            let reader = Arc::clone(self);
+            return super::tv_proxy::Proxy::start_direct(
+                self.origin(),
+                item,
+                &upstream,
+                ext,
+                subtitles,
+                move |path, range| reader.tv_resource(path, range),
+            )
+            .map(|stream| (stream, true));
+        }
         let format = super::tv_format::choose(source, tv, safe);
         // Media3 has a menu of its own to build first, so only AVPlayer is offered them.
         let subtitles = if tv.is_avplayer() {
@@ -709,7 +726,9 @@ impl Server {
             return Err(Failure::Expired);
         }
         // Taking the text out of a large film reads all of it.
+        // Direct-play progressive streams use an idle timeout instead of a global cap.
         let text = path.contains("/Subtitles/");
+        let direct = path.starts_with("/Videos/") && path.contains("/stream?");
         let mut get = self
             .agent()
             .get(format!("{}{path}", self.base))
@@ -718,11 +737,19 @@ impl Server {
         if let Some(value) = range {
             get = get.header("Range", value);
         }
-        let response = get
-            .config()
-            .timeout_global(Some(Duration::from_secs(if text { 900 } else { 42 })))
-            .build()
-            .call();
+        let response = if direct {
+            get.config()
+                .timeout_send_request(Some(SEQUENTIAL_IDLE))
+                .timeout_recv_body(Some(SEQUENTIAL_IDLE))
+                .timeout_global(None)
+                .build()
+                .call()
+        } else {
+            get.config()
+                .timeout_global(Some(Duration::from_secs(if text { 900 } else { 42 })))
+                .build()
+                .call()
+        };
         Self::checked(path, response)
     }
 

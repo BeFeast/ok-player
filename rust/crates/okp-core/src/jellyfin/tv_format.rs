@@ -112,6 +112,50 @@ impl Format {
     }
 }
 
+/// Native container extension when AVPlayer can play the file directly over
+/// HTTP byte ranges without HLS or server-side ffmpeg.
+pub(super) fn direct_container(source: &Value, tv: &Tv, safe: bool) -> Option<&'static str> {
+    if safe || !tv.is_avplayer() {
+        return None;
+    }
+    if source["SupportsDirectPlay"] == false {
+        return None;
+    }
+    if source["Protocol"].as_str().is_some_and(|p| p != "File") {
+        return None;
+    }
+    let container = source["Container"].as_str()?;
+    let mut ext = None;
+    for part in container.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+        match part.as_str() {
+            "mp4" => {
+                ext = Some("mp4");
+                break;
+            }
+            "m4v" if ext.is_none() => ext = Some("m4v"),
+            "mov" if ext.is_none() => ext = Some("mov"),
+            _ => (),
+        }
+    }
+    let ext = ext?;
+    let video = first(source, "Video", |_| true)?;
+    if !plays(video, tv) {
+        return None;
+    }
+    let audio = first(source, "Audio", |audio| {
+        audio["Channels"].as_u64() > Some(0)
+    })
+    .or_else(|| first(source, "Audio", |_| true));
+    if let Some(audio) = audio {
+        let codec = audio["Codec"].as_str().unwrap_or("").to_ascii_lowercase();
+        let channels = audio["Channels"].as_u64();
+        if !channels.is_some_and(|n| (1..=tv.channels(&codec)).contains(&n)) {
+            return None;
+        }
+    }
+    Some(ext)
+}
+
 /// `safe`: a copy has failed before.
 pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
     let video = first(source, "Video", |_| true);
@@ -516,5 +560,53 @@ mod tests {
         for (codec, channels) in [("eac3", 6), ("ac3", 8), ("dts", 6)] {
             assert!(query(codec, channels).ends_with(stereo), "{codec}");
         }
+    }
+
+    #[test]
+    fn avplayer_direct_plays_native_mp4_and_keeps_hls_for_other_files() {
+        let iphone = Tv::iphone(true);
+        let mp4 = |video: Value, sound: Value| {
+            json!({
+                "Container": "mov,mp4,m4a,3gp,3g2,mj2",
+                "Protocol": "File",
+                "SupportsDirectPlay": true,
+                "MediaStreams": [video, sound],
+            })
+        };
+        assert_eq!(
+            direct_container(&mp4(h264(), audio("aac", 2)), &iphone, false),
+            Some("mp4")
+        );
+        assert_eq!(
+            direct_container(&mp4(hevc("HDR10"), audio("eac3", 6)), &iphone, false),
+            Some("mp4")
+        );
+        // Safe retry falls back to HLS transcode.
+        assert_eq!(
+            direct_container(&mp4(h264(), audio("aac", 2)), &iphone, true),
+            None
+        );
+        // Unsupported audio (DTS / FLAC) must not direct-play silently.
+        assert_eq!(
+            direct_container(&mp4(h264(), audio("dts", 6)), &iphone, false),
+            None
+        );
+        assert_eq!(
+            direct_container(&mp4(hevc("HDR10"), audio("flac", 2)), &iphone, false),
+            None
+        );
+        // MKV is not an AVPlayer-native container.
+        let mkv = json!({
+            "Container": "mkv",
+            "Protocol": "File",
+            "SupportsDirectPlay": true,
+            "MediaStreams": [h264(), audio("aac", 2)],
+        });
+        assert_eq!(direct_container(&mkv, &iphone, false), None);
+        // Non-AVPlayer boxes (Android TV / Media3) stay on HLS.
+        assert_eq!(
+            direct_container(&mp4(h264(), audio("aac", 2)), &a_box(json!({})), false),
+            None
+        );
     }
 }

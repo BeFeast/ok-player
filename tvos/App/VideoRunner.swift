@@ -136,6 +136,20 @@ private final class CaptionMenu {
     #endif
 }
 
+/// A text subtitle track exposed alongside a direct-play stream.
+struct DirectSubtitleTrack: Decodable, Equatable, Identifiable {
+    let index: Int
+    let name: String
+    let language: String?
+    var id: Int { index }
+}
+
+private struct DirectSubtitleCue: Decodable {
+    let start: Double
+    let end: Double
+    let text: String
+}
+
 /// Plays one video of the session: asks for its stream, feeds the player, watches over it and gives
 /// the stream back. The screen shows `controller` and what is published here.
 @MainActor @Observable
@@ -150,6 +164,13 @@ final class VideoRunner {
     private(set) var attempt = 0
     /// What to tell about the subtitles. The film goes on under it.
     private(set) var note: String?
+    /// Selectable external/text subtitle tracks for a direct-play MP4/M4V/MOV stream.
+    private(set) var directSubtitleTracks: [DirectSubtitleTrack] = []
+    private(set) var selectedDirectSubtitle: Int?
+    private(set) var directSubtitleText: String?
+    @ObservationIgnored private var directBaseURL: URL?
+    @ObservationIgnored private var directCues: [DirectSubtitleCue] = []
+    @ObservationIgnored private var directCueTask: Task<Void, Never>?
     @ObservationIgnored private var audioActive = false
     /// Copying this video has failed. The server encodes it instead.
     @ObservationIgnored private var safe = false
@@ -212,15 +233,36 @@ final class VideoRunner {
             return
         }
         let player = AVPlayer(url: url)
+        let isDirect = url.lastPathComponent != "master.m3u8"
+        directBaseURL = isDirect ? url.deletingLastPathComponent() : nil
+        directSubtitleTracks = []
+        selectedDirectSubtitle = nil
+        directSubtitleText = nil
+        directCues = []
         // Show the first picture as soon as there is one. The loopback proxy reads ahead of
         // a server in the same house, so waiting for a large buffer only costs time.
         player.automaticallyWaitsToMinimizeStalling = false
+        if isDirect, session.place > 0 {
+            let target = CMTime(seconds: session.place, preferredTimescale: 600)
+            let margin = CMTime(seconds: 1, preferredTimescale: 600)
+            player.seek(to: target, toleranceBefore: margin, toleranceAfter: margin)
+        }
         prepare(player)
         let transport = PlayerTransport(player, from: session.place)
         controller.player = player
         session.attach(transport, for: request)
-        let captions = Task { await watchCaptions(of: player) }
-        defer { captions.cancel() }
+        let captions = Task {
+            if isDirect {
+                await watchDirectCaptions(of: player, base: url.deletingLastPathComponent())
+            } else {
+                await watchCaptions(of: player)
+            }
+        }
+        defer {
+            captions.cancel()
+            directCueTask?.cancel()
+            directCueTask = nil
+        }
         var shown = false
         var progress = TVVideoProgress()
         var waited = TVWaiting()
@@ -273,6 +315,85 @@ final class VideoRunner {
             // Closely until the picture is there, so that the measured times are right.
             do { try await Task.sleep(for: .milliseconds(shown ? 250 : 50)) } catch { return }
         }
+    }
+
+    func selectDirectSubtitle(_ index: Int?) {
+        selectedDirectSubtitle = index
+        directSubtitleText = nil
+        directCues = []
+        directCueTask?.cancel()
+        directCueTask = nil
+        if let index, let track = directSubtitleTracks.first(where: { $0.index == index }) {
+            session.keepSubtitles(.track(track.name), of: request)
+            guard let base = directBaseURL else { return }
+            let url = base.appending(path: "subtitles-\(index).json")
+            directCueTask = Task { [weak self] in
+                guard let (data, response) = try? await URLSession.shared.data(from: url),
+                      let http = response as? HTTPURLResponse, http.statusCode == 200,
+                      let cues = try? JSONDecoder().decode([DirectSubtitleCue].self, from: data),
+                      !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.selectedDirectSubtitle == index else { return }
+                    self.directCues = cues
+                }
+            }
+        } else {
+            session.keepSubtitles(.off, of: request)
+        }
+        updateDirectSubtitleMenu()
+    }
+
+    private func watchDirectCaptions(of player: AVPlayer, base: URL) async {
+        let url = base.appending(path: "subtitles.json")
+        if let (data, response) = try? await URLSession.shared.data(from: url),
+           let http = response as? HTTPURLResponse, http.statusCode == 200,
+           let tracks = try? JSONDecoder().decode([DirectSubtitleTrack].self, from: data),
+           !Task.isCancelled, controller.player === player {
+            directSubtitleTracks = tracks
+            if case .track(let name) = session.subtitles(of: request),
+               let match = tracks.first(where: { $0.name == name }) {
+                selectDirectSubtitle(match.index)
+            } else {
+                updateDirectSubtitleMenu()
+            }
+        }
+        while !Task.isCancelled, controller.player === player {
+            if !directCues.isEmpty {
+                let now = player.currentTime().seconds
+                let line = now.isFinite ? Self.cueText(at: now, in: directCues) : nil
+                if directSubtitleText != line { directSubtitleText = line }
+            } else if directSubtitleText != nil {
+                directSubtitleText = nil
+            }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
+        }
+    }
+
+    private func updateDirectSubtitleMenu() {
+        #if os(tvOS)
+        guard !directSubtitleTracks.isEmpty else { return }
+        var rows: [UIAction] = [
+            UIAction(title: "Off", state: selectedDirectSubtitle == nil ? .on : .off) { [weak self] _ in
+                self?.selectDirectSubtitle(nil)
+            }
+        ]
+        for track in directSubtitleTracks {
+            rows.append(UIAction(title: track.name, state: selectedDirectSubtitle == track.index ? .on : .off) { [weak self] _ in
+                self?.selectDirectSubtitle(track.index)
+            })
+        }
+        let image = UIImage(systemName: "captions.bubble")
+        controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, options: .singleSelection, children: rows)]
+        #endif
+    }
+
+    private static func cueText(at seconds: Double, in cues: [DirectSubtitleCue]) -> String? {
+        var lines: [String] = []
+        for cue in cues {
+            if cue.start > seconds { break }
+            if cue.end >= seconds { lines.append(cue.text) }
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
     /// The text of a track can come long after the track was chosen. AVPlayer holds the film for a
@@ -350,6 +471,13 @@ final class VideoRunner {
         controller.player?.replaceCurrentItem(with: nil)
         controller.player = nil
         note = nil
+        directSubtitleTracks = []
+        selectedDirectSubtitle = nil
+        directSubtitleText = nil
+        directCues = []
+        directBaseURL = nil
+        directCueTask?.cancel()
+        directCueTask = nil
         session.attach(nil, for: request)
         // The next video already needs the audio when this one was replaced.
         if audioActive, session.presentation == nil || session.presentation?.id == request.id {

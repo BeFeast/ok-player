@@ -123,6 +123,98 @@ impl Proxy {
         })
     }
 
+    /// Direct-play loopback proxy for a progressive MP4/M4V/MOV stream.
+    /// Serves byte-range requests directly from Jellyfin without HLS or ffmpeg,
+    /// and exposes parsed text subtitle tracks as JSON under the same prefix.
+    pub(super) fn start_direct(
+        origin: &str,
+        item: Uuid,
+        upstream: &str,
+        ext: &str,
+        subtitles: Subtitles,
+        get: impl Fn(&str, Option<&str>) -> Result<Response<ureq::Body>, Failure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self, Failure> {
+        if !matches!(ext, "mp4" | "m4v" | "mov") {
+            return Err(Failure::InvalidReply);
+        }
+        let expected = format!("/Videos/{}/stream?", item.simple());
+        if !upstream.starts_with(&expected) || upstream.contains(['#', '\\']) {
+            return Err(Failure::InvalidReply);
+        }
+        let socket =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| Failure::Unavailable)?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|_| Failure::Unavailable)?;
+        let local = socket.local_addr().map_err(|_| Failure::Unavailable)?;
+        let subtitles = Arc::new(subtitles);
+        let prefix = Uuid::new_v4();
+        let path = format!("/{}/stream.{ext}", prefix.simple());
+        let mut paths = HashMap::new();
+        paths.insert(path.clone(), upstream.to_owned());
+        let routes = Routes {
+            origin: origin.parse().map_err(|_| Failure::InvalidServer)?,
+            item,
+            subtitles: Arc::clone(&subtitles),
+            prefix,
+            bytes: upstream.len(),
+            paths,
+        };
+        let url = format!("http://{local}{path}");
+        let done = Arc::new(AtomicBool::new(false));
+        let session = Arc::new(Session {
+            routes: Mutex::new(routes),
+            done: done.clone(),
+            get: Arc::new(get),
+            start: 0.0,
+            first: Mutex::default(),
+            times: Arc::default(),
+            subtitles: Arc::clone(&subtitles),
+        });
+        let times = Arc::clone(&session.times);
+        let worker = thread::Builder::new()
+            .name("tv-direct".into())
+            .spawn(move || {
+                while !session.done.load(Ordering::Acquire) {
+                    match socket.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nodelay(true);
+                            if Arc::strong_count(&session) <= 10 {
+                                let request = session.clone();
+                                let _ = thread::Builder::new().name("tv-direct-get".into()).spawn(
+                                    move || {
+                                        let _ = request.serve(stream);
+                                    },
+                                );
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            let ms = if session.times.lock().unwrap().segment.is_none() {
+                                2
+                            } else {
+                                15
+                            };
+                            thread::park_timeout(Duration::from_millis(ms));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                drop(socket);
+            })
+            .map_err(|_| Failure::Unavailable)?;
+        Ok(Self {
+            times,
+            subtitles,
+            url,
+            done,
+            listener: worker.thread().clone(),
+        })
+    }
+
     pub(super) fn url(&self) -> &str {
         &self.url
     }
@@ -475,6 +567,58 @@ impl Session {
             (routes.item, routes.directory())
         };
         let (track, part) = match asked {
+            Asked::Tracks => {
+                let data = self.subtitles.tracks_json();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    data.len()
+                )?;
+                if !head {
+                    stream.write_all(data.as_bytes())?;
+                }
+                return Ok(());
+            }
+            Asked::Cues(track) => {
+                if !head && self.subtitles.cues_json(track).is_none() {
+                    if let Some(path) = self.subtitles.wanted(item, track) {
+                        let text = (self.get)(&path, None).and_then(|response| {
+                            if response.status() != 200 {
+                                return Err(Failure::Unavailable);
+                            }
+                            let mut text = Vec::new();
+                            let mut body =
+                                response.into_body().into_reader().take(MAX_SUBTITLES + 1);
+                            body.read_to_end(&mut text)
+                                .map_err(|_| Failure::Unavailable)?;
+                            if text.len() as u64 > MAX_SUBTITLES
+                                || self.done.load(Ordering::Acquire)
+                            {
+                                return Err(Failure::InvalidReply);
+                            }
+                            Ok(text)
+                        });
+                        self.subtitles.arrived(track, text);
+                    }
+                }
+                let data = if head {
+                    String::new()
+                } else {
+                    let Some(json) = self.subtitles.cues_json(track) else {
+                        return reject(&mut stream, "502 Bad Gateway");
+                    };
+                    json
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    data.len()
+                )?;
+                if !head {
+                    stream.write_all(data.as_bytes())?;
+                }
+                return Ok(());
+            }
             Asked::Playlist(track) => (track, None),
             Asked::Part(track, part) => (track, Some(part)),
         };
@@ -633,6 +777,8 @@ impl Session {
         }
         let mime = if name.ends_with(".ts") {
             "video/mp2t"
+        } else if name.ends_with(".mov") {
+            "video/quicktime"
         } else {
             "video/mp4"
         };
@@ -1198,5 +1344,58 @@ mod tests {
         let url = proxy.url().parse::<Uri>().unwrap();
         let reply = load(&url, url.path(), "");
         assert!(reply.starts_with("HTTP/1.1 502") && !reply.contains("secret"));
+    }
+
+    #[test]
+    fn direct_proxy_streams_ranges_and_json_subtitles_without_hls() {
+        let id = Uuid::new_v4();
+        let source = serde_json::json!({
+            "RunTimeTicks": 1_200_000_000_u64,
+            "MediaStreams": [
+                {"Type": "Subtitle", "Index": 0, "Codec": "subrip", "Language": "eng"},
+                {"Type": "Subtitle", "Index": 1, "Codec": "subrip", "Language": "heb"},
+            ],
+        });
+        let subtitles = Subtitles::of(&source, "edition", super::super::tv_subtitles::Clock::Film);
+        let upstream = format!("/Videos/{}/stream?static=true&mediaSourceId=edition", id.simple());
+        let expected_stream = upstream.clone();
+        let proxy = Proxy::start_direct(ORIGIN, id, &upstream, "mp4", subtitles, move |path, range| {
+            if path == expected_stream {
+                assert_eq!(range, Some("bytes=0-3"));
+                return Ok(Response::builder()
+                    .status(206)
+                    .header("Content-Range", "bytes 0-3/10")
+                    .header("Content-Length", "4")
+                    .body(ureq::Body::builder().data("ftyp"))
+                    .unwrap());
+            }
+            if path.ends_with("/Subtitles/0/0/Stream.srt") {
+                return Ok(Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data("1\n00:00:01,000 --> 00:00:03,500\nTom & Jerry\n"))
+                    .unwrap());
+            }
+            Err(Failure::Unavailable)
+        })
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        assert!(url.path().ends_with("/stream.mp4"));
+        let dir = url.path().rsplit_once('/').unwrap().0;
+
+        let media = load(&url, url.path(), "Range: bytes=0-3\r\n");
+        assert!(media.starts_with("HTTP/1.1 206"), "{media}");
+        assert!(media.contains("Content-Type: video/mp4"), "{media}");
+        assert!(media.contains("Content-Range: bytes 0-3/10"), "{media}");
+        assert!(media.ends_with("ftyp"), "{media}");
+        assert!(proxy.times().segment.is_some());
+
+        let tracks = load(&url, &format!("{dir}/subtitles.json"), "");
+        assert!(tracks.starts_with("HTTP/1.1 200"), "{tracks}");
+        assert!(tracks.contains("\"English\""), "{tracks}");
+        assert!(tracks.contains("\"Hebrew\""), "{tracks}");
+
+        let cues = load(&url, &format!("{dir}/subtitles-0.json"), "");
+        assert!(cues.starts_with("HTTP/1.1 200"), "{cues}");
+        assert!(cues.contains("Tom & Jerry"), "{cues}");
     }
 }

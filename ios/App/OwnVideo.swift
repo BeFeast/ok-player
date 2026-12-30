@@ -34,6 +34,10 @@ final class OwnVideo: NSObject {
     @ObservationIgnored private var note: UILabel?
     /// Subtitles that are loading or did not load.
     @ObservationIgnored private var captionNote: UILabel?
+    /// Active subtitle line and track picker for direct-play streams with external text subtitles.
+    @ObservationIgnored private var directCaptionLabel: UILabel?
+    @ObservationIgnored private var directCaptionButton: UIButton?
+    @ObservationIgnored private var directCaptionMenuSignature: String?
 
     init(session: TVSession, artwork: @escaping (String) async -> Data?) {
         self.session = session
@@ -102,6 +106,11 @@ final class OwnVideo: NSObject {
         isFloating = false
         note = nil
         captionNote = nil
+        directCaptionLabel?.removeFromSuperview()
+        directCaptionLabel = nil
+        directCaptionButton?.removeFromSuperview()
+        directCaptionButton = nil
+        directCaptionMenuSignature = nil
         lockScreen.clear()
         // Nothing sounds any more, and the last place and the end of the stream are still on their way.
         if isInBackground { takeTime() }
@@ -174,6 +183,7 @@ final class OwnVideo: NSObject {
         lockScreen.show(now, session.presentation?.item)
         tellWhatIsMissing(controller)
         tellAboutCaptions(runner.note, controller)
+        showDirectCaptions(runner, controller)
     }
 
     // MARK: Out of sight
@@ -294,6 +304,78 @@ final class OwnVideo: NSObject {
         }
         label.text = text
         if let text { UIAccessibility.post(notification: .announcement, argument: text) }
+    }
+
+    private func showDirectCaptions(_ runner: VideoRunner, _ controller: AVPlayerViewController) {
+        let tracks = runner.directSubtitleTracks
+        if tracks.isEmpty || isFloating || runner.failure != nil {
+            directCaptionButton?.removeFromSuperview()
+            directCaptionButton = nil
+            directCaptionMenuSignature = nil
+        } else {
+            let signature = "\(runner.selectedDirectSubtitle ?? -1):" + tracks.map(\.name).joined(separator: "|")
+            if directCaptionButton == nil || directCaptionMenuSignature != signature {
+                directCaptionMenuSignature = signature
+                let button = directCaptionButton ?? {
+                    var config = UIButton.Configuration.filled()
+                    config.baseBackgroundColor = UIColor.black.withAlphaComponent(0.55)
+                    config.baseForegroundColor = .white
+                    config.image = UIImage(systemName: "captions.bubble")
+                    config.cornerStyle = .capsule
+                    config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
+                    let btn = UIButton(configuration: config)
+                    btn.showsMenuAsPrimaryAction = true
+                    btn.accessibilityLabel = "Subtitles"
+                    btn.translatesAutoresizingMaskIntoConstraints = false
+                    controller.view.addSubview(btn)
+                    NSLayoutConstraint.activate([
+                        btn.topAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.topAnchor, constant: 56),
+                        btn.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+                    ])
+                    return btn
+                }()
+                var rows: [UIAction] = [
+                    UIAction(title: "Off", state: runner.selectedDirectSubtitle == nil ? .on : .off) { [weak runner] _ in
+                        runner?.selectDirectSubtitle(nil)
+                    }
+                ]
+                for track in tracks {
+                    rows.append(UIAction(title: track.name, state: runner.selectedDirectSubtitle == track.index ? .on : .off) { [weak runner] _ in
+                        runner?.selectDirectSubtitle(track.index)
+                    })
+                }
+                button.menu = UIMenu(title: "Subtitles", options: .singleSelection, children: rows)
+                directCaptionButton = button
+            }
+        }
+        guard let overlay = controller.contentOverlayView else { return }
+        let text = isFloating ? nil : runner.directSubtitleText
+        if let text, !text.isEmpty {
+            let label = directCaptionLabel ?? {
+                let lbl = UILabel()
+                lbl.font = .preferredFont(forTextStyle: .title3)
+                lbl.adjustsFontForContentSizeCategory = true
+                lbl.textColor = .white
+                lbl.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+                lbl.layer.cornerRadius = 6
+                lbl.layer.masksToBounds = true
+                lbl.textAlignment = .center
+                lbl.numberOfLines = 0
+                lbl.translatesAutoresizingMaskIntoConstraints = false
+                overlay.addSubview(lbl)
+                NSLayoutConstraint.activate([
+                    lbl.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+                    lbl.bottomAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.bottomAnchor, constant: -40),
+                    lbl.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.88),
+                ])
+                return lbl
+            }()
+            if label.text != text { label.text = " \(text) " }
+            label.isHidden = false
+            directCaptionLabel = label
+        } else {
+            directCaptionLabel?.isHidden = true
+        }
     }
 
     private static func label(over overlay: UIView) -> UILabel {
