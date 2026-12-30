@@ -235,15 +235,11 @@ impl ReplayLibrary {
         let Some((cursor, position)) = active.cursor.zip(active.position) else {
             return;
         };
-        if Some(position) == active.synced_position {
-            self.retained.forget(&active.id);
-        } else {
-            self.retained.remember(SavedProgress {
-                id: active.id.clone(),
-                cursor,
-                position,
-            });
-        }
+        self.retained.remember(SavedProgress {
+            id: active.id.clone(),
+            cursor,
+            position,
+        });
     }
 
     pub fn resume_seconds(&self, video: &Video) -> Option<f64> {
@@ -840,6 +836,58 @@ mod tests {
         assert_eq!(restarted.resume_seconds(&video), Some(75.0));
         video.progress_revision = None;
         assert_eq!(restarted.resume_seconds(&video), None);
+    }
+
+    #[test]
+    fn a_playback_starting_outside_the_library_keeps_the_known_revision() {
+        use okp_core::replay_library::State;
+        let url = "https://youtu.be/abcdefghijk";
+        let id = VideoId::from_url(url).unwrap();
+        let mut library = ReplayLibrary::default();
+        library.configure(
+            "https://example.invalid".to_owned(),
+            "synthetic-token".to_owned(),
+        );
+        library.videos.push(Video {
+            id: id.clone(),
+            state: State::Ready,
+            metadata: Metadata::default(),
+            file_url: None,
+            error: None,
+            progress_revision: Some(8),
+            position_ms: 30_000,
+        });
+        let (_send, receive) = sync_channel(1);
+        library.worker = Some(receive);
+        library.poll(
+            Sample {
+                generation: 1,
+                url: Some(url),
+                position: Some(42.0),
+                duration: Some(90.0),
+                playing: true,
+                excluded: false,
+            },
+            None,
+        );
+        let active = library.active.as_ref().unwrap();
+        assert_eq!(active.cursor.map(|cursor| cursor.revision()), Some(8));
+        library.videos.clear();
+        library.source_changed();
+        assert_eq!(library.retained.get(&id).unwrap().position, 42_000);
+        library.set_private(true, 2);
+        library.poll(
+            Sample {
+                generation: 2,
+                url: Some(url),
+                position: Some(55.0),
+                duration: Some(90.0),
+                playing: true,
+                excluded: true,
+            },
+            None,
+        );
+        assert_eq!(library.retained.get(&id).unwrap().position, 42_000);
     }
 
     #[test]

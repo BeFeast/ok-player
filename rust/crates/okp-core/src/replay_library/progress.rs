@@ -51,7 +51,7 @@ impl ProgressCursor {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SavedProgress {
     pub id: VideoId,
     pub cursor: ProgressCursor,
@@ -94,6 +94,9 @@ impl ProgressJournal {
     }
 
     pub fn remember(&mut self, progress: SavedProgress) {
+        if self.get(&progress.id) == Some(&progress) {
+            return;
+        }
         self.positions.retain(|old| old.id != progress.id);
         self.positions.push_back(progress);
         if self.positions.len() > CAPACITY {
