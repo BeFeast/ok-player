@@ -133,7 +133,7 @@ impl Default for Providers {
 }
 
 /// Fetch the audio of a public video page into the given empty staging
-/// directory and return the M4A file inside it. The flag is set on Cancel.
+/// directory and return the M4A or WebM file inside it. The flag is set on Cancel.
 /// The shell supplies the cookie-free extractor; tests supply a fixture.
 pub type TranscriptionAudio =
     Box<dyn Fn(&str, &Path, &AtomicBool) -> std::result::Result<PathBuf, &'static str> + Send>;
@@ -573,7 +573,7 @@ impl SubtitleServices {
                 let name = self
                     .youtube
                     .as_ref()
-                    .map_or("audio.m4a", |item| item.upload_name.as_str());
+                    .map_or("audio", |item| item.upload_name.as_str());
                 return job_reply(&client.upload(file, name, &self.cancel)?, None);
             }
             (media, Action::Job { server, token, id }) => {
@@ -1028,19 +1028,17 @@ impl Scribe {
 
     fn upload(&self, audio: &Path, name: &str, cancel: &AtomicBool) -> Result<Vec<u8>> {
         const AUDIO: &str = "Could not read the extracted audio. Select a shorter interval.";
-        if !audio.is_absolute()
-            || !audio.is_file()
-            || audio.extension().is_none_or(|ext| ext != "m4a")
-        {
+        if !audio.is_absolute() || !audio.is_file() || sound_type(audio).is_none() {
             return Err(AUDIO);
         }
+        let (extension, mime) = sound_type(audio).ok_or(AUDIO)?;
         let file = File::open(audio).map_err(|_| AUDIO)?;
         let length = file.metadata().map_err(|_| AUDIO)?.len();
         if !(1..=256 * 1024 * 1024).contains(&length) {
             return Err(AUDIO);
         }
         let boundary = format!("okp-{}", uuid::Uuid::new_v4().simple());
-        let (head, tail) = multipart(&boundary, name);
+        let (head, tail) = multipart(&boundary, &format!("{name}.{extension}"), mime);
         let total = length + (head.len() + tail.len()) as u64;
         let mut body = Cancelable {
             inner: io::Cursor::new(head)
@@ -1153,12 +1151,21 @@ impl<R: Read> Read for Cancelable<'_, R> {
     }
 }
 
-/// The public video title as an upload file name: no quotes, separators or
+/// The containers that a sound comes in, by the name of its file.
+fn sound_type(path: &Path) -> Option<(&'static str, &'static str)> {
+    match path.extension()?.to_str()? {
+        "m4a" => Some(("m4a", "audio/mp4")),
+        "webm" => Some(("webm", "audio/webm")),
+        _ => None,
+    }
+}
+
+/// The public video title as an upload file name without its ending: no quotes, separators or
 /// control characters, at most 120 characters. Anything that is not a public
 /// title stays anonymous.
 fn upload_name(title: &str) -> String {
     if !is_video_title(title) {
-        return "audio.m4a".to_owned();
+        return "audio".to_owned();
     }
     let kept: String = title
         .chars()
@@ -1179,26 +1186,24 @@ fn upload_name(title: &str) -> String {
         .collect();
     let name = name.trim_end_matches(['.', ' ']);
     if name.is_empty() {
-        "audio.m4a".to_owned()
+        "audio".to_owned()
     } else {
-        format!("{name}.m4a")
+        name.to_owned()
     }
 }
 
-/// Move the fetched M4A out of its staging directory into a private
+/// Move the fetched sound out of its staging directory into a private
 /// temporary file that is removed when the plan ends.
 fn adopt_audio(fetched: &Path, staging: &Path) -> Result<tempfile::TempPath> {
     let staging = staging.canonicalize().map_err(|_| AUDIO_STAGING)?;
     let fetched = fetched.canonicalize().map_err(|_| AUDIO_STAGING)?;
-    if fetched.parent() != Some(staging.as_path())
-        || !fetched.is_file()
-        || fetched.extension().is_none_or(|ext| ext != "m4a")
-    {
+    if fetched.parent() != Some(staging.as_path()) || !fetched.is_file() {
         return Err(AUDIO_STAGING);
     }
+    let (extension, _) = sound_type(&fetched).ok_or(AUDIO_STAGING)?;
     let target = tempfile::Builder::new()
         .prefix("okp-transcription-")
-        .suffix(".m4a")
+        .suffix(&format!(".{extension}"))
         .tempfile()
         .map_err(|_| AUDIO_STAGING)?
         .into_temp_path();
@@ -1208,14 +1213,14 @@ fn adopt_audio(fetched: &Path, staging: &Path) -> Result<tempfile::TempPath> {
     Ok(target)
 }
 
-fn multipart(boundary: &str, name: &str) -> (String, String) {
+fn multipart(boundary: &str, name: &str, mime: &str) -> (String, String) {
     let mut head = String::new();
     for field in ["summarize", "notify"] {
         head.push_str(&format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\nfalse\r\n"
         ));
     }
-    head.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: audio/mp4\r\n\r\n"));
+    head.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n"));
     (head, format!("\r\n--{boundary}--\r\n"))
 }
 
@@ -1778,7 +1783,7 @@ mod tests {
         assert!(interval("5", "3", 60.0).is_err());
         assert!(interval("0", "61", 60.0).is_err());
         assert!(interval("0", "15000", 18000.0).is_err());
-        let (head, tail) = multipart("example", "audio.m4a");
+        let (head, tail) = multipart("example", "audio.m4a", "audio/mp4");
         let fields: Vec<_> = head.split("--example\r\n").skip(1).collect();
         assert_eq!(
             fields,
@@ -2294,15 +2299,15 @@ mod youtube_transcription_tests {
     fn upload_names_keep_only_a_public_title() {
         assert_eq!(
             upload_name("Lecture 4: \"Rust\" / Q&A"),
-            "Lecture 4 Rust Q&A.m4a"
+            "Lecture 4 Rust Q&A"
         );
-        assert_eq!(upload_name("שלום עולם"), "שלום עולם.m4a");
-        assert_eq!(upload_name("videoplayback"), "audio.m4a");
+        assert_eq!(upload_name("שלום עולם"), "שלום עולם");
+        assert_eq!(upload_name("videoplayback"), "audio");
         assert_eq!(
             upload_name("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
-            "audio.m4a"
+            "audio"
         );
-        assert_eq!(upload_name("a\r\nContent-Type: x"), "a Content-Type x.m4a");
-        assert_eq!(upload_name(&"x".repeat(300)).chars().count(), 124);
+        assert_eq!(upload_name("a\r\nContent-Type: x"), "a Content-Type x");
+        assert_eq!(upload_name(&"x".repeat(300)).chars().count(), 120);
     }
 }

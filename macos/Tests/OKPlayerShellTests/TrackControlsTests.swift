@@ -583,13 +583,13 @@ extension TrackControlsTests {
         root.addSubview(controls.panel)
         controls.panel.update(kind: .subtitle, tracks: view, subtitles: settings(tracks: 1))
         var visited: [TrackMenuAction] = []
-        for _ in 0..<9 {
+        for _ in 0..<10 {
             XCTAssertTrue(controls.panel.handleKey(KeyPress(key: "Down", modifiers: ShortcutModifiers(), isRepeat: false)))
             visited.append(try XCTUnwrap(window.firstResponder as? TrackPanelButton).trackAction)
         }
         XCTAssertEqual(visited, [.invoke(id: TrackMenus.delayBack), .resetDelay, .invoke(id: TrackMenus.delayForward),
                                  .invoke(id: TrackMenus.sizeDown), .resetSize, .invoke(id: TrackMenus.sizeUp),
-                                 .matchLine, .openSubtitleServices, .replayDialogue])
+                                 .matchLine, .openSubtitleServices, .openTranscription, .replayDialogue])
     }
 
     func testMatchingALineIsOfferedWhereItsLinesCanBeRead() {
