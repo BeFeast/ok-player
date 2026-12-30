@@ -91,8 +91,8 @@ pub use subtitle_choices::{Choice as SubtitleChoice, Pick as SubtitlePick, Subti
 pub use subtitle_loader::remove_left_behind as remove_left_behind_subtitles;
 pub use subtitle_loader::{SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader};
 pub use subtitle_memory::{
-    Action as SubtitleAction, Film as SubtitleFilm, Listing as SubtitleListing, OpenTrack, Playing,
-    Request as SubtitleRequest, SubtitleMemory,
+    Action as SubtitleAction, Film as SubtitleFilm, Listing as SubtitleListing,
+    Loads as SubtitleLoads, OpenTrack, Playing, Request as SubtitleRequest, SubtitleMemory,
 };
 pub use subtitles::{has_subtitle_audio, page_subtitle_language, subtitle_as_written, subtitles};
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};

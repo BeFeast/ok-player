@@ -169,6 +169,16 @@ pub struct OpenTrack {
     pub file: Option<String>,
 }
 
+/// Whether the files of the server are being handed to the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loads {
+    Yes,
+    /// Not in a private session. The others come when it is over.
+    NotNow,
+    /// Settings turn it off.
+    No,
+}
+
 /// What plays now. The film has loaded.
 #[derive(Clone, Debug)]
 pub struct Playing {
@@ -185,8 +195,7 @@ pub struct Playing {
     pub served: Vec<(i32, String)>,
     /// None until the film has told.
     pub listing: Option<Listing>,
-    /// The files of the server are being handed to the engine.
-    pub loads: bool,
+    pub loads: Loads,
     /// Those that could not be loaded.
     pub failed: Vec<i32>,
     /// The track that is on, or Off, was carried on from the row of the queue before.
@@ -247,7 +256,7 @@ impl Playing {
         let fits = |track: &&Listed| {
             Language::name_of_tag(Some(&track.language)).is_some_and(|it| languages.contains(&it))
                 && !self.failed.contains(&track.index)
-                && (self.loads || self.file_of(track.index).is_some())
+                && (self.loads == Loads::Yes || self.file_of(track.index).is_some())
                 && self.suits(track.rank, like)
         };
         let fitting = tracks.iter().filter(fits);
@@ -362,7 +371,7 @@ impl Habit {
 }
 
 /// What this playback begins with, as long as it is looked for.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Wish {
     /// The file chosen on the page, which the engine does not have yet.
     missing: Option<(i32, String)>,
@@ -386,6 +395,12 @@ struct Playback {
     decided: bool,
     delayed: bool,
     wish: Wish,
+    /// The wish from before a private session, in which only what is there can be turned on.
+    /// Afterwards the rest still comes.
+    held: Option<Wish>,
+    /// The wish for a file that could not be read, with its number. It is asked for again after a
+    /// private session. The film goes back to it once: with that this is over.
+    failed: Option<(i32, Wish)>,
     asked: Option<Request>,
     /// A private session was on before the engine had it, so it is not written down.
     asked_in_private: bool,
@@ -510,6 +525,7 @@ impl SubtitleMemory {
         } else {
             playback.decided = true;
             playback.wish = Wish::default();
+            (playback.held, playback.failed) = (None, None);
             // It holds for this film at once: that can load again before the engine has answered.
             let track = match &request {
                 Request::Track(id) => Some(*id),
@@ -674,21 +690,38 @@ impl SubtitleMemory {
         let Some(playback) = &mut self.playback else {
             return;
         };
+        if now.loads == Loads::NotNow {
+            if playback.ready && playback.held.is_none() {
+                playback.held = Some(playback.wish.clone());
+            }
+        } else if let Some(wish) = playback.held.take() {
+            playback.wish = wish;
+        }
+        if let Some((_, wish)) = playback
+            .failed
+            .take_if(|(index, _)| now.file_of(*index).is_some())
+        {
+            playback.wish = wish;
+        }
         if let Some((index, language)) = playback.wish.missing.clone() {
             if let Some(file) = now.file_of(index) {
                 playback.asked = Some(Request::File(file.to_owned()));
                 playback.wish.select_file(file, now, actions);
                 return;
             }
-            if now.loads && now.comes(index, &language) {
+            if now.loads == Loads::Yes && now.comes(index, &language) {
                 return;
             }
+            playback.lost_file(index, now);
             self.remember(now);
         }
         let Some(playback) = &mut self.playback else {
             return;
         };
         let ready = playback.ready;
+        if let Some(Pick::Sidecar { index, .. }) = playback.wish.pick {
+            playback.lost_file(index, now);
+        }
         let wish = &mut playback.wish;
         match wish.pick.clone() {
             Some(Pick::Off) => {
@@ -805,6 +838,14 @@ impl SubtitleMemory {
 impl Playback {
     fn is_of(&self, now: &Playing) -> bool {
         self.location == now.location && self.opening == now.opening
+    }
+
+    /// The wish is for this file. When that could not be read, another takes its place, and the
+    /// wish is kept in case the file comes after all.
+    fn lost_file(&mut self, index: i32, now: &Playing) {
+        if now.failed.contains(&index) {
+            self.failed = Some((index, self.wish.clone()));
+        }
     }
 }
 

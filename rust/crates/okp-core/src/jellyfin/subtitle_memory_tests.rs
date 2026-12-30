@@ -59,7 +59,7 @@ impl Player {
                 selected: None,
                 served: vec![],
                 listing: None,
-                loads: true,
+                loads: Loads::Yes,
                 failed: vec![],
                 carried: false,
                 delay: 0.0,
@@ -549,10 +549,10 @@ fn a_choice_on_the_page_that_could_not_be_read_at_once_still_wins() {
     player.fail(&[7]);
     assert_eq!(player.on(), Some(1), "the remembered one");
     player.choose(None);
-    player.now.loads = false;
+    player.now.loads = Loads::No;
     player.page(&["eng"], page.clone());
     assert_eq!(player.on(), None, "the remembered Off");
-    player.now.loads = true;
+    player.now.loads = Loads::Yes;
     // What the viewer picks meanwhile stays.
     player.page(&["eng"], page);
     player.choose(Some(1));
@@ -1353,7 +1353,7 @@ fn a_full_track_of_the_server_goes_before_a_forced_one_inside_the_film() {
 #[test]
 fn nothing_waits_for_a_file_that_nothing_loads() {
     let mut player = viewer_of(&["eng", "rus"], 2);
-    player.now.loads = false;
+    player.now.loads = Loads::No;
     player.server = vec![listed(RUSSIAN, 0), listed((9, "rus"), 2)];
     player.next("two", &["eng", "rus~"]);
     assert_eq!(player.on(), Some(2));
@@ -1488,4 +1488,151 @@ fn a_film_that_opens_without_subtitles_still_gets_the_remembered_ones() {
     player.arrive(RUSSIAN);
     assert_eq!(player.on(), Some(russian));
     assert_eq!(player.kept("film"), kept);
+}
+
+/// #1753: the files are asked for once more after a private session, and this one is good then.
+#[test]
+fn a_remembered_file_that_could_not_be_read_comes_back_when_it_can() {
+    let mut player = Player::new("he,heb");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    player.choose(Some(2));
+    let again = |player: &mut Player| {
+        player.open(&[]);
+        player.fail(&[RUSSIAN.0]);
+        player.arrive(HEBREW);
+        assert_eq!(player.on(), Some(1), "that of Settings meanwhile");
+    };
+    again(&mut player);
+    player.fail(&[]);
+    assert_eq!(player.on(), Some(1), "it is still on its way");
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2));
+    assert_eq!(player.kept("film"), sidecar(RUSSIAN));
+    // The film goes back to it once.
+    player.now.selected = Some(1);
+    player.fail(&[RUSSIAN.0]);
+    player.fail(&[]);
+    assert_eq!(player.on(), Some(1));
+    // What the viewer does meanwhile wins.
+    again(&mut player);
+    player.choose(None);
+    player.fail(&[]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+}
+
+impl Player {
+    /// On, and nothing comes any more. The film is of nobody from then on, also afterwards.
+    fn private_session(&mut self) {
+        self.now.film = Film::Nobody;
+        self.now.loads = Loads::NotNow;
+        self.look();
+    }
+
+    fn private_session_ends(&mut self) {
+        self.now.loads = Loads::Yes;
+        self.look();
+    }
+}
+
+/// #1753: what an episode takes over is still looked for after a private session.
+#[test]
+fn a_private_session_only_puts_off_the_language_of_the_episode_before() {
+    let watched_russian = || {
+        let mut player = Player::new("he,heb");
+        player.open(&[]);
+        player.arrive(HEBREW);
+        player.arrive(RUSSIAN);
+        player.choose(Some(2));
+        player
+    };
+    // There is only the file of the server.
+    let mut player = watched_russian();
+    player.next("two", &[]);
+    player.private_session();
+    assert_eq!(player.on(), None);
+    player.private_session_ends();
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), None, "Russian is still to come");
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2));
+    assert_eq!(player.kept("two"), None);
+
+    // Meanwhile that of Settings, which is there.
+    let mut player = watched_russian();
+    player.next("three", &[]);
+    player.arrive(HEBREW);
+    player.private_session();
+    assert_eq!(player.on(), Some(1), "the best of what is there");
+    player.private_session_ends();
+    assert_eq!(
+        player.on(),
+        Some(1),
+        "it stays until the other one is there"
+    );
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2));
+
+    // The film's own track of that language, of another kind.
+    let mut player = watched_russian();
+    player.next("four", &["eng", "rus~"]);
+    assert_eq!(player.on(), Some(1), "the full text is still to come");
+    player.private_session();
+    assert_eq!(player.on(), Some(2), "the best of what is there");
+    player.private_session_ends();
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(3));
+
+    // One that is as good stays.
+    let mut player = watched_russian();
+    player.next("five", &["eng", "rus"]);
+    assert_eq!(player.on(), Some(1));
+    player.private_session();
+    assert_eq!(player.on(), Some(2));
+    player.private_session_ends();
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(2), "nothing jumps");
+
+    // What the viewer chooses in the session wins.
+    for (choice, on) in [(None, None), (Some(1), Some(1))] {
+        let mut player = watched_russian();
+        player.next("six", &["eng"]);
+        player.private_session();
+        player.choose(choice);
+        player.private_session_ends();
+        player.arrive(HEBREW);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), on);
+        assert_eq!(player.kept("six"), None);
+    }
+}
+
+#[test]
+fn a_private_session_only_puts_off_the_language_of_settings() {
+    let mut player = Player::new("ru,rus");
+    player.open(&["eng"]);
+    player.private_session();
+    assert_eq!(player.on(), Some(1));
+    player.private_session_ends();
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(3));
+}
+
+#[test]
+fn a_film_that_opens_in_a_private_session_takes_nothing_remembered_after_it() {
+    let mut player = Player::new("");
+    player.open(&[]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    player.choose(Some(2));
+    player.now.film = Film::Nobody;
+    player.now.loads = Loads::NotNow;
+    player.open(&[]);
+    player.private_session_ends();
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
 }

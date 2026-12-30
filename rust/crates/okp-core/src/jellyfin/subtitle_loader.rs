@@ -206,6 +206,10 @@ impl SubtitleLoader {
                     }
                     // A file that cannot be read costs only itself.
                     let reply = read(Some(index)).unwrap_or_default();
+                    // Nothing comes to the disk after a stop: a private session can have begun.
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     let file = ["ass", "srt"].iter().find_map(|format| {
                         let text = reply[*format].as_str().filter(|text| !text.is_empty())?;
                         Some(ServerSubtitle::write(index, language, format, text))
@@ -264,6 +268,13 @@ impl SubtitleLoader {
     /// Ask for no more. What is there stays, for the engine has it.
     pub fn stop(&mut self) {
         self.job = None;
+    }
+
+    /// The same film loads once more, and the engine has none of the files then. They stay, and are
+    /// given to it again. Nothing is asked for: that is for [`Self::begin`] or [`Self::resume`].
+    pub fn loads_again(&mut self) {
+        self.stop();
+        (self.given, self.given_at) = (0, None);
     }
 
     /// The film is gone, and its files with it.
@@ -423,6 +434,25 @@ mod tests {
         loader.stop();
         loader.resume_with(read);
         assert!(!loader.is_busy());
+        assert_eq!(log.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn a_film_that_loads_again_gives_its_files_again_and_asks_for_nothing() {
+        let (asked, log) = mpsc::channel();
+        let read = move |index: Option<i32>| {
+            let _ = asked.send(index);
+            Some(index.map_or_else(listing, |_| json!({"srt":SRT})))
+        };
+        let mut loader = SubtitleLoader::default();
+        loader.begin_with(read);
+        assert_eq!(all(&mut loader), [0, 1, 3]);
+        let paths: Vec<PathBuf> = loader.given().map(|it| it.path().into()).collect();
+        assert_eq!(log.try_iter().count(), 4);
+        loader.loads_again();
+        assert_eq!(loader.given().count(), 0, "the engine has none of them");
+        assert_eq!(all(&mut loader), [0, 1, 3]);
+        assert!(loader.given().map(ServerSubtitle::path).eq(&paths));
         assert_eq!(log.try_iter().count(), 0);
     }
 

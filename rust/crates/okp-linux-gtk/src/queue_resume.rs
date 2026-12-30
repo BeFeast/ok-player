@@ -788,6 +788,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
             state.parked_opened_as = None; // it was that of what is replaced
             state.parked_row_is_new = false;
             state.parked_choices = Default::default();
+            state.parked_subtitles = None;
             state.remote.parked_again(unnamed);
             return true;
         }
