@@ -35,7 +35,7 @@ final class CaptionTests: XCTestCase {
     func testAVideoWithoutSubtitlesSaysWhy() {
         XCTAssertNil(TVCaptions(tracks: 1, pictures: 3).absence)
         XCTAssertEqual(TVCaptions().absence, "None for this video")
-        XCTAssertEqual(TVCaptions(pictures: 2).absence, "Only as pictures, which cannot be shown here")
+        XCTAssertEqual(TVCaptions(pictures: 2).absence, "Pictures only")
     }
 
     func testTheReplyOfTheCoreIsRead() throws {

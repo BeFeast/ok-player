@@ -15,7 +15,7 @@ struct TVCaptions: Decodable, Equatable {
     /// What the menu says when there is nothing to choose.
     var absence: String? {
         guard tracks == 0 else { return nil }
-        return pictures > 0 ? "Only as pictures, which cannot be shown here" : "None for this video"
+        return pictures > 0 ? "Pictures only" : "None for this video"
     }
 }
 

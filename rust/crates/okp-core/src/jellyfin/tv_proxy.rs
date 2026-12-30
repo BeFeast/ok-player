@@ -283,6 +283,9 @@ impl Routes {
         if lines.next() != Some("#EXTM3U") {
             return Err(Failure::InvalidReply);
         }
+        // AVPlayer offers a "CC" track that is not there unless the list denies closed captions.
+        // The denial has to stand on every stream or on none.
+        let denies_captions = !input.contains("CLOSED-CAPTIONS");
         let mut result = String::from("#EXTM3U\n");
         if master {
             result.push_str(&self.subtitles.media(&self.directory()));
@@ -311,6 +314,9 @@ impl Routes {
                 result.push_str(&line);
                 if master && !self.subtitles.is_empty() {
                     result.push_str(",SUBTITLES=\"subs\"");
+                }
+                if denies_captions {
+                    result.push_str(",CLOSED-CAPTIONS=NONE");
                 }
             } else if !line.starts_with("#EXT")
                 || line.starts_with("#EXT-X-IMAGE-STREAM-INF:")
@@ -840,8 +846,8 @@ mod tests {
         assert_eq!(
             tags,
             [
-                "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1920x800,FRAME-RATE=24",
-                "#EXT-X-STREAM-INF:BANDWIDTH=400000",
+                "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1920x800,FRAME-RATE=24,CLOSED-CAPTIONS=NONE",
+                "#EXT-X-STREAM-INF:BANDWIDTH=400000,CLOSED-CAPTIONS=NONE",
             ]
         );
         assert!(!master.contains("secret"));
@@ -853,6 +859,37 @@ mod tests {
                 format!("/Videos/{id}/main.m3u8?MediaSourceId=small"),
             ]
         );
+    }
+
+    #[test]
+    fn closed_captions_that_the_server_lists_are_not_denied() {
+        let id = Uuid::new_v4();
+        let list = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"cc\",NAME=\"English\",INSTREAM-ID=\"CC1\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=800000,CLOSED-CAPTIONS=\"cc\"\n",
+            "main.m3u8?MediaSourceId=film\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=400000\n",
+            "main.m3u8?MediaSourceId=small\n",
+        );
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            0.0,
+            Subtitles::default(),
+            move |_, _| Ok(Response::new(ureq::Body::builder().data(list))),
+            || {},
+        )
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        let master = load(&url, url.path(), "");
+        assert!(master.contains("INSTREAM-ID=\"CC1\""), "{master}");
+        assert!(
+            master.contains("BANDWIDTH=800000,CLOSED-CAPTIONS=\"cc\"\n"),
+            "{master}"
+        );
+        assert!(!master.contains("CLOSED-CAPTIONS=NONE"), "{master}");
     }
 
     #[test]
@@ -889,7 +926,12 @@ mod tests {
         let master = load(&url, url.path(), "");
         assert!(master.contains("NAME=\"Russian\"") && master.contains("NAME=\"Hebrew\""));
         let stream = master.lines().find(|l| l.starts_with("#EXT-X-STREAM-INF"));
-        assert!(stream.unwrap().ends_with(",SUBTITLES=\"subs\""), "{master}");
+        assert!(
+            stream
+                .unwrap()
+                .ends_with(",SUBTITLES=\"subs\",CLOSED-CAPTIONS=NONE"),
+            "{master}"
+        );
         let lists: Vec<_> = master
             .lines()
             .filter_map(|l| l.strip_prefix("#EXT-X-MEDIA:")?.split("URI=\"").nth(1))
@@ -982,7 +1024,7 @@ mod tests {
         let (_proxy, url, _) = play_film(0.0);
         let master = load(&url, url.path(), "");
         let line = "#EXT-X-STREAM-INF:BANDWIDTH=20640000,AVERAGE-BANDWIDTH=20640000,VIDEO-RANGE=PQ,\
-            CODECS=\"hvc1.2.4.L153.B0,ec-3\",RESOLUTION=3840x2160,FRAME-RATE=23.976";
+            CODECS=\"hvc1.2.4.L153.B0,ec-3\",RESOLUTION=3840x2160,FRAME-RATE=23.976,CLOSED-CAPTIONS=NONE";
         assert!(master.lines().any(|found| found == line), "{master}");
         assert_eq!(master.matches("#EXT-X-STREAM-INF").count(), 1);
         assert!(!master.contains("SDR") && !master.contains("secret"));
