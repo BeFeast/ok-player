@@ -2,8 +2,8 @@
 //!
 //! A shelf or a search looks into every folder, and its rows say nothing of the folders above them.
 //! So the server is asked once for all of its folders, on a thread of its own: no shelf and no film
-//! waits for that. Only the hidden ones are remembered. Until they are known, and whenever the
-//! server does not tell, every row stays as it is. Rows are left out where they are given to the
+//! waits for that. Shelves stay private until the first complete answer. A failed refresh keeps
+//! the last complete answer. Rows are left out where they are given to the
 //! viewer and stay on their shelves here, so a mistake can take nothing away for good.
 //!
 //! This belongs to one content policy of one account. A new policy has its own, and an answer to
@@ -47,7 +47,7 @@ struct State {
     failures: usize,
     /// Not before this is the server asked again.
     due: Option<Instant>,
-    /// The number of this set of hidden folders. The first one is empty and has 0.
+    /// The number of this set of hidden folders. Zero means no complete answer yet.
     set: u64,
 }
 
@@ -80,6 +80,10 @@ impl Drop for Asking {
 }
 
 impl State {
+    fn waiting(&self) -> bool {
+        self.set == 0 && (self.asks || self.failures > 0)
+    }
+
     fn failed(&mut self) {
         let wait = AGAIN[self.failures.min(AGAIN.len() - 1)];
         self.asks = false;
@@ -88,7 +92,7 @@ impl State {
     }
 
     fn learned(&mut self, hidden: HashSet<Uuid>) {
-        if *self.hidden != hidden {
+        if self.set == 0 || *self.hidden != hidden {
             self.hidden = Arc::new(hidden);
             self.set += 1;
         }
@@ -136,6 +140,17 @@ impl HiddenFolders {
             });
     }
 
+    pub(super) fn waiting(&self) -> bool {
+        self.state().waiting()
+    }
+
+    pub(super) fn retry(&self) {
+        let mut state = self.state();
+        if state.failures > 0 {
+            state.due = None;
+        }
+    }
+
     pub(super) fn progress(&self) -> Progress {
         let state = self.state();
         if state.asks {
@@ -148,7 +163,7 @@ impl HiddenFolders {
     }
 
     /// The number of the set that hides now. Whoever shows titles has to look again when it is
-    /// another one than before. It is 0 for as long as nothing was hidden.
+    /// another one than before. The first complete answer counts even when empty.
     pub(super) fn set(&self) -> u64 {
         self.state().set
     }
@@ -188,7 +203,12 @@ impl HiddenFolders {
 
     /// Whether this row of the server, a title or a series, is in a hidden folder.
     pub(super) fn hides_row(&self, row: &Value) -> bool {
-        let hidden = Arc::clone(&self.state().hidden);
+        let state = self.state();
+        if state.waiting() {
+            return true;
+        }
+        let hidden = Arc::clone(&state.hidden);
+        drop(state);
         !hidden.is_empty()
             && ["Id", "ParentId", "SeasonId", "SeriesId"]
                 .iter()
@@ -197,7 +217,12 @@ impl HiddenFolders {
 
     /// The same for a title that was listed before.
     pub(super) fn hides(&self, id: &str) -> bool {
-        let hidden = Arc::clone(&self.state().hidden);
+        let state = self.state();
+        if state.waiting() {
+            return true;
+        }
+        let hidden = Arc::clone(&state.hidden);
+        drop(state);
         if hidden.is_empty() {
             return false;
         }

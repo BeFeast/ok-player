@@ -449,14 +449,19 @@ fn a_video_in_a_hidden_folder_is_on_no_shelf_and_is_not_opened_from_one() {
     fake.lists(List::Waits);
     folders(&mut client);
     let before = shelves(&mut client);
-    assert_eq!(on_home(&before), EVERYTHING, "nothing is known yet");
+    assert!(on_home(&before).is_empty(), "nothing is known yet");
     let history = request(&mut client, json!({"action":"history"}));
     let offered = ids(&history["items"]).contains(&HIDDEN_NEXT);
-    assert!(offered, "the next episode: {history}");
+    assert!(!offered, "the next episode: {history}");
     let movies = shelf(&mut client, "movies");
-    assert_eq!(movies["items"].as_array().unwrap().len(), 3);
-    assert!(plays(&mut client, HIDDEN_FILM));
-    assert!(has_cover(&mut client, HIDDEN_FILM));
+    assert!(ids(&movies["items"]).is_empty());
+    assert!(!plays(&mut client, HIDDEN_FILM));
+    assert!(!has_cover(&mut client, HIDDEN_FILM));
+    let lookup = request(
+        &mut client,
+        json!({"action":"play","id":hex(HIDDEN_FILM),"lookup":true}),
+    );
+    assert!(lookup["stream"].is_null());
 
     fake.lists(List::Answers);
     let reply = settled(&mut client);
@@ -599,13 +604,13 @@ fn without_hidden_folders_nothing_changes_and_nothing_more_is_asked() {
         fake.world.log.lock().unwrap().clear();
         if asks {
             let reply = settled(&mut client);
-            assert_eq!(reply, json!({"folders":"ready","hiddenSet":0}));
+            assert_eq!(reply["hiddenSet"], 1);
         }
         let home = shelves(&mut client);
         let movies = shelf(&mut client, "movies");
         if asks {
             let reply = settled(&mut client);
-            assert_eq!(reply, json!({"folders":"ready","hiddenSet":0}));
+            assert_eq!(reply["hiddenSet"], 1);
         }
         let mut log = fake.world.log.lock().unwrap().clone();
         log.retain(|line| !line.contains(FOLDERS));
@@ -616,14 +621,14 @@ fn without_hidden_folders_nothing_changes_and_nothing_more_is_asked() {
 }
 
 #[test]
-fn no_shelf_and_no_film_waits_for_the_folders_and_neither_does_the_end() {
+fn waiting_for_folders_blocks_neither_shelf_requests_nor_shutdown() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
     fake.lists(List::Waits);
     let mut client = fake.client(&dir);
     let began = Instant::now();
     assert_eq!(folders(&mut client)["folders"], "loading");
-    assert_eq!(on_home(&shelves(&mut client)), EVERYTHING);
-    assert!(plays(&mut client, HIDDEN_FILM));
+    assert!(on_home(&shelves(&mut client)).is_empty());
+    assert!(!plays(&mut client, HIDDEN_FILM));
     assert_eq!(
         folders(&mut client),
         json!({"folders":"loading","hiddenSet":0})
@@ -640,7 +645,7 @@ fn no_shelf_and_no_film_waits_for_the_folders_and_neither_does_the_end() {
 }
 
 #[test]
-fn a_list_that_does_not_come_takes_no_row_away() {
+fn a_failed_first_list_keeps_shelves_private_until_retry() {
     for list in [
         List::Fails,
         List::Missing,
@@ -664,13 +669,14 @@ fn a_list_that_does_not_come_takes_no_row_away() {
             (1..=31).contains(&reply["again"].as_u64().unwrap()),
             "{reply}"
         );
-        assert_eq!(on_home(&shelves(&mut client)), EVERYTHING);
+        assert!(on_home(&shelves(&mut client)).is_empty());
+        assert!(!plays(&mut client, HIDDEN_FILM) && !has_cover(&mut client, HIDDEN_FILM));
         let asked = fake.asked(FOLDERS);
         settled(&mut client);
         assert_eq!(fake.asked(FOLDERS), asked, "not before it is time");
 
         fake.lists(List::Answers);
-        time_passes(&client);
+        request(&mut client, json!({"action":"folders","retry":true}));
         assert_eq!(on_home(&settled(&mut client)["home"]), THE_REST);
         // The one it has stays good when the next one fails, and a folder can be opened again.
         fake.lists(list);
@@ -711,7 +717,7 @@ fn an_answer_to_an_earlier_policy_hides_nothing() {
             thread::sleep(Duration::from_millis(1));
         }
         let reply = settled(&mut client);
-        assert_eq!(reply, json!({"folders":"ready","hiddenSet":0}));
+        assert_eq!(reply["hiddenSet"], u64::from(!adult));
         assert!(ids(&shelf(&mut client, "recent")["items"]).contains(&HIDDEN_FILM));
         assert!(plays(&mut client, HIDDEN_FILM));
         assert_eq!(fake.asked(FOLDERS), 1 + usize::from(!adult));
@@ -731,7 +737,7 @@ fn recently_added_is_filled_up_once_for_each_new_set() {
             .as_array()
             .unwrap()
             .len(),
-        36
+        0
     );
     fake.lists(List::Answers);
     let reply = settled(&mut client);
@@ -885,10 +891,7 @@ fn the_name_of_the_directory_of_a_library_hides_nothing() {
     fake.rename(FILMS_DISK, "Adult");
     fake.rename(SHOWS_DISK, "xxx");
     let mut client = fake.client(&dir);
-    assert_eq!(
-        settled(&mut client),
-        json!({"folders":"ready","hiddenSet":0})
-    );
+    assert_eq!(settled(&mut client)["hiddenSet"], 1);
     assert_eq!(on_home(&shelves(&mut client)), EVERYTHING);
     assert!(plays(&mut client, OPEN_FILM));
     // A folder in it with such a name does.
@@ -965,15 +968,17 @@ fn a_page_that_is_open_still_opens_its_title() {
     let mut video = film(0x300, DEEP);
     video["Type"] = "Video".into();
     *fake.world.films.lock().unwrap() = vec![video, film(HIDDEN_FILM, DEEP)];
-    fake.lists(List::Waits);
+    fake.unmark_all();
     let mut client = fake.client(&dir);
-    folders(&mut client);
+    settled(&mut client);
     shelves(&mut client);
     for opened in [0x300, HIDDEN_NEXT] {
         let reply = request(&mut client, json!({"action":"opened","id":hex(opened)}));
         assert_eq!(reply, json!({}));
     }
-    fake.lists(List::Answers);
+    fake.mark(BEACH, true);
+    fake.mark(HIDDEN_SEASON, true);
+    time_passes(&client);
     assert_eq!(on_home(&settled(&mut client)["home"]), []);
     for opened in [0x300, HIDDEN_NEXT] {
         assert!(plays(&mut client, opened) && has_cover(&mut client, opened));
@@ -995,11 +1000,11 @@ fn the_other_films_of_an_actor_are_not_from_a_hidden_folder() {
         json!([{"Type":"Actor","Name":"Ada","Id":hex(0x40)}]);
     fake.lists(List::Waits);
     let mut client = fake.client(&dir);
-    folders(&mut client);
     shelves(&mut client);
     let play = request(&mut client, json!({"action":"play","id":hex(OPEN_FILM)}));
     let stream = play["stream"].as_str().unwrap();
     let _reader = DirectStream::open(stream).unwrap();
+    folders(&mut client);
     let others = || {
         let movies = focus(stream, Some(0)).unwrap()["otherMovies"].clone();
         let titles = movies.as_array().unwrap().iter();
@@ -1007,7 +1012,7 @@ fn the_other_films_of_an_actor_are_not_from_a_hidden_folder() {
             .map(|movie| movie["title"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(others(), ["Film 101", "Film 102"], "nobody knows yet");
+    assert!(others().is_empty());
     fake.lists(List::Answers);
     settled(&mut client);
     assert_eq!(others(), ["Film 102"]);
@@ -1043,4 +1048,25 @@ fn an_earlier_list_is_not_read_any_further() {
     }
     assert_eq!(fake.asked(FOLDERS), 1);
     assert!(!earlier.hides_some());
+}
+
+#[test]
+fn first_empty_folder_list_releases_home_without_another_shelf_request() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.unmark_all();
+    fake.lists(List::Waits);
+    let mut client = fake.client(&dir);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,
+        "check_folders":true,"show_adult":false,"private_libraries":[],
+        "viewing":{"directory":dir.path()}}),
+    );
+    assert!(on_home(&shelves(&mut client)).is_empty());
+    assert_eq!(folders(&mut client)["folders"], "loading");
+    fake.lists(List::Answers);
+    let reply = settled(&mut client);
+    assert_eq!(on_home(&reply["home"]), EVERYTHING);
+    assert!(reply["refill"].is_null());
+    assert_eq!(fake.asked(FOLDERS), 1);
 }

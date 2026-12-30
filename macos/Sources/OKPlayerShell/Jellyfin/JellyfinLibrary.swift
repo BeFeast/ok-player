@@ -773,6 +773,7 @@ final class JellyfinLibrary {
     @ObservationIgnored private var askingFolders = false
     /// The set of hidden folders that is applied to what is shown. An open search follows it.
     private(set) var hiddenSet = 0
+    private(set) var folderStatus: String?
     /// The one Recently Added was filled up for.
     @ObservationIgnored private var filledSet = 0
     private(set) var comparisonProblem: String?
@@ -1012,6 +1013,7 @@ final class JellyfinLibrary {
 
     private func policyRequest(_ enabled: Bool, libraries: [String]) -> [String: Any] {
         var request: [String: Any] = ["action": "visibility", "show_adult": enabled, "private_libraries": libraries, "libraries": true]
+        if asksForFolders { request["check_folders"] = true }
         if privateSession {
             request["private_session"] = true
         } else if let directory = viewingDirectory {
@@ -1955,17 +1957,23 @@ final class JellyfinLibrary {
         }
     }
 
+    func retryFolders() { followFolders(retry: true) }
+
     /// Ask the core which folders are hidden, for as long as it does not know. It answers at once and
     /// reads them on a thread of its own. This goes on whatever is shown, until another policy applies.
-    private func followFolders() {
+    private func followFolders(retry: Bool = false) {
         guard asksForFolders, !askingFolders, !previewing, user != nil, !applyingVisibility else { return }
         askingFolders = true
         folderTurn += 1
-        send(["action": "folders"]) { [weak self, epoch = account, turn = folderTurn] reply in
+        if hiddenSet == 0 { folderStatus = "loading" }
+        var request: [String: Any] = ["action": "folders"]
+        if retry { request["retry"] = true }
+        send(request) { [weak self, epoch = account, turn = folderTurn] reply in
             guard let self, epoch == account else { return }
             askingFolders = false
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             guard reply.error == nil else { return }
+            folderStatus = reply.hiddenSet == 0 && reply.folders != "ready" ? reply.folders : nil
             if let set = reply.hiddenSet { applyHidden(set, reply) }
             let wait = reply.folders == "loading" ? 0.25 : reply.folders == "later" ? reply.again : nil
             guard let wait else { return }
@@ -2394,6 +2402,7 @@ final class JellyfinLibrary {
         payingPolicy = false
         askingFolders = false
         hiddenSet = 0
+        folderStatus = nil
         filledSet = 0
         answerWaiting(JellyfinReply(error: "Open the library again."))
         invalidateViewing()

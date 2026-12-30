@@ -456,7 +456,14 @@ struct JellyfinView: View {
                         }.font(.callout)
                     }
                 }
-                if library.items.isEmpty {
+                if home, let status = library.folderStatus {
+                    if status == "later" {
+                        Text("Could not check Jellyfin folders. Titles are hidden until the check succeeds.")
+                        Button("Try Again", action: library.retryFolders)
+                    } else {
+                        ProgressView("Loading Jellyfin folders…").frame(maxWidth: .infinity, minHeight: 148)
+                    }
+                } else if library.items.isEmpty {
                     if library.loading {
                         ProgressView("Loading library…").frame(maxWidth: .infinity, minHeight: 148)
                     } else if library.problem == nil {

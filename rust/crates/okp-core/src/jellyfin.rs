@@ -165,6 +165,9 @@ enum Action {
         viewing: Option<viewing::Config>,
         #[serde(default)]
         libraries: bool,
+        /// Start the folder check alongside the first shelf request.
+        #[serde(default)]
+        check_folders: bool,
     },
     Children(libraries::Page),
     QueueMusic {
@@ -204,7 +207,10 @@ enum Action {
     /// applied, and again for as long as `folders` is `loading`, or after `again` seconds. With another
     /// `hiddenSet` than before, all that is shown is to be asked for again. `home` is already here.
     /// After `refill` Recently Added is to be read once more: it has gaps.
-    Folders,
+    Folders {
+        #[serde(default)]
+        retry: bool,
+    },
     /// The page of this title is open.
     Opened {
         id: String,
@@ -717,6 +723,7 @@ impl Jellyfin {
                         private_session,
                         viewing,
                         libraries,
+                        check_folders,
                     } => {
                         self.policy_refused = false;
                         self.out_of_hours = None;
@@ -786,6 +793,9 @@ impl Jellyfin {
                             reply["queued"] = self.queue.rows();
                         }
                         self.scope = Scope::Configured;
+                        if check_folders {
+                            server.visibility()?.folders().start(server);
+                        }
                         return Ok(reply);
                     }
                     Action::Children(page) => {
@@ -921,9 +931,12 @@ impl Jellyfin {
                     Action::Home => {
                         return Ok(json!({"home":self.catalogue.home(&self.viewing)}));
                     }
-                    Action::Folders => {
+                    Action::Folders { retry } => {
                         let folders = visibility.folders();
                         if matches!(self.scope, Scope::Configured) {
+                            if retry {
+                                folders.retry();
+                            }
                             folders.start(server);
                         }
                         let mut reply = match folders.progress() {
@@ -1420,7 +1433,7 @@ impl Jellyfin {
                         let found;
                         let mut edition = edition;
                         let row = match self.catalogue.row(&id) {
-                            Err(_) if lookup => {
+                            Err(_) if lookup && !visibility.folders().waiting() => {
                                 match self.scope {
                                     Scope::Configured => {}
                                     // The policy did not get through.
@@ -1807,7 +1820,9 @@ fn catalogue(
             {
                 identities.entry(id.to_owned()).or_insert(identity);
             }
-            shown += usize::from(!visibility.folders().hides_row(row));
+            // Keep one page for the first answer. Unknown folders must not make Home scan ahead.
+            shown +=
+                usize::from(visibility.folders().waiting() || !visibility.folders().hides_row(row));
             items.push(item);
         }
         if shown == PAGE_SIZE

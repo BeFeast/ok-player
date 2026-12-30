@@ -678,6 +678,7 @@ struct Model {
     found: Option<Found>,
     /// The set of hidden folders that the client told of last.
     hidden_set: u64,
+    folder_status: Option<&'static str>,
     busy: bool,
     /// Grid or List as the user chose it, per collection or folder, for this session.
     chosen_views: HashMap<String, LibraryView>,
@@ -703,6 +704,9 @@ impl Found {
 
 /// The viewer is still typing until this long after the text changed last.
 const SEARCH_PAUSE: Duration = Duration::from_millis(300);
+const LOADING_FOLDERS: &str = "Loading Jellyfin folders…";
+const RETRY_FOLDERS: &str =
+    "Could not check Jellyfin folders. Titles are hidden until the check succeeds.";
 const SEARCHING: &str = "Searching…";
 const NO_MATCH: &str = "Nothing here matches the filter.";
 
@@ -719,6 +723,7 @@ impl Model {
         self.still_queue.clear();
         self.found = None;
         self.hidden_set = 0;
+        self.folder_status = None;
     }
 
     /// Another search follows, or none. The client forgets what the last one listed, so the covers
@@ -2173,7 +2178,7 @@ impl LibrarySurface {
                 me.take_shelf(turn, &reply);
             });
             // The turn before this one may still have waited for the hidden folders.
-            self.follow_folders(turn);
+            self.follow_folders(turn, false);
         }
         cleared
     }
@@ -2469,6 +2474,7 @@ impl LibrarySurface {
                 }
                 // The old shelves may list what this policy hides.
                 model.forget_lists();
+                model.folder_status = Some(LOADING_FOLDERS);
                 left_library
             };
             if left_library {
@@ -2756,7 +2762,7 @@ impl LibrarySurface {
         };
         // The client reads the folders beside the shelves, so it mostly knows the hidden ones
         // before the second shelf is there. The answer comes at once and says nothing yet.
-        self.send(json!({"action":"folders"}), |_, _| {});
+        self.follow_folders(turn, false);
         for &shelf in shelves {
             self.send(shelf.request(), move |me, reply| {
                 if me.shelf_turn.get() != turn {
@@ -2770,46 +2776,59 @@ impl LibrarySurface {
                 }
                 me.take_shelf(turn, &reply);
             });
-            if shelf == ShelfReply::Recent {
-                self.follow_folders(turn);
-            }
         }
     }
 
     /// Take the titles of hidden folders off the shelves once the client knows these folders. It
     /// does not wait for them itself. Each answer has all of Home, so one that comes too late loses
     /// nothing. An open search is sent again when other folders hide than before.
-    fn follow_folders(&self, turn: u64) {
-        self.send(json!({"action":"folders"}), move |me, reply| {
-            if me.shelf_turn.get() != turn || !reply["error"].is_null() {
-                return;
-            }
-            if reply["home"].is_object() {
-                me.take_shelf(turn, &reply);
-            }
-            let set = reply["hiddenSet"].as_u64().unwrap_or(0);
-            if std::mem::replace(&mut me.model.borrow_mut().hidden_set, set) != set {
-                me.search_again();
-            }
-            if reply["refill"] == true {
-                me.send(ShelfReply::Recent.request(), move |me, reply| {
-                    if reply["error"].is_null() {
-                        me.take_shelf(turn, &reply);
+    fn follow_folders(&self, turn: u64, retry: bool) {
+        self.send(
+            json!({"action":"folders","retry":retry}),
+            move |me, reply| {
+                if me.shelf_turn.get() != turn || !reply["error"].is_null() {
+                    return;
+                }
+                let set = reply["hiddenSet"].as_u64().unwrap_or(0);
+                let status = match (set, reply["folders"].as_str()) {
+                    (0, Some("loading")) => Some(LOADING_FOLDERS),
+                    (0, Some("later")) => Some(RETRY_FOLDERS),
+                    _ => None,
+                };
+                let changed =
+                    std::mem::replace(&mut me.model.borrow_mut().folder_status, status) != status;
+                if reply["home"].is_object() {
+                    me.take_shelf(turn, &reply);
+                } else if changed {
+                    me.shelves_changed();
+                }
+                if changed && me.model.borrow().path.is_empty() {
+                    me.show_loading();
+                    me.render_grid();
+                }
+                if std::mem::replace(&mut me.model.borrow_mut().hidden_set, set) != set {
+                    me.search_again();
+                }
+                if reply["refill"] == true {
+                    me.send(ShelfReply::Recent.request(), move |me, reply| {
+                        if reply["error"].is_null() {
+                            me.take_shelf(turn, &reply);
+                        }
+                    });
+                }
+                let wait = match reply["folders"].as_str() {
+                    Some("loading") => FOLDERS_POLL,
+                    Some("later") => Duration::from_secs(reply["again"].as_u64().unwrap_or(600)),
+                    _ => return,
+                };
+                let me = Rc::downgrade(me);
+                glib::timeout_add_local_once(wait, move || {
+                    if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
+                        me.follow_folders(turn, false);
                     }
                 });
-            }
-            let wait = match reply["folders"].as_str() {
-                Some("loading") => FOLDERS_POLL,
-                Some("later") => Duration::from_secs(reply["again"].as_u64().unwrap_or(600)),
-                _ => return,
-            };
-            let me = Rc::downgrade(me);
-            glib::timeout_add_local_once(wait, move || {
-                if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
-                    me.follow_folders(turn);
-                }
-            });
-        });
+            },
+        );
     }
 
     /// A place was saved or forgotten: list what can be continued now. The shelves stay as
@@ -2848,7 +2867,11 @@ impl LibrarySurface {
         let (overview, home, artwork, bare) = {
             let mut model = self.model.borrow_mut();
             let overview = model.shelves.overview(private);
-            let home = model.shelves.home(private);
+            let home = if model.folder_status.is_some() {
+                Vec::new()
+            } else {
+                model.shelves.home(private)
+            };
             let artwork: Vec<String> = home
                 .iter()
                 .filter_map(|movie| movie.cover.clone())
@@ -2944,6 +2967,10 @@ impl LibrarySurface {
 
     /// The viewer asks for the next page.
     fn click_more(&self) {
+        if self.model.borrow().path.is_empty() {
+            self.follow_folders(self.new_shelf_turn(), true);
+            return;
+        }
         let root = self.model.borrow().path.last().map(|f| f.root.clone());
         if !root.is_some_and(|root| self.policy_goes_first(&root)) {
             self.load_more();
@@ -3353,7 +3380,13 @@ impl LibrarySurface {
         }
         self.toolbar.crumb_title.set_text(&heading);
         self.toolbar.crumb_title.set_tooltip_text(Some(&heading));
-        self.more_button.set_visible(more);
+        let folder_status = (!in_folder)
+            .then(|| self.model.borrow().folder_status)
+            .flatten();
+        let retry = folder_status == Some(RETRY_FOLDERS);
+        self.more_button
+            .set_label(if retry { "Try again" } else { "Load more" });
+        self.more_button.set_visible(more || retry);
         if in_album || list {
             self.grid.set_min_children_per_line(1);
             self.grid.set_max_children_per_line(1);
@@ -3380,7 +3413,9 @@ impl LibrarySurface {
         // The answer of the server replaces "Searching…"; other news of the page stay.
         let replaceable = matches!(self.status.text().as_str(), SEARCHING | NO_MATCH);
         if entries.is_empty() && (replaceable || !self.status.is_visible()) {
-            self.status.set_text(if let Some(text) = &about_filter {
+            self.status.set_text(if let Some(text) = folder_status {
+                text
+            } else if let Some(text) = &about_filter {
                 text
             } else if in_folder {
                 "Nothing here yet."
@@ -5691,6 +5726,7 @@ pub(crate) fn visibility_request(
     let mut request = json!({
         "action": "visibility",
         "show_adult": show_adult,
+        "check_folders": true,
         "private_libraries": [],
         "libraries": true,
     });
