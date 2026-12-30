@@ -222,7 +222,7 @@ pub(super) struct Kept {
     waiting: Vec<Waiting>,
     /// Films whose last place is on disk, and whose server is to hear of it in the queue.
     owed: Vec<(u64, Playback)>,
-    /// The number of the sample each place came from, by film and edition.
+    /// The number of the sample each place came from, by film and file.
     placed: HashMap<(Uuid, String), u64>,
 }
 
@@ -512,7 +512,8 @@ impl Kept {
             playback.main = position;
             playback.last_save = Some(now);
             // The same film can be open at two addresses, and only one of them had to wait.
-            let place = (playback.item, playback.file.name().to_owned());
+            let name = playback.file.name();
+            let place = (playback.item, SameFile::key(&name).to_owned());
             let placed = &self.placed;
             let newer = |place: &(Uuid, String)| {
                 placed
@@ -523,7 +524,7 @@ impl Kept {
             if newest {
                 let mark = store::Mark {
                     item: playback.item,
-                    revision: playback.file.name().to_owned(),
+                    revision: name,
                     when: arrival.when,
                     position,
                     duration: sample.duration,
@@ -531,7 +532,9 @@ impl Kept {
                     preview: protected.then_some(sample.position),
                 };
                 // Another edition of it, or another film, may have been written meanwhile.
-                let newer = |mark: &store::Mark| newer(&(mark.item, mark.revision.clone()));
+                let newer = |mark: &store::Mark| {
+                    newer(&(mark.item, SameFile::key(&mark.revision).to_owned()))
+                };
                 if let Err(error) = profile.record(mark, &playback.file, newer) {
                     return self.missed(playback, sample, error);
                 }

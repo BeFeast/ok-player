@@ -191,14 +191,19 @@ impl Viewing {
             let Some(profile) = kept.profile.as_ref() else {
                 return Ok(());
             };
-            let local = profile.place_in(item, &file);
+            let last = profile.latest(item);
+            // A title with one file that was seen to its end begins anew, also when the last word
+            // came from an older version and has a name that nobody can make out any more.
+            let over = !multiple
+                && row["multiple"] != true
+                && last.is_some_and(|mark| mark.finished && !file.has(&mark.revision));
+            let local = profile.place_in(item, &file).filter(|_| !over);
             // UserData belongs to the item. After an edition change it cannot
-            // establish a point or authorise a report for the new timeline.
+            // establish a point or authorise a report for the new timeline. Nor after another
+            // edition went: the server may have the place of that one.
             let same_original = !multiple
                 && row["multiple"] != true
-                && profile
-                    .latest(item)
-                    .is_none_or(|mark| file.has(&mark.revision))
+                && last.is_none_or(|mark| file.is_the_title(&mark.revision))
                 && (!row["device"].is_string() || local.is_some());
             let baseline = baseline.filter(|_| same_original);
             let raw_date = baseline
@@ -222,7 +227,6 @@ impl Viewing {
             if lists_its_own {
                 // The last place kept here counts, whatever file it was in, unless the server knows
                 // a later one. That one is of the title and says nothing among several files.
-                let last = profile.latest(item);
                 let alone = !multiple && row["multiple"] != true && !row["device"].is_string();
                 main = if alone && last.is_none_or(|mark| mark.when < raw_date) {
                     row["position"].as_f64().unwrap_or(0.0)
