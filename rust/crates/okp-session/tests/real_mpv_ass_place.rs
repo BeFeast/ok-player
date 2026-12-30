@@ -526,13 +526,15 @@ fn both_subtitles_that_a_film_gets_back_have_all_their_lines() {
     let both: &[u8] = include_bytes!("fixtures/both-inside.mkv");
     let options =
         [("vo", "null"), ("ao", "null")].map(|(name, value)| (name.to_owned(), value.to_owned()));
-    let mut mpv = Mpv::new_with_options("no", &options).unwrap();
-    if !mpv.offers_subtitle_text_direction() {
-        return;
-    }
-    mpv.start_event_pump_without_audio_devices();
-    let set = |layout| mpv.set_subtitle_layout(layout).map_err(|it| it.to_string());
     for (generation, turned) in [(1, false), (2, true)] {
+        // An engine of its own: the player resets the tracks for each file, and this one would go on
+        // with those of the film before.
+        let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+        if !mpv.offers_subtitle_text_direction() {
+            return;
+        }
+        mpv.start_event_pump_without_audio_devices();
+        let set = |layout| mpv.set_subtitle_layout(layout).map_err(|it| it.to_string());
         let name = if turned { "Turned.mkv" } else { "Film.mkv" };
         let path = root.path().join(name);
         fs::write(&path, both).unwrap();
@@ -606,6 +608,9 @@ fn both_subtitles_that_a_film_gets_back_have_all_their_lines() {
                     // The second one can cover the blue line at the top.
                     let lines = [2, 1].map(|colour| place(&picture, colour));
                     assert!(lines.iter().all(Option::is_some), "{name}: {lines:?}");
+                    let white = |pixel: &[u8; 3]| pixel.iter().all(|value| *value > 170);
+                    let above = picture[..half].as_chunks::<3>().0;
+                    assert!(above.iter().any(white), "{name}: the text at the top");
                 } else {
                     assert!(bottom >= 2, "{name}: {bottom} lines of the text");
                 }
