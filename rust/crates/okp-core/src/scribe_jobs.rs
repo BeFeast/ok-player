@@ -112,7 +112,8 @@ pub struct Upload<'a> {
     pub ip: Option<Ipv4Addr>,
 }
 
-/// When this player began to ask.
+/// When this player began to ask. The first [`ScribeJobs`] sets it: were it the first question, an
+/// answer from the second before would count as one of an earlier start.
 fn started() -> u64 {
     static STARTED: OnceLock<u64> = OnceLock::new();
     *STARTED.get_or_init(now)
@@ -173,6 +174,7 @@ fn now() -> u64 {
 impl ScribeJobs {
     #[must_use]
     pub fn new(directory: &Path) -> Self {
+        started();
         Self {
             directory: directory.to_owned(),
         }
