@@ -1099,6 +1099,15 @@ impl SessionHistory {
         }
     }
 
+    /// The connection was lost, and the open media was last played at `place`. What was seen of it
+    /// later is the target of a seek that never arrived.
+    pub(crate) fn cut_short(&mut self, place: f64) {
+        let sample = self.current.as_mut().and_then(|it| it.sample.as_mut());
+        if let Some((position, _)) = sample.filter(|_| place.is_finite()) {
+            *position = place;
+        }
+    }
+
     /// Record where the current media is, if it has loaded and has not ended,
     /// and save everything unsaved.
     fn save_progress(&mut self, queue: &mut Coalescer, now: Instant) {

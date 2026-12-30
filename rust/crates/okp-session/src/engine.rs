@@ -172,6 +172,11 @@ pub(crate) trait Engine: Send + Sync {
         crate::repeat_round::broke_off(source)
     }
 
+    /// Whether the file that has just ended is a web address whose server went away.
+    fn cut_short(&self) -> bool {
+        false
+    }
+
     /// Where the open file, or the one that has just ended, was last played.
     fn last_place(&self) -> Option<f64> {
         None
@@ -2006,6 +2011,10 @@ impl Engine for MpvEngine {
         if let Err(error) = self.mpv.hold_at_end(hold) {
             eprintln!("[okp-session] the end of the file could not be held: {error}");
         }
+    }
+
+    fn cut_short(&self) -> bool {
+        self.mpv.cut_short()
     }
 
     fn last_place(&self) -> Option<f64> {

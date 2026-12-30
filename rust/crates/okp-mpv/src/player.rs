@@ -1920,6 +1920,12 @@ impl Mpv {
         self.pump.as_ref()?.place()
     }
 
+    /// Whether the file that ended last is a web address that libmpv read by itself, and its server
+    /// went away before the end: see [`okp_core::web_stream`].
+    pub fn cut_short(&self) -> bool {
+        self.pump.as_ref().is_some_and(EventPump::cut_short)
+    }
+
     fn shown(&self, mut playback: PlaybackState) -> PlaybackState {
         if self.back_to_start.load(Ordering::Acquire) {
             playback.time_pos = playback.time_pos.map(|_| 0.0);

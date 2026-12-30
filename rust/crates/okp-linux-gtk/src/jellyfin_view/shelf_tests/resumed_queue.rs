@@ -3677,3 +3677,107 @@ fn a_song_that_is_cut_short_goes_on_with_play() {
         server.never_heard_of_playback();
     });
 }
+
+/// #1762: a plain web address, with a real engine and the polls of the window. Its server goes away in
+/// the middle: a card, Up Next stays, and Retry goes on there. A whole one ends as any other.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_web_address_that_is_cut_short_says_so_and_goes_on_there() {
+    use crate::playlist_ops as queue;
+    use network_media::MediaLoadState::{Failed, Playing};
+    on_gtk_thread(|| {
+        let media = Arc::new(wav(200));
+        let share = media.len() / 200;
+        // Nothing comes from there on, however often it is asked for.
+        let wall = Arc::new(AtomicUsize::new(60 * share));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/film.wav", listener.local_addr().unwrap());
+        let host = (Arc::clone(&media), Arc::clone(&wall));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, (media, wall)) = (stream.unwrap(), host.clone());
+                std::thread::spawn(move || {
+                    let mut from = 0;
+                    for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                        let line = line.unwrap_or_default().to_ascii_lowercase();
+                        if let Some(range) = line.strip_prefix("range: bytes=") {
+                            from = range.split('-').next().unwrap().parse().unwrap();
+                        }
+                        if line.is_empty() {
+                            break;
+                        }
+                    }
+                    let end = wall.load(Ordering::SeqCst).min(media.len());
+                    if from >= end {
+                        return;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 206 Partial\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        media.len() - 1,
+                        media.len(),
+                        media.len() - from
+                    );
+                    // The engine can hang up at any time.
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&media[from..end]);
+                });
+            }
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        let song = folder.path().join("song.wav");
+        fs::write(&song, wav(60)).unwrap();
+        let rows = vec![
+            PlaylistItem::Url(url.clone()),
+            PlaylistItem::Local(song.clone()),
+        ];
+        assert!(queue::play_list(&player.state, rows));
+        let toast = crate::StatusToast::new();
+        let look = || {
+            crate::track_popovers::drain_mpv_events(&player.state, &toast);
+            queue::refresh_history(&player.state);
+            queue::poll_playlist(&player.state);
+            queue::sync_round(&player.state, Instant::now());
+        };
+        let load = || player.state.borrow().media_load_state;
+        let place = || player.playback().time_pos;
+        let index = || player.state.borrow().playlist.list().current_index();
+        player.until("it plays", || {
+            look();
+            load() == Playing && place().is_some_and(|at| at > 0.2)
+        });
+        assert!(crate::playback::seek_absolute(&player.state, 57.0));
+        player.until("further on", || {
+            look();
+            place().is_some_and(|at| at > 57.3)
+        });
+        // Behind the break, where nothing ever comes.
+        assert!(crate::playback::seek_absolute(&player.state, 150.0));
+        let since = Instant::now();
+        while load() != Failed {
+            look();
+            assert!(since.elapsed() < Duration::from_secs(40), "no card");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(player.card(), okp_session::repeat_round::WEB_BROKE_OFF);
+        assert_eq!(index(), Some(0));
+        let row = PlaylistItem::Url(url.clone());
+        let kept = crate::queue_resume::place_in_history(&player.state.borrow(), &row);
+        assert!((56.5..61.0).contains(&kept), "{kept}");
+        wall.store(usize::MAX, Ordering::SeqCst);
+        queue::retry_failed_media(&player.state);
+        player.until("it goes on", || {
+            look();
+            load() == Playing && place().is_some_and(|at| at > kept - 1.0)
+        });
+        let at = place().unwrap();
+        assert!(at < kept + 3.0, "{at}, not {kept}");
+        // To its honest end, with a connection that was lost before.
+        assert!(crate::playback::seek_absolute(&player.state, 199.0));
+        player.until("the next row", || {
+            look();
+            assert_ne!(load(), Failed);
+            index() == Some(1) && load() == Playing
+        });
+    });
+}

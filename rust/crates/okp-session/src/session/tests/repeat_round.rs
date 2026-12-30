@@ -308,3 +308,91 @@ fn the_place_of_a_broken_film_is_where_it_was_played() {
         assert_eq!(cuts, usize::from(played.is_some()), "{events:?}");
     }
 }
+
+/// #1762: only an address that the engine reads itself asks the engine how it ended.
+#[test]
+fn a_lost_web_server_is_no_end_and_concerns_nothing_else() {
+    use crate::repeat_round::WEB_BROKE_OFF;
+    for (location, card) in [
+        ("http://example.org/film.mkv", true),
+        (OTHER, true),
+        ("https://www.youtube.com/watch?v=0O91lY-CoeE", false),
+        (FILM, false),
+        ("okpjellyfin://session/Music.flac", false),
+        ("smb://server/film.mkv", false),
+    ] {
+        let source = PlaylistItem::Url(location.into());
+        assert_eq!(
+            crate::repeat_round::is_plain_address(&source),
+            card,
+            "{location}"
+        );
+    }
+    let local = MediaSource::local(Path::new("/tmp/http-film.mkv"));
+    for (source, card) in [
+        (MediaSource::url(OTHER), true),
+        (MediaSource::url(FILM), false),
+        (local, false),
+    ] {
+        for mode in [RepeatMode::Off, RepeatMode::One, RepeatMode::All] {
+            let (session, engine) = fake_session();
+            plays(&session, &engine, source.clone());
+            // The end is held for a film that repeats, which has tests of its own.
+            if mode != RepeatMode::Off && !card {
+                continue;
+            }
+            repeat(&session, mode);
+            *lock(&engine.last_place) = Some(40.0);
+            engine.cut_short.store(true, Ordering::SeqCst);
+            session.drain_events();
+            let before = opens(&engine);
+            engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+            assert!(
+                wait_for(|| session.snapshot().status == Status::Ended),
+                "{source:?}"
+            );
+            session.next_wake();
+            let failures: Vec<_> = session
+                .drain_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Error { message, .. } => Some(message),
+                    Event::FilmCutShort { .. } => panic!("no library has it"),
+                    _ => None,
+                })
+                .collect();
+            let expected: &[&str] = if card { &[WEB_BROKE_OFF] } else { &[] };
+            assert_eq!(failures, expected, "{source:?}, {mode:?}");
+            assert_eq!(
+                opens(&engine),
+                before,
+                "{source:?}, {mode:?}: nothing opens"
+            );
+        }
+    }
+}
+
+/// The stream of a page and a copy of it have rules of their own for an end that comes too early, and
+/// a live stream has no end.
+#[test]
+fn an_address_that_was_looked_up_does_not_ask_how_it_ended() {
+    type Change = fn(&mut State);
+    let changes: [(&str, Change); 3] = [
+        ("a stream that was looked up", |state| {
+            state.resolved_engine_url = Some("https://example.org/stream.mp4".to_owned());
+        }),
+        ("a copy", |state| {
+            state.replay_engine_path = Some("/tmp/copy.mp4".into());
+        }),
+        ("live", |state| state.resolved_is_live = true),
+    ];
+    let source = PlaylistItem::Url(OTHER.to_owned());
+    for (what, change) in changes {
+        let (session, engine) = fake_session();
+        plays(&session, &engine, MediaSource::url(OTHER));
+        let mut state = lock(&session.shared.state);
+        assert!(state.reads_plain_address(&source));
+        change(&mut state);
+        assert!(!state.reads_plain_address(&source), "{what}");
+    }
+}

@@ -2337,13 +2337,24 @@ pub(crate) fn sync_round(state: &Rc<RefCell<PlayerState>>, now: Instant) {
 /// target of a seek that never arrived.
 fn keep_the_place(state: &Rc<RefCell<PlayerState>>) {
     let (url, place, library) = {
-        let state = state.borrow();
+        let mut state = state.borrow_mut();
         let place = state.mpv.as_ref().and_then(Mpv::last_place);
+        if let Some(place) = place {
+            state.history.cut_short(place);
+        }
         (state.current_url.clone(), place, state.library.upgrade())
     };
     if let (Some(url), Some(place), Some(library)) = (url, place, library) {
         library.cut_short(&url, place);
     }
+}
+
+/// Whether the engine read the address of `source` itself, and lost its server before the end.
+fn web_address_broke_off(state: &PlayerState, source: &PlaylistItem) -> bool {
+    okp_session::repeat_round::is_plain_address(source)
+        && state.resolved_engine_url.is_none()
+        && state.replay_engine_path.is_none()
+        && state.mpv.as_ref().is_some_and(Mpv::cut_short)
 }
 
 /// The connection to the server broke, and the engine took that for the end of the film (#1762).
@@ -2355,7 +2366,7 @@ pub(crate) fn film_broke_off(
 ) -> bool {
     use okp_session::repeat_round::{broke_off, failure, reason};
     let card = current_history_source(&state.borrow())
-        .filter(broke_off)
+        .filter(|source| broke_off(source) || web_address_broke_off(&state.borrow(), source))
         .and_then(|source| failure(reason(&source)));
     if !card.is_some_and(|card| apply_endfile_diagnostic(state, entry, path, card)) {
         return false;
