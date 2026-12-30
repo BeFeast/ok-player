@@ -363,6 +363,7 @@ pub struct AcquiredReplay {
     pub path: PathBuf,
     pub extension: String,
     pub byte_len: u64,
+    pub public_download: bool,
     pub pin: ReplayCachePin,
 }
 
@@ -409,6 +410,7 @@ impl PinnedReplayCandidate {
                 path: self.path,
                 extension: self.extension,
                 byte_len: self.bytes,
+                public_download: self.public_download,
                 pin: self.pin,
             },
             metadata: self.metadata,

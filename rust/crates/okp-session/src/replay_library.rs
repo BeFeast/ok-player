@@ -367,6 +367,12 @@ impl ReplayLibrary {
             .filter(|active| active.id == id)
             .and_then(|active| active.position)
             .map(|ms| ms as f64 / 1000.0)
+            .or_else(|| {
+                self.opened
+                    .as_ref()
+                    .filter(|(_, opened, _)| *opened == id)
+                    .and_then(|(_, _, start)| start.seconds())
+            })
     }
 
     pub fn finished(&mut self, generation: u64) {
@@ -476,16 +482,24 @@ impl ReplayLibrary {
                     let mut seen = None;
                     for watching in self.active.iter_mut().chain(self.pending.iter_mut()) {
                         if watching.id == video.id && watching.generation >= generation {
-                            watching.synced_position = synced.or(watching.synced_position);
-                            if watching.generation == generation
-                                || cursor.is_some_and(|new| {
-                                    watching
-                                        .cursor
-                                        .is_none_or(|old| new.revision() > old.revision())
-                                })
-                            {
+                            if watching.generation == generation {
+                                watching.synced_position = synced.or(watching.synced_position);
                                 watching.cursor = cursor;
                                 watching.superseded |= superseded;
+                            } else if !watching.deferred
+                                && let Some(new) = cursor
+                            {
+                                let inherits =
+                                    watching.cursor.map_or(!new.awaiting_reply(), |old| {
+                                        new.revision() > old.revision()
+                                            || new.revision() == old.revision()
+                                                && new.awaiting_reply()
+                                    });
+                                if inherits {
+                                    watching.synced_position = synced.or(watching.synced_position);
+                                    watching.cursor = Some(new);
+                                    watching.superseded = false;
+                                }
                             }
                             seen = Some(watching.clone());
                         }
@@ -1002,6 +1016,53 @@ mod tests {
             None,
         );
         assert_eq!(library.retained.get(&id).unwrap().position, 42_000);
+    }
+
+    #[test]
+    fn clearing_history_forgets_the_journal_and_blocks_the_current_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = "https://youtu.be/abcdefghijk";
+        let id = VideoId::from_url(url).unwrap();
+        let mut library = ReplayLibrary::default();
+        library.load_settings(directory.path());
+        library.configure(
+            "https://example.invalid".to_owned(),
+            "synthetic-token".to_owned(),
+        );
+        library.retained.remember(SavedProgress {
+            id: id.clone(),
+            cursor: ProgressCursor::new(7),
+            position: 40_000,
+        });
+        library.clear_history(1);
+        library.poll(
+            Sample {
+                generation: 1,
+                url: Some(url),
+                position: Some(45.0),
+                duration: Some(90.0),
+                playing: true,
+                excluded: false,
+            },
+            None,
+        );
+        assert!(library.active.is_none());
+        let restored =
+            ProgressJournal::open(library.progress_file.clone(), "https://example.invalid");
+        assert!(restored.get(&id).is_none());
+    }
+
+    #[test]
+    fn a_local_delete_blocks_only_automatic_reopens() {
+        let url = "https://youtu.be/abcdefghijk";
+        let id = VideoId::from_url(url).unwrap();
+        let mut library = ReplayLibrary::default();
+        library.deleted.insert(id.clone());
+        let start = library.select_start(url, Some(30.0), None, true);
+        library.note_opened(2, url, start, false);
+        assert!(library.deleted.contains(&id));
+        library.note_opened(3, url, start, true);
+        assert!(!library.deleted.contains(&id));
     }
 
     #[test]

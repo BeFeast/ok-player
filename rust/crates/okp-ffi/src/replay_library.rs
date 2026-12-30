@@ -233,3 +233,150 @@ impl OkpReplayLibrary {
         Some(reply)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    fn request(socket: &mut TcpStream) -> (String, Value) {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            assert!(reader.read_line(&mut header).unwrap() > 0);
+            if header == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).unwrap();
+        (
+            request,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn fixture() -> (TcpListener, OkpReplayLibrary, VideoId) {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::for_loopback_fixture(
+            &format!("http://{}", server.local_addr().unwrap()),
+            "synthetic-token",
+        )
+        .unwrap();
+        let id = VideoId::from_url("https://youtu.be/abcdefghijk").unwrap();
+        (
+            server,
+            OkpReplayLibrary {
+                client,
+                stream: None,
+                progress: None,
+                journal: ProgressJournal::default(),
+            },
+            id,
+        )
+    }
+
+    fn video(position: u64, revision: Option<u64>) -> Value {
+        json!({
+            "id": "abcdefghijk", "state": "ready", "position_ms": position,
+            "file_url": "/v1/videos/abcdefghijk/file", "progress_revision": revision,
+        })
+    }
+
+    fn reply(socket: &mut TcpStream, value: Value) {
+        let body = value.to_string();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    }
+
+    #[test]
+    fn tv_progress_still_uses_the_legacy_put_when_the_service_has_no_revision() {
+        let (server, mut library, id) = fixture();
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            assert!(request(&mut socket).0.starts_with("GET "));
+            reply(&mut socket, video(70_000, None));
+            drop(socket);
+            let (mut socket, _) = server.accept().unwrap();
+            let (line, data) = request(&mut socket);
+            assert!(line.starts_with("PUT "));
+            assert_eq!(data, json!({"position_ms": 75_000}));
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        assert_eq!(
+            library.operate(Operation::Open { id: id.clone() }).unwrap()["position_ms"],
+            70_000
+        );
+        assert!(
+            library
+                .operate(Operation::Progress {
+                    id,
+                    position_ms: 75_000
+                })
+                .is_some()
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn tv_accepts_its_lost_acknowledgement_and_can_keep_writing() {
+        let (server, mut library, id) = fixture();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut socket, _) = server.accept().unwrap();
+                assert!(request(&mut socket).0.starts_with("GET "));
+                reply(&mut socket, video(70_000, Some(4)));
+            }
+            let (mut socket, _) = server.accept().unwrap();
+            let (line, data) = request(&mut socket);
+            assert!(line.starts_with("PUT "));
+            assert_eq!(data, json!({"position_ms": 75_000, "expected_revision": 4}));
+            drop(socket);
+            let (mut socket, _) = server.accept().unwrap();
+            assert!(request(&mut socket).0.starts_with("GET "));
+            reply(&mut socket, video(75_000, Some(5)));
+            drop(socket);
+            let (mut socket, _) = server.accept().unwrap();
+            let (line, data) = request(&mut socket);
+            assert!(line.starts_with("PUT "));
+            assert_eq!(data["expected_revision"], 5);
+            reply(&mut socket, video(80_000, Some(6)));
+        });
+        assert!(
+            library
+                .operate(Operation::Open { id: id.clone() })
+                .is_some()
+        );
+        assert!(
+            library
+                .operate(Operation::Progress {
+                    id: id.clone(),
+                    position_ms: 75_000
+                })
+                .is_none()
+        );
+        assert!(
+            library
+                .operate(Operation::Progress {
+                    id,
+                    position_ms: 80_000
+                })
+                .is_some()
+        );
+        worker.join().unwrap();
+    }
+}

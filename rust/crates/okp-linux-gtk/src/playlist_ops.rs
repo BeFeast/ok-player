@@ -653,7 +653,10 @@ pub(crate) fn load_saved_copy(
 
     let source = PlaylistItem::Url(url.clone());
     let history = prepare_history_open_at(state, &source, split.start);
-    let decision = replay_start_for_open(&mut state.borrow_mut(), split, history, false);
+    let decision = cached
+        .public_download
+        .then(|| replay_start_for_open(&mut state.borrow_mut(), split, history, false))
+        .flatten();
     let start = decision.and_then(|choice| choice.seconds()).or(history);
     let path = cached.path.clone();
     let replay_title = {
@@ -670,10 +673,7 @@ pub(crate) fn load_saved_copy(
     let result = {
         let state = state.borrow();
         let mut options = vec![("ytdl", "no".to_owned())];
-        if let Some(seconds) = split
-            .start
-            .filter(|start| start.is_finite() && *start >= 0.0)
-        {
+        if let Some(seconds) = start.filter(|start| start.is_finite() && *start >= 0.0) {
             options.push(("start", format!("{seconds:.3}")));
         }
         if let Some(title) = replay_title
@@ -713,6 +713,7 @@ pub(crate) fn load_saved_copy(
             mpv.set_media_source(None);
         }
         state.resolved_url_title = replay_title;
+        state.replay_authenticated = !cached.public_download;
         state.replay_engine_path = Some(path);
         note_replay_open(&mut state, url, decision, intent);
         state.replay_cache_pin = Some(cached.pin);
@@ -3476,6 +3477,19 @@ pub(crate) fn reopen_url_for_retry(player: &mut PlayerState, url: String) {
 
 /// Load the open page once more from `resume_from`. What was chosen for it stays.
 pub(crate) fn reopen_url_from(player: &mut PlayerState, url: String, resume_from: Option<f64>) {
+    let split = UrlStart {
+        url: url.clone(),
+        start: resume_from,
+    };
+    let private = player.private_session;
+    let decision = replay_start_for_open(player, &split, None, private);
+    let resume_from = decision.and_then(|start| start.seconds()).or(resume_from);
+    note_replay_open(
+        player,
+        &url,
+        decision,
+        okp_core::history::HistoryOpenIntent::Automatic,
+    );
     player.resolved_playback.clear();
     if let Some(mpv) = &player.mpv {
         let _ = mpv.stop();

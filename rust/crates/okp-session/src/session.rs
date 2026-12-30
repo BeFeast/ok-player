@@ -5770,6 +5770,9 @@ impl State {
                         };
                         match loaded {
                             Ok(entry) => {
+                                if !verified.acquired.public_download {
+                                    self.cookies_isolated_generation = Some(self.source_generation);
+                                }
                                 self.load = entry;
                                 self.replay_engine_path = Some(verified.acquired.path);
                                 self.replay_cache_pin = Some(verified.acquired.pin);
@@ -8485,8 +8488,7 @@ impl State {
                         && audio_track.is_none()
                         && subtitle_track.is_none()
                         && let Some((video, stream)) = replay_cache.replay_library.open(location)
-                    {
-                        if let Ok(entry) = engine.forward(
+                        && let Ok(entry) = engine.forward(
                             &Command::Open {
                                 source: MediaSource {
                                     kind: SourceKind::Url,
@@ -8498,12 +8500,12 @@ impl State {
                                 subtitle_track: None,
                             },
                             request_id,
-                        ) {
-                            url_resolver.cancel();
-                            load = entry;
-                            library_open = Some((video, stream, selected_resume));
-                            return Ok(());
-                        }
+                        )
+                    {
+                        url_resolver.cancel();
+                        load = entry;
+                        library_open = Some((video, stream, selected_resume));
+                        return Ok(());
                     }
                     // Any open of a page saved before pins the saved copy and verifies its
                     // integrity asynchronously off-lock before loading it.

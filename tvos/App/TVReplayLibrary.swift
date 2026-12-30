@@ -196,6 +196,10 @@ struct TVReplayLibrary: View {
     @Environment(\.scenePhase) private var phase
     @FocusState private var focusedVideo: String?
     @State private var lastPlayed: String?
+    @State private var targetFocus: String?
+    @State private var foreground = true
+    @State private var openingEpoch: UInt64 = 0
+    @State private var openingVideo: ReplayVideo?
     @State private var suspended: (video: ReplayVideo, seconds: Double, wasPlaying: Bool)?
     @State private var connection = ReplayConnection()
     @State private var address = ""
@@ -260,6 +264,11 @@ struct TVReplayLibrary: View {
                             }
                             .systemLabel()
                             .focused($focusedVideo, equals: video.id)
+                            .onChange(of: targetFocus, initial: true) { _, target in
+                                guard target == video.id else { return }
+                                focusedVideo = video.id
+                                targetFocus = nil
+                            }
                             .id(video.id)
                             .disabled(opening)
                             .contextMenu {
@@ -274,8 +283,8 @@ struct TVReplayLibrary: View {
                     }
                     .task {
                         if let lastPlayed {
+                            targetFocus = lastPlayed
                             scroller.scrollTo(lastPlayed, anchor: .center)
-                            focusedVideo = lastPlayed
                         }
                     }
                 }
@@ -312,12 +321,17 @@ struct TVReplayLibrary: View {
         .onChange(of: phase) { _, phase in
             switch phase {
             case .background:
+                foreground = false
+                openingEpoch &+= 1
                 if let player, let active {
                     let position = player.currentTime().seconds
                     suspended = (active, position.isFinite ? position : (lastPosition ?? 0), player.rate != 0)
                     finish(player)
+                } else if let openingVideo, suspended == nil {
+                    suspended = (openingVideo, Double(openingVideo.positionMs) / 1000, true)
                 }
             case .active:
+                foreground = true
                 Task { await reopenSuspended() }
             default: break
             }
@@ -386,12 +400,20 @@ struct TVReplayLibrary: View {
 
     private func play(_ video: ReplayVideo, resumeAfterSleep: Double? = nil, shouldPlay: Bool = true) async {
         opening = true
-        defer { opening = false }
+        openingVideo = video
+        let epoch = openingEpoch
+        defer {
+            opening = false
+            openingVideo = nil
+            if epoch != openingEpoch && foreground && visible {
+                Task { await reopenSuspended() }
+            }
+        }
         guard let reply = await connection.request("open", id: video.id), let url = reply.url else {
             problem = "Could not open the shared copy."
             return
         }
-        guard visible else {
+        guard visible, foreground, epoch == openingEpoch else {
             connection.send("close")
             return
         }
@@ -413,7 +435,7 @@ struct TVReplayLibrary: View {
            let measured = try? await item.asset.load(.duration) {
             duration = measured.seconds
         }
-        guard visible, phase != .background else {
+        guard visible, foreground, epoch == openingEpoch else {
             connection.send("close")
             return
         }

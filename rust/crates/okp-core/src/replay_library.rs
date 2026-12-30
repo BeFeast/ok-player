@@ -232,6 +232,11 @@ impl Client {
         Self::connect(address, token, cancel, false)
     }
 
+    #[cfg(feature = "loopback-fixtures")]
+    pub fn for_loopback_fixture(address: &str, token: &str) -> Result<Self, Error> {
+        Self::connect(address, token, Arc::new(AtomicBool::new(false)), true)
+    }
+
     fn connect(
         address: &str,
         token: &str,

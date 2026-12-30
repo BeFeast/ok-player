@@ -235,3 +235,141 @@ impl ProgressJournal {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replay_library::{Metadata, State};
+    use std::time::{Duration, Instant};
+
+    fn video(position_ms: u64, progress_revision: Option<u64>) -> Video {
+        Video {
+            id: VideoId::from_url("https://youtu.be/abcdefghijk").unwrap(),
+            state: State::Ready,
+            metadata: Metadata::default(),
+            position_ms,
+            progress_revision,
+            file_url: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn starts_from_one_baseline_and_does_not_adopt_an_unrelated_revision() {
+        use ReplayWrite::{Deferred, Immediate, None as NoWrite};
+        let latest = video(900_000, Some(7));
+        let old = video(76_033, Some(0));
+        let blank = video(0, Some(0));
+        let legacy = video(80_000, None);
+        let history = Some(420_000);
+        let cursor = ProgressCursor::new(7);
+        let delayed = Deferred {
+            revision: 7,
+            server_position_ms: 900_000,
+        };
+        let table = [
+            (
+                "Up Next after Apple TV",
+                Some(&latest),
+                None,
+                true,
+                900_000,
+                Immediate(cursor),
+            ),
+            (
+                "explicit beginning",
+                Some(&latest),
+                Some(0),
+                true,
+                0,
+                delayed,
+            ),
+            ("resume disabled", Some(&latest), None, false, 0, delayed),
+            (
+                "late list matches a neighboring frame",
+                Some(&latest),
+                Some(900_400),
+                true,
+                900_400,
+                Immediate(cursor),
+            ),
+            (
+                "late list disagrees with the actual start",
+                Some(&latest),
+                Some(31_000),
+                true,
+                31_000,
+                delayed,
+            ),
+            (
+                "old record with revision zero and a real place",
+                Some(&old),
+                None,
+                true,
+                76_033,
+                Immediate(ProgressCursor::new(0)),
+            ),
+            (
+                "untouched record uses History",
+                Some(&blank),
+                None,
+                true,
+                420_000,
+                Immediate(ProgressCursor::new(0)),
+            ),
+            (
+                "legacy service uses History",
+                Some(&legacy),
+                None,
+                true,
+                420_000,
+                NoWrite,
+            ),
+            (
+                "missing server record uses History",
+                None,
+                None,
+                true,
+                420_000,
+                NoWrite,
+            ),
+        ];
+        for (name, video, explicit, automatic, position, write) in table {
+            assert_eq!(
+                select_replay_start(video, None, history, explicit, automatic),
+                ReplayStart {
+                    position_ms: Some(position),
+                    write,
+                },
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_preview_and_an_unplayed_open_cannot_move_shared_progress() {
+        let video = video(900_000, Some(7));
+        let start = select_replay_start(Some(&video), None, None, Some(0), true);
+        let mut preview = crate::watch_activity::PreviewGuard::after_the_end();
+        let now = Instant::now();
+        assert_eq!(start.write.cursor_after_viewing(None, &preview), None);
+        for elapsed in 0..=60 {
+            preview.observe(now + Duration::from_secs(elapsed), elapsed as f64, true);
+        }
+        assert_eq!(
+            start.write.cursor_after_viewing(Some(60_000), &preview),
+            None
+        );
+        assert_eq!(
+            start.write.cursor_after_viewing(Some(901_000), &preview),
+            Some(ProgressCursor::new(7))
+        );
+        for elapsed in 61..=300 {
+            preview.observe(now + Duration::from_secs(elapsed), elapsed as f64, true);
+        }
+        assert_eq!(
+            start.write.cursor_after_viewing(Some(300_000), &preview),
+            Some(ProgressCursor::new(7))
+        );
+    }
+}
