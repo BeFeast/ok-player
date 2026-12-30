@@ -854,6 +854,28 @@ fn a_film_that_plays_on_under_a_new_policy_costs_no_queue() {
     }
 }
 
+/// #1833: the film broke off, and the viewer hides its library beside the card. Its name goes.
+#[test]
+fn a_film_that_is_hidden_beside_its_failure_card_loses_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let viewing = dir.path().join("jf-view");
+    fs::create_dir_all(&viewing).unwrap();
+    let (mut client, policy, stream) = library_film(&viewing);
+    let (session, engine) = session_at(dir.path());
+    engine.publish(|seen| seen.title = Some("Feature".to_owned()), vec![]);
+    open_working_queue(&session, &engine, &[url_source(&stream)], 0);
+    let named = |session: &Session| session.snapshot().title.as_deref() == Some("Feature");
+    assert!(wait_for(|| named(&session)));
+    engine.publish(
+        |seen| seen.title = None,
+        vec![ended(EndFileReason::Error(-13))],
+    );
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    assert!(named(&session), "the library names it");
+    client.request(policy.to_string().as_bytes());
+    assert!(!named(&session));
+}
+
 /// It is remembered only while it is in Up Next, and never from a private session.
 #[test]
 fn a_film_is_forgotten_with_its_row_and_not_remembered_in_a_private_session() {

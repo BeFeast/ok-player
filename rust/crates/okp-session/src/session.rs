@@ -3427,8 +3427,13 @@ impl State {
         self.poll_clip_export();
         self.poll_save_video();
         self.status.observe(observation.buffering_percent);
+        // A page and a film of the library have names of their own, and the film can lose its one.
+        let named_elsewhere = matches!(&self.machine.machine().snapshot().source,
+            Some(PlaylistItem::Url(url)) if okp_core::youtube_open::is_youtube_url(url)
+                || okp_core::jellyfin::is_direct_play(url));
         if self.machine.machine().status().is_active()
             && self.replay_engine_path.is_none()
+            && !named_elsewhere
             && observation.title.is_some()
         {
             self.played_title.clone_from(&observation.title);
@@ -10646,9 +10651,6 @@ impl State {
         };
         let idle = core.status == PlaybackStatus::Idle;
         let loaded = is_loaded(core.status);
-        // A page has names of its own, and never the one of the stream.
-        let youtube = matches!(&core.source, Some(PlaylistItem::Url(url))
-            if okp_core::youtube_open::is_youtube_url(url));
         SessionSnapshot {
             status: core.status.into(),
             source: core.source.as_ref().map(MediaSource::from_item),
@@ -10688,7 +10690,7 @@ impl State {
                     let ended = core.status == PlaybackStatus::Ended;
                     observed_title
                         .or_else(|| self.resolved_title.clone())
-                        .or_else(|| self.played_title.clone().filter(|_| ended && !youtube))
+                        .or_else(|| self.played_title.clone().filter(|_| ended))
                         .or_else(opening_title)
                 } else {
                     self.resolved_title
