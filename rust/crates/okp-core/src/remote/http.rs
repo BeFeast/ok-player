@@ -39,6 +39,10 @@ impl ApiError {
     }
 
     fn render(&self) -> Vec<u8> {
+        json_message(self.status, &self.document())
+    }
+
+    pub(super) fn document(&self) -> Value {
         let mut error = json!({"code":self.code,"message":self.message});
         if let Some(left) = self.attempts_left {
             error["attempts_left"] = left.into();
@@ -46,7 +50,7 @@ impl ApiError {
         if let Some(seconds) = self.retry_after {
             error["retry_after"] = seconds.into();
         }
-        json_message(self.status, &json!({"error":error}))
+        json!({"error":error})
     }
 }
 
