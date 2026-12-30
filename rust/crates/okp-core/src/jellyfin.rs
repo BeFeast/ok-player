@@ -826,9 +826,8 @@ impl Jellyfin {
                         let info = server.playback_info(item)?;
                         // A TV names no directory for places, and a private session has none.
                         let keeps = self.viewing.settled();
-                        let editions = keeps.then(|| self.viewing.kept_editions(item));
-                        let (source, multiple, edition) =
-                            server::tv_source(&info, editions.unwrap_or_default())?;
+                        let edition = keeps.then(|| self.viewing.kept_edition(item)).flatten();
+                        let (source, multiple, edition) = server::tv_source(&info, edition)?;
                         let mut start = start;
                         let mut place = None;
                         if keeps {

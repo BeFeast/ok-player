@@ -738,48 +738,104 @@ fn a_file_keeps_its_place_when_another_one_comes_or_goes() {
     }
 }
 
-#[test]
-fn a_file_that_comes_back_still_has_its_place() {
-    let folder = tempfile::tempdir().unwrap();
-    let server = Server::start(films(), untouched());
-    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
-    phone.browse("jellyfin.movies");
-    let there = |files: Vec<Value>| *server.files.lock().unwrap() = files;
-    there(vec![file("theatrical"), file("extended")]);
-    let film = phone.plays(FILM);
-    phone.watches(&film["place"], 1800.0, true, false);
-    there(vec![file("extended")]);
-    let film = phone.plays(FILM);
-    assert_eq!(film["start"], 0.0);
-    phone.watches(&film["place"], 600.0, true, false);
-    there(vec![file("theatrical")]);
-    assert_eq!(phone.plays(FILM)["start"], 1800.0);
+/// A film whose files change, and a phone that watches it.
+struct Files {
+    server: Server,
+    phone: Phone,
+    _folder: tempfile::TempDir,
+}
 
-    // It went on somewhere else since, later than anything that was watched here.
-    let film = row(1, FILM, "Low Tide", "Movie");
-    let date = "2100-01-01T00:00:00Z";
-    *server.titles.lock().unwrap() = vec![begun(film, 3000, date)];
-    let going_on = phone.browse("jellyfin.continue");
-    assert_eq!(going_on["items"][0]["progress"], 0.5);
-    assert_eq!(phone.plays(FILM)["start"], 3000.0);
+impl Files {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let server = Server::start(films(), untouched());
+        let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+        Self {
+            server,
+            phone,
+            _folder: folder,
+        }
+    }
+
+    /// The server has these files, and maybe a place later than any that is kept here.
+    fn there(&self, files: &[&str], place: Option<u64>) {
+        let mut film = row(1, FILM, "Low Tide", "Movie");
+        film["MediaSourceCount"] = files.len().into();
+        if let Some(seconds) = place {
+            film = begun(film, seconds, "2100-01-01T00:00:00Z");
+            film["UserData"]["Played"] = (seconds == 0).into();
+        }
+        *self.server.titles.lock().unwrap() = vec![film];
+        *self.server.files.lock().unwrap() = files.iter().copied().map(file).collect();
+        self.phone.browse("jellyfin.movies");
+    }
+
+    /// Only this file is there, and it is watched up to here.
+    fn watched(&self, file: &str, position: f64) {
+        self.there(&[file], None);
+        let film = self.phone.plays(FILM);
+        let ended = position == 6000.0;
+        self.phone.watches(&film["place"], position, true, ended);
+    }
+
+    fn start(&self) -> Value {
+        self.phone.plays(FILM)["start"].clone()
+    }
 }
 
 #[test]
-fn a_film_that_was_seen_to_its_end_in_another_file_begins_anew() {
-    let folder = tempfile::tempdir().unwrap();
-    let server = Server::start(films(), untouched());
-    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
-    phone.browse("jellyfin.movies");
-    let there = |files: Vec<Value>| *server.files.lock().unwrap() = files;
-    there(vec![file("theatrical")]);
-    let film = phone.plays(FILM);
-    phone.watches(&film["place"], 1800.0, true, false);
-    there(vec![file("extended")]);
-    let film = phone.plays(FILM);
-    phone.watches(&film["place"], 6000.0, true, true);
-    there(vec![file("theatrical")]);
-    assert!(titles(&phone.browse("jellyfin.continue")).is_empty());
-    assert_eq!(phone.plays(FILM)["start"], 0.0);
+fn a_film_seen_to_its_end_in_any_file_begins_anew() {
+    let film = Files::new();
+    // Half of it while both files were there, so that its place is known by the same name later.
+    film.there(&["theatrical", "extended"], None);
+    let half = film.phone.plays(FILM);
+    film.phone.watches(&half["place"], 1800.0, true, false);
+    film.watched("extended", 6000.0);
+    film.there(&["theatrical"], None);
+    assert!(titles(&film.phone.browse("jellyfin.continue")).is_empty());
+    assert_eq!(film.start(), 0.0);
+    film.there(&["theatrical", "extended"], None);
+    assert_eq!(film.start(), 0.0);
+    // Later than that, the server has a place in one of the two.
+    film.there(&["theatrical", "extended"], Some(3000));
+    assert_eq!(film.start(), 0.0);
+}
+
+#[test]
+fn a_later_place_of_the_server_counts_where_there_is_one_file() {
+    for position in [1800.0, 6000.0] {
+        let film = Files::new();
+        film.watched("extended", position);
+        film.there(&["theatrical"], Some(3000));
+        let going_on = film.phone.browse("jellyfin.continue");
+        assert_eq!(going_on["items"][0]["progress"], 0.5);
+        assert_eq!(film.start(), 3000.0);
+        // Seen to its end there.
+        film.there(&["theatrical"], Some(0));
+        assert_eq!(film.start(), 0.0);
+    }
+}
+
+#[test]
+fn among_several_files_the_last_one_watched_here_goes_on() {
+    let film = Files::new();
+    film.watched("theatrical", 1800.0);
+    film.watched("extended", 600.0);
+    film.there(&["theatrical", "extended"], None);
+    assert_eq!(film.start(), 600.0);
+    film.there(&["theatrical", "extended"], Some(3000));
+    assert_eq!(film.start(), 600.0);
+}
+
+#[test]
+fn without_the_file_of_its_last_place_a_film_begins_anew() {
+    let film = Files::new();
+    film.watched("theatrical", 1800.0);
+    film.watched("extended", 600.0);
+    film.there(&["theatrical"], None);
+    assert_eq!(film.start(), 0.0);
+    film.there(&["theatrical", "third"], Some(3000));
+    assert_eq!(film.start(), 0.0);
 }
 
 /// The server still has the place of long ago, because nobody told it of the end.

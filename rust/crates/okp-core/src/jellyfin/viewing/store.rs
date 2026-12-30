@@ -161,13 +161,8 @@ impl Pages {
             .collect()
     }
 
-    /// The places in every edition of a title, the last one first.
-    pub(super) fn of(&self, id: Uuid) -> impl Iterator<Item = &Mark> {
-        self.book.marks.iter().filter(move |mark| mark.item == id)
-    }
-
     pub(super) fn latest(&self, id: Uuid) -> Option<&Mark> {
-        self.of(id).next()
+        self.book.marks.iter().find(|mark| mark.item == id)
     }
 
     pub(super) fn edition(&self, id: Uuid, revision: &str) -> Option<&Mark> {

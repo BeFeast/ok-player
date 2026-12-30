@@ -175,11 +175,11 @@ pub(super) struct Server {
 }
 
 /// The file of a title that the server can turn into a stream, and whether the title has others.
-/// `editions` are those with a place, the best one first: a place is worth nothing in another file.
-/// The one that was found is given back.
+/// `edition` is the one a place was kept in: that place is worth nothing in another file. It is
+/// given back when it is the file that was found.
 pub(super) fn tv_source(
     info: &Value,
-    editions: Vec<String>,
+    edition: Option<String>,
 ) -> Result<(&Value, bool, Option<String>), Failure> {
     let sources = info["MediaSources"]
         .as_array()
@@ -193,7 +193,7 @@ pub(super) fn tv_source(
     let first = *playable.first().ok_or(Failure::NoDirectPlay)?;
     // An edition also says whether the file was the only one. It is the same file when another one
     // has come or gone since.
-    let kept = editions.into_iter().find_map(|edition| {
+    let kept = edition.and_then(|edition| {
         let is_it = |s: &&Value| {
             [false, true]
                 .into_iter()

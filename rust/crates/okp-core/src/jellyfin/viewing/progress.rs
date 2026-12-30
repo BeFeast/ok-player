@@ -24,7 +24,7 @@ pub(in crate::jellyfin) struct Original<'a> {
     pub(in crate::jellyfin) length: u64,
 }
 
-/// For a device that lists its own places, and goes on where its list says.
+/// For a device that lists its own places. A title has one there, the last one.
 pub(in crate::jellyfin) struct Own {
     /// What the file was called when its place was kept, if it has one.
     pub(in crate::jellyfin) edition: Option<String>,
@@ -82,21 +82,6 @@ impl Viewing {
         self.places.with(|kept| {
             let mark = kept.profile.as_ref()?.latest(item)?;
             (!mark.finished).then(|| mark.revision.clone())
-        })
-    }
-
-    /// The editions of `item` with a place to go on from, the last one first. None when it was
-    /// seen to the end last.
-    pub(in crate::jellyfin) fn kept_editions(&self, item: Uuid) -> Vec<String> {
-        self.places.with(|kept| {
-            let Some(profile) = &kept.profile else {
-                return Vec::new();
-            };
-            if profile.latest(item).is_some_and(|mark| mark.finished) {
-                return Vec::new();
-            }
-            let begun = profile.of(item).filter(|mark| !mark.finished);
-            begun.map(|mark| mark.revision.clone()).collect()
         })
     }
 
@@ -230,17 +215,15 @@ impl Viewing {
                 reply["previewFrom"] = mark.preview.into();
             }
             if lists_its_own {
-                // As `show_place` has it: the last place kept here in any file, unless the server
-                // knows a later one. That one is of the title and says nothing among several files.
-                let last = profile.latest(item).filter(|mark| mark.when >= raw_date);
-                let alone = !multiple && row["multiple"] != true;
-                main = if last.is_none() && alone && !row["device"].is_string() {
+                // The last place kept here counts, whatever file it was in, unless the server knows
+                // a later one. That one is of the title and says nothing among several files.
+                let last = profile.latest(item);
+                let alone = !multiple && row["multiple"] != true && !row["device"].is_string();
+                main = if alone && last.is_none_or(|mark| mark.when < raw_date) {
                     row["position"].as_f64().unwrap_or(0.0)
-                } else if last.is_some_and(|mark| mark.finished) {
-                    0.0
                 } else {
-                    let begun = local.filter(|mark| !mark.finished);
-                    begun.map_or(0.0, |mark| mark.position)
+                    let here = last.filter(|mark| !mark.finished && mark.revision == revision);
+                    here.map_or(0.0, |mark| mark.position)
                 };
             }
             if ticks.is_some_and(|n| main >= n as f64 / 10_000_000.0) {
