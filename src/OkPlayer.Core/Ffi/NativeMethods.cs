@@ -152,6 +152,10 @@ internal static partial class NativeMethods
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_jellyfin_subtitle_as_written(byte* location, int index);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static unsafe partial OwnedUtf8Handle okp_jellyfin_focus(byte* location, int actor);
 
     [LibraryImport(Library)]

@@ -341,6 +341,19 @@ public partial class PlayerViewModel : ObservableObject
         });
     }
 
+    // Read on the pump so successive track additions and selections reach the UI in order.
+    private void RefreshTracksFromPump()
+    {
+        int open = Opens.Current;
+        List<TrackInfo> subs = [], auds = [], secondarySubs = [];
+        var (subOff, secondaryOff, stemPlays) = ReadTracks(subs, auds, secondarySubs);
+        _dispatcher?.TryEnqueue(() =>
+        {
+            if (open == Opens.Current && !Opens.EngineIsWaiting)
+                ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff, stemPlays);
+        });
+    }
+
     private void OnEngineProperty(string name, object? value)
     {
         DispatcherQueue? d = _dispatcher;
@@ -349,12 +362,7 @@ public partial class PlayerViewModel : ObservableObject
 
         if (name is "sid" or "aid" or "secondary-sid" or "lavfi-complex") // a graph takes tracks while "aid" stays "no"
         {
-            // selection changed: re-read the track list off the UI thread, then apply on it.
-            var subs = new List<TrackInfo>();
-            var auds = new List<TrackInfo>();
-            var secondarySubs = new List<TrackInfo>();
-            var (subOff, secondaryOff, stemPlays) = ReadTracks(subs, auds, secondarySubs);
-            d.TryEnqueue(() => ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff, stemPlays));
+            RefreshTracksFromPump();
             return;
         }
 
@@ -425,6 +433,8 @@ public partial class PlayerViewModel : ObservableObject
                 bool isPrimary = selected && !isSecondary; // 'selected' covers an auto/default pick; exclude the secondary track
                 if (isPrimary) anyPrimary = true;
                 string? file = external ? e.GetPropertyString($"track-list/{i}/external-filename") : null;
+                if (file?.StartsWith("memory://", System.StringComparison.Ordinal) == true)
+                    file = null; // inline server text is never a file to remember or reopen
                 string ext = external ? $"   {Glyph(0x00B7)} EXT" : string.Empty;
                 subs.Add(new TrackInfo { Id = id, Selected = isPrimary, External = external, Language = lang, Default = byDefault, File = file, Label = Check(isPrimary) + baseName + ext });
                 secondarySubs.Add(new TrackInfo { Id = id, Selected = isSecondary, External = external, Language = lang, Default = byDefault, File = file, Label = Check(isSecondary) + baseName + ext });
@@ -874,8 +884,20 @@ public partial class PlayerViewModel : ObservableObject
         try { e.CommandAsync(SeekReply, args); return true; } catch (MpvException) { return false; }
     }
 
+    // Separate from the panel's replies for files the viewer adds. Keep server text
+    // in memory and leave both subtitle selections alone.
+    private const ulong ServerSubtitleReply = 5;
+
+    public void AddServerSubtitle(string text, string language)
+    {
+        try { _engine?.CommandAsync(ServerSubtitleReply, "sub-add", "memory://" + text, "auto", "Jellyfin " + language, language); }
+        catch (MpvException) { } // an unreadable track does not prevent loading the others
+    }
+
     private void OnVmCommandReply(ulong id, bool success)
     {
+        if (id == ServerSubtitleReply && success)
+            RefreshTracksFromPump();
         // A rejected seek never fires PlaybackRestart, so it would otherwise leave _awaitingSeek stuck and
         // freeze the time-pos echo (e.g. seeking a non-seekable live stream). Clear it on failure.
         if (id == SeekReply && !success)

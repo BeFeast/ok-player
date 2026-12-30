@@ -934,7 +934,7 @@ function Add-SubtitleFile([string]$Path) { # through the window of Windows for f
 # A Jellyfin server with one library of films and two of music, one of them empty.
 # -Playable: with a film first that can be played. -Refusing: with songs that can be played, a film marked for adults, and a
 # library that the server lists and does not open.
-function New-JellyfinServer([switch]$Playable, [switch]$Refusing) {
+function New-JellyfinServer([switch]$Playable, [switch]$Refusing, [switch]$Subtitles) {
   $server = [FakeServer]::new()
   $id = { param($n) Get-Item32 $n }
   $json = { param($value) ConvertTo-Json $value -Depth 8 -Compress }
@@ -959,10 +959,25 @@ function New-JellyfinServer([switch]$Playable, [switch]$Refusing) {
     & $film 109 'Slack Water' 99 44
   )
   if ($Playable) {
+    $streams = @(@{ Type = 'Video'; Index = 0; Height = 720; Codec = 'h264' }, @{ Type = 'Audio'; Index = 1; Codec = 'aac'; IsExternal = $false })
+    if ($Subtitles) {
+      $streams += @{ Type = 'Subtitle'; Index = 2; Codec = 'subrip'; Language = 'ita'; IsExternal = $true }
+      $streams += @{ Type = 'Subtitle'; Index = 3; Codec = 'webvtt'; Language = 'spa'; IsExternal = $true }
+      $streams += @{ Type = 'Subtitle'; Index = 4; Codec = 'ass'; Language = 'deu'; IsExternal = $true }
+      $server.Bytes('/Subtitles/[23]/0/Stream.srt', 'text/plain', [Text.Encoding]::UTF8.GetBytes("1`n00:00:01,000 --> 00:09:00,000`nServer text`n"))
+      $ass = @'
+[Script Info]
+ScriptType: v4.00+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:09:00.00,Default,,0,0,0,,Server text
+'@
+      $server.Bytes('/Subtitles/4/0/Stream.ass', 'text/plain', [Text.Encoding]::UTF8.GetBytes($ass))
+    }
     $films = @(& $film 110 'Harbour Bell' 10 2) + $films
     $server.Json("^GET /Items/$(& $id 110)/PlaybackInfo", (& $json @{ PlaySessionId = 'play'; MediaSources = @(@{ Id = (& $id 110); Protocol = 'File'; Type = 'Default'; VideoType = 'VideoFile'
             Container = 'mkv'; SupportsDirectPlay = $true; IsRemote = $false; RunTimeTicks = 6000000000L; Size = (Get-Item (Get-FilmPath $script:Films[0])).Length; Name = 'Harbour Bell'
-            MediaStreams = @(@{ Type = 'Video'; Index = 0; Height = 720; Codec = 'h264' }, @{ Type = 'Audio'; Index = 1; Codec = 'aac'; IsExternal = $false }) }) }))
+            MediaStreams = $streams }) }))
     $server.Bytes("^GET /Videos/$(& $id 110)/stream", 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $script:Films[0])))
     $server.Json("^GET /Items\?ids=$(& $id 110)&", (& $page @(@{ Id = (& $id 110); Name = 'Harbour Bell'; Type = 'Movie'; MediaType = 'Video'; ParentId = (& $id 1); RunTimeTicks = 6000000000L
             MediaSources = @(@{ Id = (& $id 110); Protocol = 'File'; Type = 'Default'; Container = 'mkv'; SupportsDirectPlay = $true; IsRemote = $false }) })))
@@ -7327,6 +7342,34 @@ Scenario 'tracks-of-a-film' {
     Close-Media
     Assert ((Read-History)[(Get-FilmPath $Films[1])].AudioId -eq 2) 'History has another sound.'
   }
+}
+
+Scenario 'jellyfin-external-subtitles' -Group 'chosen-jellyfin-tracks' {
+  if (-not $StandIn) { Skip 'Jellyfin external subtitles' $NoStandIn; return }
+  $server = New-JellyfinServer -Playable -Subtitles
+  try {
+    Step 'the film lists SRT, WebVTT and styled ASS without replacing a viewer choice' {
+      New-Profile
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      $window = Open-JellyfinSignedIn $server
+      $server.HoldFor = '/Subtitles/'
+      Open-Row 'Harbour Bell' $window
+      Find 'Harbour Bell*' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Close-Window $window
+      Get-Tracks 'Subtitles' 'fra'
+      $server.HoldFor = $null
+      Wait-For 'the ASS request' { $server.Calls.ToArray() -match '/Subtitles/4/0/Stream.ass' } 15 | Out-Null
+      Wait-For 'all three subtitle tracks' {
+        $names = Get-Tracks 'Subtitles'
+        $names -match 'Jellyfin ita' -and $names -match 'Jellyfin spa' -and $names -match 'Jellyfin deu'
+      } 15 | Out-Null
+      $mark = [char]0x2713
+      Assert ((Get-Tracks 'Subtitles') -match "$mark\s+fra") 'The selected track changed.'
+      Get-Tracks 'Subtitles' 'Jellyfin deu'
+      Assert ((Get-Tracks 'Subtitles') -match "$mark\s+Jellyfin deu") 'The ASS track was not selected.'
+    }
+  } finally { $server.Dispose() }
 }
 
 # The card of a Jellyfin film of a private session loads the film once more (#1625).

@@ -190,6 +190,31 @@ public sealed partial class PlayerView
         Vm.Play(); // a pause, also the one at the end of the title before, carries over into the next one
     }
 
+    // The shared core knows the edition only once its reader is open. A late answer,
+    // even for the same address, must never attach to the next open.
+    private async Task LoadJellyfinSubtitlesAsync(string location, int open)
+    {
+        bool Current() => !_viewUnloaded && Vm.HasMedia && _opens.Current == open && _currentPath == location;
+        try
+        {
+            var tracks = await Task.Run(() => JellyfinMedia.SubtitleTracks(location));
+            if (tracks is null)
+                return;
+            foreach (var track in tracks)
+            {
+                if (!Current())
+                    return;
+                string? text = await Task.Run(() => JellyfinMedia.SubtitleAsWritten(location, track.Index));
+                if (!Current())
+                    return;
+                if (!string.IsNullOrEmpty(text))
+                    Vm.AddServerSubtitle(text, track.Language);
+            }
+        }
+        catch (OkpCoreException) { } // optional tracks must not interrupt the film
+        catch (EntryPointNotFoundException) { } // older shared library
+    }
+
     /// <summary>Open a title of the queue again. What plays now goes on until the server has answered, and when it
     /// says no, the queue stays and the viewer is told why.</summary>
     private async Task ReopenJellyfinAsync(string location, bool keepPage)

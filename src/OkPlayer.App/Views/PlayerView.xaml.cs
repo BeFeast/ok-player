@@ -11,7 +11,7 @@ using Microsoft.UI.Xaml.Input;
 using OkPlayer.Core;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
-using OkPlayer.Core;
+using OkPlayer.Core.Jellyfin;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
 using Windows.System;
@@ -2108,6 +2108,8 @@ public sealed partial class PlayerView : UserControl
             Vm.RestoreLoaded(look);
         if (_filmTracks.Returns)
             AddSubtitlesAgain();
+        if (_currentPath is { } location && JellyfinPlayback.IsStream(location) && !JellyfinPlayback.IsSong(location))
+            _ = LoadJellyfinSubtitlesAsync(location, _opens.Current);
     }
 
     /// <summary>Add the next of them, and after the last one choose what was chosen.</summary>

@@ -121,7 +121,7 @@ public sealed class JellyfinClient : IDisposable
 
 internal sealed record JellyfinFailure(string? Error = null, bool Expired = false, bool ServerChanged = false);
 
-/// <summary>An external SRT track.</summary>
+/// <summary>An external text track.</summary>
 /// <param name="Language">Two or three letters, or <c>und</c>.</param>
 public sealed record JellyfinSubtitleTrack(int Index, string Language);
 
@@ -160,7 +160,7 @@ public static class JellyfinMedia
     public const int FrameWidth = 160;
     public const int FrameHeight = 90;
 
-    /// <summary>The external SRT tracks of an open stream.</summary>
+    /// <summary>The external text tracks of an open stream.</summary>
     /// <exception cref="OkpCoreException">The shared core cannot be used.</exception>
     public static unsafe IReadOnlyList<JellyfinSubtitleTrack>? SubtitleTracks(string location)
     {
@@ -182,6 +182,20 @@ public static class JellyfinMedia
             using var reply = NativeMethods.okp_jellyfin_subtitles(text, index);
             return reply.IsInvalid ? null
                 : CoreJson.Decode(reply.Read(), JellyfinJson.Default.JellyfinSubtitleText).Srt;
+        }
+    }
+
+    /// <summary>ASS with its layout intact, or the SRT that the server supplies for a text track.</summary>
+    public static unsafe string? SubtitleAsWritten(string location, int index)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(index);
+        fixed (byte* text = Location(location))
+        {
+            using var reply = NativeMethods.okp_jellyfin_subtitle_as_written(text, index);
+            if (reply.IsInvalid)
+                return null;
+            var file = CoreJson.Decode(reply.Read(), JellyfinJson.Default.JellyfinSubtitleFile);
+            return file.Ass ?? file.Srt;
         }
     }
 
@@ -297,6 +311,8 @@ internal sealed record JellyfinSubtitleTracks(IReadOnlyList<JellyfinSubtitleTrac
 
 internal sealed record JellyfinSubtitleText(string Srt);
 
+internal sealed record JellyfinSubtitleFile(string? Ass = null, string? Srt = null);
+
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     GenerationMode = JsonSourceGenerationMode.Metadata,
@@ -307,6 +323,7 @@ internal sealed record JellyfinSubtitleText(string Srt);
 [JsonSerializable(typeof(JellyfinFailure))]
 [JsonSerializable(typeof(JellyfinSubtitleTracks))]
 [JsonSerializable(typeof(JellyfinSubtitleText))]
+[JsonSerializable(typeof(JellyfinSubtitleFile))]
 [JsonSerializable(typeof(FilmDetails))]
 [JsonSerializable(typeof(JellyfinPeople))]
 [JsonSerializable(typeof(SceneNotes))]
