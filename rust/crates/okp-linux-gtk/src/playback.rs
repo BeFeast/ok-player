@@ -1333,7 +1333,15 @@ pub(crate) fn close_current_media(
 
     let result = {
         let state = state.borrow();
-        state.mpv.as_ref().map(Mpv::stop)
+        let leaving = crate::playlist_ops::jellyfin_seek_on_leaving(&state);
+        let result = state.mpv.as_ref().map(Mpv::stop);
+        if matches!(result, Some(Ok(())) | None)
+            && let Some((stream, place)) = leaving
+            && let Some(library) = state.library.upgrade()
+        {
+            library.note_place_on_leaving(stream, place);
+        }
+        result
     };
 
     match result {

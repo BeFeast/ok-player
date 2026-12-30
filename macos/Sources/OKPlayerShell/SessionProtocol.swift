@@ -571,6 +571,8 @@ enum Event: Codable, Equatable {
     case filmEnded(source: MediaSource, duration: Double?)
     /// The connection broke in the middle of a film, which was last played at `place`.
     case filmCutShort(place: Double)
+    /// A viewer left this film while its recent seek target was still on the clock.
+    case filmLeftAtSeek(source: MediaSource, place: Double)
     /// Local sidecar lyrics state changed; query `lyrics` again.
     case lyricsChanged
     /// Karaoke state changed; query `karaoke` again.

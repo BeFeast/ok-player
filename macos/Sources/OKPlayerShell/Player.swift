@@ -152,6 +152,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var powerOffWatch: NSObjectProtocol?
     var closing = false
     private var waitingForViewing = false
+    private var closedSessionForQuit = false
     private var posterTurn = PosterTurn()
     private var posterFilm: String?
 
@@ -1179,6 +1180,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static func playNextStarts(_ store: SessionStore) -> Bool {
         store.snapshot.source == nil && store.playlist.waitingAt == nil
     }
+    private func closeSessionForQuit() {
+        guard !closedSessionForQuit, let client else { return }
+        closedSessionForQuit = true
+        // Never substitute a parked movie for the active, independently decoded Music queue.
+        let command = usesQueueResume ? Self.quitCommand(queueComplete: jellyfinLibrary.primaryQueueIsComplete) : .close
+        client.dispatch(command)
+    }
     /// Close, then destroy the render context, then free the session.
     func shutdown() {
         guard !shuttingDown else { return }; shuttingDown = true
@@ -1187,9 +1195,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusLayer.query = nil
         statusLayer.refresh()
         windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)
-        // The primary session owns this handoff. Never substitute a parked
-        // movie for the active, independently decoded Music queue.
-        if usesQueueResume { client?.dispatch(Self.quitCommand(queueComplete: jellyfinLibrary.primaryQueueIsComplete)) }
+        closeSessionForQuit()
         jellyfinLibrary.musicSession.stop()
         saveVideo.shutdown()
         MainActor.assumeIsolated {
@@ -1203,7 +1209,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         smokeRun?.cancel()
         if shouldRunSystemIntegration { system.shutdown() }
         if let client {
-            if !usesQueueResume { client.dispatch(.close) }
             video?.shutdown()
             leaveScreen()
             client.close()
@@ -1322,9 +1327,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             sender?.reply(toApplicationShouldTerminate: true)
         }
         settings.updates.quitIsAccepted()
+        closeSessionForQuit()
+        client?.drainEvents()
         guard jellyfinLibrary.flushViewingBeforeQuit(complete) else { return .terminateNow }
         waitingForViewing = true
-        _ = client?.dispatch(.setPaused(paused: true))
         // A stalled remote must never prevent quitting. The core commits the
         // profile before attempting the conditional report to the server.
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: complete)

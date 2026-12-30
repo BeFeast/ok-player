@@ -604,6 +604,14 @@ pub(crate) fn connect_progress_persistence(
         close_state.borrow_mut().remote.shut_down();
         close_companion_windows(&close_state);
         save_current_progress(&close_state);
+        {
+            let state = close_state.borrow();
+            if let Some((stream, place)) = crate::playlist_ops::jellyfin_seek_on_leaving(&state)
+                && let Some(library) = state.library.upgrade()
+            {
+                library.note_place_on_leaving(stream, place);
+            }
+        }
         save_settings_now(&mut close_state.borrow_mut());
         let queue_worker = crate::queue_resume::save_queue_for_next_start(
             &close_state,

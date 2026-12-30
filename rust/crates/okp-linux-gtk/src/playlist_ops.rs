@@ -654,6 +654,12 @@ fn prepare_history_open_at(
     url_start: Option<f64>,
 ) -> Option<f64> {
     let mut state = state.borrow_mut();
+    if let Some((stream, place)) = jellyfin_seek_on_leaving(&state)
+        && !matches!(source, PlaylistItem::Url(next) if next == stream)
+        && let Some(library) = state.library.upgrade()
+    {
+        library.note_place_on_leaving(stream, place);
+    }
     crate::file_choices::settle_server_film(&mut state);
     crate::music_lane::note_external_open(&mut state);
     let start = state
@@ -2925,6 +2931,27 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
     record_observed_progress(state);
     crate::file_choices::settle_server_film(&mut state.borrow_mut());
     state.borrow_mut().history.save_progress();
+}
+
+/// Capture the outgoing film's clock before a close or load can replace the mpv observation.
+pub(crate) fn jellyfin_seek_on_leaving(state: &PlayerState) -> Option<(&str, f64)> {
+    if state.private_session || state.media_load_state != network_media::MediaLoadState::Playing {
+        return None;
+    }
+    let stream = state
+        .current_url
+        .as_deref()
+        .filter(|url| okp_core::jellyfin::is_direct_play(url))?;
+    let (playback, diagnostics) = state.mpv.as_ref()?.observed_playback_with_diagnostics();
+    if !diagnostics.arriving()?.is_place_on_leaving(Instant::now())
+        || okp_core::jellyfin::broke_off(stream)
+    {
+        return None;
+    }
+    let place = playback
+        .time_pos
+        .filter(|place| place.is_finite() && *place >= 0.0)?;
+    Some((stream, place))
 }
 
 /// The engine shows what the viewer chose a moment later, and what waits for Play is not looked at

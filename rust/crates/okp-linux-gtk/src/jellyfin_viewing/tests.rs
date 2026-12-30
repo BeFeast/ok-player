@@ -321,6 +321,39 @@ fn closing_in_the_middle_of_a_film_saves_its_last_place() {
 }
 
 #[test]
+fn a_place_captured_on_leaving_is_saved_with_the_stop() {
+    let server = Server::start();
+    for quits in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        player.poll(Some(&stream), 390.0, true, false);
+        player.poll(Some(&stream), 400.0, false, false);
+        assert!(
+            player
+                .viewing
+                .note_final_place("another stream", 900.0)
+                .is_none()
+        );
+        player.viewing.note_final_place(&stream, 700.0);
+        if quits {
+            player
+                .on_loop(|| player.viewing.finish())
+                .unwrap()
+                .join()
+                .unwrap();
+        } else {
+            player.poll(Some("/films/other.mkv"), 3.0, true, false);
+        }
+        drop(player);
+        assert_eq!(
+            Player::start(&server, folder.path(), false).play(false).1,
+            700.0
+        );
+    }
+}
+
+#[test]
 fn a_private_session_keeps_nothing_even_when_switched_on_in_the_middle_of_a_film() {
     let server = Server::start();
     let folder = tempfile::tempdir().unwrap();

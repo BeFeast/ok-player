@@ -865,6 +865,11 @@ pub enum Event {
     FilmCutShort {
         place: f64,
     },
+    /// The viewer left this film while a recent seek target was still on its clock.
+    FilmLeftAtSeek {
+        source: MediaSource,
+        place: f64,
+    },
     /// Local lyrics for the active audio track changed (query `lyrics` again).
     LyricsChanged {},
     /// Karaoke state for the active file changed (query `karaoke` again).

@@ -8300,6 +8300,39 @@ impl State {
         )
     }
 
+    fn film_left_at_seek(&self, engine: &dyn Engine, command: &Command) -> Option<Event> {
+        let snapshot = self.machine.machine().snapshot();
+        let source = snapshot.source.as_ref()?;
+        if !matches!(command, Command::Close {})
+            && !matches!(command, Command::Open { source: next, .. } if next.to_item() != *source)
+        {
+            return None;
+        }
+        let PlaylistItem::Url(url) = source else {
+            return None;
+        };
+        if self.history.is_private()
+            || self.playlist.is_guest()
+            || !self.machine.machine().status().is_active()
+            || !okp_core::jellyfin::is_direct_play(url)
+            || okp_core::jellyfin::is_song(url)
+        {
+            return None;
+        }
+        let observation = engine.observe();
+        if !observation.arriving?.is_place_on_leaving(Instant::now()) || engine.broke_off(source) {
+            return None;
+        }
+        let place = observation
+            .playback
+            .time_pos
+            .filter(|place| place.is_finite() && *place >= 0.0)?;
+        Some(Event::FilmLeftAtSeek {
+            source: MediaSource::from_item(source),
+            place,
+        })
+    }
+
     fn forward_load_with_options(
         &mut self,
         engine: &dyn Engine,
@@ -8404,6 +8437,7 @@ impl State {
         let in_private = self.history.is_private() || self.playlist.is_guest();
         let policy_isolated_base = self.is_open_policy_isolated(is_private, None);
         let prior_status = self.machine.machine().status();
+        let film_left_at_seek = self.film_left_at_seek(engine, &command);
         let current_secondary_id = self
             .tracks
             .effective_secondary_subtitle_id(self.queue.published());
@@ -8873,6 +8907,9 @@ impl State {
         if let CommandOutcome::Accepted { request_id } = outcome
             && matches!(*command, Command::Open { .. } | Command::Close {})
         {
+            if let Some(event) = film_left_at_seek {
+                self.queue.push(event);
+            }
             // Whatever the engine makes of it, the previous source is gone, and
             // with it any fit still owed to it and any failure it showed.
             engine.abort_staged_handoff();

@@ -1666,6 +1666,38 @@ extension JellyfinViewingTests {
         XCTAssertEqual(samples.map { $0["finished"] as? Bool }, [true, false])
     }
 
+    func testLeavingDuringASeekReportsThePlaceOnlyOnStop() {
+        let title = movie()
+        let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
+        let next = MediaSource(kind: .local, location: "/films/next.mkv")
+        for destination in [SessionSnapshot(status: .idle), SessionSnapshot(status: .opening, source: next)] {
+            for recent in [true, false] {
+                var samples: [[String: Any]] = []
+                let library = session { request, reply in
+                    switch request["action"] as? String {
+                    case "history": reply(JellyfinReply(items: [title]))
+                    case "play": reply(JellyfinReply(stream: source.location))
+                    case "observe": samples.append(request); reply(JellyfinReply(saved: true))
+                    default: break
+                    }
+                }
+                library.resumeViewing(title) { _, _ in }
+                library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 3150, duration: 7200),
+                                        privateSession: false)
+                samples.removeAll()
+                var seeking = SessionSnapshot(status: .paused, source: source, timePos: 4300, duration: 7200)
+                seeking.seeking = true
+                library.observePlayback(seeking, privateSession: false)
+                XCTAssertTrue(samples.isEmpty)
+                let events: [Event] = recent ? [.filmLeftAtSeek(source: source, place: 4300)] : []
+                library.observePlayback(destination, privateSession: false, batch: EventBatch(schemaVersion: 1, events: events))
+                XCTAssertEqual(samples.count, 1)
+                XCTAssertEqual(samples.first?["stopped"] as? Bool, true)
+                XCTAssertEqual(samples.first?["position"] as? Double, recent ? 4300 : 3150)
+            }
+        }
+    }
+
     func testDecoderFailureReportedAtEOFStopsAtTheLastActualSample() {
         let title = movie()
         let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")

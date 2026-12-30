@@ -2148,6 +2148,11 @@ impl LibrarySurface {
         self.viewing.cut_short(stream, place);
     }
 
+    /// Use the last seek for the stop report without sending a playback checkpoint.
+    pub(crate) fn note_place_on_leaving(&self, stream: &str, place: f64) {
+        self.viewing.note_final_place(stream, place);
+    }
+
     /// The player closes: the last place is saved on the thread returned.
     pub(crate) fn finish_viewing(&self) -> Option<std::thread::JoinHandle<()>> {
         self.viewing.finish()

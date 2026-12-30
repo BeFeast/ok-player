@@ -431,3 +431,57 @@ fn an_address_that_was_looked_up_does_not_ask_how_it_ended() {
         assert!(!state.reads_plain_address(&source), "{what}");
     }
 }
+
+#[test]
+fn leaving_a_jellyfin_film_reports_only_a_recent_seek_target() {
+    for leave in [
+        Command::Close {},
+        open("next.mp4"),
+        Command::CloseForQuit {
+            queue_incomplete: true,
+        },
+    ] {
+        for (recent, broke) in [(true, false), (false, false), (true, true)] {
+            let (session, engine) = film(RepeatMode::Off);
+            let age = if recent {
+                Duration::ZERO
+            } else {
+                okp_mpv::SeekUnderWay::ANSWERS_WITHIN
+            };
+            engine.publish(
+                |report| {
+                    report.playback.paused = true;
+                    report.playback.time_pos = Some(40.0);
+                    report.seeking = true;
+                    report.arriving = Some(okp_mpv::SeekUnderWay::since(Instant::now() - age));
+                },
+                vec![],
+            );
+            session.next_wake();
+            assert!(session.snapshot().seeking);
+            engine.broke.store(broke, Ordering::SeqCst);
+            let final_places = |events: Vec<Event>| {
+                events
+                    .into_iter()
+                    .filter_map(|event| {
+                        if let Event::FilmLeftAtSeek { source, place } = event {
+                            assert_eq!(source, MediaSource::url(FILM));
+                            Some(place)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(final_places(session.drain_events()).is_empty());
+            assert!(matches!(
+                session.dispatch(&leave),
+                DispatchResult::Accepted { .. }
+            ));
+            assert_eq!(
+                final_places(session.drain_events()),
+                if recent && !broke { vec![40.0] } else { vec![] }
+            );
+        }
+    }
+}

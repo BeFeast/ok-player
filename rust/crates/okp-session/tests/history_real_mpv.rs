@@ -40,6 +40,7 @@ impl Store {
                 | Event::FilmRepeated {}
                 | Event::FilmEnded { .. }
                 | Event::FilmCutShort { .. }
+                | Event::FilmLeftAtSeek { .. }
                 | Event::LyricsChanged {}
                 | Event::KaraokeChanged {}
                 | Event::ReplayCacheChanged {}

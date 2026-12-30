@@ -2723,6 +2723,11 @@ extension JellyfinLibrary {
         // An end is told for the film it names, in the order in which they ended (#1815).
         for event in batch?.events ?? [] {
             switch event {
+            case .filmLeftAtSeek(let source, let place):
+                guard let last = lastSample, followedStream(at: source) == last.stream,
+                      place.isFinite, place >= 0 else { continue }
+                lastSample = ViewingSample(stream: last.stream, position: min(place, last.duration),
+                                           duration: last.duration, playing: last.playing)
             case .filmCutShort(let place):
                 guard let last = lastSample, place.isFinite, place >= 0 else { continue }
                 lastSample = ViewingSample(stream: last.stream, position: min(place, last.duration),
