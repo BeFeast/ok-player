@@ -328,12 +328,14 @@ impl State {
         self.relaunch.public_scan = public_scan;
         if matches!(result, DispatchResult::Accepted { .. }) {
             self.playlist.set_guest(private);
+            self.relaunch.asks_again |= !private && self.playlist.awaits_account();
             // The queue of before a private session comes back, forgotten or not.
             if !private {
                 self.relaunch.forgotten = false;
             }
         } else if matches!(result, DispatchResult::Failed { .. }) {
             // The queue is the new one all the same, and its next rows can be played.
+            self.relaunch.asks_again |= !private && self.playlist.awaits_account();
             self.playlist.set_guest(private);
         } else if private && matches!(result, DispatchResult::Applied {}) {
             self.playlist.set_guest(true);
@@ -454,7 +456,7 @@ impl State {
             let list = self.playlist.list();
             let again = !private && from.is_some() && list.current_index() == from;
             let restoring = self.restoring_row().filter(|_| again);
-            self.relaunch.replaced(!private);
+            self.replaced(!private);
             self.relaunch.restoring = restoring;
         }
     }
@@ -650,10 +652,14 @@ impl State {
     /// Show the queue around a YouTube page. Nothing opens, and YouTube is asked for nothing.
     fn show_page(&mut self, queue: ResumeQueue) {
         let (rows, position) = (queue.unavailable_jellyfin_rows(), queue.position);
+        let known = !queue.play_next_rows().is_empty();
         self.playlist.restored(queue, rows, &self.history);
         let row = self.playlist.list().current().cloned();
         self.relaunch.page = row.map(|row| (row, position));
-        self.playlist.films_waited();
+        // A quit of an earlier version has not said which of them wait.
+        if !known {
+            self.playlist.films_waited();
+        }
         self.authorize_rows();
     }
 
@@ -975,6 +981,10 @@ impl State {
             self.playlist.put_back(queue, private);
             self.playlist.set_guest(private);
             if !private {
+                let page = self.relaunch.page.as_ref().map(|(row, _)| row);
+                if page != self.playlist.list().current() {
+                    self.waits_in_front(); // a film that was added since
+                }
                 self.authorize_rows();
             }
         } else if !private && self.playlist.list().is_empty() {
@@ -1158,7 +1168,14 @@ impl State {
     fn capture_page(&self) -> Option<(PathBuf, ResumeQueue)> {
         let (row, position) = self.relaunch.page.as_ref()?;
         // Nothing of a private session is in the queue kept from before it.
-        let (list, added, resumes) = match &self.relaunch.public_queue {
+        let aside = self.relaunch.public_queue.clone().map(|mut queue| {
+            // They were added after that session, and before the end of what plays.
+            if self.history.can_resume() && queue.list().current() == Some(row) {
+                queue.add_first(self.playlist.films_to_keep());
+            }
+            queue
+        });
+        let (list, added, resumes) = match &aside {
             Some(queue) => (
                 queue.list(),
                 queue.added(),
@@ -1170,15 +1187,59 @@ impl State {
                 self.history.can_resume() && !self.playlist.is_guest(),
             ),
         };
-        if !resumes || self.relaunch.forgotten || list.current() != Some(row) {
+        let front = list.current()?;
+        let kept = self.relaunch.public_queue.as_ref().map(KeptQueue::list);
+        let in_front = kept.unwrap_or(list).current() == Some(row);
+        if !resumes || self.relaunch.forgotten || !in_front {
             return None;
         }
+        let position = if front == row {
+            *position
+        } else {
+            self.place_of(front)
+        };
         Some((
             self.relaunch.profile.clone()?,
             self.capture_as(list, added, |named| {
-                ResumeQueue::capture_for_play(named, *position)
+                ResumeQueue::capture_for_play(named, position)
             })?,
         ))
+    }
+
+    /// Films of Play Next are all that a quit can keep: what plays is from a private session that is over,
+    /// or the next queue is still being read.
+    fn capture_films(&self) -> Option<(PathBuf, ResumeQueue)> {
+        if !self.history.can_resume() || self.relaunch.forgotten {
+            return None;
+        }
+        let queue = self.playlist.keep_films()?;
+        let front = queue.list().current()?;
+        let place = self.place_of(front);
+        Some((
+            self.relaunch.profile.clone()?,
+            self.capture_as(queue.list(), queue.added(), |named| {
+                ResumeQueue::capture_for_play(named, place)
+            })?,
+        ))
+    }
+
+    /// Something else opens, see [`Relaunch::replaced`]. In public the films that were put aside for a
+    /// private session follow it, as they would have without that session.
+    pub(super) fn replaced(&mut self, public: bool) {
+        if public && let Some(queue) = &self.relaunch.public_queue {
+            self.playlist.join_aside(queue);
+        }
+        self.relaunch.replaced(public);
+    }
+
+    /// The same when it has opened already.
+    pub(super) fn has_replaced(&mut self, public: bool) {
+        let aside = public && self.relaunch.public_queue.is_some();
+        self.replaced(public);
+        if aside {
+            self.playlist.films_follow_front();
+            self.relaunch.asks_again |= self.playlist.awaits_account();
+        }
     }
 
     /// An unavailable current row starts nothing, and no other row starts in
@@ -1638,6 +1699,7 @@ impl Session {
             let forgotten = state.relaunch.forgotten;
             let waiting = state.relaunch.waiting.clone().filter(|_| !forgotten);
             let page = state.capture_page();
+            let films = state.capture_films();
             let unshown = state.relaunch.unshown.is_some() || state.relaunch.waited.is_some();
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
@@ -1654,6 +1716,9 @@ impl Session {
                     .then(|| state.capture_unopened_page())
                     .flatten()
             });
+            // Not over a queue on the disk that this launch has not shown.
+            let films = films.filter(|_| capture.is_none() && !unshown && !queue_incomplete);
+            let (waits, capture) = (waits || films.is_some(), capture.or(films));
             // A replacement owns the final rename. Leave any pending document
             // in place until commit, even if the worker fails or times out.
             let result = state.dispatch_player_with_resume(engine, &Command::Close {}, true);

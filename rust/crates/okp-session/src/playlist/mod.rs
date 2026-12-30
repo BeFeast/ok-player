@@ -595,6 +595,81 @@ pub(crate) struct KeptQueue {
 }
 
 impl KeptQueue {
+    fn empty() -> Self {
+        Self {
+            list: Playlist::default(),
+            original_url: None,
+            url_titles: HashMap::new(),
+            folder_owed: None,
+            added: AddedRows::new(),
+        }
+    }
+
+    fn waits(&self, row: &PlaylistItem) -> bool {
+        row.url()
+            .and_then(|url| self.added.get(url))
+            .is_some_and(Added::waits)
+    }
+
+    /// Its films of Play Next that have not played, in their order.
+    fn films(&self) -> Vec<(PlaylistItem, Added)> {
+        let ahead = self.list.current().into_iter().chain(self.list.upcoming());
+        let ahead: Vec<_> = ahead.collect();
+        let passed = self.list.items().iter().filter(|row| !ahead.contains(row));
+        let rows = ahead.iter().copied().chain(passed);
+        let films = rows.filter(|row| self.waits(row));
+        let marked =
+            films.filter_map(|row| Some((row.clone(), self.added.get(row.url()?)?.clone())));
+        marked.collect()
+    }
+
+    /// Play Next for these films, as if the queue had been here when they were added.
+    pub(crate) fn add_first(&mut self, films: Vec<(PlaylistItem, Added)>) {
+        let Some((first, _)) = films.first().cloned() else {
+            return;
+        };
+        let named: HashSet<_> = films.iter().map(|(_, mark)| mark.film.clone()).collect();
+        let again: Vec<_> = self
+            .films()
+            .into_iter()
+            .filter(|(_, mark)| named.contains(&mark.film))
+            .collect();
+        remove_rows(&mut self.list, |row| again.iter().any(|(it, _)| it == row));
+        let rows: Vec<_> = films.iter().map(|(row, _)| row.clone()).collect();
+        for (row, mark) in films {
+            if let Some(url) = row.url() {
+                self.added.insert(url.to_owned(), mark);
+            }
+        }
+        let front = self.list.current().cloned();
+        if let Some(front) = front.filter(|row| !self.waits(row)) {
+            let (file, url) = match &front {
+                PlaylistItem::Local(path) => (Some(path.as_path()), None),
+                PlaylistItem::Url(url) => (None, Some(url.as_str())),
+            };
+            let mode = okp_core::playlist::QueueInsertMode::PlayNext;
+            self.list.queue_insert(file, url, rows, mode);
+            return;
+        }
+        let ahead: Vec<_> = self
+            .list
+            .current()
+            .into_iter()
+            .chain(self.list.upcoming())
+            .collect();
+        let behind = self.list.items().iter().filter(|row| !ahead.contains(row));
+        let all = behind
+            .chain(&rows)
+            .chain(ahead.iter().copied())
+            .cloned()
+            .collect();
+        let shuffled = self.list.shuffle();
+        self.list.reset(all, &first);
+        if shuffled {
+            self.list.restore_shuffle((0..self.list.len()).collect());
+        }
+    }
+
     pub(crate) fn list(&self) -> &Playlist {
         &self.list
     }
@@ -706,9 +781,14 @@ impl SessionPlaylist {
     }
 
     /// Show `queue` again. The play modes stay as the viewer has them now. `private`: only to look at,
-    /// and nothing of it goes into what the private session opens.
-    pub(crate) fn put_back(&mut self, queue: KeptQueue, private: bool) {
+    /// and nothing of it goes into what the private session opens. Otherwise that session is over, and
+    /// the films that were added since come first.
+    pub(crate) fn put_back(&mut self, mut queue: KeptQueue, private: bool) {
         self.stop_reading();
+        if !private {
+            queue.add_first(self.films_to_keep());
+            self.waiting.clear();
+        }
         if private {
             // What this session has added goes on waiting for what it opens next. A film from before
             // it can still have its address here, and must not go along.
@@ -1896,15 +1976,83 @@ impl SessionPlaylist {
     /// played, in their order. Nobody has seen them end when another film is opened: they follow it.
     /// One that was passed over comes after the others: it could not play, or the viewer went past it.
     fn play_next_films(&mut self) -> Vec<PlaylistItem> {
-        let mut films = std::mem::take(&mut self.waiting);
+        let films = self.films_left();
+        self.waiting.clear();
+        films
+    }
+
+    /// They as they are, each film once. The ones between two queues are older than what was added
+    /// behind the film that plays.
+    fn films_left(&self) -> Vec<PlaylistItem> {
         let ahead = self.list.current().into_iter().chain(self.list.upcoming());
-        let ahead: Vec<_> = ahead.filter(|row| self.waits(row)).cloned().collect();
+        let ahead: Vec<_> = ahead.filter(|row| self.waits(row)).collect();
         let rows = self.list.items().iter();
         let passed = rows.filter(|row| self.waits(row) && !ahead.contains(row));
-        let passed: Vec<_> = passed.cloned().collect();
-        films.extend(ahead.into_iter().chain(passed));
-        films.retain(row_lives);
+        let mut films = Vec::new();
+        let mut named = HashSet::new();
+        for row in ahead.iter().copied().chain(&self.waiting).chain(passed) {
+            if row_lives(row) && self.film_of(row).is_none_or(|film| named.insert(film)) {
+                films.push(row.clone());
+            }
+        }
         films
+    }
+
+    /// What the next start may be told of them. A film of a private session has nothing to say there.
+    pub(crate) fn films_to_keep(&self) -> Vec<(PlaylistItem, Added)> {
+        let films = self.films_left().into_iter();
+        let marked = films.filter_map(|row| {
+            let mark = self.added.get(row.url()?)?.clone();
+            mark.saved.is_some().then_some((row, mark))
+        });
+        marked.collect()
+    }
+
+    /// Nothing else is left to save at a quit but these films: a queue of them that waits for Play.
+    pub(crate) fn keep_films(&self) -> Option<KeptQueue> {
+        let mut queue = KeptQueue::empty();
+        queue.add_first(self.films_to_keep());
+        queue.list.current().is_some().then_some(queue)
+    }
+
+    /// The films of Play Next in `queue`, which was put aside for a private session. They follow what
+    /// is opened next, behind the ones that were added since.
+    pub(crate) fn join_aside(&mut self, queue: &KeptQueue) {
+        let mut named: HashSet<_> = self
+            .films_left()
+            .iter()
+            .filter_map(|it| self.film_of(it))
+            .collect();
+        for (row, mark) in queue.films() {
+            if named.insert(mark.film.clone())
+                && let Some(url) = row.url()
+            {
+                self.added.insert(url.to_owned(), mark);
+                self.waiting.push(row);
+            }
+        }
+    }
+
+    /// The new queue is there already, and the films of Play Next follow what is in front of it.
+    pub(crate) fn films_follow_front(&mut self) {
+        let Some(front) = self.list.current().cloned() else {
+            return;
+        };
+        let mut films = self.play_next_films();
+        films.retain(|row| *row != front);
+        self.list
+            .remove_unavailable_matching(|row| films.contains(row));
+        self.waiting = films;
+        self.follow_with_waiting();
+    }
+
+    /// Whether a film of Play Next in the queue waits for its account.
+    pub(crate) fn awaits_account(&self) -> bool {
+        let mut rows = self.list.items().iter().filter(|row| self.waits(row));
+        rows.any(|row| {
+            row.url()
+                .is_some_and(okp_core::jellyfin::is_resume_placeholder)
+        })
     }
 
     /// Nothing is open any more, and films of Play Next wait. Up Next shows them, the first one ready
