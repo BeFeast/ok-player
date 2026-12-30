@@ -345,6 +345,10 @@ fn a_song_whose_server_came_back_in_time_plays_to_its_end() {
         assert_eq!(album.prepared, [1]);
         album.server.mend();
         album.player.seek(back).unwrap();
+        // The engine can tell the old place once more.
+        album.until("the seek has arrived", |it| {
+            it.position.is_some_and(|at| at < back + 0.6)
+        });
         album.until("the next one is there again", |it| {
             assert!(!it.broken && it.index == 0, "{back}");
             it.position > Some(2.0) && it.next.is_none()
