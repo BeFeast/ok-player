@@ -2361,10 +2361,11 @@ pub(crate) fn current_item_ended(
         }
         finish_current_progress(state, entry, path, duration);
     }
+    let path_matches = path.is_none_or(|path| current_engine_path_matches(state, path));
     {
         let mut state = state.borrow_mut();
         if entry.is_none_or(|entry| state.current_engine_entry == Some(entry))
-            && path.is_none_or(|path| current_engine_path_matches(&state, path))
+            && path_matches
             && !names_nothing(&state)
             && !state.history.awaiting_play()
         {
