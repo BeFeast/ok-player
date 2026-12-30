@@ -1520,7 +1520,7 @@ final class JellyfinLibrary {
     }
 
     /// Look for the text of the filter in the folders below the page. Without `again` once for each
-    /// text. `keeping`: what is listed stays until the answer is there, also when that is an error.
+    /// text. `keeping`: what is listed stays until the answer is there.
     func find(in page: JellyfinDirectory, again: Bool = false, keeping: Bool = false) {
         let term = page.term
         guard findsBelow(page), term.count > 1, again || page.currentFound == nil,
@@ -1537,10 +1537,8 @@ final class JellyfinLibrary {
             // Another text or page was asked for since, or what may be listed has changed.
             guard turn == findTurn, let page, page.found?.query == term else { return }
             guard reply.error == nil, let items = reply.items else {
-                if !keeps {
-                    page.found = JellyfinFound(query: term, searching: false,
-                                               error: reply.error ?? "Could not search this folder.")
-                }
+                page.found = JellyfinFound(query: term, searching: false,
+                                           error: reply.error ?? "Could not search this folder.")
                 return
             }
             page.found = JellyfinFound(query: term, rows: items.map(JellyfinNode.init(found:)), searching: false)
@@ -1550,10 +1548,10 @@ final class JellyfinLibrary {
     /// Other folders are hidden than before.
     private func findAgain() {
         guard let page = searchedPage else { return }
-        if directory === page, page.currentFound != nil {
+        if findsBelow(page), page.currentFound != nil {
             find(in: page, again: true, keeping: true)
         } else {
-            page.found = nil // it is looked for again when the page is back
+            page.found = nil // it is looked for again when the page is back, or has been listed
         }
     }
 

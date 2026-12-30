@@ -193,6 +193,52 @@ final class JellyfinDirectoryTests: XCTestCase {
         XCTAssertEqual(page.shown.map(\.id), ["below", "film", "deep"])
     }
 
+    /// Runs the main loop until the core was asked for the hidden folders and has said `reply`.
+    private func hide(_ reply: JellyfinReply, until done: @escaping () -> Bool) {
+        hidden = reply
+        let told = expectation(description: "the hidden folders are known")
+        func look() {
+            if done() { told.fulfill() } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: look) }
+        }
+        look()
+        wait(for: [told], timeout: 20)
+    }
+
+    /// ok-player#1761
+    func testOtherHiddenFoldersWhileTheFolderIsSortedAnewLeaveNothingOfTheSearch() throws {
+        hidden = JellyfinReply(folders: "loading", hiddenSet: 0)
+        library.asksForFolders = true
+        library.openLibrary(try login())
+        try deliver(JellyfinReply(entries: [try folder("below"), try film()], sortable: true))
+        let page = try XCTUnwrap(library.directory)
+        page.filter = "sea"
+        library.find(in: page)
+        try deliver(JellyfinReply(items: [try title("adult", "Sea")]))
+        library.selectSort(try XCTUnwrap(library.sortOptions(for: page).first { $0 != page.sort }), for: page)
+        XCTAssertEqual(page.nextOffset, 0)
+        XCTAssertEqual(page.shown.map(\.id), ["adult"])
+        hide(JellyfinReply(folders: "ready", hiddenSet: 1)) { page.found == nil }
+        XCTAssertTrue(page.shown.isEmpty)
+        XCTAssertEqual(finds().count, 1)
+        try deliver(JellyfinReply(entries: [try folder("below"), try film()], sortable: true))
+        library.find(in: page)
+        XCTAssertEqual(finds().count, 2)
+    }
+
+    /// ok-player#1761
+    func testARepeatedSearchThatFailsShowsNothingOfTheOneBefore() throws {
+        hidden = JellyfinReply(folders: "loading", hiddenSet: 0)
+        library.asksForFolders = true
+        let page = try openFolder()
+        page.filter = "sea"
+        library.find(in: page)
+        try deliver(JellyfinReply(items: [try title("adult", "Sea")]))
+        hide(JellyfinReply(folders: "ready", hiddenSet: 1)) { self.finds().count == 2 }
+        try deliver(JellyfinReply(error: "Offline"))
+        XCTAssertEqual(page.shown.map(\.id), ["film"])
+        XCTAssertEqual(page.currentFound?.error, "Offline")
+    }
+
     func testMenuOpensServerRootsFromMoviesAndRejectsOldMenuItemsAfterLogin() throws {
         let old = try login()
         library.show(.movies)

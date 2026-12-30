@@ -315,7 +315,7 @@ struct JellyfinDirectoryView: View {
                     .buttonStyle(.plain).accessibilityLabel("Clear folder filter")
             }
         }
-        .padding(.horizontal, 10).frame(minWidth: 80, maxWidth: size).frame(height: 31)
+        .padding(.horizontal, 10).frame(minWidth: picksBelow ? 80 : 110, maxWidth: size).frame(height: 31)
         .background(PaletteRole.surfaceRaised.swiftUI, in: RoundedRectangle(cornerRadius: 9))
         .historyBounds("directory.filter")
     }

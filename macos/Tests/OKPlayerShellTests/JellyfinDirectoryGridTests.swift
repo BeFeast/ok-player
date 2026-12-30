@@ -363,7 +363,9 @@ final class JellyfinDirectoryGridTests: XCTestCase {
     @MainActor
     func testTheFilterShowsWhatIsInTheFoldersBelowAndLeavesTheNameWhole() throws {
         _ = NSApplication.shared
-        let (root, clips) = try recordings()
+        let (_, clips) = try recordings()
+        // Too long to fit beside a filter of the full width.
+        let root = try decode(#"{"id":"root","kind":"CollectionFolder","title":"Family Recordings","folder":true}"#)
         let nested = try decode(#"{"id":"nested","title":"Nested","kind":"Folder","folder":true}"#)
         let deep = try JSONDecoder().decode(JellyfinTitle.self, from: Data(#"""
         {"id":"deep","title":"Shot below","kind":"Video","duration":60,"position":0,"progress":0,"artwork":false}
@@ -420,7 +422,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
             let title = try XCTUnwrap(controls["directory.title"]?.frame)
             let field = try XCTUnwrap(controls["directory.filter"]?.frame)
             XCTAssertEqual(title.width, whole, accuracy: 1, "\(width): the whole name of the folder")
-            XCTAssertGreaterThanOrEqual(field.width, 80)
+            XCTAssertGreaterThanOrEqual(field.width, 110, "a short text can be read")
             XCTAssertFalse(field.intersects(title))
             XCTAssertLessThanOrEqual(field.maxX, CGFloat(width))
         }
