@@ -399,6 +399,7 @@ struct TVReplayLibrary: View {
     }
 
     private func play(_ video: ReplayVideo, resumeAfterSleep: Double? = nil, shouldPlay: Bool = true) async {
+        guard foreground, !opening, player == nil else { return }
         opening = true
         openingVideo = video
         let epoch = openingEpoch
@@ -418,15 +419,6 @@ struct TVReplayLibrary: View {
             return
         }
         problem = nil
-        let audio = AVAudioSession.sharedInstance()
-        do {
-            try audio.setCategory(.playback, mode: .moviePlayback)
-            try audio.setActive(true)
-        } catch {
-            connection.send("close")
-            problem = "Could not start audio playback."
-            return
-        }
         let player = AVPlayer(url: url)
         let remotePosition = Double(reply.positionMs ?? video.positionMs) / 1000
         var duration = reply.durationMs.map { Double($0) / 1000 }
@@ -437,6 +429,15 @@ struct TVReplayLibrary: View {
         }
         guard visible, foreground, epoch == openingEpoch else {
             connection.send("close")
+            return
+        }
+        let audio = AVAudioSession.sharedInstance()
+        do {
+            try audio.setCategory(.playback, mode: .moviePlayback)
+            try audio.setActive(true)
+        } catch {
+            connection.send("close")
+            problem = "Could not start audio playback."
             return
         }
         let seconds = TVReplayPosition.resume(start, duration: duration)
