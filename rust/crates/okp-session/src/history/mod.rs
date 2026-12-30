@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use okp_core::hand_picked_tracks::PickedTracks;
+use okp_core::hand_picked_tracks::{HandPickedTracks, PickedTracks};
 use okp_core::history::{HistoryMarks, HistoryOpenIntent, Preferences};
 use okp_core::history_format::{self, LocalDateTime};
 use okp_core::nfo_metadata::HistoryTitleUpdate;
@@ -570,6 +570,62 @@ impl SessionHistory {
             .resume_from?;
         self.prepared_resume = Some(position);
         Some(position)
+    }
+
+    /// What `source` will get of its subtitles once it has loaded, told before the engine has it:
+    /// the choices that [`Self::open_dispatched`] would find now, and over them what the queue gives
+    /// it. `hand_picked` has been told of this open already.
+    pub(crate) fn will_give(
+        &self,
+        source: &PlaylistItem,
+        mut hand_picked: HandPickedTracks,
+    ) -> okp_mpv::AskGiven {
+        let waited = self.current.as_ref();
+        let waited = waited
+            .filter(|it| it.source == *source)
+            .map(|it| &it.choices);
+        let behind = self.behind_refusal.as_ref();
+        let behind = behind
+            .filter(|it| it.source == *source)
+            .map(|it| &it.choices);
+        let mut choices = self
+            .store
+            .restore_for_open(source, self.private_session, self.resume_enabled)
+            .choices
+            .unwrap_or_default();
+        if !self.private_session
+            && let Some(waited) = waited.or(behind)
+        {
+            choices.merge(waited.clone());
+        }
+        let known = !self.private_session && self.store.knows(source);
+        let own = known.then(|| {
+            let own = self.store.playback_preferences_for_source(source);
+            own.unwrap_or_default()
+        });
+        Box::new(move |tracks| {
+            let tracks: Vec<_> = tracks.iter().map(crate::tracks::core_track).collect();
+            let of_file = |choices: &Preferences| {
+                FileChoices::for_loaded_file(choices, |kind, id| {
+                    let mut tracks = tracks.iter();
+                    tracks.any(|track| track.kind == kind && track.id == id)
+                })
+            };
+            let own = own.map(|own| {
+                let own = of_file(&own);
+                PickedTracks {
+                    audio: own.audio,
+                    subtitle: own.subtitle,
+                    secondary_subtitle: own.secondary_subtitle,
+                }
+            });
+            let picked = hand_picked.loaded(&tracks, own).fitting(&tracks);
+            let choices = of_file(&choices);
+            [
+                picked.subtitle.or(choices.subtitle),
+                picked.secondary_subtitle.or(choices.secondary_subtitle),
+            ]
+        })
     }
 
     /// Follow an open of `source` the engine was handed (`accepted`) or that

@@ -2395,6 +2395,13 @@ impl Mpv {
         Ok(())
     }
 
+    /// Say what the next film gets of its subtitles once it has loaded, to be called before that
+    /// load. Their layout is there then before libmpv turns the first of them on (#1809). It is
+    /// about that load only, and a load of which nothing is said has nothing of an earlier one.
+    pub fn expect_subtitles(&self, given: Option<crate::AskGiven>) {
+        self.subtitle_layout.expect(given);
+    }
+
     pub fn load_file(&self, path: &Path) -> Result<(), MpvError> {
         self.load_file_entry(path).map(|_| ())
     }
@@ -2431,6 +2438,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(Some(path));
         }
+        self.subtitle_layout.loads(&path.to_string_lossy());
         let command = CString::new("loadfile")?;
         let path = path_to_cstring(path)?;
         let args = [command.as_ptr(), path.as_ptr(), ptr::null()];
@@ -2467,6 +2475,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.subtitle_layout.loads(url);
 
         let args = load_url_command_args(url, ytdl_format, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
@@ -2486,6 +2495,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.subtitle_layout.loads(target);
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         self.reserve_entry_and_submit(|| self.command_async(&args))
@@ -2501,6 +2511,7 @@ impl Mpv {
         if let Some(pump) = self.pump.as_ref() {
             pump.begin_media_load(None);
         }
+        self.subtitle_layout.loads(target);
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let (_c_args, ptrs) = command_args(&args)?;

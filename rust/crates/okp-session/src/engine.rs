@@ -363,6 +363,10 @@ pub(crate) trait Engine: Send + Sync {
         Ok(())
     }
 
+    /// What the next film gets of its subtitles once it has loaded, for the layout that is there
+    /// before that. See [`okp_mpv::Mpv::expect_subtitles`].
+    fn expect_subtitles(&self, _given: Option<okp_mpv::AskGiven>) {}
+
     /// Whether `set_subtitle_layout` changes anything. No file is read otherwise.
     fn offers_subtitle_text_direction(&self) -> bool {
         false
@@ -2178,6 +2182,10 @@ impl Engine for MpvEngine {
         self.mpv
             .set_subtitle_style(options)
             .map_err(|error| error.to_string())
+    }
+
+    fn expect_subtitles(&self, given: Option<okp_mpv::AskGiven>) {
+        self.mpv.expect_subtitles(given);
     }
 
     fn offers_subtitle_text_direction(&self) -> bool {

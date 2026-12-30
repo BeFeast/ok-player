@@ -8399,6 +8399,34 @@ impl State {
         };
         let partial_seek_leaves =
             matches!(partial_seek, Some((PartialReplayStep::Reopen { .. }, _)));
+        // Everything but a new choice of the viewer's belongs to the queue in front: the first video
+        // of a page, and what the player opens by itself.
+        let in_queue = match planned {
+            Some(open) => !open.opens_new_queue(),
+            None => intent != HistoryOpenIntent::Explicit || playlist_request_id.is_some(),
+        };
+        let opens = if load_options.same_page || load_options.replaces_copy {
+            Opens::Again
+        } else if in_queue {
+            Opens::InQueue
+        } else {
+            Opens::NewQueue
+        };
+        // The address of a page is resolved first, and that load comes from somewhere else. What the
+        // open itself names is not told either: the layout changes for it later, as it always did.
+        if let Command::Open {
+            source,
+            subtitle_track: None,
+            ..
+        } = &*command
+            && engine.offers_subtitle_text_direction()
+            && (source.kind != SourceKind::Url || !url_resolver::needs_yt_dlp(&source.location))
+        {
+            let mut hand_picked = self.hand_picked.clone();
+            hand_picked.opening(opens, is_private);
+            let given = self.history.will_give(&source.to_item(), hand_picked);
+            engine.expect_subtitles(Some(given));
+        }
         let (outcome, engine_result) = {
             let machine = &mut self.machine;
             let url_resolver = &mut self.url_resolver;
@@ -8817,6 +8845,10 @@ impl State {
         if matches!(outcome, CommandOutcome::Accepted { .. }) {
             self.history_dispatched(&command, engine_result.is_ok(), intent, engine);
         }
+        if matches!(*command, Command::Open { .. }) {
+            // For a load that did not come: the next one may be another film.
+            engine.expect_subtitles(None);
+        }
         if let CommandOutcome::Accepted { request_id } = outcome
             && matches!(*command, Command::Open { .. } | Command::Close {})
         {
@@ -8832,19 +8864,6 @@ impl State {
                 self.hand_picked.closed();
                 self.subtitle_run += 1;
             } else {
-                // Everything but a new choice of the viewer's belongs to the queue in front: the
-                // first video of a page, and what the player opens by itself.
-                let in_queue = match planned {
-                    Some(open) => !open.opens_new_queue(),
-                    None => intent != HistoryOpenIntent::Explicit || playlist_request_id.is_some(),
-                };
-                let opens = if load_options.same_page || load_options.replaces_copy {
-                    Opens::Again
-                } else if in_queue {
-                    Opens::InQueue
-                } else {
-                    Opens::NewQueue
-                };
                 self.hand_picked.opening(opens, is_private);
                 // The queue of a private session is private to its end, so it ends with a new one.
                 if opens == Opens::NewQueue || is_private {
