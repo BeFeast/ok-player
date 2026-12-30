@@ -524,13 +524,18 @@ fn load_library_copy(state: &Rc<RefCell<PlayerState>>, split: &UrlStart) -> bool
         playback
     };
     let source = PlaylistItem::Url(split.url.clone());
-    let shared_position = split.start.or(Some(video.position_ms as f64 / 1000.0));
-    let start = prepare_history_open_at(state, &source, shared_position);
+    let shared_position = state
+        .borrow()
+        .next_launch_directives
+        .as_ref()
+        .and_then(|directives| directives.resume_seconds)
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .or(split.start)
+        .or(Some(video.position_ms as f64 / 1000.0));
+    let history_resume = prepare_history_open_at(state, &source, shared_position);
     let title = video.metadata.title.unwrap_or_else(|| "YouTube".to_owned());
-    let options = [
-        ("ytdl", "no".to_owned()),
-        ("force-media-title", title.clone()),
-    ];
+    let mut options = url_load_file_options(stream.url(), shared_position);
+    options.push(("force-media-title", title.clone()));
     let result = load_new_source(&state.borrow(), |mpv| {
         mpv.load_with_file_options(stream.url(), &options)
     });
@@ -538,9 +543,17 @@ fn load_library_copy(state: &Rc<RefCell<PlayerState>>, split: &UrlStart) -> bool
         return false;
     };
     let intent = okp_core::history::HistoryOpenIntent::Explicit;
-    remember_opened_url(state, split.url.clone(), start, split.start, intent);
+    remember_opened_url(
+        state,
+        split.url.clone(),
+        history_resume,
+        shared_position,
+        intent,
+    );
     let mut state = state.borrow_mut();
     state.current_engine_entry = entry;
+    // libmpv has already received the start position as a per-file option.
+    state.pending_resume = None;
     state.resolved_engine_url = Some(stream.url().to_owned());
     state.resolved_url_title = Some(title);
     state.replay_library_stream = Some(stream);
