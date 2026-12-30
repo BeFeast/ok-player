@@ -53,6 +53,29 @@ final class SavedPlaylistScopeTests: XCTestCase {
         }
     }
 
+    /// The server is away at the start, and the viewer has the player forget the sign-in. What waits for that
+    /// account goes. Giving up a sign-in that has not been made yet costs nothing.
+    @MainActor
+    func testForgettingASignInThatDidNotComeBackIsASignOut() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let library = fixture.app.jellyfinLibrary, rows = fixture.live
+        library.signOut()
+        fixture.restores = false
+        library.configureSignInStore(SavedSignIn())
+        XCTAssertNil(library.user)
+        XCTAssertTrue(library.canForgetSignIn)
+        fixture.live = rows
+        fixture.commands = []
+        library.signOut()
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .signedOut))])
+        fixture.live = rows
+        fixture.commands = []
+        XCTAssertFalse(library.canForgetSignIn)
+        library.signOut()
+        XCTAssertEqual(fixture.commands, [])
+    }
+
     /// Another sign-in, made in the private session, ends there. The films from before wait for theirs.
     @MainActor
     func testASignOutInAPrivateSessionIsNotToldOfTheAccountFromBefore() throws {
@@ -447,6 +470,7 @@ private final class Fixture {
     var answers = true
     var captured: [SavedPlaylistEntry] = []
     var asked: [String] = []
+    var restores = true
     var beforePolicy: (() -> Void)?
     var beforeReply: (() -> Void)?
     static let adult = String(repeating: "ab", count: 32)
@@ -468,6 +492,7 @@ private final class Fixture {
         app.client = client
         app.jellyfinLibrary = JellyfinLibrary { [weak self] request, reply in
             switch request["action"] as? String {
+            case "restore" where self?.restores == false: reply(JellyfinReply(error: "Could not reach Jellyfin."))
             case "login", "restore": reply(JellyfinReply(user: "Viewer"))
             case "visibility":
                 self?.visibilityRequests += 1

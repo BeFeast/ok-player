@@ -1332,7 +1332,7 @@ pub(crate) const SECOND: &str = "00000000000000000000000000000004";
 /// A Jellyfin server with one film, and with [`SECOND`] for whoever asks for that. It gives an empty answer with the status `fails` to everything
 /// while that is not 0.
 fn server_of_one_film(fails: Arc<std::sync::atomic::AtomicU16>) -> String {
-    server_of_films(fails, Arc::default(), VIEWER)
+    server_of_films(fails, Arc::default(), VIEWER, Arc::default())
 }
 
 /// `hidden`: the film that the account may not see.
@@ -1342,6 +1342,7 @@ fn server_of_films(
     fails: Arc<std::sync::atomic::AtomicU16>,
     hidden: Arc<std::sync::Mutex<String>>,
     viewer: &'static str,
+    asked_for: Arc<std::sync::atomic::AtomicUsize>,
 ) -> String {
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -1383,23 +1384,29 @@ fn server_of_films(
                     "SupportsDirectPlay":true,"RunTimeTicks":72_000_000_000_u64,"MediaStreams":[]}])
             };
             // Whoever asks for none by its number gets the first.
-            let mut asked: Vec<_> =
-                [(FILM, "Film"), (SECOND, "Second"), (LABELLED, "Labelled")].to_vec();
-            asked.retain(|(film, _)| first.contains(film));
+            let mut asked: Vec<(String, &str)> =
+                [(FILM, "Film"), (SECOND, "Second"), (LABELLED, "Labelled")]
+                    .map(|(film, name)| (film.to_owned(), name))
+                    .into();
+            asked.extend((0..1000).map(|number| (labelled(number), "Labelled")));
+            if first.contains("ids=") {
+                asked_for.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            asked.retain(|(film, _)| first.contains(film.as_str()));
             if asked.is_empty() {
-                asked.push((FILM, "Film"));
+                asked.push((FILM.to_owned(), "Film"));
             }
             let body = if first.contains("AuthenticateByName") {
                 json!({"User":{"Id":viewer,"Name":"Viewer"},
                     "ServerId":"00000000000000000000000000000002","AccessToken":"test-token"})
             } else if first.contains("/PlaybackInfo") {
-                json!({"MediaSources":sources(asked[0].0)})
+                json!({"MediaSources":sources(&asked[0].0)})
             } else {
                 let items: Vec<_> = asked
                     .iter()
                     .filter(|(film, _)| *film != hidden)
                     .map(|(film, name)| {
-                        let genres = if *film == LABELLED {
+                        let genres = if *name == "Labelled" {
                             &["Adult"][..]
                         } else {
                             &[]
@@ -1585,8 +1592,15 @@ pub(crate) struct Library {
     directory: tempfile::TempDir,
     fails: Arc<std::sync::atomic::AtomicU16>,
     hidden: Arc<std::sync::Mutex<String>>,
+    /// How often the server was asked for titles by their numbers.
+    listings: Arc<std::sync::atomic::AtomicUsize>,
     /// Whether adult content is shown.
     pub(crate) adult: bool,
+}
+
+/// One of a thousand more films that the server labels as adult content.
+fn labelled(number: usize) -> String {
+    format!("000000000000000000000000000af{number:03}")
 }
 
 /// The server labels this film as adult content.
@@ -1604,12 +1618,14 @@ impl Library {
             directory: tempfile::tempdir().unwrap(),
             fails: Arc::default(),
             hidden: Arc::default(),
+            listings: Arc::default(),
             adult: true,
         };
         let address = server_of_films(
             Arc::clone(&library.fails),
             Arc::clone(&library.hidden),
             viewer,
+            Arc::clone(&library.listings),
         );
         library.request(serde_json::json!({"action":"login","server":address,
             "username":"Viewer","password":"test"}));
@@ -1735,6 +1751,36 @@ fn a_film_of_play_next_is_the_next_row_of_the_queue() {
         QueueMode::PlayNext,
     );
     assert_eq!(step, no_op());
+}
+
+/// #1827: a long queue of adult content comes back while that is not shown. The library is not kept busy
+/// with a question for each of the titles, and the one that may be shown opens.
+#[test]
+fn a_queue_of_refused_films_is_asked_for_in_a_few_requests() {
+    let mut library = Library::new();
+    library.adult = false;
+    let ask = library.ask_policy(false);
+    let answer = library.request(ask);
+    let profile = answer["playlistProfile"].as_str().unwrap().to_owned();
+    let mut films: Vec<_> = (0..300).map(labelled).collect();
+    films.insert(170, FILM.to_owned());
+    let refs: Vec<_> = films
+        .iter()
+        .map(|film| JellyfinRef {
+            profile: profile.clone(),
+            item: film.parse().unwrap(),
+            edition: film.clone(),
+        })
+        .collect();
+    library.listings.store(0, Ordering::SeqCst);
+    let streams = library.client.authorize_resume_pins(&refs).unwrap();
+    // 301 titles in pages of 64, and one look at the title that is there.
+    let asked = library.listings.load(Ordering::SeqCst);
+    assert!((5..=8).contains(&asked), "{asked} requests");
+    for (at, stream) in streams.iter().enumerate() {
+        let refused = okp_core::jellyfin::is_unavailable_playlist_stream(stream);
+        assert_eq!(refused, at != 170, "{at}");
+    }
 }
 
 /// #1827: the viewer presses Next, and the folder of the file before is still being read. The film that

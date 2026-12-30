@@ -66,6 +66,23 @@ pub(in crate::jellyfin) struct Album {
 /// The IDs in a saved file are untrusted. Use the same authenticated batched
 /// lookup and membership policy as History. Never follow a server-provided URL.
 pub(super) fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, Failure> {
+    rows_of(server, ids, Refused::Fails)
+}
+
+/// What becomes of the question when the content filter refuses one of its titles.
+#[derive(Clone, Copy, PartialEq)]
+enum Refused {
+    /// Nothing is answered. A playlist that names such a title may be a forged one.
+    Fails,
+    /// The title is left out, as one that is not listed. The others are answered.
+    LeftOut,
+}
+
+fn rows_of(
+    server: &Server,
+    ids: &[Uuid],
+    refused: Refused,
+) -> Result<HashMap<Uuid, Value>, Failure> {
     let policy = server.visibility()?;
     policy.retry_absent();
     let mut seen = HashSet::new();
@@ -101,7 +118,7 @@ pub(super) fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid
             if !policy.permits(&row) {
                 // A closed library hides this occurrence, never the other pins.
                 // Explicit local content filters still reject a forged playlist.
-                if !policy.eligible(&row) {
+                if refused == Refused::Fails && !policy.eligible(&row) {
                     return Err(Failure::Denied);
                 }
                 continue;
@@ -119,8 +136,12 @@ pub(super) fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid
 }
 
 /// [`visible_rows`] without the titles that the server has no more. A closed one reads the same.
-fn listed_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, Failure> {
-    let mut rows = visible_rows(server, ids).map_err(|error| match error {
+fn listed_rows(
+    server: &Server,
+    ids: &[Uuid],
+    refused: Refused,
+) -> Result<HashMap<Uuid, Value>, Failure> {
+    let mut rows = rows_of(server, ids, refused).map_err(|error| match error {
         Failure::Denied => Failure::NotListed,
         other => other,
     })?;
@@ -369,12 +390,13 @@ pub fn hold_added_rows<'a>(locations: impl Iterator<Item = &'a str>) {
     }
 }
 
-/// Whether the viewer has chosen the sound of this row on the page of the film, and the subtitles. What
-/// was picked in the film before it does not go before that.
+/// Whether the row opens with a sound that was chosen on the page of the film, and with subtitles. What
+/// was picked in the film before it does not go before that. Not for a choice that the server has not
+/// told the addresses of: the row does not open with it (#1836).
 pub fn names_tracks(location: &str) -> (bool, bool) {
     let map = registry();
-    let selection = map.get(location).and_then(Ticket::selection);
-    selection.map_or((false, false), options::Selection::names)
+    let chosen = map.get(location).and_then(|entry| entry.chosen.as_ref());
+    chosen.map_or((false, false), |chosen| chosen.selection.names())
 }
 
 /// The tracks that were chosen on the page of a film of Play Next, for when its row gets another
@@ -798,7 +820,7 @@ impl Playlists {
         item: Uuid,
         (version, selection): (Option<String>, Option<options::Selection>),
     ) -> Result<Value, Failure> {
-        let rows = listed_rows(server, &[item])?;
+        let rows = listed_rows(server, &[item], Refused::Fails)?;
         let edition = match version {
             Some(version) => version,
             None => field(&options::only_edition(server, item)?, "id")?.to_owned(),
@@ -947,7 +969,7 @@ impl Playlists {
             }
             rows
         } else {
-            listed_rows(server, &ids)?
+            listed_rows(server, &ids, Refused::Fails)?
         };
         let owner = Owner {
             profile,
@@ -1077,10 +1099,10 @@ fn allowed_rows(
 ) -> Result<(HashMap<Uuid, Value>, HashSet<Uuid>), Failure> {
     let mut rows = HashMap::new();
     let mut away = HashSet::new();
-    // The half that one refused title stands in is asked for again in halves.
+    // The half that a title with a broken answer stands in is asked for again in halves.
     let mut owed = vec![items];
     while let Some(asked) = owed.pop() {
-        match listed_rows(server, asked) {
+        match listed_rows(server, asked, Refused::LeftOut) {
             Ok(found) => rows.extend(found),
             Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
             Err(Failure::Unavailable | Failure::RateLimited) => {
