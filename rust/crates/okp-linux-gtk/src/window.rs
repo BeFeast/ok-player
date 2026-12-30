@@ -567,7 +567,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         .parent()
         .map(Path::to_path_buf);
     if let Some(directory) = settings.filter(|directory| !directory.as_os_str().is_empty()) {
-        connect_scribe_jobs(&state, directory);
+        connect_scribe_jobs(&state, directory, &status_toast);
     }
     connect_popover_chrome_pin(&scribe_popover, Rc::clone(&chrome));
     {

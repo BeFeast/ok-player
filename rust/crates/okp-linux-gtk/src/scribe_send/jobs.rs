@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use okp_core::scribe_jobs::ScribeJobs;
 use okp_core::subtitle_services::jobs_request;
 
 use super::*;
@@ -18,17 +19,40 @@ pub(super) struct Jobs {
     pub(super) tokens: HashMap<String, String>,
     /// Something was sent, or may still be on its way from an earlier run.
     pub(super) waiting: bool,
+    directory: Option<PathBuf>,
     /// The video that is open, and whether its text has been looked for and added.
-    page: Option<String>,
+    open: Option<Opening>,
     looked: bool,
-    pub(super) added: bool,
+    added: bool,
 }
 
+/// One opening of a video: its page, and the number of the opening in this run.
+type Opening = (String, u64);
+
 impl Jobs {
-    /// The video that is open now. A video that is opened again gets its text again.
-    fn open(&mut self, page: Option<String>) {
-        if self.page != page {
-            self.page = page;
+    /// Something is at the server that this access opens. The token stays as long as the player
+    /// runs.
+    pub(super) fn follow_with(&mut self, access: &Access) {
+        self.waiting = true;
+        if !access.token.is_empty() {
+            self.tokens
+                .insert(access.server.clone(), access.token.clone());
+        }
+    }
+
+    /// Remove the list of sent videos and their texts.
+    pub(crate) fn clear(&mut self) -> std::io::Result<()> {
+        match &self.directory {
+            Some(directory) => ScribeJobs::new(directory).clear(),
+            None => Ok(()),
+        }
+    }
+
+    /// The video that is open now. A video that is opened again gets its text again, also when
+    /// nothing else was open in between.
+    fn open(&mut self, open: Option<Opening>) {
+        if self.open != open {
+            self.open = open;
             self.looked = false;
             self.added = false;
         }
@@ -65,8 +89,31 @@ fn open_page(state: &PlayerState) -> Option<String> {
     kept_from_scribe(state, &page).is_none().then_some(page)
 }
 
+/// This opening of the video, when its text may be shown.
+fn opening(state: &PlayerState) -> Option<Opening> {
+    Some((open_page(state)?, state.source_generation))
+}
+
+/// Whether the video that is open has got its text in this opening.
+pub(super) fn has_text(state: &PlayerState) -> bool {
+    let jobs = &state.scribe_send.jobs;
+    jobs.added && jobs.open.is_some() && jobs.open == opening(state)
+}
+
+/// Remove what is known of one video, and its text.
+pub(super) async fn forget(
+    state: &Rc<RefCell<PlayerState>>,
+    directory: &Path,
+    page: &str,
+) -> Result<(), String> {
+    let reply = ask(state, directory, json!({"action": "forget", "video": page})).await;
+    reply["error"]
+        .as_str()
+        .map_or(Ok(()), |message| Err(message.to_owned()))
+}
+
 /// Ask Scribe about every remembered job that it lets us ask about.
-async fn follow(state: &Rc<RefCell<PlayerState>>, directory: &Path) {
+async fn follow(state: &Rc<RefCell<PlayerState>>, directory: &Path, toast: &StatusToast) {
     let route = ScribeRoute::load(directory);
     let ip = match route.clone() {
         Some(route) => gtk::gio::spawn_blocking(move || route.trusted_ip())
@@ -85,6 +132,14 @@ async fn follow(state: &Rc<RefCell<PlayerState>>, directory: &Path) {
         "trusted_ip": ip.map(|ip| ip.to_string()),
     });
     let reply = ask(state, directory, request).await;
+    // The window of a video tells it better, when there is one.
+    for ended in reply["ended"].as_array().into_iter().flatten() {
+        let page = ended["video"].as_str().unwrap_or_default();
+        let message = ended["message"].as_str().unwrap_or_default();
+        if state.borrow().scribe_send.dialog(page).is_none() {
+            toast.show(message);
+        }
+    }
     let mut state = state.borrow_mut();
     let jobs = &mut state.scribe_send.jobs;
     if let Some(waiting) = reply["waiting"].as_u64() {
@@ -95,26 +150,26 @@ async fn follow(state: &Rc<RefCell<PlayerState>>, directory: &Path) {
 
 /// Add the text of the open video, once for each time it is opened.
 async fn offer(state: &Rc<RefCell<PlayerState>>, directory: &Path) {
-    let page = {
+    let open = {
         let mut state = state.borrow_mut();
-        let page = open_page(&state);
+        let open = opening(&state);
         let jobs = &mut state.scribe_send.jobs;
-        jobs.open(page.clone());
+        jobs.open(open.clone());
         if jobs.looked || jobs.added {
             return;
         }
         jobs.looked = true;
-        page
+        open
     };
-    let Some(page) = page else {
+    let Some(open) = open else {
         return;
     };
-    let found = ask(state, directory, json!({"action": "of", "video": page})).await;
+    let found = ask(state, directory, json!({"action": "of", "video": open.0})).await;
     let Some(path) = found["path"].as_str() else {
         return;
     };
     // The core took a moment. Meanwhile the viewer may have gone on.
-    if open_page(&state.borrow()).as_ref() != Some(&page) || state.borrow().scribe_send.jobs.added {
+    if opening(&state.borrow()).as_ref() != Some(&open) || state.borrow().scribe_send.jobs.added {
         return;
     }
     let added = load_subtitle_path(state, PathBuf::from(path));
@@ -125,8 +180,17 @@ async fn offer(state: &Rc<RefCell<PlayerState>>, directory: &Path) {
 }
 
 /// Follow the jobs in `directory` as long as the player runs.
-pub(crate) fn connect_scribe_jobs(state: &Rc<RefCell<PlayerState>>, directory: PathBuf) {
-    state.borrow_mut().scribe_send.jobs.waiting = true;
+pub(crate) fn connect_scribe_jobs(
+    state: &Rc<RefCell<PlayerState>>,
+    directory: PathBuf,
+    toast: &Rc<StatusToast>,
+) {
+    {
+        let jobs = &mut state.borrow_mut().scribe_send.jobs;
+        jobs.waiting = true;
+        jobs.directory = Some(directory.clone());
+    }
+    let toast = Rc::clone(toast);
     let state = Rc::downgrade(state);
     glib::spawn_future_local(async move {
         let mut looks = 0;
@@ -139,7 +203,7 @@ pub(crate) fn connect_scribe_jobs(state: &Rc<RefCell<PlayerState>>, directory: P
                     && !is_private(&state)
                     && state.borrow().scribe_send.jobs.waiting
                 {
-                    follow(&state, &directory).await;
+                    follow(&state, &directory, &toast).await;
                 }
                 offer(&state, &directory).await;
             }
@@ -156,13 +220,43 @@ mod tests {
     #[test]
     fn a_video_that_is_opened_again_gets_its_text_again() {
         let mut jobs = Jobs::default();
-        jobs.open(Some("a".to_owned()));
+        jobs.open(Some(("a".to_owned(), 1)));
         (jobs.looked, jobs.added) = (true, true);
-        jobs.open(Some("a".to_owned()));
+        jobs.open(Some(("a".to_owned(), 1)));
         assert!(jobs.added, "the same playback");
-        jobs.open(None);
-        jobs.open(Some("a".to_owned()));
+        // Retry, or the same link: nothing else was open in between.
+        jobs.open(Some(("a".to_owned(), 2)));
         assert!(!jobs.looked && !jobs.added);
+    }
+
+    #[test]
+    fn a_text_of_an_earlier_opening_is_not_there_any_more() {
+        let mut state = PlayerState {
+            current_url: Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned()),
+            ..PlayerState::default()
+        };
+        assert!(!has_text(&state));
+        let open = opening(&state);
+        state.scribe_send.jobs.open(open);
+        state.scribe_send.jobs.added = true;
+        assert!(has_text(&state));
+        state.source_generation += 1;
+        assert!(!has_text(&state), "opened again, and not looked at yet");
+    }
+
+    #[test]
+    fn a_cleared_history_takes_the_sent_videos_and_their_texts_along() {
+        const PAGE: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let folder = tempfile::tempdir().unwrap();
+        let sent = ScribeJobs::new(folder.path());
+        sent.sent(PAGE, "https://scribe.example.test", 5).unwrap();
+        sent.finished(&sent.of(PAGE).unwrap(), Ok("1\n")).unwrap();
+        let text = sent.text(PAGE).unwrap();
+        let mut state = PlayerState::default();
+        state.scribe_send.jobs.directory = Some(folder.path().to_owned());
+        crate::playback::clear_history_state(&mut state).unwrap();
+        assert!(!text.exists());
+        assert_eq!(sent.of(PAGE), None);
     }
 
     #[test]

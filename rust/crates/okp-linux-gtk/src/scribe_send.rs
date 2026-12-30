@@ -27,6 +27,16 @@ mod jobs;
 pub(crate) use button::connect_scribe_button;
 pub(crate) use jobs::connect_scribe_jobs;
 
+/// Whether the transcript of a sent video can come after a restart too: a token is kept only as
+/// long as the player runs.
+fn how_it_comes(lasting: bool) -> &'static str {
+    if lasting {
+        "You can close this window and the player. The transcript joins this video by itself."
+    } else {
+        "You can close this window. The transcript joins this video by itself while the player runs. After a restart, open this window again and enter the token."
+    }
+}
+
 const INTERRUPTED: &str = "The request was interrupted. Try again.";
 const PRIVACY: &str = "OK Player fetches the audio and sends it to your Scribe server with the video \
      title. YouTube cookies from Settings may be used for the fetch; Scribe never gets them. \
@@ -50,6 +60,11 @@ impl ScribeSendRuntime {
                 dialog.cancel_sending();
             }
         }
+    }
+
+    /// The history is cleared: the list of sent videos and their texts go too.
+    pub(crate) fn clear(&mut self) -> std::io::Result<()> {
+        self.jobs.clear()
     }
 
     fn dialog(&self, page: &str) -> Option<Rc<ScribeSendDialog>> {
@@ -110,6 +125,8 @@ struct ScribeSendDialog {
     shut: Cell<bool>,
     /// Scribe has the audio but made no transcript of it; it can be sent again.
     failed: Cell<bool>,
+    /// Scribe may have this video already. The viewer has been told; Send sends it all the same.
+    again: Cell<bool>,
     config_dir: Option<PathBuf>,
     connection: gtk::Box,
     server: gtk::Entry,
@@ -126,6 +143,7 @@ struct ScribeSendDialog {
     queue: gtk::Button,
     load: gtk::Button,
     stop: gtk::Button,
+    forget: gtk::Button,
     send: gtk::Button,
     /// Audio is being fetched or uploaded; Cancel still keeps it from Scribe.
     sending: Cell<bool>,
@@ -175,7 +193,10 @@ impl ScribeSendDialog {
         self.stop.set_visible(sending);
         self.send
             .set_visible(!self.busy() && (!sent || self.failed.get()));
-        self.send.set_label(if self.failed.get() {
+        let again = self.again.get() && !self.busy();
+        self.send.set_label(if again {
+            "Send Again"
+        } else if self.failed.get() {
             "Try Again"
         } else {
             "Send"
@@ -183,7 +204,8 @@ impl ScribeSendDialog {
         self.send
             .set_sensitive(!self.server.text().trim().is_empty());
         self.open.set_visible(sent);
-        self.queue.set_visible(sent);
+        self.queue.set_visible(sent || again);
+        self.forget.set_visible((sent && !sending) || again);
         self.load.set_visible(self.transcript.get().is_some());
     }
 
@@ -298,6 +320,9 @@ impl ScribeSendDialog {
         })
         .await
         .map_err(|_| INTERRUPTED.to_owned())?;
+        if reply["doubt"].is_string() {
+            self.again.set(true);
+        }
         match reply["error"].as_str() {
             Some(message) => Err(message.to_owned()),
             None => Ok(reply),
@@ -621,11 +646,15 @@ fn build(
     let load = gtk::Button::with_label("Load Subtitles");
     let queue = gtk::Button::with_label("Open Scribe Queue");
     let open = gtk::Button::with_label("Open in Scribe");
+    let forget = gtk::Button::with_label("Forget");
+    forget.set_tooltip_text(Some(
+        "Remove this video and its transcript from this computer. Scribe keeps its own.",
+    ));
     let send = gtk::Button::with_label("Send");
     for button in [&open, &send] {
         button.add_css_class("suggested-action");
     }
-    for button in [&close, &stop, &load, &queue, &open, &send] {
+    for button in [&close, &stop, &forget, &load, &queue, &open, &send] {
         buttons.append(button);
     }
     content.append(&buttons);
@@ -648,6 +677,7 @@ fn build(
         canceled: Cell::new(false),
         shut: Cell::new(false),
         failed: Cell::new(false),
+        again: Cell::new(false),
         config_dir,
         connection,
         server,
@@ -663,6 +693,7 @@ fn build(
         queue,
         load,
         stop,
+        forget,
         send,
         sending: Cell::new(false),
         watching: Cell::new(false),
@@ -698,6 +729,8 @@ fn connect(
             return;
         }
         dialog.canceled.set(false);
+        // A job that Scribe gave up on is no reason to ask first.
+        let again = dialog.again.replace(false) || dialog.failed.get();
         dialog.failed.set(false);
         dialog.link.replace(None);
         dialog.sending.set(true);
@@ -705,12 +738,14 @@ fn connect(
         dialog.step("Checking the video…");
         let toast = Rc::clone(&send_toast);
         glib::spawn_future_local(async move {
-            let result = send(&dialog, &state).await;
+            let result = send(&dialog, &state, again).await;
             let canceled = dialog.canceled.get();
             dialog.sending.set(false);
             dialog.watching.set(false);
             if let Err(message) = result {
-                if canceled {
+                if dialog.again.get() {
+                    dialog.notice("warning", "Scribe may already have this video", &message);
+                } else if canceled {
                     dialog.notice("warning", "Not sent", "Sending to Scribe was canceled.");
                 } else {
                     let title = if dialog.link.borrow().is_some() {
@@ -733,6 +768,37 @@ fn connect(
             dialog.cancel_sending();
             dialog.step("Canceling…");
         }
+    });
+
+    let forgetting = Rc::downgrade(dialog);
+    let forget_state = Rc::downgrade(state);
+    dialog.forget.connect_clicked(move |button| {
+        let (Some(dialog), Some(state)) = (forgetting.upgrade(), forget_state.upgrade()) else {
+            return;
+        };
+        button.set_sensitive(false);
+        glib::spawn_future_local(async move {
+            let done = match dialog.config_dir.as_deref() {
+                Some(directory) => jobs::forget(&state, directory, &dialog.page).await,
+                None => Ok(()),
+            };
+            dialog.forget.set_sensitive(true);
+            if let Err(message) = done {
+                dialog.notice("danger", "Not removed", &message);
+                return;
+            }
+            // Without its link the window follows the job no more.
+            dialog.link.replace(None);
+            dialog.transcript.set(None);
+            dialog.watching.set(false);
+            dialog.failed.set(false);
+            dialog.again.set(false);
+            dialog.notice(
+                "accent",
+                "Forgotten on this computer",
+                "What Scribe has stays there. Sending this video again may cost money again.",
+            );
+        });
     });
 
     let opening = Rc::downgrade(dialog);
@@ -824,21 +890,42 @@ fn close(state: &Rc<RefCell<PlayerState>>, dialog: &Rc<ScribeSendDialog>) {
 }
 
 /// Fetch the audio, upload it and follow the job until Scribe has the transcript.
-async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Result<(), String> {
+async fn send(
+    dialog: &ScribeSendDialog,
+    state: &Rc<RefCell<PlayerState>>,
+    again: bool,
+) -> Result<(), String> {
     let access = dialog.access().await;
+    dialog.origin.replace(access.server.clone());
     dialog.check_canceled()?;
     let ready = dialog
         .request(
             is_private(state),
             access.action(
                 "prepare",
-                json!({"start": "0", "end": "0", "duration": dialog.duration}),
+                json!({"start": "0", "end": "0", "duration": dialog.duration, "again": again}),
             ),
         )
         .await?;
     // Preparing clears the core's cancel flag, so a Cancel up to here counts only now.
     dialog.check_canceled()?;
+    match ready["doubt"].as_str() {
+        Some("silent") => {
+            return Err(format!(
+                "Scribe has not finished job {} for a week. Check its queue. Sending the video again may cost money again.",
+                ready["job"]
+            ));
+        }
+        Some(_) => {
+            return Err(
+                "An earlier upload ended without an answer. Check the Scribe queue. Sending the video again may cost money again."
+                    .to_owned(),
+            );
+        }
+        None => (),
+    }
     if let Some(id) = ready["known"].as_u64() {
+        state.borrow_mut().scribe_send.jobs.follow_with(&access);
         // Sent before, perhaps by an earlier run. It is not paid for a second time.
         dialog.sending.set(false);
         dialog.watching.set(true);
@@ -849,7 +936,10 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
         dialog.notice(
             "accent",
             "Scribe already has this video",
-            "Nothing is sent again. The transcript joins the video when it is ready.",
+            &format!(
+                "Nothing is sent again. {}",
+                how_it_comes(ready["lasting"] == true)
+            ),
         );
         let job = json!({"job": id, "status": "queued"});
         return follow(dialog, state, &access, origin, id, job).await;
@@ -871,12 +961,7 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
     access.remember(dialog.config_dir.as_deref());
     let remembered = job["remembered"] == true;
     if remembered {
-        let jobs = &mut state.borrow_mut().scribe_send.jobs;
-        jobs.waiting = true;
-        if !access.token.is_empty() {
-            jobs.tokens
-                .insert(access.server.clone(), access.token.clone());
-        }
+        state.borrow_mut().scribe_send.jobs.follow_with(&access);
     }
 
     // From here Scribe owns the audio: closing the player does not stop the job.
@@ -896,7 +981,7 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
             "Sent to Scribe"
         },
         if remembered {
-            "You can close this window and the player. The transcript joins this video by itself."
+            how_it_comes(job["lasting"] == true)
         } else {
             "You can close this window. Scribe keeps working and the transcript appears in its library. To add it to this video, keep the player open and press Load Subtitles here when it is ready."
         },
@@ -939,7 +1024,8 @@ async fn follow(
         while is_private(state) && !dialog.shut.get() {
             glib::timeout_future(PRIVATE_POLL).await;
         }
-        if dialog.shut.get() {
+        let forgotten = || dialog.link.borrow().is_none();
+        if dialog.shut.get() || forgotten() {
             return Ok(());
         }
         // A dropped connection does not end the job; ask again on the next turn.
@@ -948,6 +1034,9 @@ async fn follow(
             .await
         {
             job = next;
+        }
+        if forgotten() {
+            return Ok(());
         }
     }
     Ok(())
@@ -964,7 +1053,7 @@ async fn load_subtitles(
     if !current() {
         return Err(CHANGED.to_owned());
     }
-    if state.borrow().scribe_send.jobs.added {
+    if jobs::has_text(&state.borrow()) {
         return Ok(());
     }
     let transcript = dialog.transcript.get().ok_or(INTERRUPTED)?;
