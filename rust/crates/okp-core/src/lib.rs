@@ -144,9 +144,9 @@ pub mod window_fit;
 #[cfg(windows)]
 pub mod windows_job;
 pub mod youtube_access;
+pub mod youtube_audio;
 pub mod youtube_browse;
 pub mod youtube_channel;
-pub mod youtube_audio;
 pub mod youtube_direct;
 pub mod youtube_direct_signed;
 pub mod youtube_ejs;
