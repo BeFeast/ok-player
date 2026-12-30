@@ -56,6 +56,11 @@ pub(super) enum Read {
 /// Fresh streams for restored rows that were shown as unavailable.
 type AuthorizedRows = Vec<(PlaylistItem, String)>;
 
+/// Whether the row at this address belongs to an account that is not signed in.
+fn waits_for_account(stream: &str) -> bool {
+    okp_core::jellyfin::is_resume_placeholder(stream)
+}
+
 fn authorize(
     authorizer: &JellyfinAuthorizer,
     refs: &[queue_resume::JellyfinRef],
@@ -734,6 +739,9 @@ impl State {
         if left {
             self.relaunch.rows = None; // the answer would be about the account before
         }
+        if policy {
+            self.playlist.hold_added();
+        }
         let closes = open.as_ref().is_some_and(goes);
         let changed = if closes {
             if !policy {
@@ -765,6 +773,27 @@ impl State {
         }
         self.playlist.show_waiting();
         self.waits_in_front();
+    }
+
+    /// The file that played, or that waited in front, is in the Trash. `next`: the film of Play Next whose
+    /// turn it was. It waits for Play, with the rest of Up Next around it.
+    pub(super) fn waits_after_trash(&mut self, next: Option<PlaylistItem>) {
+        let list = self.playlist.list();
+        if self.relaunch.public_queue.is_some()
+            || self.playlist.is_opening()
+            || self.machine.machine().snapshot().source.is_some()
+            || list.current().is_some()
+        {
+            return;
+        }
+        let waited = self.relaunch.page.is_some();
+        let first = next.or_else(|| list.items().first().filter(|_| waited).cloned());
+        if let Some(first) = first {
+            self.playlist.stand_at(&first);
+            self.waits_in_front();
+        } else if waited {
+            self.follow_waiting();
+        }
     }
 
     /// Nothing is open, and what is in front waits for Play.
@@ -806,8 +835,13 @@ impl State {
         if !self.playlist.takes_films_first() {
             return false; // a page or a file waits, and they go behind it
         }
+        let fresh = self.playlist.list().is_empty();
         let waits = self.playlist.wait_first(sources);
         if waits {
+            // A new queue is not the one that was forgotten.
+            if fresh && !self.history.is_private() {
+                self.relaunch.forgotten = false;
+            }
             self.waits_in_front();
         }
         waits
@@ -1148,7 +1182,10 @@ impl State {
                     put_back();
                 }
                 if let Some((authorizer, send)) = ask {
-                    let streams = authorize(&authorizer, &queue.jellyfin_refs());
+                    // Not when all of it belongs to another account.
+                    let streams = authorize(&authorizer, &queue.jellyfin_refs()).filter(|all| {
+                        all.is_empty() || !all.iter().all(|it| waits_for_account(it))
+                    });
                     let _ = send.send(Read::Authorized(streams));
                     signal.notify();
                 }
@@ -1173,11 +1210,21 @@ impl State {
         if refs.is_empty() || !self.history.can_resume() {
             return;
         }
+        let added = self.playlist.added();
+        let chosen: Vec<_> = rows
+            .iter()
+            .map(|row| added.get(row.url()?)?.tracks.clone())
+            .collect();
         let (send, receive) = mpsc::channel();
         let result = thread::Builder::new()
             .name("queue-rows-auth".into())
             .spawn(move || {
                 if let Some(streams) = authorize(&authorizer, &refs) {
+                    for (stream, tracks) in streams.iter().zip(&chosen) {
+                        if let Some(tracks) = tracks {
+                            okp_core::jellyfin::choose_row_tracks(stream, tracks);
+                        }
+                    }
                     let _ = send.send(rows.into_iter().zip(streams).collect());
                 }
                 drop(send);
@@ -1198,7 +1245,12 @@ impl State {
         // Replace every row, also with a stream the server cannot offer now:
         // that one can be retried. A row left behind would be asked for alone
         // next time, and its new grant would revoke the ones in use.
+        let mut of_others = Vec::new();
         for (row, stream) in result.unwrap_or_default() {
+            if waits_for_account(&stream) {
+                of_others.push(row);
+                continue;
+            }
             let stream = PlaylistItem::Url(stream);
             if let Some((page, _)) = &mut self.relaunch.page
                 && *page == row
@@ -1206,6 +1258,15 @@ impl State {
                 *page = stream.clone();
             }
             self.playlist.authorized_row(&row, stream);
+        }
+        // Another viewer has signed in. What waited for the one before ends with that, as at a sign-out.
+        // A row of an ordinary queue stays, and says that it needs its account.
+        let waited = self.relaunch.page.is_some();
+        of_others.retain(|row| waited || self.playlist.waits(row));
+        if !of_others.is_empty() {
+            let goes = |row: &PlaylistItem| of_others.contains(row);
+            self.playlist.library_leaves(false, goes);
+            self.follow_waiting();
         }
     }
 

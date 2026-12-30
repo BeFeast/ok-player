@@ -33,7 +33,7 @@ struct BrowserQueue: View {
             }
             Divider()
             if let waiting = playlist.waiting, let index = playlist.currentIndex {
-                let showsPlace = !playlist.canRemoveWaiting || waiting.place > 0
+                let showsPlace = playlist.items[index].source.isYouTubeVideoPage || waiting.place > 0
                 HStack {
                     Button(action: chrome.playWaiting) {
                         HStack {

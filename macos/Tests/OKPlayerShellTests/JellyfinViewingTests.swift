@@ -845,6 +845,29 @@ final class JellyfinViewingTests: XCTestCase {
         XCTAssertEqual(library.nextEpisode, episodes[1])
     }
 
+    /// The viewer switches adult content while the row of Play Next is still on its way.
+    func testAFilmThatIsAddedDuringANewPolicyStillComesIntoTheQueue() {
+        let title = movie()
+        var answers: [(JellyfinReply) -> Void] = []
+        var added: [MediaSource] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [title]))
+            case "queuerow": answers.append(reply)
+            default: break
+            }
+        }
+        library.playNext = { added.append($0) }
+        library.queueNext(title)
+        library.setShowAdult(true)
+        answers.first?(JellyfinReply(queueStream: "okpjellyfin://row/A.mkv"))
+        XCTAssertEqual(added.map(\.location), ["okpjellyfin://row/A.mkv"])
+        library.queueNext(title)
+        library.signOut()
+        answers.last?(JellyfinReply(queueStream: "okpjellyfin://row/B.mkv"))
+        XCTAssertEqual(added.count, 1, "the account has gone")
+    }
+
     /// Only a song of the library, which has a decoder of its own, leaves the queue incomplete.
     func testAFilmThatWasAddedDoesNotMakeTheQueueIncomplete() {
         let title = movie()

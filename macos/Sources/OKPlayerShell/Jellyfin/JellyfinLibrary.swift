@@ -465,6 +465,10 @@ final class JellyfinLibrary {
     private(set) var policyProblem: String?
     /// The owed policy is on its way again. What is asked for meanwhile waits for its answer.
     private(set) var payingPolicy = false
+    /// Goes up with each content policy that is about to be sent.
+    @ObservationIgnored private(set) var policyTurn = 0
+    /// Titles of Play Next whose rows the core has not given out yet.
+    @ObservationIgnored private var pendingRows = 0
     /// The viewer asked for a refresh while it was on its way, perhaps after a library was hidden.
     @ObservationIgnored private var refreshesAgain = false
     @ObservationIgnored private var afterPolicy: [(request: [String: Any], reply: (JellyfinReply) -> Void)] = []
@@ -1096,7 +1100,10 @@ final class JellyfinLibrary {
             return
         }
         payingPolicy = true
+        policyTurn += 1
         endHidden(roots)
+        // The session hears of the policy before the core does.
+        viewingChanged?()
         transport(policyRequest(showAdult, libraries: Array(roots))) { [weak self, epoch = account] reply in
             guard let self, epoch == account else { return }
             payingPolicy = false
@@ -1161,7 +1168,7 @@ final class JellyfinLibrary {
         // queue and all active readers. Never do that for a routine refresh
         // during playback. A newly hidden root must still take effect now.
         if refreshing, !policyOwed, enabled || roots.isSubset(of: appliedPrivateLibraries),
-           armed != nil || lastSample != nil || pendingStops > 0 || hasPlaylistStreams() ||
+           armed != nil || lastSample != nil || pendingStops > 0 || pendingRows > 0 || hasPlaylistStreams() ||
            musicTrack != nil || parkedMusicTrack != nil || musicLoading || busy || changingConsent || comparisonProgress != nil {
             refreshViewingHistory()
             problem = "Library refresh is available after playback and queued actions finish."
@@ -1184,6 +1191,7 @@ final class JellyfinLibrary {
         if let closed { sendSample(closed, stopped: true, finished: false) }
         applyingVisibility = true
         busy = true
+        policyTurn += 1
         viewingChanged?()
         if stop {
             showAdult = false
@@ -2972,8 +2980,12 @@ extension JellyfinLibrary {
             problem = "Choose a version before adding this title to the queue."
             return
         }
-        send(request) { [weak self, epoch = account] reply in
-            guard let self, epoch == account else { return }
+        pendingRows += 1
+        // Another policy of the same account looks at the row by itself.
+        send(request) { [weak self, generation = sessionGeneration, guest = privateSession] reply in
+            guard let self else { return }
+            pendingRows -= 1
+            guard generation == sessionGeneration, guest == privateSession else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             guard let stream = reply.queueStream else {
                 problem = reply.error ?? "Could not add this title to Up Next."

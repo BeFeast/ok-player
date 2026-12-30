@@ -1,0 +1,371 @@
+//! #1827: ways in which films of Play Next, their order or what the viewer chose for them could get
+//! lost, and ways in which one could be seen by somebody who must not see it.
+use super::*;
+use crate::playlist::LibraryChange;
+
+fn act(session: &Session, action: PlaylistAction) -> DispatchResult {
+    session.dispatch(&Command::Playlist { action })
+}
+
+fn waits(session: &Session) -> bool {
+    playlist(session).waiting_at.is_some()
+}
+
+fn play(session: &Session, engine: &FakeState) {
+    let result = session.dispatch(&Command::TogglePause {});
+    assert!(
+        matches!(result, DispatchResult::Accepted { .. }),
+        "{result:?}"
+    );
+    report_loaded(session, engine);
+}
+
+fn history(session: &Session, action: HistoryAction) {
+    session.dispatch(&Command::History { action });
+}
+
+/// The viewer goes past a film, by a click below it or by Previous. It has not played and goes on waiting.
+#[test]
+fn a_film_that_the_viewer_went_past_goes_on_waiting() {
+    let player = Player::new();
+    for (closed, step) in [
+        (false, PlaylistAction::Jump { index: 2 }),
+        (false, PlaylistAction::Previous {}),
+        (true, PlaylistAction::Jump { index: 1 }),
+    ] {
+        for opens_another in [false, true] {
+            let (session, engine) = player.starts(true);
+            if !closed {
+                player.opens_a_file(&session, &engine);
+            }
+            player.adds(&session, SECOND);
+            player.adds(&session, FILM);
+            let result = act(&session, step.clone());
+            assert!(matches!(result, DispatchResult::Accepted { .. }));
+            report_loaded(&session, &engine);
+            if opens_another {
+                player.opens_a_file(&session, &engine);
+                assert_eq!(titles(&session)[1..], ["Film"], "{step:?} {closed}");
+            } else {
+                session.dispatch(&Command::Close {});
+                assert_eq!(titles(&session), ["Film"], "{step:?} {closed}");
+                assert!(waits(&session));
+            }
+        }
+    }
+}
+
+/// A hidden film is passed over, and the viewer allows it while the next one plays.
+#[test]
+fn a_film_that_is_allowed_again_while_the_next_one_plays_goes_on_waiting() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.adds(&session, SECOND);
+    player.adds(&session, FILM);
+    player.library.lock().unwrap().hides(FILM);
+    assert!(wait_for(|| !titles(&session).contains(&"Film".to_owned())));
+    play(&session, &engine);
+    player.library.lock().unwrap().hides("");
+    assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+    session.dispatch(&Command::Close {});
+    assert_eq!(titles(&session), ["Film"]);
+}
+
+/// The history is cleared, and then films are added with nothing open. They are a new queue.
+#[test]
+fn films_added_after_the_history_was_cleared_are_kept_over_a_quit() {
+    for plays in [false, true] {
+        let player = Player::new();
+        let (session, engine) = player.starts(true);
+        history(&session, HistoryAction::Clear {});
+        player.adds(&session, SECOND);
+        player.adds(&session, FILM);
+        if plays {
+            play(&session, &engine);
+        }
+        quits(session);
+        let (session, _) = player.starts(true);
+        assert!(
+            wait_for(|| titles(&session) == ["Film", "Second"]),
+            "plays: {plays}"
+        );
+        assert_eq!(waits(&session), !plays);
+    }
+}
+
+/// The file that plays goes to the Trash. The films behind it wait for Play, and a quit keeps them.
+#[test]
+fn films_behind_a_file_that_goes_to_the_trash_wait_for_play() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.opens_a_file(&session, &engine);
+    player.adds(&session, SECOND);
+    player.adds(&session, FILM);
+    let file = player.root.path().join("current.wav");
+    fs::remove_file(&file).unwrap();
+    let source = MediaSource::local(&file);
+    history(&session, HistoryAction::CommitTrashed { source });
+    assert_eq!(session.snapshot().source, None);
+    assert_eq!(titles(&session), ["Film", "Second"]);
+    assert!(waits(&session));
+    quits(session);
+    let (session, engine) = player.starts(true);
+    assert!(wait_for(|| titles(&session) == ["Film", "Second"]));
+    assert!(waits(&session) && !opened(&engine));
+}
+
+/// A file waits in front with nothing behind it, and goes to the Trash.
+#[test]
+fn a_file_that_waits_and_goes_to_the_trash_leaves_nothing_waiting() {
+    let player = Player::new();
+    let (session, _) = player.starts(true);
+    player.adds(&session, FILM);
+    let file = player.root.path().join("behind.wav");
+    fs::write(&file, b"media").unwrap();
+    let source = MediaSource::local(&file);
+    let add = PlaylistAction::Queue {
+        sources: vec![source.clone()],
+        mode: QueueMode::Append,
+    };
+    assert_eq!(act(&session, add), DispatchResult::Applied {});
+    act(&session, PlaylistAction::Remove { index: 0 });
+    assert!(waits(&session));
+    fs::remove_file(&file).unwrap();
+    history(&session, HistoryAction::CommitTrashed { source });
+    assert_eq!(titles(&session), [""; 0]);
+    assert!(!waits(&session));
+}
+
+/// With Shuffle the viewer takes out or moves another row. The films play next all the same.
+#[test]
+fn films_stay_next_with_shuffle_when_other_rows_go_or_move() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.opens_a_file(&session, &engine);
+    let rest = (0..12).map(|n| {
+        let url = format!("https://example.test/{n}.mkv");
+        MediaSource::from_item(&PlaylistItem::Url(url))
+    });
+    let rest = PlaylistAction::Queue {
+        sources: rest.collect(),
+        mode: QueueMode::Append,
+    };
+    act(&session, rest);
+    let shuffle = PlaylistAction::SetShuffle {
+        enabled: true,
+        seed: None,
+    };
+    act(&session, shuffle);
+    player.adds(&session, SECOND);
+    player.adds(&session, FILM);
+    let next = || {
+        let state = lock(&session.shared.state);
+        let list = state.playlist.list();
+        let rows = list.upcoming().into_iter();
+        let titles = rows.map(|row| state.playlist.entry_title(row).unwrap_or_default());
+        titles.take(2).collect::<Vec<_>>()
+    };
+    assert_eq!(next(), ["Film", "Second"]);
+    act(&session, PlaylistAction::Remove { index: 14 });
+    assert_eq!(next(), ["Film", "Second"], "a row was taken out");
+    act(&session, PlaylistAction::Move { from: 13, to: 5 });
+    assert_eq!(next(), ["Film", "Second"], "a row was moved");
+    act(&session, PlaylistAction::Move { from: 2, to: 1 });
+    assert_eq!(next(), ["Second", "Film"], "one of the films was moved");
+}
+
+/// Several films wait, and one in the middle is taken out. The others keep the order that is shown.
+#[test]
+fn films_that_wait_keep_their_order_with_shuffle_when_one_is_taken_out() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.opens_a_file(&session, &engine);
+    let shuffle = PlaylistAction::SetShuffle {
+        enabled: true,
+        seed: None,
+    };
+    act(&session, shuffle);
+    session.dispatch(&Command::Close {});
+    player.adds(&session, FILM);
+    for n in 0..9 {
+        let url = format!("https://example.test/{n}.mkv");
+        let add = PlaylistAction::Queue {
+            sources: vec![MediaSource::from_item(&PlaylistItem::Url(url))],
+            mode: QueueMode::PlayNext,
+        };
+        assert_eq!(act(&session, add), DispatchResult::Applied {});
+    }
+    act(&session, PlaylistAction::Remove { index: 4 });
+    let state = lock(&session.shared.state);
+    let list = state.playlist.list();
+    assert_eq!(list.upcoming_indexes(), (1..9).collect::<Vec<_>>());
+}
+
+/// The library is busy with something else when the viewer changes the rules. Nothing is asked of it
+/// here before the titles are gone.
+#[test]
+fn a_new_policy_takes_the_titles_before_the_library_hears_of_it() {
+    for open in [false, true] {
+        let player = Player::new();
+        let (session, engine) = player.starts(true);
+        if open {
+            player.opens_a_file(&session, &engine);
+        }
+        player.adds(&session, SECOND);
+        player.adds(&session, FILM);
+        let rows = playlist(&session).items;
+        let change = LibraryChange::Policy;
+        act(&session, PlaylistAction::LibraryChanged { change });
+        let shown = playlist(&session).items;
+        assert_eq!(shown.len(), rows.len(), "the rows stay");
+        for row in &shown[usize::from(open)..] {
+            assert!(!["Film", "Second"].contains(&&*row.title), "{row:?}");
+            let opens = okp_core::jellyfin::DirectStream::open(&row.source.location);
+            assert!(opens.is_none(), "{row:?}");
+        }
+        assert!(!format!("{:?}", session.drain_events()).contains("Second"));
+        // The same film once more: it still stands there once.
+        player.library.lock().unwrap().policy(false);
+        assert!(wait_for(|| playlist(&session).items == rows));
+    }
+}
+
+/// The films of one viewer wait without a sign-in, and another one signs in.
+#[test]
+fn films_of_another_viewer_leave_when_somebody_else_signs_in() {
+    for adds_first in [false, true] {
+        let player = Player::new();
+        let (session, _) = player.starts(true);
+        player.adds(&session, SECOND);
+        quits(session);
+
+        let (session, _) = player.starts(false);
+        assert!(wait_for(|| playlist(&session).items.len() == 1));
+        *player.library.lock().unwrap() = Library::of("00000000000000000000000000000009");
+        if adds_first {
+            // Both stand in one queue, and it is kept like that.
+            player.adds(&session, FILM);
+            assert_eq!(playlist(&session).items.len(), 2);
+            quits(session);
+            let (session, _) = player.starts(true);
+            assert!(wait_for(|| titles(&session) == ["Film"]));
+            assert!(waits(&session));
+            let row = playlist(&session).items[0].source.location.clone();
+            assert!(okp_core::jellyfin::DirectStream::open(&row).is_some());
+            let told = format!("{:?}", session.drain_events());
+            assert!(!told.contains("Second"), "{told}");
+            continue;
+        }
+        let library = Arc::clone(&player.library);
+        session.set_jellyfin_authorizer(Some(Arc::new(move |refs| {
+            library.lock().unwrap().client.authorize_resume_pins(refs)
+        })));
+        assert!(wait_for(|| playlist(&session).items.is_empty()));
+        assert!(!waits(&session));
+        let told = format!("{:?}", session.drain_events());
+        assert!(!told.contains("Second"), "{told}");
+        quits(session);
+        assert!(!video_document(player.root.path()).exists());
+    }
+}
+
+/// The account of a private session ends with nothing said about it. What stands behind its film stays
+/// in sight.
+#[test]
+fn a_file_behind_a_film_whose_account_ends_waits_in_its_place() {
+    let player = Player::new();
+    let (session, _) = player.starts(true);
+    session.dispatch(&private(true));
+    player.library.lock().unwrap().policy(true);
+    player.adds(&session, FILM);
+    let file = player.root.path().join("behind.wav");
+    fs::write(&file, b"media").unwrap();
+    let source = MediaSource::local(&file);
+    let add = PlaylistAction::Queue {
+        sources: vec![source.clone()],
+        mode: QueueMode::Append,
+    };
+    assert_eq!(act(&session, add), DispatchResult::Applied {});
+    player.library.lock().unwrap().signs_out();
+    assert!(wait_for(|| playlist(&session).items.len() == 1));
+    let state = playlist(&session);
+    assert_eq!(state.items[0].source, source);
+    assert_eq!(state.current_index, Some(0));
+    assert!(waits(&session));
+}
+
+/// The sound and the subtitles that were chosen on the page are there after a private session, in the
+/// address that the film has then.
+#[test]
+fn the_tracks_of_the_page_go_through_a_private_session() {
+    let player = Player::new();
+    let (session, _) = player.starts(true);
+    let row = player
+        .library
+        .lock()
+        .unwrap()
+        .play_next_without_subtitles(FILM);
+    let add = PlaylistAction::Queue {
+        sources: vec![MediaSource::from_item(&row)],
+        mode: QueueMode::PlayNext,
+    };
+    assert_eq!(act(&session, add), DispatchResult::Applied {});
+    let off = |session: &Session| {
+        let row = playlist(session).items[0].source.location.clone();
+        let options = okp_core::jellyfin::load_options(&row, None);
+        (row, options.contains(&("sid", "no".to_owned())))
+    };
+    let (before, chosen) = off(&session);
+    assert!(chosen);
+    session.dispatch(&private(true));
+    player.library.lock().unwrap().policy(true);
+    session.dispatch(&private(false));
+    player.library.lock().unwrap().policy(false);
+    assert!(wait_for(|| titles(&session) == ["Film"]));
+    let (after, chosen) = off(&session);
+    assert_ne!(before, after);
+    assert!(chosen, "the choice is lost");
+    // It is written nowhere.
+    quits(session);
+    let written = fs::read_to_string(video_document(player.root.path())).unwrap();
+    assert!(!written.contains("sid") && !written.contains("subtitle"));
+}
+
+/// Films wait from before a private session. One that is added in it follows each thing that is opened
+/// there until it plays.
+#[test]
+fn a_film_of_a_private_session_follows_more_than_one_open() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.adds(&session, FILM);
+    session.dispatch(&private(true));
+    player.library.lock().unwrap().policy(true);
+    player.opens_a_file(&session, &engine);
+    player.adds(&session, SECOND);
+    for _ in 0..3 {
+        session.dispatch(&Command::Close {});
+        player.opens_a_file(&session, &engine);
+        assert_eq!(titles(&session)[1..], ["Second"]);
+    }
+}
+
+/// The library is still busy when the private session begins, and the films from before it have their
+/// addresses. None of them follows what is opened there.
+#[test]
+fn a_film_from_before_a_private_session_follows_nothing_in_it() {
+    let player = Player::new();
+    let (session, engine) = player.starts(true);
+    player.adds(&session, FILM);
+    session.dispatch(&private(true));
+    // Up Next shows the queue from before, to look at.
+    assert!(wait_for(|| {
+        let rows = playlist(&session).items;
+        rows.len() == 1 && okp_core::jellyfin::is_resume_placeholder(&rows[0].source.location)
+    }));
+    player.opens_a_file(&session, &engine);
+    assert_eq!(playlist(&session).items.len(), 1);
+    session.dispatch(&Command::Close {});
+    session.dispatch(&private(false));
+    player.library.lock().unwrap().policy(false);
+    assert!(wait_for(|| titles(&session) == ["Film"]));
+}

@@ -4501,6 +4501,7 @@ impl State {
         let result = self
             .history
             .commit_trashed(&item, unload_current, &mut self.queue);
+        let next = self.playlist.next_film();
         if self.playlist.file_left(&item)
             && let Some(playlist) = self.changed_playlist()
         {
@@ -4513,6 +4514,10 @@ impl State {
             let _ = self.forward(engine, &Command::Close {});
             hand_picked.file_gone();
             self.hand_picked = hand_picked;
+        }
+        self.waits_after_trash(next);
+        if let Some(playlist) = self.changed_playlist() {
+            self.queue.set_playlist(playlist);
         }
         result
     }

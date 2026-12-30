@@ -942,10 +942,9 @@ extension PlaylistState {
         return items.indices.contains(index) ? items[index].source : nil
     }
 
-    /// Whether what waits can be taken out as the others can. A page stays.
+    /// Whether something waits that can be taken out, or played, as the others can.
     var canRemoveWaiting: Bool {
-        guard waitingAt != nil, let currentIndex, items.indices.contains(currentIndex) else { return false }
-        let source = items[currentIndex].source
-        return source.isJellyfinStream || source.kind == .local
+        guard waitingAt != nil, let currentIndex else { return false }
+        return items.indices.contains(currentIndex)
     }
 }

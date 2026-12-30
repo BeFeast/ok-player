@@ -86,6 +86,53 @@ final class SavedPlaylistScopeTests: XCTestCase {
         }
     }
 
+    /// The session holds the titles until the core has looked at them. Told again after that, it would
+    /// hold them for good.
+    @MainActor
+    func testTheSessionHearsOfAPolicyOnceAndBeforeTheCoreDoes() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let library = fixture.app.jellyfinLibrary, playlists = fixture.app.browser.playlists
+        let policy = Command.playlist(action: .libraryChanged(change: .policy))
+        library.later = { _, _ in }
+        fixture.added = [fixture.live.items[2].source.location]
+        fixture.beforePolicy = {
+            XCTAssertEqual(fixture.commands, [policy])
+            playlists.syncScope()
+        }
+        for (enabled, answers) in [(true, true), (false, false)] {
+            fixture.commands = []
+            fixture.answers = answers
+            library.setShowAdult(enabled)
+            playlists.syncScope()
+            XCTAssertEqual(fixture.commands, [policy])
+        }
+        // The owed one is sent again.
+        fixture.commands = []
+        fixture.answers = true
+        library.refresh()
+        playlists.syncScope()
+        XCTAssertFalse(library.policyOwed)
+        XCTAssertEqual(fixture.commands, [policy])
+    }
+
+    /// A private session has no profile. Its films go at the sign-out all the same, before the core has
+    /// heard of it.
+    @MainActor
+    func testASignOutInAPrivateSessionTakesItsFilmsAtOnce() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let rows = fixture.live
+        let batch = EventBatch(schemaVersion: 1, events: [.history(event: .privateSession(enabled: true))])
+        fixture.app.client?.store.apply(batch)
+        fixture.app.browser.playlists.syncScope()
+        fixture.live = rows
+        fixture.commands = []
+        fixture.app.jellyfinLibrary.signOut()
+        XCTAssertEqual(fixture.commands, [.playlist(action: .libraryChanged(change: .signedOut))])
+        XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Clip", "Song"])
+    }
+
     /// #1673: what plays goes on, whether the server answers the new policy or not.
     @MainActor
     func testAFilmGoesOnWhenAdultContentIsSwitchedOnAndEndsWhenItIsSwitchedOff() throws {
@@ -331,6 +378,7 @@ private final class Fixture {
     var answers = true
     var captured: [SavedPlaylistEntry] = []
     var asked: [String] = []
+    var beforePolicy: (() -> Void)?
     var beforeReply: (() -> Void)?
     static let adult = String(repeating: "ab", count: 32)
 
@@ -354,6 +402,7 @@ private final class Fixture {
             case "login": reply(JellyfinReply(user: "Viewer"))
             case "visibility":
                 self?.visibilityRequests += 1
+                self?.beforePolicy?()
                 if self?.answers == false { reply(JellyfinReply(error: "Could not reach Jellyfin.")); return }
                 let profile = request["show_adult"] as? Bool == true ? Fixture.adult : "filtered"
                 reply(JellyfinReply(viewing: true, playlistProfile: profile))

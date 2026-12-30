@@ -1332,13 +1332,16 @@ pub(crate) const SECOND: &str = "00000000000000000000000000000004";
 /// A Jellyfin server with one film, and with [`SECOND`] for whoever asks for that. It gives an empty answer with the status `fails` to everything
 /// while that is not 0.
 fn server_of_one_film(fails: Arc<std::sync::atomic::AtomicU16>) -> String {
-    server_of_films(fails, Arc::default())
+    server_of_films(fails, Arc::default(), VIEWER)
 }
 
 /// `hidden`: the film that the account may not see.
+const VIEWER: &str = "00000000000000000000000000000001";
+
 fn server_of_films(
     fails: Arc<std::sync::atomic::AtomicU16>,
     hidden: Arc<std::sync::Mutex<String>>,
+    viewer: &'static str,
 ) -> String {
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -1386,7 +1389,7 @@ fn server_of_films(
                 asked.push((FILM, "Film"));
             }
             let body = if first.contains("AuthenticateByName") {
-                json!({"User":{"Id":"00000000000000000000000000000001","Name":"Viewer"},
+                json!({"User":{"Id":viewer,"Name":"Viewer"},
                     "ServerId":"00000000000000000000000000000002","AccessToken":"test-token"})
             } else if first.contains("/PlaybackInfo") {
                 json!({"MediaSources":sources(asked[0].0)})
@@ -1579,13 +1582,22 @@ pub(crate) struct Library {
 
 impl Library {
     pub(crate) fn new() -> Self {
+        Self::of(VIEWER)
+    }
+
+    /// The library of the viewer who has this number at the server.
+    pub(crate) fn of(viewer: &'static str) -> Self {
         let mut library = Self {
             client: okp_core::jellyfin::Jellyfin::default(),
             directory: tempfile::tempdir().unwrap(),
             fails: Arc::default(),
             hidden: Arc::default(),
         };
-        let address = server_of_films(Arc::clone(&library.fails), Arc::clone(&library.hidden));
+        let address = server_of_films(
+            Arc::clone(&library.fails),
+            Arc::clone(&library.hidden),
+            viewer,
+        );
         library.request(serde_json::json!({"action":"login","server":address,
             "username":"Viewer","password":"test"}));
         library.policy(false);
@@ -1647,6 +1659,17 @@ impl Library {
             "private_libraries":[],"viewing":{"directory":directory},"private_session":private})
     }
 
+    /// The viewer has switched the subtitles off on the page of the film.
+    pub(crate) fn play_next_without_subtitles(&mut self, film: &str) -> PlaylistItem {
+        self.request(serde_json::json!({"action":"lookup","query":film}));
+        let page = self.request(serde_json::json!({"action":"details","id":film}));
+        let version = &page["versions"][0];
+        let selection = serde_json::json!({"revision":version["revision"],"subtitle":-1});
+        let row = self.request(serde_json::json!({"action":"queuerow","id":film,
+            "version":version["id"],"selection":selection}));
+        PlaylistItem::Url(row["queueStream"].as_str().unwrap().to_owned())
+    }
+
     pub(crate) fn play_next(&mut self, film: &str) -> PlaylistItem {
         // The search finds the one whose number it has.
         self.request(serde_json::json!({"action":"lookup","query":film}));
@@ -1694,6 +1717,34 @@ fn a_film_of_play_next_is_the_next_row_of_the_queue() {
         QueueMode::PlayNext,
     );
     assert_eq!(step, no_op());
+}
+
+/// #1827: Play Next while a folder is still being read. The film stands right behind what opens, and
+/// before one that was added earlier.
+#[test]
+fn a_film_that_is_added_during_a_read_is_the_next_one() {
+    let mut library = Library::new();
+    let (mut playlist, current) = playing_local(vec![local("/media/current.mkv")]);
+    let [first, second] = [FILM, SECOND].map(|film| library.play_next(film));
+    for row in [&second, &first] {
+        queue(
+            &mut playlist,
+            Some(&current),
+            vec![row.clone()],
+            QueueMode::PlayNext,
+        );
+    }
+    let read = vec![local("/new/1.mkv"), local("/new/2.mkv")];
+    let list = scan::Resolution::List(read.clone());
+    let step = playlist.resolved(list, std::slice::from_ref(&first), Vec::new());
+    let Background::Open(open) = step else {
+        panic!("{step:?}")
+    };
+    playlist.opened_with(open, &accepted());
+    assert_eq!(
+        playlist.list.items(),
+        [read[0].clone(), first, second, read[1].clone()]
+    );
 }
 
 /// #1827: the viewer opens something else while films of Play Next wait. The rest of the queue is

@@ -124,8 +124,10 @@ fn a_new_policy_takes_nothing_out() {
             play(&session, &engine);
             // The one that plays goes on.
             says(&session, LibraryChange::Policy);
-            assert_eq!(playlist(&session).items, before);
+            assert_eq!(playlist(&session).items.len(), before.len());
             assert_eq!(session.snapshot().status, Status::Playing);
+            player.library.lock().unwrap().policy(false);
+            assert!(wait_for(|| playlist(&session).items == before));
         }
     }
 }

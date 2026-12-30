@@ -15,6 +15,10 @@ final class SavedPlaylistController {
     private var keepsFilm = false
     /// The profile is gone only until the server answers the new content policy.
     private var awaitsPolicy = false
+    /// The last policy that the session was told of. It holds the titles of Play Next until the library
+    /// has looked at them, so it must not be told once more after that.
+    private var toldPolicy = 0
+    private var signedIn = false
     private var preview: Task<Void, Never>?
     private var action: Task<Void, Never>?
     weak var saveSheet: NSWindow?
@@ -67,10 +71,16 @@ final class SavedPlaylistController {
         let active = guest || library.applyingVisibility || library.user == nil ? nil : library.playlistProfile
         let stays = !guest && library.user != nil
         // Once another title plays, the row of that film goes with the next policy of the viewer.
-        let anew = library.applyingVisibility || library.payingPolicy
-        let revokes = (profile != nil && profile != active) || (keepsFilm && (anew || !stays))
+        let anew = (library.applyingVisibility || library.payingPolicy) && toldPolicy != library.policyTurn
+        if anew { toldPolicy = library.policyTurn }
+        // Also in a private session, which has no profile.
+        let left = signedIn && library.user == nil
+        signedIn = library.user != nil
+        let entersPrivate = guest && !model.isPrivate
+        let revokes = left || (profile != nil && profile != active) || (keepsFilm && !stays)
+            || (anew && signedIn && guest == model.isPrivate)
         if revokes { keepsFilm = stays }
-        if revokes, let queue = app.upNext.libraryChanged(guest ? .privateSession : stays ? .policy : .signedOut,
+        if revokes, let queue = app.upNext.libraryChanged(!signedIn ? .signedOut : entersPrivate ? .privateSession : .policy,
                                                           onStop: app.navigation.clear) {
             app.client?.store.replace(playlist: queue)
             app.playlist.state = queue
