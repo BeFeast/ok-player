@@ -10925,6 +10925,9 @@ mod tests {
         on_question: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         subtitle_styles: Mutex<Vec<Vec<(String, String)>>>,
         subtitle_layouts: Mutex<Vec<okp_mpv::SubtitleLayout>>,
+        /// What was said of the next load, and what the last load took of it.
+        expects: Mutex<Option<okp_mpv::AskGiven>>,
+        expected: Mutex<Option<okp_mpv::AskGiven>>,
         /// What the engine has, also when a film that loaded has set it.
         layout_now: Mutex<Option<okp_mpv::SubtitleLayout>>,
         refuse_layout: AtomicBool,
@@ -11063,6 +11066,9 @@ mod tests {
             // libmpv reports its mute flag back, as the pump observes it.
             if let Command::SetMute { muted } = command {
                 lock(&self.0.observation).playback.mute = *muted;
+            }
+            if matches!(command, Command::Open { .. }) {
+                *lock(&self.0.expected) = lock(&self.0.expects).take();
             }
             if matches!(command, Command::Open { .. })
                 && let Some(guess) = lock(&self.0.guess_at_open).take()
@@ -11230,6 +11236,10 @@ mod tests {
                     .collect(),
             );
             Ok(())
+        }
+
+        fn expect_subtitles(&self, given: Option<okp_mpv::AskGiven>) {
+            *lock(&self.0.expects) = given;
         }
 
         fn offers_subtitle_text_direction(&self) -> bool {

@@ -1601,6 +1601,102 @@ fn what_the_viewer_chose_changes_the_layout_at_most_once_after_the_engines_guess
     }
 }
 
+/// #1809: the layout of two subtitles is there before the film begins, so the engine is told before
+/// the load which ones the film gets back, or gets along the queue.
+#[test]
+fn the_engine_is_told_with_the_load_which_subtitles_the_film_will_get() {
+    let dir = unique_temp_dir("okp-session-expected");
+    let films = ["first", "second", "third"].map(|it| dir.path().join(it).join("film.mkv"));
+    for film in &films {
+        fs::create_dir(film.parent().unwrap()).unwrap();
+        fs::write(film, "film").unwrap();
+    }
+    let films = films.map(|film| film.to_str().unwrap().to_owned());
+    let (session, fake) = session_with_profile(dir.path());
+    let tracks = |shown: &[i64]| {
+        let of_film = [(1, "subrip"), (2, "ass")];
+        of_film
+            .map(|(id, codec)| mpv_sub(id, "en", codec, false, None, shown.contains(&id)))
+            .to_vec()
+    };
+    let said = |tracks: &[okp_mpv::Track]| lock(&fake.expected).take().map(|ask| ask(tracks));
+    let nothing = Some([None, None]);
+    let both = Some([Some(Some(1)), Some(Some(2))]);
+    let load = |film: &str| {
+        load_file(&session, &fake, film, tracks(&[1]));
+        assert!(wait_for(|| sub_settings(&session).primary_tracks.len() == 3));
+    };
+
+    load(&films[0]);
+    assert_eq!(said(&tracks(&[])), nothing, "nobody has chosen anything");
+    let (kind, id) = (TrackKind::Subtitle, Some(1));
+    session.dispatch(&Command::SelectTrack { kind, id });
+    let result = subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) });
+    assert!(
+        !matches!(result, SubtitleActionResult::Unavailable { .. }),
+        "{result:?}"
+    );
+
+    // The next one of the queue has the same tracks, and History does not know it.
+    let queued = session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Queue {
+            sources: vec![MediaSource::local(Path::new(&films[1]))],
+            mode: QueueMode::Append,
+        },
+    });
+    assert_eq!(queued, DispatchResult::Applied {});
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Next {},
+    });
+    assert_eq!(said(&tracks(&[])), both, "along the queue");
+
+    // What the viewer opens next has nothing of that queue.
+    load(&films[2]);
+    assert_eq!(said(&tracks(&[])), nothing, "a queue of its own");
+
+    // Back from History, and only the tracks that the film has.
+    load(&films[0]);
+    assert_eq!(said(&tracks(&[])), both, "from History");
+    load(&films[2]);
+    session.dispatch(&open(&films[0]));
+    assert_eq!(
+        said(&tracks(&[])[..1]),
+        Some([Some(Some(1)), None]),
+        "the ASS is gone"
+    );
+
+    // A link that names a subtitle has its own way, and nothing is left for the load after it.
+    let named = match open(&films[0]) {
+        Command::Open { source, .. } => Command::Open {
+            source,
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: Some(2),
+        },
+        other => panic!("{other:?}"),
+    };
+    session.dispatch(&named);
+    assert!(said(&tracks(&[])).is_none(), "named by the link");
+    assert!(lock(&fake.expects).is_none());
+
+    // Off is a choice too.
+    load(&films[2]);
+    load(&films[0]);
+    let (kind, id) = (TrackKind::Subtitle, None);
+    session.dispatch(&Command::SelectTrack { kind, id });
+    load(&films[2]);
+    session.dispatch(&open(&films[0]));
+    let off = said(&tracks(&[])).unwrap();
+    assert_eq!(off[0], Some(None), "Off");
+
+    // A private session takes nothing from History, and so nothing is said.
+    session.dispatch(&Command::History {
+        action: HistoryAction::SetPrivate { enabled: true },
+    });
+    session.dispatch(&open(&films[0]));
+    assert_eq!(said(&tracks(&[])), nothing, "a private session");
+}
+
 /// #1809: two episodes in a row whose tracks are alike. While the second one opens, the engine still
 /// reports the tracks of the first, and has taken the layout of the second already.
 #[test]
