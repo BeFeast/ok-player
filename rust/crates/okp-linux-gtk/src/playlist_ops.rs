@@ -2807,6 +2807,7 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     look_at_waiting_choices(&mut state.borrow_mut());
     crate::playback::keep_waiting_after_play_was_taken_back(&mut state.borrow_mut());
     crate::file_choices::add_server_subtitles(&mut state.borrow_mut());
+    crate::file_choices::follow_text_direction(&mut state.borrow_mut());
     let (report, jellyfin) = {
         let state = state.borrow();
         let source = current_history_source(&state);

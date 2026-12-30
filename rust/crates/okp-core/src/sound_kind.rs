@@ -50,6 +50,8 @@ pub fn kind_of(visual_impaired: bool, title: Option<&str>) -> SoundKind {
             || pair("audio", "deskr")
             || pair("аудио", "дескр")
             || pair("аудио", "опис")
+            || pair("аудіо", "дескр")
+            || pair("аудіо", "опис")
             || pair("visual", "impaired"),
     }
 }
@@ -87,6 +89,8 @@ mod tests {
             ("Аудиоописание", false, true),
             ("Аудио описание", false, true),
             ("Аудіоопис", false, true),
+            ("Аудіо опис", false, true),
+            ("Аудіо дескрипція", false, true),
             ("For the visually impaired", false, true),
             ("Adventure", false, false),
             ("Recommended", false, false),

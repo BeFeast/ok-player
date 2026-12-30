@@ -5,6 +5,7 @@
 //! file knows a [`super::Server`], the state is reached only through [`Places::with`], and a
 //! debug build panics when a thread that holds the lock asks a server.
 use super::{Failure, ReportCancellation, store};
+use crate::jellyfin::direct::same_file::SameFile;
 use crate::jellyfin::{Action, direct, films, refusal};
 use crate::local_catalog::identity::VerifiedFile;
 use crate::watch_activity::PreviewGuard;
@@ -147,7 +148,8 @@ struct Waiting {
 #[derive(Clone)]
 pub(super) struct CopyProof {
     pub(super) file: VerifiedFile,
-    pub(super) revision: String,
+    /// The original it is a copy of.
+    pub(super) original: SameFile,
 }
 
 #[derive(Clone)]
@@ -155,6 +157,9 @@ pub(super) struct Playback {
     pub(super) stream: String,
     pub(super) item: Uuid,
     pub(super) source: String,
+    /// The video file, which its place is kept for.
+    pub(super) file: SameFile,
+    /// All the server said of it. A report is sent only while that is the same.
     pub(super) revision: String,
     pub(super) ticks: Option<u64>,
     pub(super) baseline: Option<Value>,
@@ -217,7 +222,7 @@ pub(super) struct Kept {
     waiting: Vec<Waiting>,
     /// Films whose last place is on disk, and whose server is to hear of it in the queue.
     owed: Vec<(u64, Playback)>,
-    /// The number of the sample each place came from, by film and edition.
+    /// The number of the sample each place came from, by film and file.
     placed: HashMap<(Uuid, String), u64>,
 }
 
@@ -507,7 +512,8 @@ impl Kept {
             playback.main = position;
             playback.last_save = Some(now);
             // The same film can be open at two addresses, and only one of them had to wait.
-            let place = (playback.item, playback.revision.clone());
+            let name = playback.file.name();
+            let place = (playback.item, SameFile::key(&name).to_owned());
             let placed = &self.placed;
             let newer = |place: &(Uuid, String)| {
                 placed
@@ -518,7 +524,7 @@ impl Kept {
             if newest {
                 let mark = store::Mark {
                     item: playback.item,
-                    revision: playback.revision.clone(),
+                    revision: name,
                     when: arrival.when,
                     position,
                     duration: sample.duration,
@@ -526,8 +532,10 @@ impl Kept {
                     preview: protected.then_some(sample.position),
                 };
                 // Another edition of it, or another film, may have been written meanwhile.
-                let newer = |mark: &store::Mark| newer(&(mark.item, mark.revision.clone()));
-                if let Err(error) = profile.record(mark, newer) {
+                let newer = |mark: &store::Mark| {
+                    newer(&(mark.item, SameFile::key(&mark.revision).to_owned()))
+                };
+                if let Err(error) = profile.record(mark, &playback.file, newer) {
                     return self.missed(playback, sample, error);
                 }
                 self.placed.insert(place, arrival.number);

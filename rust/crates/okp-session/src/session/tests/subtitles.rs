@@ -1558,36 +1558,39 @@ fn lines_follow_their_text_except_in_the_tracks_that_would_come_out_wrong() {
             || sub_settings(&session).primary_tracks.len() == count
         ));
     };
-    let last = |expected: bool| {
+    use okp_mpv::SubtitleLayout::{FollowText, FromTheLeft, KeepAuthored};
+    let last = |expected: okp_mpv::SubtitleLayout| {
         assert!(wait_for(|| {
             session.snapshot();
-            lock(&fake.text_directions).last() == Some(&expected)
+            lock(&fake.subtitle_layouts).last() == Some(&expected)
         }));
     };
     let srt = |id, file: &str| mpv_sub(id, "he", "subrip", true, Some(file), true);
     seen(vec![srt(1, &natural)]);
     assert!(
-        lock(&fake.text_directions).is_empty(),
+        lock(&fake.subtitle_layouts).is_empty(),
         "as the engine begins"
     );
     seen(vec![srt(1, &reordered)]);
-    last(false);
+    last(FromTheLeft);
     seen(vec![mpv_sub(1, "he", "subrip", false, None, true)]);
-    last(true);
+    last(FollowText);
     seen(vec![mpv_sub(1, "he", "ass", false, None, true)]);
-    last(false);
+    last(KeepAuthored);
     seen(vec![srt(1, &natural)]);
-    last(true);
-    // One setting for both: authored styling is not harmed for the other's sake.
+    last(FollowText);
+    // One setting for both, and an ASS file keeps what its styles say.
     let ass = |selected| mpv_sub(2, "ru", "ass", false, None, selected);
     seen(vec![srt(1, &natural), ass(true)]);
-    last(false);
+    last(KeepAuthored);
+    seen(vec![srt(1, &reordered), ass(true)]);
+    last(FromTheLeft);
     // A track that is only offered does not count.
     seen(vec![srt(1, &natural), ass(false)]);
-    last(true);
+    last(FollowText);
     // Where the engine does not offer it, nothing is read or sent.
-    let sent = lock(&fake.text_directions).len();
+    let sent = lock(&fake.subtitle_layouts).len();
     fake.no_text_direction.store(true, Ordering::SeqCst);
     seen(vec![mpv_sub(1, "he", "ass", false, None, true)]);
-    assert_eq!(lock(&fake.text_directions).len(), sent);
+    assert_eq!(lock(&fake.subtitle_layouts).len(), sent);
 }
