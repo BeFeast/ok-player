@@ -931,6 +931,7 @@ fn a_preference_change_while_paused_is_saved_after_the_interval() {
                 &engine,
                 &mut queue,
                 Instant::now(),
+                &mut |_| {},
             );
         }
     };
@@ -943,7 +944,14 @@ fn a_preference_change_while_paused_is_saved_after_the_interval() {
         .expect("the change waits for a timed save");
 
     let mut refresh_at = |history: &mut SessionHistory, at: Instant| {
-        history.refresh(report(false), machine.machine(), &engine, &mut queue, at);
+        history.refresh(
+            report(false),
+            machine.machine(),
+            &engine,
+            &mut queue,
+            at,
+            &mut |_| {},
+        );
         writer.settle();
         saved(root.path(), "/media/a.mkv").and_then(|entry| entry.preferences.volume)
     };
@@ -1028,7 +1036,14 @@ fn progress_is_saved_every_ten_seconds_while_playing() {
         duration: Some(600.0),
     });
     let start = Instant::now();
-    history.refresh(report(true), machine.machine(), &engine, &mut queue, start);
+    history.refresh(
+        report(true),
+        machine.machine(),
+        &engine,
+        &mut queue,
+        start,
+        &mut |_| {},
+    );
     let writer = history.probe().expect("the history is kept in a file");
 
     let mut at = |seconds: f64| {
@@ -1041,6 +1056,7 @@ fn progress_is_saved_every_ten_seconds_while_playing() {
             &engine,
             &mut queue,
             start + Duration::from_secs_f64(seconds),
+            &mut |_| {},
         );
         writer.settle();
         saved(root.path(), "/media/a.mkv").map(|entry| entry.position)

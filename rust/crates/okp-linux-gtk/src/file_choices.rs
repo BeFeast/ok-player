@@ -19,6 +19,7 @@ use okp_core::jellyfin::{
 };
 use okp_core::media_lanes::MediaLane;
 use okp_core::subtitle_kind::SubtitleKind;
+use okp_session::text_direction::{Choice, TextDirection};
 
 #[derive(Debug, Default)]
 pub(crate) struct ViewerChoices {
@@ -353,6 +354,12 @@ pub(crate) fn pick_track(
     slot: TrackSlot,
     id: Option<i64>,
 ) -> bool {
+    let (first, second) = match slot {
+        TrackSlot::Audio => (None, None),
+        TrackSlot::Subtitle => (Some(id), None),
+        TrackSlot::SecondarySubtitle => (None, Some(id)),
+    };
+    before_subtitles(&mut state.borrow_mut(), first, second);
     let picked = with_mpv(state, |mpv| match slot {
         TrackSlot::Audio => mpv.select_audio(id),
         TrackSlot::Subtitle => mpv.select_subtitle(id),
@@ -464,14 +471,72 @@ fn hand_over(state: &mut PlayerState) {
     }
     let awaited = state.choices.file.awaited_secondary;
     let mut given = state.server_subtitles.given();
-    if let Some(file) = given.find(|file| Some(file.index()) == awaited)
-        && let Some(id) = id_of(file.path())
-    {
+    let file = given.find(|file| Some(file.index()) == awaited);
+    let id = file.and_then(|file| id_of(file.path()));
+    drop(given);
+    if id.is_some() {
         state.choices.file.awaited_secondary = None;
-        if let Err(error) = mpv.select_secondary_subtitle(Some(id)) {
+        before_subtitles(state, None, Some(id));
+        let mpv = state.mpv.as_ref();
+        if let Some(Err(error)) = mpv.map(|mpv| mpv.select_secondary_subtitle(id)) {
             eprintln!("Failed to select a subtitle of the server: {error}");
         }
     }
+}
+
+/// The layout of the subtitles in this engine, see [`okp_session::text_direction`].
+fn text_direction<'a>(
+    direction: &'a mut Option<TextDirection>,
+    mpv: &Mpv,
+) -> Option<&'a mut TextDirection> {
+    if !mpv.offers_subtitle_text_direction() {
+        return None;
+    }
+    // The next poll takes the answer.
+    let direction = direction.get_or_insert_with(|| TextDirection::new(Arc::new(|| {})));
+    direction.engine_has(mpv.subtitle_layout());
+    Some(direction)
+}
+
+fn set_layout(mpv: &Mpv, layout: okp_mpv::SubtitleLayout) -> Result<(), String> {
+    mpv.set_subtitle_layout(layout)
+        .map_err(|error| error.to_string())
+}
+
+/// Before the engine gets a subtitle: its layout is there first, or an older libmpv loses the lines
+/// that have begun. None leaves the first or the second one as it is.
+pub(crate) fn before_subtitles(
+    state: &mut PlayerState,
+    first: Option<Option<i64>>,
+    second: Option<Option<i64>>,
+) {
+    if (first, second) == (None, None) {
+        return;
+    }
+    let Some(mpv) = state.mpv.as_ref() else {
+        return;
+    };
+    let Some(direction) = text_direction(&mut state.text_direction, mpv) else {
+        return;
+    };
+    let (tracks, second_now) = mpv.observed_tracks_and_secondary_subtitle();
+    let subtitles = tracks
+        .iter()
+        .filter(|track| track.kind == okp_mpv::TrackKind::Subtitle);
+    let first_now = subtitles
+        .clone()
+        .find(|track| track.selected && Some(track.id) != second_now)
+        .map(|track| track.id);
+    let shown = [first.unwrap_or(first_now), second.unwrap_or(second_now)];
+    let choices = shown.map(|id| {
+        let id = id?;
+        let codec = subtitles.clone().find(|track| track.id == id);
+        let codec = codec.and_then(|track| track.codec.clone());
+        Some(Choice::Track { id, codec })
+    });
+    direction.before_both(state.source_generation, choices, |layout| {
+        set_layout(mpv, layout)
+    });
 }
 
 /// Hebrew and Arabic files are often typed for players that lay every line out from the left, with
@@ -482,20 +547,11 @@ pub(crate) fn follow_text_direction(state: &mut PlayerState) {
     let Some(mpv) = state.mpv.as_ref() else {
         return;
     };
-    if !mpv.offers_subtitle_text_direction() {
+    let Some(direction) = text_direction(&mut state.text_direction, mpv) else {
         return;
-    }
+    };
     let shown = okp_session::ShownSubtitle::among(&mpv.observed_tracks());
-    state
-        .text_direction
-        .get_or_insert_with(|| {
-            // The next poll takes the answer.
-            okp_session::text_direction::TextDirection::new(std::sync::Arc::new(|| {}))
-        })
-        .update(generation, shown, |layout| {
-            mpv.set_subtitle_layout(layout)
-                .map_err(|error| error.to_string())
-        });
+    direction.update(generation, shown, |layout| set_layout(mpv, layout));
 }
 
 /// The film of a server that is on, as the rules for its subtitles see it.
@@ -565,10 +621,13 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
 
 fn carry_out(state: &mut PlayerState, actions: Vec<SubtitleAction>) {
     let private = in_private(state);
-    let Some(mpv) = state.mpv.as_ref() else {
-        return;
-    };
     for action in actions {
+        if let SubtitleAction::Select(id) | SubtitleAction::Restore(id) = &action {
+            before_subtitles(state, Some(*id), None);
+        }
+        let Some(mpv) = state.mpv.as_ref() else {
+            return;
+        };
         let done = match action {
             SubtitleAction::Select(id) => mpv.select_subtitle(id),
             SubtitleAction::Restore(id) => mpv.select_subtitle(id).inspect(|()| {

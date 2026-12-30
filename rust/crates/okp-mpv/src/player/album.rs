@@ -79,6 +79,7 @@ impl AlbumPlayer {
         let mut mpv = mpv.initialize().ok()?;
         mpv.discover_audio = false;
         mpv.discover_subtitles = false;
+        mpv.prepare_subtitle_layout = false;
         mpv.start_event_pump_without_audio_devices();
         mpv.command(&["loadfile", stream, "replace"]).ok()?;
         Some(Self {

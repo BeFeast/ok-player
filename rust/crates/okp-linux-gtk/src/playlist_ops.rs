@@ -2545,6 +2545,7 @@ pub(crate) fn try_pending_launch_tracks(state: &Rc<RefCell<PlayerState>>) {
     }
     if let Some(selection) = pending.subtitle {
         let id = track_selection_id(selection);
+        crate::file_choices::before_subtitles(state, Some(id), None);
         match state.mpv.as_ref().map(|mpv| mpv.select_subtitle(id)) {
             Some(Err(error)) => eprintln!("Failed to apply launch subtitle track hint: {error}"),
             _ => crate::file_choices::named_by_link(state, TrackSlot::Subtitle, id),
@@ -2630,6 +2631,14 @@ pub(crate) fn try_pending_playback_preferences(state: &Rc<RefCell<PlayerState>>)
         return;
     }
 
+    {
+        let state = &mut *state.borrow_mut();
+        if let Some(mpv) = state.mpv.as_ref() {
+            let chosen = okp_session::history::mpv_file_choices(mpv, &preferences);
+            let (first, second) = (chosen.subtitle, chosen.secondary_subtitle);
+            crate::file_choices::before_subtitles(state, first, second);
+        }
+    }
     let (result, video_available) = {
         let state = state.borrow();
         // Not the picture's size: that is known only once a frame was drawn, which can be

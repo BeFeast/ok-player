@@ -1515,6 +1515,109 @@ fn the_engine_has_the_layout_of_an_ass_file_before_it_is_asked_to_show_it() {
     }
 }
 
+/// #1809: the engine takes the layout of the track that the film turns on by itself, and then the
+/// film gets back what the viewer had chosen.
+#[test]
+fn what_the_viewer_chose_changes_the_layout_at_most_once_after_the_engines_guess() {
+    use okp_mpv::SubtitleLayout::{self, FollowText, KeepAuthored};
+    type Tracks = [(i64, &'static str); 2];
+    type Case = (
+        &'static str,
+        [Option<Option<i64>>; 2],
+        SubtitleLayout,
+        &'static [SubtitleLayout],
+    );
+    let of_film: Tracks = [(1, "subrip"), (2, "ass")];
+    let styled = Some(Some(2));
+    let text = Some(Some(1));
+    // What was chosen as the first and the second one, the guess, and what is sent after it.
+    let cases: [Case; 6] = [
+        ("a text", [text, None], KeepAuthored, &[FollowText]),
+        ("the same text", [text, None], FollowText, &[]),
+        ("off", [Some(None), None], KeepAuthored, &[]),
+        ("the ASS", [styled, None], KeepAuthored, &[]),
+        (
+            "the ASS, guessed wrong",
+            [styled, None],
+            FollowText,
+            &[KeepAuthored],
+        ),
+        ("a text and the ASS", [text, styled], KeepAuthored, &[]),
+    ];
+    for (case, [first, second], guess, expected) in cases {
+        let dir = unique_temp_dir("okp-session-layout-guess");
+        let (session, fake) = session_with_profile(dir.path());
+        let tracks = |shown: &[i64]| {
+            of_film.map(|(id, codec)| mpv_sub(id, "en", codec, false, None, shown.contains(&id)))
+        };
+        load_file(&session, &fake, "/media/film.mkv", tracks(&[2]).to_vec());
+        assert!(wait_for(|| sub_settings(&session).primary_tracks.len() == 3));
+        if let Some(id) = first {
+            let kind = TrackKind::Subtitle;
+            session.dispatch(&Command::SelectTrack { kind, id });
+        }
+        if let Some(id) = second {
+            // The engine shows the first one by now: the session offers no track twice.
+            let shown = tracks(&[first.flatten().unwrap()]).to_vec();
+            fake.publish(|obs| obs.tracks = shown, Vec::new());
+            let on = |id| {
+                sub_settings(&session)
+                    .primary_tracks
+                    .iter()
+                    .any(|it| it.id == id && it.selected)
+            };
+            assert!(wait_for(|| on(first.flatten())));
+            let result = subtitle_action(&session, SubtitleAction::SelectSecondary { id });
+            assert!(
+                !matches!(result, SubtitleActionResult::Unavailable { .. }),
+                "{result:?}"
+            );
+        }
+        load_file(&session, &fake, "/media/other.mkv", Vec::new());
+        lock(&fake.subtitle_layouts).clear();
+        lock(&fake.forwarded).clear();
+        *lock(&fake.layout_now) = Some(guess);
+        // The film turns its ASS on by itself.
+        load_file(&session, &fake, "/media/film.mkv", tracks(&[2]).to_vec());
+        for _ in 0..5 {
+            session.snapshot();
+        }
+        let shown: Vec<_> = [first, second].into_iter().flatten().flatten().collect();
+        fake.publish(
+            |obs| {
+                obs.tracks = tracks(&shown).to_vec();
+                obs.secondary_subtitle_id = second.flatten();
+            },
+            Vec::new(),
+        );
+        for _ in 0..5 {
+            session.snapshot();
+        }
+        assert_eq!(*lock(&fake.subtitle_layouts), expected, "{case}");
+        let asked = lock(&fake.forwarded).iter().any(|(command, _)| {
+            matches!(command, Command::SelectTrack { kind: TrackKind::Subtitle, id } if Some(*id) == first)
+        });
+        assert!(asked, "{case}: the choice came back");
+    }
+}
+
+#[test]
+fn a_layout_that_the_engine_refused_is_asked_for_again() {
+    use okp_mpv::SubtitleLayout::KeepAuthored;
+    let dir = unique_temp_dir("okp-session-layout-refused");
+    let (session, fake) = session_with_profile(dir.path());
+    fake.refuse_layout.store(true, Ordering::SeqCst);
+    let styled = mpv_sub(1, "en", "ass", false, None, true);
+    load_file(&session, &fake, "/media/film.mkv", vec![styled]);
+    session.snapshot();
+    assert!(lock(&fake.subtitle_layouts).is_empty());
+    fake.refuse_layout.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| {
+        fake.publish(|obs| obs.playback.time_pos = Some(2.0), Vec::new());
+        *lock(&fake.subtitle_layouts) == [KeepAuthored]
+    }));
+}
+
 #[test]
 fn a_styled_file_is_searched_stepped_through_and_retimed_as_plain_text() {
     let dir = unique_temp_dir("okp-session-ass-search");

@@ -1,4 +1,5 @@
-//! Add sidecars while mpv has the demuxer open and before it selects tracks.
+//! Add sidecars, and set the layout of the subtitles, while mpv has the demuxer open and before it
+//! selects tracks.
 
 use std::ffi::CString;
 use std::path::Path;
@@ -8,18 +9,28 @@ use okp_core::subtitle_sidecars;
 
 use crate::ffi;
 use crate::player::{RawReader, Track, TrackKind, path_to_cstring};
+use crate::subtitle_layout::{self, LayoutRecord};
 
-// Keep the two user overrides independent in the hook's reply userdata.
+// Keep the user overrides independent in the hook's reply userdata.
 const SUBTITLES: u64 = 1;
 const AUDIO: u64 = 2;
+const LAYOUT: u64 = 4;
 
-pub(crate) fn register(handle: NonNull<ffi::mpv_handle>, subtitles: bool, audio: bool) -> bool {
-    let kinds = match (subtitles, audio) {
-        (true, true) => SUBTITLES | AUDIO,
-        (true, false) => SUBTITLES,
-        (false, true) => AUDIO,
-        (false, false) => return false,
-    };
+pub(crate) fn register(
+    handle: NonNull<ffi::mpv_handle>,
+    subtitles: bool,
+    audio: bool,
+    layout: bool,
+) -> bool {
+    let kinds = [(subtitles, SUBTITLES), (audio, AUDIO), (layout, LAYOUT)]
+        .iter()
+        .fold(
+            0,
+            |kinds, (on, kind)| if *on { kinds | kind } else { kinds },
+        );
+    if kinds == 0 {
+        return false;
+    }
     let result = unsafe { ffi::mpv_hook_add(handle.as_ptr(), kinds, c"on_preloaded".as_ptr(), 0) };
     if result < 0 {
         eprintln!("[okp-mpv] could not register sidecar hook ({result})");
@@ -27,15 +38,32 @@ pub(crate) fn register(handle: NonNull<ffi::mpv_handle>, subtitles: bool, audio:
     result >= 0
 }
 
-pub(crate) fn handle_hook(reader: &RawReader, event: &ffi::mpv_event, auto_load_subtitles: bool) {
+/// mpv holds the film until its hook continues, so that happens on every way out, a panic included.
+struct Held<'a>(&'a RawReader, u64);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        unsafe { ffi::mpv_hook_continue(self.0.handle().as_ptr(), self.1) };
+    }
+}
+
+pub(crate) fn handle_hook(
+    reader: &RawReader,
+    event: &ffi::mpv_event,
+    auto_load_subtitles: bool,
+    record: &LayoutRecord,
+) {
     if let Some(hook) = unsafe { event.data.cast::<ffi::mpv_event_hook>().as_ref() } {
+        let _held = Held(reader, hook.id);
         let subtitles = event.reply_userdata & SUBTITLES != 0 && auto_load_subtitles;
         let audio = event.reply_userdata & AUDIO != 0;
         if subtitles || audio {
             load(reader, subtitles, audio);
         }
-        // mpv waits for every hook to continue, including when a sidecar fails.
-        unsafe { ffi::mpv_hook_continue(reader.handle().as_ptr(), hook.id) };
+        // After the files beside the film: libmpv prefers those.
+        if event.reply_userdata & LAYOUT != 0 {
+            subtitle_layout::prepare(reader, record);
+        }
     }
 }
 

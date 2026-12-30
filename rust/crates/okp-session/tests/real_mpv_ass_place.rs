@@ -350,3 +350,84 @@ fn a_line_with_a_place_of_its_own_stays_there() {
     // What the script has placed is a sign in the picture: it keeps its size too.
     assert_eq!(larger[0], red, "the placed line with 150 %");
 }
+
+/// #1809: the engine turns the subtitles of a film on by itself. Their layout is there before that,
+/// so nothing changes afterwards and, with the libmpv 0.36 of the Mac app, no line that begins with
+/// the film is lost, whatever the film before had.
+#[test]
+fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
+    use okp_mpv::SubtitleLayout::{FollowText, KeepAuthored};
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-layout-first");
+    let text =
+        "1\n00:00:00,000 --> 00:01:00,000\nFirst\n\n2\n00:00:00,000 --> 00:01:00,000\nSecond\n";
+    let films = [
+        ("Styled", "ass", SCRIPT, KeepAuthored),
+        ("Text", "srt", text, FollowText),
+        ("Bare", "", "", FollowText),
+        ("Again", "ass", SCRIPT, KeepAuthored),
+        ("Other", "ass", SCRIPT, KeepAuthored),
+        ("Last", "srt", text, FollowText),
+    ];
+    let media = film(root.path(), 5, 150);
+    for (name, extension, subtitle, _) in films {
+        fs::copy(&media, root.path().join(format!("{name}.y4m"))).unwrap();
+        if !extension.is_empty() {
+            fs::write(root.path().join(format!("{name}.{extension}")), subtitle).unwrap();
+        }
+    }
+    let options =
+        [("vo", "null"), ("ao", "null")].map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+    if !mpv.offers_subtitle_text_direction() {
+        return;
+    }
+    mpv.start_event_pump_without_audio_devices();
+    let mut direction = TextDirection::new(Arc::new(|| {}));
+    for (generation, (name, extension, _, layout)) in (1..).zip(films) {
+        mpv.load_file(&root.path().join(format!("{name}.y4m")))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !mpv
+            .take_lifecycle_events()
+            .iter()
+            .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+        {
+            assert!(Instant::now() < deadline, "{name} did not open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(mpv.subtitle_layout(), layout, "{name}, as it loaded");
+        let mut sent = Vec::new();
+        for _ in 0..40 {
+            direction.engine_has(mpv.subtitle_layout());
+            direction.update(
+                generation,
+                ShownSubtitle::among(&mpv.observed_tracks()),
+                |it| {
+                    sent.push(it);
+                    mpv.set_subtitle_layout(it).map_err(|it| it.to_string())
+                },
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(sent, [], "{name}, while it plays");
+        if extension.is_empty() {
+            continue;
+        }
+        let Ok(picture) = picture(&mpv) else {
+            eprintln!("this libmpv takes no picture without a window");
+            continue;
+        };
+        if extension == "ass" {
+            let lines = [2, 0, 1].map(|colour| place(&picture, colour));
+            assert!(lines.iter().all(Option::is_some), "{name}: {lines:?}");
+        } else {
+            let white = |pixel: &&[u8; 3]| pixel.iter().all(|value| *value > 170);
+            let rows = picture.chunks(WIDTH * 3);
+            let rows = rows.map(|row| row.as_chunks::<3>().0.iter().any(|it| white(&it)));
+            let rows: Vec<_> = rows.collect();
+            let lines = rows.windows(2).filter(|it| !it[0] && it[1]).count();
+            assert!(lines >= 2, "{name}: {lines} lines");
+        }
+    }
+}
