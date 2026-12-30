@@ -195,9 +195,12 @@ pub(super) fn tv_source(
     // has come or gone since.
     let kept = edition.and_then(|edition| {
         let is_it = |s: &&Value| {
-            [false, true]
-                .into_iter()
-                .any(|others| super::direct::options::revision(s, others) == edition)
+            let file = super::direct::same_file::SameFile::of(s, multiple);
+            let known = file.has(&edition);
+            known
+                || [false, true]
+                    .into_iter()
+                    .any(|others| super::direct::options::revision(s, others) == edition)
         };
         let source = playable.iter().copied().find(is_it)?;
         Some((source, edition))

@@ -743,10 +743,15 @@ struct Files {
     server: Server,
     phone: Phone,
     _folder: tempfile::TempDir,
+    file: fn(&str) -> Value,
 }
 
 impl Files {
     fn new() -> Self {
+        Self::of(file)
+    }
+
+    fn of(file: fn(&str) -> Value) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let server = Server::start(films(), untouched());
         let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
@@ -754,6 +759,7 @@ impl Files {
             server,
             phone,
             _folder: folder,
+            file,
         }
     }
 
@@ -766,7 +772,7 @@ impl Files {
             film["UserData"]["Played"] = (seconds == 0).into();
         }
         *self.server.titles.lock().unwrap() = vec![film];
-        *self.server.files.lock().unwrap() = files.iter().copied().map(file).collect();
+        *self.server.files.lock().unwrap() = files.iter().copied().map(self.file).collect();
         self.phone.browse("jellyfin.movies");
     }
 
@@ -813,6 +819,32 @@ fn a_later_place_of_the_server_counts_where_there_is_one_file() {
         // Seen to its end there.
         film.there(&["theatrical"], Some(0));
         assert_eq!(film.start(), 0.0);
+    }
+}
+
+/// #1787: the server has one place for all files of a title. When the last one kept here is from a
+/// time with several, a later one of the server can be in the file that went.
+#[test]
+fn a_later_place_of_the_server_does_not_count_after_a_file_went() {
+    let known = |id: &str| {
+        let mut file = file(id);
+        file["ETag"] = id.into();
+        file["Size"] = 7.into();
+        file
+    };
+    for kind in [file, known] {
+        let film = Files::of(kind);
+        film.there(&["theatrical"], Some(3000));
+        assert_eq!(film.start(), 3000.0, "nothing is kept here");
+        film.there(&["theatrical", "extended"], None);
+        let half = film.phone.plays(FILM);
+        film.phone.watches(&half["place"], 1800.0, true, false);
+        film.there(&["theatrical"], Some(3000));
+        assert_eq!(film.start(), 1800.0);
+        // Watched here since, as the only file.
+        film.watched("theatrical", 2000.0);
+        film.there(&["theatrical"], Some(3000));
+        assert_eq!(film.start(), 3000.0);
     }
 }
 

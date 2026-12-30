@@ -6,6 +6,7 @@ mod films;
 mod missed;
 mod policy;
 mod posters;
+mod same_file;
 
 fn account(user: u128) -> Vec<u8> {
     serde_json::to_vec(&json!({"User":{"Id":Uuid::from_u128(user),"Name":"Viewer"},
