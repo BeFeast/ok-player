@@ -90,6 +90,7 @@ impl Proxy {
             routes: Mutex::new(routes),
             done: done.clone(),
             get: Arc::new(get),
+            stop: Arc::clone(&stop),
             start: if start.is_finite() {
                 start.max(0.0)
             } else {
@@ -104,13 +105,6 @@ impl Proxy {
         });
         let times = Arc::clone(&session.times);
         let primer = Arc::clone(&session);
-        let primer_stop = Arc::clone(&stop);
-        let _ = thread::Builder::new().name("tv-hls-prime".into()).spawn(move || {
-            primer.prime(master_name, master_path);
-            if primer.done.load(Ordering::Acquire) {
-                primer_stop();
-            }
-        });
         let drop_session = Arc::clone(&session);
         let worker = thread::Builder::new()
             .name("tv-hls".into())
@@ -145,6 +139,9 @@ impl Proxy {
                 stop();
             })
             .map_err(|_| Failure::Unavailable)?;
+        let _ = thread::Builder::new().name("tv-hls-prime".into()).spawn(move || {
+            primer.prime(master_name, master_path);
+        });
         Ok(Self {
             times,
             subtitles,
@@ -451,6 +448,7 @@ struct Session {
     routes: Mutex<Routes>,
     done: Arc<AtomicBool>,
     get: Arc<Get>,
+    stop: Arc<dyn Fn() + Send + Sync>,
 }
 
 fn reject(stream: &mut TcpStream, code: &str) -> io::Result<()> {
@@ -476,6 +474,24 @@ fn valid_range(range: &str) -> bool {
 }
 
 impl Session {
+    /// Call upstream only while the proxy is alive. If `Proxy::drop` happens during the
+    /// request, invoke `stop()` again so any server transcode started late is cleaned up.
+    fn call_upstream(
+        &self,
+        path: &str,
+        range: Option<&str>,
+    ) -> Result<Response<ureq::Body>, Failure> {
+        if self.done.load(Ordering::Acquire) {
+            return Err(Failure::Unavailable);
+        }
+        let res = (self.get)(path, range);
+        if self.done.load(Ordering::Acquire) {
+            (self.stop)();
+            return Err(Failure::Unavailable);
+        }
+        res
+    }
+
     fn fetch_playlist(&self, name: &str, path: &str) -> Result<String, ()> {
         let Ok(response) = self.fetch(name, path, None) else {
             return Err(());
@@ -649,7 +665,7 @@ impl Session {
                 (init_pair, seg_pair)
             {
                 let asked = Instant::now();
-                let seg_res = (self.get)(&seg_path, None);
+                let seg_res = self.call_upstream(&seg_path, None);
                 self.times
                     .lock()
                     .unwrap()
@@ -672,7 +688,7 @@ impl Session {
                     return;
                 }
                 let asked = Instant::now();
-                let init_bytes = (self.get)(&init_path, None).ok().and_then(|resp| {
+                let init_bytes = self.call_upstream(&init_path, None).ok().and_then(|resp| {
                     self.times.lock().unwrap().init.get_or_insert(millis(asked));
                     if resp.status().as_u16() != 200 {
                         return None;
@@ -700,7 +716,7 @@ impl Session {
             // Start from 0:00: fetch init header (starts ffmpeg at 0:00), then first segment.
             if let Some((init_name, init_path)) = init_pair {
                 let asked = Instant::now();
-                let init_bytes = (self.get)(&init_path, None).ok().and_then(|resp| {
+                let init_bytes = self.call_upstream(&init_path, None).ok().and_then(|resp| {
                     self.times.lock().unwrap().init.get_or_insert(millis(asked));
                     if resp.status().as_u16() != 200 {
                         return None;
@@ -736,7 +752,7 @@ impl Session {
                     return;
                 }
                 let asked = Instant::now();
-                let seg_res = (self.get)(&seg_path, None);
+                let seg_res = self.call_upstream(&seg_path, None);
                 self.times
                     .lock()
                     .unwrap()
@@ -806,7 +822,7 @@ impl Session {
                 }
             };
             if let Some((seg_name, seg_path)) = listed {
-                let res = (self.get)(&seg_path, None);
+                let res = self.call_upstream(&seg_path, None);
                 let mut first = self.first.lock().unwrap();
                 *first = match res {
                     Ok(response) => {
@@ -824,6 +840,9 @@ impl Session {
             {
                 first = self.first_cv.wait(first).unwrap();
             }
+            if self.done.load(Ordering::Acquire) {
+                return Err(Failure::Unavailable);
+            }
             if matches!(&*first, First::Waiting(waiting, _) if waiting == name)
                 && let First::Waiting(_, response) = std::mem::replace(&mut *first, First::Spent)
             {
@@ -831,7 +850,7 @@ impl Session {
             }
         }
         let asked = Instant::now();
-        let response = (self.get)(path, range);
+        let response = self.call_upstream(path, range);
         let mut times = self.times.lock().unwrap();
         let time = if name.ends_with("/master.m3u8") {
             &mut times.master
@@ -964,10 +983,15 @@ impl Session {
         if playlist {
             let data = match self.take_primed_playlist(name) {
                 Some(data) => data,
-                None => match self.fetch_playlist(name, &path) {
-                    Ok(data) => data,
-                    Err(()) => return reject(&mut stream, "502 Bad Gateway"),
-                },
+                None => {
+                    if self.done.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    match self.fetch_playlist(name, &path) {
+                        Ok(data) => data,
+                        Err(()) => return reject(&mut stream, "502 Bad Gateway"),
+                    }
+                }
             };
             write!(
                 stream,
@@ -992,6 +1016,9 @@ impl Session {
             if !head {
                 stream.write_all(&bytes)?;
             }
+            return Ok(());
+        }
+        if self.done.load(Ordering::Acquire) {
             return Ok(());
         }
         let Ok(response) = self.fetch(name, &path, range) else {
@@ -1104,6 +1131,13 @@ mod tests {
         let part = list.lines().find(|l| l.ends_with(".mp4")).unwrap();
         let first = load(&url, init, "");
         assert!(first.ends_with("\r\n\r\ninit"));
+        // Wait for primer's 0.mp4 call before issuing the explicit Range request so the log order is deterministic.
+        for _ in 0..200 {
+            if calls.lock().unwrap().len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         let segment = load(&url, part, "Range: bytes=2-3\r\nAuthorization: fake\r\n");
         assert!(segment.starts_with("HTTP/1.1 206"));
         assert!(segment.contains("Content-Range: bytes 2-3/8"));
@@ -1855,6 +1889,61 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(300),
             "Proxy::drop blocked on First::Listed upstream I/O: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn waiting_init_does_not_call_upstream_after_drop() {
+        let id = Uuid::new_v4();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let (seg_started_tx, seg_started_rx) = mpsc::channel();
+        let (seg_release_tx, seg_release_rx) = mpsc::channel();
+        let seg_release_rx = Arc::new(Mutex::new(seg_release_rx));
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            22.0,
+            Subtitles::default(),
+            move |path, _| {
+                let name = path.split('?').next().unwrap().rsplit('/').next().unwrap();
+                seen.lock().unwrap().push(name.to_owned());
+                if name == "1.mp4" {
+                    let _ = seg_started_tx.send(());
+                    let _ = seg_release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2));
+                }
+                Ok(Response::new(ureq::Body::builder().data(film(path))))
+            },
+            || {},
+        )
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        let master = load(&url, url.path(), "");
+        let list = load(&url, master.lines().last().unwrap(), "");
+        let init = list
+            .split("URI=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned();
+        seg_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let url_clone = url.clone();
+        let init_thread = thread::spawn(move || load(&url_clone, &init, ""));
+        thread::sleep(Duration::from_millis(50));
+        drop(proxy);
+        let _ = seg_release_tx.send(());
+        let _ = init_thread.join();
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !calls.lock().unwrap().iter().any(|n| n == "-1.mp4"),
+            "waiting -1.mp4 must not hit upstream after drop: {:?}",
+            *calls.lock().unwrap()
         );
     }
 }

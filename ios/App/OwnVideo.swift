@@ -36,6 +36,8 @@ final class OwnVideo: NSObject {
     @ObservationIgnored private var captionNote: UILabel?
     /// Shown while the first frame is loading so the screen never sits blank.
     @ObservationIgnored private var loadingOverlay: UIView?
+    /// Once the current runner has shown a picture, mid-playback buffering uses AVKit's own indicator.
+    @ObservationIgnored private var hadPicture = false
 
     init(session: TVSession, artwork: @escaping (String) async -> Data?) {
         self.session = session
@@ -91,6 +93,7 @@ final class OwnVideo: NSObject {
         controller.updatesNowPlayingInfoCenter = false
         self.runner = runner
         failure = nil
+        hadPicture = false
         presence = VideoPresence()
         rest = VideoRest()
         turns = VideoTurns()
@@ -285,7 +288,10 @@ final class OwnVideo: NSObject {
     }
 
     private func tellLoading(_ runner: VideoRunner, _ controller: AVPlayerViewController) {
-        let show = runner.loading && runner.failure == nil && !isFloating
+        if !runner.loading, session.presentation?.id == runner.request.id, session.opening.picture != nil {
+            hadPicture = true
+        }
+        let show = runner.loading && !hadPicture && runner.failure == nil && !isFloating
         guard show else {
             if let existing = loadingOverlay {
                 loadingOverlay = nil
@@ -384,6 +390,7 @@ final class OwnVideo: NSObject {
     func tryAgain() {
         guard let runner else { return }
         failure = nil
+        hadPicture = false
         presence = VideoPresence()
         runner.tryAgain()
         show(runner.controller)
