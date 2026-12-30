@@ -2446,11 +2446,23 @@ fn fail_round(state: &Rc<RefCell<PlayerState>>, message: &str) {
 }
 
 pub(crate) fn move_playlist_item(state: &Rc<RefCell<PlayerState>>, from: usize, to: usize) -> bool {
-    state.borrow_mut().playlist.reorder(from, to)
+    move_row(state, |queue| queue.reorder(from, to))
 }
 
 pub(crate) fn play_playlist_item_next(state: &Rc<RefCell<PlayerState>>, index: usize) -> bool {
-    state.borrow_mut().playlist.play_next(index)
+    move_row(state, |queue| queue.play_next(index))
+}
+
+fn move_row(
+    state: &Rc<RefCell<PlayerState>>,
+    apply: impl FnOnce(&mut SessionPlaylist) -> bool,
+) -> bool {
+    let mut state = state.borrow_mut();
+    let moved = apply(&mut state.playlist);
+    if moved && let Some(library) = state.library.upgrade() {
+        library.remember_order(&state);
+    }
+    moved
 }
 
 pub(crate) fn remove_playlist_item(state: &Rc<RefCell<PlayerState>>, index: usize) -> bool {
