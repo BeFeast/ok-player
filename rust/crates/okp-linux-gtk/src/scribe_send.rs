@@ -40,6 +40,7 @@ fn how_it_comes(lasting: bool) -> &'static str {
 }
 
 /// Why an attempt ended, for the banner.
+#[derive(Debug, PartialEq, Eq)]
 struct Problem {
     title: &'static str,
     message: String,
@@ -1465,7 +1466,7 @@ mod tests {
             dialog.cancel_sending();
             drop(held);
             let result = glib::MainContext::default().block_on(sending);
-            assert_eq!(result, Err(CANCELED.to_owned()));
+            assert_eq!(result, Err(CANCELED.to_owned().into()));
             assert!(!fetched.load(Ordering::Acquire));
 
             // The next attempt starts clean: its own error, not the old cancel.
