@@ -1346,7 +1346,10 @@ impl Jellyfin {
                     Action::Details { id } => {
                         self.catalogue.title(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
-                        let (versions, multiple) = direct::options::details(server, item)?;
+                        let (versions, multiple) = {
+                            let place = self.viewing.kept_edition(item);
+                            direct::options::details(server, item, place.as_deref())?
+                        };
                         let (lease, mut result) = focus::page(server, item, !multiple)?;
                         self.page_preview = if !multiple && versions.len() == 1 {
                             let key = result["details"]["key"]

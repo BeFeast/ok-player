@@ -78,7 +78,7 @@ fn load(reader: &RawReader, subtitles: bool, audio: bool) {
 fn add(
     reader: &RawReader,
     existing: &[Track],
-    sidecars: Vec<subtitle_sidecars::Sidecar>,
+    mut sidecars: Vec<subtitle_sidecars::Sidecar>,
     kind: TrackKind,
 ) {
     let (command, flag, languages, untagged) = match kind {
@@ -93,6 +93,10 @@ fn add(
         .ok()
         .flatten()
         .unwrap_or_default();
+    // A subtitle that the viewer opened with the film stays on.
+    if kind == TrackKind::Subtitle && !existing.iter().any(|it| it.kind == kind && it.external) {
+        subtitle_sidecars::prefer_language(&mut sidecars, &preferred);
+    }
     for sidecar in sidecars {
         if existing.iter().any(|track| {
             track.kind == kind
@@ -110,6 +114,9 @@ fn add(
         ) else {
             continue;
         };
+        // As for audio: such a track does not come on for being external. A file beside the film
+        // does, whatever its language; `prefer_language` has seen to that above.
+        let flag = if sidecar.offered_only { c"auto" } else { flag };
         let args = [
             command.as_ptr(),
             path.as_ptr(),

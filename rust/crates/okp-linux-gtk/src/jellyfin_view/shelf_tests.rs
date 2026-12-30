@@ -817,6 +817,21 @@ fn only_the_text_that_stays_in_the_filter_is_searched_for() {
         assert_eq!(searched().len(), failed + 1);
         assert!(!status.is_visible(), "{}", status.text());
 
+        // Other folders are hidden, and the search for it fails: what was found can be in one.
+        let found = || {
+            let model = player.library.model.borrow();
+            let found = model.found.as_ref().unwrap();
+            (found.rows.len(), found.error.is_some())
+        };
+        assert_eq!(found(), (1, false));
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.search_again();
+        player.until("the repeated search fails", || found().1);
+        assert_eq!(found().0, 0);
+        assert!(status.is_visible(), "nothing says that the search failed");
+        server.host.away.store(false, Ordering::SeqCst);
+        let failed = searched().len() - 1;
+
         // "This computer" has nothing to search in, nor a grid.
         type_in("night");
         player.library.open_root(COMPUTER_ID);
@@ -1024,8 +1039,18 @@ fn film_has_loaded(player: &Player) {
         };
         events.into_iter().any(|event| {
             let entry = event.playlist_entry_id;
+            if crate::playlist_ops::is_stale_engine_entry(&player.state, entry) {
+                return false;
+            }
+            if let okp_mpv::MpvEvent::EndFile {
+                reason: okp_mpv::EndFileReason::Error(error),
+                diagnostic_messages,
+                ..
+            } = &event.event
+            {
+                panic!("the film did not open: {error:?}, {diagnostic_messages:?}");
+            }
             matches!(event.event, okp_mpv::MpvEvent::FileLoaded { .. })
-                && !crate::playlist_ops::is_stale_engine_entry(&player.state, entry)
         })
     });
     player.until("the film plays", || {

@@ -2,6 +2,7 @@
 //! here. Revalidate IDs through the live account before displaying a mark.
 
 use super::{Failure, LIMIT, RemoteDismissals, digest};
+use crate::jellyfin::direct::same_file::SameFile;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -165,11 +166,10 @@ impl Pages {
         self.book.marks.iter().find(|mark| mark.item == id)
     }
 
-    pub(super) fn edition(&self, id: Uuid, revision: &str) -> Option<&Mark> {
-        self.book
-            .marks
-            .iter()
-            .find(|mark| mark.item == id && mark.revision == revision)
+    /// The last place in this file of a title.
+    pub(super) fn place_in(&self, id: Uuid, file: &SameFile) -> Option<&Mark> {
+        let mut marks = self.book.marks.iter();
+        marks.find(|mark| mark.item == id && file.has(&mark.revision))
     }
 }
 
@@ -396,16 +396,18 @@ impl Profile {
         Ok(())
     }
 
-    /// The last place comes first. One that had to wait goes behind those that are `newer`.
+    /// The last place comes first. One that had to wait goes behind those that are `newer`. A file
+    /// has one place, so this one replaces any that `file` has under a former name.
     pub(super) fn record(
         &mut self,
         mark: Mark,
+        file: &SameFile,
         newer: impl Fn(&Mark) -> bool,
     ) -> Result<(), Failure> {
         self.pages
             .book
             .marks
-            .retain(|m| m.item != mark.item || m.revision != mark.revision);
+            .retain(|m| m.item != mark.item || !file.has(&m.revision));
         let marks = &mut self.pages.book.marks;
         let index = marks.iter().rposition(newer).map_or(0, |last| last + 1);
         marks.insert(index, mark);

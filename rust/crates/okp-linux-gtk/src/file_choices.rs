@@ -391,6 +391,30 @@ fn hand_over(state: &mut PlayerState) {
     }
 }
 
+/// Hebrew and Arabic files are often typed for players that lay every line out from the left, with
+/// the full stop before the sentence. Those get that layout, and all others follow their text. The
+/// file is read on another thread. Runs with every engine poll.
+pub(crate) fn follow_text_direction(state: &mut PlayerState) {
+    let generation = state.source_generation;
+    let Some(mpv) = state.mpv.as_ref() else {
+        return;
+    };
+    if !mpv.offers_subtitle_text_direction() {
+        return;
+    }
+    let shown = okp_session::ShownSubtitle::among(&mpv.observed_tracks());
+    state
+        .text_direction
+        .get_or_insert_with(|| {
+            // The next poll takes the answer.
+            okp_session::text_direction::TextDirection::new(std::sync::Arc::new(|| {}))
+        })
+        .update(generation, shown, |layout| {
+            mpv.set_subtitle_layout(layout)
+                .map_err(|error| error.to_string())
+        });
+}
+
 /// The film of a server that is on, as the rules for its subtitles see it.
 fn playing(state: &mut PlayerState) -> Option<Playing> {
     if state.lanes.active() != MediaLane::Video

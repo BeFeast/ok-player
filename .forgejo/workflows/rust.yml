@@ -461,6 +461,10 @@ jobs:
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/linux-scenes.Tests.py
 
+      - name: A process left after a display check is named
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/linux-child-subreaper.Tests.py
+
       - name: Night GUI QA driver policy tests
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/ok-player-night-gui-qa.Tests.sh

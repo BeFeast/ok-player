@@ -55,7 +55,7 @@ final class RemoteHostStateTests: XCTestCase {
         let entries = try SessionJSON.makeDecoder().decode([RemoteEvent.Entry].self, from: Data(json.utf8))
         XCTAssertEqual(entries.compactMap(\.event), [
             .command(.skip(-10)), .command(.mute(true)),
-            .play(PhonePlay(id: "r", title: "Film", media: .init(source: .jellyfin, item: "x", position: 30), resume: true)),
+            .play(PhonePlay(id: "r", title: "Film", media: .init(source: .jellyfin, item: "x"), resume: true)),
             .showPairing(PairingPrompt(pairingId: "p", clientName: "Phone", code: "012345", expiresIn: 60)),
             .hidePairing("p"),
         ])
@@ -82,7 +82,7 @@ final class JellyfinPhonePlayTests: XCTestCase {
     }
 
     private func choose(fromStart: Bool = false, wanted: @escaping () -> Bool = { true }) {
-        library.playChosen("film", position: 30, fromStart: fromStart, wanted: wanted, failed: { self.failure = $0 }) {
+        library.playChosen("film", fromStart: fromStart, wanted: wanted, failed: { self.failure = $0 }) {
             self.opened = ($0, $1)
         }
     }
@@ -103,16 +103,43 @@ final class JellyfinPhonePlayTests: XCTestCase {
         XCTAssertNil(failure)
     }
 
-    func testSeveralVersionsPlayTheFirstOne() throws {
+    private func twoVersions() throws -> JellyfinReply {
+        JellyfinReply(versions: try JSONDecoder().decode(
+            [JellyfinVersion].self, from: Data(#"[{"id":"a","label":"4K"},{"id":"b","label":"HD"}]"#.utf8)))
+    }
+
+    func testSeveralVersionsPlayTheFirstOneWhereItStoppedItself() throws {
         library.connect(password: "fixture")
-        let two = try JSONDecoder().decode([JellyfinVersion].self, from: Data(#"[{"id":"a","label":"4K"},{"id":"b","label":"HD"}]"#.utf8))
-        answer = { $0["version"] == nil ? JellyfinReply(versions: two) : JellyfinReply(stream: "okpjellyfin://1/Film.mkv") }
+        let two = try twoVersions()
+        var place: Double? = 12
+        answer = { $0["version"] == nil ? two : JellyfinReply(stream: "okpjellyfin://1/Film.mkv", resumeAt: place) }
         choose()
         XCTAssertEqual(plays.last?["version"] as? String, "a")
-        XCTAssertEqual(opened?.start, 30, "the point the phone showed")
+        XCTAssertEqual(opened?.start, 12)
         XCTAssertEqual(library.playbackEdition(for: opened?.source)?.version, "a")
         choose(fromStart: true)
         XCTAssertEqual(opened?.start, 0)
+        // The 30 seconds of the list belong to a file that is gone (#1795).
+        for unknown in [0, nil] as [Double?] {
+            place = unknown
+            opened = nil
+            choose()
+            XCTAssertEqual(opened?.start, 0)
+        }
+        XCTAssertNil(failure)
+    }
+
+    func testAPlaceClearedWhileTheVersionOpensDoesNotComeBack() throws {
+        library.connect(password: "fixture")
+        let two = try twoVersions()
+        answer = { [unowned self] request in
+            guard request["version"] != nil else { return two }
+            library.clearViewingHistory()
+            return JellyfinReply(stream: "okpjellyfin://1/Film.mkv", resumeAt: 30)
+        }
+        choose()
+        XCTAssertEqual(opened?.start, 0)
+        XCTAssertNil(failure)
     }
 
     func testAFailureReachesThePhoneAndLeavesTheOpenPage() {
@@ -278,7 +305,7 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         }
         func film() async throws {
             let before = client.store.snapshot.source
-            app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", position: 0, fromStart: true, wanted: { true },
+            app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", fromStart: true, wanted: { true },
                                            failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
             try await wait("both server tracks are in the menu") {
                 client.store.snapshot.source != before && subtitles.count == 3
@@ -349,7 +376,7 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             return shown
         }
         var before = client.store.snapshot.source
-        library.playChosen("c30fc5b63d8e4a96a5a930e70298a452", position: 0, fromStart: true, wanted: { true },
+        library.playChosen("c30fc5b63d8e4a96a5a930e70298a452", fromStart: true, wanted: { true },
                            failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
         _ = try await settled(after: before)
         guard case .tracks(let view)? = client.query(.tracks) else { return XCTFail("no tracks") }
@@ -439,7 +466,7 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             return await JellyfinSubtitleReply.read(source, -1)
         }
         let library = app.jellyfinLibrary, id = "c30fc5b63d8e4a96a5a930e70298a452"
-        library.playChosen(id, position: 0, fromStart: true, wanted: { true }, failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
+        library.playChosen(id, fromStart: true, wanted: { true }, failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
         try await wait("the first film plays in Russian") { subtitles.count == 3 && subtitles.last?.selected == true }
         for choice in [-1, 0] {
             let before = client.store.snapshot.source
@@ -480,7 +507,7 @@ final class RemotePlayerEndToEndTests: XCTestCase {
     func testAChoiceRightBeforeAPrivateSessionIsKept() async throws {
         try await signIn(try makeMedia(seconds: 120), seconds: 120)
         app.followSubtitleCommands(of: client)
-        app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", position: 0, fromStart: true, wanted: { true },
+        app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", fromStart: true, wanted: { true },
                                        failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
         try await wait("both server tracks are in the menu") { subtitles.count == 3 }
         try await Task.sleep(nanoseconds: 500_000_000)
@@ -531,7 +558,7 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         }
         func fromLibrary() async throws {
             let before = client.store.snapshot.source
-            library.playChosen(id, position: 0, fromStart: true, wanted: { true }, failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
+            library.playChosen(id, fromStart: true, wanted: { true }, failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
             try await opened(after: before)
         }
         func fromPlaylist() async throws {
@@ -613,7 +640,7 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             var labels: [String?] = []
             for text in [good, damaged] {
                 let before = client.store.snapshot.source
-                app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", position: 0, fromStart: true, wanted: { true },
+                app.jellyfinLibrary.playChosen("c30fc5b63d8e4a96a5a930e70298a452", fromStart: true, wanted: { true },
                                                failed: { XCTFail($0) }) { [app] in _ = app?.play($0, resumeFrom: $1) }
                 try await wait("the film opens with its tracks") { client.store.snapshot.source != before && subtitles.count == 3 }
                 let folder = root.appendingPathComponent(UUID().uuidString), file = folder.appendingPathComponent(name)
@@ -824,7 +851,7 @@ final class RemotePlayerEndToEndTests: XCTestCase {
 
     func testAnAddressTheSessionRefusesIsAFailureForThePhone() {
         var failure: String?
-        let media = PhonePlay.Media(source: .youtube, item: nil, position: nil, url: "not an address")
+        let media = PhonePlay.Media(source: .youtube, item: nil, url: "not an address")
         app.play(PhonePlay(id: "r", title: "", media: media, resume: true), wanted: { true }) { failure = $0 }
         XCTAssertNotNil(failure)
         XCTAssertEqual(client.store.snapshot.status, .idle)
