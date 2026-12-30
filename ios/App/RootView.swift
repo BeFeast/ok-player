@@ -45,7 +45,7 @@ struct RootView: View {
         if !isReady {
             LibraryGate().modifier(TabChrome())
         } else if let tab = model.tabs.first(where: { $0.kind == kind }) {
-            LibraryTab(tab: tab).id(model.link.player?.id).modifier(TabChrome())
+            LibraryTab(tab: tab).id(model.listsID).modifier(TabChrome())
         } else {
             LibraryGate(isEmpty: true).modifier(TabChrome())
         }
@@ -53,7 +53,7 @@ struct RootView: View {
 
     @ViewBuilder private var search: some View {
         if isReady, !model.searchSources.isEmpty {
-            SearchTab(sources: model.searchSources).id(model.link.player?.id).modifier(TabChrome())
+            SearchTab(sources: model.searchSources).id(model.listsID).modifier(TabChrome())
         } else {
             LibraryGate(isEmpty: isReady).modifier(TabChrome())
         }
