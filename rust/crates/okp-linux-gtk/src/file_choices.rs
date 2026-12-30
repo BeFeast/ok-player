@@ -445,6 +445,8 @@ pub(crate) fn park_server_subtitles(state: &mut PlayerState) {
 
 /// The files of a parked film go when it is not the one that would come back. One of the last start
 /// can wait there for its account to sign in again, but its files are of the account that has gone.
+/// One that was opened since keeps its files when the server has ended the sign-in: it is still the
+/// same viewing, and only the same account brings it back. Sign out ends it.
 pub(crate) fn drop_files_of_gone_film(state: &mut PlayerState) {
     let row = state.lanes.parked().map(|parked| parked.queue.list());
     let row = row.and_then(|list| list.current());
@@ -504,6 +506,18 @@ pub(crate) fn add_server_subtitles(state: &mut PlayerState) {
     }
     if !state.choices.file.loaded {
         return; // the engine still has the film before
+    }
+    if state.server_subtitles.is_unchecked()
+        && let Some(film) = state.current_url.as_deref()
+    {
+        state.server_film.ask(film);
+        if let Some(listing) = &state.server_film.listing {
+            let tracks = listing.tracks.as_ref().map(|tracks| {
+                let named = tracks.iter().map(|it| (it.index, it.language.as_str()));
+                named.collect::<Vec<_>>()
+            });
+            state.server_subtitles.keep_only(tracks.as_deref());
+        }
     }
     if state.server_subtitles.is_busy() || state.choices.file.awaited_secondary.is_some() {
         hand_over(state);
@@ -637,6 +651,7 @@ fn playing(state: &mut PlayerState) -> Option<Playing> {
         again: state.server_film.again,
         selected: first_subtitle(mpv),
         served: served.collect(),
+        waiting: state.server_subtitles.waiting().collect(),
         listing,
         loads: loads(state),
         failed: state.server_subtitles.failed().to_vec(),

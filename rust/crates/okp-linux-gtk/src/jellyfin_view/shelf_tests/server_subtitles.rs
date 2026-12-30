@@ -312,3 +312,148 @@ fn the_engine_does_not_have_one_track_as_both_subtitles() {
         has(&player, Some("heb"), Some("eng"), "it is free now");
     });
 }
+
+/// Nobody picks anything in the film that loads again: its subtitles came on, or stayed off, by
+/// themselves.
+fn what_came_on_by_itself_stays_in_a_private_session(load_again: fn(&Player)) {
+    on_gtk_thread(move || {
+        for (chosen, next) in [(Some("rus"), false), (Some("rus"), true), (None, false)] {
+            let films = [FILM, OTHER].map(|id| with_files(id, &[HEBREW, RUSSIAN]));
+            let server = Server::start(films.to_vec());
+            let folder = tempfile::tempdir().unwrap();
+            let player = start_player(&server, folder.path());
+            let languages = Some("he,heb");
+            player
+                .state
+                .borrow_mut()
+                .settings
+                .set_subtitle_default_language(languages);
+            open_on_page(&player, &[FILM, OTHER]);
+            film_has_loaded(&player);
+            there(&player, &["heb", "rus"]);
+            match chosen {
+                Some(language) => pick(&player, TrackSlot::Subtitle, language),
+                None => {
+                    let slot = TrackSlot::Subtitle;
+                    assert!(crate::file_choices::pick_track(&player.state, slot, None));
+                }
+            }
+            has(&player, chosen, None, "it is chosen");
+            if next {
+                go_to_next_row(&player);
+            } else {
+                open_on_page(&player, &[FILM, OTHER]);
+            }
+            film_has_loaded(&player);
+            there(&player, &["heb", "rus"]);
+            has(&player, chosen, None, "it is so by itself");
+            crate::playback::switch_private_session(&player.state);
+            let before = asked(&server);
+            load_again(&player);
+            there(&player, &["heb", "rus"]);
+            let what = format!("{chosen:?}, the next episode: {next}");
+            has(&player, chosen, None, &what);
+            assert_eq!(asked(&server), before, "nothing is asked for in one");
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_came_on_by_itself_stays_in_a_private_session_after_retry() {
+    what_came_on_by_itself_stays_in_a_private_session(retry);
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_came_on_by_itself_stays_in_a_private_session_after_a_song() {
+    what_came_on_by_itself_stays_in_a_private_session(song_and_back);
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_that_was_on_its_way_comes_on_after_the_private_session_also_after_retry() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![with_files(FILM, &[HEBREW, RUSSIAN])]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["heb", "rus"]);
+        pick(&player, TrackSlot::Subtitle, "rus");
+        has(&player, Some("rus"), None, "it is on");
+        let slow = &server.host.slow_subtitles;
+        slow.lock().unwrap().insert("1".to_owned());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["heb"]);
+        crate::playback::switch_private_session(&player.state);
+        slow.lock().unwrap().clear();
+        retry(&player);
+        there(&player, &["heb"]);
+        has(&player, None, None, "Russian is not there");
+        crate::playback::switch_private_session(&player.state);
+        there(&player, &["heb", "rus"]);
+        has(&player, Some("rus"), None, "it is remembered");
+    });
+}
+
+/// The server has another file under a number by the time that the film loads again.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_that_the_server_counts_anew_is_not_taken_for_another() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![with_files(FILM, &[HEBREW, RUSSIAN])]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["heb", "rus"]);
+        crate::playback::switch_private_session(&player.state);
+        player.play_song("song.wav");
+        film_has_loaded(&player);
+        server.change(FILM, |film| {
+            let files = [(0, "eng"), RUSSIAN, (2, "heb")];
+            film["MediaStreams"] = with_files(FILM, &files)["MediaStreams"].clone();
+        });
+        player.return_to_film();
+        player.settle();
+        film_has_loaded(&player);
+        after_polls(&player, "only the same one is left", || {
+            subtitles_of(&player).0 == ["rus"]
+        });
+        server.host.damaged_subtitles.lock().unwrap().clear();
+        crate::playback::switch_private_session(&player.state);
+        there(&player, &["rus", "eng", "heb"]);
+        assert_eq!(subtitles_of(&player).0.len(), 3);
+    });
+}
+
+/// The server has ended the sign-in. The parked film can come back once the account is back.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_parked_film_keeps_its_files_when_the_sign_in_expires_but_not_after_sign_out() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![with_files(FILM, &[HEBREW, RUSSIAN])]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = start_player(&server, folder.path());
+        open_on_page(&player, &[FILM]);
+        film_has_loaded(&player);
+        there(&player, &["heb", "rus"]);
+        let files = files(&player);
+        player.play_song("song.wav");
+        film_has_loaded(&player);
+        server.host.expired.store(true, Ordering::SeqCst);
+        player.return_to_film();
+        player.settle();
+        assert!(!player.library.is_signed_in());
+        player.poll();
+        assert_eq!(on_disk(&files), 2, "it is still the same viewing");
+        server.host.expired.store(false, Ordering::SeqCst);
+        player.sign_in(&server);
+        player.poll();
+        assert_eq!(on_disk(&files), 2, "the same account is back");
+        player.library.leave_account(false);
+        assert_eq!(on_disk(&files), 0);
+    });
+}

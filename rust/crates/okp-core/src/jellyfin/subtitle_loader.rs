@@ -129,6 +129,11 @@ fn remove_left_behind_in(folder: &Path) {
     }
 }
 
+/// Asks for the list, or for one file. It is told whether the reader still goes on.
+trait Read: Fn(Option<i32>, &dyn Fn() -> bool) -> Option<Value> + Send + 'static {}
+
+impl<T: Fn(Option<i32>, &dyn Fn() -> bool) -> Option<Value> + Send + 'static> Read for T {}
+
 #[derive(Debug)]
 struct Job {
     cancelled: Arc<AtomicBool>,
@@ -152,6 +157,8 @@ pub struct SubtitleLoader {
     given_at: Option<Instant>,
     /// The reader came to its end: there is nothing more to ask for.
     complete: bool,
+    /// The film has loaded again, and nobody has compared the files with what it lists now.
+    unchecked: bool,
 }
 
 impl SubtitleLoader {
@@ -159,28 +166,34 @@ impl SubtitleLoader {
     /// is still on its way for the film before is dropped.
     pub fn begin(&mut self, location: &str) {
         let location = location.to_owned();
-        self.begin_with(move |index| subtitles::subtitle_as_written(&location, index));
+        self.clear();
+        self.read_with(move |index, goes_on| {
+            subtitles::subtitle_as_written_while(&location, index, goes_on)
+        });
     }
 
+    #[cfg(test)]
     fn begin_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
         self.clear();
-        self.read_with(read);
+        self.read_with(move |index, _| read(index));
     }
 
     /// Ask for what [`Self::stop`] left out of the film at `location`, or for all of it when
     /// nothing was asked for. What is there stays and does not come again.
     pub fn resume(&mut self, location: &str) {
         let location = location.to_owned();
-        self.resume_with(move |index| subtitles::subtitle_as_written(&location, index));
+        self.resume_with(move |index, goes_on| {
+            subtitles::subtitle_as_written_while(&location, index, goes_on)
+        });
     }
 
-    fn resume_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
+    fn resume_with(&mut self, read: impl Read) {
         if self.job.is_none() && !self.complete {
             self.read_with(read);
         }
     }
 
-    fn read_with(&mut self, read: impl Fn(Option<i32>) -> Option<Value> + Send + 'static) {
+    fn read_with(&mut self, read: impl Read) {
         self.failed.clear();
         let here: Vec<i32> = self.files.iter().map(ServerSubtitle::index).collect();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -189,7 +202,10 @@ impl SubtitleLoader {
         let started = std::thread::Builder::new()
             .name("okp-server-subtitles".to_owned())
             .spawn(move || {
-                let Some(listing) = read(None) else { return };
+                let goes_on = || !stop.load(Ordering::Acquire);
+                let Some(listing) = read(None, &goes_on) else {
+                    return;
+                };
                 // One at a time: the film and its seeks need the connection more.
                 for track in listing["tracks"].as_array().into_iter().flatten() {
                     let index = track["index"]
@@ -201,13 +217,13 @@ impl SubtitleLoader {
                     if here.contains(&index) {
                         continue;
                     }
-                    if stop.load(Ordering::Acquire) {
+                    if !goes_on() {
                         return;
                     }
                     // A file that cannot be read costs only itself.
-                    let reply = read(Some(index)).unwrap_or_default();
+                    let reply = read(Some(index), &goes_on).unwrap_or_default();
                     // Nothing comes to the disk after a stop: a private session can have begun.
-                    if stop.load(Ordering::Acquire) {
+                    if !goes_on() {
                         return;
                     }
                     let file = ["ass", "srt"].iter().find_map(|format| {
@@ -229,6 +245,9 @@ impl SubtitleLoader {
     /// any order, and they are in that of the server.
     pub fn next_file(&mut self, has: impl FnOnce(&Path) -> bool) -> Option<&ServerSubtitle> {
         self.take_in();
+        if self.unchecked {
+            return None;
+        }
         let next = self.files.get(self.given)?;
         if let (Some(at), Some(last)) = (self.given_at, self.given.checked_sub(1))
             && at.elapsed() < ENGINE_WAIT
@@ -275,6 +294,28 @@ impl SubtitleLoader {
     pub fn loads_again(&mut self) {
         self.stop();
         (self.given, self.given_at) = (0, None);
+        self.unchecked = true;
+    }
+
+    /// Whether the files wait for [`Self::keep_only`].
+    #[must_use]
+    pub fn is_unchecked(&self) -> bool {
+        self.unchecked
+    }
+
+    /// The film that has loaded again lists these files now, by number and language. The server can
+    /// have counted anew: a file that is not among them is not what its number says, and goes. None
+    /// when the film does not tell.
+    pub fn keep_only(&mut self, listed: Option<&[(i32, &str)]>) {
+        self.unchecked = false;
+        let Some(listed) = listed else { return };
+        let is_listed = |file: &ServerSubtitle| listed.contains(&(file.index, &file.language));
+        self.files.retain(is_listed);
+        self.failed
+            .retain(|failed| listed.iter().any(|(index, _)| index == failed));
+        self.complete &= listed.iter().all(|(index, _)| {
+            self.failed.contains(index) || self.files.iter().any(|file| file.index == *index)
+        });
     }
 
     /// The film is gone, and its files with it.
@@ -285,6 +326,14 @@ impl SubtitleLoader {
     /// The files that the engine was given, by the numbers of the server.
     pub fn given(&self) -> impl Iterator<Item = &ServerSubtitle> {
         self.files.iter().take(self.given)
+    }
+
+    /// The numbers of the files that are here and that the engine still gets.
+    pub fn waiting(&self) -> impl Iterator<Item = i32> {
+        self.files
+            .iter()
+            .skip(self.given)
+            .map(ServerSubtitle::index)
     }
 
     /// Those that could not be read.
@@ -423,7 +472,7 @@ mod tests {
         assert!(!loader.is_busy());
 
         let (asked, log) = mpsc::channel();
-        let read = move |index: Option<i32>| {
+        let read = move |index: Option<i32>, _: &dyn Fn() -> bool| {
             let _ = asked.send(index);
             Some(index.map_or_else(listing, |_| json!({"srt":SRT})))
         };
@@ -451,9 +500,60 @@ mod tests {
         assert_eq!(log.try_iter().count(), 4);
         loader.loads_again();
         assert_eq!(loader.given().count(), 0, "the engine has none of them");
+        assert!(loader.next_file(|_| true).is_none(), "nobody has looked");
+        assert!(loader.is_unchecked());
+        loader.keep_only(Some(&[(0, "heb"), (1, "rus"), (3, "eng")]));
+        assert_eq!(loader.waiting().collect::<Vec<_>>(), [0, 1, 3]);
         assert_eq!(all(&mut loader), [0, 1, 3]);
         assert!(loader.given().map(ServerSubtitle::path).eq(&paths));
         assert_eq!(log.try_iter().count(), 0);
+        assert!(loader.complete);
+        loader.loads_again();
+        loader.keep_only(None);
+        assert_eq!(all(&mut loader), [0, 1, 3], "the film does not tell");
+    }
+
+    #[test]
+    fn a_file_whose_number_is_that_of_another_now_goes_and_the_new_one_is_asked_for() {
+        let mut loader = SubtitleLoader::default();
+        loader.begin_with(|index| Some(index.map_or_else(listing, |_| json!({"srt":SRT}))));
+        assert_eq!(all(&mut loader), [0, 1, 3]);
+        let hebrew = loader.files[0].path().to_owned();
+        loader.loads_again();
+        loader.keep_only(Some(&[(0, "ukr"), (1, "rus"), (3, "eng")]));
+        assert!(!hebrew.exists());
+        assert_eq!(all(&mut loader), [1, 3]);
+        let (asked, log) = mpsc::channel();
+        loader.resume_with(move |index: Option<i32>, _: &dyn Fn() -> bool| {
+            let _ = asked.send(index);
+            Some(index.map_or_else(
+                || json!({"tracks":[{"index":0,"language":"ukr"},{"index":1,"language":"rus"}]}),
+                |_| json!({"srt":SRT}),
+            ))
+        });
+        assert_eq!(all(&mut loader), [0]);
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), [None, Some(0)]);
+    }
+
+    /// A styled file can take two requests, and the second is not made after a stop.
+    #[test]
+    fn a_reader_hears_of_the_stop_within_a_file() {
+        let (told, heard) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let mut loader = SubtitleLoader::default();
+        loader.read_with(move |index: Option<i32>, goes_on: &dyn Fn() -> bool| {
+            if index.is_some() {
+                let _ = told.send(goes_on());
+                let _ = wait.recv();
+                let _ = told.send(goes_on());
+            }
+            Some(listing())
+        });
+        assert_eq!(heard.recv(), Ok(true));
+        loader.stop();
+        go.send(()).unwrap();
+        assert_eq!(heard.recv(), Ok(false));
+        assert!(heard.recv().is_err(), "and it ends");
     }
 
     #[cfg(unix)]

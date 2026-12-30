@@ -58,6 +58,7 @@ impl Player {
                 tracks: vec![],
                 selected: None,
                 served: vec![],
+                waiting: vec![],
                 listing: None,
                 loads: Loads::Yes,
                 failed: vec![],
@@ -1635,4 +1636,203 @@ fn a_film_that_opens_in_a_private_session_takes_nothing_remembered_after_it() {
     player.arrive(HEBREW);
     player.arrive(RUSSIAN);
     assert_eq!(player.on(), None);
+}
+
+/// How a film comes to subtitles that nobody chooses in it.
+const BY_ITSELF: [&str; 3] = ["remembered", "of the episode before", "off"];
+
+/// A film whose subtitles come on, or stay off, by themselves, before any file has come.
+fn film_by_itself(way: &str) -> Player {
+    let mut player = Player::new("he,heb");
+    player.open(&["eng"]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    player.choose((way != "off").then_some(3));
+    if way == "of the episode before" {
+        player.next("two", &["eng"]);
+    } else {
+        player.open(&["eng"]);
+    }
+    player
+}
+
+impl Player {
+    /// Retry in a private session: the engine gets the files that were there, one after another.
+    fn load_again_with(&mut self, files: &[(i32, &str)]) {
+        let listing = Some(self.listing());
+        self.now.opening += 1;
+        self.now.again = true;
+        self.now.waiting = files.iter().map(|file| file.0).collect();
+        self.load(&["eng"], listing);
+        for file in files {
+            self.now.waiting.remove(0);
+            self.arrive(*file);
+        }
+    }
+}
+
+/// #1753: none of these was chosen in this playback, so only the playback itself can tell.
+#[test]
+fn what_came_on_by_itself_is_on_again_when_the_film_loads_again_in_a_private_session() {
+    for way in BY_ITSELF {
+        let mut player = film_by_itself(way);
+        let on = (way != "off").then_some(3);
+        player.arrive(HEBREW);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), on, "{way}");
+        let kept = player.kept("two");
+        player.private_session();
+        assert_eq!(player.on(), on, "{way}");
+        // More than once, and also after the session: the film stays one of nobody.
+        for _ in 0..2 {
+            player.load_again_with(&[HEBREW, RUSSIAN]);
+            assert_eq!(player.on(), on, "{way}");
+            let hebrew = Action::Select(Some(2));
+            assert!(!player.sent.contains(&hebrew), "{way}: no other meanwhile");
+        }
+        player.private_session_ends();
+        player.load_again_with(&[]);
+        player.arrive(HEBREW);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), on, "{way}");
+        assert_eq!(player.kept("two"), kept, "nobody chose it");
+        // Another one that the viewer opens has nothing of it.
+        player.now.again = false;
+        player.open(&["eng"]);
+        player.arrive(HEBREW);
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), Some(2), "{way}");
+    }
+}
+
+#[test]
+fn a_file_that_was_on_its_way_before_the_session_comes_on_after_it_also_when_the_film_loads_again()
+{
+    for way in ["remembered", "of the episode before"] {
+        let mut player = film_by_itself(way);
+        player.arrive(HEBREW);
+        assert_eq!(player.on(), Some(1), "{way}: Russian is still to come");
+        player.private_session();
+        assert_eq!(player.on(), Some(2), "{way}: that of Settings is there");
+        player.load_again_with(&[HEBREW]);
+        assert_eq!(player.on(), Some(2), "{way}");
+        player.private_session_ends();
+        player.arrive(RUSSIAN);
+        assert_eq!(player.on(), Some(3), "{way}");
+    }
+}
+
+#[test]
+fn a_choice_in_the_private_session_wins_over_what_came_on_by_itself() {
+    for way in BY_ITSELF {
+        let mut player = film_by_itself(way);
+        player.arrive(HEBREW);
+        player.arrive(RUSSIAN);
+        player.private_session();
+        player.choose(Some(2));
+        player.load_again_with(&[HEBREW, RUSSIAN]);
+        assert_eq!(player.on(), Some(2), "{way}");
+    }
+}
+
+#[test]
+fn a_remembered_delay_is_there_again_when_the_film_loads_again_in_a_private_session() {
+    let mut player = Player::new("");
+    player.open(&["eng"]);
+    player.set_delay(1.5);
+    player.look();
+    player.open(&["eng"]);
+    assert_eq!(player.now.delay, 1.5);
+    player.private_session();
+    player.load_again_with(&[]);
+    assert_eq!(player.now.delay, 1.5);
+}
+
+#[test]
+fn where_settings_load_nothing_a_remembered_file_keeps_nobody_waiting() {
+    let mut player = Player::new("he,heb");
+    player.open(&["eng"]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    player.choose(Some(3));
+    player.now.loads = Loads::No;
+    player.open(&["eng", "rus"]);
+    assert_eq!(player.on(), Some(2));
+}
+
+/// Hebrew is that of Settings, and Russian fails at first.
+#[test]
+fn the_language_of_the_episode_before_comes_back_when_its_file_can_be_read() {
+    let mut player = film_by_itself("of the episode before");
+    player.fail(&[RUSSIAN.0]);
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(2));
+    player.private_session();
+    player.private_session_ends();
+    player.fail(&[]);
+    assert_eq!(player.on(), Some(2), "it is still on its way");
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(3));
+}
+
+#[test]
+fn the_choice_on_the_page_goes_before_a_remembered_one_also_when_both_failed() {
+    let english = (5, "eng");
+    // Whichever comes first, the subtitles change once.
+    for (order, on) in [
+        ([RUSSIAN, english], RUSSIAN),
+        ([english, RUSSIAN], RUSSIAN),
+        ([english, english], english), // Russian fails again
+    ] {
+        let mut player = Player::new("he,heb");
+        player.server = vec![listed(HEBREW, 0), listed(RUSSIAN, 0), listed(english, 0)];
+        player.open(&[]);
+        player.arrive(english);
+        player.choose(Some(1));
+        let (index, language) = (RUSSIAN.0, RUSSIAN.1.to_owned());
+        player.page(&[], Chosen::Missing { index, language });
+        player.fail(&[RUSSIAN.0, english.0]);
+        player.arrive(HEBREW);
+        assert_eq!(player.on(), Some(1));
+        player.sent.clear();
+        player.fail(&[]);
+        player.arrive(order[0]);
+        if order[0] == order[1] {
+            player.fail(&[RUSSIAN.0]);
+        } else {
+            player.arrive(order[1]);
+        }
+        assert_eq!(player.now.selected_file(), Some(path(on).as_str()));
+        assert_eq!(player.sent.len(), 1, "{:?}", player.sent);
+    }
+}
+
+/// A file added by hand is not there any more, but it was a choice all the same.
+#[test]
+fn a_file_that_the_viewer_added_ends_what_came_on_by_itself() {
+    let mut player = film_by_itself("remembered");
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    player.private_session();
+    player.add_file(MINE);
+    player.load_again_with(&[HEBREW, RUSSIAN]);
+    assert_eq!(player.on(), Some(2), "that of Settings");
+}
+
+/// The files that were kept come one after another, and the remembered one is the second.
+#[test]
+fn of_two_files_in_one_language_the_remembered_one_is_on_again_in_a_private_session() {
+    let (first, second) = ((1, "rus"), (2, "rus"));
+    let mut player = Player::new("");
+    player.server = vec![listed(first, 0), listed(second, 0)];
+    player.open(&["eng"]);
+    player.arrive(first);
+    player.arrive(second);
+    player.choose(Some(3));
+    player.open(&["eng"]);
+    player.arrive(first);
+    player.arrive(second);
+    player.private_session();
+    player.load_again_with(&[first, second]);
+    assert_eq!(player.on(), Some(3));
 }

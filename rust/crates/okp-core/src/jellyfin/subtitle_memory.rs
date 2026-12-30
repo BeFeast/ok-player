@@ -193,6 +193,8 @@ pub struct Playing {
     pub selected: Option<i64>,
     /// The files of the server that were handed to the engine, by the server's numbers.
     pub served: Vec<(i32, String)>,
+    /// The numbers of those that are here and are handed over next.
+    pub waiting: Vec<i32>,
     /// None until the film has told.
     pub listing: Option<Listing>,
     pub loads: Loads,
@@ -240,6 +242,24 @@ impl Playing {
                 || listed.any(|it| it.index == index && it.language == language))
     }
 
+    /// The same, as it is now: nothing comes in a private session, or when nothing loads it. A file
+    /// that is here already does.
+    fn is_coming(&self, index: i32, language: &str) -> bool {
+        self.waiting.contains(&index) || self.loads == Loads::Yes && self.comes(index, language)
+    }
+
+    /// The first file in this language that could not be read.
+    fn failed_in(&self, language: &str, like: u8) -> Option<i32> {
+        let listed = self.listing.as_ref()?.tracks.as_ref()?;
+        let lost = listed.iter().filter(|track| {
+            self.failed.contains(&track.index)
+                && self.suits(track.rank, like)
+                && Language::name_of_tag(Some(&track.language)).as_deref() == Some(language)
+        });
+        let first = lost.min_by_key(|track| (order(track.rank, like), track.index))?;
+        Some(first.index)
+    }
+
     /// The best of the server's files in one of these languages. They arrive one by one, so it is
     /// known before it is there. Without a list, or when nothing loads them, it is the best of those
     /// that are there.
@@ -256,7 +276,9 @@ impl Playing {
         let fits = |track: &&Listed| {
             Language::name_of_tag(Some(&track.language)).is_some_and(|it| languages.contains(&it))
                 && !self.failed.contains(&track.index)
-                && (self.loads == Loads::Yes || self.file_of(track.index).is_some())
+                && (self.loads == Loads::Yes
+                    || self.waiting.contains(&track.index)
+                    || self.file_of(track.index).is_some())
                 && self.suits(track.rank, like)
         };
         let fitting = tracks.iter().filter(fits);
@@ -398,9 +420,15 @@ struct Playback {
     /// The wish from before a private session, in which only what is there can be turned on.
     /// Afterwards the rest still comes.
     held: Option<Wish>,
-    /// The wish for a file that could not be read, with its number. It is asked for again after a
-    /// private session. The film goes back to it once: with that this is over.
-    failed: Option<(i32, Wish)>,
+    /// The wishes for files that could not be read, with their numbers, the strongest first. They
+    /// are asked for again after a private session. The film goes back to one of them, once.
+    failed: Vec<(i32, Wish)>,
+    went_back: bool,
+    /// What the film began with by itself: the remembered subtitle, or what it took over from the
+    /// episode before. It is nothing that the viewer chose in this playback, so it is not written
+    /// down. In a private session there is no other way to know it when the film loads again.
+    begun: Option<Wish>,
+    begun_delay: Option<f64>,
     asked: Option<Request>,
     /// A private session was on before the engine had it, so it is not written down.
     asked_in_private: bool,
@@ -517,6 +545,7 @@ impl SubtitleMemory {
         let playback = self.begin(now);
         if request == Request::Delay {
             playback.delayed = true;
+            playback.begun_delay = None;
             playback.asked_delay = Some((now.asked_delay, time()));
             playback.delay_of_added = now.track(now.selected).is_some() && now.pick().is_none();
             if let Some(moved) = &mut self.moved {
@@ -525,7 +554,8 @@ impl SubtitleMemory {
         } else {
             playback.decided = true;
             playback.wish = Wish::default();
-            (playback.held, playback.failed) = (None, None);
+            (playback.held, playback.begun) = (None, None);
+            playback.failed.clear();
             // It holds for this film at once: that can load again before the engine has answered.
             let track = match &request {
                 Request::Track(id) => Some(*id),
@@ -577,6 +607,8 @@ impl SubtitleMemory {
             let own = playback.own.filter(|_| now.again);
             let own_rank = playback.own_rank;
             let habit = playback.habit.filter(|_| now.again);
+            let begun = playback.begun.filter(|_| now.again);
+            let begun_delay = playback.begun_delay.filter(|_| now.again);
             self.playback = Some(Playback {
                 cleared: playback.cleared && now.again,
                 delayed: delay.is_some(),
@@ -585,6 +617,8 @@ impl SubtitleMemory {
                 own,
                 own_rank,
                 habit,
+                begun,
+                begun_delay,
                 ..Playback::default()
             });
         }
@@ -614,10 +648,12 @@ impl SubtitleMemory {
             playback.habit = None;
         }
         let known = now.film.key().and_then(|film| self.choices.choice(film));
-        if let Some(delay) = known.map(|it| it.delay)
+        let known = known.map(|it| it.delay).or(playback.begun_delay);
+        if let Some(delay) = known
             && !playback.delayed
             && delay != 0.0
         {
+            playback.begun_delay = Some(delay);
             actions.push(Action::Delay(delay));
         }
         if playback.decided {
@@ -638,6 +674,23 @@ impl SubtitleMemory {
 
     /// What to begin with when nothing was chosen on the page.
     fn remember(&mut self, now: &Playing) {
+        if let Some(playback) = &mut self.playback
+            && now.film == Film::Nobody
+            && playback.own.is_none()
+            && let Some(begun) = &playback.begun
+        {
+            playback.wish = begun.clone(); // the film loads again
+            return;
+        }
+        self.look_up(now);
+        if let Some(playback) = &mut self.playback
+            && now.film != Film::Nobody
+        {
+            playback.begun = Some(playback.wish.clone());
+        }
+    }
+
+    fn look_up(&mut self, now: &Playing) {
         let Some(playback) = &mut self.playback else {
             return;
         };
@@ -697,19 +750,14 @@ impl SubtitleMemory {
         } else if let Some(wish) = playback.held.take() {
             playback.wish = wish;
         }
-        if let Some((_, wish)) = playback
-            .failed
-            .take_if(|(index, _)| now.file_of(*index).is_some())
-        {
-            playback.wish = wish;
-        }
+        playback.go_back(now);
         if let Some((index, language)) = playback.wish.missing.clone() {
             if let Some(file) = now.file_of(index) {
                 playback.asked = Some(Request::File(file.to_owned()));
                 playback.wish.select_file(file, now, actions);
                 return;
             }
-            if now.loads == Loads::Yes && now.comes(index, &language) {
+            if now.is_coming(index, &language) {
                 return;
             }
             playback.lost_file(index, now);
@@ -752,15 +800,22 @@ impl SubtitleMemory {
                     wish.select_file(file, now, actions);
                     return;
                 }
-                if now.comes(index, &language) {
+                if now.is_coming(index, &language) {
                     return;
                 }
                 wish.lost(Some(&language), false);
             }
             None => {}
         }
+        if let Some((name, _)) = &wish.inherited
+            && ready
+            && now.best(std::slice::from_ref(name), wish.like).is_none()
+            && let Some(index) = now.failed_in(name, wish.like)
+        {
+            playback.lost_file(index, now);
+        }
         if ready {
-            wish.by_language(now, actions);
+            playback.wish.by_language(now, actions);
         }
     }
 
@@ -843,8 +898,27 @@ impl Playback {
     /// The wish is for this file. When that could not be read, another takes its place, and the
     /// wish is kept in case the file comes after all.
     fn lost_file(&mut self, index: i32, now: &Playing) {
-        if now.failed.contains(&index) {
-            self.failed = Some((index, self.wish.clone()));
+        let known = self.failed.iter().any(|(lost, _)| *lost == index);
+        if now.failed.contains(&index) && !known && !self.went_back {
+            self.failed.push((index, self.wish.clone()));
+        }
+    }
+
+    /// A file that could not be read is there after all. A weaker wish waits as long as a stronger
+    /// one can still come, so that the subtitles change once and not twice.
+    fn go_back(&mut self, now: &Playing) {
+        for (index, wish) in &self.failed {
+            if now.file_of(*index).is_some() {
+                self.wish = wish.clone();
+                self.went_back = true;
+                self.failed.clear();
+                return;
+            }
+            let listed = now.listing.as_ref().and_then(|it| it.tracks.as_ref());
+            let listed = listed.is_none_or(|it| it.iter().any(|track| track.index == *index));
+            if listed && now.loads == Loads::Yes && !now.failed.contains(index) {
+                return;
+            }
         }
     }
 }
