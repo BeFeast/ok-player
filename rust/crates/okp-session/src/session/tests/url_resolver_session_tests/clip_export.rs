@@ -91,6 +91,9 @@ fn play_address(url: &str, duration: f64) -> (Session, Arc<FakeState>) {
     (session, engine)
 }
 
+/// FFmpeg encodes here, and a busy computer takes its time for that.
+const EXPORT_LIMIT: Duration = Duration::from_secs(240);
+
 /// Export `from..to` and return the finished job.
 fn export(session: &Session, from: f64, to: f64, destination: &Path) -> ClipExportJobView {
     let started = start(session, from, to, destination);
@@ -98,8 +101,19 @@ fn export(session: &Session, from: f64, to: f64, destination: &Path) -> ClipExpo
         matches!(started, ClipExportActionResult::Started { .. }),
         "{started:?}"
     );
-    assert!(wait_for(|| !view(session).job.state.is_active()));
-    view(session).job
+    let began = Instant::now();
+    loop {
+        let job = view(session).job;
+        if !job.state.is_active() {
+            return job;
+        }
+        assert!(
+            began.elapsed() < EXPORT_LIMIT,
+            "{} is not there after {EXPORT_LIMIT:?}: {job:?}",
+            destination.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// What happens to a file from some offset on.
@@ -509,14 +523,14 @@ fn a_clip_with_a_lost_segment_is_not_published() {
         );
         let (base, _) = serve(tmp.path(), None);
         let (session, _engine) = play_page(&tmp, &playlist_page(&base, name));
-        let whole = tmp.path().join("whole.mp4");
+        let whole = tmp.path().join(format!("whole-{kind}.mp4"));
         let job = export(&session, 3.0, 10.0, &whole);
         assert_eq!(job.state, ClipExportJobState::Completed, "{kind}: {job:?}");
         assert_starts_at(&ffmpeg, &whole, "3");
 
         // Seconds 6 to 8.
         fs::remove_file(tmp.path().join(format!("{name}-3.{ext}"))).unwrap();
-        let holed = tmp.path().join("holed.mp4");
+        let holed = tmp.path().join(format!("holed-{kind}.mp4"));
         let job = export(&session, 3.0, 10.0, &holed);
         assert_refused_as_lost(&job, &holed, kind);
     }
