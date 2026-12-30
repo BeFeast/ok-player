@@ -208,17 +208,21 @@ fn gathered_folder(row: &Value) -> bool {
     }
 }
 
-/// Whether a library of this collection type can have a video in it. One without a type is mixed.
+/// Whether a phone can play what is in a library of this collection type. One without a type is
+/// mixed. A type that is not known here is left out, and so are the views `folders` and `playlists`,
+/// which gather from all the others.
 pub(super) fn holds_videos(collection: Option<&str>) -> bool {
-    const WITHOUT: [&str; 6] = [
-        "music",
-        "books",
-        "audiobooks",
-        "photos",
-        "playlists",
-        "livetv",
+    const WITH: [&str; 8] = [
+        "movies",
+        "tvshows",
+        "homevideos",
+        "musicvideos",
+        "trailers",
+        "boxsets",
+        "mixed",
+        "unknown",
     ];
-    !collection.is_some_and(|kind| WITHOUT.iter().any(|it| kind.eq_ignore_ascii_case(it)))
+    collection.is_none_or(|kind| WITH.iter().any(|it| kind.eq_ignore_ascii_case(it)))
 }
 
 fn ordered_folder(row: &Value) -> bool {

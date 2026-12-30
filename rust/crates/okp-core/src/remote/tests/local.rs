@@ -97,7 +97,8 @@ impl Server {
     fn reply(line: &str, libraries: &[Value], titles: &[Value]) -> Value {
         let list = |rows: Vec<Value>| json!({"Items":rows,"TotalRecordCount":rows.len()});
         let within = |title: &&Value| match line.split("parentId=").nth(1) {
-            Some(parent) => title["ParentId"].as_str().unwrap() == &parent[..32],
+            // `In`: a collection that has it besides the library where it lies.
+            Some(parent) => [&title["ParentId"], &title["In"]].contains(&&json!(parent[..32])),
             None => true,
         };
         if line.contains("/Users/AuthenticateByName") {
@@ -887,16 +888,17 @@ fn what_was_seen_to_its_end_here_is_not_offered_to_go_on_with() {
 
 /// #1817: what is neither for films nor for shows was offered after the sign-in and then listed nowhere.
 #[test]
-fn every_chosen_library_with_videos_can_be_opened_and_music_is_not_offered() {
+fn every_chosen_library_with_videos_can_be_opened_and_other_kinds_are_not_offered() {
     let folder = tempfile::tempdir().unwrap();
     let mut libraries = films();
     libraries.extend([
         root(4, "Home Videos", "homevideos"),
         root(5, "Songs", "music"),
+        root(8, "Holograms", "holograms"),
         json!({"Id":hex(6),"Name":"Everything","Type":"CollectionFolder"}),
     ]);
     let server = Server::start(libraries, vec![row(4, 41, "Garden", "Video")]);
-    let (phone, offered) = Phone::new(&server, folder.path(), &[1, 4, 5], false);
+    let (phone, offered) = Phone::new(&server, folder.path(), &[1, 4, 5, 8], false);
     let offered: Vec<_> = offered["choices"].as_array().unwrap().iter().collect();
     let names: Vec<_> = offered
         .iter()
@@ -924,4 +926,231 @@ fn every_chosen_library_with_videos_can_be_opened_and_music_is_not_offered() {
     // The mixed one was not chosen, and its id opens nothing.
     let hidden = phone.browse(&format!("jellyfin.folder.{0}.{0}", hex(6)));
     assert_eq!(hidden["error"]["code"], "not_found");
+}
+
+const GARDEN: u128 = 41;
+const BEACH: u128 = 42;
+
+/// Films, and home videos beside them.
+fn with_home_videos() -> Vec<Value> {
+    let mut libraries = films();
+    libraries.push(root(4, "Home Videos", "homevideos"));
+    libraries
+}
+
+/// A phone that controls a computer, which shows everything but these libraries.
+struct Remote {
+    player: Player,
+    token: String,
+    client: Arc<Mutex<Jellyfin>>,
+}
+
+impl Remote {
+    fn new(server: &Server, hidden: &[u128], adult: bool) -> Self {
+        let mut client = Jellyfin::default();
+        window(
+            &mut client,
+            json!({"action":"login","server":server.address,"username":"a","password":"b"}),
+        );
+        let client = Arc::new(Mutex::new(client));
+        let (player, token) = Player::with_library(&client);
+        let remote = Self {
+            player,
+            token,
+            client,
+        };
+        remote.shows(hidden, adult);
+        remote
+    }
+
+    fn shows(&self, hidden: &[u128], adult: bool) {
+        let hidden: Vec<_> = hidden.iter().copied().map(hex).collect();
+        let policy = json!({"action":"visibility","libraries":true,"show_adult":adult,
+            "private_libraries":hidden});
+        let reply = window(&mut self.client.lock().unwrap(), policy);
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+
+    /// The libraries that are neither for films nor for shows.
+    fn others(&self) -> Vec<String> {
+        let top = self.player.get("/v1/browse", &self.token).json();
+        let items = top["items"].as_array().unwrap().iter();
+        items
+            .filter(|item| item["role"] == "library")
+            .map(|item| item["title"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn opens(&self, library: u128, folder: u128) -> Result<Vec<String>, u16> {
+        let answer = self.player.get(&folder_node(library, folder), &self.token);
+        let page = answer.json();
+        match answer.status {
+            200 => Ok(titles(&page).into_iter().map(str::to_owned).collect()),
+            status => Err(status),
+        }
+    }
+
+    fn finds(&self) -> Vec<String> {
+        let found = self
+            .player
+            .get("/v1/search?source=jellyfin&q=a", &self.token);
+        assert_eq!(found.status, 200);
+        let found = found.json();
+        titles(&found).into_iter().map(str::to_owned).collect()
+    }
+
+    fn plays(&self, item: u128) -> bool {
+        self.player.taps(&self.token, item) == 202
+    }
+}
+
+/// #1817: the libraries that a phone lists now follow the rules of the others.
+#[test]
+fn a_hidden_library_of_home_videos_is_neither_listed_nor_found_nor_opened() {
+    let mut libraries = with_home_videos();
+    libraries.push(root(6, "Adult", "homevideos"));
+    let server = Server::start(
+        libraries,
+        vec![
+            row(1, FILM, "Low Tide", "Movie"),
+            row(4, GARDEN, "Garden", "Video"),
+            row(6, BEACH, "Beach", "Video"),
+        ],
+    );
+    let remote = Remote::new(&server, &[], true);
+    assert_eq!(remote.others(), ["Home Videos", "Adult"]);
+    assert_eq!(remote.opens(4, 4).unwrap(), ["Garden"]);
+    assert_eq!(remote.opens(6, 6).unwrap(), ["Beach"]);
+    assert_eq!(remote.finds(), ["Low Tide", "Garden", "Beach"]);
+    assert!(remote.plays(GARDEN) && remote.plays(BEACH));
+
+    // "Show adult content" off, and the other one hidden by its owner.
+    remote.shows(&[4], false);
+    assert!(remote.others().is_empty());
+    assert_eq!(
+        (remote.opens(4, 4), remote.opens(6, 6)),
+        (Err(404), Err(404))
+    );
+    assert_eq!(remote.finds(), ["Low Tide"]);
+    assert!(!remote.plays(GARDEN) && !remote.plays(BEACH));
+    assert!(remote.plays(FILM));
+}
+
+#[test]
+fn a_marked_video_and_a_marked_folder_stay_out_of_home_videos() {
+    let folder = |n: u128, name: &str| {
+        let mut folder = row(4, n, name, "Folder");
+        folder["IsFolder"] = true.into();
+        folder
+    };
+    let mut marked = row(4, BEACH, "Beach", "Video");
+    marked["OfficialRating"] = "XXX".into();
+    let mut nested = row(50, 44, "Pool", "Video");
+    nested["CustomRating"] = "Adult".into();
+    let server = Server::start(
+        with_home_videos(),
+        vec![
+            row(4, GARDEN, "Garden", "Video"),
+            marked,
+            folder(50, "Summer"),
+            folder(51, "Adult"),
+            row(50, 45, "Picnic", "Video"),
+            nested,
+            row(51, 46, "Attic", "Video"),
+        ],
+    );
+    let remote = Remote::new(&server, &[], true);
+    assert_eq!(
+        remote.opens(4, 4).unwrap(),
+        ["Garden", "Beach", "Summer", "Adult"]
+    );
+    assert_eq!(remote.opens(4, 50).unwrap(), ["Picnic", "Pool"]);
+    assert_eq!(remote.opens(4, 51).unwrap(), ["Attic"]);
+
+    remote.shows(&[], false);
+    assert_eq!(remote.opens(4, 4).unwrap(), ["Garden", "Summer"]);
+    assert_eq!(remote.opens(4, 50).unwrap(), ["Picnic"]);
+    assert_eq!(remote.opens(4, 51), Err(404));
+    assert!(!remote.plays(BEACH) && !remote.plays(44) && !remote.plays(46));
+}
+
+#[test]
+fn a_collection_does_not_show_a_film_of_a_hidden_library() {
+    let within = |mut film: Value| {
+        film["In"] = hex(70).into();
+        film
+    };
+    let mut saga = row(7, 70, "Saga", "BoxSet");
+    saga["IsFolder"] = true.into();
+    let mut libraries = films();
+    libraries.extend([
+        root(2, "Lectures", "movies"),
+        root(7, "Collections", "boxsets"),
+    ]);
+    let server = Server::start(
+        libraries,
+        vec![
+            saga,
+            within(row(1, FILM, "Low Tide", "Movie")),
+            within(row(2, OTHER_FILM, "Lecture", "Movie")),
+        ],
+    );
+    let remote = Remote::new(&server, &[], false);
+    assert_eq!(remote.others(), ["Collections"]);
+    assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
+    assert_eq!(remote.opens(7, 70).unwrap(), ["Low Tide", "Lecture"]);
+
+    remote.shows(&[2], false);
+    assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
+    assert_eq!(remote.opens(7, 70).unwrap(), ["Low Tide"]);
+    assert!(!remote.plays(OTHER_FILM) && remote.plays(FILM));
+}
+
+#[test]
+fn a_library_of_home_videos_that_the_server_refuses_is_closed_and_the_films_are_not() {
+    let mut summer = row(4, 50, "Summer", "Folder");
+    summer["IsFolder"] = true.into();
+    let server = Server::start(
+        with_home_videos(),
+        vec![
+            row(1, FILM, "Low Tide", "Movie"),
+            summer,
+            row(50, GARDEN, "Garden", "Video"),
+        ],
+    );
+    let remote = Remote::new(&server, &[], false);
+    assert_eq!(remote.opens(4, 4).unwrap(), ["Summer"]);
+    assert_eq!(remote.opens(4, 50).unwrap(), ["Garden"]);
+    server.refused.lock().unwrap().push(hex(4));
+    assert_eq!(remote.opens(4, 4), Err(503));
+    assert_eq!(remote.opens(4, 50), Err(404));
+    assert!(!remote.plays(GARDEN));
+    let films = remote
+        .player
+        .get("/v1/browse?node=jellyfin.movies", &remote.token);
+    assert_eq!(titles(&films.json()), ["Low Tide"]);
+    assert!(remote.plays(FILM));
+}
+
+#[test]
+fn a_home_video_in_a_private_session_shows_and_leaves_no_place() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(with_home_videos(), vec![row(4, GARDEN, "Garden", "Video")]);
+    let library = format!("jellyfin.folder.{0}.{0}", hex(4));
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 4], false);
+    phone.browse(&library);
+    let video = phone.plays(GARDEN);
+    phone.watches(&video["place"], 3000.0, true, false);
+    assert_eq!(phone.browse(&library)["items"][0]["progress"], 0.5);
+
+    phone.shows(folder.path(), &[1, 4], true);
+    let list = phone.browse(&library);
+    assert_eq!(titles(&list), ["Garden"]);
+    assert!(list["items"][0]["progress"].is_null(), "{list}");
+    let video = phone.plays(GARDEN);
+    assert!(video["stream"].is_string());
+    assert!(
+        video["place"].is_null() && video["start"].is_null(),
+        "{video}"
+    );
 }
