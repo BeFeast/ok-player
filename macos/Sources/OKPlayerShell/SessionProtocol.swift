@@ -567,6 +567,8 @@ enum Event: Codable, Equatable {
     case notice(text: String)
     /// The film played to its end and begins again in the same open stream.
     case filmRepeated
+    /// This source played to its end. The snapshot can show the next one of the queue already.
+    case filmEnded(source: MediaSource, duration: Double?)
     /// The connection broke in the middle of a film, which was last played at `place`.
     case filmCutShort(place: Double)
     /// Local sidecar lyrics state changed; query `lyrics` again.

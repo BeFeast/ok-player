@@ -466,6 +466,8 @@ pub struct SessionPlaylist {
     /// Bumped on every change a shell can see.
     revision: u64,
     published: u64,
+    /// The rows that could not play then, with why and with their titles.
+    published_refusals: Vec<(usize, &'static str, String)>,
     fs: Arc<dyn Filesystem>,
     inbox: Inbox,
     notify: Notify,
@@ -600,6 +602,7 @@ impl SessionPlaylist {
             automatic_open: false,
             revision: 0,
             published: 0,
+            published_refusals: Vec::new(),
             fs: reader,
             inbox,
             notify,
@@ -821,15 +824,16 @@ impl SessionPlaylist {
     }
 
     /// Whether a row of the current queue is named by something else than its file or
-    /// address: a title from a playlist lookup, or why it cannot open.
+    /// address: a title from a playlist lookup or of a server, or why it cannot open. The rows of
+    /// the last start have only the title of the server, once the account is there (#1812).
     #[must_use]
     pub fn has_entry_titles(&self) -> bool {
         !self.url_titles.is_empty()
-            || self
-                .list
-                .items()
-                .iter()
-                .any(|item| unavailable_reason(item).is_some())
+            || self.list.items().iter().any(|item| {
+                unavailable_reason(item).is_some()
+                    || matches!(item, PlaylistItem::Url(url)
+                        if okp_core::jellyfin::direct_play_title(url).is_some())
+            })
     }
 
     pub fn set_url_title(&mut self, url: String, title: String) {
@@ -1051,10 +1055,23 @@ impl SessionPlaylist {
 
     /// The state, if it changed since the last call.
     pub fn take_changed(&mut self) -> Option<PlaylistState> {
-        (self.revision != self.published).then(|| {
-            self.published = self.revision;
-            self.state()
+        // The decoder finds out that a film does not open, or opens again, and tells no playlist.
+        // Its title can stay the same, so that nothing else says that the row looks different (#1793).
+        let refusals = self.refusals();
+        if self.revision == self.published && refusals == self.published_refusals {
+            return None;
+        }
+        self.published = self.revision;
+        self.published_refusals = refusals;
+        Some(self.state())
+    }
+
+    fn refusals(&self) -> Vec<(usize, &'static str, String)> {
+        let rows = self.list.items().iter().enumerate();
+        rows.filter_map(|(index, item)| {
+            unavailable_reason(item).map(|reason| (index, reason, title_or(reason, item)))
         })
+        .collect()
     }
 
     /// Decide a playlist command. `current` is the media the session has open.
@@ -2120,7 +2137,7 @@ fn unavailable_reason(item: &PlaylistItem) -> Option<&'static str> {
             Some("Jellyfin title: needs its sign-in and server")
         }
         PlaylistItem::Url(url) if okp_core::jellyfin::is_unavailable_playlist_stream(url) => {
-            Some("Jellyfin item unavailable")
+            Some(okp_core::jellyfin::unavailable_reason(url))
         }
         _ => None,
     }

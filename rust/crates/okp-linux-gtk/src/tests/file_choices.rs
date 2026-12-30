@@ -1,5 +1,7 @@
 //! Tracks, delays and the A-B loop belong to one file (#1662), over the real libmpv.
 
+mod page_repeat;
+
 use super::*;
 use crate::file_choices::{looped, pick_track};
 use crate::music_lane::{LaneReturn, start_lane, swap_lanes};

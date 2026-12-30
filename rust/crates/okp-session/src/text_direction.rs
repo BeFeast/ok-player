@@ -28,12 +28,19 @@ pub enum Choice {
 }
 
 impl Choice {
-    fn is_styled(&self) -> bool {
-        let format = match self {
+    fn format(&self) -> Option<&str> {
+        match self {
             Self::Track { codec, .. } => codec.as_deref(),
             Self::File(path) => path.extension().and_then(|it| it.to_str()),
-        };
-        format.is_some() && !follows_by_format(format)
+        }
+    }
+
+    fn is_styled(&self) -> bool {
+        self.format().is_some() && !self.is_text()
+    }
+
+    fn is_text(&self) -> bool {
+        follows_by_format(self.format())
     }
 
     fn is(&self, shown: &ShownSubtitle) -> bool {
@@ -49,13 +56,14 @@ pub struct TextDirection {
     /// The opening they are shown in: the file behind the same path may be another by the next.
     generation: u64,
     shown: Vec<ShownSubtitle>,
-    /// What the engine has, which begins with following, and what it should have.
+    /// What the engine had when it was last looked at, see [`Self::engine_has`], and what it should
+    /// have.
     layout: SubtitleLayout,
     wanted: SubtitleLayout,
     /// What the shown tracks need when none of their files turns out to be for the left.
     otherwise: SubtitleLayout,
     reading: Option<Answer>,
-    /// The engine has the layout for this ASS file already, and does not show it yet.
+    /// The engine has the layout for this choice already, and does not show it yet.
     coming: Option<(Choice, Instant)>,
     wake: Waker,
     read: fn(&Path) -> bool,
@@ -78,12 +86,24 @@ impl TextDirection {
         }
     }
 
+    /// To be called with the layout of the engine before [`Self::before`] and [`Self::update`]. The
+    /// engine changes it by itself when a film loads (#1809), by a guess about its tracks. So the
+    /// next look compares the tracks with it, also when they are the same as the ones before.
+    pub fn engine_has(&mut self, layout: SubtitleLayout) {
+        if layout != self.layout {
+            (self.layout, self.wanted) = (layout, layout);
+            self.reading = None;
+            self.shown.clear();
+        }
+    }
+
     /// To be called before the engine gets `choice`; None for Off. `beside`: another subtitle stays
     /// on the screen.
     ///
     /// A change of the layout builds the track on the screen anew. On the Mac, with libmpv 0.36 and a
     /// film of a server, an ASS file then lost lines: of those that begin at the time 0 together,
-    /// only the last was left (#1806). So the layout for such a file is there before the file.
+    /// only the last was left (#1806). So the layout for such a file is there before the file. A text
+    /// loses its lines in the same way, so it does not come on with the layout of an ASS file.
     pub fn before(
         &mut self,
         generation: u64,
@@ -95,18 +115,25 @@ impl TextDirection {
             self.shown.clear(); // what is shown is looked at anew
         }
         self.generation = generation;
-        let Some(choice) = choice.filter(Choice::is_styled) else {
+        let Some(choice) = choice else {
             return;
         };
-        // A text file beside it may need its layout from the left, which does ASS no harm.
-        let is_ready = match self.layout {
-            SubtitleLayout::KeepAuthored => true,
-            SubtitleLayout::FromTheLeft => beside,
-            SubtitleLayout::FollowText => false,
+        let fitting = if choice.is_styled() {
+            SubtitleLayout::KeepAuthored
+        } else if !choice.is_text() || beside {
+            return;
+        } else if self.layout == SubtitleLayout::KeepAuthored {
+            SubtitleLayout::FollowText
+        } else {
+            // It is there, and an ASS file that is still on the screen must not change it.
+            self.layout
         };
-        if is_ready || set(SubtitleLayout::KeepAuthored).is_ok() {
+        // A text file beside it may need its layout from the left, which does ASS no harm.
+        let is_ready =
+            self.layout == fitting || (beside && self.layout == SubtitleLayout::FromTheLeft);
+        if is_ready || set(fitting).is_ok() {
             if !is_ready {
-                self.layout = SubtitleLayout::KeepAuthored;
+                self.layout = fitting;
             }
             self.wanted = self.layout;
             self.reading = None;
@@ -114,7 +141,24 @@ impl TextDirection {
         }
     }
 
-    /// Tell the engine through `set` when the subtitles on the screen need the other setting.
+    /// [`Self::before`] for a film that gets back what the viewer had chosen: the first and the
+    /// second subtitle as they will be, with one change for both.
+    pub fn before_both(
+        &mut self,
+        generation: u64,
+        choices: [Option<Choice>; 2],
+        set: impl FnOnce(SubtitleLayout) -> Result<(), String>,
+    ) {
+        let both = choices.iter().all(Option::is_some);
+        let mut choices: Vec<_> = choices.into_iter().flatten().collect();
+        let styled = choices.iter().position(Choice::is_styled);
+        let deciding = (!choices.is_empty()).then(|| choices.swap_remove(styled.unwrap_or(0)));
+        self.before(generation, deciding, both && styled.is_some(), set);
+    }
+
+    /// Tell the engine through `set` when the subtitles on the screen need the other setting. Not to
+    /// be called while an item opens: `shown` is of the one before then, and the engine has the
+    /// layout of the next already.
     pub fn update(
         &mut self,
         generation: u64,
@@ -287,6 +331,83 @@ mod tests {
             [KeepAuthored, FollowText, KeepAuthored, FollowText],
             "the text file has its own layout again"
         );
+    }
+
+    #[test]
+    fn a_guess_of_the_engine_is_compared_with_the_track_also_when_that_is_the_same_as_before() {
+        use SubtitleLayout::{FollowText, KeepAuthored};
+        for (codec, right, wrong) in [
+            ("ass", KeepAuthored, FollowText),
+            ("subrip", FollowText, KeepAuthored),
+        ] {
+            let mut direction = TextDirection::new(Arc::new(|| {}));
+            let shown = || vec![track(2, codec, None)];
+            let refuse = |layout| panic!("{layout:?} is not needed");
+            direction.engine_has(right);
+            direction.update(1, shown(), refuse);
+            direction.engine_has(right);
+            direction.update(1, shown(), refuse);
+            // Asked again after a refusal, and only once after that.
+            let mut sent = Vec::new();
+            for answer in [Err("refused".to_owned()), Ok(())] {
+                direction.engine_has(wrong);
+                direction.update(1, shown(), |layout| {
+                    sent.push(layout);
+                    answer.clone()
+                });
+            }
+            direction.engine_has(right);
+            direction.update(1, shown(), refuse);
+            assert_eq!(sent, [right, right], "{codec}");
+        }
+    }
+
+    #[test]
+    fn a_choice_on_its_way_outlives_a_look_at_the_engine() {
+        use SubtitleLayout::{FollowText, KeepAuthored};
+        let mut direction = TextDirection::new(Arc::new(|| {}));
+        direction.engine_has(KeepAuthored);
+        direction.update(1, vec![track(2, "ass", None)], |_| Ok(()));
+        let (id, codec) = (1, Some("subrip".to_owned()));
+        let mut sent = Vec::new();
+        direction.before(1, Some(Choice::Track { id, codec }), false, |layout| {
+            sent.push(layout);
+            Ok(())
+        });
+        assert_eq!(sent, [FollowText]);
+        for shown in [track(2, "ass", None), track(1, "subrip", None)] {
+            direction.engine_has(FollowText);
+            direction.update(1, vec![shown], |layout| panic!("{layout:?} is not needed"));
+        }
+    }
+
+    #[test]
+    fn what_a_film_gets_back_changes_the_layout_once_for_both_subtitles() {
+        use SubtitleLayout::{FollowText, KeepAuthored};
+        let of = |codec: &str, id| {
+            let codec = Some(codec.to_owned());
+            Some(Choice::Track { id, codec })
+        };
+        let (srt, ass) = (|| of("subrip", 1), || of("ass", 2));
+        for (now, choices, expected) in [
+            (KeepAuthored, [srt(), None], vec![FollowText]),
+            (KeepAuthored, [srt(), ass()], vec![]),
+            (KeepAuthored, [ass(), srt()], vec![]),
+            (KeepAuthored, [srt(), of("webvtt", 3)], vec![FollowText]),
+            (KeepAuthored, [None, None], vec![]),
+            (FollowText, [srt(), ass()], vec![KeepAuthored]),
+            (FollowText, [srt(), None], vec![]),
+            (SubtitleLayout::FromTheLeft, [srt(), ass()], vec![]),
+        ] {
+            let mut direction = TextDirection::new(Arc::new(|| {}));
+            direction.engine_has(now);
+            let mut sent = Vec::new();
+            direction.before_both(1, choices.clone(), |layout| {
+                sent.push(layout);
+                Ok(())
+            });
+            assert_eq!(sent, expected, "{now:?} {choices:?}");
+        }
     }
 
     #[test]

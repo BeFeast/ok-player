@@ -64,12 +64,13 @@ final class UpNextPanelTests: XCTestCase {
                        "Clear Queue keeps the current item, so the current row offers it too")
     }
 
-    private func unavailableRow(title: String = "Jellyfin item unavailable") throws -> UpNextRow {
+    private func unavailableRow(title: String = "Jellyfin item unavailable",
+                                reason: String = "Jellyfin item unavailable") throws -> UpNextRow {
         let json = """
         {
           "index": 1, "state": "current", "can_play_next": false,
           "source": {"kind": "url", "location": "okpjellyfin://missing/edition"},
-          "title": "\(title)", "unavailable_reason": "Jellyfin item unavailable"
+          "title": "\(title)", "unavailable_reason": "\(reason)"
         }
         """
         return try SessionJSON.makeDecoder().decode(UpNextRow.self, from: Data(json.utf8))
@@ -154,7 +155,8 @@ final class UpNextPanelTests: XCTestCase {
     }
 
     func testALongTitleLeavesRoomForTheReasonInACompactRow() throws {
-        let row = try unavailableRow(title: "A Night at Sea and the Long Way Home Through the Harbour of the Northern Islands")
+        let row = try unavailableRow(title: "A Night at Sea and the Long Way Home Through the Harbour of the Northern Islands",
+                                     reason: "Jellyfin server unavailable")
         for height in [40.0, 48.0] {
             let cell = UpNextCellView()
             cell.frame = NSRect(x: 0, y: 0, width: 300, height: height)
@@ -162,6 +164,9 @@ final class UpNextPanelTests: XCTestCase {
             cell.layoutSubtreeIfNeeded()
             XCTAssertFalse(cell.reason.isHidden)
             XCTAssertTrue(cell.bounds.contains(cell.reason.frame), "\(cell.reason.frame) in \(height)")
+            XCTAssertEqual(cell.reason.stringValue, "Jellyfin server unavailable")
+            XCTAssertGreaterThanOrEqual(cell.reason.frame.width, cell.reason.intrinsicContentSize.width.rounded(.down),
+                                        "the reason is cut short")
             XCTAssertTrue(cell.bounds.contains(try XCTUnwrap(cell.textField).frame))
         }
     }
