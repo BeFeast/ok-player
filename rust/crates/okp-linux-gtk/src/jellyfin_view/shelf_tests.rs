@@ -2824,3 +2824,69 @@ fn opens_again_from_its_row(server: &Server, alone: bool) {
     );
     plays_at("Retry", played - 0.5, played + 5.0);
 }
+
+/// #1813: the bar of the window lies over the top of the page, and the message was under it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_reason_of_a_failed_sign_in_is_in_sight() {
+    on_gtk_thread(|| {
+        let _style = crate::tests::AppStylesheet::install();
+        for (width, dark) in [(1100, false), (1100, true), (420, false)] {
+            let folder = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(folder.path().join("settings.json")),
+                ..PlayerState::default()
+            }));
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(width)
+                .default_height(700)
+                .build();
+            let toast = Rc::new(crate::StatusToast::new());
+            let surface = crate::build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+            window.set_child(Some(surface.widget()));
+            surface
+                .widget()
+                .add_css_class(if dark { "is-dark" } else { "is-light" });
+            window.present();
+            surface.open_browse(crate::IdlePage::Library, &window, Rc::clone(&state), toast);
+            let library = &surface.library;
+            library.set_narrow(width < 600);
+            let place = |widget: &gtk::Widget| {
+                let bounds = widget.compute_bounds(surface.widget()).unwrap();
+                (bounds.y(), bounds.y() + bounds.height())
+            };
+            let page = library.page.clone();
+            let part = |class: &str| {
+                let found = crate::tests::descendants_with_class(page.upcast_ref(), class);
+                found.first().cloned().unwrap()
+            };
+            let cards = part("okp-library-source");
+            crate::tests::settle_main_loop(20);
+            let before = place(&cards).0;
+
+            library.server_entry.set_text("");
+            library.sign_in();
+            crate::tests::settle_main_loop(20);
+            let notice = part("okp-library-notice");
+            assert!(notice.is_mapped());
+            let (top, end) = place(&notice);
+            let bar = place(surface.top_bar.bar.upcast_ref()).1;
+            assert!(bar > 20.0, "the bar is there: {bar}");
+            assert!(
+                top >= bar,
+                "{width}: {top} is under the bar, which ends at {bar}"
+            );
+            let card = place(&cards).0;
+            assert!(
+                card >= end,
+                "{width}: the card is at {card}, the message ends at {end}"
+            );
+            assert!(card < end + 40.0, "{width}: no second gap for the bar");
+
+            library.set_notice(None);
+            crate::tests::settle_main_loop(20);
+            assert_eq!(place(&cards).0, before);
+            window.destroy();
+        }
+    });
+}
