@@ -476,7 +476,7 @@ fn the_languages_that_libmpv_asks_for_are_known_before_it_chooses() {
     for (name, bytes, languages, codec) in films {
         fs::write(root.path().join(name), bytes).unwrap();
         if name.starts_with("Offered") {
-            let text = "1\n00:00:00,000 --> 00:01:00,000\nOffered\n";
+            let text = "1\n00:00:00,000 --> 00:01:00,000\nOffered\nBeside\n";
             let file = name.replace(".mkv", ".eng.srt");
             fs::write(root.path().join("Subs").join(file), text).unwrap();
         }
