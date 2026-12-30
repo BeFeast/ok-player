@@ -489,10 +489,15 @@ fn previous_goes_on_where_the_film_was_left() {
             films.drain();
             player.playback().time_pos.unwrap_or(-1.0)
         };
+        // The place of the film before is seen for a moment longer. Both places are further than a
+        // film that begins anew plays while this waits.
         let shows = |index: usize, from: f64, to: f64| {
             assert_eq!(player.stream(), address_of(&films.rows[index]));
+            let since = Instant::now();
             player.until("the film is at its place", || {
-                (from..to).contains(&place())
+                let at = place();
+                since.elapsed() > Duration::from_secs(1)
+                    && (from..to).contains(&at)
                     && player.state.borrow().media_load_state
                         == network_media::MediaLoadState::Playing
             });
@@ -503,13 +508,13 @@ fn previous_goes_on_where_the_film_was_left() {
         };
         left(70.0);
         assert!(navigate_playlist(&player.state, 1));
-        shows(1, 0.0, 40.0);
-        left(60.0); // the library hears that the first one was left
+        shows(1, 0.0, 20.0);
+        left(100.0); // the library hears that the first one was left
         assert!(navigate_playlist(&player.state, -1));
         shows(0, 69.0, 80.0);
         player.poll_at(71.0);
         assert!(crate::playlist_ops::jump_playlist_index(&player.state, 1));
-        shows(1, 59.0, 70.0);
+        shows(1, 99.0, 118.0);
 
         player
             .state
@@ -517,9 +522,9 @@ fn previous_goes_on_where_the_film_was_left() {
             .playlist
             .set_repeat(RepeatMode::All);
         assert!(navigate_playlist(&player.state, 1));
-        shows(2, 0.0, 40.0);
+        shows(2, 0.0, 20.0);
         player.poll_at(1.0);
         assert!(advance_playlist_on_eof(&player.state));
-        shows(0, 0.0, 40.0);
+        shows(0, 0.0, 20.0);
     });
 }
