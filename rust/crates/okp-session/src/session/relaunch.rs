@@ -890,7 +890,10 @@ impl State {
         if !queue.forget_films(&self.playlist.films_named()) {
             self.relaunch.public_queue = None;
             self.relaunch.page = None;
-            self.relaunch.clear(&SLOTS);
+            // A saved queue that this launch has not shown is another one, and stays on the disk.
+            let unshown = self.relaunch.unshown.is_some() || self.relaunch.waited.is_some();
+            let slots: &[Slot] = if unshown { &[Slot::YouTube] } else { &SLOTS };
+            self.relaunch.clear(slots);
             return;
         }
         let front = queue.list().current().cloned();

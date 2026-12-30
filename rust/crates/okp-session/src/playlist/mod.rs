@@ -2206,12 +2206,15 @@ impl SessionPlaylist {
 
     /// The private session is over, and `open` may play on. The films that wait here were added in it: the
     /// ones from before were put aside. The library may not have heard of that session yet, so nothing
-    /// in a row tells.
+    /// in a row tells. One that is open may still come to play, but it does not wait any more.
     pub(crate) fn private_films_leave(&mut self, open: Option<&PlaylistItem>) {
         let rows = self.list.items().iter().chain(&self.waiting);
         let goes = rows.filter(|row| self.waits(row) && Some(*row) != open);
         let goes: Vec<_> = goes.cloned().collect();
         self.waiting.clear();
+        if let Some(open) = open {
+            self.played(open);
+        }
         if self
             .list
             .remove_unavailable_matching(|row| goes.contains(row))

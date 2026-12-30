@@ -637,3 +637,96 @@ fn a_film_of_a_private_session_does_not_join_the_ones_from_before() {
         assert!(wait_for(|| titles(&session) == ["Second"]), "{said}");
     }
 }
+
+/// The film of a private session is still being opened when that ends, or it did not load. It is one of
+/// that session all the same. `before`: another film waits from before it.
+#[test]
+fn a_film_of_a_private_session_that_did_not_come_to_play_is_not_kept() {
+    for (told, before, fails) in [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        for end in ["quit", "close", "open"] {
+            let said = format!("told: {told}, before: {before}, fails: {fails}, {end}");
+            let all: &[&str] = if before { &["Second"] } else { &[] };
+            let player = Player::new();
+            let (session, engine) = player.starts(true);
+            if before {
+                player.adds(&session, SECOND);
+            }
+            switches(&player, &session, true, told);
+            player.opens_a_file(&session, &engine);
+            player.adds(&session, FILM);
+            act(&session, PlaylistAction::Next {});
+            assert!(wait_for(|| session.snapshot().status == Status::Opening));
+            if fails {
+                engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+                assert!(wait_for(|| session.snapshot().status == Status::Ended));
+            }
+            switches(&player, &session, false, told);
+            match end {
+                "close" => {
+                    session.dispatch(&Command::Close {});
+                    assert!(wait_for(|| titles(&session) == all), "{said}");
+                }
+                "open" => {
+                    player.opens_a_file(&session, &engine);
+                    let shown = wait_for(|| behind_the_first(&session) == all);
+                    assert!(shown, "{said}: {:?}", titles(&session));
+                    session.dispatch(&Command::Close {});
+                }
+                _ => {}
+            }
+            quits(session);
+            let root = player.root.path();
+            for entry in fs::read_dir(root).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("queue-resume") {
+                    let written = fs::read_to_string(entry.path()).unwrap();
+                    let item = uuid::Uuid::parse_str(FILM).unwrap().to_string();
+                    assert!(!written.contains(&item), "{said}: {name}");
+                }
+            }
+            let (session, _) = player.starts(true);
+            assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
+            assert!(wait_for(|| titles(&session) == all), "{said}");
+        }
+    }
+}
+
+/// The saved queue stands at a film that is hidden, so this launch does not show it and it stays on the
+/// disk. A film that is added twice around a private session takes nothing of it away.
+#[test]
+fn a_film_that_is_added_again_leaves_the_saved_queue_that_was_not_shown() {
+    for told in [false, true] {
+        let player = Player::new();
+        let (session, engine) = player.starts(true);
+        player.adds(&session, FILM);
+        session.dispatch(&Command::TogglePause {});
+        report_loaded(&session, &engine);
+        quits(session);
+        let root = player.root.path();
+        assert!(shared(root).exists());
+
+        player.library.lock().unwrap().hides(FILM);
+        let (session, engine) = player.starts(true);
+        assert!(wait_for(|| lock(&session.shared.state).relaunch.holding()));
+        assert!(wait_for(|| shared(root).exists()));
+        player.adds(&session, SECOND);
+        switches(&player, &session, true, told);
+        player.opens_a_file(&session, &engine);
+        switches(&player, &session, false, told);
+        player.adds(&session, SECOND);
+        assert!(shared(root).exists(), "told: {told}");
+        quits(session);
+        assert!(shared(root).exists(), "told: {told}");
+
+        player.library.lock().unwrap().hides("");
+        let (session, _) = player.starts(true);
+        assert!(wait_for(|| titles(&session) == ["Film"]), "told: {told}");
+    }
+}
