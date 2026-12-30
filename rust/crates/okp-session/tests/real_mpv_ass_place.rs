@@ -1,5 +1,5 @@
 //! Where the lines of an ASS file stand when the viewer moves the subtitles or the controls lift
-//! them, and what the size does to them: a line that the script has placed stays there.
+//! them, and what the size does to them: a line that the script has placed stays as it is.
 
 mod common;
 
@@ -166,6 +166,6 @@ fn a_line_with_a_place_of_its_own_stays_there() {
         height(now) > height(green) * 5 / 4
     });
     eprintln!("with 150 %: {larger:?}");
-    // It grows from the corner it was placed by.
-    assert!(larger[0][0].abs_diff(red[0]) < 12 && larger[0][2].abs_diff(red[2]) < 6);
+    // What the script has placed is a sign in the picture: it keeps its size too.
+    assert_eq!(larger[0], red, "the placed line with 150 %");
 }
