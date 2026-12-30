@@ -302,6 +302,12 @@ impl ShellHistory {
         self.history.save_progress(&mut self.queue, Instant::now());
     }
 
+    /// The connection was lost at `place`, which is saved now.
+    pub fn cut_short(&mut self, place: f64) {
+        self.history.cut_short(place);
+        self.save_progress();
+    }
+
     /// The media closed: save its progress and follow nothing.
     pub fn close(&mut self) {
         self.history.save_progress(&mut self.queue, Instant::now());
