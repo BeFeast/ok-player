@@ -19,7 +19,10 @@ fn sources() -> MutexGuard<'static, Sources> {
     SOURCES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(super) struct FocusLease(String);
+pub(super) struct FocusLease {
+    location: String,
+    source: Arc<Source>,
+}
 
 impl FocusLease {
     pub(super) fn register(
@@ -30,7 +33,7 @@ impl FocusLease {
         verified_scenes: bool,
         version: Option<Uuid>,
     ) -> Self {
-        let source = Source {
+        let source = Arc::new(Source {
             server,
             item,
             version,
@@ -39,16 +42,31 @@ impl FocusLease {
             item_chapters,
             verified_scenes,
             cache: Mutex::default(),
-        };
-        sources().insert(location.to_owned(), Arc::new(source));
+        });
+        sources().insert(location.to_owned(), source.clone());
         super::scout::wake();
-        Self(location.to_owned())
+        Self {
+            location: location.to_owned(),
+            source,
+        }
     }
+}
+
+#[cfg(test)]
+pub(super) fn knows(location: &str) -> bool {
+    sources().contains_key(location)
 }
 
 impl Drop for FocusLease {
     fn drop(&mut self) {
-        sources().remove(&self.0);
+        {
+            // The row can be open again already.
+            let mut sources = sources();
+            let own = |it: &Arc<Source>| Arc::ptr_eq(it, &self.source);
+            if sources.get(&self.location).is_some_and(own) {
+                sources.remove(&self.location);
+            }
+        }
         super::scout::wake();
     }
 }

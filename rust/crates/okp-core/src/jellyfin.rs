@@ -63,9 +63,10 @@ pub use direct::saved::{
 pub use direct::stream_read;
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening, broke_off,
-    direct_play_title, discard_music_stream, goes_on, initial_tracks, is_direct_play,
-    is_resume_placeholder, is_sidecar_choice, is_withdrawn_song, outlives_policy,
-    queued_music_album, queued_music_track, resume_pin,
+    chosen_in_private, direct_play_title, discard_music_stream, goes_on, initial_tracks,
+    is_direct_play, is_resume_placeholder, is_sidecar_choice, is_withdrawn_song, load_options,
+    opens_again, outlives_policy, played, private_session_over, queued_music_album,
+    queued_music_track, resume_pin, starts_over,
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
@@ -235,6 +236,9 @@ enum Action {
     },
     PlayQueued {
         id: String,
+        /// See `Play`.
+        #[serde(default)]
+        private: bool,
     },
     CapturePlaylist {
         streams: Vec<String>,
@@ -318,6 +322,9 @@ enum Action {
         /// edition its place was kept in opens. An empty `edition` asks for none.
         #[serde(default)]
         lookup: bool,
+        /// Chosen in a private session that the policy knows nothing of. It opens again only in it.
+        #[serde(default)]
+        private: bool,
         /// The videos of the folder it was opened from, in their order. The reply then also has
         /// `playlistStreams` for them, `playlistIndex` of this one and the `playlistBatch` to
         /// activate. Without these the title opens alone.
@@ -472,6 +479,8 @@ pub struct Jellyfin {
     held_queue: Option<queue::Queue>,
     policy_refused: bool,
     saved: direct::saved::Playlists,
+    /// Films of the library open again from their rows as long as this is the same one.
+    rows: direct::again::Term,
     comparison: Option<identity::Comparison>,
     page_focus: Option<focus::FocusLease>,
     page_preview: Option<trickplay::PreviewLease>,
@@ -715,6 +724,7 @@ impl Jellyfin {
                         self.viewing.hold(private_session);
                         let prior = std::mem::take(&mut self.queue);
                         self.saved = direct::saved::Playlists::default();
+                        self.rows = Default::default();
                         self.comparison = None;
                         self.catalogue = Catalogue::default();
                         self.libraries = libraries::Libraries::default();
@@ -1040,7 +1050,7 @@ impl Jellyfin {
                             None => json!({"images":{}}),
                         });
                     }
-                    Action::PlayQueued { id } => {
+                    Action::PlayQueued { id, private } => {
                         let entry = self.queue.next(&id)?;
                         let mut result = direct::prepare(
                             server,
@@ -1051,6 +1061,11 @@ impl Jellyfin {
                             &mut self.handoff,
                             &mut self.viewing,
                         )?;
+                        let private = private || self.viewing.private;
+                        let leave = self.rows.leave(private, entry.row["multiple"] == true);
+                        if let Some(stream) = result["stream"].as_str() {
+                            direct::again::allow(stream, leave);
+                        }
                         result["queued"] = self.queue.remove(&id);
                         return Ok(result);
                     }
@@ -1068,7 +1083,9 @@ impl Jellyfin {
                         let follows = self.viewing.may_follow(&sample);
                         let arrival = self.viewing.arrival(ask);
                         if !films::keeps_place(sample.stream())
-                            || (follows && !direct::saved::can_follow(server, sample.stream()))
+                            || (follows
+                                && !direct::saved::can_follow(server, sample.stream())
+                                && !direct::again::can_follow(server, sample.stream()))
                         {
                             return Ok(viewing::unknown());
                         }
@@ -1125,9 +1142,13 @@ impl Jellyfin {
                                 // buffering. It is followed from the first sample that plays.
                                 return Ok(json!({"watching": !sample.stopped()}));
                             }
-                            if let Err(error) =
+                            let followed =
                                 direct::saved::follow(server, &mut self.viewing, sample.stream())
-                            {
+                                    .and_then(|()| {
+                                        let viewing = &mut self.viewing;
+                                        direct::again::follow(server, viewing, sample.stream())
+                                    });
+                            if let Err(error) = followed {
                                 // The next sample asks again. An expired sign-in ends it.
                                 if sample.stopped() || !later(&error) {
                                     self.viewing.seen(sample.stream(), sample.stopped());
@@ -1147,6 +1168,8 @@ impl Jellyfin {
                         if !matches!(self.scope, Scope::Configured) {
                             return Err(Failure::InvalidRequest);
                         }
+                        // A private session is over.
+                        self.rows = Default::default();
                         self.viewing.hold(false);
                         return Ok(self.viewing.configure(Some(viewing), false));
                     }
@@ -1378,6 +1401,7 @@ impl Jellyfin {
                         allow_copy,
                         lookup,
                         folder,
+                        private,
                     } => {
                         let found;
                         let mut edition = edition;
@@ -1419,6 +1443,13 @@ impl Jellyfin {
                             &mut self.handoff,
                             &mut self.viewing,
                         );
+                        let private = private || self.viewing.private;
+                        let leave = self.rows.leave(private, row["multiple"] == true);
+                        if let Ok(reply) = &result
+                            && let Some(stream) = reply["stream"].as_str()
+                        {
+                            direct::again::allow(stream, leave);
+                        }
                         if allow_copy
                             && version.is_none()
                             && matches!(&result, Err(Failure::Unavailable))
@@ -1522,6 +1553,7 @@ impl Jellyfin {
         self.held_queue = None;
         self.policy_refused = false;
         self.saved = direct::saved::Playlists::default();
+        self.rows = Default::default();
         self.comparison = None;
         self.page_preview = None;
         self.page_focus = None;

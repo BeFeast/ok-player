@@ -49,6 +49,7 @@ fn a_film_that_was_open_at_the_clearing_is_kept_again_once_it_begins_anew() {
 
 #[test]
 fn a_private_film_stays_out_at_its_next_address() {
+    let _player = crate::jellyfin::tests::again::only_player();
     let dir = tempfile::tempdir().unwrap();
     let (mut client, profile, _) = signed_in(&dir, 1, 2);
     let first = saved_film(&mut client, &profile);

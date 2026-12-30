@@ -192,6 +192,10 @@ impl Snapshot {
         // One step can also be the last picture that libmpv looks for at a false end.
         if !self.broke_off() || self.run.is_some_and(|(_, _, steps)| steps > 1) {
             self.place = Some(at);
+            if let Some(location) = &self.location {
+                let second = self.secondary_subtitle_id;
+                okp_core::jellyfin::played(location, at, &self.tracks, second);
+            }
         }
     }
 }
@@ -422,6 +426,13 @@ impl EventPump {
     /// Where the open file, or the one that has just ended, was last played or put.
     pub(crate) fn place(&self) -> Option<f64> {
         lock(&self.shared.snapshot).place
+    }
+
+    /// The open film goes back to its beginning.
+    pub(crate) fn starts_over(&self) {
+        if let Some(location) = &lock(&self.shared.snapshot).location {
+            okp_core::jellyfin::starts_over(location);
+        }
     }
 
     pub(crate) fn playback_state(&self) -> PlaybackState {

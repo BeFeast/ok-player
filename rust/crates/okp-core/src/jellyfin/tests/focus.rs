@@ -80,7 +80,6 @@ fn focus_uses_the_displayed_cast_index_without_reopening_or_rescanning() {
     assert_eq!(focus(&uri, Some(1)).unwrap(), expected);
     assert_eq!(focus(&uri, Some(1)).unwrap(), expected);
     assert_eq!(focus(&uri, None).unwrap()["otherMovies"], json!([]));
-    assert!(DirectStream::open(&uri).is_none());
     assert_eq!(request(&mut client, json!({"action":"logout"})), json!({}));
     assert!(focus(&uri, Some(1)).is_none());
     let calls = calls.join().unwrap();

@@ -8,7 +8,7 @@
 use super::subtitles;
 use serde_json::Value;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -22,15 +22,58 @@ pub const SUBTITLE_TITLE: &str = "Jellyfin";
 
 const FILE_PREFIX: &str = ".okp-server-subtitle-";
 
-/// One file of the server, readable for this user only. It is deleted with this.
+/// A subtitle of the server on the disk, readable for this user only. It is deleted with this.
+#[derive(Debug)]
+pub(super) struct SubtitleFile {
+    path: tempfile::TempPath,
+    /// Locked for as long as the player has the file: see [`remove_left_behind`].
+    #[cfg(unix)]
+    _lock: std::fs::File,
+}
+
+impl SubtitleFile {
+    /// Where the next one is to be. Neither the name of the film nor that of the server gets into
+    /// the file system.
+    pub(super) fn place(prefix: &str, language: &str) -> PathBuf {
+        let name = uuid::Uuid::new_v4().simple();
+        std::env::temp_dir().join(format!("{prefix}{name}.{language}.srt"))
+    }
+
+    /// Nothing may be at `path` yet.
+    pub(super) fn write(path: &Path, srt: &str) -> std::io::Result<Self> {
+        let mut file = tempfile::Builder::new()
+            .prefix(path.file_name().unwrap_or_default())
+            .rand_bytes(0)
+            .tempfile_in(path.parent().unwrap_or(Path::new("")))?;
+        #[cfg(unix)]
+        {
+            // Where the folder knows no locks, nobody can take the file for one left behind.
+            let _ = file.as_file().lock();
+            if !file.path().exists() {
+                // Another player was at its start and came before the lock.
+                drop(file);
+                return Self::write(path, srt);
+            }
+        }
+        file.write_all(srt.as_bytes())?;
+        #[cfg(unix)]
+        let (_lock, path) = file.into_parts();
+        #[cfg(not(unix))]
+        let path = file.into_temp_path();
+        Ok(Self {
+            path,
+            #[cfg(unix)]
+            _lock,
+        })
+    }
+}
+
+/// One file of the server. It is deleted with this.
 #[derive(Debug)]
 pub struct ServerSubtitle {
     index: i32,
     language: String,
-    file: tempfile::TempPath,
-    /// Locked for as long as the player has the file: see [`remove_left_behind`].
-    #[cfg(unix)]
-    _lock: std::fs::File,
+    file: SubtitleFile,
 }
 
 impl ServerSubtitle {
@@ -48,35 +91,15 @@ impl ServerSubtitle {
 
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.file
+        &self.file.path
     }
 
     fn write(index: i32, language: &str, srt: &str) -> std::io::Result<Self> {
-        // Neither the name of the film nor that of the server gets into the file system.
-        let mut file = tempfile::Builder::new()
-            .prefix(FILE_PREFIX)
-            .suffix(&format!(".{language}.srt"))
-            .tempfile()?;
-        #[cfg(unix)]
-        {
-            // Where the folder knows no locks, nobody can take the file for one left behind.
-            let _ = file.as_file().lock();
-            if !file.path().exists() {
-                // Another player was at its start and came before the lock.
-                return Self::write(index, language, srt);
-            }
-        }
-        file.write_all(srt.as_bytes())?;
-        #[cfg(unix)]
-        let (_lock, file) = file.into_parts();
-        #[cfg(not(unix))]
-        let file = file.into_temp_path();
+        let path = SubtitleFile::place(FILE_PREFIX, language);
         Ok(Self {
             index,
             language: language.to_owned(),
-            file,
-            #[cfg(unix)]
-            _lock,
+            file: SubtitleFile::write(&path, srt)?,
         })
     }
 }
@@ -91,7 +114,11 @@ pub fn remove_left_behind() {
 #[cfg(unix)]
 fn remove_left_behind_in(folder: &Path) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        let ours = entry.file_name().to_string_lossy().starts_with(FILE_PREFIX)
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let ours = [FILE_PREFIX, subtitles::PAGE_FILE]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
             && entry.file_type().is_ok_and(|it| it.is_file());
         if ours
             && let Ok(file) = std::fs::File::open(entry.path())
@@ -382,14 +409,15 @@ mod tests {
         let of_running = ServerSubtitle::write(0, "heb", SRT).unwrap();
         let running = folder.path().join(format!("{FILE_PREFIX}running.srt"));
         let left = folder.path().join(format!("{FILE_PREFIX}left.srt"));
+        let of_page = folder.path().join(".okp-jellyfin-left.rus.srt");
         let other = folder.path().join("Film.srt");
-        for path in [&running, &left, &other] {
+        for path in [&running, &left, &of_page, &other] {
             std::fs::write(path, SRT).unwrap();
         }
         let lock = std::fs::File::open(&running).unwrap();
         lock.lock().unwrap();
         remove_left_behind_in(folder.path());
-        assert!(running.exists() && other.exists() && !left.exists());
+        assert!(running.exists() && other.exists() && !left.exists() && !of_page.exists());
         // The end of the process ends its lock.
         drop(lock);
         remove_left_behind_in(folder.path());

@@ -205,15 +205,13 @@ pub(super) fn open_audio(
         })
 }
 
-const PAGE_FILE: &str = ".okp-jellyfin-";
+pub(super) const PAGE_FILE: &str = ".okp-jellyfin-";
 
 /// A subtitle chosen on the page of a film opens with the film, and libmpv names it after its
 /// file. So the name of that file says whose it is.
-pub(super) fn page_file(language: &str) -> std::io::Result<tempfile::NamedTempFile> {
-    tempfile::Builder::new()
-        .prefix(PAGE_FILE)
-        .suffix(&format!(".{language}.srt"))
-        .tempfile()
+pub(super) fn page_file(language: &str) -> Option<String> {
+    let path = super::subtitle_loader::SubtitleFile::place(PAGE_FILE, language);
+    Some(path.to_str()?.to_owned())
 }
 
 /// The language of such a file; None for any other.

@@ -94,6 +94,20 @@ impl Viewing {
         })
     }
 
+    /// The film behind `stream` was open before, and has just begun to be followed anew. When it was
+    /// seen to its end it stays so until it is really watched again, as with a repeat.
+    pub(in crate::jellyfin) fn begins_again(&mut self, stream: &str) {
+        self.places.with(|kept| {
+            let Some(profile) = &kept.profile else { return };
+            for open in kept.active.iter_mut().filter(|it| it.stream == stream) {
+                let mark = profile.edition(open.item, &open.revision);
+                if mark.is_some_and(|mark| mark.finished) {
+                    open.guard = PreviewGuard::after_the_end();
+                }
+            }
+        });
+    }
+
     /// `stream` plays, but the server could not say anything about it.
     pub(in crate::jellyfin) fn plays_unseen(&mut self, stream: &str, arrival: Arrival) {
         self.places.with(|kept| kept.plays_unseen(stream, arrival));
