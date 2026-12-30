@@ -1039,6 +1039,45 @@ mod tests {
     }
 
     #[test]
+    fn an_unselected_service_place_defers_progress_without_changing_playback() {
+        use okp_core::replay_library::State;
+        let url = "https://youtu.be/abcdefghijk";
+        let id = VideoId::from_url(url).unwrap();
+        let mut library = ReplayLibrary::default();
+        library.configure(
+            "https://example.invalid".to_owned(),
+            "synthetic-token".to_owned(),
+        );
+        library.videos.push(Video {
+            id,
+            state: State::Ready,
+            metadata: Metadata::default(),
+            file_url: None,
+            error: None,
+            progress_revision: Some(8),
+            position_ms: 300_000,
+        });
+        assert!(library.start_for_user_open(url, false).is_none());
+        let (_send, receive) = sync_channel(1);
+        library.worker = Some(receive);
+        library.poll(
+            Sample {
+                generation: 1,
+                url: Some(url),
+                position: Some(43.0),
+                duration: Some(7200.0),
+                playing: true,
+                excluded: false,
+            },
+            None,
+        );
+        let watch = library.active.as_ref().unwrap();
+        assert_eq!(watch.position, Some(43_000));
+        assert!(watch.cursor.is_none());
+        assert!(watch.deferred);
+    }
+
+    #[test]
     fn clearing_history_forgets_the_journal_and_blocks_the_current_generation() {
         let directory = tempfile::tempdir().unwrap();
         let url = "https://youtu.be/abcdefghijk";

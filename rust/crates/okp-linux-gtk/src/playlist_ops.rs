@@ -445,9 +445,11 @@ fn note_shared_position(
     before: u64,
     start: Option<okp_core::replay_library::ReplayStart>,
 ) {
+    let Some(start) = start else {
+        return;
+    };
     let mut state = state.borrow_mut();
-    if let Some(start) = start
-        && state.source_generation != before
+    if state.source_generation != before
         && let Some(url) = state.current_url.clone()
     {
         let generation = state.source_generation;

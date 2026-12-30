@@ -1304,6 +1304,122 @@ impl Run {
 }
 
 #[test]
+fn desktop_replay_keeps_main_open_positions_without_service() {
+    for resume in [true, false] {
+        for entry in ["click", "history", "up next", "timed link"] {
+            let folder = Folder::new();
+            let run = folder.start();
+            run.answer_with(&folder, NEVER);
+            {
+                let mut state = run.state.borrow_mut();
+                state.settings.set_resume_enabled(resume);
+                state.history.record_source_with_title(
+                    &PlaylistItem::Url(PAGE.to_owned()),
+                    330.0,
+                    7200.0,
+                    false,
+                    false,
+                    okp_core::nfo_metadata::HistoryTitleUpdate::Set("Two hours".into()),
+                );
+            }
+            match entry {
+                "click" => load_media_url(&run.state, PAGE.to_owned()),
+                "history" => assert!(load_history_url(&run.state, PAGE.to_owned())),
+                "up next" => run.choose_the_video_in_a_queue(&folder),
+                "timed link" => load_link_url(&run.state, format!("{PAGE}&t=330")),
+                _ => unreachable!(),
+            }
+            let expected = if resume || entry == "timed link" {
+                330.0
+            } else {
+                0.0
+            };
+            assert_eq!(run.place(), Some(expected), "{entry}, Resume {resume}");
+        }
+    }
+}
+
+#[test]
+fn desktop_replay_keeps_waiting_retry_and_parked_places_without_service() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(330.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    run.answer_with(&folder, "exit 1");
+    toggle_play_pause(&run.state);
+    run.until_refused();
+    assert_eq!(run.place(), Some(330.0), "Play after relaunch");
+
+    run.state.borrow_mut().settings.set_resume_enabled(false);
+    assert!(crate::queue_resume::retry(&run.state, PAGE));
+    run.until_refused();
+    assert_eq!(run.place(), Some(330.0), "Retry with Resume off");
+
+    run.state.borrow_mut().settings.set_resume_enabled(true);
+    run.a_song_comes_and_goes(&folder);
+    assert_eq!(run.place(), Some(330.0), "return from the music lane");
+}
+
+#[test]
+fn desktop_replay_picks_the_shared_position_without_opening_the_server_file() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let service = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", service.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = service.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = String::new();
+        BufReader::new(&mut socket).read_line(&mut request).unwrap();
+        assert!(request.starts_with("GET /v1/videos "));
+        let body = r#"{"videos":[{"id":"SameVideo01","state":"ready","position_ms":80000,"progress_revision":7,"file_url":"/v1/videos/SameVideo01/file"}]}"#;
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+
+    let folder = Folder::new();
+    let run = folder.start();
+    run.history_has_it_at(30.0);
+    run.answer_with(&folder, NEVER);
+    {
+        let mut state = run.state.borrow_mut();
+        state.settings.set_replay_cache_enabled(true);
+        state
+            .replay_cache
+            .session_cache()
+            .replay_library
+            .configure_loopback_fixture(endpoint, "synthetic-token".to_owned())
+            .unwrap();
+    }
+    run.until("the replay collection loads", |run| {
+        let mut state = run.state.borrow_mut();
+        let library = &mut state.replay_cache.session_cache().replay_library;
+        library.poll(
+            okp_session::replay_library::Sample {
+                generation: 0,
+                url: None,
+                position: None,
+                duration: None,
+                playing: false,
+                excluded: false,
+            },
+            None,
+        );
+        library.video(PAGE).is_some()
+    });
+    worker.join().unwrap();
+
+    load_media_url(&run.state, PAGE.to_owned());
+    assert_eq!(run.place(), Some(80.0));
+    let state = run.state.borrow();
+    assert_eq!(state.current_url.as_deref(), Some(PAGE));
+    assert!(state.url_resolver.is_resolving());
+    assert!(state.resolved_engine_url.is_none());
+}
+
+#[test]
 fn retry_after_a_private_session_goes_on_at_its_own_place_and_stays_private() {
     // Refused at once, and broken off at a place reached in private.
     for reached in [None, Some(2400.0)] {
