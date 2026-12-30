@@ -305,6 +305,16 @@ fn added_film(item: &PlaylistItem) -> Option<String> {
     }
 }
 
+/// The film of the library that a row is, whoever has put it there.
+fn film_of(item: &PlaylistItem) -> Option<String> {
+    let PlaylistItem::Url(url) = item else {
+        return None;
+    };
+    let pin = okp_core::jellyfin::resume_pin(url);
+    pin.map(|(_, film, _)| film.simple().to_string())
+        .or_else(|| added_film(item))
+}
+
 /// How the session answers a playlist command.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Step {
@@ -452,6 +462,8 @@ pub struct SessionPlaylist {
     /// out of the queue afterwards is not owed any more.
     /// Films of Play Next between two queues, see [`Self::play_next_films`].
     waiting: Vec<PlaylistItem>,
+    /// Nothing is open, and the list is the films that wait. Its current row has not played either.
+    shows_waiting: bool,
     folder_owed: Option<PlaylistItem>,
     guest: bool,
     /// It was played in a private session. A queue that lost a row of the history is only `guest`.
@@ -600,6 +612,7 @@ impl SessionPlaylist {
             url_titles: HashMap::new(),
             original_url: None,
             waiting: Vec::new(),
+            shows_waiting: false,
             folder_owed: None,
             guest: false,
             private: false,
@@ -1502,6 +1515,15 @@ impl SessionPlaylist {
 
     /// Remove the item at `index`; never the current item or the last one.
     pub fn remove(&mut self, index: usize) -> bool {
+        if self.shows_waiting && self.list.current_index() == Some(index) {
+            // It does not play, so it can go like the others, and the next one is in front.
+            self.waiting = self.list.upcoming().into_iter().cloned().collect();
+            self.shows_waiting = false;
+            if self.show_waiting().is_none() {
+                self.closed();
+            }
+            return self.changed(true);
+        }
         let changed = self.list.remove(index);
         if changed {
             self.leave_folder();
@@ -1649,25 +1671,63 @@ impl SessionPlaylist {
     fn play_next_films(&mut self) -> Vec<PlaylistItem> {
         let mut films = std::mem::take(&mut self.waiting);
         let upcoming = self.list.upcoming().into_iter().cloned();
-        let upcoming = upcoming.filter(|item| added_film(item).is_some());
-        films.extend(upcoming);
+        if std::mem::take(&mut self.shows_waiting) {
+            // They come back from the last run without the mark of Play Next.
+            films.extend(self.list.current().cloned());
+            films.extend(upcoming);
+            films.retain(|item| film_of(item).is_some());
+        } else {
+            films.extend(upcoming.filter(|item| added_film(item).is_some()));
+        }
         films
+    }
+
+    /// Nothing is open any more, and films of Play Next wait. Up Next shows them, the first one ready
+    /// for Play. Returns that one.
+    pub(crate) fn show_waiting(&mut self) -> Option<PlaylistItem> {
+        let films = std::mem::take(&mut self.waiting);
+        let first = films.first()?.clone();
+        self.list.reset(films, &first);
+        self.waits_for_play();
+        Some(first)
+    }
+
+    /// Play Next for films of the library while nothing is open: they wait in front of the others.
+    /// None when `sources` are anything else.
+    pub(crate) fn wait_first(&mut self, sources: &[MediaSource]) -> Option<PlaylistItem> {
+        let mut films: Vec<_> = sources.iter().map(MediaSource::to_item).collect();
+        if films.is_empty() || !films.iter().all(|item| added_film(item).is_some()) {
+            return None;
+        }
+        let added: Vec<_> = films.iter().filter_map(film_of).collect();
+        let waiting = self.play_next_films();
+        let others = waiting.into_iter();
+        films.extend(others.filter(|item| film_of(item).is_some_and(|it| !added.contains(&it))));
+        self.waiting = films;
+        self.show_waiting()
+    }
+
+    /// The list is only what waits: a film of the library in front, and nothing is open.
+    pub(crate) fn waits_for_play(&mut self) {
+        self.shows_waiting = self
+            .list
+            .current()
+            .is_some_and(|row| film_of(row).is_some());
+        self.touch();
+    }
+
+    pub(crate) fn shows_waiting(&self) -> bool {
+        self.shows_waiting
     }
 
     /// Put them behind the film that has taken the place of the queue. One that is in the new queue
     /// already, as it is itself or in a saved copy, does not come twice.
     fn follow_with_waiting(&mut self) {
-        let film = |item: &PlaylistItem| match item {
-            PlaylistItem::Url(url) => {
-                okp_core::jellyfin::resume_pin(url).map(|(_, film, _)| film.simple().to_string())
-            }
-            PlaylistItem::Local(_) => None,
-        };
-        let here: Vec<_> = self.list.items().iter().filter_map(film).collect();
+        let here: Vec<_> = self.list.items().iter().filter_map(film_of).collect();
         let films = std::mem::take(&mut self.waiting);
         let films: Vec<_> = films
             .into_iter()
-            .filter(|item| added_film(item).is_some_and(|film| !here.contains(&film)))
+            .filter(|item| film_of(item).is_some_and(|film| !here.contains(&film)))
             .collect();
         if films.is_empty() {
             return;
@@ -2262,4 +2322,4 @@ fn clock_seed() -> u64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

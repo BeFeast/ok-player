@@ -693,7 +693,8 @@ fn pending_replacement(root: &Path) -> (Session, ResumeQueue, Vec<u8>) {
 fn relaunch_failed_replacement_preserves_the_pending_document() {
     let dir = tempfile::tempdir().unwrap();
     let (session, previous, bytes) = pending_replacement(dir.path());
-    let result = session.close_preparing(false, |_, _| Err(std::io::Error::other("write failed")));
+    let result =
+        session.close_preparing(false, |_, _, _| Err(std::io::Error::other("write failed")));
     assert_eq!(result, rejected(RejectReason::Unavailable));
     assert_eq!(session.snapshot().status, Status::Idle);
     drop(session);
@@ -717,7 +718,7 @@ fn relaunch_replacement_commits_only_if_still_current() {
         let expected =
             ResumeQueue::capture(lock(&session.shared.state).playlist.list(), 77.0).unwrap();
         let prepared = queue_resume::prepare(root, &expected).unwrap();
-        let result = session.close_preparing(false, move |profile, snapshot| {
+        let result = session.close_preparing(false, move |profile, snapshot, _| {
             assert_eq!(snapshot, &expected);
             assert_eq!(fs::read(profile.join("queue-resume.json"))?, bytes);
             if clear {
@@ -1432,7 +1433,7 @@ fn check_late_save(has_previous: bool) {
     let (release, wait) = std::sync::mpsc::channel();
     let (finished, done) = std::sync::mpsc::channel();
     let (reached, held_since) = std::sync::mpsc::channel();
-    let result = session.close_preparing(false, move |profile, snapshot| {
+    let result = session.close_preparing(false, move |profile, snapshot, _| {
         reached.send(Instant::now()).unwrap();
         // A simulated slow media volume, held until the test releases it after
         // the quit. Never leave a runaway test thread.
@@ -1626,3 +1627,4 @@ fn relaunch_passive_load_respects_dismissal_until_play_or_explicit_reopen() {
 
 mod mixed;
 mod network;
+mod play_next;

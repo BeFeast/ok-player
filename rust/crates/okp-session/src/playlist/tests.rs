@@ -1326,8 +1326,8 @@ fn a_remembered_file_belongs_to_the_session_it_was_chosen_in() {
     assert!(on.playlist.take_open_across_private());
 }
 
-const FILM: &str = "00000000000000000000000000000003";
-const SECOND: &str = "00000000000000000000000000000004";
+pub(crate) const FILM: &str = "00000000000000000000000000000003";
+pub(crate) const SECOND: &str = "00000000000000000000000000000004";
 
 /// A Jellyfin server with one film, and with [`SECOND`] for whoever asks for that. It gives an empty answer with the status `fails` to everything
 /// while that is not 0.
@@ -1366,17 +1366,29 @@ fn server_of_one_film(fails: Arc<std::sync::atomic::AtomicU16>) -> String {
                 socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2097155\r\nETag: \"one\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1").unwrap();
                 continue;
             }
-            let film = if first.contains(SECOND) { SECOND } else { FILM };
-            let sources = json!([{"Id":film,"Protocol":"File","Container":"mkv","Size":2_097_155,
-                "SupportsDirectPlay":true,"RunTimeTicks":72_000_000_000_u64,"MediaStreams":[]}]);
+            let sources = |film: &str| {
+                json!([{"Id":film,"Protocol":"File","Container":"mkv","Size":2_097_155,
+                    "SupportsDirectPlay":true,"RunTimeTicks":72_000_000_000_u64,"MediaStreams":[]}])
+            };
+            // Whoever asks for none by its number gets the first.
+            let mut asked: Vec<_> = [(FILM, "Film"), (SECOND, "Second")].to_vec();
+            asked.retain(|(film, _)| first.contains(film));
+            if asked.is_empty() {
+                asked.push((FILM, "Film"));
+            }
             let body = if first.contains("AuthenticateByName") {
                 json!({"User":{"Id":"00000000000000000000000000000001","Name":"Viewer"},
                     "ServerId":"00000000000000000000000000000002","AccessToken":"test-token"})
             } else if first.contains("/PlaybackInfo") {
-                json!({"MediaSources":sources})
+                json!({"MediaSources":sources(asked[0].0)})
             } else {
-                json!({"Items":[{"Id":film,"Name":if film == SECOND { "Second" } else { "Film" },"Type":"Movie","MediaSources":sources}],
-                    "TotalRecordCount":1})
+                let items: Vec<_> = asked
+                    .iter()
+                    .map(|(film, name)| {
+                        json!({"Id":film,"Name":name,"Type":"Movie","MediaSources":sources(film)})
+                    })
+                    .collect();
+                json!({"TotalRecordCount":items.len(),"Items":items})
             }
             .to_string();
             write!(
@@ -1548,13 +1560,13 @@ fn a_row_that_fails_and_one_that_opens_again_are_reported_with_the_same_title() 
 }
 
 /// The library that gives out the rows of Play Next. It has to live as long as they do.
-struct Library {
-    client: okp_core::jellyfin::Jellyfin,
+pub(crate) struct Library {
+    pub(crate) client: okp_core::jellyfin::Jellyfin,
     directory: tempfile::TempDir,
 }
 
 impl Library {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut library = Self {
             client: okp_core::jellyfin::Jellyfin::default(),
             directory: tempfile::tempdir().unwrap(),
@@ -1572,13 +1584,13 @@ impl Library {
         reply
     }
 
-    fn policy(&mut self, private: bool) {
+    pub(crate) fn policy(&mut self, private: bool) {
         let directory = self.directory.path().to_owned();
         self.request(serde_json::json!({"action":"visibility","show_adult":true,
             "private_libraries":[],"viewing":{"directory":directory},"private_session":private}));
     }
 
-    fn play_next(&mut self, film: &str) -> PlaylistItem {
+    pub(crate) fn play_next(&mut self, film: &str) -> PlaylistItem {
         // The search finds the one whose number it has.
         self.request(serde_json::json!({"action":"lookup","query":film}));
         let row = self.request(serde_json::json!({"action":"queuerow","id":film}));

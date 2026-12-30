@@ -45,7 +45,8 @@ pub enum Slot {
     /// its own. Such a shell from before #1476 would take it from the shared
     /// document and then drop it, so it never sees this one.
     Jellyfin,
-    /// A queue that stops at a YouTube page (#1313). The page opens only when the viewer
+    /// A queue that waits for Play: it stops at a YouTube page (#1313), or nothing was open and films
+    /// of Play Next were left (#1827). It opens only when the viewer
     /// presses Play, and until then the document stays. An earlier version would take it
     /// from the shared document and drop it.
     YouTube,
@@ -1070,8 +1071,13 @@ impl ResumeQueue {
         if self.index >= self.entries.len() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        // Whoever reads another document would open the page, or drop it with the queue.
-        if (slot == Slot::YouTube) != self.current_is_youtube()
+        // Whoever reads another document would open the page, or drop it with the queue. A film of
+        // Jellyfin can wait for Play too (#1827). A version from before that finds nothing it can use.
+        let fits = match slot {
+            Slot::YouTube => self.current_waits(),
+            Slot::Shared | Slot::Jellyfin => !self.current_is_youtube(),
+        };
+        if !fits
             || self.entries.len() > MAX_ENTRIES
             || (self.playback.is_none() && self.version() != LOCAL_VERSION)
             || self

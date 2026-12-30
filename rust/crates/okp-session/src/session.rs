@@ -3361,6 +3361,7 @@ impl State {
         } else if matches!(command, Command::Close {}) {
             if !quitting {
                 self.page_waits_again();
+                self.films_wait();
             }
             self.sync_url_privacy_with_engine(engine);
         }
@@ -9294,12 +9295,16 @@ impl State {
         let open = self.machine.machine().snapshot().source.clone();
         let current = open.or_else(|| self.waiting_row());
         let mut saved_count = None;
-        let result = match self.playlist.dispatch(action, current.as_ref()) {
-            Step::Reply(result) => result,
-            Step::Open(open) => self.open_planned(engine, open, opening),
-            Step::SavedM3u { count } => {
-                saved_count = Some(count);
-                DispatchResult::Applied {}
+        let result = if self.films_wait_first(action) {
+            DispatchResult::Applied {}
+        } else {
+            match self.playlist.dispatch(action, current.as_ref()) {
+                Step::Reply(result) => result,
+                Step::Open(open) => self.open_planned(engine, open, opening),
+                Step::SavedM3u { count } => {
+                    saved_count = Some(count);
+                    DispatchResult::Applied {}
+                }
             }
         };
         if matches!(
@@ -9312,6 +9317,7 @@ impl State {
         if opening {
             self.new_queue_open(&result);
         }
+        self.follow_waiting();
         if let Some(count) = saved_count {
             self.queue.push(Event::Notice {
                 text: status::saved_playlist_notice(count),
