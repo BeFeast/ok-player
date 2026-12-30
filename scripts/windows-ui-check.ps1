@@ -7534,6 +7534,44 @@ Scenario 'waiting-queue-kept' {
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
 }
 
+# The session reopened the waiting video in a different queue (#1675).
+Scenario 'reopened-queue-edits' -Group 'waiting-queue-kept' {
+  if (-not $StandIn) { Skip 'changes beside a waiting video' $NoStandIn; return }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  try {
+    foreach ($song in $false, $true) {
+      Step "Play Next after a private session survives restart with $($song ? 'a song' : 'the neighbouring film') playing" {
+        Start-InWaitingVideo $server
+        Switch-PrivateTo $true
+        $list = Join-Path $Media 'reopened.m3u'
+        '#EXTM3U', (Get-FilmPath $Films[2]), 'https://www.youtube.com/watch?v=uicheck0001' | Set-Content $list
+        Open-InPlayer @($list) $Films[2]
+        if ($song) {
+          Press (Find 'Home' 'Button' $MainWindow)
+          $music = Open-Other 'Music'
+          Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
+          (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+          Press (Find 'Play First Light' 'Button' $music)
+          Start-Sleep -Seconds 3
+          Close-Window $music
+        }
+        Switch-PrivateTo $false -Playing
+        Get-PlayingTime | Out-Null
+        Press (Find 'Home' 'Button' $MainWindow)
+        (Find "$($Films[1])*" 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+        Press (Find 'Play Next' 'MenuItem')
+        Find "$([char]0x201C)$($Films[1])$([char]0x201D) plays next*" 'Text' $MainWindow | Out-Null
+        Stop-Player
+        Start-Player
+        Set-Size $MainWindow 1280 800
+        $rows = (Get-Waiting).Rows
+        Assert ($rows -eq "The page of uicheck0001 / $($Films[1]) / YouTube video") "Unexpected queue after restart: $rows"
+      }
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
+}
+
 Scenario 'media-panel-youtube' {
   if (-not $StandIn) { Skip 'the media panel of Windows and YouTube' $NoStandIn; return }
   Start-PanelReader

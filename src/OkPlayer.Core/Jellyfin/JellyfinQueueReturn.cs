@@ -490,7 +490,7 @@ public sealed class JellyfinQueueReturn(
             resume.PagePlaying();
         }
         if (player.Active)
-            FollowFront(); // the queue may have come to it only now
+            FollowVisible(currentOnly: true); // the queue may have come to it only now
         if (keepsPlace && player.Active)
         {
             _lastPlayed = (row, duration > 0 && position >= duration - 1 ? 0 : position);
@@ -527,7 +527,7 @@ public sealed class JellyfinQueueReturn(
         if (!privateSession && resume.PutAway is not null)
         {
             Follow(_waited);
-            FollowFront();
+            FollowVisible();
         }
         if (!AnyWaits())
             return; // when a title that is open loses its location, the account says so
@@ -596,17 +596,28 @@ public sealed class JellyfinQueueReturn(
         Follow(since.Live);
     }
 
-    /// <summary>What waited before the session may play in a queue of its own by now: it was closed and opened again in the
-    /// session. Then the viewer sees that one, and what they do from now on is done to it.</summary>
-    private void FollowFront()
+    /// <summary>A title opened again in the session can be in another queue, behind a song or next to
+    /// the current entry. Follow that queue from the end of the session, before the first edit.
+    /// On playback ticks only check the current row, without walking a long list.</summary>
+    private void FollowVisible(bool currentOnly = false)
     {
-        if (resume.InPrivate || resume.PutAway is not { } away || player.Queue is not { Current: { } current } front
-            || front == _since?.Live || player.Shown is not { } shown
-            || RowOf(shown) != RowOf(away.Source) || RowOf(current) != RowOf(shown))
+        if (resume.InPrivate || resume.PutAway is not { } away)
+            return;
+        string row = RowOf(away.Source);
+        Playlist? visible = player.Parked is { } parked && parked.Lane == away.Lane
+            ? player.ParkedQueue : player.Queue;
+        if (visible is null || visible == _since?.Live)
+            return;
+        if (currentOnly)
+        {
+            if (visible.Current is not { } current || RowOf(current) != row)
+                return;
+        }
+        else if (!visible.Items.Any(item => RowOf(item) == row))
             return;
         BringOver();
         if (resume.PutAway is not null)
-            Follow(front);
+            Follow(visible);
     }
 
     /// <summary>Remember what the viewer does to this queue from now on, and to no other. An ordinary one, or one in a private
@@ -720,7 +731,7 @@ public sealed class JellyfinQueueReturn(
         if (resume.PutAway is null)
             Follow(null);
         else
-            FollowFront();
+            FollowVisible();
     }
 
     /// <summary>The viewer chose what is in front once more, on Home, in History or in a list. After a private session its
