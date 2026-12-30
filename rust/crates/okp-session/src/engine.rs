@@ -373,6 +373,11 @@ pub(crate) trait Engine: Send + Sync {
         Ok(())
     }
 
+    /// The layout it has now. It also sets one by itself, when a film loads.
+    fn subtitle_layout(&self) -> SubtitleLayout {
+        SubtitleLayout::FollowText
+    }
+
     /// Update the configured subtitle baseline vertical position (`sub-pos`, 0..=100)
     /// and re-apply any active OSC lift on top of it.
     fn set_subtitle_position(&self, _position: f64) -> Result<(), String> {
@@ -2183,6 +2188,10 @@ impl Engine for MpvEngine {
         self.mpv
             .set_subtitle_layout(layout)
             .map_err(|error| error.to_string())
+    }
+
+    fn subtitle_layout(&self) -> SubtitleLayout {
+        self.mpv.subtitle_layout()
     }
 
     fn set_subtitle_position(&self, position: f64) -> Result<(), String> {

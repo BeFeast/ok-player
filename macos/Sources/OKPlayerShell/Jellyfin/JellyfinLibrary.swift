@@ -2676,6 +2676,7 @@ extension JellyfinLibrary {
     // reader from this login, never the selected card or an arbitrary URL.
     func observePlayback(_ snapshot: SessionSnapshot, privateSession guest: Bool, batch: EventBatch? = nil) {
         noteOpenFilm(snapshot, privateSession: guest)
+        let refused = clearedStream
         // Closed, or opened anew: what was refused of it is over. Also while nothing is followed.
         if clearedStream != snapshot.source?.location || snapshot.status == .opening { clearedStream = nil }
         if guest != privateSession {
@@ -2719,10 +2720,24 @@ extension JellyfinLibrary {
         } == true
         let finished = snapshot.endReason == .eof && !failedEnd
         // Before the next film, which can be in the same batch. Not where the player was last seen: that can be the target of a seek that never arrived.
-        for case .filmCutShort(let place) in batch?.events ?? [] {
-            guard let last = lastSample, place.isFinite, place >= 0 else { continue }
-            lastSample = ViewingSample(stream: last.stream, position: min(place, last.duration),
-                                       duration: last.duration, playing: last.playing)
+        // An end is told for the film it names, in the order in which they ended (#1815).
+        for event in batch?.events ?? [] {
+            switch event {
+            case .filmCutShort(let place):
+                guard let last = lastSample, place.isFinite, place >= 0 else { continue }
+                lastSample = ViewingSample(stream: last.stream, position: min(place, last.duration),
+                                           duration: last.duration, playing: last.playing)
+            case .filmEnded(let source, let duration):
+                guard let film = followedStream(at: source), film != refused else { continue }
+                if let last = lastSample, last.stream == film {
+                    sendRounds(rounds, of: last)
+                    rounds = 0
+                }
+                // It is open again already when it is the only one that repeats.
+                let opensAgain = film == stream && snapshot.status != .ended && snapshot.status != .idle
+                sendEnd(of: film, duration: duration, opensAgain: opensAgain)
+            default: continue
+            }
         }
         if let previous = lastSample, previous.stream != stream {
             if verifiedFile?.token == previous.stream { verifiedFile = nil }
@@ -2731,13 +2746,13 @@ extension JellyfinLibrary {
             // They were its rounds: the next film has only opened.
             sendRounds(rounds, of: previous)
             rounds = 0
-            sendSample(previous, stopped: true, finished: finished)
+            // Its end would have come as an event above: the reason in the snapshot is of the next one.
+            sendSample(previous, stopped: true, finished: false)
         }
         // A film of a saved playlist or of the last launch's queue has no library play to arm it. The core
         // follows it from its first sample, also when Retry opened it. Songs are called "Music" there.
         // A verified copy is followed again after a new content policy.
-        if armed == nil, snapshot.status == .playing, let stream, stream != clearedStream,
-           stream == verifiedFile?.token || (stream.hasPrefix("okpjellyfin://") && !stream.contains("/Music.")) {
+        if armed == nil, snapshot.status == .playing, let stream, stream != clearedStream, keepsPlace(stream) {
             armed = stream
         }
         guard let stream, armed == stream || lastSample?.stream == stream else { return }
@@ -2779,11 +2794,32 @@ extension JellyfinLibrary {
         }
     }
 
-    private func followedStream(of snapshot: SessionSnapshot) -> String? {
-        if let verifiedFile, snapshot.source?.kind == .local, snapshot.source?.location == verifiedFile.path {
+    private func followedStream(of snapshot: SessionSnapshot) -> String? { followedStream(at: snapshot.source) }
+
+    private func followedStream(at source: MediaSource?) -> String? {
+        if let verifiedFile, source?.kind == .local, source?.location == verifiedFile.path {
             return verifiedFile.token
         }
-        return snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
+        return source?.isJellyfinStream == true ? source?.location : nil
+    }
+
+    private func keepsPlace(_ stream: String) -> Bool {
+        stream == verifiedFile?.token || (stream.hasPrefix("okpjellyfin://") && !stream.contains("/Music."))
+    }
+
+    /// `film` was watched to its end. One that opened and ended between two looks was never seen to play.
+    private func sendEnd(of film: String, duration: Double?, opensAgain: Bool) {
+        let seen = lastSample?.stream == film
+        guard keepsPlace(film), let length = (seen ? lastSample?.duration : nil) ?? duration,
+              length.isFinite, length > 0 else { return }
+        let end = ViewingSample(stream: film, position: length, duration: length, playing: true)
+        if !seen { sendSample(end, stopped: false, finished: false) }
+        if seen { lastSample = nil }
+        if !opensAgain {
+            if verifiedFile?.token == film { verifiedFile = nil }
+            if armed == film { armed = nil }
+        }
+        sendSample(end, stopped: !opensAgain, finished: true)
     }
 
     /// Where a film is that goes on while its policy is on its way or owed. `nil` once it is over.

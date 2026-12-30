@@ -40,6 +40,16 @@ use crate::coalesce::Coalescer;
 use crate::playlist::SessionPlaylist;
 use crate::protocol::Event;
 
+/// The remembered choices that fit the tracks of the open file.
+pub fn mpv_file_choices(mpv: &Mpv, preferences: &Preferences) -> FileChoices {
+    let tracks = mpv.observed_tracks();
+    FileChoices::for_loaded_file(preferences, |kind, id| {
+        tracks
+            .iter()
+            .any(|track| track.kind == kind && track.id == id)
+    })
+}
+
 /// Apply remembered per-file choices for a shell driving libmpv directly.
 /// Volume belongs to the shell's global playback settings.
 pub fn apply_mpv_file_choices(
@@ -47,12 +57,7 @@ pub fn apply_mpv_file_choices(
     preferences: &Preferences,
     video_available: bool,
 ) -> Result<(), okp_mpv::MpvError> {
-    let tracks = mpv.observed_tracks();
-    let preferences = FileChoices::for_loaded_file(preferences, |kind, id| {
-        tracks
-            .iter()
-            .any(|track| track.kind == kind && track.id == id)
-    });
+    let preferences = mpv_file_choices(mpv, preferences);
 
     if let Some(selection) = preferences.audio {
         mpv.select_audio(selection)?;

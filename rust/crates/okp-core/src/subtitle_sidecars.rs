@@ -128,6 +128,13 @@ impl Language {
     }
 }
 
+/// Whether two codes name one language: `en`, `eng` and `en-GB` do.
+#[must_use]
+pub fn same_language(one: &str, other: &str) -> bool {
+    let name = |code| Language::name_of_tag(Some(code));
+    name(one).is_some_and(|one| name(other) == Some(one))
+}
+
 /// Discover subtitles only.
 pub fn discover(media_path: &Path) -> Vec<Sidecar> {
     discover_tracks(media_path, true, false).subtitles

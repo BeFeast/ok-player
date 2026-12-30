@@ -350,3 +350,182 @@ fn a_line_with_a_place_of_its_own_stays_there() {
     // What the script has placed is a sign in the picture: it keeps its size too.
     assert_eq!(larger[0], red, "the placed line with 150 %");
 }
+
+/// #1809: the engine turns the subtitles of a film on by itself. Their layout is there before that,
+/// so nothing changes afterwards and, with the libmpv 0.36 of the Mac app, no line that begins with
+/// the film is lost, whatever the film before had. Only tracks inside the film lost lines there, and
+/// only once it had played for a moment: a session can look that late.
+#[test]
+fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
+    use okp_mpv::SubtitleLayout::{FollowText, KeepAuthored};
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-layout-first");
+    // Dark films of 30 seconds, with the lines of SCRIPT inside, and with two lines of text.
+    let styled: &[u8] = include_bytes!("fixtures/ass-inside.mkv");
+    let text: &[u8] = include_bytes!("fixtures/srt-inside.mkv");
+    let films = [
+        ("Styled.mkv", styled, KeepAuthored),
+        ("Text.mkv", text, FollowText),
+        ("Bare.y4m", &[], FollowText),
+        ("Again.mkv", styled, KeepAuthored),
+        ("Other.mkv", styled, KeepAuthored),
+        ("Last.mkv", text, FollowText),
+        ("Beside.y4m", &[], KeepAuthored),
+        ("Offered.mkv", styled, KeepAuthored),
+    ];
+    let bare = film(root.path(), 5, 150);
+    for (name, bytes, _) in films {
+        let path = root.path().join(name);
+        if bytes.is_empty() {
+            fs::copy(&bare, path).unwrap();
+        } else {
+            fs::write(path, bytes).unwrap();
+        }
+    }
+    fs::write(root.path().join("Beside.ass"), SCRIPT).unwrap();
+    // It is in the menu and does not come on, though it is a file.
+    fs::create_dir(root.path().join("Subs")).unwrap();
+    let offered = "1\n00:00:00,000 --> 00:01:00,000\nOffered\n";
+    fs::write(root.path().join("Subs/Offered.eng.srt"), offered).unwrap();
+    let options =
+        [("vo", "null"), ("ao", "null")].map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+    if !mpv.offers_subtitle_text_direction() {
+        return;
+    }
+    mpv.start_event_pump_without_audio_devices();
+    let mut direction = TextDirection::new(Arc::new(|| {}));
+    for (generation, (name, _, layout)) in (1..).zip(films) {
+        mpv.load_file(&root.path().join(name)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !mpv
+            .take_lifecycle_events()
+            .iter()
+            .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+        {
+            assert!(Instant::now() < deadline, "{name} did not open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let as_it_loaded = mpv.subtitle_layout();
+        let subtitles = |it: &okp_mpv::Track| it.kind == okp_mpv::TrackKind::Subtitle;
+        let count = mpv.observed_tracks().into_iter().filter(subtitles).count();
+        let wanted = match name {
+            "Offered.mkv" => 2,
+            "Bare.y4m" => 0,
+            _ => 1,
+        };
+        assert_eq!(count, wanted, "{name}: its subtitles");
+        std::thread::sleep(Duration::from_millis(300));
+        let mut sent = Vec::new();
+        for _ in 0..40 {
+            direction.engine_has(mpv.subtitle_layout());
+            direction.update(
+                generation,
+                ShownSubtitle::among(&mpv.observed_tracks()),
+                |it| {
+                    sent.push(it);
+                    mpv.set_subtitle_layout(it).map_err(|it| it.to_string())
+                },
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The lines first: they are what the viewer loses.
+        let picture = picture(&mpv);
+        if let Err(error) = &picture {
+            eprintln!("this libmpv takes no picture without a window: {error}");
+        }
+        let picture = picture.ok().filter(|_| name != "Bare.y4m");
+        if let Some(picture) = picture {
+            lines_are_there(&picture, layout == KeepAuthored, name);
+        }
+        assert_eq!(as_it_loaded, layout, "{name}, as it loaded");
+        assert_eq!(sent, [], "{name}, while it plays");
+    }
+}
+
+/// #1809: a film with a Russian text that it marks as its default, and an English ASS that it does
+/// not. The default comes on, or the language that the viewer has chosen, and its layout was there
+/// before. Two alike in a row are two episodes. An English text in `Subs` is only offered, and comes
+/// on for want of a better one.
+#[test]
+fn the_languages_that_libmpv_asks_for_are_known_before_it_chooses() {
+    use okp_mpv::SubtitleLayout::{FollowText, KeepAuthored};
+    let _engine = engine_lock();
+    let root = unique_temp_dir("okp-session-layout-languages");
+    let both: &[u8] = include_bytes!("fixtures/both-inside.mkv");
+    let styled: &[u8] = include_bytes!("fixtures/ass-inside-eng.mkv");
+    let unnamed: &[u8] = include_bytes!("fixtures/ass-inside.mkv");
+    fs::create_dir(root.path().join("Subs")).unwrap();
+    let films = [
+        ("Both1.mkv", both, None, Some("subrip")),
+        ("Both2.mkv", both, None, Some("subrip")),
+        ("Offered1.mkv", styled, Some("en,eng"), Some("ass")),
+        ("Offered2.mkv", styled, Some("en,eng"), Some("ass")),
+        // The film names no language: the text that was asked for comes on.
+        ("Offered3.mkv", unnamed, Some("en,eng"), Some("subrip")),
+        ("Russian.mkv", both, Some("ru,rus"), Some("subrip")),
+        ("English.mkv", both, Some("en,eng"), Some("ass")),
+    ];
+    let options =
+        [("vo", "null"), ("ao", "null")].map(|(name, value)| (name.to_owned(), value.to_owned()));
+    let mut mpv = Mpv::new_with_options("no", &options).unwrap();
+    if !mpv.offers_subtitle_text_direction() {
+        return;
+    }
+    mpv.start_event_pump_without_audio_devices();
+    for (name, bytes, languages, codec) in films {
+        fs::write(root.path().join(name), bytes).unwrap();
+        if name.starts_with("Offered") {
+            let text = "1\n00:00:00,000 --> 00:01:00,000\nOffered\nBeside\n";
+            let file = name.replace(".mkv", ".eng.srt");
+            fs::write(root.path().join("Subs").join(file), text).unwrap();
+        }
+        if let Some(languages) = languages {
+            mpv.set_subtitle_language_preference(languages).unwrap();
+        }
+        mpv.load_file(&root.path().join(name)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !mpv
+            .take_lifecycle_events()
+            .iter()
+            .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+        {
+            assert!(Instant::now() < deadline, "{name} did not open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let layout = mpv.subtitle_layout();
+        let tracks = mpv.observed_tracks();
+        let mut tracks = tracks.iter();
+        let on = tracks.find(|it| it.kind == okp_mpv::TrackKind::Subtitle && it.selected);
+        let on = on.and_then(|it| it.codec.as_deref()).expect("a subtitle");
+        println!("{name}: {on}, {layout:?}");
+        if let Some(codec) = codec {
+            assert_eq!(on, codec, "{name}");
+        }
+        let fits = if on == "ass" {
+            KeepAuthored
+        } else {
+            FollowText
+        };
+        assert_eq!(layout, fits, "{name}: {on} came on");
+        std::thread::sleep(Duration::from_millis(300));
+        if let Ok(picture) = picture(&mpv) {
+            lines_are_there(&picture, on == "ass", name);
+        }
+    }
+}
+
+/// The three lines of SCRIPT, or two lines of white text.
+fn lines_are_there(picture: &[u8], styled: bool, name: &str) {
+    if styled {
+        let lines = [2, 0, 1].map(|colour| place(picture, colour));
+        assert!(lines.iter().all(Option::is_some), "{name}: {lines:?}");
+    } else {
+        let white = |pixel: &&[u8; 3]| pixel.iter().all(|value| *value > 170);
+        let rows = picture.chunks(WIDTH * 3);
+        let rows = rows.map(|row| row.as_chunks::<3>().0.iter().any(|it| white(&it)));
+        let rows: Vec<_> = rows.collect();
+        let lines = rows.windows(2).filter(|it| !it[0] && it[1]).count();
+        assert!(lines >= 2, "{name}: {lines} lines");
+    }
+}
