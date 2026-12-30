@@ -182,9 +182,22 @@ pub(crate) struct Playhead {
     pub(crate) position: f64,
     pub(crate) duration: f64,
     pub(crate) playing: bool,
+    seeking: Option<okp_mpv::SeekUnderWay>,
 }
 
 impl Playhead {
+    pub(crate) fn from_clock(
+        position: Option<f64>,
+        duration: Option<f64>,
+        playing: bool,
+        seeking: Option<okp_mpv::SeekUnderWay>,
+    ) -> Option<Self> {
+        // A target cannot start tracking a restored film or count as playback.
+        let mut head = Self::new(position, duration, playing && seeking.is_none())?;
+        head.seeking = seeking;
+        Some(head)
+    }
+
     /// A sample the core accepts, or none: an engine still opening knows no length.
     pub(crate) fn new(position: Option<f64>, duration: Option<f64>, playing: bool) -> Option<Self> {
         let (position, duration) = (position?, duration?);
@@ -193,6 +206,7 @@ impl Playhead {
                 position: position.min(duration),
                 duration,
                 playing,
+                seeking: None,
             },
         )
     }
@@ -215,6 +229,7 @@ struct Tracking {
     client: Client,
     stream: String,
     last: Option<Playhead>,
+    target: Option<Playhead>,
     /// A checkpoint is on its way; the next one says it all.
     checking: bool,
     checked_at: Option<Instant>,
@@ -225,6 +240,17 @@ struct Tracking {
     /// A film of the library that was followed or opened before a private policy: the viewer is
     /// told when the core does not know it any more.
     returns: bool,
+}
+
+impl Tracking {
+    fn on_leaving(&self) -> Option<Playhead> {
+        self.target
+            .filter(|head| {
+                head.seeking
+                    .is_some_and(|seek| seek.is_place_on_leaving(Instant::now()))
+            })
+            .or(self.last)
+    }
 }
 
 /// Follows the one Jellyfin film or episode that is open, and tells the core where it is.
@@ -309,6 +335,7 @@ impl Viewing {
             client,
             stream: stream.to_owned(),
             last: None,
+            target: None,
             checking: false,
             checked_at: None,
             unsaved: false,
@@ -352,6 +379,10 @@ impl Viewing {
                 None
             } else {
                 let Some(playhead) = playhead else { return };
+                tracking.target = playhead.seeking.map(|_| playhead);
+                if tracking.target.is_some() {
+                    return;
+                }
                 let turned = tracking.last.map(|last| last.playing) != Some(playhead.playing);
                 tracking.last = Some(playhead);
                 let due = turned
@@ -416,7 +447,10 @@ impl Viewing {
             let Some(last) = tracking
                 .as_mut()
                 .filter(|tracking| tracking.stream == stream)
-                .and_then(|tracking| tracking.last.as_mut())
+                .and_then(|tracking| {
+                    tracking.target = None;
+                    tracking.last.as_mut()
+                })
             else {
                 return;
             };
@@ -432,7 +466,9 @@ impl Viewing {
         let Some(tracking) = self.tracking.borrow_mut().take() else {
             return;
         };
-        let Some(last) = tracking.last else { return };
+        let Some(last) = tracking.on_leaving() else {
+            return;
+        };
         let request = observe(&tracking.stream, last, true, finished);
         let me = self.me.clone();
         self.send(tracking.client, &request, move |reply| {
@@ -499,7 +535,7 @@ impl Viewing {
         if self.private.get() {
             return None;
         }
-        let last = tracking.last?;
+        let last = tracking.on_leaving()?;
         let request = observe(&tracking.stream, last, true, false)
             .to_string()
             .into_bytes();
