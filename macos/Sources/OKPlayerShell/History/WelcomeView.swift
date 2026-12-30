@@ -342,11 +342,17 @@ struct WelcomeView: View {
     }
 
     private func playbackLabel(_ entry: HistoryEntry) -> String {
-        entry.resumeFrom == nil ? "Play" : "Resume"
+        Self.playbackLabel(entry, remote: entry.remoteId.flatMap { posters.library?.remoteViewing($0) })
+    }
+
+    /// `remote`: the film in the library that the entry stands for.
+    static func playbackLabel(_ entry: HistoryEntry, remote: JellyfinTitle?) -> String {
+        if remote?.asksForVersion == true { return "Choose version" }
+        return entry.resumeFrom == nil ? "Play" : "Resume"
     }
 
     private func heroActions(_ entry: HistoryEntry, remote: JellyfinTitle?, width: CGFloat, height: CGFloat) -> some View {
-        let label = remote?.multiple == true ? "Choose version" : playbackLabel(entry)
+        let label = Self.playbackLabel(entry, remote: remote)
         let radius: CGFloat = width < 620 ? 36 : 42
         let below = riviera && width >= 620 && height >= 280
         return VStack(alignment: .leading, spacing: 8) {

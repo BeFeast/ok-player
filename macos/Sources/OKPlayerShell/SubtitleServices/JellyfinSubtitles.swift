@@ -39,12 +39,23 @@ struct JellyfinSubtitleReply: Decodable, Sendable {
     var item: String? = nil
     var edition: String? = nil
     var srt: String?
+    /// An ASS or SSA file as it was written: the player draws it with its own styles.
+    var ass: String? = nil
 
+    /// The text of one track, and what kind of file it is.
+    var content: (text: String, type: String)? {
+        if let ass, !ass.isEmpty { return (ass, "ass") }
+        if let srt, !srt.isEmpty { return (srt, "srt") }
+        return nil
+    }
+
+    /// The list with a negative `index`, or the text of one track.
     static func read(_ location: String, _ index: Int32) async -> Self? {
         guard !location.utf8.contains(0), !Task.isCancelled else { return nil }
         return await Task.detached(priority: .userInitiated) {
             location.withCString { address -> Self? in
-                guard let raw = okp_jellyfin_subtitles(address, index) else { return nil }
+                guard let raw = index < 0 ? okp_jellyfin_subtitles(address, index)
+                    : okp_jellyfin_subtitle_as_written(address, index) else { return nil }
                 defer { okp_string_free(raw) }
                 return try? JSONDecoder().decode(Self.self, from: Data(bytes: raw, count: strlen(raw)))
             }
@@ -105,19 +116,19 @@ final class JellyfinSubtitleFile: Sendable {
         language = track.language
     }
 
-    private static func create(_ srt: String, for track: JellyfinSubtitleTrack, name: String?) -> JellyfinSubtitleFile? {
+    private static func create(_ text: String, type: String, for track: JellyfinSubtitleTrack, name: String?) -> JellyfinSubtitleFile? {
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         guard (2...3).contains(track.language.utf8.count),
               track.language.allSatisfy({ $0.isASCII && $0.isLowercase }) else { return nil }
-        let url = folder.appendingPathComponent(name.map { ($0 as NSString).lastPathComponent } ?? "Jellyfin-\(track.index).\(track.language).srt")
+        let url = folder.appendingPathComponent(name.map { ($0 as NSString).lastPathComponent } ?? "Jellyfin-\(track.index).\(track.language).\(type)")
         do {
             try files.createDirectory(at: folder, withIntermediateDirectories: false,
                                       attributes: [.posixPermissions: 0o700])
         } catch {
             return nil
         }
-        guard files.createFile(atPath: url.path, contents: Data(srt.utf8),
+        guard files.createFile(atPath: url.path, contents: Data(text.utf8),
                                attributes: [.posixPermissions: 0o600]) else {
             try? files.removeItem(at: folder)
             return nil
@@ -126,8 +137,9 @@ final class JellyfinSubtitleFile: Sendable {
     }
 
     /// `name` is that of the viewer's own file, by which the menus know a copy of it.
-    static func write(_ srt: String, for track: JellyfinSubtitleTrack, name: String? = nil) async -> JellyfinSubtitleFile? {
-        await Task.detached(priority: .userInitiated) { Self.create(srt, for: track, name: name) }.value
+    static func write(_ text: String, type: String = "srt", for track: JellyfinSubtitleTrack,
+                      name: String? = nil) async -> JellyfinSubtitleFile? {
+        await Task.detached(priority: .userInitiated) { Self.create(text, type: type, for: track, name: name) }.value
     }
 
     deinit { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

@@ -796,7 +796,7 @@ fn cue_navigation_text_search_and_reserved_providers_enforce_capabilities() {
         }]
     );
 
-    // 2. Unsupported external ASS: search unavailable with honest reason, preset_applies = false.
+    // 2. External ASS: it is searched by what is said, and keeps its own look.
     handle.publish(
         |obs| {
             obs.tracks = vec![
@@ -809,8 +809,7 @@ fn cue_navigation_text_search_and_reserved_providers_enforce_capabilities() {
     );
     assert!(wait_for(|| !sub_settings(&session).preset_applies));
     let ass_view = sub_settings(&session);
-    assert!(!ass_view.search.available);
-    assert_eq!(ass_view.search.reason, "unsupported_format");
+    assert!(ass_view.search.available, "{}", ass_view.search.message);
     assert!(ass_view.preset_hint.contains("authored native styling"));
     let forwarded_before_stale_seek = handle.forwarded().len();
     assert!(matches!(
@@ -825,6 +824,19 @@ fn cue_navigation_text_search_and_reserved_providers_enforce_capabilities() {
         }
     ));
     assert_eq!(handle.forwarded().len(), forwarded_before_stale_seek);
+
+    // A format whose text is not read: search unavailable with honest reason.
+    handle.publish(
+        |obs| {
+            let path = Some("/media/Film.ja.vtt");
+            obs.tracks = vec![mpv_sub(2, "ja", "webvtt", true, path, true)];
+        },
+        Vec::new(),
+    );
+    assert!(wait_for(
+        || sub_settings(&session).search.reason == "unsupported_format"
+    ));
+    assert!(!sub_settings(&session).search.available);
 
     // 3. Embedded track: search reports not_external, StepCue delegates to engine sub-seek.
     handle.publish(
@@ -1455,6 +1467,104 @@ fn drift_uses_two_live_anchors_across_searches_and_never_edits_the_source_or_del
         anchor(&after, false),
         SubtitleActionResult::Unavailable { .. }
     ));
+}
+
+#[test]
+fn the_engine_has_the_layout_of_an_ass_file_before_it_is_asked_to_show_it() {
+    use okp_mpv::SubtitleLayout::KeepAuthored;
+    let dir = unique_temp_dir("okp-session-ass-before");
+    let (session, fake) = session_with_profile(dir.path());
+    let choose = |id| {
+        let kind = TrackKind::Subtitle;
+        assert!(matches!(
+            session.dispatch(&Command::SelectTrack { kind, id }),
+            DispatchResult::Accepted { .. }
+        ));
+    };
+    let second = |id| {
+        subtitle_action(&session, SubtitleAction::SelectSecondary { id });
+    };
+    let ways: [(&str, &dyn Fn()); 3] = [
+        ("as the first", &|| choose(Some(2))),
+        ("as the second", &|| second(Some(2))),
+        ("from a file", &|| {
+            let path = dir.path().join("Film.ass");
+            fs::write(&path, "[Events]\n").unwrap();
+            let path = path.to_str().unwrap().to_owned();
+            assert!(matches!(
+                session.dispatch(&Command::AddSubtitle { path }),
+                DispatchResult::Accepted { .. }
+            ));
+        }),
+    ];
+    for (count, (way, go)) in ways.into_iter().enumerate() {
+        let film = format!("/media/{count}.mkv");
+        let text = mpv_sub(1, "en", "subrip", false, None, true);
+        let styled = mpv_sub(2, "en", "ass", false, None, false);
+        load_file(&session, &fake, &film, vec![text, styled]);
+        assert!(wait_for(|| sub_settings(&session).primary_tracks.len() == 3));
+        lock(&fake.subtitle_layouts).clear();
+        go();
+        // The engine of this test goes on showing the text.
+        for _ in 0..5 {
+            session.snapshot();
+        }
+        assert_eq!(*lock(&fake.subtitle_layouts), [KeepAuthored], "{way}");
+        choose(None);
+        choose(Some(1));
+    }
+}
+
+#[test]
+fn a_styled_file_is_searched_stepped_through_and_retimed_as_plain_text() {
+    let dir = unique_temp_dir("okp-session-ass-search");
+    let path = dir.path().join("Jellyfin-3.eng.ass");
+    let script = "[Events]\nFormat: Layer, Start, End, Style, Text\n\
+        Dialogue: 0,0:00:30.00,0:00:32.00,Default,{\\c&H0000FF&}Second, then\n\
+        Dialogue: 0,0:00:10.00,0:00:12.00,Default,First\n";
+    fs::write(&path, script).unwrap();
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/movie.mkv",
+        vec![mpv_sub(1, "en", "ass", true, path.to_str(), true)],
+    );
+    let anchor = |hit: &SubtitleCueMatchView, first| {
+        let (cue_index, context) = (hit.cue_index, hit.context);
+        let action = SubtitleAction::DriftAnchor {
+            cue_index,
+            context,
+            first,
+        };
+        subtitle_action(&session, action)
+    };
+    let at = |seconds| {
+        handle.publish(
+            |obs| {
+                obs.playback.paused = true;
+                obs.playback.time_pos = Some(seconds);
+            },
+            vec![],
+        );
+    };
+    let first = search_hit(&session, "first");
+    at(11.0);
+    let SubtitleActionResult::Done { message, .. } = anchor(&first, true) else {
+        panic!("the first point was refused");
+    };
+    assert!(message.contains("without the colours"), "{message}");
+    let second = search_hit(&session, "second, then");
+    assert_eq!(second.text, "Second, then");
+    at(31.5);
+    let SubtitleActionResult::RetimedSrt { text } = anchor(&second, false) else {
+        panic!("Expected corrected subtitle copy");
+    };
+    assert_eq!(
+        text,
+        "1\n00:00:11,000 --> 00:00:13,050\nFirst\n\n2\n00:00:31,500 --> 00:00:33,550\nSecond, then\n\n"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), script);
 }
 
 #[test]

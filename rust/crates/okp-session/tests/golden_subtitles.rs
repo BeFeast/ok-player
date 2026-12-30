@@ -232,7 +232,7 @@ fn every_subtitles_document_matches_its_fixture() {
                     search: SubtitleSearchCapabilityView {
                         available: true,
                         reason: "available".to_owned(),
-                        message: "Search the selected external SRT/LRC subtitle track".to_owned(),
+                        message: "Search the selected external SRT, ASS or LRC subtitle track".to_owned(),
                     },
                     scribe: SubtitleServiceStatusView {
                         label: "Generate subtitles…".to_owned(),

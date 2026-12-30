@@ -332,6 +332,19 @@ final class JellyfinViewingTests: XCTestCase {
         XCTAssertEqual(start, 900)
         XCTAssertEqual(plays.map { $0["edition"] as? String }, ["cut-2", nil])
         XCTAssertTrue(plays.allSatisfy { $0["version"] == nil })
+        // Home, the library and the row of a related file say what the request does: only a film
+        // without a known edition is asked about.
+        for (row, play) in zip(library.continuing, plays) {
+            let entry = HistoryEntry(
+                source: MediaSource(kind: .url, location: "okpjellyfin://\(row.id)"), title: row.title, location: "",
+                position: row.localStart, duration: row.duration, progress: 0, state: .progress, stateLabel: "", whenLabel: "",
+                updatedAtUnix: 1, resumeFrom: row.localStart > 0 ? row.localStart : nil)
+            let label = play["edition"] == nil ? "Choose version" : "Resume"
+            XCTAssertEqual(WelcomeView.playbackLabel(entry, remote: row), label)
+            XCTAssertEqual(row.playLabel, label)
+            XCTAssertEqual(LocalEditionText.serverCaption(row).contains("Choose a version"), play["edition"] == nil)
+            XCTAssertEqual(WelcomeView.playbackLabel(entry, remote: nil), entry.resumeFrom == nil ? "Play" : "Resume")
+        }
     }
 
     func testRevisitingHomePicksUpDismissalsWithoutChangingTheViewingOrSync() {
