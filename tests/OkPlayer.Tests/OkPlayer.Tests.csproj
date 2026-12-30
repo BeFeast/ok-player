@@ -34,10 +34,4 @@
     <ProjectReference Include="..\..\src\OkPlayer.Core\OkPlayer.Core.csproj" />
   </ItemGroup>
 
-  <ItemGroup>
-    <!-- The markup the app ships, for TimecodeStyleTests. -->
-    <Content Include="..\..\src\**\*.xaml" Exclude="..\..\src\**\bin\**;..\..\src\**\obj\**"
-             Link="xaml\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
-
 </Project>
