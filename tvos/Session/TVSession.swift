@@ -115,7 +115,7 @@ final class TVSession {
     /// Grows with every change of what may be shown. An answer to an older question is void.
     private(set) var policies = 0
     private(set) var privateSession = false
-    /// Somebody signed in on this phone, and that is not in the store yet.
+    /// Somebody signed in, and that is not in the store yet.
     @ObservationIgnored private var unsaved = false
     private(set) var presentation: TVPresentation? {
         didSet {
@@ -317,7 +317,7 @@ final class TVSession {
         }
         user = name
         verifiedLAN = reply.verifiedLAN == true
-        unsaved = remember && device.own != nil
+        unsaved = remember
         await refresh(remember: remember)
     }
 
