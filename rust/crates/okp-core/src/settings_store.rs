@@ -905,6 +905,22 @@ impl SettingsStore {
             self.data.subtitles.default_language = languages;
             self.dirty = true;
         }
+        // As in `edit_subtitles_at`: the language counts from now on.
+        self.set_last_subtitle_choice("");
+    }
+
+    /// [`SubtitleSettingsPatch::last_choice`] as it is kept.
+    pub fn last_subtitle_choice(&self) -> Option<&str> {
+        self.data.subtitles.last_choice.as_deref()
+    }
+
+    /// The same for a store that saves itself. Empty for nothing any more.
+    pub fn set_last_subtitle_choice(&mut self, last: &str) {
+        let last = Some(last).filter(|last| !last.is_empty());
+        if self.last_subtitle_choice() != last {
+            self.data.subtitles.last_choice = last.map(str::to_owned);
+            self.dirty = true;
+        }
     }
 
     pub fn set_raw_mpv_config(&mut self, text: &str) {

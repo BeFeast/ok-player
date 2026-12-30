@@ -45,11 +45,15 @@ fn there(player: &Player, languages: &[&str]) {
     });
 }
 
-fn pick(player: &Player, slot: TrackSlot, language: &str) {
+fn number_of(player: &Player, language: &str) -> i64 {
     let tracks = crate::track_popovers::read_tracks(&player.state);
     let mut tracks = tracks.iter().filter(|it| it.kind == TrackKind::Subtitle);
     let track = tracks.find(|it| it.lang.as_deref() == Some(language));
-    let id = Some(track.unwrap().id);
+    track.unwrap().id
+}
+
+fn pick(player: &Player, slot: TrackSlot, language: &str) {
+    let id = Some(number_of(player, language));
     assert!(crate::file_choices::pick_track(&player.state, slot, id));
 }
 
@@ -89,15 +93,11 @@ fn a_second_subtitle_inside_the_film_comes_back(load_again: fn(&Player)) {
         open_on_page(&player, &[FILM]);
         film_has_loaded(&player);
         there(&player, &["heb", "rus"]);
-        let by_itself = subtitle_on(&player).expect("the engine turns one on by itself");
+        // The film marks its own one as the default, and nobody has asked for it (#1770).
+        has(&player, None, None, "nothing comes on by itself");
         pick(&player, TrackSlot::Subtitle, "rus");
         has(&player, Some("rus"), None, "the first is on");
-        let slot = TrackSlot::SecondarySubtitle;
-        assert!(crate::file_choices::pick_track(
-            &player.state,
-            slot,
-            Some(by_itself)
-        ));
+        pick(&player, TrackSlot::SecondarySubtitle, "eng");
         has(&player, Some("rus"), Some("eng"), "both are on");
         load_again(&player);
         there(&player, &["heb", "rus"]);
@@ -292,7 +292,9 @@ fn the_engine_does_not_have_one_track_as_both_subtitles() {
         open_on_page(&player, &[FILM]);
         film_has_loaded(&player);
         there(&player, &["heb"]);
-        let first = subtitle_on(&player).unwrap();
+        let first = number_of(&player, "eng");
+        pick(&player, TrackSlot::Subtitle, "eng");
+        has(&player, Some("eng"), None, "it is the first");
         let ask = || {
             let state = player.state.borrow();
             let mpv = state.mpv.as_ref().unwrap();
