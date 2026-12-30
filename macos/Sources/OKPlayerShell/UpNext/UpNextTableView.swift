@@ -34,6 +34,9 @@ final class UpNextCellView: NSTableCellView {
     private let position = UpNextMaterial.label(size: 12, weight: .medium, color: UpNextMaterial.muted)
     private let stateIcon = NSImageView()
     private let title = UpNextMaterial.title()
+    /// Under the title, when that does not say it.
+    let reason = UpNextMaterial.label(size: 11, weight: .regular, color: UpNextMaterial.muted)
+    private lazy var titleCenter = title.centerYAnchor.constraint(equalTo: centerYAnchor)
     let actions = TransportOverlay.iconButton("ellipsis", "Queue actions")
     private lazy var titleTrailing = title.trailingAnchor.constraint(equalTo: actions.leadingAnchor, constant: -4)
     private var retry: NSButton?
@@ -54,12 +57,18 @@ final class UpNextCellView: NSTableCellView {
         actions.contentTintColor = UpNextMaterial.muted
         actions.target = self
         actions.action = #selector(actionsChosen)
-        for view in [handle, position, stateIcon, title, actions] as [NSView] {
+        for view in [handle, position, stateIcon, title, reason, actions] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
-            view.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true
+            if view !== title, view !== reason { view.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true }
         }
+        reason.lineBreakMode = .byTruncatingTail
+        reason.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         NSLayoutConstraint.activate([
+            titleCenter,
+            reason.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
+            reason.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            reason.trailingAnchor.constraint(equalTo: title.trailingAnchor),
             handle.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             handle.widthAnchor.constraint(equalToConstant: 12),
             position.leadingAnchor.constraint(equalTo: handle.trailingAnchor, constant: 4),
@@ -90,12 +99,15 @@ final class UpNextCellView: NSTableCellView {
         title.stringValue = row.displayTitle
         title.font = .systemFont(ofSize: 13, weight: row.isCurrent ? .semibold : .medium)
         toolTip = row.toolTip
+        reason.stringValue = row.reasonBesideTitle ?? ""
+        reason.isHidden = row.reasonBesideTitle == nil
+        titleCenter.constant = reason.isHidden ? 0 : -8
         if let reason = row.unavailableReason {
             stateIcon.contentTintColor = UpNextMaterial.muted
             stateIcon.image = UpNextMaterial.symbol("exclamationmark.triangle")
             stateIcon.toolTip = reason
             title.textColor = UpNextMaterial.ink
-            setAccessibilityLabel("\(row.number), \(reason)")
+            setAccessibilityLabel([row.number, row.displayTitle, row.reasonBesideTitle].compactMap { $0 }.joined(separator: ", "))
             installRetry()
             return
         }

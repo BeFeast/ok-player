@@ -204,6 +204,12 @@ fn saved_row(status: usize, automatic: bool) {
         });
     } else {
         assert_eq!(player.stream(), second);
+        // Its row says which film it is, unless the viewer may not see that (#1793).
+        let row = state.borrow().playlist.queue_view(None).rows[1].clone();
+        let unavailable = "Jellyfin item unavailable";
+        assert_eq!(row.unavailable_reason.as_deref(), Some(unavailable));
+        let title = if status == 404 { unavailable } else { "Second" };
+        assert_eq!(row.title, title);
         if status == 404 {
             assert!(player.card().contains("not in your Jellyfin library"));
         } else {
@@ -469,5 +475,51 @@ fn a_closed_library_loses_its_song_in_both_queues() {
             Some(SONG)
         );
         assert_eq!(player.up_next()[1..], [local]);
+    });
+}
+
+/// #1792: the viewer comes back to a film. The queue that comes round begins it anew.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn previous_goes_on_where_the_film_was_left() {
+    on_gtk_thread(|| {
+        let films = SavedFilms::back();
+        let player = &films.player;
+        let place = || {
+            films.drain();
+            player.playback().time_pos.unwrap_or(-1.0)
+        };
+        let shows = |index: usize, from: f64, to: f64| {
+            assert_eq!(player.stream(), address_of(&films.rows[index]));
+            player.until("the film is at its place", || {
+                (from..to).contains(&place())
+                    && player.state.borrow().media_load_state
+                        == network_media::MediaLoadState::Playing
+            });
+        };
+        let left = |at: f64| {
+            player.poll_at(at - 1.0);
+            player.poll_at(at);
+        };
+        left(70.0);
+        assert!(navigate_playlist(&player.state, 1));
+        shows(1, 0.0, 40.0);
+        left(60.0); // the library hears that the first one was left
+        assert!(navigate_playlist(&player.state, -1));
+        shows(0, 69.0, 80.0);
+        player.poll_at(71.0);
+        assert!(crate::playlist_ops::jump_playlist_index(&player.state, 1));
+        shows(1, 59.0, 70.0);
+
+        player
+            .state
+            .borrow_mut()
+            .playlist
+            .set_repeat(RepeatMode::All);
+        assert!(navigate_playlist(&player.state, 1));
+        shows(2, 0.0, 40.0);
+        player.poll_at(1.0);
+        assert!(advance_playlist_on_eof(&player.state));
+        shows(0, 0.0, 40.0);
     });
 }

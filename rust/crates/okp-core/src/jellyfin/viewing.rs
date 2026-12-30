@@ -13,7 +13,7 @@ use std::{collections::HashSet, path::PathBuf};
 use uuid::Uuid;
 
 use kept::Kept;
-pub use kept::Places;
+pub use kept::{Places, place_left};
 pub(super) use kept::{Sample, assert_free, unknown};
 pub(super) use progress::{Original, Own};
 pub(super) use store::clear_all;

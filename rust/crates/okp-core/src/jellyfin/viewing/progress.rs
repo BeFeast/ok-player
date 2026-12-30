@@ -171,6 +171,9 @@ impl Viewing {
         if let Some(edition) = edition {
             file.also(edition);
         }
+        if let Some(stream) = reply["stream"].as_str() {
+            self.places.opened(stream, item, file.clone());
+        }
         let revision = revision(source, multiple);
         let report_generation = self.places.reports.generation();
         let ticks = source["RunTimeTicks"].as_u64().filter(|n| *n > 0);

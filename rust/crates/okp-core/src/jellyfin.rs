@@ -56,7 +56,7 @@ use visibility::Visibility;
 
 pub use direct::saved::{
     is_saved_playlist_stream, is_unavailable_playlist_stream, saved_account_closed,
-    saved_open_failure,
+    saved_open_failure, unavailable_title,
 };
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
@@ -78,7 +78,7 @@ use hidden_folders::Progress;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
-pub use viewing::Places;
+pub use viewing::{Places, place_left};
 
 /// What the viewer reads when the place in the open film is not kept any more.
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";

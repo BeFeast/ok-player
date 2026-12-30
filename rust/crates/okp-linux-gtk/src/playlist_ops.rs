@@ -836,6 +836,13 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     let across_private = new_media && state.borrow_mut().playlist.take_open_across_private();
     // Now, and not after the load: that can put another queue in front.
     let private_queue = !new_media && state.borrow().playlist.is_private();
+    // A private session begins every film anew, as its library does.
+    let goes_on = open
+        .resume_from()
+        .filter(|_| !replays && !private_queue && !state.borrow().private_session);
+    if goes_on.is_some() {
+        state.borrow_mut().lane_start = goes_on;
+    }
     let loaded = if replays {
         restart_current_file(state)
     } else {
@@ -869,6 +876,9 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     let subtitles = open.subtitles().to_vec();
     {
         let mut state = state.borrow_mut();
+        if goes_on.is_some() {
+            state.lane_start = None; // also when it was not loaded
+        }
         // Of a page elsewhere only a step tells: a queue that did not open leaves the one before it.
         let step_failed = !new_media
             && !state.lane_opening
@@ -2207,7 +2217,7 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
             return true;
         }
     }
-    let open = state.borrow().playlist.jump(index);
+    let open = state.borrow().playlist.choose(index);
     let played = open.is_some_and(|open| play_planned(state, open));
     if played {
         play_chosen_media(state);
