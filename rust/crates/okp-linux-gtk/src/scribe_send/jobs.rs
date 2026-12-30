@@ -2,6 +2,7 @@
 //! its text joins the video when it is ready, also after the window or the player was closed.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use okp_core::subtitle_services::jobs_request;
 
@@ -34,13 +35,28 @@ impl Jobs {
     }
 }
 
-/// Ask the core, off the main loop.
-async fn ask(directory: &Path, private: bool, mut request: Value) -> Value {
-    request["private"] = private.into();
+/// Ask the core, off the main loop. A private session that begins meanwhile stops it.
+async fn ask(state: &Rc<RefCell<PlayerState>>, directory: &Path, mut request: Value) -> Value {
+    request["private"] = is_private(state).into();
     let directory = directory.to_path_buf();
-    gtk::gio::spawn_blocking(move || jobs_request(&directory, request.to_string().as_bytes()))
-        .await
-        .unwrap_or_default()
+    let stop = Arc::new(AtomicBool::new(false));
+    let (watched, stopped) = (Rc::downgrade(state), Arc::downgrade(&stop));
+    glib::spawn_future_local(async move {
+        // The answer lets go of the flag.
+        while let Some(stop) = stopped.upgrade() {
+            if watched.upgrade().is_none_or(|state| is_private(&state)) {
+                stop.store(true, Ordering::Release);
+                return;
+            }
+            drop(stop);
+            glib::timeout_future(Duration::from_millis(100)).await;
+        }
+    });
+    gtk::gio::spawn_blocking(move || {
+        jobs_request(&directory, request.to_string().as_bytes(), &stop)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// The playing video when its text may be shown: not in a private session, nor what one left.
@@ -68,7 +84,7 @@ async fn follow(state: &Rc<RefCell<PlayerState>>, directory: &Path) {
         "trusted_server": route.map(|route| route.server),
         "trusted_ip": ip.map(|ip| ip.to_string()),
     });
-    let reply = ask(directory, false, request).await;
+    let reply = ask(state, directory, request).await;
     let mut state = state.borrow_mut();
     let jobs = &mut state.scribe_send.jobs;
     if let Some(waiting) = reply["waiting"].as_u64() {
@@ -93,7 +109,7 @@ async fn offer(state: &Rc<RefCell<PlayerState>>, directory: &Path) {
     let Some(page) = page else {
         return;
     };
-    let found = ask(directory, false, json!({"action": "of", "video": page})).await;
+    let found = ask(state, directory, json!({"action": "of", "video": page})).await;
     let Some(path) = found["path"].as_str() else {
         return;
     };
