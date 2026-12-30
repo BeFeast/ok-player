@@ -82,7 +82,8 @@ private final class CaptionMenu {
         switch kept {
         case .off: wanted = .some(nil)
         case .track(let name): wanted = names.firstIndex(of: name).map { .some($0) }
-        case nil: break
+        // Pictures are offered only where the film has no text, and then this menu is not made.
+        case .picture, nil: break
         }
         let changed = AVPlayerItem.mediaSelectionDidChangeNotification
         changes = NotificationCenter.default.addObserver(forName: changed, object: item, queue: .main) { [weak self] _ in
