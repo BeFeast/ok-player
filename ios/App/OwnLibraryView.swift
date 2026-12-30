@@ -102,11 +102,15 @@ private struct LibraryChoice: View {
                 Button(action) {
                     Task {
                         await session.show(session.choices.map(\.id).filter(chosen.contains))
-                        if session.error == nil { saved() }
+                        if session.error == nil, session.warning == nil { saved() }
                     }
                 }
                     .disabled(chosen.isEmpty || (session.isOpen && chosen == shown))
                     .accessibilityIdentifier("show-libraries")
+            } footer: {
+                if let text = session.error ?? session.warning {
+                    Text(text).foregroundStyle(Color(session.error == nil ? .warning : .danger)).accessibilityIdentifier("libraries-problem")
+                }
             }
             .listRowBackground(Color(.surface))
         }

@@ -40,13 +40,10 @@ enum FeedbackPicture {
 /// The form and the way of the other shells: the core keeps the report, sends it and repeats it.
 @MainActor @Observable
 final class FeedbackDraft {
-    var text = ""
-    var kind = FeedbackReport.Kind.bug
-    var name = ""
-    var picture: Data?
+    var input = FeedbackInput<FeedbackReport.Kind, Data>(kind: .bug)
+    private(set) var load = PictureLoad()
     /// The screen behind the form. It can show titles and addresses, so only the viewer attaches it.
     let screen: Data?
-    var includesDiagnostics = true
     private(set) var privacy = ""
     private(set) var sendLabel = "Send"
     private(set) var message: String?
@@ -56,6 +53,8 @@ final class FeedbackDraft {
     private(set) var isKept = false
     private(set) var isUnavailable = false
 
+    /// What the form opened with, or what is kept of it.
+    private var kept = FeedbackInput<FeedbackReport.Kind, Data>(kind: .bug)
     @ObservationIgnored private var token: String?
     /// Both are shown in the form as they are sent.
     private(set) var meta: FeedbackReport.Metadata
@@ -70,9 +69,10 @@ final class FeedbackDraft {
         do {
             let form = try client.form()
             privacy = form.privacy
-            name = form.reporterName
+            input.name = form.reporterName
             sendLabel = form.sendLabel
             if let draft = form.draft { take(draft) }
+            kept = input
         } catch {
             isUnavailable = true
             message = error.localizedDescription
@@ -82,11 +82,8 @@ final class FeedbackDraft {
     private func take(_ draft: FeedbackForm.Draft) {
         token = draft.token
         isKept = true
-        text = draft.report.text
-        kind = draft.report.kind
-        name = draft.report.reporterName
-        picture = draft.report.screenshot
-        includesDiagnostics = draft.report.diagnostics != nil
+        input = FeedbackInput(text: draft.report.text, kind: draft.report.kind, name: draft.report.reporterName, picture: draft.report.screenshot,
+                              includesDiagnostics: draft.report.diagnostics != nil)
         // The service compares every field, so a repeated report says the same again.
         meta = draft.report.meta
         diagnostics = draft.report.diagnostics ?? diagnostics
@@ -94,17 +91,36 @@ final class FeedbackDraft {
     }
 
     var canSend: Bool {
-        !isSending && !isUnavailable && issue == nil
-            && (picture != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        !isSending && !load.isLoading && !isUnavailable && issue == nil
+            && (input.picture != nil || !input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    /// Something that would be lost with the form.
+    var hasChanges: Bool { issue == nil && (input != kept || load.isLoading) }
+
+    func attach(_ picture: Data?) {
+        load.forget()
+        input.picture = picture
+    }
+
+    func attach(loading picture: @escaping () async -> Data?) {
+        let id = load.begin()
+        message = nil
+        Task {
+            let png = await picture()
+            guard load.end(id) else { return }
+            if let png { input.picture = png } else { message = "Could not attach that picture." }
+        }
     }
 
     func send() async {
         guard canSend else { return }
         isSending = true
+        load.forget()
         message = nil
-        let report = FeedbackReport(text: text, kind: kind, reporterName: name, meta: meta,
-                                    diagnostics: includesDiagnostics ? diagnostics : nil, screenshot: picture)
-        let (client, token) = (client, token)
+        let report = FeedbackReport(text: input.text, kind: input.kind, reporterName: input.name, meta: meta,
+                                    diagnostics: input.includesDiagnostics ? diagnostics : nil, screenshot: input.picture)
+        let (client, token, sent) = (client, token, input)
         // It waits for the network.
         let result = await Task.detached { Result { try client.submit(report, token: token) } }.value
         isSending = false
@@ -115,6 +131,7 @@ final class FeedbackDraft {
             guard let failure = error as? FeedbackClient.Failure, let retry = failure.retryToken else { return }
             self.token = retry
             isKept = true
+            kept = sent
             if let label = failure.sendLabel { sendLabel = label }
         }
     }
@@ -130,8 +147,6 @@ final class FeedbackDraft {
             return false
         }
     }
-
-    func say(_ message: String) { self.message = message }
 }
 
 struct FeedbackView: View {
@@ -173,37 +188,44 @@ private struct FeedbackFields: View {
     var body: some View {
         Form {
             Section {
-                Picker("Type", selection: $draft.kind) {
+                Picker("Type", selection: $draft.input.kind) {
                     Text("Bug report").tag(FeedbackReport.Kind.bug)
                     Text("Feature request").tag(FeedbackReport.Kind.feature)
                 }
                 .pickerStyle(.segmented)
-                TextField("What happened, or what is missing?", text: $draft.text, axis: .vertical)
+                TextField("What happened, or what is missing?", text: $draft.input.text, axis: .vertical)
                     .lineLimit(5...12).focused($isWriting).accessibilityIdentifier("feedback-text")
             } footer: {
                 if let message = draft.message { Text(message).foregroundStyle(Color(.warning)) }
             }
             .listRowBackground(Color(.surface))
             Section("Screenshot") {
-                if let data = draft.picture, let image = UIImage(data: data) {
+                if let data = draft.input.picture, let image = UIImage(data: data) {
                     Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 220).frame(maxWidth: .infinity)
                         .accessibilityLabel("Attached screenshot").accessibilityIdentifier("feedback-picture")
-                    Button("Remove Screenshot", systemImage: "trash", role: .destructive) { draft.picture = nil }
+                    Button("Remove Screenshot", systemImage: "trash", role: .destructive) { draft.attach(nil) }
                 }
-                if let screen = draft.screen, draft.picture != screen {
-                    Button("Add a Screenshot of This Screen", systemImage: "camera.viewfinder") { draft.picture = screen }
+                if draft.load.isLoading {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text("Loading the picture…").foregroundStyle(Color(.textMuted))
+                    }
+                    .accessibilityElement(children: .combine).accessibilityIdentifier("feedback-loading")
+                }
+                if let screen = draft.screen, draft.input.picture != screen {
+                    Button("Add a Screenshot of This Screen", systemImage: "camera.viewfinder") { draft.attach(screen) }
                         .accessibilityIdentifier("feedback-add-screen")
                 }
                 PhotosPicker(selection: $chosen, matching: .images) {
-                    Label(draft.picture == nil ? "Choose a Picture" : "Choose Another Picture", systemImage: "photo")
+                    Label(draft.input.picture == nil ? "Choose a Picture" : "Choose Another Picture", systemImage: "photo")
                 }
             }
             .listRowBackground(Color(.surface))
             Section {
                 ForEach(draft.meta.lines, id: \.name) { LabeledContent($0.name, value: $0.value) }
-                TextField("Name or GitHub (optional)", text: $draft.name).textInputAutocapitalization(.never).autocorrectionDisabled()
-                Toggle("Include private diagnostics", isOn: $draft.includesDiagnostics)
-                if draft.includesDiagnostics {
+                TextField("Name or GitHub (optional)", text: $draft.input.name).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Toggle("Include private diagnostics", isOn: $draft.input.includesDiagnostics)
+                if draft.input.includesDiagnostics {
                     ForEach(draft.diagnostics.lines, id: \.name) { LabeledContent($0.name, value: $0.value) }
                     if let opening = draft.diagnostics.opening {
                         LabeledContent("Last film", value: opening.summary)
@@ -223,10 +245,10 @@ private struct FeedbackFields: View {
         .disabled(draft.isSending)
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
-        .interactiveDismissDisabled(draft.isSending || hasUnsavedText)
+        .interactiveDismissDisabled(draft.isSending || draft.hasChanges)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") { if hasUnsavedText { isLeaving = true } else { dismiss() } }.disabled(draft.isSending)
+                Button("Cancel") { if draft.hasChanges { isLeaving = true } else { dismiss() } }.disabled(draft.isSending)
             }
             ToolbarItem(placement: .confirmationAction) {
                 if draft.isSending { ProgressView() } else {
@@ -235,24 +257,15 @@ private struct FeedbackFields: View {
                 }
             }
         }
-        .confirmationDialog("Discard this report?", isPresented: $isLeaving, titleVisibility: .visible) {
+        .confirmationDialog(draft.isKept ? "Discard your changes to the saved report?" : "Discard this report?", isPresented: $isLeaving, titleVisibility: .visible) {
             Button("Discard", role: .destructive) { dismiss() }
         }
         .onChange(of: chosen) { _, item in
             guard let item else { return }
             chosen = nil
-            Task {
-                guard let data = try? await item.loadTransferable(type: Data.self), let png = FeedbackPicture.from(data) else {
-                    draft.say("Could not attach that picture.")
-                    return
-                }
-                draft.picture = png
-            }
+            draft.attach { (try? await item.loadTransferable(type: Data.self)).flatMap(FeedbackPicture.from) }
         }
     }
-
-    /// A kept report stays on the phone when the form closes.
-    private var hasUnsavedText: Bool { !draft.isKept && !draft.text.isEmpty }
 }
 
 /// What the form shows is read from the report itself, so nothing else goes along.
@@ -307,7 +320,8 @@ extension AppModel {
         }
         let diagnostics = FeedbackReport.Diagnostics(playback: status, fullscreen: false, width: Int(size.width), height: Int(size.height),
                                                      opening: own.session.privateSession ? nil : .init(own.session.opening))
-        let directory = URL.applicationSupportDirectory.appending(path: "Feedback", directoryHint: .isDirectory)
+        // With a picture of the screen, when a report could not be sent.
+        let directory = URL.inNoBackup("Feedback")
         return FeedbackDraft(screen: screen, client: FeedbackClient(directory: directory.path, testPort: Self.feedbackTestPort),
                              meta: meta, diagnostics: diagnostics)
     }

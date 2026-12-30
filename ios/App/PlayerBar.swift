@@ -107,7 +107,7 @@ struct PlayerLabel: View {
         HStack(spacing: 8) {
             Image(systemName: model.link.player.map { PlatformIcon.name($0.platform) } ?? "house")
             Text(model.link.player?.name ?? "Nothing chosen yet").fontWeight(.semibold)
-            if let status { Text(status).foregroundStyle(Color(.textMuted)) }
+            if let status = model.linkStatus { Text(status).foregroundStyle(Color(.textMuted)) }
             if model.link.isOwn, model.own.session.privateSession {
                 Image(systemName: "eye.slash").foregroundStyle(Color(.textMuted)).accessibilityLabel("Private Session")
             }
@@ -119,15 +119,6 @@ struct PlayerLabel: View {
         .foregroundStyle(Color(model.link.phase == .connected ? .link : .text))
         // One line like the tabs below it. Larger, it would lose the name.
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-    }
-
-    private var status: String? {
-        switch model.link.phase {
-        case .noPlayer, .connected: return nil
-        case .connecting: return "Connecting…"
-        case .needsPairing: return "Pair again"
-        case .lost: return "Not connected"
-        }
     }
 }
 

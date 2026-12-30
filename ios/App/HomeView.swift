@@ -31,6 +31,7 @@ struct HomeView: View {
             }
             .scrollContentBackground(.hidden)
             .background(Color(.canvas))
+            .refreshable { await model.reloadRoot() }
             .navigationTitle("Home")
             .navigationDestination(for: Route.self) { route in
                 switch route {
@@ -48,8 +49,11 @@ struct HomeView: View {
             }
         }
         .task {
+            // Another library may have come since.
+            await model.reloadRoot()
             while !Task.isCancelled {
-                await model.lookForRemembered()
+                // Under a film that floats the app goes on in the background.
+                if model.active { await model.lookForRemembered() }
                 try? await Task.sleep(for: .seconds(5))
             }
         }
@@ -121,7 +125,7 @@ struct HomeView: View {
         Section {
             ForEach(model.missing) { player in
                 Button { model.use(player) } label: {
-                    PlayerRow(name: player.name, platform: player.platform, detail: "Not found now", isChosen: model.link.player?.id == player.id)
+                    PlayerRow(name: player.name, platform: player.platform, detail: (isChosen(player.id) ? model.linkStatus : nil) ?? "Not found now", isChosen: isChosen(player.id))
                 }
                 .swipeActions { forget(player) }
                 .contextMenu { forget(player) }
@@ -130,13 +134,15 @@ struct HomeView: View {
         .listRowBackground(Color(.surface))
     }
 
+    private func isChosen(_ id: String) -> Bool { model.link.player?.id == id }
+
     private func forget(_ player: RememberedPlayer) -> some View {
         Button("Forget", systemImage: "trash", role: .destructive) { model.forget(player) }
     }
 
     @ViewBuilder private func row(_ entry: AppModel.PlayerEntry) -> some View {
-        let row = PlayerRow(name: entry.name, platform: entry.platform, detail: entry.isPaired ? nil : "Tap to pair",
-                            isChosen: entry.isPaired && model.link.player?.id == entry.id)
+        let row = PlayerRow(name: entry.name, platform: entry.platform, detail: !entry.isPaired ? "Tap to pair" : isChosen(entry.id) ? model.linkStatus : nil,
+                            isChosen: entry.isPaired && isChosen(entry.id))
         if let known = model.remembered.first(where: { $0.id == entry.id }) {
             row.swipeActions { forget(known) }.contextMenu { forget(known) }
         } else {
@@ -155,7 +161,8 @@ struct HomeView: View {
     // MARK: What has no tab
 
     @ViewBuilder private var otherLibraries: some View {
-        if !model.otherFolders.isEmpty {
+        // Not while the player is away: nothing in them would open.
+        if model.link.phase == .connected, !model.otherFolders.isEmpty {
             Section("More on \(model.chosenName)") {
                 ForEach(model.otherFolders) { folder in
                     NavigationLink(value: folder) { Label(folder.title, systemImage: "folder") }
