@@ -68,6 +68,27 @@ def signal_descendants(root_pid: int, sig: signal.Signals) -> None:
             continue
 
 
+def describe(pid: int) -> str:
+    """Name of a process, and state and place in the kernel of its first threads.
+
+    A process that outlives SIGKILL waits in the kernel or is a zombie nobody collects, and its
+    number alone tells nothing once it is gone.
+    """
+
+    def read(path: Path) -> str:
+        try:
+            return path.read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            return "?"
+
+    process = Path(f"/proc/{pid}")
+    threads = []
+    for thread in sorted(process.glob("task/*")):
+        state = read(thread / "stat").rsplit(") ", 1)[-1][:1]
+        threads.append(f"{read(thread / 'comm')}={state}:{read(thread / 'wchan')}")
+    return f"{pid} [{read(process / 'cmdline')[:120] or read(process / 'comm')}] {' '.join(threads[:6])}"
+
+
 def drain_descendants(root_pid: int, sig: signal.Signals, timeout: float) -> bool:
     deadline = time.monotonic() + timeout
     while True:
@@ -106,7 +127,7 @@ def main() -> int:
             remaining = descendant_pids(root_pid)
             print(
                 "Failed to reap isolated session descendants: "
-                + " ".join(str(pid) for pid in remaining),
+                + "; ".join(describe(pid) for pid in remaining),
                 file=sys.stderr,
             )
             return 125
