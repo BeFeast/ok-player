@@ -178,7 +178,7 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertEqual(started?["status"], "opening")
         try await wait("the play arrives") { player.plays.count == 1 }
         let play = player.plays[0]
-        XCTAssertEqual(play.media, PhonePlay.Media(source: .youtube, item: nil, position: nil,
+        XCTAssertEqual(play.media, PhonePlay.Media(source: .youtube, item: nil,
                                                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
         XCTAssertFalse(play.resume)
         XCTAssertEqual(player.stillWanted?(), true)

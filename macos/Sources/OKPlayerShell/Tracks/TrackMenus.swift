@@ -136,6 +136,7 @@ enum TrackMenus {
         items.append(.separator)
         items.append(TrackMenuItem(kind: .command, title: "Add Subtitle File…", enabled: view.hasMedia, action: .addSubtitle))
         items.append(TrackMenuItem(kind: .command, title: "Get Subtitles…", enabled: view.hasMedia, action: .openSubtitleServices))
+        items.append(TrackMenuItem(kind: .command, title: "Transcribe with Scribe…", enabled: view.hasMedia, action: .openTranscription))
         items.append(TrackMenuItem(kind: .command, title: "What Did They Say?", enabled: view.hasMedia, action: .replayDialogue))
         items.append(TrackMenuItem(kind: .command, title: "Find a Scene…", enabled: view.hasMedia, action: .openScenes))
         items.append(TrackMenuItem(kind: .command, title: "Previous Subtitle Cue", enabled: view.canStepCue, action: .stepCue(.previous)))

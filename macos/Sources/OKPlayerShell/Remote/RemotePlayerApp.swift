@@ -177,7 +177,7 @@ extension PlayerApp: RemotePlayer {
             guard let item = request.media.item else { failed(RemoteControl.openFailure); return }
             // Something the user opens on the Mac meanwhile is newer than this choice.
             let opens = navigation.openCount
-            jellyfinLibrary.playChosen(item, position: request.media.position ?? 0, fromStart: !request.resume, wanted: { [weak self] in
+            jellyfinLibrary.playChosen(item, fromStart: !request.resume, wanted: { [weak self] in
                 wanted() && self?.navigation.openCount == opens
             }, failed: failed) { [weak self] source, start in
                 guard let self else { return }

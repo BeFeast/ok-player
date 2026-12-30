@@ -292,9 +292,9 @@ final class HistoryIntegration: NSObject {
         alert.alertStyle = .warning
         alert.messageText = "Clear watch history?"
         alert.informativeText = """
-            This removes local history, resume positions, bookmarks, your added chapters, and what you watched or marked as viewed on the YouTube page. This can’t be undone.
+            This removes local history, resume positions, bookmarks, your added chapters, what you watched or marked as viewed on the YouTube page, and the list and transcripts of the videos you sent to Scribe. This can’t be undone.
 
-            Jellyfin keeps its history and progress. Server views may reappear after a refresh. Jellyfin items you hid in OK Player stay hidden until you watch them again or the retention period ends.
+            What Scribe has stays there. Jellyfin keeps its history and progress. Server views may reappear after a refresh. Jellyfin items you hid in OK Player stay hidden until you watch them again or the retention period ends.
             """
         let cancel = alert.addButton(withTitle: "Cancel")
         cancel.keyEquivalent = "\r"
@@ -455,6 +455,13 @@ extension HistoryIntegration {
             }
             app?.system.clearRecentDocuments()
             app?.browser.chrome.youTube?.historyCleared()
+            // What is being sent would come back into the list.
+            MainActor.assumeIsolated { SubtitleServicesWindow.stopSending() }
+            Task { @MainActor in
+                if await app?.scribeJobs.clear() == false {
+                    app?.statusLayer.show(toast: "History cleared, but not the videos you sent to Scribe")
+                }
+            }
         }
         onToast = { [weak app] text in app?.statusLayer.show(toast: text) }
         onNavigate = { [weak app] section in

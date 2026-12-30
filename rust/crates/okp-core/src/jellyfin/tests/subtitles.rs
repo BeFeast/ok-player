@@ -20,7 +20,7 @@ fn replies() -> Vec<(u16, Vec<u8>, &'static str)> {
             {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":7,"Language":"private-token",
              "IsForced":null,"IsHearingImpaired":true},
             {"Type":"Subtitle","IsExternal":false,"Codec":"srt","Index":2},
-            {"Type":"Subtitle","IsExternal":true,"Codec":"ass","Index":3},
+            {"Type":"Subtitle","IsExternal":true,"Codec":"pgssub","Index":3},
             {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":4},
             {"Type":"Subtitle","IsExternal":false,"Codec":"srt","Index":4},
             {"Type":"Subtitle","IsExternal":true,"Codec":"srt","Index":5,"IsTextSubtitleStream":false},
@@ -119,6 +119,62 @@ fn lists_only_the_selected_editions_sidecars_and_fetches_by_stream_index() {
         assert!(call.range.is_empty());
     }
     assert!(calls[6].line.starts_with("POST /jf/Sessions/Logout "));
+}
+
+#[test]
+fn webvtt_comes_as_srt_and_ass_as_written_only_for_an_engine_that_draws_it() {
+    const ASS: &str = "[Script Info]\r\nTitle: x\r\n[Events]\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\r\n";
+    let info = json!({"MediaSources":[{"Id":VERSION,"Container":"mkv","Protocol":"File",
+    "SupportsDirectPlay":true,"MediaStreams":[
+        {"Type":"Subtitle","IsExternal":true,"Codec":"webvtt","Index":0,"Language":"eng"},
+        {"Type":"Subtitle","IsExternal":true,"Codec":"ass","Index":1,"Language":"jpn"},
+        {"Type":"Subtitle","IsExternal":true,"Codec":"PGSSUB","Index":2,"Language":"fre"}
+    ]}]});
+    let text = |text: &str| (200, text.as_bytes().to_vec(), "");
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (200, info.to_string().into_bytes(), ""),
+        (206, vec![7], PROBE),
+        text(SRT),
+        text(SRT),
+        text(ASS),
+        text("<html>no</html>"),
+        text(SRT),
+    ]);
+    let (_client, uri, _reader) = open(&address);
+    let tracks = json!([{"index":0,"language":"eng"},{"index":1,"language":"jpn"}]);
+    assert_eq!(subtitles(&uri, None).unwrap(), listed(&tracks));
+    use crate::jellyfin::subtitles::subtitle_as_written as as_written;
+    assert_eq!(as_written(&uri, None).unwrap(), listed(&tracks));
+    assert_eq!(as_written(&uri, Some(0)).unwrap(), json!({"srt": SRT}));
+    assert_eq!(subtitles(&uri, Some(1)).unwrap(), json!({"srt": SRT}));
+    assert_eq!(as_written(&uri, Some(1)).unwrap(), json!({"ass": ASS}));
+    // An answer that is no script: the text is better than nothing.
+    assert_eq!(as_written(&uri, Some(1)).unwrap(), json!({"srt": SRT}));
+    let formats: Vec<_> = calls.join().unwrap()[4..]
+        .iter()
+        .map(|call| {
+            call.line
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .rsplit('/')
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(
+        formats,
+        [
+            "Stream.srt 0 0",
+            "Stream.srt 0 1",
+            "Stream.ass 0 1",
+            "Stream.ass 0 1",
+            "Stream.srt 0 1"
+        ]
+    );
 }
 
 /// The player is told whose choice its first subtitle is, for a film opened

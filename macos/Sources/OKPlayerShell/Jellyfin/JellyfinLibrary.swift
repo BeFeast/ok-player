@@ -503,9 +503,8 @@ final class JellyfinLibrary {
 
     func copies(for item: JellyfinTitle) -> [JellyfinTitle] {
         if let directory {
-            guard let key = item.movieKey, let files = directory.files[key],
-                  files.count > 1, files.contains(item) else { return [] }
-            return files
+            let files = directory.files(of: item)
+            return files.count > 1 ? files : []
         }
         let matches: (JellyfinTitle) -> Bool = {
             $0.id == item.id || $0.copies?.contains(where: { $0.id == item.id }) == true
@@ -1511,6 +1510,53 @@ final class JellyfinLibrary {
         fetchChildren(page, in: root)
     }
 
+    /// The page that the last search was for. The core knows what that one found, and no other.
+    @ObservationIgnored private weak var searchedPage: JellyfinDirectory?
+    @ObservationIgnored private var findTurn = 0
+
+    /// Whether the folders below this page can be searched. Music has a search of its own, and a
+    /// folder that has not been listed yet is not known to the core.
+    func findsBelow(_ page: JellyfinDirectory) -> Bool {
+        guard let root = folders.first, user != nil, !applyingVisibility, directory === page else { return false }
+        return !isMusic(root.node) && page.nextOffset != 0 && !page.entries.contains(where: \.playableTrack)
+    }
+
+    /// Look for the text of the filter in the folders below the page. Without `again` once for each
+    /// text. `keeping`: what is listed stays until the answer is there.
+    func find(in page: JellyfinDirectory, again: Bool = false, keeping: Bool = false) {
+        let term = page.term
+        guard findsBelow(page), term.count > 1, again || page.currentFound == nil,
+              let root = folders.first else { return }
+        if searchedPage !== page { searchedPage?.found = nil }
+        searchedPage = page
+        findTurn += 1
+        let keeps = keeping && page.currentFound.map { !$0.searching && $0.error == nil } == true
+        if !keeps { page.found = JellyfinFound(query: term) }
+        send(["action": "find", "root": root.node.id, "parent": page.node.id, "query": term]) {
+            [weak self, weak page, epoch = account, turn = findTurn] reply in
+            guard let self, account == epoch else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            // Another text or page was asked for since, or what may be listed has changed.
+            guard turn == findTurn, let page, page.found?.query == term else { return }
+            guard reply.error == nil, let items = reply.items else {
+                page.found = JellyfinFound(query: term, searching: false,
+                                           error: reply.error ?? "Could not search this folder.")
+                return
+            }
+            page.found = JellyfinFound(query: term, rows: items.map(JellyfinNode.init(found:)), searching: false)
+        }
+    }
+
+    /// Other folders are hidden than before.
+    private func findAgain() {
+        guard let page = searchedPage else { return }
+        if findsBelow(page), page.currentFound != nil {
+            find(in: page, again: true, keeping: true)
+        } else {
+            page.found = nil // it is looked for again when the page is back, or has been listed
+        }
+    }
+
     private func fetchChildren(_ page: JellyfinDirectory, in root: JellyfinDirectory) {
         guard !page.loading, let offset = page.nextOffset else { return }
         let album = albumPages[ObjectIdentifier(page.node)] === page
@@ -1598,9 +1644,12 @@ final class JellyfinLibrary {
             // Films that were opened from this one go with it.
             if let film = trail.first ?? selection, left.contains(where: { page in
                 page.entries.contains { $0.video == film } || page.files.values.contains { $0.contains(film) }
+                    || page.found?.rows.contains { $0.video == film } == true
             }) { selection = nil }
             folders = open
         }
+        // The core has let go of what a search found, for any closed folder may have it.
+        searchedPage?.found = nil
         if let updated = reply.queued, updated != queued {
             queued = updated
             viewingChanged?()
@@ -1618,13 +1667,18 @@ final class JellyfinLibrary {
     }
 
     func selectVideo(_ node: JellyfinNode) {
-        guard let video = node.video, directory?.entries.contains(where: { $0 === node }) == true else { return }
+        guard let video = node.video, directory.map({ lists(node, in: $0) }) == true else { return }
         selection = video
+    }
+
+    private func lists(_ node: JellyfinNode, in page: JellyfinDirectory) -> Bool {
+        page.entries.contains { $0 === node } || page.found?.rows.contains { $0 === node } == true
     }
 
     private func containsVideo(_ item: JellyfinTitle) -> Bool {
         guard let directory else { return false }
-        if let key = item.movieKey { return directory.files[key]?.contains(item) == true }
+        if directory.found?.rows.contains(where: { $0.video == item }) == true { return true }
+        if item.movieKey != nil { return !directory.files(of: item).isEmpty }
         return directory.entries.contains(where: { $0.video == item })
     }
 
@@ -1661,11 +1715,10 @@ final class JellyfinLibrary {
         start(request, failed: phone?.failed) { library, reply in
             guard library.selection == item else { phone?.failed(PhoneChoice.replaced); return }
             if let versions = reply.versions, let first = versions.first {
-                // A phone has no page to choose on: Direct Play the first one listed.
+                // A phone has no page to choose on: Direct Play the first one listed. The place its list
+                // showed can be of a file that is gone, so only what the core says of this one counts.
                 if let phone, version == nil {
-                    library.play(item, version: first, fromStart: fromStart, phone: phone) { source, start in
-                        ready(source, start > 0 || fromStart || library.privateSession ? start : phone.position)
-                    }
+                    library.play(item, version: first, fromStart: fromStart, phone: phone, ready: ready)
                     return
                 }
                 library.versions = versions
@@ -1696,14 +1749,12 @@ final class JellyfinLibrary {
     /// Who waits for a play that no click on this Mac started.
     struct PhoneChoice {
         static let replaced = "Something else was chosen on the player."
-        /// The resume point the phone's list showed.
-        var position: Double
         var failed: (String) -> Void
     }
 
     /// Play a row a phone chose by its id as if it had been selected here: the same
     /// title, history and rules. A page that was open comes back if nothing opens.
-    func playChosen(_ id: String, position: Double, fromStart: Bool, wanted: @escaping () -> Bool,
+    func playChosen(_ id: String, fromStart: Bool, wanted: @escaping () -> Bool,
                     failed: @escaping (String) -> Void, ready: @escaping (MediaSource, Double) -> Void) {
         guard user != nil else { failed("Sign in to Jellyfin on the player."); return }
         guard !applyingVisibility else { failed("The library is still loading. Try again in a moment."); return }
@@ -1721,7 +1772,7 @@ final class JellyfinLibrary {
                 busy = false
             }
             selectedTitle = item
-            let phone = PhoneChoice(position: position) { [weak self] message in
+            let phone = PhoneChoice { [weak self] message in
                 if let self, epoch == account, selectedTitle?.id == item.id, page?.id != item.id { selectedTitle = page }
                 failed(message)
             }
@@ -1929,6 +1980,7 @@ final class JellyfinLibrary {
             refreshViewingHistory()
             cachedFilter = nil // the movies as they were
             if searchTerm.isEmpty { project() } else { searchAgain() }
+            findAgain()
         }
         guard reply.refill == true, filledSet != set else { return }
         filledSet = set
@@ -2151,7 +2203,7 @@ final class JellyfinLibrary {
     func directoryArtworkAppeared(_ node: JellyfinNode) {
         // A delayed tile from a previous folder or account cannot request an image.
         guard !previewing, !applyingVisibility, user != nil,
-              directory?.entries.contains(where: { $0 === node }) == true else { return }
+              directory.map({ lists(node, in: $0) }) == true else { return }
         if let video = node.video {
             posterAppeared(video, own: true) // inside its series an episode is its still
         } else if node.folder || node.kind == "Photo" {

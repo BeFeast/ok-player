@@ -3295,13 +3295,10 @@ impl LibrarySurface {
                 let Some(found) = model.found.as_mut().filter(|found| found.turn == turn) else {
                     return;
                 };
-                let error = reply["error"].as_str().map(str::to_owned);
-                if error.is_some() && !found.searching {
-                    return; // it was sent again, and what is listed stays
-                }
+                // Also when it was sent again and failed: a folder may be hidden since.
                 let before = found.ids();
                 found.searching = false;
-                found.error = error;
+                found.error = reply["error"].as_str().map(str::to_owned);
                 let rows = reply["items"].as_array().cloned().unwrap_or_default();
                 found.rows = rows.into_iter().map(found_entry).collect();
                 model.forget_covers(before);
