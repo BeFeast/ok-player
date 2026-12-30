@@ -54,6 +54,24 @@ pub fn broke_off(source: &PlaylistItem) -> bool {
     matches!(source, PlaylistItem::Url(url) if okp_core::jellyfin::broke_off(url))
 }
 
+/// How a page of the web that repeats has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageEnd {
+    /// It begins again. Otherwise it stands still until Play.
+    pub again: bool,
+    /// It played by itself, so this was a viewing.
+    pub watched: bool,
+}
+
+/// How far from its end a page of `length` seconds may stop and still count as played to it. A
+/// connection that breaks can look like an end, and a short video that begins again after each
+/// would ask its server all the time. The sound of a long one can end seconds before the picture.
+fn end_margin(length: f64, speed: f64) -> f64 {
+    // The last place that was seen is up to one look old.
+    let least = 1.5 * speed.clamp(1.0, 3.0);
+    (length * 0.1).clamp(least, 5.0)
+}
+
 /// One look at the engine.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Look {
@@ -124,6 +142,26 @@ impl RepeatRound {
         self.sought = Some(now);
         self.played = false;
         self.last = None;
+    }
+
+    /// The page that is open came to its end, having last been at `place`. One that ends as soon as
+    /// it has loaded, although nobody moved it there, does not begin again.
+    #[must_use]
+    pub fn page_ends(
+        &self,
+        place: Option<f64>,
+        length: Option<f64>,
+        speed: f64,
+        now: Instant,
+    ) -> PageEnd {
+        let moved = self.sought.is_some_and(|sought| now < sought + SETTLED);
+        let near = place
+            .zip(length.filter(|length| length.is_finite() && *length > 0.0))
+            .is_some_and(|(at, length)| at + end_margin(length, speed) >= length);
+        PageEnd {
+            again: moved || near && (self.played || self.sought.is_some()),
+            watched: self.played,
+        }
     }
 
     pub fn look(&mut self, look: Look, now: Instant) -> Step {
@@ -429,6 +467,45 @@ mod tests {
         assert_eq!(film.stands(LENGTH), Step::LetGo);
         film.round.hold(false);
         assert_eq!(film.stands(LENGTH), Step::Nothing);
+    }
+
+    #[test]
+    fn a_page_begins_again_only_from_its_end() {
+        let ends = |place: f64, length: f64, speed: f64| {
+            let film = Film::at(place - 1.0);
+            let end = film
+                .round
+                .page_ends(Some(place), Some(length), speed, film.now);
+            assert!(end.watched);
+            end.again
+        };
+        for (length, last, not) in [(7.0, 5.6, 5.4), (30.0, 27.1, 26.9), (600.0, 595.1, 594.9)] {
+            assert!(ends(last, length, 1.0), "{length}");
+            assert!(!ends(not, length, 1.0), "{length}");
+        }
+        assert!(ends(4.1, 7.0, 2.0), "a look sees less of a fast one");
+        let film = Film::at(3.0);
+        let end = film.round.page_ends(Some(3.0), None, 1.0, film.now);
+        assert!(!end.again, "a broadcast has no length");
+    }
+
+    #[test]
+    fn a_page_that_ends_as_it_loads_does_not_begin_again() {
+        let mut film = Film::at(99.0);
+        let ends = |film: &Film| {
+            let end = film
+                .round
+                .page_ends(Some(LENGTH), Some(LENGTH), 1.0, film.now);
+            (end.again, end.watched)
+        };
+        assert_eq!(ends(&film), (true, true));
+        film.round.opened();
+        assert_eq!(ends(&film), (false, false));
+        // The viewer moves it to the end: it repeats, and nobody has watched it.
+        film.seeks();
+        assert_eq!(ends(&film), (true, false));
+        film.now += 2 * SETTLED;
+        assert_eq!(ends(&film), (true, false), "it stood there, paused");
     }
 
     #[test]
