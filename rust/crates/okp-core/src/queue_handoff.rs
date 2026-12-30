@@ -986,10 +986,46 @@ fn save(
     taken_back: &Mutex<bool>,
     ask: impl FnOnce(&Path) -> std::io::Result<Option<Fingerprint>> + Send + 'static,
 ) -> std::io::Result<()> {
+    save_with_sync(
+        profile,
+        queue,
+        deadline,
+        taken_back,
+        ask,
+        std::fs::File::sync_all,
+    )
+}
+
+fn save_with_sync(
+    profile: &Path,
+    queue: &ResumeQueue,
+    deadline: Instant,
+    taken_back: &Mutex<bool>,
+    ask: impl FnOnce(&Path) -> std::io::Result<Option<Fingerprint>> + Send + 'static,
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<()> {
     let slot = queue.slot();
     // Half of the time: the document has to be written after that.
     let wait = deadline.saturating_duration_since(Instant::now()) / 2;
-    let prepared = queue_resume::prepare_with(profile, slot, queue, Some(wait), ask)?;
+    // All bytes are written before sync. Reserve half the remaining grace for rename and
+    // cleanup. A slow flush may finish afterwards, but it can never publish a stale queue.
+    let prepared = queue_resume::prepare_and_sync(profile, slot, queue, Some(wait), ask, |file| {
+        let file = file.try_clone()?;
+        let (send, receive) = mpsc::channel();
+        thread::Builder::new()
+            .name("queue-sync".into())
+            .spawn(move || {
+                let _ = send.send(sync(&file));
+            })?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        match receive.recv_timeout(left / 2) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(std::io::Error::other("queue sync stopped"))
+            }
+        }
+    })?;
     let taken_back = lock(taken_back);
     if *taken_back {
         return Ok(());
@@ -1120,6 +1156,32 @@ mod tests {
         quit(&mut side, &playing);
         let (list, position) = start(dir.path()).1.unwrap();
         assert_eq!((position, list.current_index()), (5.0, Some(1)));
+    }
+
+    #[test]
+    fn a_slow_sync_at_quit_keeps_the_latest_up_next() {
+        let dir = closed_in_a_page();
+        let mut list = pages();
+        assert!(list.reorder(1, 0));
+        let queue = ResumeQueue::capture(&list, 42.0).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let result = save_with_sync(
+            dir.path(),
+            &queue,
+            deadline,
+            &Mutex::default(),
+            Fingerprint::of,
+            move |file| {
+                let _ = held.recv_timeout(Duration::from_secs(2));
+                file.sync_all()
+            },
+        );
+        drop(release);
+        let (restored, position) = start(dir.path()).1.unwrap();
+        assert_eq!((restored.current_index(), position), (Some(1), 42.0));
+        assert_eq!(restored.items(), list.items());
+        result.unwrap();
     }
 
     #[test]
