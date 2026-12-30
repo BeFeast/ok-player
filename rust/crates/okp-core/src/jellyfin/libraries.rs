@@ -363,7 +363,16 @@ fn page_rows(page: &Value, offset: u32) -> Result<(&[Value], u32, Option<u32>), 
 
 /// A BoxSet has no physical library of its own. Read its members by page, without
 /// issuing grants, and stop at the first title whose ancestry permits display.
-fn visible_set(server: &Server, visibility: &Visibility, set: Uuid) -> Result<bool, Failure> {
+fn visible_set(
+    server: &Server,
+    visibility: &Visibility,
+    set: Uuid,
+    seen: &mut HashSet<Uuid>,
+    depth: usize,
+) -> Result<bool, Failure> {
+    if depth >= MAX_DEPTH || seen.len() >= MAX_COUNTED || !seen.insert(set) {
+        return Ok(false);
+    }
     let parent = set.simple().to_string();
     let mut offset = 0;
     loop {
@@ -387,16 +396,31 @@ fn visible_set(server: &Server, visibility: &Visibility, set: Uuid) -> Result<bo
         };
         let (members, _, next) = page_rows(&page, offset)?;
         for member in members {
-            if id(member) == Some(set)
+            let Some(child) = id(member) else { continue };
+            if child == set
                 || !visibility.permits_child(member)
-                || !(super::item(member).is_some()
-                    || (member["Type"] == "Series" && field(member, "Name").is_ok()))
+                || field(member, "Name").is_err()
+                || (visibility.folders().hides_some() && visibility.folders().hides_row(member))
             {
                 continue;
             }
-            if !visibility.permits_found(member) {
-                visibility.prepare_found(server, std::slice::from_ref(member))?;
+            if member["Type"] == "BoxSet" {
+                match visible_set(server, visibility, child, seen, depth + 1) {
+                    Ok(true) => return Ok(true),
+                    Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
+                    _ => continue,
+                }
             }
+            if !(folder(member)
+                || super::item(member).is_some()
+                || matches!(
+                    member["Type"].as_str(),
+                    Some("Audio" | "AudioBook" | "Photo")
+                ))
+            {
+                continue;
+            }
+            visibility.prepare_found(server, std::slice::from_ref(member))?;
             if visibility.permits_found(member) {
                 return Ok(true);
             }
@@ -854,10 +878,37 @@ impl Libraries {
                             && visibility.not_denied(p))
                 })
         };
-        let check_set = |row: &Value| !visibility.shows_all() && row["Type"] == "BoxSet";
+        // A complete empty folder list and no library restrictions need no per-set queries.
+        let check_sets = !visibility.shows_all()
+            && (visibility.restricted()
+                || visibility.folders().set() == 0
+                || visibility.folders().hides_some());
+        let sets = std::sync::Mutex::new(HashSet::new());
+        if check_sets {
+            let pending = rows
+                .iter()
+                .filter(|row| {
+                    row["Type"] == "BoxSet" && in_scope(row) && visibility.permits_child(row)
+                })
+                .filter_map(id)
+                .filter(|child| *child != parent && *child != root)
+                .collect::<Vec<_>>();
+            Visibility::probe_parallel(&pending, |set| {
+                match visible_set(server, visibility, set, &mut HashSet::new(), 0) {
+                    Ok(true) => {
+                        sets.lock().map_err(|_| Failure::Unavailable)?.insert(set);
+                    }
+                    Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
+                    // A missing or unreadable set says nothing about its neighbours.
+                    Ok(false) | Err(_) => {}
+                }
+                Ok(())
+            })?;
+        }
+        let sets = sets.into_inner().map_err(|_| Failure::Unavailable)?;
         let needs_proof = |row: &Value| {
             visibility.restricted()
-                && !check_set(row)
+                && row["Type"] != "BoxSet"
                 && (scope.virtual_parent
                     || row["LocationType"] == "Virtual"
                     || display_parent(row) != Some(parent))
@@ -901,14 +952,14 @@ impl Libraries {
             if child == parent
                 || child == root
                 || !visibility.permits_child(row)
-                || (gathers && !check_set(row) && !visibility.permits_found(row))
+                || (gathers && row["Type"] != "BoxSet" && !visibility.permits_found(row))
                 || !in_scope(row)
                 || (needs_proof(row)
                     && !visibility
                         .proven_root(child)
                         .is_some_and(|matched| matched == root || aggregate))
                 || !seen.insert(child)
-                || (check_set(row) && !visible_set(server, visibility, child)?)
+                || (check_sets && row["Type"] == "BoxSet" && !sets.contains(&child))
             {
                 continue;
             }

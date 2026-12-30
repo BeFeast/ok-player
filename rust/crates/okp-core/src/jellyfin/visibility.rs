@@ -574,13 +574,26 @@ impl Visibility {
         pending: &[Uuid],
         check: impl Fn(Uuid) -> Result<(), Failure> + Sync,
     ) -> Result<(), Failure> {
-        let check = &check;
         if pending.len() <= WORKERS {
             for &item in pending {
                 check(item)?;
             }
             return Ok(());
         }
+        Self::probe_parallel(pending, check)
+    }
+
+    /// Set listings can each require multiple pages, so share even a small group across workers.
+    pub(super) fn probe_parallel(
+        pending: &[Uuid],
+        check: impl Fn(Uuid) -> Result<(), Failure> + Sync,
+    ) -> Result<(), Failure> {
+        match pending {
+            [] => return Ok(()),
+            [only] => return check(*only),
+            _ => {}
+        }
+        let check = &check;
         let failed = AtomicBool::new(false);
         let left = turn_left();
         let late = AtomicBool::new(false);
