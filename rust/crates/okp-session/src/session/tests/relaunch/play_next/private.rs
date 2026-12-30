@@ -552,6 +552,8 @@ fn a_film_that_is_added_again_and_plays_leaves_no_copy() {
 fn a_refused_open_after_a_private_session_leaves_no_film_without_a_title() {
     for kind in ["text", "nothing", "title"] {
         let (player, session, _) = plays_through(true, true);
+        // The end of the private session asks for the rows by itself, and that is over.
+        assert!(wait_for(|| lock(&session.shared.state).relaunch.settled()));
         let text = player.root.path().join("notes.txt");
         fs::write(&text, b"x").unwrap();
         let saved = |sources| PlaylistAction::OpenSaved {
