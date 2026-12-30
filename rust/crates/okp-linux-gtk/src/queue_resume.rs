@@ -339,12 +339,13 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, re
             eprintln!("Could not end the pause: {error}");
         }
     }
-    // As from Continue Watching: a saved copy plays without the network.
+    // The shared copy uses the latest position; the local copy also works offline.
     let copy = match &row {
         PlaylistItem::Url(url) if chosen => {
             let page = okp_core::url_start::split_start_time(url);
             crate::playlist_ops::begin_replay_open(&mut state.borrow_mut(), &page.url, replay);
-            crate::playlist_ops::load_saved_copy(state, &page, true, replay)
+            crate::playlist_ops::load_library_copy(state, &page, open_intent(true), true, replay)
+                || crate::playlist_ops::load_saved_copy(state, &page, true, replay)
         }
         _ => false,
     };

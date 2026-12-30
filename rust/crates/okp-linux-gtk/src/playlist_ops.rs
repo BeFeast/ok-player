@@ -637,7 +637,7 @@ fn note_replay_open(
     }
 }
 
-fn load_library_copy(
+pub(crate) fn load_library_copy(
     state: &Rc<RefCell<PlayerState>>,
     split: &UrlStart,
     intent: okp_core::history::HistoryOpenIntent,
@@ -2256,6 +2256,7 @@ pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: 
 
 /// Load an item the playlist chose. `save_previous` marks a user's choice; an automatic advance
 /// passes false.
+#[cfg(test)]
 pub(crate) fn load_playlist_item(
     state: &Rc<RefCell<PlayerState>>,
     item: PlaylistItem,
