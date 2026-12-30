@@ -197,9 +197,14 @@ pub(in crate::jellyfin) fn capture(
                 .filter(|active| active.0 == location)
                 .and_then(|active| active.1.clone())
                 .or_else(|| {
-                    ticket(&location)
-                        .filter(|t| t.server.ptr_eq(&Arc::downgrade(server)))
-                        .map(|t| t.pin)
+                    let ticket =
+                        ticket(&location).filter(|t| t.server.ptr_eq(&Arc::downgrade(server)))?;
+                    let mut pin = ticket.pin;
+                    if ticket.state == State::Unavailable {
+                        // On the screen it stays. Nobody has proved that it may go to the disk.
+                        pin.title.clear();
+                    }
+                    Some(pin)
                 });
             let pin = match pin {
                 Some(pin) => pin,
@@ -330,6 +335,15 @@ pub(super) fn title(location: &str) -> Option<String> {
     ticket(location)
         .filter(|entry| entry.state != State::Unavailable)
         .map(|entry| entry.pin.title)
+}
+
+/// The title a row was shown with before it failed to open. None if it had none, or if the server
+/// or the content policy hides the title since.
+pub fn unavailable_title(location: &str) -> Option<String> {
+    ticket(location)
+        .filter(|entry| entry.state == State::Unavailable)
+        .map(|entry| entry.pin.title)
+        .filter(|title| !title.is_empty())
 }
 
 pub(super) fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
@@ -618,11 +632,10 @@ impl Playlists {
 }
 
 impl Ticket {
-    /// Keep the row and its exact pin, but grant nothing and show no title
-    /// until an explicit Retry proves membership and the edition again.
+    /// Keep the row and its exact pin, but grant nothing until an explicit Retry
+    /// proves membership and the edition again.
     fn withdraw(&mut self) {
         self.state = State::Unavailable;
-        self.pin.title.clear();
         self.artwork = None;
         self.music = false;
     }
@@ -701,11 +714,28 @@ pub(super) fn open(location: &str) -> Option<Pending> {
             Failure::AccountClosed => Some(OpenError::Closed),
             _ => {
                 entry.withdraw();
+                if !says_nothing_of_access(&error) {
+                    entry.pin.title.clear();
+                }
                 matches!(error, Failure::NotListed).then_some(OpenError::Missing)
             }
         };
     }
     None
+}
+
+/// The film did not open, but nobody said that the viewer may not see it. Its row keeps the title
+/// it was shown with. After any other failure the title may be one that is hidden now.
+fn says_nothing_of_access(error: &Failure) -> bool {
+    matches!(
+        error,
+        Failure::Unavailable
+            | Failure::InvalidReply
+            | Failure::InvalidRange
+            | Failure::RateLimited
+            | Failure::NoDirectPlay
+            | Failure::DiscImage
+    )
 }
 
 fn reopen(location: &str) -> Result<Pending, Failure> {

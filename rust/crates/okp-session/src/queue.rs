@@ -21,6 +21,7 @@ pub struct QueueRow {
     pub title: String,
     pub state: QueueRowState,
     pub can_play_next: bool,
+    /// Why the row cannot play. `title` says the same when the title is not known or is hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
 }
@@ -57,6 +58,16 @@ impl Default for QueueView {
             auto_advance: true,
             can_save_playlist: false,
         }
+    }
+}
+
+impl QueueRow {
+    /// Why the row cannot play, when its title does not say so already.
+    #[must_use]
+    pub fn reason_beside_title(&self) -> Option<&str> {
+        self.unavailable_reason
+            .as_deref()
+            .filter(|reason| *reason != self.title)
     }
 }
 

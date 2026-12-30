@@ -12,9 +12,9 @@ use crate::watch_activity::PreviewGuard;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -118,6 +118,62 @@ impl Sample {
     pub(in crate::jellyfin) fn stopped(&self) -> bool {
         self.stopped
     }
+}
+
+/// As many films as open again from Up Next.
+const MAX_OPENED: usize = 64;
+
+/// A film that was followed at `stream`, and who has its place.
+struct Opened {
+    stream: String,
+    item: Uuid,
+    file: SameFile,
+    kept: Weak<Mutex<Kept>>,
+}
+
+/// For the thread of a shell, which asks no client: a request of that can hang.
+static OPENED: LazyLock<Mutex<VecDeque<Opened>>> = LazyLock::new(Mutex::default);
+
+impl Places {
+    /// `stream` is followed from now on. Its place can be asked for with [`place_left`].
+    pub(super) fn opened(&self, stream: &str, item: Uuid, file: SameFile) {
+        let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+        opened.retain(|film| film.stream != stream && film.kept.strong_count() > 0);
+        if opened.len() == MAX_OPENED {
+            opened.pop_front();
+        }
+        opened.push_back(Opened {
+            stream: stream.to_owned(),
+            item,
+            file,
+            kept: Arc::downgrade(&self.kept),
+        });
+    }
+}
+
+/// Where the viewer left the film behind `stream`, when it was open before and its place is kept:
+/// the same place that Home opens it at. The server is not asked for a later one. `None` after its
+/// end, after the history was cleared, and for what a private session has seen (#1792).
+pub fn place_left(stream: &str) -> Option<f64> {
+    if !films::keeps_place(stream) {
+        return None;
+    }
+    let (item, file, kept) = {
+        let opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+        let film = opened.iter().find(|film| film.stream == stream)?;
+        (film.item, film.file.clone(), film.kept.upgrade()?)
+    };
+    let places = Places {
+        kept,
+        reports: ReportCancellation::default(),
+    };
+    places.with(|kept| {
+        kept.forget_cleared();
+        let mark = kept.profile.as_ref()?.place_in(item, &file)?;
+        // It is 0 in a film that was seen to its end.
+        let inside = mark.position > 0.0 && mark.position < mark.duration;
+        inside.then_some(mark.position)
+    })
 }
 
 /// When a sample came.
