@@ -166,7 +166,7 @@ struct TVReplayLibrary: View {
     @Environment(\.scenePhase) private var phase
     @FocusState private var focusedVideo: String?
     @State private var lastPlayed: String?
-    @State private var suspended: (ReplayVideo, Double)?
+    @State private var suspended: (video: ReplayVideo, seconds: Double, wasPlaying: Bool)?
     @State private var connection = ReplayConnection()
     @State private var address = ""
     @State private var token = ""
@@ -202,7 +202,9 @@ struct TVReplayLibrary: View {
                     TextField("HTTPS address", text: $address)
                         .textContentType(.URL)
                         .autocorrectionDisabled()
+                        .systemLabel()
                     SecureField("Device token", text: $token)
+                        .systemLabel()
                     Button("Connect") { Task { await connect() } }.systemLabel()
                     Button("Forget Connection", role: .destructive) {
                         Self.forget(for: account)
@@ -254,6 +256,9 @@ struct TVReplayLibrary: View {
                     Button("Back", action: close).systemLabel()
                     if !editingConnection {
                         Button("Refresh") { Task { await refresh() } }.systemLabel()
+                        if suspended != nil {
+                            Button("Resume Playback") { Task { await reopenSuspended() } }.systemLabel()
+                        }
                         Button("Connection Settings") { editingConnection = true }.systemLabel()
                     }
                 }
@@ -278,14 +283,12 @@ struct TVReplayLibrary: View {
             switch phase {
             case .background:
                 if let player, let active {
-                    suspended = (active, player.currentTime().seconds)
+                    let position = player.currentTime().seconds
+                    suspended = (active, position.isFinite ? position : (lastPosition ?? 0), player.rate != 0)
                     finish(player)
                 }
             case .active:
-                if let (video, seconds) = suspended {
-                    suspended = nil
-                    Task { await play(video, resumeAfterSleep: seconds) }
-                }
+                Task { await reopenSuspended() }
             default: break
             }
         }
@@ -346,7 +349,12 @@ struct TVReplayLibrary: View {
         await refresh()
     }
 
-    private func play(_ video: ReplayVideo, resumeAfterSleep: Double? = nil) async {
+    private func reopenSuspended() async {
+        guard let suspended else { return }
+        await play(suspended.video, resumeAfterSleep: suspended.seconds, shouldPlay: suspended.wasPlaying)
+    }
+
+    private func play(_ video: ReplayVideo, resumeAfterSleep: Double? = nil, shouldPlay: Bool = true) async {
         opening = true
         defer { opening = false }
         guard let reply = await connection.request("open", id: video.id), let url = reply.url else {
@@ -388,6 +396,7 @@ struct TVReplayLibrary: View {
         active = video
         lastPlayed = video.id
         self.player = player
+        suspended = nil
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 1),
                                                       queue: .main) { time in
             Task { @MainActor in
@@ -412,7 +421,7 @@ struct TVReplayLibrary: View {
                 }
             }
         }
-        player.play()
+        if shouldPlay { player.play() }
     }
 
     private func recordProgress(player: AVPlayer, seconds: Double) {

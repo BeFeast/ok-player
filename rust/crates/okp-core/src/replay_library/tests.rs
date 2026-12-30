@@ -309,7 +309,7 @@ fn a_position_write_carries_its_expected_revision_and_detects_conflicts() {
 }
 
 #[test]
-fn a_truncated_range_is_observable_as_an_interruption() {
+fn a_complete_new_range_clears_an_earlier_interruption() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = test_client(&server, Arc::new(AtomicBool::new(false)));
     let worker = thread::spawn(move || {
@@ -317,6 +317,12 @@ fn a_truncated_range_is_observable_as_an_interruption() {
         let (headers, _) = request(&mut socket);
         assert!(headers.contains("range: bytes=0-15"));
         socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 16\r\nContent-Range: bytes 0-15/64\r\nConnection: close\r\n\r\npart").unwrap();
+        drop(socket);
+
+        let (mut socket, _) = server.accept().unwrap();
+        let (headers, _) = request(&mut socket);
+        assert!(headers.contains("range: bytes=16-19"));
+        socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 16-19/64\r\nConnection: close\r\n\r\nnext").unwrap();
     });
     let video = Video {
         id: id(),
@@ -334,5 +340,54 @@ fn a_truncated_range_is_observable_as_an_interruption() {
         .unwrap();
     let _ = reply.body_mut().as_reader().read_to_end(&mut Vec::new());
     assert!(stream.interrupted());
+    let mut reply = ureq::get(stream.url())
+        .header("Range", "bytes=16-19")
+        .call()
+        .unwrap();
+    let mut bytes = Vec::new();
+    reply
+        .body_mut()
+        .as_reader()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"next");
+    assert!(!stream.interrupted());
+    worker.join().unwrap();
+}
+
+#[test]
+fn lost_reply_adopts_only_the_devices_own_position() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = test_client(&server, Arc::new(AtomicBool::new(false)));
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        let (_, payload) = request(&mut socket);
+        let sent: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(sent["position_ms"], 60_000);
+        assert_eq!(sent["expected_revision"], 3);
+        drop(socket);
+        for (revision, position) in [(4, 60_000), (5, 90_000)] {
+            let (mut socket, _) = server.accept().unwrap();
+            assert!(request(&mut socket).0.starts_with("get "));
+            reply(
+                &mut socket,
+                &serde_json::json!({
+                    "id": "abcdefghijk", "state": "ready",
+                    "position_ms": position, "progress_revision": revision,
+                })
+                .to_string(),
+            );
+        }
+    });
+    let mut cursor = ProgressCursor::new(3);
+    let revision = cursor.attempt(60_000);
+    assert!(
+        client
+            .conditional_progress(&id(), 60_000, revision)
+            .is_err()
+    );
+    assert!(cursor.reconcile(&client.get(&id()).unwrap().unwrap()));
+    assert_eq!(cursor.revision(), 4);
+    assert!(!cursor.reconcile(&client.get(&id()).unwrap().unwrap()));
     worker.join().unwrap();
 }

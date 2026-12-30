@@ -5070,7 +5070,7 @@ impl State {
             self.queue.push(Event::YoutubeAccess { event });
         }
         if self.machine.machine().status().is_active()
-            && let Some(metadata) = self.url_resolver.take_guest_metadata()
+            && let Some((metadata, signed_in)) = self.url_resolver.take_guest_metadata()
             && matches!(self.machine.machine().snapshot().source.as_ref(),
                 Some(PlaylistItem::Url(url)) if url == &metadata.original_url)
         {
@@ -5086,7 +5086,13 @@ impl State {
             {
                 current.update_details(full);
             }
-            if !self.is_replay_policy_isolated(Some(&metadata.original_url)) {
+            if signed_in {
+                if let Some(active) = self.active_resolved_meta.as_mut() {
+                    active.authenticated_or_isolated = true;
+                }
+                self.replay_cache.disarm_generation(self.source_generation);
+            }
+            if !signed_in && !self.is_replay_policy_isolated(Some(&metadata.original_url)) {
                 self.replay_cache.replay_library.remember_metadata(
                     self.source_generation,
                     &metadata,
@@ -8323,6 +8329,7 @@ impl State {
             Command::Open { resume_from, .. } => *resume_from,
             _ => None,
         };
+        let automatic_resume = self.history.resume_enabled();
         let command = self.prepare(&resolved);
         let Route::Player(core) = command.route() else {
             // Playlist, history and registry commands never reach here.
@@ -8434,24 +8441,32 @@ impl State {
                         && audio_track.is_none()
                         && subtitle_track.is_none()
                         && let Some((video, stream)) = replay_cache.replay_library.open(location)
-                        && let Ok(entry) = engine.forward(
+                    {
+                        let start = explicit_resume
+                            .or_else(|| {
+                                automatic_resume
+                                    .then(|| replay_cache.replay_library.resume_seconds(&video))
+                                    .flatten()
+                            })
+                            .or(*resume_from);
+                        if let Ok(entry) = engine.forward(
                             &Command::Open {
                                 source: MediaSource {
                                     kind: SourceKind::Url,
                                     location: stream.url().to_owned(),
                                     path_bytes: None,
                                 },
-                                resume_from: explicit_resume.or(Some(video.resume_seconds())),
+                                resume_from: start,
                                 audio_track: None,
                                 subtitle_track: None,
                             },
                             request_id,
-                        )
-                    {
-                        url_resolver.cancel();
-                        load = entry;
-                        library_open = Some((video, stream));
-                        return Ok(());
+                        ) {
+                            url_resolver.cancel();
+                            load = entry;
+                            library_open = Some((video, stream, start));
+                            return Ok(());
+                        }
                     }
                     // Any open of a page saved before pins the saved copy and verifies its
                     // integrity asynchronously off-lock before loading it.
@@ -8978,10 +8993,10 @@ impl State {
                 }
             }
             if engine_result.is_ok()
-                && let Some((video, stream)) = library_open.take()
+                && let Some((video, stream, start)) = library_open.take()
             {
                 self.resolved_engine_url = Some(stream.url().to_owned());
-                self.resolved_resume_from = explicit_resume.or(Some(video.resume_seconds()));
+                self.resolved_resume_from = start;
                 self.replay_cache
                     .replay_library
                     .note_opened(self.source_generation, &video);
@@ -10054,8 +10069,9 @@ impl State {
                 if self.replay_library_stream.as_ref().is_some_and(|stream| {
                     error.is_some()
                         || (reason == EndFileReason::Eof
-                            && (stream.interrupted()
-                                || self.interrupted_youtube_vod(last_duration)))
+                            && (self.interrupted_youtube_vod(last_duration)
+                                || (stream.interrupted()
+                                    && self.last_vod_position.zip(last_duration).is_none())))
                 }) && let Some(PlaylistItem::Url(url)) =
                     self.machine.machine().snapshot().source.clone()
                 {

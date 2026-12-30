@@ -4,14 +4,20 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 use std::sync::{Arc, atomic::AtomicBool};
 
-use okp_core::replay_library::{Client, PlaybackStream, VideoId};
+use okp_core::replay_library::{Client, Error, PlaybackStream, ProgressCursor, VideoId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub struct OkpReplayLibrary {
     client: Client,
     stream: Option<PlaybackStream>,
-    progress_revision: Option<(VideoId, u64)>,
+    progress: Option<(VideoId, ProgressMode)>,
+}
+
+enum ProgressMode {
+    Legacy,
+    Conditional(ProgressCursor),
+    Superseded,
 }
 
 #[derive(Deserialize)]
@@ -54,7 +60,7 @@ pub unsafe extern "C" fn okp_replay_library_new(
     Box::into_raw(Box::new(OkpReplayLibrary {
         client,
         stream: None,
-        progress_revision: None,
+        progress: None,
     }))
 }
 
@@ -105,26 +111,53 @@ impl OkpReplayLibrary {
                     "duration_ms": video.metadata.duration_ms,
                     "progress_revision": video.progress_revision,
                 });
-                self.progress_revision = video.progress_revision.map(|revision| (id, revision));
+                self.progress = Some((
+                    id,
+                    video
+                        .progress_revision
+                        .map_or(ProgressMode::Legacy, |revision| {
+                            ProgressMode::Conditional(ProgressCursor::new(revision))
+                        }),
+                ));
                 self.stream = Some(stream);
                 reply
             }
             Operation::Progress { id, position_ms } => {
-                if let Some((active, revision)) = &mut self.progress_revision
-                    && *active == id
-                {
-                    use okp_core::replay_library::Error;
-                    match self
-                        .client
-                        .conditional_progress(&id, position_ms, *revision)
-                    {
-                        Ok(video) => {
-                            self.progress_revision =
-                                video.progress_revision.map(|revision| (id, revision))
+                let (active, mode) = self.progress.as_mut()?;
+                if *active != id {
+                    return None;
+                }
+                match mode {
+                    ProgressMode::Legacy => self.client.progress(&id, position_ms).ok()?,
+                    ProgressMode::Conditional(cursor) => {
+                        // A failed response can still mean that the service committed the write.
+                        // Consult the stored position before reusing the previous revision.
+                        let current = self.client.get(&id).ok()??;
+                        if !cursor.reconcile(&current) {
+                            *mode = ProgressMode::Superseded;
+                            return None;
                         }
-                        Err(Error::Status(409)) => self.progress_revision = None,
-                        Err(_) => return None,
+                        if current.position_ms != position_ms {
+                            let expected = cursor.attempt(position_ms);
+                            match self.client.conditional_progress(&id, position_ms, expected) {
+                                Ok(video) => {
+                                    *cursor = ProgressCursor::new(video.progress_revision?)
+                                }
+                                Err(Error::Status(409)) => {
+                                    let current = self.client.get(&id).ok()??;
+                                    if !cursor.reconcile(&current) {
+                                        *mode = ProgressMode::Superseded;
+                                        return None;
+                                    }
+                                    if current.position_ms != position_ms {
+                                        return None;
+                                    }
+                                }
+                                Err(_) => return None,
+                            }
+                        }
                     }
+                    ProgressMode::Superseded => return None,
                 }
                 json!({})
             }
@@ -135,7 +168,7 @@ impl OkpReplayLibrary {
             }
             Operation::Close => {
                 self.stream = None;
-                self.progress_revision = None;
+                self.progress = None;
                 json!({})
             }
         };

@@ -415,6 +415,10 @@ impl SessionHistory {
         self.current.as_ref().is_some_and(|item| item.awaiting_play)
     }
 
+    pub(crate) fn resume_enabled(&self) -> bool {
+        self.resume_enabled
+    }
+
     /// Enable or disable automatic resume on future opens.
     pub(crate) fn set_resume_enabled(&mut self, enabled: bool) -> bool {
         if self.resume_enabled == enabled {

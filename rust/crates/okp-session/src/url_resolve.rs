@@ -351,7 +351,7 @@ pub struct SessionUrlResolver {
     guest_result: Option<GuestRace>,
     extractor_failure: Option<ResolveCompletion>,
     guest_started: bool,
-    guest_metadata: Option<ResolvedUrlStream>,
+    guest_metadata: Option<(ResolvedUrlStream, bool)>,
     /// The direct stream is eligible for reuse only after its independent check.
     guest_stream: Option<ResolvedUrlStream>,
     guest_cached: bool,
@@ -2740,7 +2740,7 @@ impl SessionUrlResolver {
                 .as_ref()
                 .ok()
                 .map(|stream| completion(generation, &job, Ok(stream.clone())));
-            self.guest_metadata = outcome.result.ok();
+            self.guest_metadata = outcome.result.ok().map(|stream| (stream, signed_in));
             return earlier_guest;
         }
         if !from_cache && outcome.result.is_ok() {
@@ -2955,14 +2955,14 @@ impl SessionUrlResolver {
 
     /// Full extractor metadata that arrived after a direct guest stream began
     /// playback (chapters and poster), for shells that drive the resolver directly.
-    pub fn take_guest_metadata(&mut self) -> Option<ResolvedUrlStream> {
+    pub fn take_guest_metadata(&mut self) -> Option<(ResolvedUrlStream, bool)> {
         self.guest_metadata.take()
     }
 
     /// The page's full reply arrived while its direct stream plays.
     #[cfg(test)]
     pub(crate) fn set_guest_metadata(&mut self, page: ResolvedUrlStream) {
-        self.guest_metadata = Some(page);
+        self.guest_metadata = Some((page, false));
     }
 
     /// Current URL-open stage for shells that render loading progress directly
@@ -4838,13 +4838,14 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
         assert!(resolver.take_refused().is_none());
         assert_eq!(resolver.cached_streams(), 1);
         fs::write(directory.path().join("proceed"), "").unwrap();
-        let metadata = wait_for(|| {
+        let (metadata, signed_in) = wait_for(|| {
             assert!(
                 resolver.poll().is_none(),
                 "metadata must not reopen playback"
             );
             resolver.take_guest_metadata()
         });
+        assert!(!signed_in);
         assert_eq!(metadata.chapters[0].title.as_deref(), Some("Opening"));
 
         let format = resolver.select_format_for(url);
@@ -5088,10 +5089,11 @@ printf '{"title":"Full","duration":50,"url":"http://127.0.0.1:9/full.mp4?expire=
             "Open repeated the guest lookup"
         );
         fs::write(directory.path().join("proceed"), "").unwrap();
-        let full = wait_for(|| {
+        let (full, signed_in) = wait_for(|| {
             assert!(resolver.poll().is_none(), "metadata reopened playback");
             resolver.take_guest_metadata()
         });
+        assert!(!signed_in);
         assert_eq!(full.original_url, accepted);
         assert_eq!(full.title.as_deref(), Some("Full"));
     }

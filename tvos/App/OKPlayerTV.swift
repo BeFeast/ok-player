@@ -135,12 +135,18 @@ struct OKPlayerTV: App {
                 }
             }
             if !showingRemote && !showingReplayLibrary, let user = session.user {
-                Label(user, systemImage: "person.crop.circle")
-                    .lineLimit(1).font(.callout)
+                Menu {
+                    Button("YouTube Connection") { showingReplayLibrary = true }
+                    Button("Sign Out", role: .destructive) { confirmingSignOut = true }
+                } label: {
+                    Label(user, systemImage: "person.crop.circle")
+                        .lineLimit(1)
+                        .font(.callout)
+                }
+                .systemLabel()
                 Button("Refresh") { Task { await session.refresh() } }
                     .systemLabel()
                     .disabled(session.status != nil)
-                Button("Sign Out") { confirmingSignOut = true }.systemLabel()
             }
         }
     }

@@ -1,6 +1,7 @@
 //! Background coordination shared by the native engine session and the Linux shell.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
@@ -8,12 +9,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use okp_core::replay_cache::ReplayCache;
-use okp_core::replay_library::{Client, Error, Metadata, Video, VideoId, WatchTime, milliseconds};
+use okp_core::replay_library::{
+    Client, Error, Metadata, ProgressCursor, Video, VideoId, WatchTime, milliseconds,
+    resume_position,
+};
 use okp_core::url_resolver::{OpenUrlPlan, ResolvedUrlStream};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(12);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const PENDING_LIMIT: usize = 12;
+const SAVED_PROGRESS_LIMIT: usize = 128;
 const PENDING_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
@@ -34,7 +39,23 @@ pub struct ReplayLibrary {
     upload_retry: HashMap<VideoId, UploadRetry>,
     notice: Option<&'static str>,
     opened: Option<(u64, VideoId, u64)>,
+    progress_file: Option<PathBuf>,
+    retained: VecDeque<SavedProgress>,
+    deleted: std::collections::HashSet<VideoId>,
     resolved: Option<ResolvedMetadata>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+struct SavedProgress {
+    id: VideoId,
+    cursor: ProgressCursor,
+    position: u64,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SavedPositions {
+    address: String,
+    positions: VecDeque<SavedProgress>,
 }
 
 struct ResolvedMetadata {
@@ -56,7 +77,9 @@ struct Watching {
     position: Option<u64>,
     last_sync: Option<Instant>,
     synced_position: Option<u64>,
-    revision: Option<u64>,
+    cursor: Option<ProgressCursor>,
+    superseded: bool,
+    refused: bool,
     completed: bool,
     playing: bool,
     metadata: Metadata,
@@ -72,7 +95,8 @@ pub enum Action {
 
 enum Reply {
     Collection(Vec<Video>),
-    Video(Video, u64, Option<u64>, Option<u64>),
+    Video(Video, u64, Option<u64>, Option<ProgressCursor>, bool),
+    Refused(VideoId, u64),
     Saved(Video),
     Deleted(VideoId),
     Unavailable,
@@ -158,11 +182,15 @@ impl ReplayLibrary {
         this
     }
 
-    pub fn load_settings(&mut self, config_dir: &std::path::Path) {
+    pub fn load_settings(&mut self, config_dir: &Path) {
         #[derive(serde::Deserialize)]
         struct Connection {
             address: String,
             device_token: String,
+        }
+        self.progress_file = Some(config_dir.join("replay-library-positions.json"));
+        if !self.private {
+            self.restore_progress();
         }
         let path = config_dir.join("replay-library.json");
         let Ok(file) = std::fs::File::open(path) else {
@@ -202,7 +230,84 @@ impl ReplayLibrary {
         self.notice = None;
         self.opened = None;
         self.enabled = Some((address, token));
+        self.retained.clear();
+        self.deleted.clear();
+        if !self.private {
+            self.restore_progress();
+        }
         self.reconnect();
+    }
+
+    fn restore_progress(&mut self) {
+        let Some(((address, _), path)) = self.enabled.as_ref().zip(self.progress_file.as_ref())
+        else {
+            return;
+        };
+        if let Ok(file) = std::fs::File::open(path)
+            && let Ok(saved) =
+                serde_json::from_reader::<_, SavedPositions>(std::io::Read::take(file, 64 * 1024))
+            && &saved.address == address
+            && saved.positions.len() <= SAVED_PROGRESS_LIMIT
+        {
+            self.retained = saved.positions;
+        }
+    }
+
+    fn persist_progress(&self) {
+        let Some(((address, _), path)) = self.enabled.as_ref().zip(self.progress_file.as_ref())
+        else {
+            return;
+        };
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        if self.private {
+            return;
+        }
+        let _ = (|| -> Result<(), Box<dyn std::error::Error>> {
+            std::fs::create_dir_all(dir)?;
+            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+            serde_json::to_writer(
+                temp.as_file_mut(),
+                &SavedPositions {
+                    address: address.clone(),
+                    positions: self.retained.clone(),
+                },
+            )?;
+            temp.persist(path)?;
+            Ok(())
+        })();
+    }
+
+    fn retain_position(&mut self, active: &Watching) {
+        let Some((cursor, position)) = active.cursor.zip(active.position) else {
+            return;
+        };
+        self.retained.retain(|old| old.id != active.id);
+        if Some(position) != active.synced_position {
+            self.retained.push_back(SavedProgress {
+                id: active.id.clone(),
+                cursor,
+                position,
+            });
+            if self.retained.len() > SAVED_PROGRESS_LIMIT {
+                self.retained.pop_front();
+            }
+        }
+        self.persist_progress();
+    }
+
+    pub fn resume_seconds(&self, video: &Video) -> Option<f64> {
+        video.progress_revision?;
+        let position = self
+            .retained
+            .iter()
+            .find_map(|saved| {
+                let mut cursor = saved.cursor;
+                (saved.id == video.id && cursor.reconcile(video)).then_some(saved.position)
+            })
+            .unwrap_or(video.position_ms);
+        Some(resume_position(position, video.metadata.duration_ms) as f64 / 1000.0)
     }
 
     fn reconnect(&mut self) {
@@ -311,13 +416,16 @@ impl ReplayLibrary {
     }
 
     pub fn flush_on_shutdown(&mut self) {
-        if let (Some(client), Some(active)) = (&self.client, self.active.take())
-            && let Some(revision) = active.revision
-            && let Some(position) = active
-                .position
-                .filter(|p| Some(*p) != active.synced_position)
-        {
-            client.final_progress(&active.id, position, revision);
+        if let Some(mut active) = self.active.take() {
+            if let Some((cursor, position)) = active.cursor.as_mut().zip(active.position)
+                && Some(position) != active.synced_position
+            {
+                let revision = cursor.attempt(position);
+                self.retain_position(&active);
+                if let Some(client) = &self.client {
+                    client.final_progress(&active.id, position, revision);
+                }
+            }
         }
     }
 
@@ -339,6 +447,7 @@ impl ReplayLibrary {
         if let Some(active) = self.active.take().filter(|active| {
             active.eligible || (active.has_played && self.videos.iter().any(|v| v.id == active.id))
         }) {
+            self.retain_position(&active);
             self.pending.retain(|pending| pending.id != active.id);
             if self.pending.len() >= PENDING_LIMIT {
                 self.pending.pop_front();
@@ -361,11 +470,33 @@ impl ReplayLibrary {
         {
             match reply {
                 Reply::Collection(videos) => self.videos = videos,
-                Reply::Video(video, generation, synced, revision) => {
+                Reply::Video(video, generation, synced, cursor, superseded) => {
+                    if self.deleted.contains(&video.id) {
+                        continue;
+                    }
+                    let mut seen = None;
                     for watching in self.active.iter_mut().chain(self.pending.iter_mut()) {
-                        if watching.id == video.id && watching.generation == generation {
+                        if watching.id == video.id && watching.generation >= generation {
                             watching.synced_position = synced.or(watching.synced_position);
-                            watching.revision = revision;
+                            if watching.generation == generation
+                                || cursor.is_some_and(|new| {
+                                    watching
+                                        .cursor
+                                        .is_none_or(|old| new.revision() > old.revision())
+                                })
+                            {
+                                watching.cursor = cursor;
+                                watching.superseded |= superseded;
+                            }
+                            seen = Some(watching.clone());
+                        }
+                    }
+                    if let Some(watching) = seen {
+                        if watching.superseded {
+                            self.retained.retain(|item| item.id != video.id);
+                            self.persist_progress();
+                        } else {
+                            self.retain_position(&watching);
                         }
                     }
                     if video.state.playable()
@@ -377,14 +508,28 @@ impl ReplayLibrary {
                         self.pending.retain(|pending| {
                             pending.id != video.id
                                 || pending.generation != generation
-                                || (pending.revision.is_some()
+                                || (pending.cursor.is_some()
                                     && pending.position != pending.synced_position)
                         });
                     }
                     self.upsert(video);
                 }
+                Reply::Refused(id, generation) => {
+                    self.pending
+                        .retain(|watching| watching.id != id || watching.generation != generation);
+                    if let Some(active) = self
+                        .active
+                        .as_mut()
+                        .filter(|watching| watching.id == id && watching.generation == generation)
+                    {
+                        active.refused = true;
+                    }
+                }
                 Reply::Saved(video) => self.upsert(video),
                 Reply::Deleted(id) => {
+                    self.deleted.insert(id.clone());
+                    self.retained.retain(|item| item.id != id);
+                    self.persist_progress();
                     self.videos.retain(|other| other.id != id);
                     self.pending.retain(|pending| pending.id != id);
                     self.upload_retry.remove(&id);
@@ -427,11 +572,22 @@ impl ReplayLibrary {
             }
         }
         if let Some(id) = id {
+            let video = self.videos.iter().find(|video| video.id == id);
             let revision = self
                 .opened
                 .as_ref()
                 .filter(|(generation, opened, _)| *generation == sample.generation && *opened == id)
-                .map(|(_, _, revision)| *revision);
+                .map(|(_, _, revision)| *revision)
+                .or_else(|| video.and_then(|video| video.progress_revision));
+            let saved = self.retained.iter().find(|saved| saved.id == id);
+            let cursor = saved
+                .and_then(|saved| {
+                    let mut cursor = saved.cursor;
+                    video
+                        .is_none_or(|video| cursor.reconcile(video))
+                        .then_some(cursor)
+                })
+                .or_else(|| revision.map(ProgressCursor::new));
             let active = self.active.get_or_insert_with(|| Watching {
                 id,
                 generation: sample.generation,
@@ -442,7 +598,9 @@ impl ReplayLibrary {
                 position: None,
                 last_sync: None,
                 synced_position: None,
-                revision,
+                cursor,
+                superseded: false,
+                refused: false,
                 completed: false,
                 playing: false,
                 metadata: Metadata::default(),
@@ -533,13 +691,19 @@ impl ReplayLibrary {
             let watched = pending.clone();
             self.worker = spawn(move || synchronize(&client, &watched));
         } else if let Some(active) = self.active.as_mut().filter(|a| {
+            if a.refused || self.deleted.contains(&a.id) {
+                return false;
+            }
             let unresolved = self
                 .videos
                 .iter()
                 .find(|video| video.id == a.id)
                 .is_none_or(|video| !video.state.playable());
             ((unresolved && a.eligible)
-                || (a.has_played && a.revision.is_some() && a.position != a.synced_position))
+                || (a.has_played
+                    && !a.superseded
+                    && a.cursor.is_some()
+                    && a.position != a.synced_position))
                 && a.last_sync
                     .is_none_or(|last| now.duration_since(last) >= RETRY_INTERVAL)
         }) {
@@ -585,40 +749,61 @@ impl ReplayLibrary {
 
 fn synchronize(client: &Client, active: &Watching) -> Reply {
     let result: Result<Reply, Error> = (|| {
-        let (mut video, initial_revision) = match client.get(&active.id)? {
-            Some(existing) => (existing, active.revision),
-            None if active.eligible && active.revision.is_none() => {
-                let created = client.request_copy(&active.id, active.height, &active.metadata)?;
-                let initial_revision = created
-                    .progress_revision
-                    .filter(|revision| *revision == 0 && created.position_ms == 0);
-                (created, initial_revision)
+        let mut cursor = active.cursor;
+        let mut video = match client.get(&active.id)? {
+            Some(existing) => existing,
+            None if active.eligible && cursor.is_none() && !active.superseded => {
+                client.request_copy(&active.id, active.height, &active.metadata)?
             }
-            None => return Ok(Reply::Unchanged),
+            None => return Ok(Reply::Refused(active.id.clone(), active.generation)),
         };
-        // The generation never adopts somebody else's newer position just to overwrite it.
-        let mut revision =
-            initial_revision.filter(|expected| Some(*expected) == video.progress_revision);
+        if cursor.is_none() && !active.superseded && active.eligible {
+            cursor = video.progress_revision.map(ProgressCursor::new);
+        }
+        let mut superseded = active.superseded;
         let mut synced = None;
-        if let (Some(position), Some(expected)) = (
-            active
+        if let Some(mut expected) = cursor {
+            if !expected.reconcile(&video) {
+                cursor = None;
+                superseded = video.progress_revision.is_some();
+            } else if let Some(position) = active
                 .position
-                .filter(|p| Some(*p) != active.synced_position),
-            revision,
-        ) {
-            match client.conditional_progress(&active.id, position, expected) {
-                Ok(updated) => {
+                .filter(|position| Some(*position) != active.synced_position)
+            {
+                if video.position_ms == position {
                     synced = Some(position);
-                    revision = updated.progress_revision;
-                    video = updated;
+                    cursor = Some(expected);
+                } else {
+                    let revision = expected.attempt(position);
+                    cursor = Some(expected);
+                    match client.conditional_progress(&active.id, position, revision) {
+                        Ok(updated) => {
+                            synced = Some(position);
+                            cursor = updated.progress_revision.map(ProgressCursor::new);
+                            video = updated;
+                        }
+                        // A lost or conflicting response must be reconciled before the next write.
+                        Err(Error::Unavailable | Error::Status(409 | 429 | 500..=599)) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
-                Err(Error::Status(409)) => revision = None,
-                Err(error) => return Err(error),
             }
         }
-        Ok(Reply::Video(video, active.generation, synced, revision))
+        Ok(Reply::Video(
+            video,
+            active.generation,
+            synced,
+            cursor,
+            superseded,
+        ))
     })();
-    result.unwrap_or(Reply::Unchanged)
+    match result {
+        Ok(reply) => reply,
+        Err(Error::Configuration | Error::Status(400..=428 | 430..=499)) => {
+            Reply::Refused(active.id.clone(), active.generation)
+        }
+        Err(_) => Reply::Unchanged,
+    }
 }
 
 impl Drop for ReplayLibrary {
@@ -630,6 +815,50 @@ impl Drop for ReplayLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_position_survives_restart_until_another_device_moves_it() {
+        use okp_core::replay_library::State;
+        let directory = tempfile::tempdir().unwrap();
+        let id = VideoId::from_url("https://youtu.be/abcdefghijk").unwrap();
+        let mut library = ReplayLibrary::default();
+        library.load_settings(directory.path());
+        library.configure(
+            "https://example.com".to_owned(),
+            "synthetic-token".to_owned(),
+        );
+        let mut cursor = ProgressCursor::new(4);
+        cursor.attempt(50_000);
+        library.retained.push_back(SavedProgress {
+            id: id.clone(),
+            cursor,
+            position: 60_000,
+        });
+        library.persist_progress();
+        let mut restarted = ReplayLibrary::default();
+        restarted.load_settings(directory.path());
+        restarted.configure(
+            "https://example.com".to_owned(),
+            "synthetic-token".to_owned(),
+        );
+        let mut video = Video {
+            id,
+            state: State::Ready,
+            metadata: Metadata::default(),
+            file_url: None,
+            error: None,
+            progress_revision: Some(4),
+            position_ms: 30_000,
+        };
+        assert_eq!(restarted.resume_seconds(&video), Some(60.0));
+        video.progress_revision = Some(5);
+        video.position_ms = 50_000;
+        assert_eq!(restarted.resume_seconds(&video), Some(60.0));
+        video.position_ms = 75_000;
+        assert_eq!(restarted.resume_seconds(&video), Some(75.0));
+        video.progress_revision = None;
+        assert_eq!(restarted.resume_seconds(&video), None);
+    }
 
     #[test]
     fn upload_backoff_ends_and_refusals_do_not_retry() {

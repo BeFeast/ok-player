@@ -2054,6 +2054,7 @@ impl SessionReplayCache {
                                 };
                             let container_verified =
                                 media_meta.as_ref().is_some_and(|m| m.container_verified);
+                            active.staging.record_public_download(!active.with_cookies);
                             let completed = self.open_cache().map(|cache| {
                                 cache.commit_with_metadata_and_companions(
                                     active.staging,

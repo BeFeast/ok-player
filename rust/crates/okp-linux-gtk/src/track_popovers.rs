@@ -2575,8 +2575,12 @@ pub(crate) fn drain_mpv_events(
                     path.as_deref(),
                     &diagnostic_messages,
                 );
-                if crate::playlist_ops::fallback_library_copy_to_url(state, path.as_deref(), failed)
-                {
+                if crate::playlist_ops::fallback_library_copy_to_url(
+                    state,
+                    path.as_deref(),
+                    failed,
+                    last_duration,
+                ) {
                     continue;
                 }
                 if failed && fallback_cached_replay_to_url(state, path.as_deref()) {
@@ -2617,7 +2621,12 @@ pub(crate) fn drain_mpv_events(
                 // too, with URL Retry disabled. The
                 // staleness guard (drop an error whose source was superseded) lives in
                 // `apply_endfile_error` so it is unit-testable without an engine.
-                if crate::playlist_ops::fallback_library_copy_to_url(state, path.as_deref(), true) {
+                if crate::playlist_ops::fallback_library_copy_to_url(
+                    state,
+                    path.as_deref(),
+                    true,
+                    None,
+                ) {
                     continue;
                 }
                 if fallback_cached_replay_to_url(state, path.as_deref()) {

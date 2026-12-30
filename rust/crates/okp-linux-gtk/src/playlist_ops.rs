@@ -504,7 +504,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
 }
 
 fn load_library_copy(state: &Rc<RefCell<PlayerState>>, split: &UrlStart) -> bool {
-    let (video, stream) = {
+    let (video, stream, replay_position) = {
         let mut state = state.borrow_mut();
         if names_nothing(&state)
             || state.opening_from_private
@@ -523,7 +523,17 @@ fn load_library_copy(state: &Rc<RefCell<PlayerState>>, split: &UrlStart) -> bool
         else {
             return false;
         };
-        playback
+        let (video, stream) = playback;
+        let position = if state.settings.resume_enabled() {
+            state
+                .replay_cache
+                .session_cache()
+                .replay_library
+                .resume_seconds(&video)
+        } else {
+            None
+        };
+        (video, stream, position)
     };
     let source = PlaylistItem::Url(split.url.clone());
     let shared_position = state
@@ -533,14 +543,14 @@ fn load_library_copy(state: &Rc<RefCell<PlayerState>>, split: &UrlStart) -> bool
         .and_then(|directives| directives.resume_seconds)
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .or(split.start)
-        .or(Some(video.resume_seconds()));
+        .or(replay_position);
     let history_resume = prepare_history_open_at(state, &source, shared_position);
     let title = video
         .metadata
         .title
         .clone()
         .unwrap_or_else(|| "YouTube".to_owned());
-    let mut options = url_load_file_options(stream.url(), shared_position);
+    let mut options = url_load_file_options(stream.url(), history_resume.or(shared_position));
     options.push(("force-media-title", title.clone()));
     let result = load_new_source(&state.borrow(), |mpv| {
         mpv.load_with_file_options(stream.url(), &options)
@@ -1725,9 +1735,10 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
 
 fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
     let guest_metadata = state.borrow_mut().url_resolver.take_guest_metadata();
-    if let Some(metadata) = guest_metadata {
+    if let Some((metadata, signed_in)) = guest_metadata {
         let mut player = state.borrow_mut();
         if player.current_url.as_deref() == Some(metadata.original_url.as_str()) {
+            player.replay_authenticated |= signed_in;
             if !names_nothing(&player)
                 && !player.replay_authenticated
                 && !player.url_resolver.isolates_replay(&metadata.original_url)
@@ -3561,6 +3572,7 @@ pub(crate) fn fallback_library_copy_to_url(
     state: &Rc<RefCell<PlayerState>>,
     ended_path: Option<&str>,
     failed: bool,
+    duration: Option<f64>,
 ) -> bool {
     let split = {
         let mut state = state.borrow_mut();
@@ -3570,16 +3582,23 @@ pub(crate) fn fallback_library_copy_to_url(
         let Some(stream) = state.replay_library_stream.as_ref() else {
             return false;
         };
-        if !(failed || stream.interrupted()) || ended_path.is_some_and(|path| path != stream.url())
-        {
+        if ended_path.is_some_and(|path| path != stream.url()) {
             return false;
         }
-        state.replay_library_stream = None;
+        let interrupted = stream.interrupted();
         let start = state
             .replay_cache
             .session_cache()
             .replay_library
             .last_position(&url);
+        if !failed
+            && !(interrupted
+                && (start.zip(duration).is_none()
+                    || okp_core::youtube_stream::premature_vod_end(start, duration, None)))
+        {
+            return false;
+        }
+        state.replay_library_stream = None;
         UrlStart { url, start }
     };
     if load_saved_copy(state, &split, true) {

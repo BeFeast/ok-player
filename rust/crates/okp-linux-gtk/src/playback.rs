@@ -1129,6 +1129,25 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 
 /// Turn the private session on or off, for the shell and its session history together.
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
+    let continue_privately =
+        if enabled && !state.private_session && state.replay_library_stream.take().is_some() {
+            state.current_url.clone().map(|url| {
+                let position = state
+                    .mpv
+                    .as_ref()
+                    .and_then(|mpv| mpv.observed_playback_state().time_pos)
+                    .or_else(|| {
+                        state
+                            .replay_cache
+                            .session_cache()
+                            .replay_library
+                            .last_position(&url)
+                    });
+                (url, position)
+            })
+        } else {
+            None
+        };
     if enabled && !state.private_session {
         crate::file_choices::settle_server_film(state);
     }
@@ -1176,6 +1195,9 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         posters.set_private(enabled);
     }
     crate::playlist_ops::keep_pictures_with_history(state);
+    if let Some((url, position)) = continue_privately {
+        crate::playlist_ops::reopen_url_from(state, url, position);
+    }
     if !enabled {
         crate::file_choices::ask_for_the_other_server_subtitles(state);
     }

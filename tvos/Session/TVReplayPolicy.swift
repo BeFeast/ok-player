@@ -25,7 +25,7 @@ enum TVReplayPosition {
     static func resume(_ seconds: Double, duration: Double?) -> Double {
         guard seconds.isFinite, seconds >= 0 else { return 0 }
         if let duration, duration.isFinite, duration > 0,
-           seconds >= duration - min(2, duration / 20) { return 0 }
+           seconds >= max(duration * 0.95, duration - 30) { return 0 }
         return seconds
     }
 }

@@ -4,12 +4,13 @@
 use super::*;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::atomic::AtomicU64;
 use std::thread;
 
 pub struct PlaybackStream {
     url: String,
     closed: Arc<AtomicBool>,
-    interrupted: Arc<AtomicBool>,
+    last_read: Arc<AtomicU64>,
     listener: thread::Thread,
 }
 
@@ -18,7 +19,8 @@ struct Route {
     remote: String,
     path: String,
     closed: Arc<AtomicBool>,
-    interrupted: Arc<AtomicBool>,
+    last_read: Arc<AtomicU64>,
+    range_sequence: AtomicU64,
 }
 
 impl PlaybackStream {
@@ -32,13 +34,14 @@ impl PlaybackStream {
         let path = format!("/{}.mp4", uuid::Uuid::new_v4());
         let url = format!("http://{address}{path}");
         let closed = Arc::new(AtomicBool::new(false));
-        let interrupted = Arc::new(AtomicBool::new(false));
+        let last_read = Arc::new(AtomicU64::new(0));
         let route = Arc::new(Route {
             client: client.clone(),
             remote,
             path,
             closed: Arc::clone(&closed),
-            interrupted: interrupted.clone(),
+            last_read: last_read.clone(),
+            range_sequence: AtomicU64::new(0),
         });
         let worker = thread::Builder::new()
             .name("okp-replay-stream".into())
@@ -66,13 +69,13 @@ impl PlaybackStream {
         Ok(Self {
             url,
             closed,
-            interrupted,
+            last_read,
             listener: worker.thread().clone(),
         })
     }
 
     pub fn interrupted(&self) -> bool {
-        self.interrupted.load(Ordering::Acquire)
+        self.last_read.load(Ordering::Acquire) & 1 != 0
     }
 
     pub fn url(&self) -> &str {
@@ -90,6 +93,11 @@ impl Drop for PlaybackStream {
 impl Route {
     fn stopped(&self) -> bool {
         self.closed.load(Ordering::Acquire) || self.client.check_allowed().is_err()
+    }
+
+    fn read_result(&self, sequence: u64, failed: bool) {
+        self.last_read
+            .fetch_max(sequence * 2 + u64::from(failed), Ordering::AcqRel);
     }
 
     fn serve(&self, mut socket: TcpStream) -> io::Result<()> {
@@ -129,6 +137,8 @@ impl Route {
         if self.stopped() {
             return status(&mut socket, "503 Service Unavailable");
         }
+        let sequence =
+            (method == "GET").then(|| self.range_sequence.fetch_add(1, Ordering::Relaxed) + 1);
         let mut request = if method == "HEAD" {
             self.client.agent.head(&self.remote)
         } else {
@@ -145,7 +155,9 @@ impl Route {
             .build()
             .call();
         let Ok(reply) = reply else {
-            self.interrupted.store(true, Ordering::Release);
+            if let Some(sequence) = sequence {
+                self.read_result(sequence, true);
+            }
             return status(&mut socket, "502 Bad Gateway");
         };
         let code = match reply.status().as_u16() {
@@ -153,7 +165,9 @@ impl Route {
             206 => "206 Partial Content",
             416 => "416 Range Not Satisfiable",
             _ => {
-                self.interrupted.store(true, Ordering::Release);
+                if let Some(sequence) = sequence {
+                    self.read_result(sequence, true);
+                }
                 return status(&mut socket, "502 Bad Gateway");
             }
         };
@@ -172,7 +186,7 @@ impl Route {
             }
         }
         socket.write_all(b"\r\n")?;
-        if method == "GET" {
+        if let Some(sequence) = sequence {
             let length = reply
                 .headers()
                 .get("content-length")
@@ -185,17 +199,16 @@ impl Route {
                 let read = match body.read(&mut buffer) {
                     Ok(read) => read,
                     Err(error) => {
-                        self.interrupted.store(true, Ordering::Release);
+                        self.read_result(sequence, true);
                         return Err(error);
                     }
                 };
                 if read == 0 {
-                    if length.is_some_and(|length| received < length) {
-                        self.interrupted.store(true, Ordering::Release);
-                    }
+                    self.read_result(sequence, length.is_some_and(|length| received < length));
                     break;
                 }
                 received += read as u64;
+                self.read_result(sequence, false);
                 socket.write_all(&buffer[..read])?;
             }
         }
