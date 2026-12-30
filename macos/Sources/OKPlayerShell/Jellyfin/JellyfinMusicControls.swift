@@ -74,6 +74,7 @@ struct MusicTrackRow: View {
 struct MusicBreak: View {
     let library: JellyfinLibrary
     let message: String
+    let width: CGFloat
 
     var body: some View {
         HStack(spacing: 12) {
@@ -92,7 +93,7 @@ struct MusicBreak: View {
             .opacity(library.musicSession.retrying ? 0.6 : 1)
             .help("Go on where the song stopped")
         }
-        .padding(.horizontal, 22).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, MusicTransport.inset(width)).frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(PaletteRole.surfaceRaised.swiftUI)
         .overlay(alignment: .top) { Rectangle().fill(PaletteRole.borderSubtle.swiftUI).frame(height: 1) }
         .accessibilityElement(children: .contain)
@@ -109,8 +110,10 @@ struct MusicTransport: View {
     @Binding var showingQueue: Bool
     var reveal: () -> Void
 
+    static func inset(_ width: CGFloat) -> CGFloat { width < 630 ? 10 : 22 }
+
     var body: some View {
-        let inset: CGFloat = width < 630 ? 10 : 22
+        let inset = Self.inset(width)
         let wing = max(0, (width - 2 * inset - (width < 630 ? 122 : 134)) / 2)
         VStack(spacing: 6) {
             Group {

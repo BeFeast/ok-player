@@ -38,6 +38,7 @@ fn perform(p: &mut AlbumPlayer, req: &Value) -> Option<Value> {
             if p.next_request() != Some(index) {
                 okp_core::jellyfin::discard_music_stream(stream);
             } else if !p.append(index, stream) {
+                okp_core::jellyfin::discard_music_stream(stream);
                 return None;
             }
         }
@@ -97,6 +98,19 @@ pub unsafe extern "C" fn okp_music_request(
         .and_then(|r| perform(&mut p.0, &r))
         .and_then(|v| CString::new(v.to_string()).ok())
         .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+/// Give back a grant that no player was given: the listener has gone on before it arrived.
+///
+/// # Safety
+/// Stream must be null or valid NUL-terminated text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_music_discard(stream: *const c_char) {
+    if !stream.is_null()
+        && let Ok(stream) = unsafe { CStr::from_ptr(stream) }.to_str()
+    {
+        okp_core::jellyfin::discard_music_stream(stream);
+    }
 }
 
 /// # Safety

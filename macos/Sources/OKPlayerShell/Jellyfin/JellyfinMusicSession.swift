@@ -26,6 +26,12 @@ protocol MusicDecoding: AnyObject {
     func open(_ stream: String, index: Int, count: Int, silent: Bool, volume: Double)
     func stop(_ completion: @escaping () -> Void)
     func send(_ command: [String: Any], reply: @escaping (MusicSnapshot?) -> Void)
+    func discard(_ stream: String)
+}
+
+extension MusicDecoding {
+    /// Give back a stream that nobody plays. It opens once, and would wait for that otherwise.
+    func discard(_ stream: String) { stream.withCString { okp_music_discard($0) } }
 }
 
 /// The decoder has its own serial worker. Artwork and album requests may take
@@ -111,6 +117,8 @@ final class JellyfinMusicSession {
     @ObservationIgnored private var request = 0
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var requestedNext: Int?
+    /// The stream of a song that waits for the video to pause.
+    @ObservationIgnored private var waitingStream: String?
     @ObservationIgnored private var pending: (JellyfinDirectory, JellyfinDirectory, JellyfinNode?)?
     /// The list that was chosen last, until its song opens.
     @ObservationIgnored private var starting: (root: JellyfinDirectory, page: JellyfinDirectory)?
@@ -129,9 +137,25 @@ final class JellyfinMusicSession {
         endClosed()
     }
 
+    /// Whatever was asked for before is of no interest any more, and so its answer ends nothing either.
+    private func newGeneration() {
+        generation &+= 1
+        retrying = false
+    }
+
+    private func discard(_ reply: JellyfinReply) {
+        if let stream = reply.stream { decoder.discard(stream) }
+    }
+
+    private func discardWaitingStream() {
+        if let waitingStream { decoder.discard(waitingStream) }
+        waitingStream = nil
+    }
+
     private func resetStart() {
         request &+= 1
         awaitingPause = nil
+        discardWaitingStream()
         pending = nil
         starting = nil
         loading = false
@@ -169,7 +193,7 @@ final class JellyfinMusicSession {
         closedMessage = nil
         awaitingPlayback = false
         resumingSource = nil
-        generation &+= 1
+        newGeneration()
         let hadPlayer = playing != nil
         parking = false
         parkedTrack = nil
@@ -231,18 +255,21 @@ final class JellyfinMusicSession {
         }
         library.requestSong(root: grid, album: queue.node, track: first) {
             [weak self, weak library, token = request] reply in
-            guard let self, let library, token == request else { return }
+            guard let self else { return }
+            guard let library, token == request else { discard(reply); return }
             loading = false
             guard let stream = reply.stream, stream.hasPrefix("okpjellyfin://") else {
                 error = reply.error ?? "Could not open the original recording."
                 endClosed()
                 return
             }
+            waitingStream = stream
             afterPrimaryPause { [weak self, weak library] in
                 guard let self, let library else { return }
+                waitingStream = nil
                 // Opening replaces the decoder on its worker. Do not briefly
                 // hide the transport or close Up Next between two songs.
-                generation &+= 1
+                newGeneration()
                 requestedNext = nil
                 editedQueue = nil
                 parkedTrack = nil
@@ -282,6 +309,7 @@ final class JellyfinMusicSession {
             canReturn = true
             start()
         case .unavailable:
+            discardWaitingStream()
             error = "Could not pause the current video. Try again."
             endClosed()
         case .waiting(let source):
@@ -342,7 +370,7 @@ final class JellyfinMusicSession {
             return
         }
         parking = true
-        generation &+= 1
+        newGeneration()
         requestedNext = nil
         decoder.send(["op": "pause", "paused": true]) { [weak self, epoch = generation] state in
             guard let self, epoch == generation else { return }
@@ -365,7 +393,7 @@ final class JellyfinMusicSession {
         error = nil
         afterPrimaryPause { [weak self, weak library] in
             guard let self, let library else { return }
-            generation &+= 1
+            newGeneration()
             parkedTrack = nil
             track = song
             library.syncMusicVolume()
@@ -401,9 +429,12 @@ final class JellyfinMusicSession {
         if let time = state.position, time.isFinite, time >= 0 { position = time }
         paused = state.paused
         if let reason = state.broken {
-            // One message is enough, and the next song could not be prepared either.
-            error = nil
-            if breakMessage == nil { breakMessage = reason }
+            if breakMessage == nil {
+                // One message is enough, and the next song could not be prepared either. What fails
+                // later is about something else.
+                error = nil
+                breakMessage = reason
+            }
         } else {
             mend()
         }
@@ -421,7 +452,8 @@ final class JellyfinMusicSession {
         retrying = true
         library.requestSong(root: root, album: playing.node, track: track) {
             [weak self, weak library, epoch = generation] reply in
-            guard let self, let library, epoch == generation, breakMessage != nil else { return }
+            guard let self else { return }
+            guard let library, epoch == generation, breakMessage != nil else { discard(reply); return }
             retrying = false
             guard let stream = reply.stream, stream.hasPrefix("okpjellyfin://") else {
                 breakMessage = reply.error ?? "Could not open the original recording."
@@ -462,7 +494,8 @@ final class JellyfinMusicSession {
                 requestedNext = next
                 library.requestSong(root: root, album: playing.node, track: playing.entries[next]) {
                     [weak self, weak library] reply in
-                    guard let self, let library, epoch == generation, requestedNext == next else { return }
+                    guard let self else { return }
+                    guard let library, epoch == generation, requestedNext == next else { discard(reply); return }
                     guard let stream = reply.stream, stream.hasPrefix("okpjellyfin://") else {
                         error = reply.error ?? "The next song is unavailable."
                         return

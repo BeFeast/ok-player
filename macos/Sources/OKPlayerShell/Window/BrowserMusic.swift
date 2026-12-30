@@ -132,7 +132,8 @@ private struct BrowserMusicPanel: View {
                         .clipped()
                     }
                     if let message = library.musicBreak {
-                        MusicBreak(library: library, message: message).frame(height: BrowserMusic.breakHeight)
+                        MusicBreak(library: library, message: message, width: space.size.width)
+                            .frame(height: BrowserMusic.breakHeight)
                     }
                     MusicTransport(library: library, chrome: chrome, album: album, track: track,
                                    width: space.size.width, detailVisible: showCover,

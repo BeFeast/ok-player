@@ -11,6 +11,9 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         var commands: [[String: Any]] = []
         var replies: [(MusicSnapshot?) -> Void] = []
         var grants: [(String, (JellyfinReply) -> Void)] = []
+        var discarded: [String] = []
+
+        func discard(_ stream: String) { discarded.append(stream) }
 
         func open(_ stream: String, index: Int, count: Int, silent: Bool, volume: Double) {
             starts.append(index)
@@ -132,6 +135,65 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         XCTAssertEqual(decoder.grants.map(\.0), ["two"])
     }
 
+    /// The listener goes to the film while Retry waits for the server, and comes back.
+    func testRetryWorksAgainAfterAVisitToTheFilm() throws {
+        for late in [false, true] {
+            let decoder = Decoder()
+            let library = try playing(decoder)
+            try decoder.answer(time: 42, paused: true, broken: "Lost.")
+            library.retryMusic()
+            XCTAssertTrue(library.musicSession.retrying)
+            library.returnToPlaylist()
+            try decoder.answer(time: 42, paused: true, broken: "Lost.")
+            XCTAssertNil(library.musicTrack)
+            XCTAssertNotNil(library.parkedMusicTrack)
+            let answer = decoder.grants.removeFirst().1
+            let grant = JellyfinReply(stream: "okpjellyfin://late/Music.flac")
+            if !late { answer(grant) }
+            library.resumeMusic()
+            try decoder.answer(time: 42, paused: true, broken: "Lost.")
+            XCTAssertEqual(library.musicBreak, "Lost.")
+            XCTAssertFalse(library.musicSession.retrying)
+            library.toggleMusic()
+            XCTAssertEqual(decoder.grants.map(\.0), ["one"])
+            if late {
+                answer(grant)
+                XCTAssertTrue(library.musicSession.retrying, "the second one still waits")
+            }
+            XCTAssertEqual(decoder.discarded, ["okpjellyfin://late/Music.flac"])
+            XCTAssertFalse(decoder.commands.contains { $0["op"] as? String == "retry" })
+            try decoder.allow("one")
+            XCTAssertEqual(decoder.commands.last?["op"] as? String, "retry")
+            XCTAssertEqual(decoder.commands.last?["stream"] as? String, "okpjellyfin://test/Music.flac")
+        }
+    }
+
+    /// The server refuses another song while the reason of the break is shown.
+    func testTheRefusalOfAnotherSongStaysBesideTheBreak() throws {
+        let decoder = Decoder()
+        let library = try playing(decoder)
+        try decoder.answer(time: 42, paused: true, broken: "Lost.")
+        library.stepMusic(1)
+        decoder.grants.removeFirst().1(JellyfinReply(error: "Refused."))
+        XCTAssertEqual(library.musicError, "Refused.")
+        for _ in 0..<3 {
+            library.musicSession.command(["op": "state"], library: library)
+            try decoder.answer(time: 42, paused: true, broken: "Lost.")
+            XCTAssertEqual(library.musicError, "Refused.")
+            XCTAssertEqual(library.musicBreak, "Lost.")
+        }
+    }
+
+    func testAStreamThatWaitsForTheVideoIsGivenBack() throws {
+        let decoder = Decoder()
+        let library = try playing(decoder, pause: .waiting(MediaSource(kind: .local, location: "/film.mkv")))
+        XCTAssertTrue(decoder.starts.isEmpty)
+        library.musicSession.cancelStart()
+        XCTAssertEqual(decoder.discarded, ["okpjellyfin://test/Music.flac"])
+        library.musicSession.cancelStart()
+        XCTAssertEqual(decoder.discarded.count, 1)
+    }
+
     func testAnotherSongLeavesTheOneThatBrokeOff() throws {
         let decoder = Decoder()
         let library = try playing(decoder)
@@ -146,6 +208,7 @@ final class JellyfinMusicSwitchTests: XCTestCase {
         let sent = decoder.commands.count
         late.1(JellyfinReply(stream: "okpjellyfin://late/Music.flac"))
         XCTAssertEqual(decoder.commands.count, sent)
+        XCTAssertEqual(decoder.discarded, ["okpjellyfin://late/Music.flac"])
         XCTAssertEqual(decoder.starts, [0, 1])
         XCTAssertFalse(library.musicSession.retrying)
         library.musicSession.stop()

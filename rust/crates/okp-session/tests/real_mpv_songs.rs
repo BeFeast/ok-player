@@ -327,6 +327,37 @@ fn a_song_of_an_album_waits_where_it_broke_off() {
     assert_eq!(album.server.opened(1), 1, "the next one played once");
 }
 
+/// What was read before the break still plays, and the listener goes back in it.
+#[test]
+fn a_song_whose_server_came_back_in_time_plays_to_its_end() {
+    let _lock = engine_lock();
+    for back in [0.2, 1.0] {
+        let mut album = Album::plays(&[(9, Some(4.0)), (2, None)]);
+        // The engine reads far ahead, so that can be soon.
+        let since = Instant::now();
+        while album.prepared.is_empty()
+            || album.player.queue().prepared().is_some()
+            || album.look().position < Some(1.2)
+        {
+            assert!(!album.look().broken && since.elapsed() < Duration::from_secs(9));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(album.prepared, [1]);
+        album.server.mend();
+        album.player.seek(back).unwrap();
+        album.until("the next one is there again", |it| {
+            assert!(!it.broken && it.index == 0, "{back}");
+            it.position > Some(2.0) && it.next.is_none()
+        });
+        assert_eq!(album.player.queue().prepared(), Some(1), "{back}");
+        let end = album.until("the end of the album", |it| it.finished || it.broken);
+        assert!(!end.broken, "{back}");
+        assert_eq!(album.played, [0, 1]);
+        assert_eq!(album.prepared, [1, 1]);
+        assert_eq!(album.server.opened(1), 1);
+    }
+}
+
 /// The bytes are gone at once then, and what was prepared would begin within milliseconds.
 #[test]
 fn a_seek_behind_the_break_does_not_start_the_next_song() {
