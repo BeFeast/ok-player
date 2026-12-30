@@ -16,6 +16,8 @@ pub(crate) struct Av1Choice {
     refused: Option<String>,
     /// The viewer has not been told of that yet.
     untold: bool,
+    /// Resolution retries for this opening share one notice.
+    unavailable_told: bool,
 }
 
 /// The open page has the same picture in both.
@@ -97,13 +99,17 @@ pub(crate) fn resolved(
         .ok()
         .filter(|stream| stream.av1.is_some())
         .map(|stream| stream.video_height);
-    let on = offered.is_some() && wanted(state, &page) && completion.choose_av1();
+    let wants_av1 = completion.outcome.is_ok() && wanted(state, &page);
+    let on = offered.is_some() && wants_av1 && completion.choose_av1();
     state.av1.offer = offered.map(|height| Offer {
         page,
         height,
         on,
         from,
     });
+    if wants_av1 && !on && !std::mem::replace(&mut state.av1.unavailable_told, true) {
+        return Some("AV1 is unavailable. Playing in H.264.".to_owned());
+    }
     std::mem::take(&mut state.av1.untold).then(|| "AV1 did not open. Playing in H.264.".to_owned())
 }
 
@@ -158,6 +164,7 @@ pub(crate) fn give_up(state: &Rc<RefCell<PlayerState>>) -> bool {
         offer: None,
         refused: Some(page.clone()),
         untold: true,
+        unavailable_told: true,
     };
     crate::playlist_ops::reopen_url_from(&mut player, page, from);
     true
