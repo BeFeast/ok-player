@@ -155,7 +155,9 @@ pub(in crate::jellyfin) fn details(
     let (mut versions, multiple) = describe(&sources)?;
     if let Some(place) = place {
         for version in &mut versions {
-            let mut same = sources.iter().filter(|source| source["Id"] == version["id"]);
+            let mut same = sources
+                .iter()
+                .filter(|source| source["Id"] == version["id"]);
             if same.any(|source| SameFile::of(source, multiple).has(place)) {
                 version["kept"] = true.into();
             }

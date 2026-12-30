@@ -175,7 +175,11 @@ fn a_place_does_not_go_to_another_file() {
         ("they went", RUSSIAN, &[OLD_RUSSIAN], ALONE),
     ] {
         let film = watched(before, old, after, false);
-        assert!(film.again["resumeAt"].as_f64().unwrap_or(0.0) == 0.0, "{what}: {}", film.again);
+        assert!(
+            film.again["resumeAt"].as_f64().unwrap_or(0.0) == 0.0,
+            "{what}: {}",
+            film.again
+        );
     }
     let same = watched(untold, &[], untold, false);
     assert_eq!(same.again["resumeAt"], 410.0);
@@ -207,7 +211,11 @@ fn a_former_name_is_looked_for_among_six_files_beside_the_film_and_no_more() {
     let resumed = |old: &[&str], after| watched(ALONE, old, after, false).again["resumeAt"].clone();
     assert_eq!(resumed(&[OLD_ALONE], six), 410.0);
     assert_eq!(resumed(&[OLD_ALONE], seven), 0.0);
-    assert_eq!(resumed(&[], seven), 410.0, "its new name says nothing of them");
+    assert_eq!(
+        resumed(&[], seven),
+        410.0,
+        "its new name says nothing of them"
+    );
 }
 
 /// The version before this one refuses a document that it does not know in every detail, and then
@@ -261,5 +269,11 @@ fn the_page_of_a_film_names_the_version_its_place_is_in() {
     let page = request(&mut client, json!({"action":"details","id":ID}));
     let versions = page["versions"].as_array().expect("the versions");
     let kept: Vec<_> = versions.iter().map(|it| (&it["id"], &it["kept"])).collect();
-    assert_eq!(kept, [(&json!("edit"), &json!(true)), (&json!("other"), &Value::Null)]);
+    assert_eq!(
+        kept,
+        [
+            (&json!("edit"), &json!(true)),
+            (&json!("other"), &Value::Null)
+        ]
+    );
 }
