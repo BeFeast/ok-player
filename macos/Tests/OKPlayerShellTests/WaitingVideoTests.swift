@@ -21,6 +21,22 @@ final class WaitingVideoTests: XCTestCase {
         XCTAssertNil(PlaylistState().waiting)
     }
 
+    /// #1827: a film of Play Next waits in the same way. It has no place to show, and can be taken out.
+    func testAFilmThatWaitsIsNoYouTubeVideo() {
+        let film = MediaSource(kind: .url, location: "okpjellyfin://row/A.mkv")
+        func waits(_ title: String) -> PlaylistState {
+            PlaylistState(items: [PlaylistEntry(source: film, title: title)], currentIndex: 0, waitingAt: 0)
+        }
+        XCTAssertEqual(waits("The Sea").waiting?.title, "The Sea")
+        XCTAssertEqual(waits("").waiting?.title, "Jellyfin title")
+        XCTAssertTrue(waits("The Sea").canRemoveWaiting)
+        XCTAssertEqual(waits("The Sea").next, film)
+        XCTAssertFalse(queue().canRemoveWaiting, "the page of YouTube stays")
+        XCTAssertEqual(queue(waitingAt: nil).next?.location, "/tmp/0.mkv")
+        XCTAssertNil(queue(waitingAt: nil, after: 0).next)
+        XCTAssertFalse(queue(waitingAt: nil).canRemoveWaiting)
+    }
+
     func testAQuitTellsTheSessionWhetherItsQueueIsTheWholeOne() {
         XCTAssertEqual(PlayerApp.quitCommand(queueComplete: true), .closeForQuit())
         XCTAssertEqual(PlayerApp.quitCommand(queueComplete: false), .closeForQuit(queueIncomplete: true))

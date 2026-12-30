@@ -140,26 +140,22 @@ extension PlayerApp {
     func queueNext(_ source: MediaSource) {
         guard let client, !source.isJellyfinStream else { return }
         if PlayerApp.playNextStarts(client.store) { play(source); return }
+        queueNext(source, in: client)
+    }
+
+    /// A row that the library has just given out. With nothing open it waits for Play, but not in a
+    /// private session, which keeps nothing that waits.
+    func queueNext(fromLibrary row: MediaSource) {
+        guard let client else { return }
+        if client.store.privateSession, PlayerApp.playNextStarts(client.store) { play(row); return }
+        queueNext(row, in: client)
+    }
+
+    private func queueNext(_ source: MediaSource, in client: SessionClient) {
         let result = client.dispatch(.playlist(action: .queue(sources: [source], mode: .playNext)))
         if case .rejected(_, let message) = result { statusLayer.show(toast: message) }
         else if case .failed(_, let message) = result { statusLayer.show(toast: message) }
         else { statusLayer.show(toast: "Playing next") }
-    }
-
-    func advanceServerQueue(_ ended: SessionSnapshot) -> Bool {
-        guard let current = ended.source else { return false }
-        let generation = navigation.openCount
-        return jellyfinLibrary.playQueued(ready: { [weak self] source, start in
-            guard let self, navigation.openCount == generation, let snapshot = client?.store.snapshot,
-                  snapshot.source == current, snapshot.status == .ended else { return }
-            navigation.browse(navigation.origin)
-            play(source, resumeFrom: start)
-        }, unavailable: { [weak self] in
-            guard let self, navigation.openCount == generation, let snapshot = client?.store.snapshot,
-                  snapshot.source == current, snapshot.status == .ended else { return }
-            closeMedia()
-            statusLayer.show(toast: "Couldn’t open the queued edition")
-        })
     }
 }
 

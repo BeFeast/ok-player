@@ -23,9 +23,9 @@ final class JellyfinMovieCopiesTests: XCTestCase {
             case "play":
                 playbackID = request["id"] as? String
                 reply(JellyfinReply(stream: "okpjellyfin://fixture/Jellyfin.mp4", canResume: true))
-            case "enqueue":
+            case "queuerow":
                 queueID = request["id"] as? String
-                reply(JellyfinReply(queued: [alternate]))
+                reply(JellyfinReply(queueStream: "okpjellyfin://row/A.mp4"))
             default: XCTFail("Unexpected action")
             }
         }
@@ -61,9 +61,9 @@ final class JellyfinMovieCopiesTests: XCTestCase {
             case "login": reply(JellyfinReply(user: "Viewer"))
             case "visibility", "resume", "recent", "search", "logout": reply(JellyfinReply(items: []))
             case "lookup": reply(grouped)
-            case "enqueue":
+            case "queuerow":
                 queuedID = request["id"] as? String
-                reply(JellyfinReply(queued: [alternate]))
+                reply(JellyfinReply(queueStream: "okpjellyfin://row/A.mp4"))
             default: XCTFail("Unexpected action")
             }
         }

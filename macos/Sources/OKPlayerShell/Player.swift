@@ -792,7 +792,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if case .rejected = result { return }
         showOpening(OpenNotice.displayName(for: source))
     }
-    /// Start the YouTube video of the last launch where it was left, with its queue.
+    /// Start what waits: the YouTube video of the last launch where it was left, or a film of Play Next.
     func playWaiting() {
         guard let client, let waiting = client.store.playlist.waiting else { return }
         let result = client.dispatch(.setPaused(paused: false))
@@ -1068,6 +1068,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         playlist.state = client.store.playlist
         history.showWaiting(client.store.privateSession ? nil : client.store.playlist.waiting)
         if browser.chrome.queueShown { browser.chrome.playlist = client.store.playlist }
+        jellyfinLibrary.queueChanged(playing: client.store.snapshot.source, next: client.store.playlist.next)
         system.privateSession = client.store.privateSession
         if shouldRunSystemIntegration { MainActor.assumeIsolated { scribeJobs.playbackChanged() } }
         if shouldRunSystemIntegration {
@@ -1099,7 +1100,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let snapshot = client.store.snapshot
         browser.chrome.youTube?.observe(snapshot, guestQueue: client.store.playlist.guest == true)
         if HistoryIntegration.shouldCloseAtEOF(snapshot, scanning: playlist.state.scanning, errorShown: errorShown) {
-            if advanceServerQueue(snapshot) { return }
             jellyfinLibrary.offerNextEpisode(for: snapshot)
             video?.hasVideo = false
             // Drop the previous playback readout here. A later notice in

@@ -134,7 +134,8 @@ struct JellyfinReply: Decodable {
     var verifiedLAN: Bool?
     var viewing, writable, sync, saved, reported, revokePending, watching, unknown: Bool?
     var resumeAt, previewFrom: Double?
-    var queued: [JellyfinTitle]?
+    /// The row that Play Next puts into the queue of the session.
+    var queueStream: String?
     var playlistProfile: String?
     var playlistEntries: [SavedPlaylistEntry]?
     var playlistStreams: [String]?
@@ -750,14 +751,16 @@ final class JellyfinLibrary {
     private(set) var syncEnabled = false
     private(set) var changingConsent = false
     private(set) var revokePending = false
-    @ObservationIgnored private var pendingQueueChanges = 0
-    private(set) var queued: [JellyfinTitle] = []
-    private(set) var playingQueued = false
-    /// The primary session cannot see a server-side Play Next tail or an
+    /// Puts a row of the library behind what plays. The queue is the session's (#1827).
+    @ObservationIgnored var playNext: (MediaSource) -> Void = { _ in }
+    /// The titles of the rows that Play Next has given out, by their address. An address ends with the
+    /// account and with the player, and so does this.
+    private var nextTitles: [String: JellyfinTitle] = [:]
+    /// The address of the row that plays next.
+    private var nextRow: String?
+    /// The primary session cannot see an
     /// independent album decoder. Never save a partial queue as the whole one.
-    var primaryQueueIsComplete: Bool {
-        musicTrack == nil && !musicLoading && queued.isEmpty && pendingQueueChanges == 0 && !playingQueued
-    }
+    var primaryQueueIsComplete: Bool { musicTrack == nil && !musicLoading }
     private(set) var viewingProblem: String?
     struct ContinueRemoval: Equatable {
         let title: String
@@ -1024,7 +1027,6 @@ final class JellyfinLibrary {
     }
 
     private func policyApplied(_ reply: JellyfinReply, showsAdult: Bool, roots: Set<String>) {
-        if let restored = reply.queued { queued = restored }
         preferenceProfile = privateSession ? nil : reply.preferenceProfile
         viewingAvailable = !privateSession && reply.viewing == true
         playlistProfile = viewingAvailable ? reply.playlistProfile : nil
@@ -1157,8 +1159,8 @@ final class JellyfinLibrary {
         // queue and all active readers. Never do that for a routine refresh
         // during playback. A newly hidden root must still take effect now.
         if refreshing, !policyOwed, enabled || roots.isSubset(of: appliedPrivateLibraries),
-           armed != nil || lastSample != nil || pendingStops > 0 || !queued.isEmpty || hasPlaylistStreams() ||
-           musicTrack != nil || parkedMusicTrack != nil || musicLoading || pendingQueueChanges > 0 || playingQueued || busy || changingConsent || comparisonProgress != nil {
+           armed != nil || lastSample != nil || pendingStops > 0 || hasPlaylistStreams() ||
+           musicTrack != nil || parkedMusicTrack != nil || musicLoading || busy || changingConsent || comparisonProgress != nil {
             refreshViewingHistory()
             problem = "Library refresh is available after playback and queued actions finish."
             return
@@ -1654,10 +1656,6 @@ final class JellyfinLibrary {
         }
         // The core has let go of what a search found, for any closed folder may have it.
         searchedPage?.found = nil
-        if let updated = reply.queued, updated != queued {
-            queued = updated
-            viewingChanged?()
-        }
         // Whoever has gone elsewhere is told when they open it again.
         guard ended || missed || !left.isEmpty else { return }
         problem = message
@@ -2529,7 +2527,7 @@ extension JellyfinLibrary {
         lookupRequest += 1
         viewingHistory = []
         lookupResults = []
-        queued = []
+        nextTitles = [:]
         armed = nil
         lastSample = nil
         checking = []
@@ -2539,8 +2537,6 @@ extension JellyfinLibrary {
         syncEnabled = false
         changingConsent = false
         revokePending = false
-        pendingQueueChanges = 0
-        playingQueued = false
         viewingProblem = nil
     }
 
@@ -2962,7 +2958,7 @@ extension JellyfinLibrary {
         guard user != nil, !applyingVisibility, !previewing,
               selection == item || containsResult(item) || offered.contains(item) || viewingHistory.contains(item) ||
               containsLookup(item) || containsVideo(item) else { return }
-        var request: [String: Any] = ["action": "enqueue", "id": item.id]
+        var request: [String: Any] = ["action": "queuerow", "id": item.id]
         if selection == item, let chosen, let pin = chosen.revision {
             request["version"] = chosen.id
             var selection: [String: Any] = ["revision": pin]
@@ -2974,20 +2970,40 @@ extension JellyfinLibrary {
             problem = "Choose a version before adding this title to the queue."
             return
         }
-        updateQueue(request)
+        send(request) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            guard let stream = reply.queueStream else {
+                problem = reply.error ?? "Could not add this title to Up Next."
+                return
+            }
+            nextTitles[stream] = item
+            playNext(MediaSource(kind: .url, location: stream))
+        }
     }
 
-    func unqueue(_ item: JellyfinTitle) {
-        guard queued.contains(item) else { return }
-        updateQueue(["action": "unqueue", "id": item.id])
+    /// The session tells its queue. `row`: the one after what plays, or the one that waits for Play.
+    /// `playing`: what is open. A title of Play Next begins there without this library, which still has
+    /// to know it, to offer the next episode when it ends.
+    func queueChanged(playing: MediaSource?, next row: MediaSource?) {
+        let row = row?.location
+        if nextRow != row { nextRow = row }
+        guard let playing, openedEdition?.source != playing, let item = nextTitles[playing.location] else { return }
+        openedEdition = privateSession ? nil : (playing, PlaybackEdition(account: account, item: item.id, version: nil), item)
+        skipNextEpisode()
+        episodeSource = item.kind == "Episode" && viewingWritable && !privateSession ? (playing.location, item) : nil
+    }
+
+    /// Whether Play Next has put `item` where it plays next.
+    func isUpNext(_ item: JellyfinTitle) -> Bool {
+        nextRow.flatMap { nextTitles[$0]?.id } == item.id
     }
 
     /// A failed or superseded save must resume its caller too. Requests run
     /// on the library worker, serialized with sign-in and visibility changes.
     @MainActor
     func playlistRequest(_ request: [String: Any]) async throws -> JellyfinReply {
-        guard !privateSession, !applyingVisibility, user != nil, playlistProfile != nil || policyOwed,
-              pendingQueueChanges == 0, !playingQueued else { throw SavedPlaylistQueue.Failure.jellyfin }
+        guard !privateSession, !applyingVisibility, user != nil, playlistProfile != nil || policyOwed else { throw SavedPlaylistQueue.Failure.jellyfin }
         let epoch = account
         let reply: JellyfinReply = await withCheckedContinuation { continuation in
             send(request) { continuation.resume(returning: $0) }
@@ -2999,8 +3015,7 @@ extension JellyfinLibrary {
         if let message = reply.error, reply.policyRefusal == true || policyOwed {
             throw PlaylistPolicyFailure(message: message)
         }
-        guard reply.error == nil, reply.expired != true, pendingQueueChanges == 0,
-              !playingQueued else { throw SavedPlaylistQueue.Failure.jellyfin }
+        guard reply.error == nil, reply.expired != true else { throw SavedPlaylistQueue.Failure.jellyfin }
         return reply
     }
 
@@ -3009,39 +3024,6 @@ extension JellyfinLibrary {
             guard let self, account == epoch else { return }
             if reply.expired == true { expireSignIn() }
         }
-    }
-
-    private func updateQueue(_ request: [String: Any]) {
-        pendingQueueChanges += 1
-        send(request) { [weak self, epoch = account] reply in
-            guard let self, epoch == account else { return }
-            pendingQueueChanges -= 1
-            if reply.expired == true { expireSignIn(); problem = reply.error; return }
-            if let entries = reply.queued { queued = entries; viewingChanged?() }
-            if let error = reply.error { problem = error }
-        }
-    }
-
-    @discardableResult
-    func playQueued(ready: @escaping (MediaSource, Double) -> Void, unavailable: @escaping () -> Void) -> Bool {
-        guard let first = queued.first, !applyingVisibility else { return false }
-        if playingQueued { return true }
-        playingQueued = true
-        send(["action": "playqueued", "id": first.id]) { [weak self, epoch = account, asked = clearings] reply in
-            guard let self, epoch == account else { return }
-            playingQueued = false
-            if reply.expired == true { expireSignIn(); problem = reply.error; unavailable(); return }
-            if let entries = reply.queued { queued = entries; viewingChanged?() }
-            let source = MediaSource(kind: .url, location: reply.stream ?? "")
-            guard source.isJellyfinStream else {
-                problem = reply.error ?? "Could not open this edition. Choose another."
-                unavailable()
-                return
-            }
-            arm(source, item: first)
-            ready(source, startPosition(reply, item: first, asked: asked))
-        }
-        return true
     }
 }
 
@@ -3107,7 +3089,7 @@ extension JellyfinLibrary {
     }
 
     func offerNextEpisode(for ended: SessionSnapshot) {
-        guard !privateSession, viewingWritable, queued.isEmpty, !playingQueued,
+        guard !privateSession, viewingWritable,
               ended.status == .ended, ended.endReason == .eof,
               let episodeSource, ended.source?.location == episodeSource.stream else { return }
         episodeRequest += 1
@@ -3115,7 +3097,7 @@ extension JellyfinLibrary {
             [weak self, epoch = account, current = episodeRequest] reply in
             guard let self, epoch == account else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
-            guard current == episodeRequest, !privateSession, queued.isEmpty, !playingQueued,
+            guard current == episodeRequest, !privateSession,
                   let episode = reply.items?.first, episode.nextEpisode == true else { return }
             nextEpisode = episode
             if !viewingHistory.contains(where: { $0.id == episode.id }) {

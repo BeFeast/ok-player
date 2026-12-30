@@ -77,7 +77,7 @@ final class SavedPlaylistController {
         }
         let guestQueue = library.musicTrack == nil && app.client?.store.playlist.guest == true
         let canSave = !guest && !guestQueue && (app.client?.store.playlist.items.isEmpty == false
-            || library.musicTrack != nil || !library.queued.isEmpty)
+            || library.musicTrack != nil)
         if canSave != (model.save != nil) {
             if canSave { model.save = { [weak self] in self?.beginSave() } }
             else { model.save = nil }

@@ -905,7 +905,8 @@ struct PlaylistState: Codable, Equatable {
     var shuffle = false
     /// A folder or playlist file is being read.
     var scanning = false
-    /// The current entry is the YouTube video of the last launch. It waits for Play, which starts it at this second.
+    /// Nothing is open, and the current entry waits for Play, which starts it at this second: the YouTube
+    /// video of the last launch, or a film of the library that was added with Play Next.
     var waitingAt: Int?
 }
 
@@ -922,6 +923,20 @@ extension PlaylistState {
         guard let waitingAt, let currentIndex, items.indices.contains(currentIndex) else { return nil }
         let entry = items[currentIndex]
         let title = entry.source.playbackTitle(entry.title)
-        return WaitingVideo(title: title == "OK Player" ? "YouTube video" : title, place: waitingAt)
+        let unnamed = entry.source.isJellyfinStream ? "Jellyfin title" : "YouTube video"
+        return WaitingVideo(title: title == "OK Player" ? unnamed : title, place: waitingAt)
+    }
+
+    /// The entry that plays next: the one that waits, or else the one after what plays.
+    var next: MediaSource? {
+        guard let currentIndex else { return nil }
+        let index = waitingAt == nil ? currentIndex + 1 : currentIndex
+        return items.indices.contains(index) ? items[index].source : nil
+    }
+
+    /// Whether the film that waits can be taken out as the others can. A page stays.
+    var canRemoveWaiting: Bool {
+        guard waitingAt != nil, let currentIndex, items.indices.contains(currentIndex) else { return false }
+        return items[currentIndex].source.isJellyfinStream
     }
 }
