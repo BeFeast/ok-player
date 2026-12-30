@@ -253,7 +253,9 @@ fn saved_row(status: usize, automatic: bool) {
             let item = PlaylistItem::Url(second);
             let line = crate::up_next_view::playlist_row_content(&item, &row, true, true, state);
             let (_, natural, _, _) = line.measure(gtk::Orientation::Horizontal, -1);
-            assert!(natural <= 240, "{natural}");
+            // The list keeps 8 pixels on each side, and so does the row.
+            let room = crate::SIDE_PANEL_WIDTH - 32;
+            assert!(natural <= room, "{natural} in {room}");
         }
     }
 }
