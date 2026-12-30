@@ -134,18 +134,24 @@ struct JellyfinDirectoryView: View {
     let playingInCorner: Bool
     var playlists: SavedPlaylistsModel? = nil
 
-    /// Private Session has no playlists, and a folder of folders has nothing to add.
+    /// Private Session has no playlists, and a folder of folders has nothing to add until a search
+    /// finds something.
     private var canPick: Bool {
         guard let playlists, !playlists.isPrivate, library.playlistProfile != nil else { return false }
-        return page.entries.contains { $0.video != nil }
+        return page.picking || page.currentFound?.rows.isEmpty == false || page.entries.contains { $0.video != nil }
+    }
+
+    /// A search below this folder is wanted, and which one. Nil when there is none to send.
+    private struct Wanted: Hashable { let term: String }
+    private var wanted: Wanted? {
+        guard page.term.count > 1, page.currentFound == nil, library.findsBelow(page) else { return nil }
+        return Wanted(term: page.term)
     }
 
     var body: some View {
         let layout = DirectoryLayout(page.entries)
-        let term = page.filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        let items = term.isEmpty ? page.entries : page.entries.filter {
-            DirectoryCaption($0).matches(term)
-        }
+        let term = page.term
+        let items = page.shown
         VStack(alignment: .leading, spacing: 14) {
             heading
             ScrollViewReader { proxy in
@@ -167,7 +173,7 @@ struct JellyfinDirectoryView: View {
                         LazyVGrid(columns: columns, alignment: .leading, spacing: page.listMode ? 0 : (width < 665 ? 16 : 24)) {
                             ForEach(items) { node in
                                 DirectoryCard(library: library, page: page, node: node, ratio: layout.ratio,
-                                              copies: (node.video?.movieKey).flatMap { page.files[$0]?.count } ?? 1,
+                                              copies: node.video.map { page.files(of: $0).count } ?? 1,
                                               pick: canPick ? { pick(node, through: $0, in: items) } : nil)
                                     .id(node.id)
                                     .onAppear { loadAfter(node, in: items) }
@@ -190,6 +196,11 @@ struct JellyfinDirectoryView: View {
                 .task(id: term.isEmpty ? nil : page.nextOffset) {
                     // Matching cards on later pages may have no visible predecessor.
                     if !term.isEmpty, page.error == nil { library.loadMore(page) }
+                }
+                .task(id: wanted) {
+                    // The viewer is still typing until this long after the text changed last.
+                    guard wanted != nil, (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
+                    library.find(in: page)
                 }
             }
         }
@@ -287,7 +298,11 @@ struct JellyfinDirectoryView: View {
         }
     }
 
-    private var filters: Bool { page.entries.count > 6 || !page.filter.isEmpty }
+    /// A short list needs a filter too when there are folders to look into.
+    private var filters: Bool {
+        page.entries.count > 6 || !page.filter.isEmpty
+            || (library.findsBelow(page) && page.entries.contains(where: \.folder))
+    }
 
     private var filterField: some View {
         let size = min(width * 0.4, 216)
@@ -300,7 +315,7 @@ struct JellyfinDirectoryView: View {
                     .buttonStyle(.plain).accessibilityLabel("Clear folder filter")
             }
         }
-        .padding(.horizontal, 10).frame(minWidth: picksBelow ? 80 : size, maxWidth: size).frame(height: 31)
+        .padding(.horizontal, 10).frame(minWidth: 80, maxWidth: size).frame(height: 31)
         .background(PaletteRole.surfaceRaised.swiftUI, in: RoundedRectangle(cornerRadius: 9))
         .historyBounds("directory.filter")
     }
@@ -316,15 +331,18 @@ struct JellyfinDirectoryView: View {
                     Text(library.folders.dropLast().map(\.node.title).joined(separator: "  ›  "))
                         .font(.system(size: 13, weight: .medium)).foregroundStyle(PaletteRole.textMuted.swiftUI)
                         .lineLimit(1).truncationMode(.head)
+                        // The name below goes before the filter, and this does not.
+                        .frame(maxWidth: max(120, width - 600), alignment: .leading)
                 }
                 Text(page.node.title).font(.system(size: width < 665 ? 24 : 30, weight: .bold))
                     .tracking(-0.6).lineLimit(1).help(page.node.title)
                     .historyBounds("directory.title")
             }
+            .layoutPriority(1)
             if library.folders.count == 1 {
                 JellyfinFavoriteButton(navigator: library.navigator, item: page.node, prefix: "directory.favorite:")
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 0).layoutPriority(-1)
             if page.entries.contains(where: \.playableTrack) {
                 if library.musicLoading {
                     ProgressView().controlSize(.small).accessibilityLabel("Opening music")
@@ -360,11 +378,16 @@ struct JellyfinDirectoryView: View {
 
     private func status(empty: Bool) -> some View {
         VStack(spacing: 8) {
-            if page.loading {
+            if page.loading || wanted != nil || page.currentFound?.searching == true {
                 ProgressView().controlSize(.small).padding()
             } else if let error = page.error {
                 Text(error).foregroundStyle(PaletteRole.danger.swiftUI).padding(.top, 14)
                 Button("Try Again") { library.loadMore(page) }.padding()
+            } else if let error = page.currentFound?.error {
+                Text(error).foregroundStyle(PaletteRole.danger.swiftUI).padding(.top, 14)
+                HistoryButton("directory.findAgain", action: { library.find(in: page, again: true) }) {
+                    Text("Try Again")
+                }.padding()
             } else if page.nextOffset != nil {
                 Button("Load More") { library.loadMore(page) }.padding()
             } else if empty {

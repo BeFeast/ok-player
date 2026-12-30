@@ -91,7 +91,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
             case "artworks":
                 requested += request["ids"] as? [String] ?? []
                 reply(JellyfinReply(images: ["clip1": image]))
-            case "resume", "recent", "history", "discover", "search": reply(JellyfinReply(items: []))
+            case "resume", "recent", "history", "discover", "search", "find": reply(JellyfinReply(items: []))
             default: XCTFail("Unexpected request while opening a directory")
             }
         }
@@ -356,6 +356,77 @@ final class JellyfinDirectoryGridTests: XCTestCase {
                 XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1"], "another filter keeps the choice")
             }
             page.stopPicking()
+        }
+    }
+
+    /// ok-player#1761
+    @MainActor
+    func testTheFilterShowsWhatIsInTheFoldersBelowAndLeavesTheNameWhole() throws {
+        _ = NSApplication.shared
+        let (root, clips) = try recordings()
+        let nested = try decode(#"{"id":"nested","title":"Nested","kind":"Folder","folder":true}"#)
+        let deep = try JSONDecoder().decode(JellyfinTitle.self, from: Data(#"""
+        {"id":"deep","title":"Shot below","kind":"Video","duration":60,"position":0,"progress":0,"artwork":false}
+        """#.utf8))
+        var asked: [String] = []
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(libraries: [root], viewing: true, playlistProfile: "profile"))
+            case "children": reply(JellyfinReply(entries: [nested, clips[1]]))
+            case "find":
+                asked.append(request["query"] as? String ?? "")
+                reply(JellyfinReply(items: asked.last == "Shot" ? [deep] : []))
+            default: reply(JellyfinReply(items: []))
+            }
+        }
+        library.username = "Viewer"
+        library.connect(password: "fixture")
+        library.openLibrary(root)
+        let page = try XCTUnwrap(library.directory)
+        let playlists = SavedPlaylistsModel()
+        playlists.isPrivate = false
+        var controls: [String: HistoryControl] = [:]
+        let host = NSHostingView(rootView: Browser(library: library, playlists: playlists)
+            .coordinateSpace(name: "history-surface")
+            .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 })
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 900, height: 720),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        let seen = { "\(asked), \(controls.mapValues(\.frame))" }
+        render(host, "a short list with a folder has a filter", seen: seen) { controls["directory.filter"] != nil }
+        page.filter = "Shot"
+        render(host, "the video below", seen: seen) { controls["entry:deep"] != nil }
+        XCTAssertEqual(asked, ["Shot"])
+        try XCTUnwrap(controls["entry:deep"]?.activate)()
+        XCTAssertEqual(library.selection?.id, "deep")
+        library.selection = nil
+        page.filter = "absent"
+        render(host, "nothing is found", seen: seen) { controls["directory.clearFilter"] != nil }
+        XCTAssertEqual(asked, ["Shot", "absent"])
+
+        // While videos are picked the name has the row to itself, so it is whole.
+        page.filter = "Shot"
+        for width in [440, 480, 520] {
+            window.setContentSize(CGSize(width: width, height: 720))
+            page.startPicking()
+            render(host, "\(width): picking", seen: seen) { controls["directory.stopPicking"] != nil }
+            let whole = try XCTUnwrap(controls["directory.title"]?.frame.width)
+            page.stopPicking()
+            render(host, "\(width): not picking", seen: seen) { controls["directory.pick"] != nil }
+            let title = try XCTUnwrap(controls["directory.title"]?.frame)
+            let field = try XCTUnwrap(controls["directory.filter"]?.frame)
+            XCTAssertEqual(title.width, whole, accuracy: 1, "\(width): the whole name of the folder")
+            XCTAssertGreaterThanOrEqual(field.width, 80)
+            XCTAssertFalse(field.intersects(title))
+            XCTAssertLessThanOrEqual(field.maxX, CGFloat(width))
+        }
+        window.setContentSize(CGSize(width: 1200, height: 720))
+        render(host, "with room the filter has its width", seen: seen) {
+            controls["directory.filter"].map { abs($0.frame.width - 216) <= 1 } ?? false
         }
     }
 

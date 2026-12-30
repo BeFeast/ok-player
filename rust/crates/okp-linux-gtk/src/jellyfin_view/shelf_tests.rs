@@ -1024,8 +1024,18 @@ fn film_has_loaded(player: &Player) {
         };
         events.into_iter().any(|event| {
             let entry = event.playlist_entry_id;
+            if crate::playlist_ops::is_stale_engine_entry(&player.state, entry) {
+                return false;
+            }
+            if let okp_mpv::MpvEvent::EndFile {
+                reason: okp_mpv::EndFileReason::Error(error),
+                diagnostic_messages,
+                ..
+            } = &event.event
+            {
+                panic!("the film did not open: {error:?}, {diagnostic_messages:?}");
+            }
             matches!(event.event, okp_mpv::MpvEvent::FileLoaded { .. })
-                && !crate::playlist_ops::is_stale_engine_entry(&player.state, entry)
         })
     });
     player.until("the film plays", || {
