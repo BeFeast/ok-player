@@ -8376,7 +8376,7 @@ impl State {
             && !paused
             && !load_options.same_page
             && !load_options.replaces_copy
-            && self.relaunch.page.is_none()
+            && self.page_place().is_none()
             && let Command::Open {
                 source,
                 resume_from,
