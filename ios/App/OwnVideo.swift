@@ -152,7 +152,13 @@ final class OwnVideo: NSObject {
                 if !controller.isBeingDismissed { controller.dismiss(animated: true) }
                 return
             }
-            if failure == nil { failure = runner.failure }
+            if failure == nil {
+                failure = runner.failure
+                Task {
+                    await session.settled()
+                    if self.runner === runner, runner.failure != nil { giveTimeBack() }
+                }
+            }
             return
         }
         let shown = controller.presentingViewController != nil && !controller.isBeingDismissed
@@ -188,7 +194,11 @@ final class OwnVideo: NSObject {
 
     private func rests(_ runner: VideoRunner, isPaused: Bool, isOpening: Bool) {
         guard isInBackground else { return }
-        if VideoErrand.needsTime(isPaused: isPaused, isOpening: isOpening, isAsleep: session.asleep) { takeTime() }
+        switch VideoErrand(isPaused: isPaused, isOpening: isOpening, isAsleep: session.asleep) {
+        case .takesTime: takeTime()
+        case .givesItBack: giveTimeBack()
+        case .finishes: break
+        }
         guard rest.isDue(inBackground: true, isFloating: isFloating, isPaused: isPaused) else { return }
         session.setAsleep(true)
         turns.rested()
@@ -234,10 +244,14 @@ final class OwnVideo: NSObject {
 
     // MARK: On the screen
 
-    private func show(_ controller: AVPlayerViewController, then done: @escaping () -> Void = {}) {
+    /// `done` hears whether the player is on the screen.
+    private func show(_ controller: AVPlayerViewController, then done: @escaping (Bool) -> Void = { _ in }) {
         isComing = true
         Task {
-            defer { isComing = false; done() }
+            defer {
+                isComing = false
+                done(controller.presentingViewController != nil)
+            }
             var looks = 0
             while looks < 100 {
                 guard let runner, runner.controller === controller, runner.failure == nil else { return }
@@ -312,7 +326,7 @@ extension OwnVideo: AVPlayerViewControllerDelegate {
     func playerViewController(_ controller: AVPlayerViewController,
                               restoreUserInterfaceForPictureInPictureStopWithCompletionHandler done: @escaping (Bool) -> Void) {
         guard controller === runner?.controller else { done(false); return }
-        show(controller) { done(true) }
+        show(controller, then: done)
     }
 }
 

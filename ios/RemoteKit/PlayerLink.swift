@@ -129,6 +129,10 @@ public final class PlayerLink {
             info = nil
             lostAt = nil
             notice = nil
+            // What the finger still asked of the other player ends with it.
+            volumeTask?.cancel()
+            volumeTask = nil
+            volumeDraft = nil
         }
         // Read every time: a pairing may have replaced the token since.
         switch isOwn(player) ? nil : player.flatMap({ secrets.credential(for: $0.id) }) {
@@ -294,13 +298,15 @@ public final class PlayerLink {
     public func setVolume(_ level: Int) {
         volumeDraft = min(max(level, 0), 100)
         guard volumeTask == nil else { return }
+        let chosen = player?.id
         volumeTask = Task {
             var sent: Int?
-            while let wanted = volumeDraft, wanted != sent {
+            while !Task.isCancelled, let wanted = volumeDraft, wanted != sent {
                 sent = wanted
                 let command = PlayerCommand(.volume(wanted))
-                await execute(on: player?.id) { try await $0.command(command) }
+                await execute(on: chosen) { try await $0.command(command) }
             }
+            guard !Task.isCancelled else { return }
             volumeDraft = nil
             volumeTask = nil
         }

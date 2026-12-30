@@ -40,6 +40,18 @@ private actor FakeOwn: PlayerCalls {
     }
 }
 
+/// Holds an answer back.
+private actor Gate {
+    private var isOpen = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    func wait() async { if !isOpen { await withCheckedContinuation { waiting.append($0) } } }
+    func open() {
+        isOpen = true
+        waiting.forEach { $0.resume() }
+        waiting = []
+    }
+}
+
 @MainActor
 final class OwnPlayerTests: XCTestCase {
     private let desk = RememberedPlayer(id: "p1", name: "Desk", addresses: [PlayerAddress(host: "192.0.2.10")])
@@ -104,7 +116,8 @@ final class OwnPlayerTests: XCTestCase {
         let link = PlayerLink(memory: memory, secrets: PlayerSecrets(MemoryItems(tokens: ["p1": "secret"])), own: OwnPlayer(calls: own),
                               transport: transport, sleep: { _ in try await Task.sleep(for: .milliseconds(10)) })
         link.choose(OwnPlayer(calls: own).player)
-        _ = await eventually { link.phase == .connected }
+        let atHome = await eventually { link.phase == .connected }
+        XCTAssertTrue(atHome)
         await own.beSlow()
         link.play(BrowseItem(id: "v", kind: .video, title: "Own film"))
         link.play(BrowseItem(id: "w", kind: .video, title: "Another"))
@@ -113,8 +126,10 @@ final class OwnPlayerTests: XCTestCase {
             try? await Task.sleep(for: .milliseconds(10))
             plays = await own.plays.count
         }
+        XCTAssertEqual(plays, 1)
         link.choose(desk)
-        _ = await eventually { computerIsOn ? link.phase == .connected : link.phase != .connecting }
+        let away = await eventually { computerIsOn ? link.phase == .connected : link.phase != .connecting }
+        XCTAssertTrue(away)
         await own.answer(refusal)
         try? await Task.sleep(for: .milliseconds(100))
         return (link, transport, own)
@@ -134,8 +149,51 @@ final class OwnPlayerTests: XCTestCase {
 
     func testAChoiceThatStillWaitsIsNotSentToTheComputerChosenMeanwhile() async {
         let (link, transport, _) = await lateAnswer(nil, computerIsOn: true)
+        XCTAssertEqual(link.phase, .connected)
         XCTAssertNotEqual(link.state?.item?.title, "Own film")
-        XCTAssertFalse(transport.requests.contains { $0.request.method == "POST" })
+        // Commands keep their order, so once this one is there nothing before it still waits.
+        link.send(.pause)
+        let posts = { transport.requests.filter { $0.request.method == "POST" }.map { $0.request.target } }
+        let paused = await eventually { !posts().isEmpty }
+        XCTAssertTrue(paused)
+        XCTAssertEqual(posts(), ["/v1/command"])
+        link.suspend()
+    }
+
+    func testAVolumeThatStillWaitsIsNotSentToThePlayerChosenMeanwhile() async {
+        let memory = PlayerMemory(defaults: freshDefaults())
+        let couch = RememberedPlayer(id: "p2", name: "Couch", addresses: [PlayerAddress(host: "192.0.2.20")])
+        memory.save(desk)
+        memory.save(couch)
+        let gate = Gate()
+        let transport = ScriptedTransport { request, endpoint in
+            let isDesk = endpoint == PlayerEndpoint(PlayerAddress(host: "192.0.2.10"))
+            if request.target == "/v1/info" { return json(infoJSON(id: isDesk ? "p1" : "p2", paired: isSigned(request))) }
+            if request.method == "POST", isDesk { await gate.wait() }
+            return json(stateJSON())
+        }
+        let link = PlayerLink(memory: memory, secrets: PlayerSecrets(MemoryItems(tokens: ["p1": "secret", "p2": "other"])), transport: transport,
+                              sleep: { _ in try await Task.sleep(for: .milliseconds(10)) })
+        link.choose(desk)
+        let atDesk = await eventually { link.phase == .connected }
+        XCTAssertTrue(atDesk)
+        link.setVolume(20)
+        let asked = await eventually { transport.requests.contains { $0.request.method == "POST" } }
+        XCTAssertTrue(asked)
+        link.setVolume(50)
+        link.choose(couch)
+        let atCouch = await eventually { link.phase == .connected && link.info?.id == "p2" }
+        XCTAssertTrue(atCouch)
+        await gate.open()
+        link.send(.pause)
+        let couchPosts = {
+            transport.requests.filter { $0.request.method == "POST" && $0.endpoint == PlayerEndpoint(PlayerAddress(host: "192.0.2.20")) }
+        }
+        let paused = await eventually { !couchPosts().isEmpty }
+        XCTAssertTrue(paused)
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(couchPosts().count, 1, "only the pause")
+        XCTAssertEqual(link.volume, 80, "the slider shows what this player says")
         link.suspend()
     }
 
@@ -212,11 +270,11 @@ final class PhoneVideoTests: XCTestCase {
         XCTAssertTrue(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 45))
     }
 
-    func testAVideoWhoseStreamIsBeingOpenedOutOfSightNeedsTime() {
-        XCTAssertTrue(VideoErrand.needsTime(isPaused: false, isOpening: true, isAsleep: false), "Play on the lock screen after a rest")
-        XCTAssertTrue(VideoErrand.needsTime(isPaused: true, isOpening: false, isAsleep: false))
-        XCTAssertFalse(VideoErrand.needsTime(isPaused: false, isOpening: false, isAsleep: false), "its sound keeps the app running")
-        XCTAssertFalse(VideoErrand.needsTime(isPaused: false, isOpening: true, isAsleep: true), "nothing is being opened")
+    func testOutOfSightOnlySoundNeedsNoTime() {
+        XCTAssertEqual(VideoErrand(isPaused: false, isOpening: true, isAsleep: false), .takesTime, "Play on the lock screen after a rest")
+        XCTAssertEqual(VideoErrand(isPaused: true, isOpening: false, isAsleep: false), .takesTime)
+        XCTAssertEqual(VideoErrand(isPaused: false, isOpening: false, isAsleep: false), .givesItBack, "a later pause needs all of it")
+        XCTAssertEqual(VideoErrand(isPaused: false, isOpening: true, isAsleep: true), .finishes)
     }
 
     func testAStreamIsAskedForOnceAndAgainAfterARestThatNobodySaw() {

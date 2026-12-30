@@ -41,11 +41,18 @@ public struct VideoRest: Sendable {
     }
 }
 
-/// Whether the app has to ask iOS for time while it is out of sight. Sound keeps it running, and
-/// nothing else does: neither a paused film nor one whose stream is still being opened.
-public enum VideoErrand {
-    /// `isAsleep`: the stream was given back, and nothing is left to do.
-    public static func needsTime(isPaused: Bool, isOpening: Bool, isAsleep: Bool) -> Bool { !isAsleep && (isPaused || isOpening) }
+/// What a video that is out of sight does with the time that iOS lends the app. Sound keeps the app
+/// running, and nothing else does: neither a paused film nor one whose stream is still being opened.
+public enum VideoErrand: Sendable {
+    case takesTime
+    /// A later pause gets the whole of it then, and not what is left.
+    case givesItBack
+    /// The stream was given back, and the last words to the core are on their way.
+    case finishes
+
+    public init(isPaused: Bool, isOpening: Bool, isAsleep: Bool) {
+        self = isAsleep ? .finishes : (isPaused || isOpening ? .takesTime : .givesItBack)
+    }
 }
 
 /// When the stream of a video is asked for: at first, and after everything that took it away.
