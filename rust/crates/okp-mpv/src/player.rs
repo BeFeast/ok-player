@@ -2127,9 +2127,16 @@ impl Mpv {
     /// event pump has observed is from before a command that has just returned. None when the
     /// engine is busy: a window that hangs is worse than an answer that is a poll late.
     pub fn subtitle_and_delay_now(&self) -> Option<(Option<i64>, f64)> {
+        let ([first, _], delay) = self.subtitles_and_delay_now()?;
+        Some((first, delay))
+    }
+
+    /// The same with the second subtitle.
+    pub fn subtitles_and_delay_now(&self) -> Option<([Option<i64>; 2], f64)> {
         let asks = |reader: &RawReader| {
-            let subtitle = reader.get_i64("sid").ok()?.filter(|id| *id > 0);
-            Some((subtitle, reader.subtitle_delay().ok()?))
+            let subtitle = |slot| Some(reader.get_i64(slot).ok()?.filter(|id| *id > 0));
+            let subtitles = [subtitle("sid")?, subtitle("secondary-sid")?];
+            Some((subtitles, reader.subtitle_delay().ok()?))
         };
         self.pump.as_ref()?.ask(self.answer_patience, asks)?
     }
@@ -6723,7 +6730,7 @@ mod tests {
         let options = [("ao".to_owned(), "null".to_owned())];
         let mut mpv = Mpv::new_headless_with_options(&options)
             .expect("libmpv must be loadable for okp-mpv tests");
-        assert_eq!(mpv.subtitle_and_delay_now(), None, "there is no pump yet");
+        assert_eq!(mpv.subtitles_and_delay_now(), None, "there is no pump yet");
         mpv.mark_ui_thread();
         mpv.start_event_pump_without_audio_devices();
         mpv.wait_for_answers(Duration::from_secs(20));
@@ -6740,12 +6747,12 @@ mod tests {
         let asked = Instant::now();
         let answer = pump.ask(Duration::from_millis(20), move |_| busy.recv().is_ok());
         assert_eq!(answer, None);
-        assert_eq!(mpv.subtitle_and_delay_now(), None);
+        assert_eq!(mpv.subtitles_and_delay_now(), None);
         assert!(asked.elapsed() < Duration::from_secs(5));
         free.send(()).unwrap();
         let answers_again = || {
             let deadline = Instant::now() + Duration::from_secs(20);
-            while mpv.subtitle_and_delay_now().is_none() {
+            while mpv.subtitles_and_delay_now().is_none() {
                 assert!(Instant::now() < deadline, "it never answers again");
                 std::thread::sleep(Duration::from_millis(5));
             }
