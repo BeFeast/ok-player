@@ -799,7 +799,7 @@ fn guard_1667_private_queue_cannot_cross_the_policy_boundary() {
 
 #[test]
 fn review_1667_a_bad_held_row_does_not_close_the_library() {
-    held_after_failure(false, 404);
+    held_after_failure(false, 503);
 }
 
 #[test]
