@@ -1279,6 +1279,7 @@ fn load_media_url_source(
         && okp_core::jellyfin::direct_play_title(url).is_none()
         && !okp_core::jellyfin::is_unavailable_playlist_stream(url)
         && !okp_core::jellyfin::is_saved_playlist_stream(url)
+        && !okp_core::jellyfin::opens_again(url)
     {
         history_open_refused(state, source);
         set_load_failure(
@@ -1710,7 +1711,7 @@ pub(crate) fn url_load_file_options(
             ("cache-pause-initial", "no".to_owned()),
             ("cache-on-disk", "no".to_owned()),
         ]);
-        options.extend(okp_core::jellyfin::initial_tracks(url));
+        options.extend(okp_core::jellyfin::load_options(url, lane_start));
     }
     options
 }

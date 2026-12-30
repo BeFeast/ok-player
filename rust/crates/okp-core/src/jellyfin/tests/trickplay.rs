@@ -46,7 +46,6 @@ fn start(
     assert!(chapter_frame(&uri, 0.0, None).is_none());
     let stream = DirectStream::open(&uri).unwrap();
     assert!(has_trickplay_source(&uri));
-    assert!(DirectStream::open(&uri).is_none());
     (client, uri, stream, calls)
 }
 

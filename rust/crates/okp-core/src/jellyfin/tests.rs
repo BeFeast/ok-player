@@ -1,3 +1,4 @@
+mod again;
 mod audio;
 mod block_cache;
 mod clip;
@@ -727,7 +728,6 @@ fn direct_play_is_local_one_shot_seekable_and_stops_at_logout() {
     }
     assert_eq!(direct_play_title(uri).as_deref(), Some("A Night at Sea"));
     let mut reader = DirectStream::open(uri).unwrap();
-    assert!(DirectStream::open(uri).is_none());
     assert_eq!(reader.size(), 2_097_155);
     assert!(reader.seek_to(0));
     assert_eq!(reader.read_chunk(2).unwrap(), [7, 7]);

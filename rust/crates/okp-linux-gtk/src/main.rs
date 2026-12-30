@@ -3314,11 +3314,29 @@ mod toast_hold_tests {
         settle_main_loop(usize::try_from(time.as_millis() / 10).unwrap());
     }
 
-    fn leaves_a_moment_later(toast: &StatusToast) {
-        wait(TOAST_DWELL / 4);
-        assert!(toast.revealer.reveals_child(), "it left at once");
-        wait(TOAST_DWELL);
-        assert!(!toast.revealer.reveals_child(), "it stayed for good");
+    /// Longer than anything here takes, also on a busy computer.
+    const LIMIT: Duration = Duration::from_secs(40);
+
+    fn until(done: impl Fn() -> bool) -> bool {
+        let since = Instant::now();
+        while !done() {
+            if since.elapsed() > LIMIT {
+                return false;
+            }
+            settle_main_loop(1);
+        }
+        true
+    }
+
+    /// `held`: when the toast was held last, before what let it go.
+    fn leaves_a_moment_later(toast: &StatusToast, held: Instant) {
+        let left = until(|| !toast.revealer.reveals_child());
+        assert!(left, "it stayed for good");
+        let after = held.elapsed();
+        assert!(
+            after > TOAST_DWELL - 2 * TOAST_HOLD_CHECK,
+            "it left at once, after {after:?}"
+        );
     }
 
     #[test]
@@ -3334,8 +3352,9 @@ mod toast_hold_tests {
                 toast.revealer.reveals_child(),
                 "the toast left under the keyboard focus"
             );
+            let held = Instant::now();
             assert!(elsewhere.grab_focus());
-            leaves_a_moment_later(&toast);
+            leaves_a_moment_later(&toast, held);
             window.destroy();
         });
     }
@@ -3399,20 +3418,48 @@ mod toast_hold_tests {
             };
             let beside_toast = (on_toast.0, on_toast.1 + 150.0);
 
-            move_pointer_to(on_toast);
+            let shown = || toast.revealer.reveals_child();
+            let touched = || {
+                let state = toast.revealer.state_flags();
+                state.contains(gtk::StateFlags::PRELIGHT)
+            };
+            // The toast has gone by itself when the pointer took too long: show it again.
+            let mut seen = Vec::new();
+            loop {
+                move_pointer_to(beside_toast);
+                toast.show_saved_screenshot(Path::new("/pictures/frame.png"));
+                let since = Instant::now();
+                move_pointer_to(on_toast);
+                until(|| touched() || !shown());
+                if touched() && shown() {
+                    break;
+                }
+                seen.push((since.elapsed(), pointer(), shown()));
+                assert!(
+                    seen.len() < 5,
+                    "the pointer never came to the toast at {on_toast:?}: {seen:?}"
+                );
+            }
             wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
             assert!(
-                toast.revealer.reveals_child(),
-                "the toast left under the pointer"
+                shown(),
+                "the toast left under the pointer, which is at {:?}, on it: {}",
+                pointer(),
+                touched()
             );
+            let held = Instant::now();
             move_pointer_to(beside_toast);
-            leaves_a_moment_later(&toast);
+            leaves_a_moment_later(&toast, held);
 
             move_pointer_to(on_toast);
-            toast.show_saved_screenshot(Path::new("/pictures/next.png"));
-            wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
+            let (x, y) = pointer().expect("the pointer is over the window");
             assert!(
-                !toast.revealer.reveals_child(),
+                (x - on_toast.0).abs() < 2.0 && (y - on_toast.1).abs() < 2.0,
+                "the pointer is at {x}, {y} and not at {on_toast:?}"
+            );
+            toast.show_saved_screenshot(Path::new("/pictures/next.png"));
+            assert!(
+                until(|| !shown()),
                 "a pointer at rest kept the toast over the film"
             );
             window.destroy();

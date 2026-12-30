@@ -1457,3 +1457,25 @@ fn a_chosen_track_that_is_gone_leaves_its_kind_also_after_a_restart() {
     player.choose(Some(5));
     assert!(!std::fs::read_to_string(&file).unwrap().contains("rank"));
 }
+
+/// #1760: a film opens again with the subtitles off, as it was left, and nothing chosen by a page.
+#[test]
+fn a_film_that_opens_without_subtitles_still_gets_the_remembered_ones() {
+    let mut player = Player::new("he,heb");
+    player.open(&["eng"]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    let russian = player.now.tracks.last().unwrap().id;
+    player.choose(Some(russian));
+    let kept = player.kept("film");
+    assert_eq!(kept, sidecar(RUSSIAN));
+    let listing = player.listing();
+    player.open_with(&["eng"], None);
+    player.now.selected = None;
+    player.now.listing = Some(listing);
+    player.look();
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(russian));
+    assert_eq!(player.kept("film"), kept);
+}

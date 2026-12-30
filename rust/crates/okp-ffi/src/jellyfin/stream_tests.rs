@@ -275,7 +275,7 @@ fn a_location_nobody_granted_does_not_open() {
 }
 
 #[test]
-fn a_granted_film_reads_seeks_and_opens_only_once() {
+fn a_granted_film_reads_seeks_and_opens_no_more_after_the_sign_out() {
     let (address, calls) = server();
     let client = signed_in(&address);
     let engine = Engine::attached();
@@ -287,7 +287,6 @@ fn a_granted_film_reads_seeks_and_opens_only_once() {
 
     let film = film();
     let stream = engine.open(&location).ok().unwrap();
-    assert_eq!(engine.open(&location).err(), Some(-13), "one-time");
     assert_eq!(stream.size(), LENGTH as i64);
     let mut bytes = Vec::new();
     loop {
@@ -311,6 +310,7 @@ fn a_granted_film_reads_seeks_and_opens_only_once() {
     drop(stream);
 
     request(client, json!({"action": "logout"}));
+    assert_eq!(engine.open(&location).err(), Some(-13));
     unsafe { okp_jellyfin_free(client) };
     let calls = calls.join().unwrap();
     let media: Vec<_> = calls

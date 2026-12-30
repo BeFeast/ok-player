@@ -1164,6 +1164,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     }
     state.queue_resume.set_private(enabled);
     if !enabled {
+        okp_core::jellyfin::private_session_over();
         crate::queue_resume::private_session_switched(state, false);
     }
     state.karaoke.set_private(enabled);
