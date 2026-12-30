@@ -895,10 +895,11 @@ fn every_chosen_library_with_videos_can_be_opened_and_other_kinds_are_not_offere
         root(4, "Home Videos", "homevideos"),
         root(5, "Songs", "music"),
         root(8, "Holograms", "holograms"),
+        root(7, "Collections", "boxsets"),
         json!({"Id":hex(6),"Name":"Everything","Type":"CollectionFolder"}),
     ]);
     let server = Server::start(libraries, vec![row(4, 41, "Garden", "Video")]);
-    let (phone, offered) = Phone::new(&server, folder.path(), &[1, 4, 5, 8], false);
+    let (phone, offered) = Phone::new(&server, folder.path(), &[1, 4, 5, 7, 8], false);
     let offered: Vec<_> = offered["choices"].as_array().unwrap().iter().collect();
     let names: Vec<_> = offered
         .iter()
@@ -1075,7 +1076,7 @@ fn a_marked_video_and_a_marked_folder_stay_out_of_home_videos() {
 }
 
 #[test]
-fn a_collection_does_not_show_a_film_of_a_hidden_library() {
+fn collections_are_listed_only_while_nothing_is_hidden() {
     let within = |mut film: Value| {
         film["In"] = hex(70).into();
         film
@@ -1100,10 +1101,12 @@ fn a_collection_does_not_show_a_film_of_a_hidden_library() {
     assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
     assert_eq!(remote.opens(7, 70).unwrap(), ["Low Tide", "Lecture"]);
 
+    // Nothing proves which library a collection belongs to. Its name alone could tell of a hidden one.
     remote.shows(&[2], false);
-    assert_eq!(remote.opens(7, 7).unwrap(), ["Saga"]);
-    assert_eq!(remote.opens(7, 70).unwrap(), ["Low Tide"]);
-    assert!(!remote.plays(OTHER_FILM) && remote.plays(FILM));
+    assert!(remote.others().is_empty());
+    assert_eq!(remote.opens(7, 7).unwrap(), Vec::<String>::new());
+    assert_eq!(remote.opens(7, 70), Err(404));
+    assert!(!remote.plays(OTHER_FILM));
 }
 
 #[test]

@@ -94,6 +94,29 @@ pub(super) fn labelled(row: &Value) -> bool {
         .any(|key| row[*key].as_str().is_some_and(explicit))
 }
 
+/// A virtual aggregate can be browsed, but never vouches for membership. An album or playlist can
+/// span multiple libraries.
+fn is_physical(kind: &str, collection: Option<&str>, untyped: bool) -> bool {
+    kind == "CollectionFolder"
+        && (untyped
+            || matches!(
+                collection,
+                Some(
+                    "movies"
+                        | "tvshows"
+                        | "music"
+                        | "musicvideos"
+                        | "photos"
+                        | "homevideos"
+                        | "books"
+                        | "audiobooks"
+                        | "mixed"
+                        | "unknown"
+                        | "trailers"
+                )
+            ))
+}
+
 /// Whether a folder of this name hides the titles in it from shelves and searches. Browsing also hides
 /// a folder that is named just X. That is a letter as well, and the films kept under it were always
 /// listed, so the name alone does not hide them.
@@ -188,8 +211,14 @@ impl Visibility {
                 if policy.forbidden.contains(&root) || !listed.insert(root) {
                     continue;
                 }
-                // Such a device plays videos only.
-                if !super::libraries::holds_videos(view["CollectionType"].as_str()) {
+                // Such a device plays videos only, and an aggregate would be empty there.
+                let collection = view["CollectionType"].as_str();
+                let own_folder = matches!(collection, Some("movies" | "tvshows"));
+                let kind = view["Type"].as_str().unwrap_or("");
+                if !own_folder
+                    && !(super::libraries::holds_videos(collection)
+                        && is_physical(kind, collection, view["CollectionType"].is_null()))
+                {
                     continue;
                 }
                 choices.push(json!({
@@ -212,26 +241,7 @@ impl Visibility {
             let collection = view["CollectionType"]
                 .as_str()
                 .filter(|s| s.len() <= 128 && !s.chars().any(char::is_control));
-            // A virtual aggregate can be browsed, but never vouches for
-            // membership. An album or playlist can span multiple libraries.
-            let physical = kind == "CollectionFolder"
-                && (view["CollectionType"].is_null()
-                    || matches!(
-                        collection,
-                        Some(
-                            "movies"
-                                | "tvshows"
-                                | "music"
-                                | "musicvideos"
-                                | "photos"
-                                | "homevideos"
-                                | "books"
-                                | "audiobooks"
-                                | "mixed"
-                                | "unknown"
-                                | "trailers"
-                        )
-                    ));
+            let physical = is_physical(kind, collection, view["CollectionType"].is_null());
             if !seen.insert(root) {
                 if !physical {
                     policy.physical.remove(&root);
@@ -275,6 +285,16 @@ impl Visibility {
 
     pub(super) fn physical_root(&self, row: &Value) -> bool {
         id(row).is_ok_and(|root| self.physical.contains(&root))
+    }
+
+    /// Whether this library can show what is in it. Where titles need a proof of their library, an
+    /// aggregate such as the collections has none for its folders and is empty.
+    pub(super) fn can_list(&self, root: &Value) -> bool {
+        !self.restricted()
+            || root["id"]
+                .as_str()
+                .and_then(|root| Uuid::parse_str(root).ok())
+                .is_some_and(|root| self.physical.contains(&root))
     }
 
     /// Whether a title needs a proof of its library. Where only chosen libraries are shown it

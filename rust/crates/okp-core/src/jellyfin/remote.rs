@@ -153,7 +153,7 @@ impl Jellyfin {
                         .iter()
                         .any(|own| kind.eq_ignore_ascii_case(own))
                 });
-                !has_own_folder && libraries::holds_videos(kind)
+                !has_own_folder && libraries::holds_videos(kind) && policy.can_list(root)
             });
             Ok(RemoteLibraries {
                 films: library_roots(policy, "movies"),
