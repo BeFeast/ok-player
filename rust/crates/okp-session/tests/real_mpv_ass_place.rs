@@ -353,29 +353,35 @@ fn a_line_with_a_place_of_its_own_stays_there() {
 
 /// #1809: the engine turns the subtitles of a film on by itself. Their layout is there before that,
 /// so nothing changes afterwards and, with the libmpv 0.36 of the Mac app, no line that begins with
-/// the film is lost, whatever the film before had.
+/// the film is lost, whatever the film before had. Only tracks inside the film lost lines there, and
+/// only once it had played for a moment: a session can look that late.
 #[test]
 fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
     use okp_mpv::SubtitleLayout::{FollowText, KeepAuthored};
     let _engine = engine_lock();
     let root = unique_temp_dir("okp-session-layout-first");
-    let text =
-        "1\n00:00:00,000 --> 00:01:00,000\nFirst\n\n2\n00:00:00,000 --> 00:01:00,000\nSecond\n";
+    // Dark films of 30 seconds, with the lines of SCRIPT inside, and with two lines of text.
+    let styled: &[u8] = include_bytes!("fixtures/ass-inside.mkv");
+    let text: &[u8] = include_bytes!("fixtures/srt-inside.mkv");
     let films = [
-        ("Styled", "ass", SCRIPT, KeepAuthored),
-        ("Text", "srt", text, FollowText),
-        ("Bare", "", "", FollowText),
-        ("Again", "ass", SCRIPT, KeepAuthored),
-        ("Other", "ass", SCRIPT, KeepAuthored),
-        ("Last", "srt", text, FollowText),
+        ("Styled.mkv", styled, KeepAuthored),
+        ("Text.mkv", text, FollowText),
+        ("Bare.y4m", &[], FollowText),
+        ("Again.mkv", styled, KeepAuthored),
+        ("Other.mkv", styled, KeepAuthored),
+        ("Last.mkv", text, FollowText),
+        ("Beside.y4m", &[], KeepAuthored),
     ];
-    let media = film(root.path(), 5, 150);
-    for (name, extension, subtitle, _) in films {
-        fs::copy(&media, root.path().join(format!("{name}.y4m"))).unwrap();
-        if !extension.is_empty() {
-            fs::write(root.path().join(format!("{name}.{extension}")), subtitle).unwrap();
+    let bare = film(root.path(), 5, 150);
+    for (name, bytes, _) in films {
+        let path = root.path().join(name);
+        if bytes.is_empty() {
+            fs::copy(&bare, path).unwrap();
+        } else {
+            fs::write(path, bytes).unwrap();
         }
     }
+    fs::write(root.path().join("Beside.ass"), SCRIPT).unwrap();
     let options =
         [("vo", "null"), ("ao", "null")].map(|(name, value)| (name.to_owned(), value.to_owned()));
     let mut mpv = Mpv::new_with_options("no", &options).unwrap();
@@ -384,9 +390,8 @@ fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
     }
     mpv.start_event_pump_without_audio_devices();
     let mut direction = TextDirection::new(Arc::new(|| {}));
-    for (generation, (name, extension, _, layout)) in (1..).zip(films) {
-        mpv.load_file(&root.path().join(format!("{name}.y4m")))
-            .unwrap();
+    for (generation, (name, _, layout)) in (1..).zip(films) {
+        mpv.load_file(&root.path().join(name)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !mpv
             .take_lifecycle_events()
@@ -396,7 +401,8 @@ fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
             assert!(Instant::now() < deadline, "{name} did not open");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(mpv.subtitle_layout(), layout, "{name}, as it loaded");
+        let as_it_loaded = mpv.subtitle_layout();
+        std::thread::sleep(Duration::from_millis(300));
         let mut sent = Vec::new();
         for _ in 0..40 {
             direction.engine_has(mpv.subtitle_layout());
@@ -410,24 +416,31 @@ fn a_film_that_turns_its_subtitles_on_by_itself_has_all_their_lines() {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        // The lines first: they are what the viewer loses.
+        let picture = picture(&mpv);
+        if let Err(error) = &picture {
+            eprintln!("this libmpv takes no picture without a window: {error}");
+        }
+        let picture = picture.ok().filter(|_| name != "Bare.y4m");
+        if let Some(picture) = picture {
+            lines_are_there(&picture, layout == KeepAuthored, name);
+        }
+        assert_eq!(as_it_loaded, layout, "{name}, as it loaded");
         assert_eq!(sent, [], "{name}, while it plays");
-        if extension.is_empty() {
-            continue;
-        }
-        let Ok(picture) = picture(&mpv) else {
-            eprintln!("this libmpv takes no picture without a window");
-            continue;
-        };
-        if extension == "ass" {
-            let lines = [2, 0, 1].map(|colour| place(&picture, colour));
-            assert!(lines.iter().all(Option::is_some), "{name}: {lines:?}");
-        } else {
-            let white = |pixel: &&[u8; 3]| pixel.iter().all(|value| *value > 170);
-            let rows = picture.chunks(WIDTH * 3);
-            let rows = rows.map(|row| row.as_chunks::<3>().0.iter().any(|it| white(&it)));
-            let rows: Vec<_> = rows.collect();
-            let lines = rows.windows(2).filter(|it| !it[0] && it[1]).count();
-            assert!(lines >= 2, "{name}: {lines} lines");
-        }
+    }
+}
+
+/// The three lines of SCRIPT, or two lines of white text.
+fn lines_are_there(picture: &[u8], styled: bool, name: &str) {
+    if styled {
+        let lines = [2, 0, 1].map(|colour| place(picture, colour));
+        assert!(lines.iter().all(Option::is_some), "{name}: {lines:?}");
+    } else {
+        let white = |pixel: &&[u8; 3]| pixel.iter().all(|value| *value > 170);
+        let rows = picture.chunks(WIDTH * 3);
+        let rows = rows.map(|row| row.as_chunks::<3>().0.iter().any(|it| white(&it)));
+        let rows: Vec<_> = rows.collect();
+        let lines = rows.windows(2).filter(|it| !it[0] && it[1]).count();
+        assert!(lines >= 2, "{name}: {lines} lines");
     }
 }
