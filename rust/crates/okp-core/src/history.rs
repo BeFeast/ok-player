@@ -828,6 +828,9 @@ pub struct Preferences {
     /// Per-file aspect, zoom/pan, rotation, fill, and deinterlace choices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_geometry: Option<VideoGeometry>,
+    /// Play this online video in AV1 where the player would take H.264 (#797).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av1: Option<bool>,
 }
 
 impl Preferences {
@@ -845,6 +848,7 @@ impl Preferences {
             && self.speed.is_none()
             && self.volume.is_none()
             && self.video_geometry.is_none()
+            && self.av1.is_none()
     }
 
     /// Overlay the set fields of `updated` onto `self`, leaving untouched fields intact.
@@ -880,6 +884,9 @@ impl Preferences {
         }
         if updated.video_geometry.is_some() {
             self.video_geometry = updated.video_geometry.map(VideoGeometry::normalized);
+        }
+        if updated.av1.is_some() {
+            self.av1 = updated.av1;
         }
     }
 }
@@ -1498,6 +1505,28 @@ mod tests {
             Some(1_636_928_000)
         );
         assert_eq!(parse_iso8601_utc_seconds("not a date"), None);
+    }
+
+    #[test]
+    fn the_av1_choice_of_a_video_is_remembered_and_taken_back() {
+        let mut kept = Preferences {
+            audio_delay: Some(0.2),
+            ..Preferences::default()
+        };
+        kept.merge(Preferences {
+            av1: Some(true),
+            ..Preferences::default()
+        });
+        let text = serde_json::to_string(&kept).unwrap();
+        assert_eq!(text, r#"{"audio_delay":0.2,"av1":true}"#);
+        let mut read: Preferences = serde_json::from_str(&text).unwrap();
+        read.merge(Preferences::default());
+        assert_eq!(read.av1, Some(true), "another choice leaves it");
+        read.merge(Preferences {
+            av1: Some(false),
+            ..Preferences::default()
+        });
+        assert_eq!((read.av1, read.audio_delay), (Some(false), Some(0.2)));
     }
 
     #[test]
