@@ -844,8 +844,9 @@ impl Jellyfin {
                                 multiple,
                                 length: 0,
                             };
+                            let own = viewing::Own { edition };
                             self.viewing
-                                .open_edition(server, original, edition, &mut kept)?;
+                                .open_for(Some(own), server, original, &mut kept)?;
                             if resume {
                                 start = kept["resumeAt"].as_f64().unwrap_or(0.0);
                             }

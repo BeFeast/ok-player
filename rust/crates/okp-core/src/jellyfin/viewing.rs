@@ -15,7 +15,7 @@ use uuid::Uuid;
 use kept::Kept;
 pub use kept::Places;
 pub(super) use kept::{Sample, assert_free, unknown};
-pub(super) use progress::Original;
+pub(super) use progress::{Original, Own};
 pub(super) use store::clear_all;
 
 const PAGE: usize = 72;

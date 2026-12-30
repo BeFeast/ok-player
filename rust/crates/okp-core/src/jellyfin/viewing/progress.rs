@@ -24,6 +24,12 @@ pub(in crate::jellyfin) struct Original<'a> {
     pub(in crate::jellyfin) length: u64,
 }
 
+/// For a device that lists its own places, and goes on where its list says.
+pub(in crate::jellyfin) struct Own {
+    /// What the file was called when its place was kept, if it has one.
+    pub(in crate::jellyfin) edition: Option<String>,
+}
+
 fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
     let data = server.get(&format!("/UserItems/{}/UserData", item.simple()), &[])?;
     if uuid(&data, "ItemId") != Some(item)
@@ -140,15 +146,14 @@ impl Viewing {
         original: Original<'_>,
         reply: &mut Value,
     ) -> Result<(), Failure> {
-        self.open_edition(server, original, None, reply)
+        self.open_for(None, server, original, reply)
     }
 
-    /// `edition` is what the file was called when its place was kept, if somebody has compared it.
-    pub(in crate::jellyfin) fn open_edition(
+    pub(in crate::jellyfin) fn open_for(
         &mut self,
+        own: Option<Own>,
         server: &Server,
         original: Original<'_>,
-        edition: Option<String>,
         reply: &mut Value,
     ) -> Result<(), Failure> {
         // Also in a private session: what is reached in it is not kept after it.
@@ -173,6 +178,8 @@ impl Viewing {
             multiple,
             length,
         } = original;
+        let lists_its_own = own.is_some();
+        let edition = own.and_then(|own| own.edition);
         let revision = edition.unwrap_or_else(|| revision(source, multiple));
         let report_generation = self.places.reports.generation();
         let ticks = source["RunTimeTicks"].as_u64().filter(|n| *n > 0);
@@ -221,6 +228,20 @@ impl Viewing {
             if let Some(mark) = local.filter(|mark| !same_original || mark.when >= raw_date) {
                 main = if mark.finished { 0.0 } else { mark.position };
                 reply["previewFrom"] = mark.preview.into();
+            }
+            if lists_its_own {
+                // As `show_place` has it: the last place kept here in any file, unless the server
+                // knows a later one. That one is of the title and says nothing among several files.
+                let last = profile.latest(item).filter(|mark| mark.when >= raw_date);
+                let alone = !multiple && row["multiple"] != true;
+                main = if last.is_none() && alone && !row["device"].is_string() {
+                    row["position"].as_f64().unwrap_or(0.0)
+                } else if last.is_some_and(|mark| mark.finished) {
+                    0.0
+                } else {
+                    let begun = local.filter(|mark| !mark.finished);
+                    begun.map_or(0.0, |mark| mark.position)
+                };
             }
             if ticks.is_some_and(|n| main >= n as f64 / 10_000_000.0) {
                 main = 0.0;
