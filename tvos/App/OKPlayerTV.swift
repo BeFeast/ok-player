@@ -109,6 +109,7 @@ struct OKPlayerTV: App {
             .alert("Sign out of Jellyfin?", isPresented: $confirmingSignOut) {
                 Button("Cancel", role: .cancel) {}
                 Button("Sign Out", role: .destructive) {
+                    if let account = replayAccount { TVReplayLibrary.forget(for: account) }
                     replayEnabled = false
                     Task { await session.signOut() }
                 }

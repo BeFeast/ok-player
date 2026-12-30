@@ -200,7 +200,7 @@ struct TVReplayLibrary: View {
     @State private var foreground = true
     @State private var openingEpoch: UInt64 = 0
     @State private var openingVideo: ReplayVideo?
-    @State private var suspended: (video: ReplayVideo, seconds: Double, wasPlaying: Bool)?
+    @State private var suspended: (video: ReplayVideo, seconds: Double?, wasPlaying: Bool)?
     @State private var connection = ReplayConnection()
     @State private var address = ""
     @State private var token = ""
@@ -328,7 +328,7 @@ struct TVReplayLibrary: View {
                     suspended = (active, position.isFinite ? position : (lastPosition ?? 0), player.rate != 0)
                     finish(player)
                 } else if let openingVideo, suspended == nil {
-                    suspended = (openingVideo, Double(openingVideo.positionMs) / 1000, true)
+                    suspended = (openingVideo, nil, true)
                 }
             case .active:
                 foreground = true
