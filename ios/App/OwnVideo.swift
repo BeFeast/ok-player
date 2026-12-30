@@ -25,6 +25,7 @@ final class OwnVideo: NSObject {
     @ObservationIgnored private var tasks: [Task<Void, Never>] = []
     @ObservationIgnored private var presence = VideoPresence()
     @ObservationIgnored private var rest = VideoRest()
+    @ObservationIgnored private var turns = VideoTurns()
     @ObservationIgnored private var isFloating = false
     @ObservationIgnored private var isComing = false
     @ObservationIgnored private var wasPlaying = false
@@ -38,6 +39,7 @@ final class OwnVideo: NSObject {
         self.session = session
         lockScreen = LockScreen(session: session, artwork: artwork)
         super.init()
+        lockScreen.play = { [weak self] in self?.playAgain() }
         session.onPlaybackChange = { [weak self] in self?.follow() }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(playedToEnd), name: .AVPlayerItemDidPlayToEndTime, object: nil)
@@ -49,6 +51,13 @@ final class OwnVideo: NSObject {
     var missing: String? { session.lacks.sentence }
 
     private var isInBackground: Bool { UIApplication.shared.applicationState == .background }
+
+    /// Play, also when the stream was given back meanwhile. Opening it can take longer than iOS
+    /// lets an app run for a button of the lock screen.
+    func playAgain() {
+        if isInBackground { takeTime() }
+        session.playAgain()
+    }
 
     // MARK: One video after another
 
@@ -79,6 +88,7 @@ final class OwnVideo: NSObject {
         failure = nil
         presence = VideoPresence()
         rest = VideoRest()
+        turns = VideoTurns()
         isFloating = false
         tasks = [Task { [weak self] in await self?.play(runner) }, Task { [weak self] in await self?.watch(runner) }]
         show(controller)
@@ -93,17 +103,27 @@ final class OwnVideo: NSObject {
         note = nil
         captionNote = nil
         lockScreen.clear()
-        giveTimeBack()
-        if old.controller.presentingViewController != nil { old.controller.dismiss(animated: true) }
+        // Nothing sounds any more, and the last place and the end of the stream are still on their way.
+        if isInBackground { takeTime() }
+        Task {
+            await session.settled()
+            if runner == nil || !isInBackground { giveTimeBack() }
+        }
+        takeDown(old.controller)
+    }
+
+    /// UIKit ignores a dismissal while the player is still on its way to the screen.
+    private func takeDown(_ controller: UIViewController) {
+        Task {
+            for _ in 0..<60 where controller.isBeingPresented { try? await Task.sleep(for: .milliseconds(50)) }
+            if controller.presentingViewController != nil, !controller.isBeingDismissed { controller.dismiss(animated: true) }
+        }
     }
 
     /// Opens the stream, and opens it again after a failure, a rest or the loss of its address.
     private func play(_ runner: VideoRunner) async {
-        var begun: (attempt: Int, asleep: Bool)?
         while !Task.isCancelled, self.runner === runner {
-            let now = (attempt: runner.attempt, asleep: session.asleep)
-            if begun == nil || begun! != now {
-                begun = now
+            if turns.isDue(attempt: runner.attempt, isAsleep: session.asleep) {
                 await runner.run()
             } else {
                 try? await Task.sleep(for: .milliseconds(100))
@@ -121,10 +141,19 @@ final class OwnVideo: NSObject {
     private func look(at runner: VideoRunner) {
         let controller = runner.controller
         guard runner.failure == nil else {
+            lockScreen.clear()
+            // The message is below the player. So the player has to arrive first and then to go.
+            guard !isComing, !controller.isBeingPresented else { return }
+            guard controller.presentingViewController == nil else {
+                if !controller.isBeingDismissed { controller.dismiss(animated: true) }
+                return
+            }
             if failure == nil {
                 failure = runner.failure
-                lockScreen.clear()
-                if controller.presentingViewController != nil { controller.dismiss(animated: true) }
+                Task {
+                    await session.settled()
+                    if self.runner === runner, runner.failure != nil { giveTimeBack() }
+                }
             }
             return
         }
@@ -141,7 +170,7 @@ final class OwnVideo: NSObject {
             session.keepPlace(playing: playing)
         }
         wasPlaying = playing
-        rests(runner, isPaused: now.status == .paused)
+        rests(runner, isPaused: now.status == .paused, isOpening: now.status == .opening)
         lockScreen.show(now, session.presentation?.item)
         tellWhatIsMissing(controller)
         tellAboutCaptions(runner.note, controller)
@@ -150,8 +179,8 @@ final class OwnVideo: NSObject {
     // MARK: Out of sight
 
     func enterBackground() {
-        // Without this the app stops at once when the video is paused.
-        if runner != nil { takeTime() }
+        // Without this the app stops at once when the video is paused. One that failed needs nothing.
+        if let runner, runner.failure == nil { takeTime() }
     }
 
     func enterForeground() {
@@ -160,16 +189,22 @@ final class OwnVideo: NSObject {
         session.setAsleep(false)
     }
 
-    private func rests(_ runner: VideoRunner, isPaused: Bool) {
+    private func rests(_ runner: VideoRunner, isPaused: Bool, isOpening: Bool) {
         guard isInBackground else { return }
-        if isPaused, !session.asleep { takeTime() }
+        switch VideoErrand(isPaused: isPaused, isOpening: isOpening, isAsleep: session.asleep) {
+        case .takesTime: takeTime()
+        case .givesItBack: giveTimeBack()
+        case .finishes: break
+        }
         guard rest.isDue(inBackground: true, isFloating: isFloating, isPaused: isPaused) else { return }
         session.setAsleep(true)
+        turns.rested()
         runner.fellAsleep()
-        Task { [weak self] in
-            // The place and the end of the stream are on their way to the core.
-            try? await Task.sleep(for: .seconds(2))
-            self?.giveTimeBack()
+        Task {
+            // The place and the end of the stream are on their way to the core. Play can come meanwhile,
+            // and then the time is for that.
+            await session.settled()
+            if session.asleep { giveTimeBack() }
         }
     }
 
@@ -194,7 +229,7 @@ final class OwnVideo: NSObject {
             return
         }
         pausedByCall = false
-        session.playAgain()
+        playAgain()
     }
     @ObservationIgnored private var pausedByCall = false
 
@@ -206,19 +241,29 @@ final class OwnVideo: NSObject {
 
     // MARK: On the screen
 
-    private func show(_ controller: AVPlayerViewController, then done: @escaping () -> Void = {}) {
+    /// `done` hears whether the player is on the screen.
+    private func show(_ controller: AVPlayerViewController, then done: @escaping (Bool) -> Void = { _ in }) {
         isComing = true
         Task {
-            defer { isComing = false; done() }
-            // A sheet that is just closing cannot present anything.
-            for _ in 0..<40 {
-                guard runner?.controller === controller, controller.presentingViewController == nil else { return }
-                if let top = Self.top, !top.isBeingPresented, !top.isBeingDismissed, top.transitionCoordinator == nil {
-                    await withCheckedContinuation { shown in top.present(controller, animated: true) { shown.resume() } }
-                    return
+            defer {
+                isComing = false
+                done(runner?.controller === controller && controller.presentingViewController != nil && !controller.isBeingDismissed)
+            }
+            var looks = 0
+            while looks < 100 {
+                guard let runner, runner.controller === controller, runner.failure == nil else { return }
+                if controller.presentingViewController != nil {
+                    if !controller.isBeingPresented { return }
+                } else if let top = Self.top, !(top is AVPlayerViewController), !top.isBeingPresented, !top.isBeingDismissed,
+                          top.transitionCoordinator == nil {
+                    // A sheet that is just closing cannot present anything, nor can the player of the film before.
+                    top.present(controller, animated: true)
                 }
+                if !isInBackground { looks += 1 }
                 try? await Task.sleep(for: .milliseconds(50))
             }
+            // It would play on where nobody can see or close it.
+            if controller.presentingViewController == nil, !isFloating, let runner, runner.controller === controller { runner.finish(.stopped) }
         }
     }
 
@@ -295,7 +340,7 @@ extension OwnVideo: AVPlayerViewControllerDelegate {
     func playerViewController(_ controller: AVPlayerViewController,
                               restoreUserInterfaceForPictureInPictureStopWithCompletionHandler done: @escaping (Bool) -> Void) {
         guard controller === runner?.controller else { done(false); return }
-        show(controller) { done(true) }
+        show(controller, then: done)
     }
 }
 

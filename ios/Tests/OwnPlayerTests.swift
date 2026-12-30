@@ -6,6 +6,18 @@ private actor FakeOwn: PlayerCalls {
     private(set) var commands: [PlayerAction] = []
     private(set) var plays: [PlayRequest] = []
     var status = PlaybackStatus.playing
+    /// Jellyfin takes its time to open a film.
+    private var isSlow = false
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var refusal: PlayerFault?
+
+    func beSlow() { isSlow = true }
+    func answer(_ refusal: PlayerFault? = nil) {
+        self.refusal = refusal
+        isSlow = false
+        waiting?.resume()
+        waiting = nil
+    }
 
     func state() async throws -> PlayerState { PlayerState(status: status, item: NowPlayingItem(title: "Own film"), position: 5, duration: 100) }
     func browse(node: String?, cursor: String?) async throws -> BrowsePage {
@@ -22,7 +34,21 @@ private actor FakeOwn: PlayerCalls {
     }
     func play(_ request: PlayRequest) async throws -> PlayerState {
         plays.append(request)
+        if isSlow { await withCheckedContinuation { waiting = $0 } }
+        if let refusal { throw refusal }
         return try await state()
+    }
+}
+
+/// Holds an answer back.
+private actor Gate {
+    private var isOpen = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    func wait() async { if !isOpen { await withCheckedContinuation { waiting.append($0) } } }
+    func open() {
+        isOpen = true
+        waiting.forEach { $0.resume() }
+        waiting = []
     }
 }
 
@@ -75,6 +101,99 @@ final class OwnPlayerTests: XCTestCase {
         XCTAssertFalse(transport.requests.contains { $0.request.method == "POST" }, "and nothing was asked of the computer")
         XCTAssertEqual(items.values, kept)
         XCTAssertEqual(memory.players, players, "this phone is not in the list of paired players")
+        link.suspend()
+    }
+
+    /// The film was chosen on this phone, and then a computer that is off or on.
+    private func lateAnswer(_ refusal: PlayerFault?, computerIsOn: Bool) async -> (PlayerLink, ScriptedTransport, FakeOwn) {
+        let memory = PlayerMemory(defaults: freshDefaults())
+        memory.save(desk)
+        let transport = ScriptedTransport { request, _ in
+            guard computerIsOn else { throw ConnectionFailure.refused }
+            return request.target == "/v1/info" ? json(infoJSON(paired: isSigned(request))) : json(stateJSON())
+        }
+        let own = FakeOwn()
+        let link = PlayerLink(memory: memory, secrets: PlayerSecrets(MemoryItems(tokens: ["p1": "secret"])), own: OwnPlayer(calls: own),
+                              transport: transport, sleep: { _ in try await Task.sleep(for: .milliseconds(10)) })
+        link.choose(OwnPlayer(calls: own).player)
+        let atHome = await eventually { link.phase == .connected }
+        XCTAssertTrue(atHome)
+        await own.beSlow()
+        link.play(BrowseItem(id: "v", kind: .video, title: "Own film"))
+        link.play(BrowseItem(id: "w", kind: .video, title: "Another"))
+        var plays = 0
+        for _ in 0..<500 where plays == 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+            plays = await own.plays.count
+        }
+        XCTAssertEqual(plays, 1)
+        link.choose(desk)
+        let away = await eventually { computerIsOn ? link.phase == .connected : link.phase != .connecting }
+        XCTAssertTrue(away)
+        await own.answer(refusal)
+        try? await Task.sleep(for: .milliseconds(100))
+        return (link, transport, own)
+    }
+
+    func testALateAnswerOfThisPhoneIsNotTakenForTheComputerChosenMeanwhile() async {
+        for refusal in [nil, PlayerFault(status: 409, code: "refused", message: "This list is out of date.")] {
+            let (link, _, own) = await lateAnswer(refusal, computerIsOn: false)
+            XCTAssertEqual(link.player?.id, "p1")
+            XCTAssertNil(link.state, "nobody has heard of the computer yet")
+            XCTAssertNil(link.notice)
+            let plays = await own.plays.map(\.item)
+            XCTAssertEqual(plays, ["v"])
+            link.suspend()
+        }
+    }
+
+    func testAChoiceThatStillWaitsIsNotSentToTheComputerChosenMeanwhile() async {
+        let (link, transport, _) = await lateAnswer(nil, computerIsOn: true)
+        XCTAssertEqual(link.phase, .connected)
+        XCTAssertNotEqual(link.state?.item?.title, "Own film")
+        // Commands keep their order, so once this one is there nothing before it still waits.
+        link.send(.pause)
+        let posts = { transport.requests.filter { $0.request.method == "POST" }.map { $0.request.target } }
+        let paused = await eventually { !posts().isEmpty }
+        XCTAssertTrue(paused)
+        XCTAssertEqual(posts(), ["/v1/command"])
+        link.suspend()
+    }
+
+    func testAVolumeThatStillWaitsIsNotSentToThePlayerChosenMeanwhile() async {
+        let memory = PlayerMemory(defaults: freshDefaults())
+        let couch = RememberedPlayer(id: "p2", name: "Couch", addresses: [PlayerAddress(host: "192.0.2.20")])
+        memory.save(desk)
+        memory.save(couch)
+        let gate = Gate()
+        let transport = ScriptedTransport { request, endpoint in
+            let isDesk = endpoint == PlayerEndpoint(PlayerAddress(host: "192.0.2.10"))
+            if request.target == "/v1/info" { return json(infoJSON(id: isDesk ? "p1" : "p2", paired: Signature(request) != nil)) }
+            if request.method == "POST", isDesk { await gate.wait() }
+            return json(stateJSON())
+        }
+        let link = PlayerLink(memory: memory, secrets: PlayerSecrets(MemoryItems(tokens: ["p1": "secret", "p2": "other"])), transport: transport,
+                              sleep: { _ in try await Task.sleep(for: .milliseconds(10)) })
+        link.choose(desk)
+        let atDesk = await eventually { link.phase == .connected }
+        XCTAssertTrue(atDesk)
+        link.setVolume(20)
+        let asked = await eventually { transport.requests.contains { $0.request.method == "POST" } }
+        XCTAssertTrue(asked)
+        link.setVolume(50)
+        link.choose(couch)
+        let atCouch = await eventually { link.phase == .connected && link.info?.id == "p2" }
+        XCTAssertTrue(atCouch)
+        await gate.open()
+        link.send(.pause)
+        let couchPosts = {
+            transport.requests.filter { $0.request.method == "POST" && $0.endpoint == PlayerEndpoint(PlayerAddress(host: "192.0.2.20")) }
+        }
+        let paused = await eventually { !couchPosts().isEmpty }
+        XCTAssertTrue(paused)
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(couchPosts().count, 1, "only the pause")
+        XCTAssertEqual(link.volume, 80, "the slider shows what this player says")
         link.suspend()
     }
 
@@ -149,6 +268,28 @@ final class PhoneVideoTests: XCTestCase {
         XCTAssertFalse(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 25))
         XCTAssertFalse(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 44))
         XCTAssertTrue(rest.isDue(inBackground: true, isFloating: false, isPaused: true, at: start + 45))
+    }
+
+    func testOutOfSightOnlySoundNeedsNoTime() {
+        XCTAssertEqual(VideoErrand(isPaused: false, isOpening: true, isAsleep: false), .takesTime, "Play on the lock screen after a rest")
+        XCTAssertEqual(VideoErrand(isPaused: true, isOpening: false, isAsleep: false), .takesTime)
+        XCTAssertEqual(VideoErrand(isPaused: false, isOpening: false, isAsleep: false), .givesItBack, "a later pause needs all of it")
+        XCTAssertEqual(VideoErrand(isPaused: false, isOpening: true, isAsleep: true), .finishes)
+    }
+
+    func testAStreamIsAskedForOnceAndAgainAfterARestThatNobodySaw() {
+        var turns = VideoTurns()
+        XCTAssertTrue(turns.isDue(attempt: 0, isAsleep: false))
+        XCTAssertFalse(turns.isDue(attempt: 0, isAsleep: false))
+        XCTAssertTrue(turns.isDue(attempt: 1, isAsleep: false), "after a failure")
+        // The stream is given back, and Play comes before the next look.
+        turns.rested()
+        XCTAssertTrue(turns.isDue(attempt: 1, isAsleep: false))
+        XCTAssertFalse(turns.isDue(attempt: 1, isAsleep: false))
+        turns.rested()
+        XCTAssertTrue(turns.isDue(attempt: 1, isAsleep: true))
+        XCTAssertFalse(turns.isDue(attempt: 1, isAsleep: true))
+        XCTAssertTrue(turns.isDue(attempt: 1, isAsleep: false))
     }
 
     private func card(series: String? = nil, position: Double = 60, playing: Bool = true, isPrivate: Bool = false) -> LockScreenCard {

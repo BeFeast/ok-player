@@ -9,8 +9,10 @@ struct OwnLibraryView: View {
         let session = model.own.session
         if let code = session.code {
             MessageView(icon: "person.badge.key", title: "Quick Connect", detail: "In Jellyfin, open your profile and enter this code under Quick Connect.") {
-                Text(code).font(.system(size: 44, weight: .semibold, design: .monospaced)).foregroundStyle(Color(.text))
-                    .textSelection(.enabled).accessibilityIdentifier("quick-connect")
+                Text(code).font(.system(.largeTitle, design: .monospaced, weight: .semibold)).foregroundStyle(Color(.text))
+                    .lineLimit(1).minimumScaleFactor(0.5)
+                    .textSelection(.enabled)
+                    .accessibilityLabel(code.map(String.init).joined(separator: " ")).accessibilityIdentifier("quick-connect")
                 Button("Cancel") { Task { await session.signOut() } }.frame(minHeight: 44)
             }
         } else if let status = session.status {
@@ -147,10 +149,15 @@ struct OwnLibrarySettings: View {
 }
 
 struct OwnVideoFailure: ViewModifier {
+    @Environment(AppModel.self) private var model
     let video: OwnVideo
 
     func body(content: Content) -> some View {
-        content.alert("The film did not play", isPresented: Binding(get: { video.failure != nil }, set: { _ in })) {
+        content.alert("It did not start", isPresented: Binding(get: { model.link.isOwn && model.sheet == nil && model.link.notice != nil },
+                                                               set: { _ in model.link.notice = nil })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(model.link.notice ?? "") }
+        .alert("The film did not play", isPresented: Binding(get: { video.failure != nil }, set: { _ in })) {
             Button("Try again") { video.tryAgain() }
             Button("Close", role: .cancel) { video.giveUp() }
         } message: { Text(video.failure ?? "") }

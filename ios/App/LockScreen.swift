@@ -8,6 +8,7 @@ import UIKit
 final class LockScreen {
     private let session: TVSession
     private let artwork: (String) async -> Data?
+    var play: () -> Void = {}
     private var card: LockScreenCard?
     private var toldAt = Date()
     private var picture: (path: String, image: UIImage)?
@@ -19,11 +20,11 @@ final class LockScreen {
         let center = MPRemoteCommandCenter.shared()
         center.skipBackwardCommand.preferredIntervals = [10]
         center.skipForwardCommand.preferredIntervals = [30]
-        on(center.playCommand) { session, _ in session.playAgain(); return true }
+        on(center.playCommand) { [weak self] _, _ in self?.play(); return true }
         on(center.pauseCommand) { session, _ in session.pause(true) }
-        on(center.togglePlayPauseCommand) { session, _ in
+        on(center.togglePlayPauseCommand) { [weak self] session, _ in
             guard session.asleep else { return session.pause(nil) }
-            session.playAgain()
+            self?.play()
             return true
         }
         on(center.skipBackwardCommand) { session, _ in session.skip(by: -10) }

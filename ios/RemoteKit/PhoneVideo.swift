@@ -41,6 +41,43 @@ public struct VideoRest: Sendable {
     }
 }
 
+/// What a video that is out of sight does with the time that iOS lends the app. Sound keeps the app
+/// running, and nothing else does: neither a paused film nor one whose stream is still being opened.
+public enum VideoErrand: Sendable {
+    case takesTime
+    /// A later pause gets the whole of it then, and not what is left.
+    case givesItBack
+    /// The stream was given back, and the last words to the core are on their way.
+    case finishes
+
+    public init(isPaused: Bool, isOpening: Bool, isAsleep: Bool) {
+        self = isAsleep ? .finishes : (isPaused || isOpening ? .takesTime : .givesItBack)
+    }
+}
+
+/// When the stream of a video is asked for: at first, and after everything that took it away.
+public struct VideoTurns: Sendable {
+    private struct Turn: Equatable {
+        var attempt: Int
+        var rests: Int
+        var isAsleep: Bool
+    }
+    private var rests = 0
+    private var begun: Turn?
+
+    public init() {}
+
+    /// The stream was given back. Play can come before anybody has seen that the video was asleep.
+    public mutating func rested() { rests += 1 }
+
+    public mutating func isDue(attempt: Int, isAsleep: Bool) -> Bool {
+        let now = Turn(attempt: attempt, rests: rests, isAsleep: isAsleep)
+        guard now != begun else { return false }
+        begun = now
+        return true
+    }
+}
+
 /// What the lock screen says. In a Private Session it says as little as Now Playing on the Mac does.
 public struct LockScreenCard: Equatable, Sendable {
     public var title: String

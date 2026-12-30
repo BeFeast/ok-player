@@ -37,8 +37,6 @@ final class OwnLibrary {
 final class OwnCalls: PlayerCalls {
     private let session: TVSession
     private let connection: TVConnection
-    /// Why the last choice did not start.
-    private var refusal: String?
 
     init(session: TVSession, connection: TVConnection) {
         self.session = session
@@ -121,6 +119,11 @@ final class OwnCalls: PlayerCalls {
         guard let data = await connection.ask(library: question) else { throw RemoteProblem.other("Jellyfin did not answer.") }
         guard session.isOpen, policy == session.policies else { throw CancellationError() }
         if let refusal = try? JSONDecoder().decode(Refusal.self, from: data) {
+            if refusal.error.code == "unavailable" {
+                await session.checkSignIn()
+                // The form is on the screen instead of the lists now.
+                guard session.isOpen else { throw CancellationError() }
+            }
             throw PlayerFault(status: 0, code: refusal.error.code, message: refusal.error.message)
         }
         return try JSONDecoder().decode(type, from: data)
