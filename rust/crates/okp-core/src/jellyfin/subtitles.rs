@@ -1,4 +1,5 @@
-//! Read-only access to SRT sidecars of the open Direct Play edition.
+//! Read-only access to the text subtitles beside the open Direct Play edition.
+//! The server turns WebVTT and ASS into SRT when it is asked for that.
 //! PlaybackInfo supplies stream indices. Never follow a Path or DeliveryUrl.
 
 use super::{Failure, Server};
@@ -17,6 +18,20 @@ pub(super) struct Track {
     forced: bool,
     #[serde(rename = "hearingImpaired", skip_serializing_if = "is_false")]
     hearing_impaired: bool,
+    /// The file has a layout of its own, which only [`subtitle_as_written`] keeps.
+    #[serde(skip)]
+    styled: bool,
+}
+
+/// The names Jellyfin has for the text files that it can give as SRT.
+fn is_plain_text(codec: &str) -> bool {
+    ["subrip", "srt", "webvtt", "vtt"]
+        .iter()
+        .any(|known| codec.eq_ignore_ascii_case(known))
+}
+
+fn is_styled(codec: &str) -> bool {
+    codec.eq_ignore_ascii_case("ass") || codec.eq_ignore_ascii_case("ssa")
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde asks for a reference
@@ -68,7 +83,7 @@ pub(super) fn tracks(streams: &Value) -> Vec<Track> {
             if row["Type"] != "Subtitle"
                 || row["IsExternal"] != true
                 || row["IsTextSubtitleStream"] == false
-                || !(codec.eq_ignore_ascii_case("subrip") || codec.eq_ignore_ascii_case("srt"))
+                || !(is_plain_text(codec) || is_styled(codec))
                 || counts.get(&index) != Some(&1)
             {
                 return None;
@@ -85,6 +100,7 @@ pub(super) fn tracks(streams: &Value) -> Vec<Track> {
                 language,
                 forced: row["IsForced"] == true,
                 hearing_impaired: row["IsHearingImpaired"] == true,
+                styled: is_styled(codec),
             })
         })
         .take(128)
@@ -205,15 +221,13 @@ pub(super) fn open_audio(
         })
 }
 
-const PAGE_FILE: &str = ".okp-jellyfin-";
+pub(super) const PAGE_FILE: &str = ".okp-jellyfin-";
 
 /// A subtitle chosen on the page of a film opens with the film, and libmpv names it after its
 /// file. So the name of that file says whose it is.
-pub(super) fn page_file(language: &str) -> std::io::Result<tempfile::NamedTempFile> {
-    tempfile::Builder::new()
-        .prefix(PAGE_FILE)
-        .suffix(&format!(".{language}.srt"))
-        .tempfile()
+pub(super) fn page_file(language: &str) -> Option<String> {
+    let path = super::subtitle_loader::SubtitleFile::place(PAGE_FILE, language, "srt");
+    Some(path.to_str()?.to_owned())
 }
 
 /// The language of such a file; None for any other.
@@ -230,6 +244,25 @@ pub fn page_subtitle_language(path: &str) -> Option<&str> {
 /// None lists tracks without I/O. Only a viewer-selected Jellyfin stream index
 /// makes a request. A late response cannot outlive its reader or sign-in.
 pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
+    answer(location, index, false)
+}
+
+/// The same for an engine that draws ASS: such a file comes as it was written, under `ass`. When
+/// that cannot be read, its text still comes as SRT.
+pub(super) fn subtitle_as_written(location: &str, index: Option<i32>) -> Option<Value> {
+    let styled = index.is_some_and(|index| {
+        current(location).is_some_and(|source| {
+            let mut tracks = source.tracks.iter();
+            tracks.any(|track| track.index == index && track.styled)
+        })
+    });
+    styled
+        .then(|| answer(location, index, true))
+        .flatten()
+        .or_else(|| answer(location, index, false))
+}
+
+fn answer(location: &str, index: Option<i32>, as_written: bool) -> Option<Value> {
     let source = current(location)?;
     let server = source.server.upgrade().filter(|s| !s.stopped())?;
     let reply = if let Some(index) = index {
@@ -237,8 +270,9 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
             return None;
         }
         // Both path components were validated when preparing Direct Play.
+        let format = if as_written { "ass" } else { "srt" };
         let path = format!(
-            "/Videos/{}/{}/Subtitles/{index}/0/Stream.srt",
+            "/Videos/{}/{}/Subtitles/{index}/0/Stream.{format}",
             source.item.simple(),
             source.version
         );
@@ -261,10 +295,11 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
             Err(_) => return None,
         };
         let text = std::str::from_utf8(&bytes).ok()?;
-        if !valid_srt(text) {
-            return None;
+        if as_written {
+            valid_ass(text).then(|| json!({"ass":text}))?
+        } else {
+            valid_srt(text).then(|| json!({"srt":srt::without_reversed_cues(text)}))?
         }
-        json!({"srt":srt::without_reversed_cues(text)})
     } else {
         // The film and the edition by names of their own, the same however it was opened.
         let mut reply = json!({
@@ -278,6 +313,16 @@ pub fn subtitles(location: &str, index: Option<i32>) -> Option<Value> {
         reply
     };
     (!server.stopped() && is_current(location, &source)).then_some(reply)
+}
+
+/// An ASS or SSA script with at least one line to show. An error page is no such file.
+fn valid_ass(text: &str) -> bool {
+    let mut lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
+    !text.contains('\0')
+        && lines
+            .find(|line| !line.is_empty() && !line.starts_with(';'))
+            .is_some_and(|line| line.starts_with('['))
+        && lines.any(|line| line.starts_with("Dialogue:"))
 }
 
 /// The server's file has to begin like SubRip and to have a cue that can be

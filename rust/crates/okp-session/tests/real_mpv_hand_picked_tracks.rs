@@ -6,7 +6,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{engine_lock, headless_config, wait_for, write_two_audio_fixture};
+use common::{engine_lock, headless_config, wait_for, write_tone, write_two_audio_fixture};
 use okp_session::Session;
 use okp_session::protocol::{
     Command, DispatchResult, HistoryAction, MediaSource, PlaylistAction, Query, QueryResult,
@@ -42,6 +42,39 @@ impl Season {
             fs::write(folder.join(format!("{name}.{lang}.srt")), CUE).unwrap();
         }
         media
+    }
+
+    /// Sounds in their order, each with its language and its title. The engine takes the first one.
+    fn dubbed(&self, name: &str, sounds: &[(&str, &str)]) -> PathBuf {
+        let folder = self.root.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        let mut edl = "# mpv EDL v0\n".to_owned();
+        for (index, (lang, title)) in sounds.iter().enumerate() {
+            let tone = folder.join(format!("{index}.wav"));
+            write_tone(&tone, 2);
+            let tone = tone.to_str().unwrap();
+            let new = if index > 0 { "!new_stream\n" } else { "" };
+            let title = format!("%{}%{title}", title.len());
+            edl += &format!("{new}!track_meta,lang={lang},title={title}\n");
+            edl += &format!("%{}%{tone},0,2\n", tone.len());
+        }
+        let media = folder.join(format!("{name}.mkv"));
+        fs::write(&media, edl).unwrap();
+        media
+    }
+
+    /// Which sound is on once `episode` has loaded.
+    fn sound_of(&self, episode: &Path, sounds: usize) -> Option<i64> {
+        let source = source(episode);
+        let loaded = || {
+            let snapshot = self.session.snapshot();
+            snapshot.status == Status::Paused
+                && snapshot.source.as_ref() == Some(&source)
+                && snapshot.tracks.len() == sounds
+        };
+        assert!(wait_for(loaded), "{:?}", self.session.snapshot());
+        self.engine_has_answered();
+        self.selected().0
     }
 
     fn dispatch(&self, command: Command) {
@@ -477,4 +510,64 @@ fn an_episode_that_goes_to_the_trash_leaves_the_picks_to_its_queue() {
     season.has((Some(1), None, None), "it has its own");
     season.jump(1, &three);
     season.has((Some(2), own.1, None), "what was picked in episode 1");
+}
+
+/// #1779: the episodes of a series have other tracks, in another order.
+#[test]
+fn a_sound_picked_by_hand_goes_on_by_its_language_and_its_kind() {
+    let _engine = engine_lock();
+    let season = Season::new();
+    let one: &[_] = &[("rus", "Studio One"), ("eng", "Original")];
+    // Which one was picked in `one`, the next episode, and what it plays with.
+    type Sounds = [(&'static str, &'static str)];
+    let cases: [(i64, &Sounds, i64); 6] = [
+        (
+            2,
+            &[("rus", "Studio Two"), ("ger", ""), ("eng", "Stereo")],
+            3,
+        ),
+        (2, &[("rus", ""), ("eng", "Surround"), ("eng", "Stereo")], 2),
+        (
+            2,
+            &[("rus", ""), ("eng", "Commentary"), ("eng", "Stereo")],
+            3,
+        ),
+        (2, &[("rus", ""), ("eng", "Commentary")], 1),
+        (
+            1,
+            &[("eng", ""), ("rus", "Studio Two"), ("rus", "Studio One")],
+            3,
+        ),
+        (2, &[("rus", ""), ("ger", "")], 1),
+    ];
+    for (n, (picked, sounds, plays)) in cases.into_iter().enumerate() {
+        let first = season.dubbed(&format!("first {n}"), one);
+        let next = season.dubbed(&format!("next {n}"), sounds);
+        let last = season.dubbed(
+            &format!("last {n}"),
+            &[("ger", ""), ("eng", ""), ("rus", "")],
+        );
+        season.dispatch(Command::Playlist {
+            action: PlaylistAction::Open {
+                sources: [&first, &next, &last].map(|path| source(path)).to_vec(),
+                subtitles: vec![],
+            },
+        });
+        assert_eq!(season.sound_of(&first, 2), Some(1), "{n}: its own");
+        season.pick(TrackKind::Audio, Some(picked));
+        assert!(wait_for(|| season.selected().0 == Some(picked)), "{n}");
+        season.dispatch(Command::Playlist {
+            action: PlaylistAction::Next {},
+        });
+        assert_eq!(season.sound_of(&next, sounds.len()), Some(plays), "{n}");
+        season.dispatch(Command::Playlist {
+            action: PlaylistAction::Next {},
+        });
+        let wish = if picked == 2 { 2 } else { 3 };
+        assert_eq!(
+            season.sound_of(&last, 3),
+            Some(wish),
+            "{n}: the wish stands"
+        );
+    }
 }

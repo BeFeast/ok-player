@@ -67,17 +67,26 @@ public final class PlayerLink {
     @ObservationIgnored private let transport: Transport
     @ObservationIgnored private let sleep: Sleep
     @ObservationIgnored private var discovered: [String: PlayerEndpoint] = [:]
-    @ObservationIgnored private var client: PlayerClient?
+    private struct Connection {
+        /// Another one after every reconnection.
+        let id = UUID()
+        let calls: PlayerCalls
+        /// Nil inside this app.
+        let endpoint: PlayerEndpoint?
+    }
+    @ObservationIgnored private var client: Connection?
+    @ObservationIgnored private let own: OwnPlayer?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var lastCommand: Task<Void, Never>?
     @ObservationIgnored private var volumeTask: Task<Void, Never>?
     /// Changes when a command starts and ends; a poll that overlaps one is stale.
     @ObservationIgnored private var epoch = 0
 
-    public init(memory: PlayerMemory, secrets: PlayerSecrets, transport: Transport = NetworkTransport(),
+    public init(memory: PlayerMemory, secrets: PlayerSecrets, own: OwnPlayer? = nil, transport: Transport = NetworkTransport(),
                 sleep: @escaping Sleep = { try await Task.sleep(for: .seconds($0)) }) {
         self.memory = memory
         self.secrets = secrets
+        self.own = own
         self.transport = transport
         self.sleep = sleep
     }
@@ -107,6 +116,9 @@ public final class PlayerLink {
     public var controlsFullscreen: Bool { offers("fullscreen") }
     /// A player that does not say what it can do keeps every control.
     private func offers(_ capability: String) -> Bool { info?.capabilities?.contains(capability) ?? true }
+    /// What is chosen plays in this app.
+    public var isOwn: Bool { isOwn(player) }
+    private func isOwn(_ player: RememberedPlayer?) -> Bool { own != nil && player?.id == own?.id }
     public var hasItem: Bool { state?.item != nil && state?.status != .idle }
 
     // MARK: Choosing and life cycle
@@ -117,9 +129,13 @@ public final class PlayerLink {
             info = nil
             lostAt = nil
             notice = nil
+            // What the finger still asked of the other player ends with it.
+            volumeTask?.cancel()
+            volumeTask = nil
+            volumeDraft = nil
         }
         // Read every time: a pairing may have replaced the token since.
-        switch player.flatMap({ secrets.credential(for: $0.id) }) {
+        switch isOwn(player) ? nil : player.flatMap({ secrets.credential(for: $0.id) }) {
         case .key?: protection = .protected
         case .token?:
             if case .open? = protection, player?.id == self.player?.id { break }
@@ -164,10 +180,10 @@ public final class PlayerLink {
     private func follow(_ chosen: RememberedPlayer) async {
         var schedule = ReconnectSchedule()
         while !Task.isCancelled {
-            guard secrets.credential(for: chosen.id) != nil else { phase = .needsPairing; return }
+            guard isOwn(chosen) || secrets.credential(for: chosen.id) != nil else { phase = .needsPairing; return }
             var wasConnected = false
             do {
-                let client = try await connect(self.player ?? chosen)
+                let client = try await connect(self.player ?? chosen).calls
                 wasConnected = true
                 schedule.reset()
                 while true {
@@ -191,7 +207,13 @@ public final class PlayerLink {
         }
     }
 
-    private func connect(_ player: RememberedPlayer) async throws -> PlayerClient {
+    private func connect(_ player: RememberedPlayer) async throws -> Connection {
+        if let own, isOwn(player) {
+            // Nothing is stored: neither an address nor a key belongs to it.
+            let state = try await own.calls.state()
+            try Task.checkCancellation()
+            return connected(Connection(calls: own.calls, endpoint: nil), own.info, state)
+        }
         let endpoints = endpoints(for: player)
         _ = try await PendingPairing.settle(player.id, at: endpoints, secrets: secrets, phone: memory.clientID, transport: transport)
         guard let credential = secrets.credential(for: player.id) else { throw RemoteProblem.pairAgain(player.name) }
@@ -210,8 +232,12 @@ public final class PlayerLink {
         let updated = player.updated(from: info, answeredAt: peer)
         memory.save(updated)
         self.player = updated
-        self.info = info
         if case .token = credential { protection = .open(canPair: info.offersSecurePairing) }
+        return connected(Connection(calls: client, endpoint: client.endpoint), info, state)
+    }
+
+    private func connected(_ client: Connection, _ info: PlayerInfo, _ state: PlayerState) -> Connection {
+        self.info = info
         self.client = client
         clock = PlaybackClock(state: state, receivedAt: Date())
         lostAt = nil
@@ -232,18 +258,18 @@ public final class PlayerLink {
 
     public func artwork(path: String) async throws -> Data { try await ask { try await $0.artwork(path: path) } }
 
-    private func ask<T>(_ call: (PlayerClient) async throws -> T) async throws -> T {
+    private func ask<T>(_ call: (PlayerCalls) async throws -> T) async throws -> T {
         guard let client else { throw RemoteProblem.unreachable(player?.name ?? "the player") }
-        do { return try await call(client) } catch {
+        do { return try await call(client.calls) } catch {
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
             throw note(error, from: client)
         }
     }
 
     /// A refused signature means pairing again, whichever call found out.
-    private func note(_ error: Error, from asked: PlayerClient) -> RemoteProblem {
+    private func note(_ error: Error, from asked: Connection) -> RemoteProblem {
         let problem = RemoteProblem(error, player: player?.name ?? "the player")
-        if case .pairAgain = problem, client?.signer === asked.signer {
+        if case .pairAgain = problem, client?.id == asked.id {
             suspend()
             phase = .needsPairing
         }
@@ -272,28 +298,33 @@ public final class PlayerLink {
     public func setVolume(_ level: Int) {
         volumeDraft = min(max(level, 0), 100)
         guard volumeTask == nil else { return }
+        let chosen = player?.id
         volumeTask = Task {
             var sent: Int?
-            while let wanted = volumeDraft, wanted != sent {
+            while !Task.isCancelled, let wanted = volumeDraft, wanted != sent {
                 sent = wanted
                 let command = PlayerCommand(.volume(wanted))
-                await execute { try await $0.command(command) }
+                await execute(on: chosen) { try await $0.command(command) }
             }
+            guard !Task.isCancelled else { return }
             volumeDraft = nil
             volumeTask = nil
         }
     }
 
     /// Actions run in the order they were tapped.
-    private func enqueue(_ call: @escaping (PlayerClient) async throws -> PlayerState) {
+    private func enqueue(_ call: @escaping (PlayerCalls) async throws -> PlayerState) {
         let earlier = lastCommand
+        let chosen = player?.id
         lastCommand = Task {
             await earlier?.value
-            await execute(call)
+            await execute(on: chosen, call)
         }
     }
 
-    private func execute(_ call: (PlayerClient) async throws -> PlayerState) async {
+    /// `chosen`: the player it was meant for. Another one neither gets the command nor its answer.
+    private func execute(on chosen: String?, _ call: (PlayerCalls) async throws -> PlayerState) async {
+        guard player?.id == chosen else { return }
         guard let client else {
             notice = "Not connected to \(player?.name ?? "a player")."
             return
@@ -301,11 +332,12 @@ public final class PlayerLink {
         epoch += 1
         defer { epoch += 1 }
         do {
-            let state = try await call(client)
-            guard self.client?.endpoint == client.endpoint else { return }
+            let state = try await call(client.calls)
+            guard player?.id == chosen, self.client?.endpoint == client.endpoint else { return }
             clock = PlaybackClock(state: state, receivedAt: Date())
             notice = nil
         } catch {
+            guard player?.id == chosen, !(error is CancellationError) else { return }
             let problem = note(error, from: client)
             switch problem {
             case .unavailable(let message), .other(let message): notice = message

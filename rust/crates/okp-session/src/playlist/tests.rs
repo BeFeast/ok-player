@@ -1325,3 +1325,135 @@ fn a_remembered_file_belongs_to_the_session_it_was_chosen_in() {
     )));
     assert!(on.playlist.take_open_across_private());
 }
+
+/// #1792: the viewer goes back to a film of the library that was left at 40:00.
+#[test]
+fn a_film_that_the_viewer_goes_back_to_goes_on_where_it_was_left() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    const FILM: &str = "00000000000000000000000000000003";
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut size = 0;
+            for line in (&mut reader).lines().map(Result::unwrap) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(length) = line.to_lowercase().strip_prefix("content-length:") {
+                    size = length.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; size]).unwrap();
+            if first.contains("/Videos/") {
+                socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2097155\r\nETag: \"one\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1").unwrap();
+                continue;
+            }
+            let sources = json!([{"Id":FILM,"Protocol":"File","Container":"mkv","Size":2_097_155,
+                "SupportsDirectPlay":true,"RunTimeTicks":72_000_000_000_u64,"MediaStreams":[]}]);
+            let body = if first.contains("AuthenticateByName") {
+                json!({"User":{"Id":"00000000000000000000000000000001","Name":"Viewer"},
+                    "ServerId":"00000000000000000000000000000002","AccessToken":"test-token"})
+            } else if first.contains("/PlaybackInfo") {
+                json!({"MediaSources":sources})
+            } else {
+                json!({"Items":[{"Id":FILM,"Name":"Film","Type":"Movie","MediaSources":sources}],
+                    "TotalRecordCount":1})
+            }
+            .to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut library = okp_core::jellyfin::Jellyfin::default();
+    let mut request = |ask: Value| -> Value {
+        let reply = library.request(ask.to_string().as_bytes());
+        assert!(reply["error"].is_null(), "{ask}: {reply}");
+        reply
+    };
+    request(json!({"action":"login","server":address,"username":"Viewer","password":"test"}));
+    request(
+        json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false}),
+    );
+    request(json!({"action":"resume"}));
+    let reply = request(json!({"action":"play","id":FILM,"version":FILM,"lookup":true}));
+    let stream = reply["stream"].as_str().unwrap().to_owned();
+    for (position, stopped) in [(2399.0, false), (2400.0, true)] {
+        request(
+            json!({"action":"observe","stream":stream,"position":position,"duration":7200.0,
+            "playing":!stopped,"stopped":stopped,"finished":false}),
+        );
+    }
+
+    let film = PlaylistItem::Url(stream);
+    let next = absolute("/media/next.mkv");
+    let mut playlist = SessionPlaylist::from(Playlist::from_items(
+        vec![film.clone(), next.clone()],
+        Some(&next),
+        false,
+    ));
+    let starts = |playlist: &mut SessionPlaylist, action: PlaylistAction| {
+        let Step::Open(open) = playlist.dispatch(&action, None) else {
+            panic!("{action:?} opens nothing")
+        };
+        assert_eq!(open.item(), &film);
+        let Command::Open { resume_from, .. } = open.command() else {
+            panic!("no open")
+        };
+        resume_from
+    };
+    let place = Some(2400.0);
+    assert_eq!(starts(&mut playlist, PlaylistAction::Previous {}), place);
+    assert_eq!(starts(&mut playlist, PlaylistAction::Next {}), place);
+    let click = PlaylistAction::Jump { index: 0 };
+    assert_eq!(starts(&mut playlist, click.clone()), place);
+    // The queue comes round to it by itself.
+    playlist.list.set_repeat(CoreRepeatMode::All);
+    playlist.end_of_file();
+    let steps = playlist.poll(Some(&next));
+    let [Background::Open(round)] = steps.as_slice() else {
+        panic!("expected the first row")
+    };
+    assert_eq!((round.item(), round.resume_from()), (&film, None));
+    playlist.opened_with(round.clone(), &accepted());
+    assert_eq!(
+        starts(&mut playlist, click.clone()),
+        None,
+        "it is the one that plays"
+    );
+
+    // A row that was not opened since the player started (#1801).
+    let ask = json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false});
+    let profile = request(ask)["playlistProfile"].clone();
+    let pin = json!({"kind":"jellyfin","profile":profile,"item":FILM,"edition":FILM});
+    let reply = request(json!({"action":"prepareplaylist","sources":[pin]}));
+    let row = PlaylistItem::Url(reply["playlistStreams"][0].as_str().unwrap().to_owned());
+    let mut playlist = SessionPlaylist::from(Playlist::from_items(
+        vec![row.clone(), next.clone()],
+        Some(&next),
+        false,
+    ));
+    let mut starts = |action: PlaylistAction| {
+        let Step::Open(open) = playlist.dispatch(&action, None) else {
+            panic!("{action:?} opens nothing")
+        };
+        assert_eq!(open.item(), &row);
+        open.resume_from()
+    };
+    assert_eq!(starts(PlaylistAction::Previous {}), place);
+    assert_eq!(starts(click), place);
+    assert_eq!(starts(PlaylistAction::Next {}), None);
+}

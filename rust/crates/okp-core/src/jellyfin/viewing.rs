@@ -13,9 +13,10 @@ use std::{collections::HashSet, path::PathBuf};
 use uuid::Uuid;
 
 use kept::Kept;
-pub use kept::Places;
+pub(super) use kept::PlaceOf;
+pub use kept::{Places, place_kept, place_left};
 pub(super) use kept::{Sample, assert_free, unknown};
-pub(super) use progress::Original;
+pub(super) use progress::{Original, Own};
 pub(super) use store::clear_all;
 
 const PAGE: usize = 72;
@@ -358,6 +359,75 @@ impl Viewing {
         Ok(json!({"items":result}))
     }
 
+    /// The shell gave this stream back or opens another one. A player that is late with its last
+    /// word finds nothing to write to: the same film may be open again by then.
+    pub(super) fn forget_streams(&self, stream: Option<String>) {
+        if let Some(stream) = stream {
+            self.places.with(|kept| kept.forget_stream(&stream));
+        }
+    }
+
+    /// Show the places kept here in rows of a catalogue, for a device that lists its own.
+    pub(super) fn show_places<'a>(&self, rows: impl IntoIterator<Item = &'a mut Value>) {
+        let Some(pages) = self.pages() else {
+            return;
+        };
+        for row in rows {
+            if let Some(id) = uuid(row, "id") {
+                pages.show_place(row, id);
+            }
+        }
+    }
+
+    /// Titles that were begun here and that `listed` does not have, as rows of a catalogue. The
+    /// server hears of no place that is kept here, so it does not list them to go on with.
+    pub(super) fn begun_here(
+        &self,
+        server: &Server,
+        visibility: &Visibility,
+        listed: &HashSet<Uuid>,
+    ) -> Result<Vec<Value>, Failure> {
+        let Some(pages) = self.pages() else {
+            return Ok(Vec::new());
+        };
+        let mut begun: Vec<_> = pages
+            .missing(listed)
+            .into_iter()
+            .filter_map(|id| pages.latest(id))
+            .filter(|mark| !mark.finished && mark.position > 0.0 && pages.kept(mark.when))
+            .collect();
+        begun.sort_by_key(|mark| std::cmp::Reverse(mark.when));
+        begun.truncate(PAGE);
+        if begun.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<_> = begun
+            .iter()
+            .map(|mark| mark.item.simple().to_string())
+            .collect();
+        let reply = server.get(
+            "/Items",
+            &[
+                ("ids", &ids.join(",")),
+                ("enableUserData", "true"),
+                ("fields", super::fields(true)),
+                ("collapseBoxSetItems", "false"),
+                ("limit", &PAGE.to_string()),
+            ],
+        )?;
+        let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+        visibility.prepare_rows(server, rows.iter().take(PAGE))?;
+        let begun: HashSet<_> = begun.iter().map(|mark| mark.item).collect();
+        Ok(rows
+            .iter()
+            .take(PAGE)
+            .filter_map(|row| {
+                let id = uuid(row, "Id").filter(|id| begun.contains(id))?;
+                pages.project(row, visibility, id)
+            })
+            .collect())
+    }
+
     /// Whether the content policy got through and named where the places are.
     pub(super) fn settled(&self) -> bool {
         self.places.with(|kept| kept.profile.is_some())
@@ -424,6 +494,16 @@ impl store::Pages {
             return None;
         }
         let mut item = discover::project(row, true, visibility)?;
+        self.show_place(&mut item, id);
+        if !self.kept(item["lastPlayed"].as_u64()?) {
+            return None;
+        }
+        self.identify(&mut item, id, uuid(row, "SeriesId"));
+        Some(item)
+    }
+
+    /// The place kept here, when the server knows no later one.
+    fn show_place(&self, item: &mut Value, id: Uuid) {
         let remote = item["lastPlayed"].as_u64().unwrap_or(0);
         if let Some(local) = self.latest(id).filter(|m| m.when >= remote) {
             item["lastPlayed"] = local.when.into();
@@ -441,11 +521,6 @@ impl store::Pages {
             item["position"] = 0.0.into();
             item["progress"] = 0.0.into();
         }
-        if !self.kept(item["lastPlayed"].as_u64()?) {
-            return None;
-        }
-        self.identify(&mut item, id, uuid(row, "SeriesId"));
-        Some(item)
     }
 
     fn identify(&self, item: &mut Value, id: Uuid, series: Option<Uuid>) {

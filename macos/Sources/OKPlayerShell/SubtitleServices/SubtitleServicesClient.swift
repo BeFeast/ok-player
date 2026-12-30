@@ -20,6 +20,15 @@ struct SubtitleServicesReply: Decodable, Sendable {
     var count: Int?
     var scribe, paragraphs: Bool?
     var job, transcript: UInt64?
+    /// The job that this video has at Scribe already. Nothing is sent a second time.
+    var known: UInt64?
+    /// Whether the player will find the job again after it was closed.
+    var remembered: Bool?
+    /// Whether the text can also come after a restart. A token is kept only while the player runs.
+    var lasting: Bool?
+    /// Scribe may have this video already: `unsure`, or `silent` for a job without an answer.
+    /// `failed` when an earlier job brought no text. The core says in `message` what is known.
+    var doubt, message: String?
     var status, origin: String?
     var start, end: Double?
 }
@@ -34,7 +43,15 @@ final class TranscriptionCancel: @unchecked Sendable {
         self.token = token
     }
 
+    /// One of its own, for the questions about the remembered jobs.
+    init?() {
+        guard let token = okp_transcription_cancel_new() else { return nil }
+        self.token = token
+    }
+
     func fire() { okp_transcription_cancel(token) }
+
+    func use<T>(_ body: (OpaquePointer) -> T) -> T { body(token) }
 
     deinit { okp_transcription_cancel_free(token) }
 }
@@ -55,13 +72,16 @@ actor SubtitleServicesClient {
 
     /// The playing YouTube video. The audio is fetched with the session's
     /// extractor, without the YouTube sign-in or cookies.
-    init(youtube session: OpaquePointer?, page: String, title: String) {
+    init(youtube session: OpaquePointer?, page: String, title: String, directory: String? = nil) {
         if let session, !page.utf8.contains(0), !title.utf8.contains(0) {
             handle = page.withCString { page in
                 title.withCString { okp_subtitle_services_for_youtube(session, page, $0) }
             }
         } else {
             handle = nil
+        }
+        if let handle, let directory {
+            directory.withCString { okp_subtitle_services_remember(handle, $0) }
         }
         canceller = TranscriptionCancel(handle)
     }

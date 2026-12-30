@@ -15,19 +15,25 @@ struct RootView: View {
                 case .addAddress: PlayersSheet(path: [.addAddress])
                 case .pairAgain: PlayersSheet(path: model.link.player.map { [.pair(id: $0.id)] } ?? [])
                 case .nowPlaying: NowPlayingView()
+                case .ownLibrary: PlayersSheet(path: [.ownLibrary])
                 }
             }
             .task(id: model.link.connections) {
                 guard model.link.connections > 0 else { return }
                 await model.root.reload()
             }
+            .onChange(of: model.own.session.policies) { model.ownLibraryChanged() }
+            .onChange(of: model.own.session.isOpen) { model.ownLibraryChanged() }
+            .modifier(OwnVideoFailure(video: model.own.video))
             .onChange(of: model.tabs.map(\.kind.rawValue)) { _, kinds in
                 if selection != "search", !kinds.contains(selection), let first = kinds.first { selection = first }
             }
     }
 
     @ViewBuilder private var content: some View {
-        if model.tabs.isEmpty {
+        if model.link.isOwn, !model.own.session.isOpen {
+            OwnLibraryView().safeAreaInset(edge: .bottom, spacing: 0) { PlayerBar() }
+        } else if model.tabs.isEmpty {
             StartView().safeAreaInset(edge: .bottom, spacing: 0) { PlayerBar() }
         } else {
             TabView(selection: $selection) {
@@ -76,6 +82,7 @@ struct StartView: View {
             }
         } else if model.link.phase == .noPlayer {
             MessageView(icon: "desktopcomputer", title: "Choose a player", detail: "Pick the OK Player this phone should control.") {
+                Button("Watch on this iPhone") { model.useThisPhone() }.frame(minHeight: 44)
                 Button("Show players") { model.sheet = .players }.buttonStyle(FilledButton())
             }
         } else if model.root.isLoaded, !model.root.isLoading {

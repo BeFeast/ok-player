@@ -493,6 +493,7 @@ impl Player {
                         mpv.observed_end().is_some(),
                         mpv.observed_playback_state(),
                         mpv.observed_playback_diagnostics(),
+                        subtitles_of(self),
                     )
                 });
                 let failure = state.last_load_diagnostic.as_ref();
@@ -816,6 +817,21 @@ fn only_the_text_that_stays_in_the_filter_is_searched_for() {
         assert_eq!(searched().len(), failed + 1);
         assert!(!status.is_visible(), "{}", status.text());
 
+        // Other folders are hidden, and the search for it fails: what was found can be in one.
+        let found = || {
+            let model = player.library.model.borrow();
+            let found = model.found.as_ref().unwrap();
+            (found.rows.len(), found.error.is_some())
+        };
+        assert_eq!(found(), (1, false));
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.search_again();
+        player.until("the repeated search fails", || found().1);
+        assert_eq!(found().0, 0);
+        assert!(status.is_visible(), "nothing says that the search failed");
+        server.host.away.store(false, Ordering::SeqCst);
+        let failed = searched().len() - 1;
+
         // "This computer" has nothing to search in, nor a grid.
         type_in("night");
         player.library.open_root(COMPUTER_ID);
@@ -1013,6 +1029,30 @@ fn start_player(server: &Server, folder: &Path) -> Player {
 
 /// What the window does when the engine tells that the film has loaded.
 fn film_has_loaded(player: &Player) {
+    // The clock alone can still be that of the film before.
+    player.until("the film loads", || {
+        let events = {
+            let state = &mut *player.state.borrow_mut();
+            let mpv = state.mpv.as_ref().unwrap();
+            let resolver = &mut state.url_resolver;
+            state.resolved_playback.take_entry_events(mpv, resolver)
+        };
+        events.into_iter().any(|event| {
+            let entry = event.playlist_entry_id;
+            if crate::playlist_ops::is_stale_engine_entry(&player.state, entry) {
+                return false;
+            }
+            if let okp_mpv::MpvEvent::EndFile {
+                reason: okp_mpv::EndFileReason::Error(error),
+                diagnostic_messages,
+                ..
+            } = &event.event
+            {
+                panic!("the film did not open: {error:?}, {diagnostic_messages:?}");
+            }
+            matches!(event.event, okp_mpv::MpvEvent::FileLoaded { .. })
+        })
+    });
     player.until("the film plays", || {
         let state = player.state.borrow();
         let playback = state.mpv.as_ref().unwrap().observed_playback_state();
@@ -2656,4 +2696,131 @@ fn a_film_that_is_cut_short_says_so_and_stays_in_front() {
             );
         }
     });
+}
+
+/// #1760: with a real engine and the polls of the window. A film without its folder opens again from
+/// its row: at its beginning once it was watched, and where it broke off with Retry.
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_film_without_its_folder_opens_again_from_its_row() {
+    on_gtk_thread(|| {
+        // More than the engine and the system hold on the way.
+        let media = matroska(1800, "eng");
+        for alone in [false, true] {
+            let server = Server::start_with(vec![film(FILM, "One")], media.clone());
+            opens_again_from_its_row(&server, alone);
+        }
+    });
+}
+
+fn opens_again_from_its_row(server: &Server, alone: bool) {
+    use crate::playlist_ops as queue;
+    use network_media::MediaLoadState::{Failed, Playing};
+    let folder = tempfile::tempdir().unwrap();
+    let player = start_player(server, folder.path());
+    let small = [
+        ("demuxer-max-bytes".to_owned(), "65536".to_owned()),
+        ("demuxer-max-back-bytes".to_owned(), "0".to_owned()),
+    ];
+    let state = player.state.borrow();
+    state.mpv.as_ref().unwrap().apply_options(&small).unwrap();
+    drop(state);
+    open_on_page(&player, &[FILM]);
+    film_has_loaded(&player);
+    let stream = player.stream();
+    assert!(!okp_core::jellyfin::is_saved_playlist_stream(&stream));
+    let toast = crate::StatusToast::new();
+    let look = || {
+        crate::track_popovers::drain_mpv_events(&player.state, &toast);
+        queue::refresh_history(&player.state);
+        queue::poll_playlist(&player.state);
+        queue::sync_round(&player.state, Instant::now());
+    };
+    let place = || {
+        let state = player.state.borrow();
+        let mpv = state.mpv.as_ref().unwrap();
+        mpv.observed_playback_state().time_pos
+    };
+    let failed = || player.state.borrow().media_load_state == Failed;
+    // Until the next one is loaded, the engine still tells the clock of the one before it.
+    let loaded = || player.state.borrow().media_load_state == Playing;
+    let plays_at = |what: &str, from: f64, to: f64| {
+        player.until(what, || {
+            look();
+            assert!(!failed(), "{what}");
+            let on = player.state.borrow().current_url.as_deref() == Some(stream.as_str());
+            let followed = player.library.viewing.followed().as_ref() == Some(&stream);
+            on && loaded() && followed && place().is_some_and(|at| at > from && at < to)
+        });
+        player.settle();
+        let followed = player.library.viewing.followed();
+        assert_eq!(followed.as_ref(), Some(&stream), "{what}");
+    };
+    plays_at("it plays", 0.3, 60.0);
+    if !alone {
+        let song = folder.path().join("song.wav");
+        fs::write(&song, wav(60)).unwrap();
+        let mode = okp_core::playlist::QueueInsertMode::Append;
+        let mut state = player.state.borrow_mut();
+        let row = vec![PlaylistItem::Local(song.clone())];
+        let current = PlaylistItem::Url(stream.clone());
+        state.playlist.queue(row, mode, Some(&current));
+        assert_eq!(state.playlist.list().len(), 2);
+        drop(state);
+        assert!(crate::playback::seek_absolute(&player.state, 1799.0));
+        let next = |what: &str| {
+            player.until(what, || {
+                look();
+                player.state.borrow().current_file.as_ref() == Some(&song)
+                    && loaded()
+                    && place().is_some_and(|at| at > 0.2 && at < 30.0)
+            });
+            player.settle();
+            assert!(kept(folder.path()).0, "it was watched");
+        };
+        next("the next row");
+        assert!(queue::jump_playlist_index(&player.state, 0));
+        plays_at("a click on its row", 0.3, 60.0);
+        assert!(kept(folder.path()).0, "it has only begun again");
+        assert!(queue::jump_playlist_index(&player.state, 1));
+        next("the other row");
+        assert!(queue::navigate_playlist(&player.state, -1));
+        plays_at("Previous", 0.3, 60.0);
+        assert!(kept(folder.path()).0);
+    }
+
+    // Far enough from the beginning, so that a Retry from there is noticed.
+    assert!(crate::playback::seek_absolute(&player.state, 20.0));
+    plays_at("further on", 19.5, 60.0);
+    server.host.away.store(true, Ordering::SeqCst);
+    assert!(crate::playback::seek_absolute(&player.state, 1500.0));
+    let card = |what: &str| {
+        player.until(what, || {
+            look();
+            failed()
+        });
+        let state = player.state.borrow();
+        assert_eq!(state.playlist.list().current_index(), Some(0), "{what}");
+    };
+    card("the card");
+    let state = player.state.borrow();
+    let played = state.mpv.as_ref().unwrap().last_place().unwrap();
+    assert!(played > 19.5 && played < 60.0, "{played}");
+    drop(state);
+    queue::retry_failed_media(&player.state);
+    assert!(!failed());
+    card("another card");
+    server.host.away.store(false, Ordering::SeqCst);
+    queue::retry_failed_media(&player.state);
+    // Its first place, and nothing of its beginning before it.
+    player.until("Retry", || {
+        look();
+        place().is_some_and(|at| at > 0.0)
+    });
+    let at = place().unwrap();
+    assert!(
+        (at - played).abs() < 1.5,
+        "alone {alone}: {at}, not {played}"
+    );
+    plays_at("Retry", played - 0.5, played + 5.0);
 }

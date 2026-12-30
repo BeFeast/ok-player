@@ -1774,6 +1774,7 @@ impl Session {
     pub fn transcription_audio_tools(&self) -> crate::transcription_audio::TranscriptionAudioTools {
         let state = lock(&self.shared.state);
         crate::transcription_audio::TranscriptionAudioTools {
+            direct: crate::transcription_audio::TranscriptionAudioTools::guest(),
             yt_dlp: state.url_resolver.discover(),
             js_runtime: state.url_resolver.js_runtime_args(),
             youtube_cookies: None,
@@ -10387,8 +10388,8 @@ impl State {
         if engine.offers_subtitle_text_direction() {
             let shown = self.tracks.shown_subtitles();
             self.text_direction
-                .update(self.source_generation, shown, |follow| {
-                    engine.follow_subtitle_text_direction(follow)
+                .update(self.source_generation, shown, |layout| {
+                    engine.set_subtitle_layout(layout)
                 });
         }
         let playback = observation.playback;
@@ -10886,7 +10887,7 @@ mod tests {
         subtitle_now: Mutex<Option<(Option<i64>, f64)>>,
         on_question: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         subtitle_styles: Mutex<Vec<Vec<(String, String)>>>,
-        text_directions: Mutex<Vec<bool>>,
+        subtitle_layouts: Mutex<Vec<okp_mpv::SubtitleLayout>>,
         no_text_direction: AtomicBool,
         subtitle_positions: Mutex<Vec<f64>>,
         subtitle_languages: Mutex<Vec<String>>,
@@ -11188,8 +11189,8 @@ mod tests {
             !self.0.no_text_direction.load(Ordering::SeqCst)
         }
 
-        fn follow_subtitle_text_direction(&self, follow: bool) -> Result<(), String> {
-            lock(&self.0.text_directions).push(follow);
+        fn set_subtitle_layout(&self, layout: okp_mpv::SubtitleLayout) -> Result<(), String> {
+            lock(&self.0.subtitle_layouts).push(layout);
             Ok(())
         }
 
@@ -11843,6 +11844,7 @@ mod tests {
                     default: false,
                     forced: false,
                     hearing_impaired: false,
+                    visual_impaired: false,
                     title: Some("stale".to_owned()),
                     lang: None,
                     codec: None,
@@ -11874,6 +11876,7 @@ mod tests {
                         default: true,
                         forced: false,
                         hearing_impaired: false,
+                        visual_impaired: false,
                         title: None,
                         lang: Some("eng".to_owned()),
                         codec: Some("aac".to_owned()),
@@ -11888,6 +11891,7 @@ mod tests {
                         default: false,
                         forced: false,
                         hearing_impaired: false,
+                        visual_impaired: false,
                         title: None,
                         lang: None,
                         codec: Some("subrip".to_owned()),
@@ -12257,6 +12261,7 @@ mod tests {
             default: id == 1,
             forced: false,
             hearing_impaired: false,
+            visual_impaired: false,
             title: None,
             lang: None,
             codec: None,
@@ -14992,6 +14997,7 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
                             default: true,
                             forced: false,
                             hearing_impaired: false,
+                            visual_impaired: false,
                             title: Some("English".to_owned()),
                             lang: Some("eng".to_owned()),
                             codec: None,
@@ -15006,6 +15012,7 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
                             default: false,
                             forced: false,
                             hearing_impaired: false,
+                            visual_impaired: false,
                             title: Some("Japanese".to_owned()),
                             lang: Some("jpn".to_owned()),
                             codec: None,
@@ -15020,6 +15027,7 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
                             default: true,
                             forced: false,
                             hearing_impaired: false,
+                            visual_impaired: false,
                             title: Some("English".to_owned()),
                             lang: Some("eng".to_owned()),
                             codec: None,
@@ -17158,6 +17166,7 @@ exit 1
                 default: false,
                 forced: false,
                 hearing_impaired: false,
+                visual_impaired: false,
                 title: Some(title.to_owned()),
                 lang: None,
                 codec: Some("opus".to_owned()),
@@ -17250,6 +17259,7 @@ exit 1
                         default: false,
                         forced: false,
                         hearing_impaired: false,
+                        visual_impaired: false,
                         title: None,
                         lang: None,
                         codec: Some("subrip".to_owned()),
@@ -17356,6 +17366,7 @@ exit 1
                 default: id == 1,
                 forced: false,
                 hearing_impaired: false,
+                visual_impaired: false,
                 title: None,
                 lang: None,
                 codec: None,
@@ -17544,6 +17555,7 @@ exit 1
                 default: true,
                 forced: false,
                 hearing_impaired: false,
+                visual_impaired: false,
                 title: Some("English".to_owned()),
                 lang: Some("eng".to_owned()),
                 codec: Some("aac".to_owned()),
@@ -18031,6 +18043,7 @@ exit 1
                 default: true,
                 forced: false,
                 hearing_impaired: false,
+                visual_impaired: false,
                 title: None,
                 lang: None,
                 codec: Some("aac".to_owned()),

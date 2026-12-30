@@ -4,9 +4,11 @@
 use super::{
     Failure, ReportCancellation, Server, Viewing,
     kept::{Arrival, CopyProof, Playback, Sample},
+    store::Mark,
     timestamp, uuid,
 };
 use crate::jellyfin::direct::options::revision;
+use crate::jellyfin::direct::same_file::SameFile;
 use crate::local_catalog::identity::VerifiedFile;
 use crate::watch_activity::PreviewGuard;
 use serde_json::{Value, json};
@@ -22,6 +24,12 @@ pub(in crate::jellyfin) struct Original<'a> {
     pub(in crate::jellyfin) source: &'a Value,
     pub(in crate::jellyfin) multiple: bool,
     pub(in crate::jellyfin) length: u64,
+}
+
+/// For a device that lists its own places. A title has one there, the last one.
+pub(in crate::jellyfin) struct Own {
+    /// What the file was called when its place was kept, if it has one.
+    pub(in crate::jellyfin) edition: Option<String>,
 }
 
 fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
@@ -79,6 +87,20 @@ impl Viewing {
         })
     }
 
+    /// The film behind `stream` was open before, and has just begun to be followed anew. When it was
+    /// seen to its end it stays so until it is really watched again, as with a repeat.
+    pub(in crate::jellyfin) fn begins_again(&mut self, stream: &str) {
+        self.places.with(|kept| {
+            let Some(profile) = &kept.profile else { return };
+            for open in kept.active.iter_mut().filter(|it| it.stream == stream) {
+                let mark = profile.place_in(open.item, &open.file);
+                if mark.is_some_and(|mark| mark.finished) {
+                    open.guard = PreviewGuard::after_the_end();
+                }
+            }
+        });
+    }
+
     /// `stream` plays, but the server could not say anything about it.
     pub(in crate::jellyfin) fn plays_unseen(&mut self, stream: &str, arrival: Arrival) {
         self.places.with(|kept| kept.plays_unseen(stream, arrival));
@@ -111,6 +133,16 @@ impl Viewing {
         original: Original<'_>,
         reply: &mut Value,
     ) -> Result<(), Failure> {
+        self.open_for(None, server, original, reply)
+    }
+
+    pub(in crate::jellyfin) fn open_for(
+        &mut self,
+        own: Option<Own>,
+        server: &Server,
+        original: Original<'_>,
+        reply: &mut Value,
+    ) -> Result<(), Failure> {
         // Also in a private session: what is reached in it is not kept after it.
         if let (Some(account), Some(stream)) = (&self.identity, reply["stream"].as_str()) {
             crate::jellyfin::films::given_out(stream, account, original.item);
@@ -133,6 +165,15 @@ impl Viewing {
             multiple,
             length,
         } = original;
+        let lists_its_own = own.is_some();
+        let edition = own.and_then(|own| own.edition);
+        let mut file = SameFile::of(source, multiple);
+        if let Some(edition) = edition {
+            file.also(edition);
+        }
+        if let Some(stream) = reply["stream"].as_str() {
+            self.places.opened(stream, item, file.clone());
+        }
         let revision = revision(source, multiple);
         let report_generation = self.places.reports.generation();
         let ticks = source["RunTimeTicks"].as_u64().filter(|n| *n > 0);
@@ -154,14 +195,24 @@ impl Viewing {
             let Some(profile) = kept.profile.as_ref() else {
                 return Ok(());
             };
-            let local = profile.edition(item, &revision);
+            let last = profile.latest(item);
+            // The viewer went back to an older version for a while and saw the film to its end
+            // there. That has a name of the older kind, which nobody may be able to make out any
+            // more. A name of the new kind tells that it was another file.
+            let over = |place: &&Mark| {
+                let end = last.filter(|mark| mark.finished && !file.has(&mark.revision));
+                !multiple
+                    && row["multiple"] != true
+                    && !SameFile::is_former(&place.revision)
+                    && end.is_some_and(|mark| SameFile::is_former(&mark.revision))
+            };
+            let local = profile.place_in(item, &file).filter(|place| !over(place));
             // UserData belongs to the item. After an edition change it cannot
-            // establish a point or authorise a report for the new timeline.
+            // establish a point or authorise a report for the new timeline. Nor after another
+            // edition went: the server may have the place of that one.
             let same_original = !multiple
                 && row["multiple"] != true
-                && profile
-                    .latest(item)
-                    .is_none_or(|mark| mark.revision == revision)
+                && last.is_none_or(|mark| file.is_the_title(&mark.revision))
                 && (!row["device"].is_string() || local.is_some());
             let baseline = baseline.filter(|_| same_original);
             let raw_date = baseline
@@ -182,6 +233,20 @@ impl Viewing {
                 main = if mark.finished { 0.0 } else { mark.position };
                 reply["previewFrom"] = mark.preview.into();
             }
+            if lists_its_own {
+                // The last place kept here counts, whatever file it was in, unless the server knows
+                // a later one. That one is of the title and says nothing among several files, nor
+                // after one of them went.
+                let alone = !multiple && row["multiple"] != true && !row["device"].is_string();
+                let older =
+                    |mark: &Mark| mark.when < raw_date && !file.was_among_others(&mark.revision);
+                main = if alone && last.is_none_or(older) {
+                    row["position"].as_f64().unwrap_or(0.0)
+                } else {
+                    let here = last.filter(|mark| !mark.finished && file.has(&mark.revision));
+                    here.map_or(0.0, |mark| mark.position)
+                };
+            }
             if ticks.is_some_and(|n| main >= n as f64 / 10_000_000.0) {
                 main = 0.0;
             }
@@ -190,6 +255,7 @@ impl Viewing {
                 stream: super::field(reply, "stream")?.to_owned(),
                 item,
                 source: super::field(source, "Id")?.to_owned(),
+                file,
                 revision,
                 ticks,
                 sync: baseline.is_some(),
@@ -237,7 +303,7 @@ impl Viewing {
                 playback.item,
                 CopyProof {
                     file: proof.clone(),
-                    revision: playback.revision.clone(),
+                    original: playback.file.clone(),
                 },
             );
             playback.local = Some(proof);
@@ -256,7 +322,7 @@ impl Viewing {
         })?;
         if self.private
             || row["multiple"] == true
-            || mark.revision != proof.revision
+            || !proof.original.has(&mark.revision)
             || row["lastPlayed"].as_u64() != Some(mark.when)
             || row["device"] != "Mac"
             || !proof.file.unchanged()

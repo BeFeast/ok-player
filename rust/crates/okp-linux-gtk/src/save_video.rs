@@ -504,6 +504,15 @@ pub(crate) fn finish_after_save_shutdown(
     worker: Option<JoinHandle<()>>,
     finish: impl FnOnce() + 'static,
 ) {
+    finish_after(application, worker, SHUTDOWN_GRACE, finish);
+}
+
+pub(crate) fn finish_after(
+    application: &impl IsA<gtk::gio::Application>,
+    worker: Option<JoinHandle<()>>,
+    grace: Duration,
+    finish: impl FnOnce() + 'static,
+) {
     let Some(worker) = worker else {
         glib::idle_add_local_once(finish);
         return;
@@ -511,7 +520,7 @@ pub(crate) fn finish_after_save_shutdown(
     // Keep the loop alive briefly after its last window closes so normal I/O
     // can observe cancellation and remove its owned partial before app.quit().
     let hold = application.hold();
-    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    let deadline = Instant::now() + grace;
     let mut worker = Some(worker);
     let mut finish = Some(finish);
     let mut hold = Some(hold);

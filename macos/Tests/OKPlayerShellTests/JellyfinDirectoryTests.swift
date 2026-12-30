@@ -6,6 +6,7 @@ final class JellyfinDirectoryTests: XCTestCase {
     private var privacy: [Bool] = []
     private var requests: [[String: Any]] = []
     private var pending: [(JellyfinReply) -> Void] = []
+    private var hidden = JellyfinReply(error: "not asked for here")
     private lazy var library = JellyfinLibrary { [unowned self] request, reply in
         switch request["action"] as? String {
         case "login": reply(JellyfinReply(user: request["username"] as? String))
@@ -19,7 +20,9 @@ final class JellyfinDirectoryTests: XCTestCase {
         case "movies": reply(JellyfinReply(items: [], page: JellyfinPage(
             offset: 0, first: 0, last: 0, total: 0, previous: nil, next: nil)))
         case "discover", "search": reply(JellyfinReply(items: []))
-        case "children":
+        case "folders": reply(self.hidden)
+        case "opened": break
+        case "children", "find":
             self.requests.append(request)
             self.pending.append(reply)
         case "logout": reply(JellyfinReply())
@@ -52,6 +55,188 @@ final class JellyfinDirectoryTests: XCTestCase {
         let reply = try XCTUnwrap(pending.first)
         pending.removeFirst()
         reply(response)
+    }
+
+    private func title(_ id: String, _ name: String) throws -> JellyfinTitle {
+        try JSONDecoder().decode(JellyfinTitle.self, from: Data("""
+        {"id":"\(id)","title":"\(name)","kind":"Video","duration":60,"position":0,"progress":0,"artwork":false}
+        """.utf8))
+    }
+
+    private func finds() -> [[String]] {
+        requests.filter { $0["action"] as? String == "find" }
+            .map { [$0["root"], $0["parent"], $0["query"]].map { $0 as? String ?? "" } }
+    }
+
+    /// A folder with one folder and a film, `Sea`, in it.
+    private func openFolder() throws -> JellyfinDirectory {
+        library.openLibrary(try login())
+        try deliver(JellyfinReply(entries: [try folder("below", title: "Seaside"), try film()]))
+        return try XCTUnwrap(library.directory)
+    }
+
+    /// ok-player#1761
+    func testTheFilterAlsoFindsWhatIsInTheFoldersBelow() throws {
+        let page = try openFolder()
+        page.filter = " s"
+        library.find(in: page)
+        XCTAssertTrue(finds().isEmpty, "one letter is not looked for")
+        page.filter = " sea "
+        library.find(in: page)
+        library.find(in: page)
+        XCTAssertEqual(finds(), [["root", "root", "sea"]], "once for each text")
+        XCTAssertEqual(page.shown.map(\.id), ["below", "film"])
+        XCTAssertEqual(page.currentFound?.searching, true)
+        try deliver(JellyfinReply(items: [try title("film", "Sea"), try title("deep", "Sea at night")]))
+        XCTAssertEqual(page.shown.map(\.id), ["below", "film", "deep"], "what the page lists comes once, and first")
+        XCTAssertEqual(page.entries.map(\.id), ["below", "film"])
+        let deep = try XCTUnwrap(page.shown.last)
+        library.selectVideo(deep)
+        XCTAssertEqual(library.selection?.id, "deep")
+        XCTAssertTrue(library.copies(for: try XCTUnwrap(deep.video)).isEmpty)
+        library.selection = nil
+        XCTAssertTrue(library.directory === page)
+        XCTAssertEqual(page.shown.count, 3, "back from the film")
+        page.pick(deep, through: false, in: page.shown)
+        page.filter = "side"
+        XCTAssertEqual(page.shown.map(\.id), ["below"], "what was found is about the text before")
+        XCTAssertEqual(page.pickedVideos.map(\.id), ["deep"])
+    }
+
+    /// ok-player#1761
+    func testAnAnswerAboutAnotherTextIsDroppedAndAnErrorCanBeTriedAgain() throws {
+        let page = try openFolder()
+        page.filter = "sea"
+        library.find(in: page)
+        page.filter = "seal"
+        library.find(in: page)
+        try deliver(JellyfinReply(items: [try title("old", "Sea")]))
+        XCTAssertTrue(page.shown.isEmpty)
+        XCTAssertEqual(page.currentFound?.searching, true)
+        try deliver(JellyfinReply(error: "Offline"))
+        XCTAssertEqual(page.currentFound?.error, "Offline")
+        library.find(in: page)
+        XCTAssertEqual(finds().count, 2)
+        library.find(in: page, again: true)
+        XCTAssertNil(page.currentFound?.error)
+        try deliver(JellyfinReply(items: [try title("seal", "Seal")]))
+        XCTAssertEqual(page.shown.map(\.id), ["seal"])
+    }
+
+    /// ok-player#1761
+    func testAFolderHasAFilterOfItsOwnAndBackFindsAgainWhatTheCoreLetGo() throws {
+        let page = try openFolder()
+        page.filter = "sea"
+        library.find(in: page)
+        try deliver(JellyfinReply(items: [try title("deep", "Sea at night")]))
+        library.openFolder(try XCTUnwrap(page.shown.first))
+        let below = try XCTUnwrap(library.directory)
+        XCTAssertEqual(below.filter, "")
+        below.filter = "sea"
+        library.find(in: below)
+        XCTAssertEqual(finds().count, 1, "the folder has not been listed yet")
+        below.filter = ""
+        try deliver(JellyfinReply(entries: []))
+        library.backToParent()
+        XCTAssertTrue(library.directory === page)
+        XCTAssertEqual(page.filter, "sea")
+        XCTAssertEqual(page.shown.map(\.id), ["below", "film", "deep"], "nothing else was looked for")
+        library.openFolder(try XCTUnwrap(page.entries.first))
+        let again = try XCTUnwrap(library.directory)
+        try deliver(JellyfinReply(entries: []))
+        again.filter = "night"
+        library.find(in: again)
+        try deliver(JellyfinReply(items: [try title("deep", "Sea at night")]))
+        library.backToParent()
+        XCTAssertNil(page.currentFound, "the core knows only the last search")
+        library.find(in: page)
+        try deliver(JellyfinReply(items: [try title("deep", "Sea at night")]))
+        XCTAssertEqual(page.shown.map(\.id), ["below", "film", "deep"])
+        XCTAssertEqual(finds(), [["root", "root", "sea"], ["root", "below", "night"], ["root", "root", "sea"]])
+    }
+
+    /// ok-player#1761
+    func testARefusedFolderTakesWhatWasFoundWithIt() throws {
+        library.openLibrary(try login())
+        try deliver(JellyfinReply(entries: [try folder("below"), try folder("other")], nextOffset: 36))
+        let page = try XCTUnwrap(library.directory)
+        page.filter = "sea"
+        library.find(in: page)
+        try deliver(JellyfinReply(items: [try title("deep", "Sea")]))
+        XCTAssertEqual(page.shown.map(\.id), ["deep"])
+        library.openFolder(try XCTUnwrap(page.entries.first))
+        try deliver(JellyfinReply(error: "Access denied", accessDenied: true,
+                                  closed: [JellyfinClosedFolder(root: "root", id: "below")]))
+        XCTAssertTrue(library.directory === page)
+        XCTAssertTrue(page.shown.isEmpty)
+        library.find(in: page)
+        XCTAssertEqual(finds().count, 2, "it is looked for again")
+    }
+
+    /// ok-player#1761
+    func testOtherHiddenFoldersAskForTheSearchAgain() throws {
+        hidden = JellyfinReply(folders: "loading", hiddenSet: 0)
+        library.asksForFolders = true
+        let page = try openFolder()
+        page.filter = "sea"
+        library.find(in: page)
+        try deliver(JellyfinReply(items: [try title("deep", "Sea"), try title("adult", "Sea")]))
+        hidden = JellyfinReply(folders: "ready", hiddenSet: 1)
+        let asked = expectation(description: "the search is sent again")
+        func look() {
+            if finds().count == 2 { asked.fulfill() } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: look) }
+        }
+        look()
+        wait(for: [asked], timeout: 20)
+        XCTAssertEqual(page.shown.map(\.id), ["below", "film", "deep", "adult"], "it stays until the answer")
+        try deliver(JellyfinReply(items: [try title("deep", "Sea")]))
+        XCTAssertEqual(page.shown.map(\.id), ["below", "film", "deep"])
+    }
+
+    /// Runs the main loop until the core was asked for the hidden folders and has said `reply`.
+    private func hide(_ reply: JellyfinReply, until done: @escaping () -> Bool) {
+        hidden = reply
+        let told = expectation(description: "the hidden folders are known")
+        func look() {
+            if done() { told.fulfill() } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: look) }
+        }
+        look()
+        wait(for: [told], timeout: 20)
+    }
+
+    /// ok-player#1761
+    func testOtherHiddenFoldersWhileTheFolderIsSortedAnewLeaveNothingOfTheSearch() throws {
+        hidden = JellyfinReply(folders: "loading", hiddenSet: 0)
+        library.asksForFolders = true
+        library.openLibrary(try login())
+        try deliver(JellyfinReply(entries: [try folder("below"), try film()], sortable: true))
+        let page = try XCTUnwrap(library.directory)
+        page.filter = "sea"
+        library.find(in: page)
+        try deliver(JellyfinReply(items: [try title("adult", "Sea")]))
+        library.selectSort(try XCTUnwrap(library.sortOptions(for: page).first { $0 != page.sort }), for: page)
+        XCTAssertEqual(page.nextOffset, 0)
+        XCTAssertEqual(page.shown.map(\.id), ["adult"])
+        hide(JellyfinReply(folders: "ready", hiddenSet: 1)) { page.found == nil }
+        XCTAssertTrue(page.shown.isEmpty)
+        XCTAssertEqual(finds().count, 1)
+        try deliver(JellyfinReply(entries: [try folder("below"), try film()], sortable: true))
+        library.find(in: page)
+        XCTAssertEqual(finds().count, 2)
+    }
+
+    /// ok-player#1761
+    func testARepeatedSearchThatFailsShowsNothingOfTheOneBefore() throws {
+        hidden = JellyfinReply(folders: "loading", hiddenSet: 0)
+        library.asksForFolders = true
+        let page = try openFolder()
+        page.filter = "sea"
+        library.find(in: page)
+        try deliver(JellyfinReply(items: [try title("adult", "Sea")]))
+        hide(JellyfinReply(folders: "ready", hiddenSet: 1)) { self.finds().count == 2 }
+        try deliver(JellyfinReply(error: "Offline"))
+        XCTAssertEqual(page.shown.map(\.id), ["below", "film"])
+        XCTAssertEqual(page.currentFound?.error, "Offline")
     }
 
     func testMenuOpensServerRootsFromMoviesAndRejectsOldMenuItemsAfterLogin() throws {

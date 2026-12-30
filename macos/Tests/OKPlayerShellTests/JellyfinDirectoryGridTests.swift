@@ -26,6 +26,26 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         XCTAssertEqual(DirectoryCaption(invalid).title, invalid.title)
     }
 
+    /// Lays `host` out until the page shows what `done` asks for. A busy computer may need long for
+    /// that, so only a page that never shows it fails. What must not come is given a moment first.
+    @MainActor
+    private func render(_ host: NSView, _ what: String, file: StaticString = #filePath, line: UInt = #line,
+                        seen: () -> Any? = { nil }, until done: () -> Bool) {
+        let began = Date()
+        var layouts = 0
+        while layouts < 3 || !done() {
+            guard Date().timeIntervalSince(began) < 30 else {
+                let waited = "\(Int(Date().timeIntervalSince(began))) s and \(layouts) layouts"
+                XCTFail("\(what): not after \(waited), but \(seen() ?? "nothing")", file: file, line: line)
+                return
+            }
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            layouts += 1
+        }
+    }
+
     private struct Browser: View {
         let library: JellyfinLibrary
         var playlists: SavedPlaylistsModel? = nil
@@ -71,7 +91,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
             case "artworks":
                 requested += request["ids"] as? [String] ?? []
                 reply(JellyfinReply(images: ["clip1": image]))
-            case "resume", "recent", "history", "discover", "search": reply(JellyfinReply(items: []))
+            case "resume", "recent", "history", "discover", "search", "find": reply(JellyfinReply(items: []))
             default: XCTFail("Unexpected request while opening a directory")
             }
         }
@@ -92,18 +112,16 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         host.frame = window.contentRect(forFrameRect: window.frame)
         window.contentView = host
 
-        func render() {
-            let deadline = Date().addingTimeInterval(0.3)
-            repeat {
-                host.layoutSubtreeIfNeeded()
-                host.displayIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-            } while Date() < deadline
-        }
 
         for (width, columns) in [(1280, 4), (440, 2)] {
             window.setContentSize(CGSize(width: width, height: 720))
-            render()
+            render(host, "\(columns) columns", seen: { controls["directory.art:clip\(columns + 1)"]?.frame }) {
+                guard let first = controls["directory.art:clip1"]?.frame,
+                      let end = controls["directory.art:clip\(columns)"]?.frame,
+                      let next = controls["directory.art:clip\(columns + 1)"]?.frame else { return false }
+                return abs(first.minY - end.minY) <= 1 && end.maxX <= CGFloat(width) && next.minY > first.maxY
+                    && abs(next.minX - first.minX) <= 1
+            }
             XCTAssertFalse(window.isVisible)
             let first = try XCTUnwrap(controls["directory.art:clip1"]?.frame)
             let end = try XCTUnwrap(controls["directory.art:clip\(columns)"]?.frame)
@@ -115,6 +133,7 @@ final class JellyfinDirectoryGridTests: XCTestCase {
             XCTAssertGreaterThan(next.minY, first.maxY)
             XCTAssertEqual(next.minX, first.minX, accuracy: 1)
         }
+        render(host, "the picture") { controls["directory.image:clip1"] != nil }
         XCTAssertEqual(requested, ["clip1"])
         XCTAssertNotNil(controls["directory.image:clip1"])
         XCTAssertNotNil(controls["directory.original:clip1"])
@@ -128,32 +147,40 @@ final class JellyfinDirectoryGridTests: XCTestCase {
 
         // Back builds the list anew with its position already set, as in the app.
         // SwiftUI may ignore a position written into a list that is on screen.
+        let atTop = {
+            guard let row = controls["directory.art:clip17"]?.frame,
+                  let list = controls["directory.list"]?.frame else { return false }
+            return list.minY > 0 && abs(row.minY - list.minY) <= 2
+        }
+        let places = { (controls["directory.art:clip17"]?.frame, controls["directory.list"]?.frame) }
         try XCTUnwrap(controls["entry:clip3"]?.activate)()
-        render()
+        render(host, "the folder") { controls["directory.empty"] != nil && controls["directory.art:clip17"] == nil }
         XCTAssertEqual(library.directory?.node.id, "clip3")
         page.anchor = "clip17"
         library.backToParent()
-        render()
+        render(host, "Back shows the whole saved row, from the top of the list", seen: places, until: atTop)
         XCTAssertTrue(library.directory === page)
         let before = try XCTUnwrap(controls["directory.art:clip17"]?.frame)
         let top = try XCTUnwrap(controls["directory.list"]?.frame).minY
         XCTAssertGreaterThan(top, 0)
         XCTAssertEqual(before.minY, top, accuracy: 2, "Back shows the whole saved row, from the top of the list")
+        let nested = { controls["entry:clip3"] != nil && controls["entry:clip2"] == nil
+            && controls["directory.art:clip17"] == nil }
         page.filter = "Nested"
-        render()
+        render(host, "only the folder", until: nested)
         try XCTUnwrap(controls["entry:clip3"]?.activate)()
-        render()
+        render(host, "the folder again") { controls["directory.empty"] != nil && controls["entry:clip3"] == nil }
         XCTAssertEqual(library.directory?.node.id, "clip3")
         XCTAssertNotNil(controls["directory.empty"])
         library.backToParent()
-        render()
+        render(host, "the filtered list", until: nested)
         XCTAssertTrue(library.directory === page)
         XCTAssertEqual(page.filter, "Nested")
         XCTAssertEqual(page.anchor, "clip17")
         page.filter = "absent"
-        render()
+        render(host, "nothing found") { controls["directory.clearFilter"] != nil && controls["entry:clip3"] == nil }
         try XCTUnwrap(controls["directory.clearFilter"]?.activate)()
-        render()
+        render(host, "clearing the filter does the same", seen: places, until: atTop)
         let restored = try XCTUnwrap(controls["directory.art:clip17"]?.frame)
         let restoredTop = try XCTUnwrap(controls["directory.list"]?.frame).minY
         XCTAssertEqual(restored.minY, restoredTop, accuracy: 2, "clearing the filter does the same")
@@ -202,51 +229,53 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         defer { window.close() }
         host.frame = CGRect(x: 0, y: 0, width: 1280, height: 900)
         window.contentView = host
-        func render() {
-            let deadline = Date().addingTimeInterval(0.3)
-            repeat {
-                host.layoutSubtreeIfNeeded()
-                host.displayIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-            } while Date() < deadline
-        }
-        func press(_ id: String) throws {
+        func press(_ id: String, until done: () -> Bool = { true }) throws {
             try XCTUnwrap(controls[id]?.activate, id)()
-            render()
+            render(host, "after \(id)", seen: { controls.keys.sorted() }, until: done)
+        }
+        func show(list: Bool) {
+            page.listMode = list
+            render(host, list ? "one below another" : "side by side") {
+                guard let first = controls["entry:clip1"]?.frame, let second = controls["entry:clip2"]?.frame
+                else { return false }
+                return list ? second.minY >= first.maxY - 1 : second.minX >= first.maxX - 1
+            }
         }
 
         for list in [false, true] {
-            page.listMode = list
-            render()
+            show(list: list)
             XCTAssertNil(controls["directory.unpicked:clip1"])
-            try press("directory.pick")
-            XCTAssertNotNil(controls["directory.unpicked:clip1"])
-            try press("entry:clip4")
-            try press("entry:clip1")
+            try press("directory.pick") { controls["directory.unpicked:clip1"] != nil }
+            try press("entry:clip4") { controls["directory.picked:clip4"] != nil }
+            try press("entry:clip1") { controls["directory.picked:clip1"] != nil }
             try press("entry:clip3")
             XCTAssertTrue(library.directory === page, "a folder stays closed while videos are picked")
             XCTAssertNil(library.selection, "a picked video does not open")
             XCTAssertNotNil(controls["directory.picked:clip4"])
             XCTAssertNotNil(controls["directory.addToPlaylist"])
             XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1", "clip4"], "in the order of the list")
-            try press("entry:clip4")
+            try press("entry:clip4") { controls["directory.picked:clip4"] == nil }
             XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1"])
             page.pick(rows[4], through: true, in: page.entries)
             XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1", "clip4", "clip5"], "Shift takes the range")
-            try press("directory.stopPicking")
+            try press("directory.stopPicking") {
+                controls["directory.picked:clip1"] == nil && controls["directory.unpicked:clip1"] == nil
+                    && controls["directory.pick"] != nil
+            }
             XCTAssertTrue(page.pickedVideos.isEmpty)
         }
         XCTAssertEqual(reloads, 2)
-        try press("directory.pick")
+        try press("directory.pick") { controls["directory.unpicked:clip1"] != nil }
         playlists.isPrivate = true
-        render()
+        render(host, "nothing to pick") {
+            controls["directory.pick"] == nil && controls["directory.unpicked:clip1"] == nil
+        }
         XCTAssertNil(controls["directory.pick"])
         XCTAssertNil(controls["directory.addToPlaylist"])
         XCTAssertNil(controls["directory.unpicked:clip1"])
         // A control in the same place counts as unchanged and keeps its old action here.
-        page.listMode = false
-        render()
-        try press("entry:clip1")
+        show(list: false)
+        try press("entry:clip1") { library.selection != nil }
         XCTAssertEqual(library.selection?.id, "clip1")
     }
 
@@ -295,21 +324,25 @@ final class JellyfinDirectoryGridTests: XCTestCase {
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.contentView = host
-        func render() {
-            let deadline = Date().addingTimeInterval(0.3)
-            repeat {
-                host.layoutSubtreeIfNeeded()
-                host.displayIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-            } while Date() < deadline
-        }
         for width in [440, 500, 600, 700, 900] {
+            // Which cards the grid has made depends on where it is scrolled, and is not asked here.
+            let seen = {
+                "filter \(controls["directory.filter"]?.frame as Any), title \(controls["directory.title"]?.frame as Any), "
+                    + "anchor \(page.filteredAnchor ?? "none"), "
+                    + "\(controls.keys.filter { $0.hasPrefix("entry:") }.sorted())"
+            }
+            func filtered(by text: String) {
+                page.filter = text
+                render(host, "\(width), “\(text)”", seen: seen) {
+                    controls["directory.filter"].map { $0.frame.maxX <= CGFloat(width) } ?? false
+                }
+            }
             window.setContentSize(CGSize(width: width, height: 720))
-            page.filter = "Shot"
-            render()
+            filtered(by: "Shot")
+            render(host, "\(width): before picking", seen: seen) { controls["directory.pick"] != nil }
             try XCTUnwrap(controls["directory.pick"]?.activate)()
             page.pick(clips[0], through: false, in: clips)
-            render()
+            render(host, "\(width): picking", seen: seen) { (controls["directory.title"]?.frame.width ?? 0) > 110 }
             let title = try XCTUnwrap(controls["directory.title"]?.frame)
             XCTAssertGreaterThan(title.width, 110, "\(width): the whole name of the folder")
             for text in ["Rehearsal", "", "Shot"] {
@@ -318,12 +351,116 @@ final class JellyfinDirectoryGridTests: XCTestCase {
                 XCTAssertFalse(field.intersects(title))
                 XCTAssertGreaterThanOrEqual(field.minX, 0)
                 XCTAssertLessThanOrEqual(field.maxX, CGFloat(width))
-                page.filter = text
-                render()
+                filtered(by: text)
                 XCTAssertNotNil(controls["directory.filter"], "\(width), “\(text)”")
                 XCTAssertEqual(page.pickedVideos.map(\.id), ["clip1"], "another filter keeps the choice")
             }
             page.stopPicking()
+        }
+    }
+
+    /// ok-player#1761
+    @MainActor
+    func testTheFilterShowsWhatIsInTheFoldersBelowAndLeavesTheNameWhole() throws {
+        _ = NSApplication.shared
+        let (_, clips) = try recordings()
+        // Too long to fit beside a filter of the full width.
+        let root = try decode(#"{"id":"root","kind":"CollectionFolder","title":"Family Recordings","folder":true}"#)
+        let nested = try decode(#"{"id":"nested","title":"Nested","kind":"Folder","folder":true}"#)
+        let deep = try JSONDecoder().decode(JellyfinTitle.self, from: Data(#"""
+        {"id":"deep","title":"Shot below","kind":"Video","duration":60,"position":0,"progress":0,"artwork":false}
+        """#.utf8))
+        var asked: [String] = []
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(libraries: [root], viewing: true, playlistProfile: "profile"))
+            case "children": reply(JellyfinReply(entries: [nested, clips[1]]))
+            case "find":
+                asked.append(request["query"] as? String ?? "")
+                reply(JellyfinReply(items: asked.last == "Shot" ? [deep] : []))
+            default: reply(JellyfinReply(items: []))
+            }
+        }
+        library.username = "Viewer"
+        library.connect(password: "fixture")
+        library.openLibrary(root)
+        let page = try XCTUnwrap(library.directory)
+        let playlists = SavedPlaylistsModel()
+        playlists.isPrivate = false
+        var controls: [String: HistoryControl] = [:]
+        let host = NSHostingView(rootView: Browser(library: library, playlists: playlists)
+            .coordinateSpace(name: "history-surface")
+            .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 })
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 900, height: 720),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        let seen = { "\(asked), \(controls.mapValues(\.frame))" }
+        render(host, "a short list with a folder has a filter", seen: seen) { controls["directory.filter"] != nil }
+        page.filter = "Shot"
+        render(host, "the video below", seen: seen) { controls["entry:deep"] != nil }
+        XCTAssertEqual(asked, ["Shot"])
+        try XCTUnwrap(controls["entry:deep"]?.activate)()
+        XCTAssertEqual(library.selection?.id, "deep")
+        library.selection = nil
+        page.filter = "absent"
+        render(host, "nothing is found", seen: seen) { controls["directory.clearFilter"] != nil }
+        XCTAssertEqual(asked, ["Shot", "absent"])
+
+        // While videos are picked the name has the row to itself, so it is whole.
+        page.filter = "Shot"
+        for width in [440, 480, 520] {
+            window.setContentSize(CGSize(width: width, height: 720))
+            page.startPicking()
+            render(host, "\(width): picking", seen: seen) { controls["directory.stopPicking"] != nil }
+            let whole = try XCTUnwrap(controls["directory.title"]?.frame.width)
+            page.stopPicking()
+            render(host, "\(width): not picking", seen: seen) { controls["directory.pick"] != nil }
+            let title = try XCTUnwrap(controls["directory.title"]?.frame)
+            let field = try XCTUnwrap(controls["directory.filter"]?.frame)
+            XCTAssertEqual(title.width, whole, accuracy: 1, "\(width): the whole name of the folder")
+            XCTAssertGreaterThanOrEqual(field.width, 110, "a short text can be read")
+            XCTAssertFalse(field.intersects(title))
+            XCTAssertLessThanOrEqual(field.maxX, CGFloat(width))
+        }
+        window.setContentSize(CGSize(width: 1200, height: 720))
+        render(host, "with room the filter has its width", seen: seen) {
+            controls["directory.filter"].map { abs($0.frame.width - 216) <= 1 } ?? false
+        }
+    }
+
+    /// ok-player#1761
+    @MainActor
+    func testALongNameLeavesTheFilterRoomForAShortText() throws {
+        _ = NSApplication.shared
+        let (_, clips) = try recordings()
+        let name = "Family Recordings from the Summer Holiday 2024"
+        let library = signedIn(try decode(#"{"id":"root","kind":"CollectionFolder","title":"\#(name)","folder":true}"#), clips)
+        try XCTUnwrap(library.directory).filter = "Shot"
+        let playlists = SavedPlaylistsModel()
+        playlists.isPrivate = false
+        var controls: [String: HistoryControl] = [:]
+        let host = NSHostingView(rootView: Browser(library: library, playlists: playlists)
+            .coordinateSpace(name: "history-surface")
+            .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 })
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 720),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        for width in [480, 900] {
+            window.setContentSize(CGSize(width: width, height: 720))
+            render(host, "\(width): the list", seen: { controls.mapValues(\.frame) }) {
+                controls["directory.pick"] != nil
+                    && controls["directory.list"].map { abs($0.frame.maxX - CGFloat(width)) <= 30 } ?? false
+            }
+            let field = try XCTUnwrap(controls["directory.filter"]?.frame)
+            XCTAssertGreaterThanOrEqual(field.width, 110, "\(width): a short text can be read")
+            XCTAssertFalse(field.intersects(try XCTUnwrap(controls["directory.title"]?.frame)))
         }
     }
 

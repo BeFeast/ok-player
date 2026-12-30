@@ -80,8 +80,9 @@ pub fn film_in_private(stream: &str, position: f64, playing: bool) -> bool {
 }
 
 /// `stream` is open and no private session is on. If it was only shown in the last one, it is a
-/// film like any other.
+/// film like any other. No film that was chosen in a private session opens again.
 pub fn film_in_public(stream: &str) {
+    super::private_session_over();
     let films = &mut *films();
     if let Some(film) = films.addresses.get(stream) {
         films.shown.remove(film);
@@ -103,6 +104,7 @@ pub(super) fn keep_out<'a>(streams: impl IntoIterator<Item = &'a str>) {
 /// keeps the answer whether the server may be told. Returns whether all of them went.
 pub fn places_cleared(directory: Option<PathBuf>, streams: &[&str], signed_in: bool) -> bool {
     keep_out(streams.iter().copied());
+    super::direct::again::forget_start();
     directory.is_none_or(|directory| super::viewing::clear_all(&directory, signed_in))
 }
 

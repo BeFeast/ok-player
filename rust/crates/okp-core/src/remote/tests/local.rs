@@ -1,0 +1,886 @@
+//! The library and the places of a device that plays for itself (#1778).
+use super::*;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::path::Path;
+
+const FILM: u128 = 11;
+const OTHER_FILM: u128 = 12;
+const EPISODE: u128 = 31;
+
+/// A server that answers by path, because giving a stream back asks it on a thread of its own.
+struct Server {
+    address: String,
+    asked: Arc<Mutex<Vec<String>>>,
+    libraries: Arc<Mutex<Vec<Value>>>,
+    titles: Arc<Mutex<Vec<Value>>>,
+    /// The files of every title.
+    files: Arc<Mutex<Vec<Value>>>,
+    /// The libraries it lists to nobody.
+    refused: Arc<Mutex<Vec<String>>>,
+}
+
+fn begun(mut title: Value, seconds: u64, date: &str) -> Value {
+    title["UserData"] =
+        json!({"PlaybackPositionTicks":seconds * 10_000_000,"LastPlayedDate":date,"Played":false});
+    title
+}
+
+fn file(id: &str) -> Value {
+    json!({"Id":id,"Protocol":"File","SupportsTranscoding":true,"Container":"mkv",
+        // The length the core gives a stream, so only its own word keeps the place from a server.
+        "RunTimeTicks":60_000_000_000_u64,"Size":0,"MediaStreams":[
+            {"Type":"Video","Index":0,"Codec":"h264","Profile":"High","Level":41,"Width":1920,
+                "Height":1080,"VideoRangeType":"SDR"},
+            {"Type":"Audio","Index":1,"Codec":"aac","Channels":2,"Title":id},
+            {"Type":"Audio","Index":2,"Codec":"ac3","Channels":6},
+            {"Type":"Subtitle","Index":3,"Codec":"subrip"}]})
+}
+
+impl Server {
+    fn start(libraries: Vec<Value>, titles: Vec<Value>) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server = Self {
+            address: format!("http://{}", listener.local_addr().unwrap()),
+            asked: Arc::default(),
+            libraries: Arc::new(Mutex::new(libraries)),
+            titles: Arc::new(Mutex::new(titles)),
+            files: Arc::new(Mutex::new(vec![file("file")])),
+            refused: Arc::default(),
+        };
+        let asked = Arc::clone(&server.asked);
+        let libraries = Arc::clone(&server.libraries);
+        let titles = Arc::clone(&server.titles);
+        let files = Arc::clone(&server.files);
+        let refused = Arc::clone(&server.refused);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                asked.lock().unwrap().push(line.trim().to_owned());
+                let reply = if line.contains("/PlaybackInfo") {
+                    json!({"MediaSources":*files.lock().unwrap()})
+                } else {
+                    Self::reply(&line, &libraries.lock().unwrap(), &titles.lock().unwrap())
+                };
+                let refused = refused.lock().unwrap();
+                let (status, body) = match refused.iter().any(|id| line.contains(id.as_str())) {
+                    true => ("401 Unauthorized", not_permitted()),
+                    false => ("200 OK", reply.to_string()),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        server
+    }
+
+    fn reply(line: &str, libraries: &[Value], titles: &[Value]) -> Value {
+        let list = |rows: Vec<Value>| json!({"Items":rows,"TotalRecordCount":rows.len()});
+        let within = |title: &&Value| match line.split("parentId=").nth(1) {
+            Some(parent) => title["ParentId"].as_str().unwrap() == &parent[..32],
+            None => true,
+        };
+        if line.contains("/Users/AuthenticateByName") {
+            return json!({"User":{"Name":"Viewer","Id":Uuid::from_u128(21)},
+                "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"});
+        }
+        if line.contains("/Users/Me") {
+            return json!({"Name":"Viewer","Id":Uuid::from_u128(21)});
+        }
+        if line.contains("/UserViews") {
+            return list(libraries.to_vec());
+        }
+        if let Some(item) = line.split("/UserItems/").nth(1)
+            && line.contains("/UserData")
+        {
+            return json!({"ItemId":&item[..32],"PlaybackPositionTicks":0,"Played":false,
+                "PlayCount":0,"LastPlayedDate":null});
+        }
+        if line.contains("/Ancestors") {
+            let title = titles
+                .iter()
+                .find(|title| line.contains(title["Id"].as_str().unwrap()));
+            let parent = title.map(|title| title["ParentId"].clone());
+            let above = libraries
+                .iter()
+                .filter(|root| Some(&root["Id"]) == parent.as_ref());
+            return above.cloned().collect();
+        }
+        if line.contains("/UserItems/Resume") {
+            let began =
+                |title: &&Value| title["UserData"]["PlaybackPositionTicks"].as_u64() > Some(0);
+            return list(
+                titles
+                    .iter()
+                    .filter(began)
+                    .filter(within)
+                    .cloned()
+                    .collect(),
+            );
+        }
+        if let Some(ids) = line.split("/Items?ids=").nth(1) {
+            let ids = ids.split('&').next().unwrap();
+            let named = |title: &&Value| ids.contains(title["Id"].as_str().unwrap());
+            return list(titles.iter().filter(named).cloned().collect());
+        }
+        if line.contains("/Items?") {
+            return list(titles.iter().filter(within).cloned().collect());
+        }
+        json!({})
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// What it was asked to change. Giving a stream back is not about the viewer.
+    fn told(&self) -> Vec<String> {
+        let mut asked = self.asked();
+        asked.retain(|line| {
+            !line.starts_with("GET ")
+                && !line.contains("/Users/AuthenticateByName")
+                && !line.contains("/Videos/ActiveEncodings")
+        });
+        asked
+    }
+}
+
+struct Phone {
+    client: Arc<Mutex<Jellyfin>>,
+    library: LocalLibrary,
+}
+
+impl Phone {
+    /// Signed in, and under a policy that shows these libraries. `folder` is where places are kept.
+    fn new(server: &Server, folder: &Path, chosen: &[u128], private: bool) -> (Self, Value) {
+        let mut client = Jellyfin::default();
+        window(
+            &mut client,
+            json!({"action":"login","server":server.address,"username":"a","password":"b"}),
+        );
+        let client = Arc::new(Mutex::new(client));
+        let library = LocalLibrary::new(&client);
+        let phone = Self { client, library };
+        let reply = phone.shows(folder, chosen, private);
+        (phone, reply)
+    }
+
+    fn shows(&self, folder: &Path, chosen: &[u128], private: bool) -> Value {
+        self.ask(Self::policy(folder, chosen, private))
+    }
+
+    fn policy(folder: &Path, chosen: &[u128], private: bool) -> Value {
+        let chosen: Vec<_> = chosen.iter().copied().map(hex).collect();
+        json!({"action":"visibility","libraries":true,"show_adult":false,
+            "private_libraries":[],"allowed_libraries":chosen,"private_session":private,
+            "viewing":{"directory":folder}})
+    }
+
+    fn ask(&self, request: Value) -> Value {
+        window(&mut self.client.lock().unwrap(), request)
+    }
+
+    fn answer(&self, question: &Value) -> Value {
+        self.library.answer(question.to_string().as_bytes())
+    }
+
+    fn browse(&self, node: &str) -> Value {
+        self.answer(&json!({"browse":{"node":node}}))
+    }
+
+    /// As the app opens a video the viewer tapped in a list.
+    fn plays(&self, item: u128) -> Value {
+        let chosen =
+            self.answer(&json!({"choose":{"item":format!("jellyfin.video.{}", hex(item))}}));
+        assert_eq!(chosen["item"], hex(item), "{chosen}");
+        self.ask(json!({"action":"tvplay","id":hex(item),"iphone":true,"resume":true}))
+    }
+
+    /// It plays at this position. When it is `stopped` there, that is a second sample: a film
+    /// that never played has no place.
+    fn watches(&self, place: &Value, position: f64, stopped: bool, finished: bool) -> Value {
+        let sample = |stopped: bool| {
+            self.ask(
+                json!({"action":"observe","stream":place,"position":position,
+                "duration":6000.0,"playing":!stopped,"stopped":stopped,
+                "finished":finished && stopped}),
+            )
+        };
+        let plays = sample(false);
+        if stopped { sample(true) } else { plays }
+    }
+}
+
+/// How Jellyfin refuses a folder to an account that is signed in.
+fn not_permitted() -> String {
+    String::from_utf8(crate::jellyfin::tests::NOT_PERMITTED.to_vec()).unwrap()
+}
+
+fn films() -> Vec<Value> {
+    vec![root(1, "Movies", "movies"), root(3, "Shows", "tvshows")]
+}
+
+/// Without a date the server has never seen it played.
+fn untouched() -> Vec<Value> {
+    vec![
+        row(1, FILM, "Low Tide", "Movie"),
+        row(1, OTHER_FILM, "High Tide", "Movie"),
+    ]
+}
+
+#[test]
+fn a_film_goes_on_where_it_stopped_on_this_device_and_the_server_is_not_told() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    // Agreed to for Direct Play on a computer. It says nothing about this.
+    assert_eq!(
+        phone.ask(json!({"action":"consent","enabled":true}))["sync"],
+        true
+    );
+    assert_eq!(
+        titles(&phone.browse("jellyfin.movies")),
+        ["Low Tide", "High Tide"]
+    );
+    assert!(titles(&phone.browse("jellyfin.continue")).is_empty());
+
+    let opened = phone.plays(FILM);
+    assert_eq!(opened["start"], 0.0);
+    assert_eq!(
+        (&opened["captions"]["tracks"], &opened["sounds"]),
+        (&json!(1), &json!(2))
+    );
+    assert_eq!(
+        phone.watches(&opened["place"], 1500.0, false, false)["saved"],
+        true
+    );
+    assert_eq!(
+        phone.watches(&opened["place"], 1800.0, true, false)["saved"],
+        true
+    );
+
+    let going_on = phone.browse("jellyfin.continue");
+    assert_eq!(titles(&going_on), ["Low Tide"]);
+    assert_eq!(going_on["items"][0]["progress"], 0.3);
+    assert_eq!(phone.browse("jellyfin.movies")["items"][0]["progress"], 0.3);
+    let again = phone.plays(FILM);
+    assert_eq!(again["start"], 1800.0);
+    assert_ne!(again["place"], opened["place"]);
+
+    // To the end: there is nothing to go on with.
+    assert_eq!(
+        phone.watches(&again["place"], 5990.0, false, false)["saved"],
+        true
+    );
+    phone.watches(&again["place"], 6000.0, true, true);
+    assert!(titles(&phone.browse("jellyfin.continue")).is_empty());
+    assert_eq!(phone.plays(FILM)["start"], 0.0);
+
+    // A new launch of the app.
+    let (later, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    later.browse("jellyfin.movies");
+    let other = later.plays(OTHER_FILM);
+    later.watches(&other["place"], 600.0, false, false);
+    drop(later);
+    let (later, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    assert_eq!(titles(&later.browse("jellyfin.continue")), ["High Tide"]);
+    assert_eq!(later.plays(OTHER_FILM)["start"], 600.0);
+    assert_eq!(server.told(), Vec::<String>::new());
+}
+
+#[test]
+fn the_later_of_two_places_counts_and_a_phone_of_a_computer_sees_the_servers() {
+    let folder = tempfile::tempdir().unwrap();
+    let old = "2020-01-01T00:00:00Z";
+    let server = Server::start(
+        films(),
+        vec![
+            begun(row(1, FILM, "Low Tide", "Movie"), 1200, old),
+            begun(
+                row(1, OTHER_FILM, "High Tide", "Movie"),
+                2400,
+                "2020-01-02T00:00:00Z",
+            ),
+        ],
+    );
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    assert_eq!(
+        titles(&phone.browse("jellyfin.continue")),
+        ["High Tide", "Low Tide"]
+    );
+    let film = phone.plays(FILM);
+    assert_eq!(film["start"], 1200.0);
+    phone.watches(&film["place"], 3000.0, true, false);
+    let going_on = phone.browse("jellyfin.continue");
+    assert_eq!(
+        titles(&going_on),
+        ["Low Tide", "High Tide"],
+        "the last one first"
+    );
+    assert_eq!(going_on["items"][0]["progress"], 0.5);
+    assert_eq!(phone.plays(FILM)["start"], 3000.0);
+
+    // The same client behind the remote control of a computer lists as it always did.
+    let (player, token) = Player::with_library(&phone.client);
+    let list = player
+        .get("/v1/browse?node=jellyfin.continue", &token)
+        .json();
+    assert_eq!(titles(&list), ["High Tide", "Low Tide"]);
+    assert_eq!(list["items"][1]["progress"], 0.2);
+
+    // It went on somewhere else since.
+    server.titles.lock().unwrap()[0] = begun(
+        row(1, FILM, "Low Tide", "Movie"),
+        4200,
+        "2100-01-01T00:00:00Z",
+    );
+    assert_eq!(
+        phone.browse("jellyfin.continue")["items"][0]["progress"],
+        0.7
+    );
+    assert_eq!(phone.plays(FILM)["start"], 4200.0);
+}
+
+#[test]
+fn a_private_session_neither_reads_nor_writes_a_place() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(
+        films(),
+        vec![begun(
+            row(1, FILM, "Low Tide", "Movie"),
+            1200,
+            "2020-01-01T00:00:00Z",
+        )],
+    );
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    let film = phone.plays(FILM);
+    phone.watches(&film["place"], 3000.0, true, false);
+    let documents = || {
+        let files = std::fs::read_dir(folder.path()).unwrap();
+        let mut files: Vec<_> = files
+            .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+            .collect();
+        files.sort();
+        files
+    };
+    let kept = documents();
+    assert_eq!(kept.len(), 1);
+
+    phone.shows(folder.path(), &[1, 3], true);
+    assert!(titles(&phone.browse("jellyfin.continue")).is_empty());
+    let list = phone.browse("jellyfin.movies");
+    assert_eq!(titles(&list), ["Low Tide"]);
+    assert!(list["items"][0]["progress"].is_null(), "{list}");
+    let film = phone.plays(FILM);
+    assert!(film["stream"].is_string());
+    assert!(film["place"].is_null() && film["start"].is_null(), "{film}");
+    let lost = phone.watches(&json!("okptv://made-up"), 5000.0, true, false);
+    assert!(lost["error"].is_string());
+    assert_eq!(documents(), kept);
+
+    phone.shows(folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    assert_eq!(phone.plays(FILM)["start"], 3000.0);
+    assert_eq!(server.told(), Vec::<String>::new());
+}
+
+#[test]
+fn a_tv_names_no_directory_and_gets_the_answer_it_always_got() {
+    let server = Server::start(films(), untouched());
+    let mut client = Jellyfin::default();
+    window(
+        &mut client,
+        json!({"action":"login","server":server.address,"username":"a","password":"b"}),
+    );
+    let policy =
+        json!({"action":"visibility","private_libraries":[],"show_adult":false,"libraries":true});
+    let reply = window(&mut client, policy);
+    assert!(reply["choices"].is_null());
+    window(
+        &mut client,
+        json!({"action":"children","root":hex(1),"parent":hex(1),"offset":0,"music":false}),
+    );
+    let before = server.asked().len();
+    let play = json!({"action":"tvplay","id":hex(FILM),"start":12.5,"hdr":true,"safe":false});
+    let reply = window(&mut client, play);
+    let keys: Vec<_> = reply.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["copied", "stream"]);
+    let info = format!("GET /Items/{}/PlaybackInfo HTTP/1.1", hex(FILM));
+    assert_eq!(server.asked()[before..], [info]);
+}
+
+#[test]
+fn a_library_nobody_chose_is_offered_and_shows_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut titles_there = untouched();
+    titles_there.push(row(2, 21, "Lecture", "Movie"));
+    titles_there.push(row(3, EPISODE, "Arrival", "Episode"));
+    let mut libraries = films();
+    libraries.push(root(2, "Lectures", "movies"));
+    libraries.push(root(9, "Adult", "movies"));
+    let server = Server::start(libraries, titles_there);
+    let search = |phone: &Phone| {
+        let found = phone.answer(&json!({"search":{"text":"tide"}}));
+        titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let (phone, reply) = Phone::new(&server, folder.path(), &[], false);
+    let offered = |reply: &Value| {
+        let choices = reply["choices"].as_array().unwrap().iter();
+        let choice = |c: &Value| (c["title"].as_str().unwrap().to_owned(), c["shown"] == true);
+        choices.map(choice).collect::<Vec<_>>()
+    };
+    let named = |shown: &[(&str, bool)]| {
+        let own = |(name, shown): &(&str, bool)| ((*name).to_owned(), *shown);
+        shown.iter().map(own).collect::<Vec<_>>()
+    };
+    let none = named(&[("Movies", false), ("Shows", false), ("Lectures", false)]);
+    assert_eq!(offered(&reply), none, "and nothing about the adult one");
+    assert!(reply["libraries"].as_array().unwrap().is_empty());
+    for node in ["jellyfin.continue", "jellyfin.movies", "jellyfin.shows"] {
+        assert!(titles(&phone.browse(node)).is_empty(), "{node}");
+    }
+    assert!(search(&phone).is_empty());
+    let picture = json!({"artwork":{"path":format!("/v1/artwork?id=jellyfin.{}", hex(FILM))}});
+    assert_eq!(phone.answer(&picture)["error"]["code"], "not_found");
+
+    let reply = phone.shows(folder.path(), &[1], false);
+    let one = named(&[("Movies", true), ("Shows", false), ("Lectures", false)]);
+    assert_eq!(offered(&reply), one);
+    assert_eq!(search(&phone), ["Low Tide", "High Tide"]);
+
+    // Everything there is was chosen. Then the server gets another library.
+    phone.shows(folder.path(), &[1, 2, 3], false);
+    assert_eq!(search(&phone).len(), 4);
+    server
+        .libraries
+        .lock()
+        .unwrap()
+        .push(root(4, "New", "movies"));
+    server
+        .titles
+        .lock()
+        .unwrap()
+        .push(row(4, 41, "Tide of War", "Movie"));
+    assert_eq!(search(&phone).len(), 4, "before the app has asked again");
+    let reply = phone.shows(folder.path(), &[1, 2, 3], false);
+    assert_eq!(offered(&reply).last().unwrap(), &("New".to_owned(), false));
+    assert_eq!(search(&phone).len(), 4);
+    phone.shows(folder.path(), &[1, 2, 3, 4], false);
+    assert_eq!(search(&phone).len(), 5);
+}
+
+#[test]
+fn a_library_that_appears_later_is_hidden_where_everything_else_is_shown() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (phone, reply) = Phone::new(&server, folder.path(), &[1, 3], false);
+    let all = reply["choices"].as_array().unwrap().iter();
+    assert!(all.clone().count() == 2 && all.clone().all(|choice| choice["shown"] == true));
+    let search = || {
+        let found = phone.answer(&json!({"search":{"text":"tide"}}));
+        titles(&found).len()
+    };
+    assert_eq!(search(), 2);
+    server
+        .libraries
+        .lock()
+        .unwrap()
+        .push(root(4, "New", "movies"));
+    server
+        .titles
+        .lock()
+        .unwrap()
+        .push(row(4, 41, "Tide of War", "Movie"));
+    assert_eq!(
+        search(),
+        2,
+        "the app has not even asked for the libraries again"
+    );
+}
+
+#[test]
+fn a_place_is_kept_in_the_file_it_belongs_to() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut film = row(1, FILM, "Low Tide", "Movie");
+    film["MediaSourceCount"] = 2.into();
+    let server = Server::start(films(), vec![film]);
+    *server.files.lock().unwrap() = vec![file("theatrical"), file("extended")];
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    let film = phone.plays(FILM);
+    phone.watches(&film["place"], 1800.0, true, false);
+    // The server lists its files in another order, and then has lost one.
+    *server.files.lock().unwrap() = vec![file("extended"), file("theatrical")];
+    assert_eq!(
+        phone.browse("jellyfin.continue")["items"][0]["progress"],
+        0.3
+    );
+    assert_eq!(phone.plays(FILM)["start"], 1800.0);
+    *server.files.lock().unwrap() = vec![file("extended"), file("third")];
+    assert_eq!(phone.plays(FILM)["start"], 0.0);
+}
+
+#[test]
+fn the_last_word_of_a_closed_player_does_not_move_the_place() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    phone.browse("jellyfin.movies");
+    let first = phone.plays(FILM);
+    phone.watches(&first["place"], 1200.0, false, false);
+    let second = phone.plays(FILM);
+    phone.watches(&second["place"], 3000.0, false, false);
+    let late = phone.watches(&first["place"], 1201.0, true, false);
+    assert!(late["error"].is_string(), "{late}");
+    phone.ask(json!({"action":"tvstop"}));
+    let late = phone.watches(&second["place"], 10.0, true, false);
+    assert!(late["error"].is_string(), "{late}");
+    assert_eq!(phone.plays(FILM)["start"], 3000.0);
+}
+
+/// This device, where something happens between two questions of a search.
+struct Meanwhile {
+    client: Arc<Mutex<Jellyfin>>,
+    happens: Box<dyn Fn(&mut Jellyfin) + Send + Sync>,
+    /// Before which questions, counted from one.
+    before: Vec<u64>,
+    questions: AtomicU64,
+}
+
+impl RemoteHost for Meanwhile {
+    fn player(&self) -> PlayerInfo {
+        PlayerInfo::default()
+    }
+    fn addresses(&self) -> Vec<Ipv4Addr> {
+        Vec::new()
+    }
+    fn private_session(&self) -> bool {
+        false
+    }
+    fn state(&self) -> HostState {
+        HostState::default()
+    }
+    fn command(&self, _: Command) {}
+    fn play(&self, _: PlayRequest) {}
+    fn show_pairing(&self, _: PairingPrompt) {}
+    fn hide_pairing(&self, _: &str) {}
+    fn jellyfin(&self) -> Option<Arc<Mutex<Jellyfin>>> {
+        let question = self.questions.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.before.contains(&question) {
+            (self.happens)(&mut self.client.lock().unwrap());
+        }
+        Some(Arc::clone(&self.client))
+    }
+    fn youtube_account(&self) -> YoutubeAccount {
+        YoutubeAccount::SignedOut
+    }
+    fn features(&self) -> HostFeatures {
+        HostFeatures::default()
+    }
+    fn is_this_device(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_show_of_a_library_that_was_just_hidden_is_not_found() {
+    let folder = tempfile::tempdir().unwrap();
+    let film = row(1, FILM, "Low Tide", "Movie");
+    let show = row(3, 30, "Tide Pools", "Series");
+    let server = Server::start(films(), vec![film, show]);
+    let search = |before: &[u64], happens: Box<dyn Fn(&mut Jellyfin) + Send + Sync>| {
+        let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+        let host = Meanwhile {
+            client: Arc::clone(&phone.client),
+            happens,
+            before: before.to_vec(),
+            questions: AtomicU64::new(0),
+        };
+        let catalogue = catalogue::RemoteCatalogue::new(YoutubeBrowseClient::default());
+        catalogue
+            .search(&host, "jellyfin", "tide", None)
+            .unwrap_or_else(|error| error.document())
+    };
+    let policy = Phone::policy(folder.path(), &[1], false);
+    let hides = || {
+        let policy = policy.clone();
+        Box::new(move |client: &mut Jellyfin| drop(window(client, policy.clone())))
+    };
+    assert!(titles(&search(&[], hides())).contains(&"Tide Pools"));
+    // One search asks for the shows and then for the films.
+    assert_eq!(titles(&search(&[2], hides())), ["Low Tide"]);
+    let changing = search(&[2, 4], hides());
+    assert_eq!(changing["error"]["code"], "unavailable", "{changing}");
+
+    // The server refuses the shows to the window meanwhile, and to the search from then on.
+    let refused = Arc::clone(&server.refused);
+    let refuses = move |client: &mut Jellyfin| {
+        *refused.lock().unwrap() = vec![format!("parentId={}", hex(3))];
+        let shows = json!({"action":"children","root":hex(3),"parent":hex(3),"offset":0,
+            "music":false});
+        let reply = window(client, shows);
+        assert_eq!(reply["accessDenied"], true, "{reply}");
+    };
+    assert_eq!(titles(&search(&[2], Box::new(refuses))), ["Low Tide"]);
+    assert_eq!(titles(&search(&[], hides())), ["Low Tide"]);
+}
+
+/// The player is closed because the libraries change, or while they do.
+#[test]
+fn the_last_place_counts_when_the_libraries_change_over_a_film() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = Server::start(films(), untouched());
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    let places = phone.client.lock().unwrap().places();
+    let stops = |place: &Value, position: f64| {
+        json!({"action":"observe","stream":place,"position":position,"duration":6000.0,
+            "playing":false,"stopped":true,"finished":false})
+    };
+    let queued = |mut request: Value| {
+        let reply = places.ahead(request.to_string().as_bytes()).unwrap();
+        assert!(reply["ask"].is_u64(), "{reply}");
+        request["ask"] = reply["ask"].clone();
+        request
+    };
+    let goes_on_at = || {
+        phone.browse("jellyfin.movies");
+        phone.plays(FILM)
+    };
+
+    let film = goes_on_at();
+    phone.watches(&film["place"], 3000.0, false, false);
+    phone.shows(folder.path(), &[1, 3], false);
+    let last = phone.ask(stops(&film["place"], 3100.0));
+    assert_eq!(last["saved"], true, "{last}");
+
+    // The sample waits behind the choice.
+    let film = goes_on_at();
+    assert_eq!(film["start"], 3100.0);
+    phone.watches(&film["place"], 3200.0, false, false);
+    let choice = queued(Phone::policy(folder.path(), &[1, 3], false));
+    let last = queued(stops(&film["place"], 3300.0));
+    phone.ask(choice);
+    let last = phone.ask(last);
+    assert_eq!(last["saved"], true, "{last}");
+
+    // Its library is hidden now, so nothing more is kept of it.
+    let film = goes_on_at();
+    assert_eq!(film["start"], 3300.0);
+    phone.watches(&film["place"], 3400.0, false, false);
+    phone.shows(folder.path(), &[3], false);
+    let last = phone.ask(stops(&film["place"], 3500.0));
+    assert!(last["error"].is_string(), "{last}");
+    phone.shows(folder.path(), &[1, 3], false);
+    assert_eq!(goes_on_at()["start"], 3400.0);
+}
+
+#[test]
+fn a_file_keeps_its_place_when_another_one_comes_or_goes() {
+    let alone = || vec![file("theatrical")];
+    let both = || vec![file("extended"), file("theatrical")];
+    let title = |files: &[Value]| {
+        let mut film = row(1, FILM, "Low Tide", "Movie");
+        film["MediaSourceCount"] = files.len().into();
+        film
+    };
+    for (before, after) in [
+        (alone(), both()),
+        (vec![file("theatrical"), file("extended")], alone()),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let server = Server::start(films(), vec![title(&before)]);
+        *server.files.lock().unwrap() = before;
+        let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+        phone.browse("jellyfin.movies");
+        let film = phone.plays(FILM);
+        phone.watches(&film["place"], 1800.0, true, false);
+
+        let now = title(&after);
+        *server.titles.lock().unwrap() = vec![now.clone()];
+        let only = after.len() == 1;
+        *server.files.lock().unwrap() = after;
+        phone.browse("jellyfin.movies");
+        let film = phone.plays(FILM);
+        assert_eq!(film["start"], 1800.0);
+        phone.watches(&film["place"], 2400.0, true, false);
+        assert_eq!(phone.plays(FILM)["start"], 2400.0);
+
+        // A place of the server is one of the title. It counts only where there is one file.
+        *server.titles.lock().unwrap() = vec![begun(now, 4200, "2100-01-01T00:00:00Z")];
+        phone.browse("jellyfin.movies");
+        let start = if only { 4200.0 } else { 2400.0 };
+        assert_eq!(phone.plays(FILM)["start"], start);
+    }
+}
+
+/// A film whose files change, and a phone that watches it.
+struct Files {
+    server: Server,
+    phone: Phone,
+    _folder: tempfile::TempDir,
+    file: fn(&str) -> Value,
+}
+
+impl Files {
+    fn new() -> Self {
+        Self::of(file)
+    }
+
+    fn of(file: fn(&str) -> Value) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let server = Server::start(films(), untouched());
+        let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+        Self {
+            server,
+            phone,
+            _folder: folder,
+            file,
+        }
+    }
+
+    /// The server has these files, and maybe a place later than any that is kept here.
+    fn there(&self, files: &[&str], place: Option<u64>) {
+        let mut film = row(1, FILM, "Low Tide", "Movie");
+        film["MediaSourceCount"] = files.len().into();
+        if let Some(seconds) = place {
+            film = begun(film, seconds, "2100-01-01T00:00:00Z");
+            film["UserData"]["Played"] = (seconds == 0).into();
+        }
+        *self.server.titles.lock().unwrap() = vec![film];
+        *self.server.files.lock().unwrap() = files.iter().copied().map(self.file).collect();
+        self.phone.browse("jellyfin.movies");
+    }
+
+    /// Only this file is there, and it is watched up to here.
+    fn watched(&self, file: &str, position: f64) {
+        self.there(&[file], None);
+        let film = self.phone.plays(FILM);
+        let ended = position == 6000.0;
+        self.phone.watches(&film["place"], position, true, ended);
+    }
+
+    fn start(&self) -> Value {
+        self.phone.plays(FILM)["start"].clone()
+    }
+}
+
+#[test]
+fn a_film_seen_to_its_end_in_any_file_begins_anew() {
+    let film = Files::new();
+    // Half of it while both files were there, so that its place is known by the same name later.
+    film.there(&["theatrical", "extended"], None);
+    let half = film.phone.plays(FILM);
+    film.phone.watches(&half["place"], 1800.0, true, false);
+    film.watched("extended", 6000.0);
+    film.there(&["theatrical"], None);
+    assert!(titles(&film.phone.browse("jellyfin.continue")).is_empty());
+    assert_eq!(film.start(), 0.0);
+    film.there(&["theatrical", "extended"], None);
+    assert_eq!(film.start(), 0.0);
+    // Later than that, the server has a place in one of the two.
+    film.there(&["theatrical", "extended"], Some(3000));
+    assert_eq!(film.start(), 0.0);
+}
+
+#[test]
+fn a_later_place_of_the_server_counts_where_there_is_one_file() {
+    for position in [1800.0, 6000.0] {
+        let film = Files::new();
+        film.watched("extended", position);
+        film.there(&["theatrical"], Some(3000));
+        let going_on = film.phone.browse("jellyfin.continue");
+        assert_eq!(going_on["items"][0]["progress"], 0.5);
+        assert_eq!(film.start(), 3000.0);
+        // Seen to its end there.
+        film.there(&["theatrical"], Some(0));
+        assert_eq!(film.start(), 0.0);
+    }
+}
+
+/// #1787: the server has one place for all files of a title. When the last one kept here is from a
+/// time with several, a later one of the server can be in the file that went.
+#[test]
+fn a_later_place_of_the_server_does_not_count_after_a_file_went() {
+    let known = |id: &str| {
+        let mut file = file(id);
+        file["ETag"] = id.into();
+        file["Size"] = 7.into();
+        file
+    };
+    for kind in [file, known] {
+        let film = Files::of(kind);
+        film.there(&["theatrical"], Some(3000));
+        assert_eq!(film.start(), 3000.0, "nothing is kept here");
+        film.there(&["theatrical", "extended"], None);
+        let half = film.phone.plays(FILM);
+        film.phone.watches(&half["place"], 1800.0, true, false);
+        film.there(&["theatrical"], Some(3000));
+        assert_eq!(film.start(), 1800.0);
+        // Watched here since, as the only file.
+        film.watched("theatrical", 2000.0);
+        film.there(&["theatrical"], Some(3000));
+        assert_eq!(film.start(), 3000.0);
+    }
+}
+
+#[test]
+fn among_several_files_the_last_one_watched_here_goes_on() {
+    let film = Files::new();
+    film.watched("theatrical", 1800.0);
+    film.watched("extended", 600.0);
+    film.there(&["theatrical", "extended"], None);
+    assert_eq!(film.start(), 600.0);
+    film.there(&["theatrical", "extended"], Some(3000));
+    assert_eq!(film.start(), 600.0);
+}
+
+#[test]
+fn without_the_file_of_its_last_place_a_film_begins_anew() {
+    let film = Files::new();
+    film.watched("theatrical", 1800.0);
+    film.watched("extended", 600.0);
+    film.there(&["theatrical"], None);
+    assert_eq!(film.start(), 0.0);
+    film.there(&["theatrical", "third"], Some(3000));
+    assert_eq!(film.start(), 0.0);
+}
+
+/// The server still has the place of long ago, because nobody told it of the end.
+#[test]
+fn what_was_seen_to_its_end_here_is_not_offered_to_go_on_with() {
+    let folder = tempfile::tempdir().unwrap();
+    let old = "2020-01-01T00:00:00Z";
+    let film = begun(row(1, FILM, "Low Tide", "Movie"), 1200, old);
+    let server = Server::start(films(), vec![film]);
+    let (phone, _) = Phone::new(&server, folder.path(), &[1, 3], false);
+    assert_eq!(titles(&phone.browse("jellyfin.continue")), ["Low Tide"]);
+    let film = phone.plays(FILM);
+    phone.watches(&film["place"], 6000.0, true, true);
+    assert!(titles(&phone.browse("jellyfin.continue")).is_empty());
+    assert_eq!(phone.plays(FILM)["start"], 0.0);
+}

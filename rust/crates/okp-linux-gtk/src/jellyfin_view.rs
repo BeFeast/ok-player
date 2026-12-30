@@ -844,6 +844,8 @@ struct PlayingVideo {
     /// The edition that plays, when it is known.
     version: Option<String>,
     credit: Option<String>,
+    /// Chosen in a private session.
+    private: bool,
 }
 
 /// A film a song parked, on its way back.
@@ -3293,13 +3295,10 @@ impl LibrarySurface {
                 let Some(found) = model.found.as_mut().filter(|found| found.turn == turn) else {
                     return;
                 };
-                let error = reply["error"].as_str().map(str::to_owned);
-                if error.is_some() && !found.searching {
-                    return; // it was sent again, and what is listed stays
-                }
+                // Also when it was sent again and failed: a folder may be hidden since.
                 let before = found.ids();
                 found.searching = false;
-                found.error = error;
+                found.error = reply["error"].as_str().map(str::to_owned);
                 let rows = reply["items"].as_array().cloned().unwrap_or_default();
                 found.rows = rows.into_iter().map(found_entry).collect();
                 model.forget_covers(before);
@@ -4297,6 +4296,9 @@ impl LibrarySurface {
         } else {
             request["edition"] = "".into();
         }
+        if private {
+            request["private"] = true.into();
+        }
         if !private && folder.len() > 1 {
             request["folder"] = json!(folder);
         }
@@ -4367,6 +4369,10 @@ impl LibrarySurface {
             match queue.clone().or_else(alone) {
                 Some((streams, index)) => {
                     let stream = streams[index];
+                    if private {
+                        // The session can have begun while the server answered.
+                        okp_core::jellyfin::chosen_in_private(stream);
+                    }
                     let start = || me.start_at(MediaLane::Video, &streams, index, pos);
                     if !crate::playlist_ops::opens_late_after(&me.state, late, start) {
                         failed("OK Player could not start this Jellyfin stream.");
@@ -4390,7 +4396,7 @@ impl LibrarySurface {
                     }
                     me.viewing
                         .watch(me.client(), stream, private, me.viewing_writable.get());
-                    me.note_playing(stream, &id, version.clone());
+                    me.note_playing(stream, &id, version.clone(), private);
                     if let Some(phone) = &phone {
                         phone.settled.set(true);
                     }
@@ -4454,7 +4460,8 @@ impl LibrarySurface {
     }
 
     fn reopen_film(&self, film: PlayingVideo) {
-        let mut request = json!({"action":"play","id":film.id,"lookup":true});
+        let mut request =
+            json!({"action":"play","id":film.id,"lookup":true,"private":film.private});
         if let Some(version) = &film.version {
             request["version"] = Value::String(version.clone());
         }
@@ -4553,7 +4560,7 @@ impl LibrarySurface {
         }
     }
 
-    fn note_playing(&self, stream: &str, id: &str, version: Option<String>) {
+    fn note_playing(&self, stream: &str, id: &str, version: Option<String>, private: bool) {
         let (credit, artwork) = {
             let model = self.model.borrow();
             let listed = model
@@ -4595,6 +4602,7 @@ impl LibrarySurface {
             version: version
                 .or_else(|| okp_core::jellyfin::resume_pin(stream).map(|(_, _, edition)| edition)),
             credit,
+            private,
         });
     }
 

@@ -1,11 +1,11 @@
 # OK Player Remote
 
-An iPhone app that finds the OK Players in the network, shows what one of them can play and starts it there. The contract with the player is [docs/remote-protocol.md](../docs/remote-protocol.md).
+An iPhone app that finds the OK Players in the network, shows what one of them can play and starts it there. **This iPhone** in its list of players is the phone itself: there the app plays films and episodes of a Jellyfin library. The contract with the player is [docs/remote-protocol.md](../docs/remote-protocol.md).
 
 ```
 RemoteKit/   the logic: protocol models, HTTP and TLS over NWConnection, discovery, pairing, reconnecting (Swift package)
 Tests/       its tests; FakePlayerTests runs the real transport against tools/fake-player.py
-App/         the SwiftUI screens
+App/         the SwiftUI screens, and the player of this phone (Own*.swift, LockScreen.swift)
 tools/       the fake player and the icon generator
 ```
 
@@ -14,7 +14,7 @@ tools/       the fake player and the icon generator
 Needs Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
 
 ```sh
-./build.sh library                           # the pairing library from rust/crates/okp-pairing; needs Rust
+./build.sh library                           # the library from rust/crates/okp-ffi, for the tests okp-pairing; needs Rust
 swift test                                   # the logic, on macOS
 ./build.sh simulator                         # Debug build for the simulator
 OKP_IOS_TEAM_ID=<team> ./build.sh device     # tests, then a signed Release build
@@ -23,6 +23,20 @@ OKP_IOS_TEAM_ID=<team> ./build.sh device     # tests, then a signed Release buil
 `OKP_IOS_BUILD=<number>` sets the build number. Colours are generated from `brand/palette.json` on every build. The icon is checked in; `swift tools/make-icon.swift` draws it again from the brand mark.
 
 `CheckPlayerTests` runs the phone against `okp-remote-check player`, which can also cheat. Build it with `cargo build -p okp-remote-check` in `rust/` and name the program in `OKP_REMOTE_CHECK`; otherwise these tests are skipped.
+
+CI builds neither this app nor the Apple TV app.
+
+## This iPhone
+
+`project.yml` compiles the session, the connection and the playback loop of the Apple TV app from `tvos/`, and `tvos/Tests` covers them, `PhoneTests.swift` for what only a phone does. The lists do not come from that session. The core answers the pages of `docs/remote-protocol.md` inside the app (`okp_jellyfin_library`), so the screens are those of any other player (`OwnCalls`, `PlayerCalls`).
+
+- **Sign-in.** Quick Connect. The grant is in the Keychain of this phone only, and AVPlayer sees nothing but a loopback address.
+- **Libraries.** After the sign-in the viewer chooses which libraries this phone shows. Until then the app lists, searches and draws nothing. A library that comes to the server later stays hidden until it is chosen. Libraries for adults are never offered.
+- **Places.** The core keeps them on the phone, outside its backup, and Jellyfin is not told. The later of the two places counts. A Private Session neither reads nor writes one, and the lock screen then says only "OK Player".
+- **Formats.** `tv_format.rs` has a table for the iPhone. The server encodes what is not in it, AV1 and Dolby Vision 5 among them.
+- **Locked screen and Picture in Picture.** A film that plays goes on: behind the locked screen with its sound, on the Home Screen in Picture in Picture. A film that is paused out of sight gives its stream back after 20 seconds, because nothing keeps a silent app running. Play, or coming back, opens it again at its place. `VideoPresence` tells a closed film from a floating one, and `TVWatch` tells one that plays out of sight from one that got stuck.
+- **Subtitles.** The text subtitles of a film are in the menu of the player, as on an Apple TV (`tvos/README.md`). The app says when they are loading, when they did not load, when a film has none, and when they are pictures, which cannot be shown.
+- **Not yet:** the choice of the sound, AirPlay of the picture. The app says so about the sound when a film has more than one. After an episode the phone neither plays the next one nor offers it under Continue watching: that list asks Jellyfin only for what was begun. Telling Jellyfin of the episode would not change this by itself.
 
 ## Without a player
 

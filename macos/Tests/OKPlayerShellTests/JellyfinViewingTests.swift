@@ -793,6 +793,28 @@ final class JellyfinViewingTests: XCTestCase {
 }
 
 extension JellyfinViewingTests {
+    /// #1787: the name of the place can be a former one, so the core says which file it is in.
+    func testThePageChoosesTheFileThatTheKeptPlaceIsIn() throws {
+        let row = #"{"id":"film","title":"Two cuts","kind":"Movie","duration":7200,"position":900,"progress":0.125,"artwork":false,"multiple":true,"edition":"former"}"#
+        let item = try JSONDecoder().decode(JellyfinTitle.self, from: Data(row.utf8))
+        let versions = try JSONDecoder().decode([JellyfinVersion].self, from: Data(#"""
+        [{"id":"a","label":"MP4","revision":"one"},{"id":"b","label":"MKV","revision":"two","kept":true}]
+        """#.utf8))
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: [item]))
+            case "details":
+                let page = MovieDetails(key: "film", director: nil, certificate: nil, community: nil, critic: nil,
+                                        links: [], cast: [], crew: [], chapters: [])
+                reply(JellyfinReply(details: page, multiple: true, versions: versions))
+            default: break
+            }
+        }
+        library.selectViewing(item)
+        library.loadDetails(item)
+        XCTAssertEqual(library.chosen?.id, "b")
+    }
+
     func testVerifiedCopyUsesChosenFileAndCancelsWhenPrivacyChanges() {
         let item = movie()
         let file = profile.appendingPathComponent("selected.mkv")

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generate the project, run the tests and build OK Player Remote.
 #
-#   ./build.sh library     Only the pairing library, which `swift test` needs too
+#   ./build.sh library     Only the Rust library, which `swift test` needs too
 #   ./build.sh simulator   Debug build for the simulator
 #   ./build.sh device      Release build with automatic development signing;
 #                          needs OKP_IOS_TEAM_ID in the environment
@@ -11,9 +11,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p Generated
 
-# rust/crates/okp-pairing for the Mac (tests), the phone and its simulator, in one framework.
+# One framework for the Mac (tests), the phone and its simulator. The app also plays its own library
+# with rust/crates/okp-ffi, which has all of okp-pairing inside. A second copy beside it would define
+# hundreds of symbols twice, so the phone gets okp-ffi alone. The tests need only the pairing.
 library() {
-  local target out=Generated/OkpPairing.xcframework headers=Generated/okp-pairing parts=()
+  local target crate out=Generated/OkpPairing.xcframework headers=Generated/okp-pairing parts=()
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/.build-rust}" IPHONEOS_DEPLOYMENT_TARGET=17.0
   # With a macOS target set, rustc cannot load the crate's own macros.
   unset SDKROOT MACOSX_DEPLOYMENT_TARGET
@@ -21,10 +23,17 @@ library() {
   cp ../rust/crates/okp-pairing/include/okp_pairing.h "$headers/"
   printf 'module OkpPairing {\n  header "okp_pairing.h"\n  export *\n}\n' > "$headers/module.modulemap"
   for target in aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim; do
-    cargo rustc --quiet --locked --manifest-path ../rust/Cargo.toml -p okp-pairing --release --lib \
+    crate=okp-ffi
+    if [[ $target = *-darwin ]]; then crate=okp-pairing; fi
+    cargo rustc --quiet --locked --manifest-path ../rust/Cargo.toml -p "$crate" --release --lib \
       --crate-type staticlib --target "$target"
-    parts+=(-library "$CARGO_TARGET_DIR/$target/release/libokp_pairing.a" -headers "$headers")
+    parts+=(-library "$CARGO_TARGET_DIR/$target/release/lib${crate/-/_}.a" -headers "$headers")
   done
+  python3 - "$CARGO_TARGET_DIR/aarch64-apple-ios/release" <<'PY'
+import pathlib, shutil, sys
+headers = pathlib.Path(sys.argv[1]).glob('build/okp-ffi-*/out/okp_core.h')
+shutil.copyfile(max(headers, key=lambda file: file.stat().st_mtime), 'Generated/okp_core.h')
+PY
   rm -rf "$out"
   xcodebuild -quiet -create-xcframework "${parts[@]}" -output "$out"
 }

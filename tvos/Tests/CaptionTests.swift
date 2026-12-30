@@ -1,0 +1,66 @@
+import XCTest
+@testable import TVSession
+
+final class CaptionTests: XCTestCase {
+    func testTheNoteFollowsTheTrackOfTheViewerAndDoesNotStay() {
+        var watch = TVCaptionWatch()
+        let start = ContinuousClock.now
+        let loading = TVCaptions(tracks: 2, loading: true)
+        XCTAssertNil(watch.look(loading, chosen: false, shown: true, at: start).note)
+        XCTAssertEqual(watch.look(loading, chosen: true, shown: true, at: start).note, TVCaptionWatch.loading)
+        let failed = TVCaptions(tracks: 2, failed: true)
+        XCTAssertEqual(watch.look(failed, chosen: true, shown: true, at: start).note, TVCaptionWatch.failed)
+        XCTAssertEqual(watch.look(failed, chosen: true, shown: true, at: start + .seconds(7)).note, TVCaptionWatch.failed)
+        XCTAssertNil(watch.look(failed, chosen: true, shown: true, at: start + .seconds(9)).note)
+        // Off and on again: a second failure is told again.
+        XCTAssertNil(watch.look(failed, chosen: false, shown: true, at: start + .seconds(20)).note)
+        XCTAssertEqual(watch.look(failed, chosen: true, shown: true, at: start + .seconds(21)).note, TVCaptionWatch.failed)
+    }
+
+    func testATextThatWasNeverSeenLoadingIsStillReadAgainOnce() {
+        var watch = TVCaptionWatch()
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1), chosen: true, shown: true).again)
+        XCTAssertTrue(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: true).again)
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: true).again)
+    }
+
+    func testATextThatComesBeforeThePictureWaitsForIt() {
+        var watch = TVCaptionWatch()
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: false).again)
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: false).again)
+        XCTAssertTrue(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: true).again)
+        XCTAssertFalse(watch.look(TVCaptions(tracks: 1, late: 1), chosen: true, shown: true).again)
+    }
+
+    func testAVideoWithoutSubtitlesSaysWhy() {
+        XCTAssertNil(TVCaptions(tracks: 1, pictures: 3).absence)
+        XCTAssertEqual(TVCaptions().absence, "None for this video")
+        XCTAssertEqual(TVCaptions(pictures: 2).absence, "Pictures only")
+        XCTAssertNil(TVLacks().sentence)
+        XCTAssertNil(TVLacks(captions: TVCaptions(tracks: 1, pictures: 3)).sentence)
+        XCTAssertEqual(TVLacks(captions: TVCaptions()).sentence, "This video has no subtitles.")
+        XCTAssertEqual(TVLacks(captions: TVCaptions(pictures: 2), sounds: true).sentence,
+                       "The subtitles of this video are pictures, which this iPhone cannot show. "
+                           + "This iPhone plays only the first audio track yet.")
+    }
+
+    func testTwoTracksOfALanguageNeedAMenuOfTheirOwn() {
+        func isOwn(_ languages: String?..., forced: String...) -> Bool {
+            TVCaptionMenu.isOwn(languages.map { ($0, false) } + forced.map { ($0, true) })
+        }
+        XCTAssertFalse(isOwn())
+        XCTAssertFalse(isOwn("en", "ru", "he", nil))
+        XCTAssertTrue(isOwn("ru", "en", "en"))
+        XCTAssertTrue(isOwn("en", "en-US"))
+        XCTAssertTrue(isOwn(nil, nil))
+        XCTAssertTrue(isOwn(nil, "und"))
+        XCTAssertFalse(isOwn("en", forced: "en"))
+    }
+
+    func testTheReplyOfTheCoreIsRead() throws {
+        let reply = #"{"times":{"master":3},"captions":{"tracks":2,"pictures":1,"loading":true,"failed":false,"late":4}}"#
+        let read = try JSONDecoder().decode(TVReply.self, from: Data(reply.utf8))
+        XCTAssertEqual(read.captions, TVCaptions(tracks: 2, pictures: 1, loading: true, late: 4))
+        XCTAssertNil(try JSONDecoder().decode(TVReply.self, from: Data(#"{"captions":null}"#.utf8)).captions)
+    }
+}

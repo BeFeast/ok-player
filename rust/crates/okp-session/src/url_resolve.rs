@@ -102,6 +102,18 @@ impl ResolveCompletion {
     pub fn is_authenticated(&self) -> bool {
         self.signed_in
     }
+
+    /// Play the AV1 track in the place of the H.264 one. False without one.
+    pub fn choose_av1(&mut self) -> bool {
+        let chosen = self
+            .outcome
+            .as_mut()
+            .is_ok_and(ResolvedUrlStream::choose_av1);
+        if chosen {
+            self.probed_tracks = None; // the first bytes are of the other track
+        }
+        chosen
+    }
 }
 
 struct ActiveResolution {
@@ -5757,6 +5769,7 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
             media_ext: None,
             audio_ext: None,
             video_height: None,
+            av1: None,
         }
     }
 

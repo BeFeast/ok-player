@@ -90,6 +90,24 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @MainActor lazy var jellyfinSubtitlePreloader = JellyfinSubtitlePreloader()
     @MainActor lazy var jellyfinSubtitleListing = JellyfinSubtitleListing()
     @MainActor lazy var jellyfinSubtitleMemory = JellyfinSubtitleMemory()
+    @MainActor lazy var scribeJobs: ScribeJobs = {
+        let directory = SessionConfig.forApp().configDir
+        let jobs = ScribeJobs(directory: directory)
+        jobs.route = { ScribeRoute.load(from: URL(fileURLWithPath: directory, isDirectory: true)) }
+        jobs.privateSession = { [weak self] in self?.client?.store.privateSession ?? true }
+        jobs.video = { [weak self] in
+            guard let snapshot = self?.client?.store.snapshot,
+                  snapshot.status == .playing || snapshot.status == .paused,
+                  let source = snapshot.source, source.isYouTubeVideoPage else { return nil }
+            return source.location
+        }
+        jobs.attach = { [weak self] url in
+            guard case .accepted? = self?.tracks.addSubtitle(url) else { return false }
+            return true
+        }
+        jobs.tell = { [weak self] in self?.statusLayer.show(toast: $0, dwell: Toast.sentenceDwell) }
+        return jobs
+    }()
     /// The commands now sent are the memory's own, not the viewer's.
     var restoringSubtitles = false
     @MainActor lazy var focus = FocusOverlay()
@@ -514,6 +532,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         osc.mediaTitle = { [weak behaviour] in behaviour?.titleChrome.title }
         if shouldRunSystemIntegration {
+            // What was sent before the player was closed.
+            MainActor.assumeIsolated { scribeJobs.follow() }
             system.acceptsRemotePlaylistModes = verification?.control != "remote_playlist_modes_disabled"
             system.playlist = playlist
             system.onArtwork = { [weak self] source, image in
@@ -1049,6 +1069,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         history.showWaiting(client.store.privateSession ? nil : client.store.playlist.waiting)
         if browser.chrome.queueShown { browser.chrome.playlist = client.store.playlist }
         system.privateSession = client.store.privateSession
+        if shouldRunSystemIntegration { MainActor.assumeIsolated { scribeJobs.playbackChanged() } }
         if shouldRunSystemIntegration {
             system.update(client.store.snapshot, guestQueue: client.store.playlist.guest == true)
         }
@@ -1161,6 +1182,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Close, then destroy the render context, then free the session.
     func shutdown() {
         guard !shuttingDown else { return }; shuttingDown = true
+        MainActor.assumeIsolated { scribeJobs.stop() }
         remote.shutDown()
         statusLayer.query = nil
         statusLayer.refresh()

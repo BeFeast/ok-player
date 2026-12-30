@@ -669,13 +669,23 @@ fn a_language_has_one_name_whatever_the_film_or_the_server_calls_it() {
         ("cze", "cs"),
         ("mac", "mkd"),
     ] {
-        assert!(name_of(Some(one)).is_some());
-        assert_eq!(name_of(Some(one)), name_of(Some(other)), "{one}");
+        assert!(Language::name_of_tag(Some(one)).is_some());
+        assert_eq!(
+            Language::name_of_tag(Some(one)),
+            Language::name_of_tag(Some(other)),
+            "{one}"
+        );
     }
-    assert_ne!(name_of(Some("ru")), name_of(Some("uk")));
-    assert_eq!(name_of(Some("x-klingon")).as_deref(), Some("x"));
+    assert_ne!(
+        Language::name_of_tag(Some("ru")),
+        Language::name_of_tag(Some("uk"))
+    );
+    assert_eq!(
+        Language::name_of_tag(Some("x-klingon")).as_deref(),
+        Some("x")
+    );
     for nothing in ["und", "", " ", "zxx", "mul"] {
-        assert_eq!(name_of(Some(nothing)), None);
+        assert_eq!(Language::name_of_tag(Some(nothing)), None);
     }
 }
 
@@ -1456,4 +1466,26 @@ fn a_chosen_track_that_is_gone_leaves_its_kind_also_after_a_restart() {
     assert!(std::fs::read_to_string(&file).unwrap().contains("rank"));
     player.choose(Some(5));
     assert!(!std::fs::read_to_string(&file).unwrap().contains("rank"));
+}
+
+/// #1760: a film opens again with the subtitles off, as it was left, and nothing chosen by a page.
+#[test]
+fn a_film_that_opens_without_subtitles_still_gets_the_remembered_ones() {
+    let mut player = Player::new("he,heb");
+    player.open(&["eng"]);
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    let russian = player.now.tracks.last().unwrap().id;
+    player.choose(Some(russian));
+    let kept = player.kept("film");
+    assert_eq!(kept, sidecar(RUSSIAN));
+    let listing = player.listing();
+    player.open_with(&["eng"], None);
+    player.now.selected = None;
+    player.now.listing = Some(listing);
+    player.look();
+    player.arrive(HEBREW);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(russian));
+    assert_eq!(player.kept("film"), kept);
 }

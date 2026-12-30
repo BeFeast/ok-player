@@ -389,7 +389,7 @@ pub(crate) fn open_clear_history_dialog(
     content.append(&command_dialog_title("Clear watch history?"));
 
     let message = gtk::Label::new(Some(
-        "This removes all resume positions, Continue Watching entries, bookmarks, your added chapters, and what you watched or marked as viewed on the YouTube page. This can’t be undone.",
+        "This removes all resume positions, Continue Watching entries, bookmarks, your added chapters, what you watched or marked as viewed on the YouTube page, and the list and transcripts of the videos you sent to Scribe. What Scribe has stays there. This can’t be undone.",
     ));
     message.set_xalign(0.0);
     message.set_wrap(true);

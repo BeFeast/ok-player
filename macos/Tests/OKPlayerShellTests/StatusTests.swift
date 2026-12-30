@@ -54,6 +54,11 @@ final class StatusTests: XCTestCase {
         // Dismissing again changes nothing.
         toast.dismiss()
         XCTAssertEqual(shown.count, 3)
+        // A sentence that is told once stays longer, and the next confirmation does not.
+        toast.show("A sentence to read", dwell: Toast.sentenceDwell)
+        XCTAssertEqual(timer.delay, Toast.sentenceDwell)
+        toast.show("Volume 85%")
+        XCTAssertEqual(timer.delay, Toast.dwell)
     }
 
     func testAToastIsOneLineAndAnEmptyOneIsNotShown() {

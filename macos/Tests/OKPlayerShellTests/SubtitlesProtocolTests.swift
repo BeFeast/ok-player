@@ -135,6 +135,7 @@ final class SubtitlesProtocolTests: XCTestCase {
         XCTAssertEqual(styleItem?.detail, view.presetStatus)
 
         XCTAssertEqual(items.first { $0.action == .openSubtitleServices }?.enabled, true)
+        XCTAssertEqual(items.first { $0.action == .openTranscription }?.title, "Transcribe with Scribe…")
         XCTAssertEqual(items.first { $0.action == .openScenes }?.enabled, true)
         XCTAssertEqual(items.first { $0.action == .replayDialogue }?.enabled, true)
         XCTAssertEqual(items.first { $0.action == .secondaryOnPause(enabled: true) }?.checked, false)

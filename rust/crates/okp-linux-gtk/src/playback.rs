@@ -1164,6 +1164,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     }
     state.queue_resume.set_private(enabled);
     if !enabled {
+        okp_core::jellyfin::private_session_over();
         crate::queue_resume::private_session_switched(state, false);
     }
     state.karaoke.set_private(enabled);
@@ -1266,10 +1267,13 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     // the currently open file from re-applying data that no longer exists.
     state.pending_resume = None;
     state.pending_preferences = None;
+    // And the videos that were sent to Scribe, with their texts.
+    let sent = state.scribe_send.clear();
     if !films_cleared {
         return Err(std::io::Error::other("a place in a Jellyfin film stays"));
     }
     subtitles?;
+    sent?;
     Ok(removed)
 }
 

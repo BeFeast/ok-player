@@ -4,6 +4,7 @@
 //! Credentials and audio never enter replies.
 use crate::{
     jellyfin, nfo_metadata,
+    scribe_jobs::{Job, Reason, ScribeJobs, State, Upload},
     scribe_subtitles::{
         self, ScribeSubtitleConfig, ScribeSubtitleContext, ScribeSubtitleRequest,
         ScribeSubtitleState,
@@ -26,6 +27,7 @@ use std::{
 use ureq::http::{HeaderValue, Uri};
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
+const ALREADY_SENT: &str = "This video is already at Scribe. Its text comes by itself.";
 const INVALID: &str = "Check the subtitle request and try again.";
 const MEDIA: &str = "Open a local media file first.";
 const PROTECTED: &str = "Online subtitle services are unavailable in a private session.";
@@ -34,6 +36,16 @@ const CHANGED: &str = "The SRT changed after preview. Choose it again to review 
 const NO_CUES: &str = "No readable timed subtitles were found.";
 const SERVER: &str = "Enter the HTTPS origin of your Scribe server, without a path or credentials.";
 const BAD_REPLY: &str = "Unexpected Scribe response. Check your server address.";
+const MISSING: &str =
+    "No matching job or timed transcript. Some Scribe transcripts have no timestamps.";
+/// The whole sound left, and no answer came that says what became of it.
+const UNSURE: &str =
+    "Scribe may have received this video. Check its library before you send it again.";
+const NOT_KEPT: &str = "Nothing was sent: the player could not write down what it sends. Check the free space and the permissions of its settings folder.";
+const DENIED: &str = "Scribe denied access. Check the token and transcript owner.";
+const LAN_UNREACHABLE: &str = "Could not reach Scribe on the trusted network.";
+const LAN_DENIED: &str =
+    "Scribe did not confirm trusted network access. Check your network or use a token.";
 const UNREACHABLE: &str = "Could not reach Scribe. Check the server and connection.";
 const PRIVATE_ADDRESS: &str = "Check the private network address for this Scribe server.";
 const TOO_LARGE: &str = "The subtitle file exceeds 8 MiB.";
@@ -102,6 +114,9 @@ enum Action {
         start: String,
         end: String,
         duration: f64,
+        /// The viewer has been told what is known of this video, and sends it all the same.
+        #[serde(default)]
+        again: bool,
     },
     Upload {
         server: String,
@@ -133,7 +148,7 @@ impl Default for Providers {
 }
 
 /// Fetch the audio of a public video page into the given empty staging
-/// directory and return the M4A file inside it. The flag is set on Cancel.
+/// directory and return the M4A or WebM file inside it. The flag is set on Cancel.
 /// The shell supplies the cookie-free extractor; tests supply a fixture.
 pub type TranscriptionAudio =
     Box<dyn Fn(&str, &Path, &AtomicBool) -> std::result::Result<PathBuf, &'static str> + Send>;
@@ -142,6 +157,7 @@ pub type TranscriptionAudio =
 /// only the public title, as the upload file name, reaches Scribe.
 struct YouTubeItem {
     page: String,
+    title: Option<String>,
     upload_name: String,
     audio: TranscriptionAudio,
 }
@@ -153,6 +169,7 @@ pub struct SubtitleServices {
     upload: Option<UploadPlan>,
     stream: Option<String>,
     youtube: Option<YouTubeItem>,
+    jobs: Option<ScribeJobs>,
     cancel: Arc<AtomicBool>,
     releases: Vec<Release>,
 }
@@ -174,6 +191,7 @@ struct UploadPlan {
     start: f64,
     end: f64,
     audio: Option<tempfile::TempPath>,
+    again: bool,
 }
 
 struct Preview {
@@ -206,11 +224,25 @@ impl SubtitleServices {
         Some(Self {
             youtube: Some(YouTubeItem {
                 page,
+                title: is_video_title(title).then(|| title.trim().to_owned()),
                 upload_name: upload_name(title),
                 audio,
             }),
             ..Self::default()
         })
+    }
+
+    /// Keep what is sent for a YouTube video in this directory of the player.
+    pub fn remember_in(&mut self, directory: &Path) {
+        self.jobs = Some(ScribeJobs::new(directory));
+    }
+
+    /// The job that this video has, or may have, at `server` already.
+    fn known(&self, server: &str) -> Result<Option<Job>> {
+        let (Some(jobs), Some(item)) = (&self.jobs, &self.youtube) else {
+            return Ok(None);
+        };
+        jobs.find(&item.page, server).map_err(|_| NOT_KEPT)
     }
 
     /// Set from any thread to stop the running audio fetch or upload.
@@ -473,10 +505,32 @@ impl SubtitleServices {
                     start,
                     end,
                     duration,
+                    again,
                 },
             ) => {
                 let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
                 self.cancel.store(false, Ordering::Release);
+                // It may be paid for already. The viewer sees it instead of a new question.
+                if let Some(mut job) = self.known(&client.base)?.filter(|_| !again) {
+                    if let Some(jobs) = &self.jobs {
+                        if let Some(ip) = trusted_ip.filter(|ip| job.ip != Some(*ip)) {
+                            jobs.reachable_at(&job, ip).map_err(|_| NOT_KEPT)?;
+                            job.ip = trusted_ip;
+                        } else if trusted_ip.is_none() && job.is_unfound() {
+                            // With this token it may be found.
+                            jobs.look_again(&job).map_err(|_| NOT_KEPT)?;
+                            job = self.known(&client.base)?.ok_or(NOT_KEPT)?;
+                        }
+                    }
+                    if let Some(doubt) = doubt(&job) {
+                        return Ok(doubt);
+                    }
+                    return Ok(json!({
+                        "known":job.job,
+                        "ready":job.state == State::Ready,
+                        "lasting":job.ip.is_some(),
+                    }));
+                }
                 if youtube {
                     // The whole video is fetched once; there is no clip interval.
                     if !(1.0..=14_400.0).contains(&duration) {
@@ -489,6 +543,7 @@ impl SubtitleServices {
                         start: 0.0,
                         end: duration,
                         audio: None,
+                        again,
                     });
                     return Ok(json!({"origin":client.base,"start":0.0,"end":duration}));
                 }
@@ -510,6 +565,7 @@ impl SubtitleServices {
                     start,
                     end,
                     audio: None,
+                    again: false,
                 });
                 return Ok(json!({"origin":client.base,"start":start,"end":end}));
             }
@@ -573,8 +629,43 @@ impl SubtitleServices {
                 let name = self
                     .youtube
                     .as_ref()
-                    .map_or("audio.m4a", |item| item.upload_name.as_str());
-                return job_reply(&client.upload(file, name, &self.cancel)?, None);
+                    .map_or("audio", |item| item.upload_name.as_str());
+                let known = self.known(&client.base)?;
+                if !plan.again && known.is_some_and(|job| job.state != State::Failed) {
+                    return Err(ALREADY_SENT);
+                }
+                let (Some(jobs), Some(item)) = (&self.jobs, &self.youtube) else {
+                    let bytes = client
+                        .upload(file, name, &self.cancel)
+                        .map_err(Lost::reason)?;
+                    return job_reply(&bytes, None);
+                };
+                // Written before the first byte leaves: a lost answer must not cost twice.
+                let before = jobs
+                    .sending(Upload {
+                        video: &item.page,
+                        server: &client.base,
+                        title: item.title.as_deref(),
+                        ip: trusted_ip,
+                    })
+                    .map_err(|_| NOT_KEPT)?;
+                let answer = client
+                    .upload(file, name, &self.cancel)
+                    .and_then(|bytes| job_reply(&bytes, None).map_err(Lost::Unsure));
+                let mut reply = match answer {
+                    Ok(reply) => reply,
+                    Err(Lost::No(reason)) => {
+                        let _ = jobs.not_sent(&item.page, &client.base, before);
+                        return Err(reason);
+                    }
+                    Err(Lost::Unsure(_)) => return Ok(json!({"error":UNSURE,"doubt":"unsure"})),
+                };
+                // The job exists either way. If it could not be kept, the viewer is told.
+                let id = reply["job"].as_u64().unwrap_or_default();
+                let kept = jobs.accepted(&item.page, &client.base, id);
+                reply["remembered"] = kept.unwrap_or(false).into();
+                reply["lasting"] = trusted_ip.is_some().into();
+                return Ok(reply);
             }
             (media, Action::Job { server, token, id }) => {
                 let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
@@ -588,6 +679,257 @@ impl SubtitleServices {
         let reply = preview.describe()?;
         self.preview = Some(preview);
         Ok(reply)
+    }
+}
+
+/// What the viewer has to know before this video is sent once more, if there is anything. Every
+/// shell shows the message and sends only when the viewer then asks for it.
+fn doubt(job: &Job) -> Option<Value> {
+    const AGAIN: &str = "Sending it again may cost money again.";
+    let (doubt, what) = match (job.state, job.reason) {
+        (State::Sending, _) => (
+            "unsure",
+            "An earlier upload ended without an answer, so Scribe may have this video. Check its queue.".to_owned(),
+        ),
+        (State::Waiting, _) if job.is_silent() => (
+            "silent",
+            format!(
+                "Scribe got this video more than a week ago and has not finished job {}. Check its queue.",
+                job.job
+            ),
+        ),
+        (State::Waiting, _) if job.is_unfound() => (
+            "missing",
+            format!(
+                "Scribe does not find job {} with this token. Enter the token that the video was sent with, or check its queue.",
+                job.job
+            ),
+        ),
+        (State::Failed, reason) => {
+            ("failed", reason.unwrap_or(Reason::Failed).message("this video"))
+        }
+        (State::Waiting | State::Ready, _) => return None,
+    };
+    Some(json!({"doubt":doubt, "job":job.job, "message":format!("{what} {AGAIN}")}))
+}
+
+/// Ask Scribe about one remembered job, and keep its text when it is there. Blocking. The caller
+/// has checked that no private session is on, and sets `stop` when one begins. A failed request
+/// leaves the job as it is; an answer after which no text can come ends it.
+pub fn follow(
+    jobs: &ScribeJobs,
+    job: &Job,
+    token: &str,
+    trusted_ip: Option<std::net::Ipv4Addr>,
+    stop: &AtomicBool,
+) -> Result<State> {
+    const SAVE: &str = "Could not save the finished transcript on this computer.";
+    let client = Scribe::new(None, false, &job.server, token, trusted_ip)?;
+    let mut job = job.clone();
+    let get = |path: String| match client.get(&path) {
+        _ if stop.load(Ordering::Acquire) => Err(PROTECTED),
+        answer => answer,
+    };
+    let reply = job_reply(&get(format!("/jobs/{}", job.job))?, Some(job.job))?;
+    let text = match (reply["transcript"].as_u64(), reply["status"].as_str()) {
+        (Some(id), _) => {
+            job.transcript = Some(id);
+            let bytes = get(format!("/transcripts/{id}/segments.json"))?;
+            convert(&bytes, Some(id), 0.0).map_err(|reason| match reason {
+                NO_CUES => Reason::Silent,
+                _ => Reason::Timing,
+            })
+        }
+        (None, Some("failed" | "done")) => Err(Reason::Failed),
+        _ => {
+            jobs.unfinished(&job).map_err(|_| SAVE)?;
+            return Ok(State::Waiting);
+        }
+    };
+    let text = text.as_deref().map_err(|reason| *reason);
+    jobs.finished(&job, text).map_err(|_| SAVE)?;
+    Ok(text.map_or(State::Failed, |_| State::Ready))
+}
+
+/// A way into a server: with a token, or from the network that it trusts, at this address.
+type Way<'a> = (&'a str, Option<std::net::Ipv4Addr>);
+
+/// Ask by one way after another until one gets an answer about the job. Another account, a wrong
+/// token or a network that is away says nothing about the other way. Without an answer: what each
+/// way said, and whether it was the trusted network.
+fn by_any_way<'a>(
+    ways: [Option<Way<'a>>; 2],
+    mut ask: impl FnMut(Way<'a>) -> Result<State>,
+) -> std::result::Result<State, Vec<(bool, &'static str)>> {
+    let mut said = Vec::new();
+    for way in ways.into_iter().flatten() {
+        match ask(way) {
+            Ok(state) => return Ok(state),
+            Err(reason) => said.push((way.1.is_some(), reason)),
+        }
+    }
+    Err(said)
+}
+
+/// What a shell asks about the remembered jobs of the player in `directory`. Blocking when it
+/// follows them. A private session gets no answer, and one that begins meanwhile sets `stop`:
+/// then nothing more is asked or written. Removing is always allowed.
+pub fn jobs_request(directory: &Path, request: &[u8], stop: &AtomicBool) -> Value {
+    #[derive(Deserialize)]
+    #[serde(tag = "action", rename_all = "snake_case")]
+    enum Ask {
+        /// The job of one video, and the file with its text when it is there. At one server, or
+        /// else the one to tell about.
+        Of {
+            video: String,
+            server: Option<String>,
+        },
+        /// Remove what is known of one video, and its text.
+        Forget { video: String },
+        /// Remove the whole list and all texts.
+        Clear,
+        /// Ask Scribe about the jobs whose text is not here.
+        Follow {
+            /// Tokens that the viewer entered in this run, by server.
+            #[serde(default)]
+            tokens: std::collections::HashMap<String, String>,
+            /// The server that lets this network in, and its address.
+            trusted_server: Option<String>,
+            trusted_ip: Option<std::net::Ipv4Addr>,
+        },
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        private: bool,
+        #[serde(flatten)]
+        ask: Ask,
+    }
+    let Ok(Envelope { private, ask }) = serde_json::from_slice(request) else {
+        return json!({"error":INVALID});
+    };
+    let jobs = ScribeJobs::new(directory);
+    let page = |video: &str| YoutubeVideo::from_page(video, None, None).map(|v| v.page_url);
+    let removed = |done: io::Result<()>| match done {
+        Ok(()) => json!({}),
+        Err(_) => json!({"error":"Could not remove the transcripts on this computer."}),
+    };
+    match ask {
+        Ask::Forget { video } => {
+            page(&video).map_or(json!({"error":INVALID}), |page| removed(jobs.forget(&page)))
+        }
+        Ask::Clear => removed(jobs.clear()),
+        _ if private => json!({"error":PROTECTED}),
+        Ask::Of { video, server } => {
+            let page = page(&video);
+            let job = page.and_then(|page| match server {
+                Some(server) => jobs.at(&page, &https_origin(&server).ok()?.0),
+                None => jobs.of(&page),
+            });
+            let Some(job) = job else {
+                return json!({});
+            };
+            let mut reply = json!({
+                "job":job.job, "state":job.state, "path":jobs.text_of(&job), "transcript":job.transcript,
+            });
+            // In the same words as before another sending. The player goes on asking about a job that
+            // is still there; one on its way has no answer yet.
+            if let Some(doubt) = doubt(&job).filter(|_| job.state != State::Sending) {
+                reply["doubt"] = doubt["doubt"].clone();
+                reply["message"] = doubt["message"].clone();
+            }
+            reply
+        }
+        Ask::Follow {
+            tokens,
+            trusted_server,
+            trusted_ip,
+        } => {
+            // As the jobs name it: a shell may hold the address as it was typed.
+            let name = |server: &str| {
+                https_origin(server).map_or(String::new(), |(base, _)| base.to_ascii_lowercase())
+            };
+            let tokens: std::collections::HashMap<_, _> = tokens
+                .iter()
+                .map(|(server, token)| (name(server), token.as_str()))
+                .collect();
+            let trusted = trusted_server.as_deref().map(name);
+            let mut ended = Vec::new();
+            // What did not work with a server in this round, by the way in: with a token or not.
+            let mut failed = std::collections::HashMap::<(String, bool), &'static str>::new();
+            let mut denied = std::collections::BTreeMap::<String, &'static str>::new();
+            for job in jobs.due() {
+                let server = name(&job.server);
+                let token = tokens.get(&server).map(|token| (*token, None));
+                let here = trusted_ip.filter(|_| trusted.as_ref() == Some(&server));
+                let network = here.or(job.ip).map(|ip| ("", Some(ip)));
+                // The way it was sent comes first. Without any the job stays as it is.
+                let ways = if job.trusted {
+                    [network, token]
+                } else {
+                    [token, network]
+                };
+                let answer = by_any_way(ways, |(token, ip)| {
+                    if stop.load(Ordering::Acquire) {
+                        return Err(PROTECTED);
+                    }
+                    let way = (server.clone(), ip.is_none());
+                    if let Some(reason) = failed.get(&way) {
+                        return Err(*reason);
+                    }
+                    let answer = follow(&jobs, &job, token, ip, stop);
+                    // The others at this server need not wait for the same answer.
+                    if let Err(reason @ (DENIED | LAN_DENIED | UNREACHABLE | LAN_UNREACHABLE)) =
+                        answer
+                    {
+                        failed.insert(way, reason);
+                    }
+                    answer
+                });
+                if stop.load(Ordering::Acquire) {
+                    return json!({"error":PROTECTED});
+                }
+                let reason = match answer {
+                    Ok(State::Failed) => {
+                        let now = jobs.at(&job.video, &job.server);
+                        now.and_then(|job| job.reason).unwrap_or(Reason::Failed)
+                    }
+                    Ok(_) => continue,
+                    Err(said) => {
+                        let refusal = |(_, reason): &&(bool, &'static str)| {
+                            matches!(*reason, DENIED | LAN_DENIED)
+                        };
+                        if let Some((_, reason)) = said.iter().rfind(refusal) {
+                            denied.insert(server, *reason);
+                        }
+                        // Only the way it was sent can tell that the job is gone.
+                        if !said.contains(&(job.trusted, MISSING))
+                            || !jobs.missing(&job).unwrap_or(false)
+                            || jobs.finished(&job, Err(Reason::Gone)).is_err()
+                        {
+                            continue;
+                        }
+                        Reason::Gone
+                    }
+                };
+                ended.push(json!({
+                    "video":job.video,
+                    "job":job.job,
+                    "message":reason.message(&job.name()),
+                }));
+            }
+            let mut reply = json!({"waiting":jobs.waiting().len()});
+            if !ended.is_empty() {
+                reply["ended"] = ended.into();
+            }
+            if !denied.is_empty() {
+                // The viewer has to do something: another token, or another network.
+                reply["denied"] = denied
+                    .into_iter()
+                    .map(|(server, message)| json!({"server":server,"message":message}))
+                    .collect();
+            }
+            reply
+        }
     }
 }
 
@@ -865,6 +1207,22 @@ fn transcript_id(base: &str, reference: &str) -> Result<u64> {
         .ok_or("Enter a transcript ID or a transcript link from this Scribe server.")
 }
 
+/// An upload that brought no job.
+#[derive(Debug, PartialEq, Eq)]
+enum Lost {
+    /// Scribe did not get the whole sound, or refused it.
+    No(&'static str),
+    /// It may have it.
+    Unsure(&'static str),
+}
+
+impl Lost {
+    fn reason(self) -> &'static str {
+        let (Self::No(reason) | Self::Unsure(reason)) = self;
+        reason
+    }
+}
+
 struct Scribe {
     base: String,
     auth: Option<HeaderValue>,
@@ -1010,7 +1368,7 @@ impl Scribe {
             .timeout_global(Some(Duration::from_secs(8)))
             .build()
             .call()
-            .map_err(|_| "Could not reach Scribe on the trusted network.")?;
+            .map_err(|_| LAN_UNREACHABLE)?;
         verify_lan_identity(response)?;
         Ok(agent)
     }
@@ -1026,33 +1384,38 @@ impl Scribe {
         Self::read(request.call())
     }
 
-    fn upload(&self, audio: &Path, name: &str, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    fn upload(
+        &self,
+        audio: &Path,
+        name: &str,
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Vec<u8>, Lost> {
         const AUDIO: &str = "Could not read the extracted audio. Select a shorter interval.";
-        if !audio.is_absolute()
-            || !audio.is_file()
-            || audio.extension().is_none_or(|ext| ext != "m4a")
-        {
-            return Err(AUDIO);
+        if !audio.is_absolute() || !audio.is_file() || sound_type(audio).is_none() {
+            return Err(Lost::No(AUDIO));
         }
-        let file = File::open(audio).map_err(|_| AUDIO)?;
-        let length = file.metadata().map_err(|_| AUDIO)?.len();
+        let (extension, mime) = sound_type(audio).ok_or(Lost::No(AUDIO))?;
+        let file = File::open(audio).map_err(|_| Lost::No(AUDIO))?;
+        let length = file.metadata().map_err(|_| Lost::No(AUDIO))?.len();
         if !(1..=256 * 1024 * 1024).contains(&length) {
-            return Err(AUDIO);
+            return Err(Lost::No(AUDIO));
         }
         let boundary = format!("okp-{}", uuid::Uuid::new_v4().simple());
-        let (head, tail) = multipart(&boundary, name);
+        let (head, tail) = multipart(&boundary, &format!("{name}.{extension}"), mime);
         let total = length + (head.len() + tail.len()) as u64;
         let mut body = Cancelable {
             inner: io::Cursor::new(head)
                 .chain(file.take(length))
                 .chain(io::Cursor::new(tail)),
             cancel,
+            left: total,
         };
         if cancel.load(Ordering::Acquire) {
-            return Err(CANCELED);
+            return Err(Lost::No(CANCELED));
         }
         let mut request = self
-            .agent(300)?
+            .agent(300)
+            .map_err(Lost::No)?
             .post(format!("{}/jobs/upload", self.base))
             .header("Accept", "application/json")
             .header(
@@ -1066,11 +1429,19 @@ impl Scribe {
         let reply = request.send(ureq::SendBody::from_reader(&mut body));
         // A stopped body never completes the upload, so Scribe creates no job. A Cancel that
         // came after the whole body is too late: the job exists and must not be lost.
-        let accepted = matches!(&reply, Ok(reply) if matches!(reply.status().as_u16(), 200 | 201));
+        let status = reply.as_ref().map_or(0, |reply| reply.status().as_u16());
+        let accepted = matches!(status, 200 | 201);
+        // A server that fails after the whole body may have stored it first.
+        let refused = matches!(status, 300..=499);
+        let unsure = body.left == 0 && !refused;
         if cancel.load(Ordering::Acquire) && !accepted {
-            return Err(CANCELED);
+            return Err(if unsure {
+                Lost::Unsure(CANCELED)
+            } else {
+                Lost::No(CANCELED)
+            });
         }
-        Self::read(reply)
+        Self::read(reply).map_err(if unsure { Lost::Unsure } else { Lost::No })
     }
 
     fn read(
@@ -1080,10 +1451,8 @@ impl Scribe {
         match reply.status().as_u16() {
             200 | 201 => bounded(reply.into_body().into_reader(), BAD_REPLY),
             300..=399 => Err("Use the final Scribe server address. Redirects are disabled."),
-            401 | 403 => Err("Scribe denied access. Check the token and transcript owner."),
-            404 => Err(
-                "No matching job or timed transcript. Some Scribe transcripts have no timestamps.",
-            ),
+            401 | 403 => Err(DENIED),
+            404 => Err(MISSING),
             413 => Err("The audio exceeded the Scribe upload limit. Choose a shorter interval."),
             422 => Err("Scribe could not process this request."),
             429 => Err("Scribe request limit reached. Try again later."),
@@ -1116,8 +1485,7 @@ fn verify_lan_identity(response: ureq::http::Response<ureq::Body>) -> Result<()>
         authenticated: bool,
         kind: String,
     }
-    const DENIED: &str =
-        "Scribe did not confirm trusted network access. Check your network or use a token.";
+    const DENIED: &str = LAN_DENIED;
     if response.status() != 200 {
         return Err(DENIED);
     }
@@ -1142,6 +1510,8 @@ fn verify_lan_identity(response: ureq::http::Response<ureq::Body>) -> Result<()>
 struct Cancelable<'a, R> {
     inner: R,
     cancel: &'a AtomicBool,
+    /// Bytes that have not been handed over yet.
+    left: u64,
 }
 
 impl<R: Read> Read for Cancelable<'_, R> {
@@ -1149,16 +1519,27 @@ impl<R: Read> Read for Cancelable<'_, R> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(io::Error::other(CANCELED));
         }
-        self.inner.read(buf)
+        let read = self.inner.read(buf)?;
+        self.left = self.left.saturating_sub(read as u64);
+        Ok(read)
     }
 }
 
-/// The public video title as an upload file name: no quotes, separators or
+/// The containers that a sound comes in, by the name of its file.
+fn sound_type(path: &Path) -> Option<(&'static str, &'static str)> {
+    match path.extension()?.to_str()? {
+        "m4a" => Some(("m4a", "audio/mp4")),
+        "webm" => Some(("webm", "audio/webm")),
+        _ => None,
+    }
+}
+
+/// The public video title as an upload file name without its ending: no quotes, separators or
 /// control characters, at most 120 characters. Anything that is not a public
 /// title stays anonymous.
 fn upload_name(title: &str) -> String {
     if !is_video_title(title) {
-        return "audio.m4a".to_owned();
+        return "audio".to_owned();
     }
     let kept: String = title
         .chars()
@@ -1179,26 +1560,24 @@ fn upload_name(title: &str) -> String {
         .collect();
     let name = name.trim_end_matches(['.', ' ']);
     if name.is_empty() {
-        "audio.m4a".to_owned()
+        "audio".to_owned()
     } else {
-        format!("{name}.m4a")
+        name.to_owned()
     }
 }
 
-/// Move the fetched M4A out of its staging directory into a private
+/// Move the fetched sound out of its staging directory into a private
 /// temporary file that is removed when the plan ends.
 fn adopt_audio(fetched: &Path, staging: &Path) -> Result<tempfile::TempPath> {
     let staging = staging.canonicalize().map_err(|_| AUDIO_STAGING)?;
     let fetched = fetched.canonicalize().map_err(|_| AUDIO_STAGING)?;
-    if fetched.parent() != Some(staging.as_path())
-        || !fetched.is_file()
-        || fetched.extension().is_none_or(|ext| ext != "m4a")
-    {
+    if fetched.parent() != Some(staging.as_path()) || !fetched.is_file() {
         return Err(AUDIO_STAGING);
     }
+    let (extension, _) = sound_type(&fetched).ok_or(AUDIO_STAGING)?;
     let target = tempfile::Builder::new()
         .prefix("okp-transcription-")
-        .suffix(".m4a")
+        .suffix(&format!(".{extension}"))
         .tempfile()
         .map_err(|_| AUDIO_STAGING)?
         .into_temp_path();
@@ -1208,14 +1587,14 @@ fn adopt_audio(fetched: &Path, staging: &Path) -> Result<tempfile::TempPath> {
     Ok(target)
 }
 
-fn multipart(boundary: &str, name: &str) -> (String, String) {
+fn multipart(boundary: &str, name: &str, mime: &str) -> (String, String) {
     let mut head = String::new();
     for field in ["summarize", "notify"] {
         head.push_str(&format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\nfalse\r\n"
         ));
     }
-    head.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: audio/mp4\r\n\r\n"));
+    head.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n"));
     (head, format!("\r\n--{boundary}--\r\n"))
 }
 
@@ -1432,6 +1811,7 @@ mod tests {
                 start: 1.0,
                 end: 3.0,
                 audio: Some(audio),
+                again: false,
             });
             assert!(path.exists());
             if cancel {
@@ -1778,7 +2158,7 @@ mod tests {
         assert!(interval("5", "3", 60.0).is_err());
         assert!(interval("0", "61", 60.0).is_err());
         assert!(interval("0", "15000", 18000.0).is_err());
-        let (head, tail) = multipart("example", "audio.m4a");
+        let (head, tail) = multipart("example", "audio.m4a", "audio/mp4");
         let fields: Vec<_> = head.split("--example\r\n").skip(1).collect();
         assert_eq!(
             fields,
@@ -2143,6 +2523,512 @@ mod youtube_transcription_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    const VIDEO: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+
+    #[test]
+    fn a_video_that_was_sent_is_not_sent_again_after_the_window_and_the_player_are_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let scribe = FakeScribe::start(r#"{"job_id":5,"status":"queued"}"#);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let open = || {
+            let mut client = window(&calls, &Arc::default());
+            client.remember_in(folder.path());
+            client
+        };
+        let mut first = open();
+        send(&mut first, prepare(&scribe.origin));
+        send(&mut first, json!({"action":"extract"}));
+        let reply = send(&mut first, upload(&scribe.origin));
+        assert_eq!(
+            (&reply["job"], &reply["remembered"]),
+            (&json!(5), &json!(true))
+        );
+        drop(first);
+
+        let mut again = open();
+        let known = send(&mut again, prepare(&scribe.origin));
+        assert_eq!(known, json!({"known":5,"ready":false,"lasting":false}));
+        assert!(send(&mut again, json!({"action":"extract"}))["error"].is_string());
+        assert_eq!((scribe.requests(), calls.load(Ordering::SeqCst)), (1, 1));
+
+        // Two windows that were both ready to send: the second one finds the job of the first.
+        let jobs = ScribeJobs::new(folder.path());
+        jobs.forget(VIDEO).unwrap();
+        let mut late = open();
+        send(&mut late, prepare(&scribe.origin));
+        send(&mut late, json!({"action":"extract"}));
+        jobs.sent(VIDEO, &scribe.origin, 6).unwrap();
+        assert_eq!(
+            send(&mut late, upload(&scribe.origin))["error"],
+            ALREADY_SENT
+        );
+        assert_eq!(scribe.requests(), 1);
+
+        // Scribe gave up on it. Then the viewer may send it again.
+        jobs.finished(&jobs.of(VIDEO).unwrap(), Err(Reason::Silent))
+            .unwrap();
+        // It is told first. Another try is paid for again.
+        let told = send(&mut open(), prepare(&scribe.origin));
+        assert_eq!(told["doubt"], "failed");
+        let message = told["message"].as_str().unwrap();
+        assert!(message.contains("no speech in this video") && message.contains("cost money"));
+        let mut again = prepare(&scribe.origin);
+        again["again"] = json!(true);
+        assert_eq!(send(&mut open(), again)["origin"], scribe.origin);
+        // A private session neither learns of the job nor leaves one.
+        jobs.sent(VIDEO, &scribe.origin, 6).unwrap();
+        let mut private = prepare(&scribe.origin);
+        private["private"] = json!(true);
+        assert_eq!(send(&mut open(), private), json!({"error":PROTECTED}));
+    }
+
+    #[test]
+    fn the_text_of_a_remembered_job_comes_later_and_a_lost_server_costs_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let ask = |server: &str| {
+            jobs.sent(VIDEO, server, 5).unwrap();
+            PLAIN_HTTP.with(|allowed| allowed.set(true));
+            let state = follow(
+                &jobs,
+                &jobs.at(VIDEO, server).unwrap(),
+                "fixture",
+                None,
+                &AtomicBool::new(false),
+            );
+            PLAIN_HTTP.with(|allowed| allowed.set(false));
+            (state, jobs.at(VIDEO, server).unwrap().state)
+        };
+        let at = |status, reply| FakeScribe::answering(status, reply, || {});
+        let running = at("200 OK", r#"{"job_id":5,"status":"transcribing"}"#);
+        assert_eq!(ask(&running.origin), (Ok(State::Waiting), State::Waiting));
+        let down = at("503 Unavailable", "{}");
+        assert_eq!(ask(&down.origin).1, State::Waiting);
+        assert!(ask(&down.origin).0.is_err());
+        // Another number is the job of somebody else.
+        let other = at(
+            "200 OK",
+            r#"{"job_id":6,"status":"done","transcript":{"id":9}}"#,
+        );
+        assert_eq!(ask(&other.origin), (Err(BAD_REPLY), State::Waiting));
+        let failed = at("200 OK", r#"{"job_id":5,"status":"failed"}"#);
+        assert_eq!(ask(&failed.origin), (Ok(State::Failed), State::Failed));
+        // One answer that reads as the job and as its transcript.
+        let done = at(
+            "200 OK",
+            r#"{"job_id":5,"status":"done","transcript":{"id":9},"transcript_id":9,
+                "segments":[{"start":1.0,"end":2.5,"text":"Hello there"}]}"#,
+        );
+        assert_eq!(ask(&done.origin), (Ok(State::Ready), State::Ready));
+        let text = std::fs::read_to_string(jobs.text(VIDEO).unwrap()).unwrap();
+        assert!(
+            text.contains("00:00:01,000 --> 00:00:02,500") && text.contains("Hello there"),
+            "{text}"
+        );
+        let lines = done.received.lock().unwrap();
+        let lines: Vec<_> = lines.iter().map(|r| r.line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "GET /jobs/5 HTTP/1.1",
+                "GET /transcripts/9/segments.json HTTP/1.1"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shell_follows_the_jobs_it_can_ask_about_and_finds_the_text_by_any_address_of_the_video() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let scribe = FakeScribe::answering(
+            "200 OK",
+            r#"{"job_id":5,"status":"done","transcript":{"id":9},"transcript_id":9,
+                "segments":[{"start":1.0,"end":2.5,"text":"Hello there"}]}"#,
+            || {},
+        );
+        jobs.sent(VIDEO, &scribe.origin, 5).unwrap();
+        let request = |mut ask: Value| {
+            if ask.get("private").is_none() {
+                ask["private"] = json!(false);
+            }
+            PLAIN_HTTP.with(|allowed| allowed.set(true));
+            let reply = jobs_request(
+                folder.path(),
+                ask.to_string().as_bytes(),
+                &AtomicBool::new(false),
+            );
+            PLAIN_HTTP.with(|allowed| allowed.set(false));
+            reply
+        };
+        let of = json!({"action":"of","video":"https://youtu.be/dQw4w9WgXcQ?t=5"});
+        assert_eq!(
+            request(of.clone()),
+            json!({"job":5,"state":"waiting","path":null,"transcript":null})
+        );
+        // Without a way in, or in a private session, the server is not asked.
+        assert_eq!(request(json!({"action":"follow"})), json!({"waiting":1}));
+        let mut private = json!({"action":"follow","private":true});
+        assert_eq!(request(private.clone()), json!({"error":PROTECTED}));
+        private["action"] = json!("of");
+        private["video"] = json!(VIDEO);
+        assert_eq!(request(private), json!({"error":PROTECTED}));
+        assert_eq!(scribe.requests(), 0);
+
+        // The address as the viewer typed it.
+        let typed = format!(
+            " {}/ ",
+            scribe.origin.to_uppercase().replace("HTTP", "http")
+        );
+        let follow = json!({"action":"follow","tokens":{typed:"fixture"}});
+        assert_eq!(request(follow.clone()), json!({"waiting":0}));
+        let found = request(of);
+        assert_eq!(found["state"], "ready");
+        let text = std::fs::read_to_string(found["path"].as_str().unwrap()).unwrap();
+        assert!(text.contains("Hello there"));
+        request(follow);
+        assert_eq!(
+            scribe.requests(),
+            2,
+            "a finished job is not asked about again"
+        );
+        let other = json!({"action":"of","video":"https://www.youtube.com/watch?v=aqz-KE-bpKQ"});
+        assert_eq!(request(other), json!({}));
+    }
+
+    /// A window that remembers in `folder` and is ready to upload.
+    fn ready(folder: &Path, origin: &str) -> SubtitleServices {
+        let mut client = window(&Arc::default(), &Arc::default());
+        client.remember_in(folder);
+        send(&mut client, prepare(origin));
+        send(&mut client, json!({"action":"extract"}));
+        client
+    }
+
+    #[test]
+    fn a_lost_answer_is_told_and_only_a_choice_sends_the_video_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        for (status, lost) in [
+            ("500 Error", true),
+            ("504 Timeout", true),
+            ("201 Created", true),
+            ("403 Forbidden", false),
+            ("413 Too Large", false),
+        ] {
+            // Also an answer that nobody can read.
+            let scribe = FakeScribe::answering(status, "{}", || {});
+            let reply = send(
+                &mut ready(folder.path(), &scribe.origin),
+                upload(&scribe.origin),
+            );
+            assert_eq!(reply["doubt"] == "unsure", lost, "{status} {reply}");
+            assert_eq!(jobs.at(VIDEO, &scribe.origin).is_some(), lost, "{status}");
+            assert_eq!(scribe.requests(), 1);
+            if !lost {
+                continue;
+            }
+            // Another window, or the player after a restart.
+            let mut client = window(&Arc::default(), &Arc::default());
+            client.remember_in(folder.path());
+            assert_eq!(
+                send(&mut client, prepare(&scribe.origin))["doubt"],
+                "unsure"
+            );
+            assert!(send(&mut client, json!({"action":"extract"}))["error"].is_string());
+            let mut again = prepare(&scribe.origin);
+            again["again"] = json!(true);
+            assert_eq!(send(&mut client, again)["origin"], scribe.origin);
+            send(&mut client, json!({"action":"extract"}));
+            send(&mut client, upload(&scribe.origin));
+            assert_eq!(scribe.requests(), 2);
+        }
+    }
+
+    #[test]
+    fn the_trace_is_there_before_the_answer_and_a_stopped_upload_leaves_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let (there, seen) = std::sync::mpsc::channel();
+        let look = jobs.clone();
+        let scribe = FakeScribe::answering(
+            "201 Created",
+            r#"{"job_id":5,"status":"queued"}"#,
+            move || there.send(look.of(VIDEO).map(|job| job.state)).unwrap(),
+        );
+        let mut client = ready(folder.path(), &scribe.origin);
+        let reply = send(&mut client, upload(&scribe.origin));
+        assert_eq!(seen.recv().unwrap(), Some(State::Sending));
+        assert_eq!(
+            (&reply["remembered"], &reply["lasting"]),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(jobs.waiting().len(), 1);
+
+        jobs.forget(VIDEO).unwrap();
+        // Nobody listens there: not a byte arrived.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let reply = send(&mut ready(folder.path(), &origin), upload(&origin));
+        assert_eq!(reply, json!({"error":UNREACHABLE}));
+        assert_eq!(jobs.of(VIDEO), None);
+    }
+
+    #[test]
+    fn a_job_without_a_text_ends_with_a_reason_and_a_lost_connection_does_not_end_it() {
+        let done = |segments: &str| {
+            format!(
+                r#"{{"job_id":5,"status":"done","transcript":{{"id":9}},"transcript_id":9,"segments":[{segments}]}}"#
+            )
+        };
+        let backwards = r#"{"start":5.0,"end":6.0,"text":"b"},{"start":1.0,"end":2.0,"text":"a"}"#;
+        for (status, reply, reason) in [
+            ("200 OK", done(""), Some(Reason::Silent)),
+            ("200 OK", done(backwards), Some(Reason::Timing)),
+            (
+                "200 OK",
+                r#"{"job_id":5,"status":"failed"}"#.to_owned(),
+                Some(Reason::Failed),
+            ),
+            ("401 Unauthorized", "{}".to_owned(), None),
+            ("502 Bad Gateway", "{}".to_owned(), None),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let jobs = ScribeJobs::new(folder.path());
+            let scribe = FakeScribe::answering(status, reply.leak(), || {});
+            jobs.sent(VIDEO, &scribe.origin, 5).unwrap();
+            let ask = json!({"action":"follow","private":false,"tokens":{&scribe.origin:"t"}});
+            PLAIN_HTTP.with(|allowed| allowed.set(true));
+            let told = jobs_request(
+                folder.path(),
+                ask.to_string().as_bytes(),
+                &AtomicBool::new(false),
+            );
+            PLAIN_HTTP.with(|allowed| allowed.set(false));
+            let job = jobs.of(VIDEO).unwrap();
+            assert_eq!(job.reason, reason, "{status}");
+            let Some(reason) = reason else {
+                assert_eq!((job.state, &told["waiting"]), (State::Waiting, &json!(1)));
+                let denied = status.starts_with("401");
+                assert_eq!(
+                    told["denied"][0]["server"] == scribe.origin,
+                    denied,
+                    "{told}"
+                );
+                continue;
+            };
+            assert_eq!(job.state, State::Failed);
+            assert_eq!(told["waiting"], 0);
+            assert_eq!(
+                told["ended"][0]["message"],
+                reason.message("a video you sent")
+            );
+            // The viewer is told before it is sent again.
+            let mut client = window(&Arc::default(), &Arc::default());
+            client.remember_in(folder.path());
+            let told = send(&mut client, prepare(&scribe.origin));
+            assert_eq!(told["doubt"], "failed");
+        }
+    }
+
+    #[test]
+    fn a_private_session_that_begins_meanwhile_stops_the_questions_and_the_writing() {
+        const OTHER: &str = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let begins = Arc::clone(&stop);
+        // It begins while Scribe answers the first question.
+        let scribe =
+            FakeScribe::answering("200 OK", r#"{"job_id":5,"status":"failed"}"#, move || {
+                begins.store(true, Ordering::Release)
+            });
+        jobs.sent(VIDEO, &scribe.origin, 5).unwrap();
+        jobs.sent(OTHER, &scribe.origin, 5).unwrap();
+        let ask = json!({"action":"follow","private":false,"tokens":{&scribe.origin:"t"}});
+        PLAIN_HTTP.with(|allowed| allowed.set(true));
+        let reply = jobs_request(folder.path(), ask.to_string().as_bytes(), &stop);
+        PLAIN_HTTP.with(|allowed| allowed.set(false));
+        assert_eq!(reply, json!({"error":PROTECTED}));
+        assert_eq!((scribe.requests(), jobs.waiting().len()), (1, 2));
+        // Removing works in a private session too.
+        let clear = json!({"action":"clear","private":true}).to_string();
+        assert_eq!(
+            jobs_request(folder.path(), clear.as_bytes(), &stop),
+            json!({})
+        );
+        assert_eq!(jobs.of(VIDEO), None);
+    }
+
+    #[test]
+    fn a_player_that_was_closed_for_a_week_asks_before_it_doubts() {
+        const WEEK: u64 = 7 * 24 * 60 * 60 + 1;
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let ask = |origin: &str| {
+            let ask = json!({"action":"follow","private":false,"tokens":{origin:"t"}});
+            PLAIN_HTTP.with(|allowed| allowed.set(true));
+            let bytes = ask.to_string();
+            let reply = jobs_request(folder.path(), bytes.as_bytes(), &AtomicBool::new(false));
+            PLAIN_HTTP.with(|allowed| allowed.set(false));
+            reply
+        };
+        let check = |origin: &str| {
+            let mut client = window(&Arc::default(), &Arc::default());
+            client.remember_in(folder.path());
+            send(&mut client, prepare(origin))
+        };
+        // Finished on the first day, and nobody was there to ask.
+        let done = FakeScribe::answering(
+            "200 OK",
+            r#"{"job_id":5,"status":"done","transcript":{"id":9},"transcript_id":9,
+                "segments":[{"start":1.0,"end":2.5,"text":"Hello there"}]}"#,
+            || {},
+        );
+        jobs.sent(VIDEO, &done.origin, 5).unwrap();
+        jobs.age(WEEK);
+        assert_eq!(
+            check(&done.origin)["known"],
+            5,
+            "no doubt, and no second payment"
+        );
+        assert_eq!(ask(&done.origin), json!({"waiting":0}));
+        let job = jobs.of(VIDEO).unwrap();
+        assert_eq!((job.state, job.transcript), (State::Ready, Some(9)));
+
+        // Scribe itself says that it is still not done.
+        let slow =
+            FakeScribe::answering("200 OK", r#"{"job_id":5,"status":"transcribing"}"#, || {});
+        jobs.forget(VIDEO).unwrap();
+        jobs.sent(VIDEO, &slow.origin, 5).unwrap();
+        jobs.age(WEEK);
+        assert_eq!(ask(&slow.origin), json!({"waiting":1}));
+        let told = check(&slow.origin);
+        assert_eq!(told["doubt"], "silent");
+        assert!(told["message"].as_str().unwrap().contains("job 5"));
+        // The doubt ends nothing: Scribe is asked again after an hour, and the text comes.
+        ask(&slow.origin);
+        assert_eq!(slow.requests(), 1, "not every few seconds");
+        jobs.age(60 * 60);
+        ask(&slow.origin);
+        assert_eq!(slow.requests(), 2);
+        jobs.age(60 * 60);
+        jobs.edit(|job| job.server.clone_from(&done.origin));
+        assert_eq!(ask(&done.origin), json!({"waiting":0}));
+        assert_eq!(check(&done.origin)["ready"], true);
+    }
+
+    #[test]
+    fn a_token_of_another_account_does_not_end_a_job() {
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let scribe = FakeScribe::answering("404 Not Found", "{}", || {});
+        let ask = || {
+            let ask = json!({"action":"follow","private":false,"tokens":{&scribe.origin:"t"}});
+            PLAIN_HTTP.with(|allowed| allowed.set(true));
+            let bytes = ask.to_string();
+            let reply = jobs_request(folder.path(), bytes.as_bytes(), &AtomicBool::new(false));
+            PLAIN_HTTP.with(|allowed| allowed.set(false));
+            assert_eq!(reply, json!({"waiting":1}));
+        };
+        let of = json!({"action":"of","private":false,"video":VIDEO}).to_string();
+        let look = || jobs_request(folder.path(), of.as_bytes(), &AtomicBool::new(false));
+
+        // Taken from the trusted network, and asked about with a token from elsewhere.
+        jobs.sent(VIDEO, &scribe.origin, 5).unwrap();
+        jobs.edit(|job| job.trusted = true);
+        for _ in 0..3 {
+            ask();
+            jobs.age(120);
+        }
+        assert_eq!(
+            (&look()["state"], &look()["doubt"]),
+            (&json!("waiting"), &Value::Null)
+        );
+
+        // Sent with a token. Nobody knows whether it is the same one now: a question, no end.
+        jobs.edit(|job| job.trusted = false);
+        ask();
+        jobs.age(120);
+        ask();
+        assert_eq!(
+            (&look()["state"], &look()["doubt"]),
+            (&json!("waiting"), &json!("missing"))
+        );
+        // Another token is tried without paying again.
+        let mut client = window(&Arc::default(), &Arc::default());
+        client.remember_in(folder.path());
+        assert_eq!(send(&mut client, prepare(&scribe.origin))["known"], 5);
+        assert_eq!(jobs.due().len(), 1);
+    }
+
+    #[test]
+    fn the_other_way_is_tried_when_one_does_not_find_the_job() {
+        let home = Some(std::net::Ipv4Addr::new(192, 168, 0, 8));
+        let ways = [Some(("token", None)), Some(("", home))];
+        for first in [MISSING, DENIED, UNREACHABLE] {
+            let mut asked = Vec::new();
+            let answer = by_any_way(ways, |way| {
+                asked.push(way);
+                if way.1.is_some() {
+                    Ok(State::Ready)
+                } else {
+                    Err(first)
+                }
+            });
+            assert_eq!((answer, asked.len()), (Ok(State::Ready), 2), "{first}");
+        }
+        // The first answer is enough.
+        let mut asked = 0;
+        let answer = by_any_way(ways, |_| {
+            asked += 1;
+            Ok(State::Waiting)
+        });
+        assert_eq!((answer, asked), (Ok(State::Waiting), 1));
+        // Nobody knows: what each way said, and which one it was.
+        let answer = by_any_way(ways, |way| {
+            Err(if way.1.is_some() { LAN_DENIED } else { MISSING })
+        });
+        assert_eq!(answer, Err(vec![(false, MISSING), (true, LAN_DENIED)]));
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_is_asked_once_in_a_round() {
+        const OTHER: &str = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        let folder = tempfile::tempdir().unwrap();
+        let jobs = ScribeJobs::new(folder.path());
+        let scribe = FakeScribe::answering("401 Unauthorized", "{}", || {});
+        jobs.sent(VIDEO, &scribe.origin, 5).unwrap();
+        jobs.sent(OTHER, &scribe.origin, 6).unwrap();
+        let ask = json!({"action":"follow","private":false,"tokens":{&scribe.origin:"t"}});
+        PLAIN_HTTP.with(|allowed| allowed.set(true));
+        let bytes = ask.to_string();
+        let reply = jobs_request(folder.path(), bytes.as_bytes(), &AtomicBool::new(false));
+        PLAIN_HTTP.with(|allowed| allowed.set(false));
+        assert_eq!(scribe.requests(), 1);
+        assert_eq!(reply["denied"].as_array().unwrap().len(), 1, "{reply}");
+        assert_eq!(reply["denied"][0]["message"], DENIED);
+    }
+
+    #[test]
+    fn nothing_leaves_when_it_cannot_be_written_down() {
+        let folder = tempfile::tempdir().unwrap();
+        let settings = folder.path().join("settings");
+        let scribe = FakeScribe::start(r#"{"job_id":5,"status":"queued"}"#);
+        let mut client = ready(&settings, &scribe.origin);
+        // The settings cannot be written any more.
+        std::fs::write(&settings, "").unwrap();
+        let reply = send(&mut client, upload(&scribe.origin));
+        assert_eq!(reply, json!({"error":NOT_KEPT}));
+        assert_eq!(scribe.requests(), 0);
+        let mut client = window(&Arc::default(), &Arc::default());
+        client.remember_in(&settings);
+        assert_eq!(
+            send(&mut client, prepare(&scribe.origin)),
+            json!({"error":NOT_KEPT})
+        );
+    }
+
     #[test]
     fn a_private_session_sends_nothing_and_fetches_no_audio() {
         let scribe = FakeScribe::start(r#"{"job_id":5,"status":"queued"}"#);
@@ -2294,15 +3180,15 @@ mod youtube_transcription_tests {
     fn upload_names_keep_only_a_public_title() {
         assert_eq!(
             upload_name("Lecture 4: \"Rust\" / Q&A"),
-            "Lecture 4 Rust Q&A.m4a"
+            "Lecture 4 Rust Q&A"
         );
-        assert_eq!(upload_name("שלום עולם"), "שלום עולם.m4a");
-        assert_eq!(upload_name("videoplayback"), "audio.m4a");
+        assert_eq!(upload_name("שלום עולם"), "שלום עולם");
+        assert_eq!(upload_name("videoplayback"), "audio");
         assert_eq!(
             upload_name("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
-            "audio.m4a"
+            "audio"
         );
-        assert_eq!(upload_name("a\r\nContent-Type: x"), "a Content-Type x.m4a");
-        assert_eq!(upload_name(&"x".repeat(300)).chars().count(), 124);
+        assert_eq!(upload_name("a\r\nContent-Type: x"), "a Content-Type x");
+        assert_eq!(upload_name(&"x".repeat(300)).chars().count(), 120);
     }
 }

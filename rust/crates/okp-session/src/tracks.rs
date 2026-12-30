@@ -38,6 +38,7 @@ pub fn core_track(track: &okp_mpv::Track) -> okp_core::player::TrackInfo {
         default: track.default,
         forced: track.forced,
         hearing_impaired: track.hearing_impaired,
+        visual_impaired: track.visual_impaired,
         title: track.title.clone(),
         lang: track.lang.clone(),
     }
@@ -96,10 +97,26 @@ pub struct SubtitleValue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShownSubtitle {
+pub struct ShownSubtitle {
     pub(crate) id: i64,
     pub(crate) codec: Option<String>,
     pub(crate) file: Option<PathBuf>,
+}
+
+impl ShownSubtitle {
+    /// The subtitles among `tracks` that are on the screen.
+    #[must_use]
+    pub fn among(tracks: &[okp_mpv::Track]) -> Vec<Self> {
+        tracks
+            .iter()
+            .filter(|track| track.kind == okp_mpv::TrackKind::Subtitle && track.selected)
+            .map(|track| Self {
+                id: track.id,
+                codec: track.codec.clone(),
+                file: track.external_filename.as_ref().map(PathBuf::from),
+            })
+            .collect()
+    }
 }
 
 /// The track details labels need and the snapshot leaves out, and the
@@ -208,15 +225,7 @@ impl TrackState {
 
     /// The subtitles on the screen, the second track included: id, codec and file.
     pub(crate) fn shown_subtitles(&self) -> Vec<ShownSubtitle> {
-        self.details
-            .iter()
-            .filter(|detail| detail.kind == okp_mpv::TrackKind::Subtitle && detail.selected)
-            .map(|detail| ShownSubtitle {
-                id: detail.id,
-                codec: detail.codec.clone(),
-                file: detail.external_filename.as_ref().map(PathBuf::from),
-            })
-            .collect()
+        ShownSubtitle::among(&self.details)
     }
 
     /// The delay the delay keys build on: the one asked for last, else
@@ -466,6 +475,7 @@ mod tests {
             default: false,
             forced: false,
             hearing_impaired: false,
+            visual_impaired: false,
             title: None,
             lang: None,
             codec: None,

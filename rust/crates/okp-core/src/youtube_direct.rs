@@ -118,11 +118,48 @@ impl GuestPlayer {
         control: &ResolveControl,
         visionos_replied: &AtomicBool,
     ) -> Option<ResolvedUrlStream> {
-        Self::with_origin(self.inner.origin.clone()).resolve_recording_reply(
-            url,
-            control,
-            visionos_replied,
-        )
+        self.fresh()
+            .resolve_recording_reply(url, control, visionos_replied)
+    }
+
+    /// The page of a video as a guest sees it. It comes too when the video itself is refused.
+    pub(crate) fn watch_page(&self, id: &str) -> Option<String> {
+        self.inner.watch_page(id, Duration::from_secs(15))
+    }
+
+    /// Without the guest and the connections of this one.
+    pub(crate) fn fresh(&self) -> Self {
+        Self::with_origin(self.inner.origin.clone())
+    }
+
+    /// The guest that YouTube made up for a page.
+    pub(crate) fn guest_of(page: &str) -> Option<String> {
+        visitor_data(page)
+    }
+
+    /// Another guest, from the small bootstrap.
+    pub(crate) fn new_guest(&self) -> Option<String> {
+        self.inner.service_worker_visitor()
+    }
+
+    /// The sound that playback would take, for one guest.
+    pub(crate) fn sound(
+        &self,
+        id: &str,
+        url: &str,
+        guest: &str,
+    ) -> Option<crate::youtube_audio::Sound> {
+        let control = ResolveControl::new();
+        let ProbeOutcome::Stream(stream) = self.inner.probe_player(id, guest, url, &control) else {
+            return None;
+        };
+        Some(crate::youtube_audio::Sound {
+            url: stream.audio_url?,
+            length: stream.audio_content_length?,
+            extension: stream.audio_ext?,
+            agent: stream.user_agent?,
+            trusts: |url| direct_url(url, "googlevideo.com").is_some(),
+        })
     }
 
     /// Pre-fetch one guest identity and keep-alive HTTPS session ahead of the
@@ -251,6 +288,10 @@ impl GuestInner {
     }
 
     fn watch_page_visitor(&self, id: &str) -> Option<String> {
+        visitor_data(&self.watch_page(id, Duration::from_millis(1_200))?)
+    }
+
+    fn watch_page(&self, id: &str, limit: Duration) -> Option<String> {
         if !is_plain_id(id) {
             return None;
         }
@@ -263,10 +304,12 @@ impl GuestInner {
             .header("User-Agent", WEB_AGENT)
             .header("Accept-Language", "en-us,en;q=0.5")
             .header("Cookie", "PREF=hl=en&tz=UTC; SOCS=CAI")
+            .config()
+            .timeout_global(Some(limit))
+            .build()
             .call()
             .ok()?;
-        let page = read_body(response.into_body())?;
-        visitor_data(std::str::from_utf8(&page).ok()?)
+        String::from_utf8(read_body(response.into_body())?).ok()
     }
 }
 
@@ -341,7 +384,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
         }
         Some((format, mime, url))
     });
-    let (video_fmt, _, video) = candidates
+    let (video_fmt, video_mime, video) = candidates
         .clone()
         .filter(|(format, mime, _)| {
             matches!(mime.split(';').next(), Some("video/mp4" | "video/webm"))
@@ -357,6 +400,15 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
                 format["bitrate"].as_u64(),
             )
         })?;
+    let av1 = candidates
+        .clone()
+        .filter(|(format, mime, _)| is_av1_beside((video_fmt, video_mime), (format, mime)))
+        .max_by_key(|(format, _, _)| format["bitrate"].as_u64())
+        .map(|(format, mime, url)| crate::url_resolver::Av1Video {
+            media_url: url.to_owned(),
+            content_length: parse_content_length(format),
+            ext: mime_container_ext(mime),
+        });
     let (audio_fmt, audio_mime, audio) = candidates
         .filter(|(_, mime, _)| matches!(mime.split(';').next(), Some("audio/mp4" | "audio/webm")))
         .max_by_key(|(format, _, _)| {
@@ -425,6 +477,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             .get("height")
             .and_then(Value::as_u64)
             .filter(|height| *height > 0),
+        av1,
     };
     // This reply never names the chapters.
     crate::page_facts::remember_stream(&resolved, false);
@@ -482,6 +535,20 @@ pub(crate) fn video_codec_tier(format: &Value, mime: &str) -> u8 {
         Some(394..=401) => 1,
         _ => 0,
     }
+}
+
+/// Whether `other` shows the picture of the H.264 track `chosen` in AV1.
+pub(crate) fn is_av1_beside(chosen: (&Value, &str), other: (&Value, &str)) -> bool {
+    let picture = |format: &Value| {
+        (
+            format["height"].as_u64(),
+            format["fps"].as_u64(),
+            is_hdr_format(format),
+        )
+    };
+    video_codec_tier(chosen.0, chosen.1) == 3
+        && video_codec_tier(other.0, other.1) == 1
+        && picture(chosen.0) == picture(other.0)
 }
 
 pub(crate) fn direct_url<'a>(url: &'a str, domain: &str) -> Option<&'a str> {
@@ -738,6 +805,26 @@ mod tests {
         assert_eq!(stream.audio_content_length, Some(10_267_329));
         assert_eq!(stream.media_ext.as_deref(), Some("mp4"));
         assert_eq!(stream.audio_ext.as_deref(), Some("webm"));
+        // The AV1 track of the same picture is there for the viewer to choose, with this sound.
+        let mut chosen = stream.clone();
+        assert!(chosen.choose_av1());
+        assert_eq!(chosen.media_url, av1);
+        assert_eq!(chosen.media_content_length, Some(135_906_768));
+        assert_eq!(chosen.audio_url, stream.audio_url);
+        assert!(!chosen.choose_av1());
+        for (field, value) in [
+            ("height", json!(720)),
+            ("fps", json!(30)),
+            (
+                "colorInfo",
+                json!({"transferCharacteristics": "COLOR_TRANSFER_CHARACTERISTICS_SMPTE2084"}),
+            ),
+        ] {
+            let mut other = response.clone();
+            other["streamingData"]["adaptiveFormats"][0][field] = value;
+            let stream = parse_player_reply(&other, id, url).unwrap();
+            assert_eq!(stream.av1, None, "another {field} is another picture");
+        }
 
         // Never downgrade 1080p60 AV1 to 720p60 H.264!
         let h264_720 = "https://v1.googlevideo.com/videoplayback?itag=298";
@@ -752,6 +839,7 @@ mod tests {
         });
         let stream2 = parse_player_reply(&no_downgrade, id, url).unwrap();
         assert_eq!(stream2.media_url, av1);
+        assert_eq!(stream2.av1, None, "it plays already");
     }
 
     #[test]
@@ -985,5 +1073,69 @@ mod tests {
             "terminal UNPLAYABLE must stop after single request"
         );
         stop.store(true, Ordering::Release);
+    }
+
+    /// The guest of the video that plays stays its guest while its sound is fetched for Scribe.
+    #[test]
+    fn a_download_neither_uses_nor_replaces_the_guest_that_plays() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let visitors = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&visitors);
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                while !head.ends_with("\r\n\r\n") {
+                    let from = head.len();
+                    if reader.read_line(&mut head).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some((name, value)) = head[from..].split_once(':') {
+                        match name.to_ascii_lowercase().as_str() {
+                            "content-length" => length = value.trim().parse().unwrap(),
+                            "x-goog-visitor-id" => {
+                                seen.lock().unwrap().push(value.trim().to_owned());
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let body = if head.starts_with("GET /sw.js_data") {
+                    r#")]}'
+[["yt.sw.adr",null,[[["en","IL",null,"203.0.113.1",null,null,null,null,null,null,null,"","","vis_other"]]]]]"#
+                } else if head.starts_with("POST ") {
+                    // Playable, but without a stream. The guest is kept before that is known.
+                    r#"{"playabilityStatus":{"status":"OK"}}"#
+                } else {
+                    r#"{"VISITOR_DATA":"vis_page"}{"videoPrimaryInfoRenderer":{"videoId":"fixture0005"}}"#
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let playing = GuestPlayer::with_origin(origin);
+        assert!(
+            playing
+                .inner
+                .store_visitor("vis_playing", &ResolveControl::new())
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let result = crate::youtube_audio::fetch_with(
+            &playing,
+            "https://www.youtube.com/watch?v=fixture0005",
+            folder.path(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(result, Err(crate::youtube_audio::NoAudio::Refused));
+        assert_eq!(*visitors.lock().unwrap(), ["vis_page", "vis_other"]);
+        let pool = playing.inner.visitors.lock().unwrap();
+        assert_eq!(pool.visitor.as_ref().unwrap().0, "vis_playing");
     }
 }

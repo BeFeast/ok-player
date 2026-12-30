@@ -12,8 +12,8 @@ use okp_core::settings_store::{AudioSettingsEdit, PictureAdjustment};
 use okp_core::url_resolver::{ResolvedChapter, ResolvedUrlStream};
 use okp_core::video_geometry::VideoGeometry;
 use okp_mpv::{
-    AbLoopState, Chapter, EntryEvent, Mpv, OpenGlRenderer, PlaybackState, RenderUpdate, Track,
-    VideoDimensions,
+    AbLoopState, Chapter, EntryEvent, Mpv, OpenGlRenderer, PlaybackState, RenderUpdate,
+    SubtitleLayout, Track, VideoDimensions,
 };
 
 pub(crate) use crate::local_handoff::LocalHandoffLoad;
@@ -363,13 +363,13 @@ pub(crate) trait Engine: Send + Sync {
         Ok(())
     }
 
-    /// Whether `follow_subtitle_text_direction` changes anything. No file is read otherwise.
+    /// Whether `set_subtitle_layout` changes anything. No file is read otherwise.
     fn offers_subtitle_text_direction(&self) -> bool {
         false
     }
 
-    /// Lay out each subtitle line in the direction of its own text, or always from the left.
-    fn follow_subtitle_text_direction(&self, _follow: bool) -> Result<(), String> {
+    /// Which way the lines of the subtitles on the screen are laid out.
+    fn set_subtitle_layout(&self, _layout: SubtitleLayout) -> Result<(), String> {
         Ok(())
     }
 
@@ -815,11 +815,12 @@ impl MpvEngine {
                         options.push(("force-media-title", title));
                     } else if !okp_core::jellyfin::is_unavailable_playlist_stream(&url)
                         && !okp_core::jellyfin::is_saved_playlist_stream(&url)
+                        && !okp_core::jellyfin::opens_again(&url)
                     {
                         return Err("Open this video again from the Jellyfin library.".into());
                     }
                     options.extend_from_slice(&self.jellyfin_options);
-                    options.extend(okp_core::jellyfin::initial_tracks(&url));
+                    options.extend(okp_core::jellyfin::load_options(&url, resume_from));
                 }
                 url
             }
@@ -2178,9 +2179,9 @@ impl Engine for MpvEngine {
         self.mpv.offers_subtitle_text_direction()
     }
 
-    fn follow_subtitle_text_direction(&self, follow: bool) -> Result<(), String> {
+    fn set_subtitle_layout(&self, layout: SubtitleLayout) -> Result<(), String> {
         self.mpv
-            .follow_subtitle_text_direction(follow)
+            .set_subtitle_layout(layout)
             .map_err(|error| error.to_string())
     }
 

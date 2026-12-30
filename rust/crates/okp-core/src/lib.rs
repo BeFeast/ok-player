@@ -95,6 +95,7 @@ pub mod save_export;
 pub mod save_remux;
 pub mod scene_context;
 pub mod screenshot;
+pub mod scribe_jobs;
 pub mod scribe_route;
 pub mod scribe_subtitles;
 pub mod seek_preview;
@@ -109,6 +110,7 @@ pub mod shortcuts;
 pub mod signed_update_state;
 #[cfg(feature = "signed-updates")]
 pub mod signed_updates;
+pub mod sound_kind;
 pub mod srt;
 pub mod subtitle_delay;
 pub mod subtitle_format;
@@ -144,6 +146,7 @@ pub mod window_fit;
 #[cfg(windows)]
 pub mod windows_job;
 pub mod youtube_access;
+pub mod youtube_audio;
 pub mod youtube_browse;
 pub mod youtube_channel;
 pub mod youtube_direct;

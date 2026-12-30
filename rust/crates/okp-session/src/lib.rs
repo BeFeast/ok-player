@@ -104,7 +104,7 @@ pub mod storyboard_hover;
 #[cfg(feature = "engine")]
 pub mod subtitles;
 #[cfg(feature = "engine")]
-mod text_direction;
+pub mod text_direction;
 #[cfg(feature = "engine")]
 mod tracks;
 #[cfg(feature = "engine")]
@@ -136,4 +136,4 @@ pub use protocol::SCHEMA_VERSION;
 #[cfg(feature = "engine")]
 pub use session::{JellyfinAuthorizer, RenderUpdate, Session, Wakeup};
 #[cfg(feature = "engine")]
-pub use tracks::{SUBTITLE_SCALE_STEP, core_track};
+pub use tracks::{SUBTITLE_SCALE_STEP, ShownSubtitle, core_track};

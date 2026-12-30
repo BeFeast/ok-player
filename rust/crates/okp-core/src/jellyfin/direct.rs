@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -10,11 +11,14 @@ use serde_json::{Value, json};
 use ureq::http::HeaderValue;
 use uuid::Uuid;
 
+pub(super) mod again;
 mod audio;
 mod music;
 pub(super) mod options;
+pub(super) mod same_file;
 pub(super) mod saved;
 mod still;
+pub use again::{chosen_in_private, opens_again, played, private_session_over, starts_over};
 pub use audio::{AudioChoice, audio_choices, is_sidecar_choice};
 pub(super) use music::Music;
 pub(super) use still::still;
@@ -133,7 +137,24 @@ pub fn initial_tracks(location: &str) -> Vec<(&'static str, String)> {
         .unwrap_or_default()
 }
 
+/// How the engine opens `location`. `start`: where the shell wants it to begin.
+pub fn load_options(location: &str, start: Option<f64>) -> Vec<(&'static str, String)> {
+    let mut options = if pending().contains_key(location) {
+        initial_tracks(location)
+    } else {
+        let mut options = initial_tracks(location);
+        options.extend(again::options(location));
+        options
+    };
+    if let Some(at) = again::start(location, start) {
+        options.push(("start", format!("{at:.3}")));
+    }
+    options
+}
+
 struct Pending {
+    /// Set when it may open again later.
+    leave: Option<again::Leave>,
     initial: options::Initial,
     verified_scenes: bool,
     audio: Vec<AudioChoice>,
@@ -441,7 +462,7 @@ pub(super) fn prepare(
     let kept = match wanted {
         Wanted::Kept(edition) => sources
             .iter()
-            .filter(|source| options::revision(source, multiple) == edition)
+            .filter(|source| same_file::SameFile::of(source, multiple).has(edition))
             .find_map(|source| versions.iter().find(|v| source["Id"] == v.id))
             .map(|v| v.id),
         _ => None,
@@ -475,7 +496,8 @@ pub(super) fn prepare(
     } else {
         options::Initial::default()
     };
-    subs.retain(|s| Some(s.index) != initial.subtitle);
+    let page = initial.page.as_ref().map(|page| page.index);
+    subs.retain(|s| Some(s.index) != page);
     let probe = server.video(item, selected.id, 0, 0, None)?;
     let length = content_length(&probe, 0, 0)?;
     let validator = probe.headers().get("ETag").cloned();
@@ -523,6 +545,7 @@ pub(super) fn prepare(
     pending().insert(
         location.clone(),
         Pending {
+            leave: None,
             verified_scenes,
             source,
             subtitles: subs,
@@ -733,9 +756,6 @@ fn broken() -> MutexGuard<'static, VecDeque<Broken>> {
 /// A read of the stream at `location` from `offset` on, asked for at `began`, brought `count` bytes,
 /// or failed.
 fn remember(location: &str, began: Instant, offset: u64, count: Option<usize>) {
-    if location.is_empty() {
-        return; // a sidecar or a still: nobody asks about it
-    }
     let now = Instant::now();
     let mut broken = broken();
     let Some(count) = count else {
@@ -774,6 +794,48 @@ pub fn stream_read(location: &str, began: Instant, offset: u64, count: Option<us
     remember(location, began, offset, count);
 }
 
+/// The stream that is open at each address. A row that opens again does so while its old stream can
+/// still be reading, and what happens to that one says nothing of the new one.
+fn openings() -> MutexGuard<'static, HashMap<String, u64>> {
+    static OPENINGS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Mutex::default);
+    OPENINGS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Opening {
+    location: String,
+    number: u64,
+}
+
+impl Opening {
+    /// What became of the stream before this one is over.
+    fn begin(location: &str) -> Self {
+        static NUMBERS: AtomicU64 = AtomicU64::new(0);
+        let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
+        openings().insert(location.to_owned(), number);
+        broken().retain(|it| it.location != location);
+        Self {
+            location: location.to_owned(),
+            number,
+        }
+    }
+
+    fn remember(&self, began: Instant, offset: u64, count: Option<usize>) {
+        let openings = openings();
+        if openings.get(&self.location) == Some(&self.number) {
+            remember(&self.location, began, offset, count);
+        }
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let mut openings = openings();
+        if openings.get(&self.location) == Some(&self.number) {
+            openings.remove(&self.location);
+        }
+    }
+}
+
 /// Whether the stream at `location` stopped because the server or the account went away, and not
 /// because everything was read. A read that goes well does not end that: at the false end libmpv
 /// reads the tail of the file for a last picture, and before it plays what it had. See
@@ -807,8 +869,9 @@ pub fn goes_on(location: &str, sought: Option<Instant>, plays: Option<(Instant, 
 /// Absolute seek with a per-original RAM cache. The reader never keeps a
 /// session alive. Signing out also prevents further reads of buffered bytes.
 pub struct DirectStream {
-    location: String,
-    _initial_subtitle: Option<tempfile::NamedTempFile>,
+    /// None for a sidecar or a still: nobody asks how it ended.
+    opening: Option<Opening>,
+    _initial_subtitle: Option<super::subtitle_loader::SubtitleFile>,
     source: Original,
     offset: u64,
     cache: BlockCache,
@@ -823,7 +886,7 @@ pub struct DirectStream {
 impl DirectStream {
     fn audio_only(source: Original) -> Self {
         Self {
-            location: String::new(),
+            opening: None,
             source,
             _initial_subtitle: None,
             offset: 0,
@@ -844,10 +907,12 @@ impl DirectStream {
         if let Some(source) = still::take(location) {
             return Some(Self::audio_only(source));
         }
-        broken().retain(|it| it.location != location);
         // Resolve a saved edition only when the decoder reaches that row.
         // Never hold the registry or handoff locks during network access.
         let saved = music::open(location).or_else(|| saved::open(location));
+        // The address of a film of the library opens as it is once. After that the server is asked.
+        let given = saved.is_some() || pending().contains_key(location);
+        let saved = saved.or_else(|| (!given).then(|| again::open(location)).flatten());
         // Publish the preview lease before releasing the handoff lock. A
         // concurrent capability query sees either the pending or the open item.
         let mut handoffs = pending();
@@ -867,6 +932,8 @@ impl DirectStream {
         if entry.created.elapsed() > LIFETIME {
             return None;
         }
+        again::opened(location, &entry);
+        let opening = Opening::begin(location);
         let preview = Uuid::parse_str(&entry.source.version).ok().map(|version| {
             PreviewLease::register(
                 location,
@@ -893,7 +960,7 @@ impl DirectStream {
             entry.initial.chosen,
         );
         Some(Self {
-            location: location.to_owned(),
+            opening: Some(opening),
             _initial_subtitle: entry.initial.file,
             _audio: audio::Lease::register(location, &entry.source, entry.audio),
             _clip: clip::ClipLease::register(location, &entry.source),
@@ -925,8 +992,10 @@ impl DirectStream {
         let read = self.read_next(limit);
         // An empty one, at the end or for nothing, says nothing about the server.
         let count = read.as_ref().ok().map(|(_, count)| *count);
-        if count != Some(0) {
-            remember(&self.location, began, from, count);
+        if count != Some(0)
+            && let Some(opening) = &self.opening
+        {
+            opening.remember(began, from, count);
         }
         let (start, count) = read?;
         Ok(&self.cache.newest()[start..start + count])

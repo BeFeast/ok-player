@@ -22,8 +22,41 @@ const JOB_POLL: Duration = Duration::from_secs(5);
 const PRIVATE_POLL: Duration = Duration::from_millis(500);
 /// Three hours: a long video is transcribed well within it.
 const JOB_POLLS: usize = 2160;
+/// Between two looks at what the core knows of a job.
+const WATCH: Duration = Duration::from_secs(1);
 mod button;
+mod jobs;
 pub(crate) use button::connect_scribe_button;
+pub(crate) use jobs::connect_scribe_jobs;
+
+/// Whether the transcript of a sent video can come after a restart too: a token is kept only as
+/// long as the player runs.
+fn how_it_comes(lasting: bool) -> &'static str {
+    if lasting {
+        "You can close this window and the player. The transcript joins this video by itself."
+    } else {
+        "You can close this window. The transcript joins this video by itself while the player runs. After a restart, open this window again and enter the token."
+    }
+}
+
+/// Why an attempt ended, for the banner.
+#[derive(Debug, PartialEq, Eq)]
+struct Problem {
+    title: &'static str,
+    message: String,
+}
+
+const NOT_SENT: &str = "This video was not sent";
+const MAY_HAVE: &str = "Scribe may already have this video";
+
+impl From<String> for Problem {
+    fn from(message: String) -> Self {
+        Self {
+            title: NOT_SENT,
+            message,
+        }
+    }
+}
 
 const INTERRUPTED: &str = "The request was interrupted. Try again.";
 const PRIVACY: &str = "OK Player fetches the audio and sends it to your Scribe server with the video \
@@ -36,6 +69,7 @@ const PRIVACY: &str = "OK Player fetches the audio and sends it to your Scribe s
 pub(crate) struct ScribeSendRuntime {
     dialogs: Vec<Rc<ScribeSendDialog>>,
     subtitles: Vec<tempfile::TempPath>,
+    jobs: jobs::Jobs,
 }
 
 impl ScribeSendRuntime {
@@ -47,6 +81,23 @@ impl ScribeSendRuntime {
                 dialog.cancel_sending();
             }
         }
+    }
+
+    /// The history is cleared: the list of sent videos and their texts go too. What is being sent
+    /// is stopped, or it would come back into the list.
+    pub(crate) fn clear(&mut self) -> std::io::Result<()> {
+        self.stop();
+        // The windows know nothing of their videos any more: the next press asks as the first did.
+        let dialogs = self.dialogs.clone();
+        for dialog in &dialogs {
+            dialog.begin();
+            dialog.sending.set(false);
+        }
+        if !dialogs.is_empty() {
+            // The player is borrowed here, and widgets may look at it.
+            glib::idle_add_local_once(move || dialogs.iter().for_each(|dialog| dialog.reset()));
+        }
+        self.jobs.clear()
     }
 
     fn dialog(&self, page: &str) -> Option<Rc<ScribeSendDialog>> {
@@ -105,8 +156,12 @@ struct ScribeSendDialog {
     canceled: Cell<bool>,
     /// The window is gone or the player quits: follow nothing any more.
     shut: Cell<bool>,
-    /// Scribe has the audio but made no transcript of it; it can be sent again.
-    failed: Cell<bool>,
+    /// Scribe may have this video already. The viewer has been told; Send sends it all the same.
+    again: Cell<bool>,
+    /// Counts the attempts and what ends them. An earlier one changes nothing any more.
+    attempt: Cell<u64>,
+    /// The text of a remembered job, on this computer.
+    text: RefCell<Option<PathBuf>>,
     config_dir: Option<PathBuf>,
     connection: gtk::Box,
     server: gtk::Entry,
@@ -123,6 +178,7 @@ struct ScribeSendDialog {
     queue: gtk::Button,
     load: gtk::Button,
     stop: gtk::Button,
+    forget: gtk::Button,
     send: gtk::Button,
     /// Audio is being fetched or uploaded; Cancel still keeps it from Scribe.
     sending: Cell<bool>,
@@ -160,6 +216,26 @@ impl ScribeSendDialog {
         Ok(())
     }
 
+    /// Begin something new. What an earlier attempt still does is over.
+    fn begin(&self) -> u64 {
+        self.attempt.set(self.attempt.get() + 1);
+        self.link.replace(None);
+        self.transcript.set(None);
+        self.text.replace(None);
+        self.again.set(false);
+        self.attempt.get()
+    }
+
+    /// As a window that has sent nothing yet.
+    fn reset(&self) {
+        self.begin();
+        self.watching.set(false);
+        self.canceled.set(false);
+        self.banner_title.set_text("");
+        self.banner.set_visible(false);
+        self.sync();
+    }
+
     fn busy(&self) -> bool {
         self.sending.get() || self.watching.get()
     }
@@ -167,20 +243,19 @@ impl ScribeSendDialog {
     fn sync(&self) {
         let sending = self.sending.get();
         let sent = self.link.borrow().is_some();
-        self.connection.set_visible(!self.busy() && !sent);
+        let again = self.again.get() && !self.busy();
+        self.connection
+            .set_visible(!self.busy() && (!sent || again));
         self.progress_box.set_visible(self.busy());
         self.stop.set_visible(sending);
+        self.send.set_visible(!self.busy() && (!sent || again));
         self.send
-            .set_visible(!self.busy() && (!sent || self.failed.get()));
-        self.send.set_label(if self.failed.get() {
-            "Try Again"
-        } else {
-            "Send"
-        });
+            .set_label(if again { "Send Again" } else { "Send" });
         self.send
             .set_sensitive(!self.server.text().trim().is_empty());
         self.open.set_visible(sent);
-        self.queue.set_visible(sent);
+        self.queue.set_visible(sent || again);
+        self.forget.set_visible((sent && !sending) || again);
         self.load.set_visible(self.transcript.get().is_some());
     }
 
@@ -295,6 +370,9 @@ impl ScribeSendDialog {
         })
         .await
         .map_err(|_| INTERRUPTED.to_owned())?;
+        if reply["doubt"].is_string() {
+            self.again.set(true);
+        }
         match reply["error"].as_str() {
             Some(message) => Err(message.to_owned()),
             None => Ok(reply),
@@ -443,6 +521,7 @@ pub(crate) fn send_video_to_scribe(
     let (tools, config_dir) = {
         let player = state.borrow();
         let tools = TranscriptionAudioTools {
+            direct: TranscriptionAudioTools::guest(),
             yt_dlp: player
                 .url_resolver
                 .discover()
@@ -461,10 +540,13 @@ pub(crate) fn send_video_to_scribe(
     let audio = Box::new(move |page: &str, staging: &Path, cancel: &AtomicBool| {
         tools.fetch(page, staging, cancel)
     });
-    let Some(services) = SubtitleServices::for_youtube(&page, &title, audio) else {
+    let Some(mut services) = SubtitleServices::for_youtube(&page, &title, audio) else {
         status_toast.show("Only a public YouTube video can be sent to Scribe");
         return;
     };
+    if let Some(directory) = &config_dir {
+        services.remember_in(directory);
+    }
 
     // Without a token only a remembered private address lets the player in.
     let ready = config_dir
@@ -614,11 +696,15 @@ fn build(
     let load = gtk::Button::with_label("Load Subtitles");
     let queue = gtk::Button::with_label("Open Scribe Queue");
     let open = gtk::Button::with_label("Open in Scribe");
+    let forget = gtk::Button::with_label("Forget");
+    forget.set_tooltip_text(Some(
+        "Remove this video and its transcript from this computer. Scribe keeps its own.",
+    ));
     let send = gtk::Button::with_label("Send");
     for button in [&open, &send] {
         button.add_css_class("suggested-action");
     }
-    for button in [&close, &stop, &load, &queue, &open, &send] {
+    for button in [&close, &stop, &forget, &load, &queue, &open, &send] {
         buttons.append(button);
     }
     content.append(&buttons);
@@ -640,7 +726,9 @@ fn build(
         cancel,
         canceled: Cell::new(false),
         shut: Cell::new(false),
-        failed: Cell::new(false),
+        again: Cell::new(false),
+        attempt: Cell::new(0),
+        text: RefCell::default(),
         config_dir,
         connection,
         server,
@@ -656,6 +744,7 @@ fn build(
         queue,
         load,
         stop,
+        forget,
         send,
         sending: Cell::new(false),
         watching: Cell::new(false),
@@ -676,8 +765,27 @@ fn connect(
         let (Some(dialog), Some(state)) = (changed.upgrade(), check_state.upgrade()) else {
             return;
         };
+        // What was said about the other server says nothing about this one.
+        if !dialog.busy()
+            && dialog.again.get()
+            && server_origin(&dialog.server.text()) != *dialog.origin.borrow()
+        {
+            dialog.reset();
+        }
         dialog.sync();
         glib::spawn_future_local(async move { dialog.check_server(&state).await });
+    });
+
+    let typing = Rc::downgrade(dialog);
+    dialog.token.connect_changed(move |_| {
+        // Another token may open what the last one did not. That is no new sending.
+        if let Some(dialog) = typing.upgrade()
+            && dialog.again.get()
+            && dialog.link.borrow().is_some()
+            && !dialog.busy()
+        {
+            dialog.reset();
+        }
     });
 
     let sender = Rc::downgrade(dialog);
@@ -691,30 +799,34 @@ fn connect(
             return;
         }
         dialog.canceled.set(false);
-        dialog.failed.set(false);
-        dialog.link.replace(None);
+        // A job that Scribe gave up on is no reason to ask first.
+        let again = dialog.again.get();
+        let attempt = dialog.begin();
         dialog.sending.set(true);
         dialog.banner.set_visible(false);
         dialog.step("Checking the video…");
         let toast = Rc::clone(&send_toast);
         glib::spawn_future_local(async move {
-            let result = send(&dialog, &state).await;
+            let result = send(&dialog, &state, again).await;
+            if dialog.attempt.get() != attempt {
+                return;
+            }
             let canceled = dialog.canceled.get();
             dialog.sending.set(false);
             dialog.watching.set(false);
-            if let Err(message) = result {
-                if canceled {
+            let doubt = dialog.again.get();
+            if let Err(Problem { title, message }) = result {
+                if doubt {
+                    let title = if title == NOT_SENT { MAY_HAVE } else { title };
+                    dialog.notice("warning", title, &message);
+                } else if canceled {
                     dialog.notice("warning", "Not sent", "Sending to Scribe was canceled.");
                 } else {
-                    let title = if dialog.link.borrow().is_some() {
-                        "Scribe did not finish this video"
-                    } else {
-                        "This video was not sent"
-                    };
                     dialog.notice("danger", title, &message);
                 }
             }
-            if !dialog.window.is_visible() && !canceled {
+            // A doubt is told also after a cancel: the next press must not come as a surprise.
+            if !dialog.window.is_visible() && (doubt || !canceled) {
                 toast.show(&format!("{}: {}", dialog.banner_title.text(), dialog.title));
             }
         });
@@ -726,6 +838,33 @@ fn connect(
             dialog.cancel_sending();
             dialog.step("Canceling…");
         }
+    });
+
+    let forgetting = Rc::downgrade(dialog);
+    let forget_state = Rc::downgrade(state);
+    dialog.forget.connect_clicked(move |button| {
+        let (Some(dialog), Some(state)) = (forgetting.upgrade(), forget_state.upgrade()) else {
+            return;
+        };
+        button.set_sensitive(false);
+        glib::spawn_future_local(async move {
+            let done = match dialog.config_dir.as_deref() {
+                Some(directory) => jobs::forget(&state, directory, &dialog.page).await,
+                None => Ok(()),
+            };
+            dialog.forget.set_sensitive(true);
+            if let Err(message) = done {
+                dialog.notice("danger", "Not removed", &message);
+                return;
+            }
+            dialog.begin();
+            dialog.watching.set(false);
+            dialog.notice(
+                "accent",
+                "Forgotten on this computer",
+                "What Scribe has stays there. Sending this video again may cost money again.",
+            );
+        });
     });
 
     let opening = Rc::downgrade(dialog);
@@ -777,8 +916,9 @@ fn connect(
         let (Some(dialog), Some(state)) = (closing.upgrade(), close_state.upgrade()) else {
             return glib::Propagation::Proceed;
         };
-        if dialog.busy() || dialog.link.borrow().is_some() {
-            // The work goes on and a toast tells how it ended; a finished one can be reopened.
+        if dialog.busy() || dialog.link.borrow().is_some() || dialog.again.get() {
+            // The work goes on and a toast tells how it ended; a finished one can be reopened. The
+            // button over the video goes on telling a doubt.
             window.set_visible(false);
         } else {
             close(&state, &dialog);
@@ -817,20 +957,67 @@ fn close(state: &Rc<RefCell<PlayerState>>, dialog: &Rc<ScribeSendDialog>) {
 }
 
 /// Fetch the audio, upload it and follow the job until Scribe has the transcript.
-async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Result<(), String> {
+async fn send(
+    dialog: &ScribeSendDialog,
+    state: &Rc<RefCell<PlayerState>>,
+    again: bool,
+) -> Result<(), Problem> {
     let access = dialog.access().await;
+    dialog.origin.replace(access.server.clone());
     dialog.check_canceled()?;
     let ready = dialog
         .request(
             is_private(state),
             access.action(
                 "prepare",
-                json!({"start": "0", "end": "0", "duration": dialog.duration}),
+                json!({"start": "0", "end": "0", "duration": dialog.duration, "again": again}),
             ),
         )
         .await?;
     // Preparing clears the core's cancel flag, so a Cancel up to here counts only now.
     dialog.check_canceled()?;
+    let doubt = ready["doubt"].as_str();
+    if matches!(doubt, Some("silent" | "missing")) {
+        // The player goes on asking. The window shows the doubt until the text is here.
+        let (origin, id) = (access.server.clone(), ready["job"].as_u64().unwrap_or(0));
+        state.borrow_mut().scribe_send.jobs.follow_with(&access);
+        dialog.again.set(false);
+        dialog.sending.set(false);
+        dialog.watching.set(true);
+        dialog.link.replace(Some(format!("{origin}/#/jobs/{id}")));
+        dialog.open.set_label(&format!("Open Job #{id}"));
+        return watch(dialog, state, origin, id).await;
+    }
+    if let Some(doubt) = doubt {
+        // The core has said what is known. Only a press on Send Again goes past it.
+        return Err(Problem {
+            title: if doubt == "failed" {
+                "There was no transcript the last time"
+            } else {
+                MAY_HAVE
+            },
+            message: ready["message"].as_str().unwrap_or_default().to_owned(),
+        });
+    }
+    if let Some(id) = ready["known"].as_u64() {
+        state.borrow_mut().scribe_send.jobs.follow_with(&access);
+        // Sent before, perhaps by an earlier run. It is not paid for a second time.
+        dialog.sending.set(false);
+        dialog.watching.set(true);
+        let origin = access.server.clone();
+        dialog.origin.replace(origin.clone());
+        dialog.link.replace(Some(format!("{origin}/#/jobs/{id}")));
+        dialog.open.set_label(&format!("Open Job #{id}"));
+        dialog.notice(
+            "accent",
+            "Scribe already has this video",
+            &format!(
+                "Nothing is sent again. {}",
+                how_it_comes(ready["lasting"] == true)
+            ),
+        );
+        return watch(dialog, state, origin, id).await;
+    }
     let origin = ready["origin"].as_str().unwrap_or_default().to_owned();
 
     dialog.step("Fetching the audio of this video…");
@@ -846,6 +1033,12 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
         )
         .await?;
     access.remember(dialog.config_dir.as_deref());
+    let remembered = job["remembered"] == true;
+    if remembered {
+        let jobs = &mut state.borrow_mut().scribe_send.jobs;
+        jobs.follow_with(&access);
+        jobs.renew();
+    }
 
     // From here Scribe owns the audio: closing the player does not stop the job.
     dialog.sending.set(false);
@@ -863,12 +1056,103 @@ async fn send(dialog: &ScribeSendDialog, state: &Rc<RefCell<PlayerState>>) -> Re
         } else {
             "Sent to Scribe"
         },
-        "You can close this window. Scribe keeps working and the transcript appears in its library.",
+        if remembered {
+            how_it_comes(job["lasting"] == true)
+        } else {
+            "You can close this window. Scribe keeps working and the transcript appears in its library. To add it to this video, keep the player open and press Load Subtitles here when it is ready."
+        },
     );
-    follow(dialog, state, &access, origin, id, job).await
+    if remembered {
+        watch(dialog, state, origin, id).await
+    } else {
+        follow(dialog, state, &access, origin, id, job).await
+    }
 }
 
-/// Follow an accepted job until Scribe has the transcript.
+/// Show what the core knows of a remembered job until it has ended. The player asks Scribe about
+/// it in the background; this only looks.
+async fn watch(
+    dialog: &ScribeSendDialog,
+    state: &Rc<RefCell<PlayerState>>,
+    origin: String,
+    id: u64,
+) -> Result<(), Problem> {
+    let Some(directory) = dialog.config_dir.as_deref() else {
+        return Ok(());
+    };
+    let attempt = dialog.attempt.get();
+    loop {
+        dialog.step(&format!("Scribe job {id}: transcribing…"));
+        let job = jobs::look(state, directory, &dialog.page, &origin).await;
+        if dialog.shut.get() || dialog.attempt.get() != attempt {
+            return Ok(());
+        }
+        if let Some(reason) = jobs::denied(state, &origin) {
+            dialog.link.replace(None);
+            dialog.again.set(false);
+            return Err(Problem {
+                title: "Scribe denied access",
+                message: format!(
+                    "{reason} Then press Send: Scribe has this video already, so nothing is sent again."
+                ),
+            });
+        }
+        match job["state"].as_str() {
+            // A private session gets no answer. The job is looked at again when it ends.
+            _ if job["error"].is_string() => (),
+            Some("ready") => {
+                dialog.again.set(false);
+                let transcript = job["transcript"].as_u64();
+                if let Some(transcript) = transcript {
+                    dialog
+                        .link
+                        .replace(Some(format!("{origin}/#/transcript/{transcript}")));
+                    dialog.open.set_label("Open Transcript");
+                }
+                dialog.transcript.set(transcript.or(Some(id)));
+                dialog.text.replace(job["path"].as_str().map(PathBuf::from));
+                dialog.watching.set(false);
+                dialog.notice("accent", "The transcript is ready", "");
+                return Ok(());
+            }
+            Some("failed") => {
+                // The core says why, and what another sending may cost.
+                dialog.again.set(true);
+                return Err(Problem {
+                    title: "There is no transcript of this video",
+                    message: job["message"].as_str().unwrap_or_default().to_owned(),
+                });
+            }
+            Some(_) if job["doubt"].is_string() => {
+                if !dialog.again.replace(true) {
+                    dialog.watching.set(false);
+                    let message = job["message"].as_str().unwrap_or_default();
+                    dialog.notice("warning", MAY_HAVE, message);
+                }
+            }
+            Some(_) => {
+                if dialog.again.replace(false) {
+                    dialog.watching.set(true);
+                    dialog.notice("accent", "Scribe is working on this video", "");
+                }
+            }
+            // The history was cleared.
+            None => {
+                dialog.begin();
+                dialog.watching.set(false);
+                dialog.notice(
+                    "accent",
+                    "Forgotten on this computer",
+                    "What Scribe has stays there.",
+                );
+                return Ok(());
+            }
+        }
+        glib::timeout_future(WATCH).await;
+    }
+}
+
+/// Follow an accepted job that the player does not remember until Scribe has the transcript.
 async fn follow(
     dialog: &ScribeSendDialog,
     state: &Rc<RefCell<PlayerState>>,
@@ -876,12 +1160,19 @@ async fn follow(
     origin: String,
     id: u64,
     mut job: Value,
-) -> Result<(), String> {
+) -> Result<(), Problem> {
+    let attempt = dialog.attempt.get();
+    let unfinished = |message: String| Problem {
+        title: "Scribe did not finish this video",
+        message,
+    };
     for _ in 0..JOB_POLLS {
         let status = job["status"].as_str().unwrap_or_default();
         if status == "failed" {
-            dialog.failed.set(true);
-            return Err(format!("Scribe job {id} failed. Check it in Scribe."));
+            dialog.again.set(true);
+            return Err(unfinished(format!(
+                "Scribe job {id} failed. Check it in Scribe. Sending it again may cost money again."
+            )));
         }
         if let Some(transcript) = job["transcript"].as_u64() {
             dialog
@@ -894,8 +1185,10 @@ async fn follow(
             return Ok(());
         }
         if status == "done" {
-            dialog.failed.set(true);
-            return Err(format!("Scribe job {id} ended without a transcript."));
+            dialog.again.set(true);
+            return Err(unfinished(format!(
+                "Scribe job {id} ended without a transcript. Sending it again may cost money again."
+            )));
         }
         dialog.step(&format!("Scribe job {id}: {status}…"));
         glib::timeout_future(JOB_POLL).await;
@@ -903,7 +1196,8 @@ async fn follow(
         while is_private(state) && !dialog.shut.get() {
             glib::timeout_future(PRIVATE_POLL).await;
         }
-        if dialog.shut.get() {
+        let forgotten = || dialog.attempt.get() != attempt;
+        if dialog.shut.get() || forgotten() {
             return Ok(());
         }
         // A dropped connection does not end the job; ask again on the next turn.
@@ -912,6 +1206,9 @@ async fn follow(
             .await
         {
             job = next;
+        }
+        if forgotten() {
+            return Ok(());
         }
     }
     Ok(())
@@ -927,6 +1224,16 @@ async fn load_subtitles(
     let current = || current_youtube_page(&state.borrow()).as_ref() == Some(&dialog.page);
     if !current() {
         return Err(CHANGED.to_owned());
+    }
+    let text = dialog.text.borrow().clone();
+    if jobs::has_text(&state.borrow(), text.as_deref()) {
+        return Ok(());
+    }
+    if let Some(text) = text {
+        if !jobs::add(state, text) {
+            return Err("The player could not add the subtitles. Try again.".to_owned());
+        }
+        return Ok(());
     }
     let transcript = dialog.transcript.get().ok_or(INTERRUPTED)?;
     let access = dialog.access().await;
@@ -1123,7 +1430,9 @@ mod tests {
             assert!(dialog.cancel.load(Ordering::Acquire));
             let finished = Rc::new(Cell::new(false));
             let observed = Rc::clone(&finished);
-            finish_after_save_shutdown(&app, Some(worker), move || observed.set(true));
+            // Its own limit, which a busy computer does not reach: the order is what counts.
+            let limit = Duration::from_secs(60);
+            finish_after(&app, Some(worker), limit, move || observed.set(true));
             let elapsed = Rc::new(Cell::new(false));
             let observed = Rc::clone(&elapsed);
             glib::timeout_add_local_once(Duration::from_millis(100), move || observed.set(true));
@@ -1206,14 +1515,14 @@ mod tests {
 
             // A cancel that arrives while the core prepares, just before it clears its flag.
             dialog.canceled.set(false);
-            let mut sending = Box::pin(send(&dialog, &state));
+            let mut sending = Box::pin(send(&dialog, &state, false));
             let held = dialog.services.lock().unwrap();
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(sending.as_mut().poll(&mut context).is_pending());
             dialog.cancel_sending();
             drop(held);
             let result = glib::MainContext::default().block_on(sending);
-            assert_eq!(result, Err(CANCELED.to_owned()));
+            assert_eq!(result, Err(CANCELED.to_owned().into()));
             assert!(!fetched.load(Ordering::Acquire));
 
             // The next attempt starts clean: its own error, not the old cancel.
@@ -1287,6 +1596,254 @@ mod tests {
             dialog.server.set_text("typed.example.org");
             dialog.offer_server(found, Ok(ServerAnswer::Trusted));
             assert_eq!(dialog.server.text(), "typed.example.org");
+            dialog.window.destroy();
+            parent.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_lost_answer_is_told_and_only_send_again_or_forget_gets_past_it() {
+        const SERVER: &str = "https://scribe.invalid";
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let page = current_youtube_page(&state.borrow()).unwrap();
+            let folder = tempfile::tempdir().unwrap();
+            let sent = okp_core::scribe_jobs::ScribeJobs::new(folder.path());
+            // An earlier run began to send this video and never learned what became of it.
+            sent.sending(okp_core::scribe_jobs::Upload {
+                video: &page,
+                server: SERVER,
+                title: None,
+                ip: None,
+            })
+            .unwrap();
+            let fetched = Arc::new(AtomicBool::new(false));
+            let fetch = Arc::clone(&fetched);
+            let audio = Box::new(move |_: &str, _: &Path, _: &AtomicBool| {
+                fetch.store(true, Ordering::Release);
+                Err("no sound in this test")
+            });
+            let mut services = SubtitleServices::for_youtube(&page, "A talk", audio).unwrap();
+            services.remember_in(folder.path());
+            let directory = Some(folder.path().to_owned());
+            let dialog = build(&parent, page.clone(), "A talk", 19.0, services, directory);
+            show(&dialog, &state, &Rc::new(StatusToast::new()), true);
+            dialog.server.set_text(SERVER);
+            dialog.token.set_text("fixture");
+
+            dialog.send.emit_clicked();
+            run_until(|| dialog.again.get() && !dialog.busy());
+            assert!(
+                !fetched.load(Ordering::Acquire),
+                "nothing is fetched or sent"
+            );
+            assert_eq!(dialog.send.label().unwrap(), "Send Again");
+            assert!(dialog.forget.get_visible() && dialog.queue.get_visible());
+
+            dialog.send.emit_clicked();
+            run_until(|| fetched.load(Ordering::Acquire) && !dialog.busy());
+            assert!(
+                sent.at(&page, SERVER).is_some(),
+                "nothing was sent: the doubt stays"
+            );
+
+            dialog.send.emit_clicked();
+            run_until(|| dialog.again.get() && !dialog.busy());
+            dialog.forget.emit_clicked();
+            run_until(|| !dialog.again.get());
+            assert_eq!(sent.of(&page), None);
+            assert_eq!(dialog.send.label().unwrap(), "Send");
+            assert!(!dialog.forget.get_visible());
+            dialog.window.destroy();
+            parent.close();
+        });
+    }
+
+    /// A window over a list of sent videos, and whether it fetched a sound.
+    fn remembering(
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        folder: &Path,
+        server: &str,
+    ) -> (Rc<ScribeSendDialog>, Arc<AtomicBool>, Arc<AtomicBool>) {
+        let page = current_youtube_page(&state.borrow()).unwrap();
+        let (fetched, go_on) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (fetch, wait) = (Arc::clone(&fetched), Arc::clone(&go_on));
+        let audio = Box::new(move |_: &str, _: &Path, cancel: &AtomicBool| {
+            fetch.store(true, Ordering::Release);
+            while !wait.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err("no sound in this test")
+        });
+        let mut services = SubtitleServices::for_youtube(&page, "A talk", audio).unwrap();
+        services.remember_in(folder);
+        let dialog = build(
+            parent,
+            page,
+            "A talk",
+            19.0,
+            services,
+            Some(folder.to_owned()),
+        );
+        show(&dialog, state, &Rc::new(StatusToast::new()), true);
+        dialog.server.set_text(server);
+        dialog.token.set_text("fixture");
+        (dialog, fetched, go_on)
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_video_that_gave_no_transcript_is_told_before_it_is_paid_for_again() {
+        use okp_core::scribe_jobs::{Reason, ScribeJobs};
+        const SERVER: &str = "https://scribe.invalid";
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let folder = tempfile::tempdir().unwrap();
+            let sent = ScribeJobs::new(folder.path());
+            let page = current_youtube_page(&state.borrow()).unwrap();
+            sent.sent(&page, SERVER, 5).unwrap();
+            let (dialog, fetched, _) = remembering(&parent, &state, folder.path(), SERVER);
+
+            // The window is open while Scribe finds that nobody speaks.
+            dialog.send.emit_clicked();
+            run_until(|| dialog.watching.get() && dialog.progress.text().contains("job 5"));
+            sent.finished(&sent.of(&page).unwrap(), Err(Reason::Silent))
+                .unwrap();
+            run_until(|| !dialog.busy());
+            assert!(dialog.banner_detail.text().contains("no speech"));
+            assert!(dialog.banner_detail.text().contains("may cost money again"));
+            assert_eq!(dialog.send.label().unwrap(), "Send Again");
+            // The button over the video opens the window and sends nothing by itself.
+            let button = gtk::Button::new();
+            parent.set_child(Some(&button));
+            connect_scribe_button(&button, &parent, &state, &Rc::new(StatusToast::new()));
+            assert!(labels(button.upcast_ref()).contains(&"Check Scribe".to_owned()));
+            button.emit_clicked();
+            assert!(!dialog.busy() && !fetched.load(Ordering::Acquire));
+            dialog.window.destroy();
+            state.borrow_mut().scribe_send.dialogs.clear();
+
+            // Another run of the player.
+            let (dialog, _, _) = remembering(&parent, &state, folder.path(), SERVER);
+            dialog.send.emit_clicked();
+            run_until(|| dialog.again.get() && !dialog.busy());
+            assert!(dialog.banner_detail.text().contains("no speech"));
+            assert!(
+                !fetched.load(Ordering::Acquire),
+                "nothing is fetched or sent"
+            );
+            // The button over the video tells it too, also after a cancel, and sends nothing.
+            dialog.canceled.set(true);
+            dialog.window.close();
+            let button = gtk::Button::new();
+            parent.set_child(Some(&button));
+            let toast = Rc::new(StatusToast::new());
+            connect_scribe_button(&button, &parent, &state, &toast);
+            assert!(labels(button.upcast_ref()).contains(&"Check Scribe".to_owned()));
+            button.emit_clicked();
+            assert!(dialog.window.is_visible() && !dialog.busy() && dialog.again.get());
+            // Another server knows nothing of it.
+            dialog.server.set_text("https://other.invalid");
+            assert_eq!(dialog.send.label().unwrap(), "Send");
+            dialog.window.destroy();
+            parent.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_doubt_during_the_wait_is_shown_and_ends_when_the_text_comes() {
+        use okp_core::scribe_jobs::ScribeJobs;
+        const SERVER: &str = "https://scribe.invalid";
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let folder = tempfile::tempdir().unwrap();
+            let sent = ScribeJobs::new(folder.path());
+            let page = current_youtube_page(&state.borrow()).unwrap();
+            sent.sent(&page, SERVER, 5).unwrap();
+            let (dialog, fetched, _) = remembering(&parent, &state, folder.path(), SERVER);
+            dialog.send.emit_clicked();
+            run_until(|| dialog.watching.get() && dialog.link.borrow().is_some());
+
+            // Scribe has said after more than a week that it is not done.
+            let list = folder.path().join("scribe-jobs.json");
+            let mut jobs: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+            jobs[0]["unfinished"] = json!(1);
+            std::fs::write(&list, jobs.to_string()).unwrap();
+            run_until(|| dialog.again.get());
+            assert_eq!(dialog.banner_title.text(), MAY_HAVE);
+            assert_eq!(dialog.send.label().unwrap(), "Send Again");
+            assert!(dialog.send.get_visible() && !dialog.busy());
+
+            sent.finished(&sent.of(&page).unwrap(), Ok("1\n")).unwrap();
+            run_until(|| dialog.transcript.get().is_some());
+            assert!(!dialog.again.get() && !dialog.send.get_visible());
+            assert_eq!(dialog.banner_title.text(), "The transcript is ready");
+
+            // A cleared history leaves a window that has sent nothing.
+            state.borrow_mut().scribe_send.jobs = jobs::Jobs::in_folder(folder.path());
+            crate::playback::clear_history_state(&mut state.borrow_mut()).unwrap();
+            run_until(|| dialog.banner_title.text().is_empty());
+            assert_eq!(dialog.send.label().unwrap(), "Send");
+            assert!(dialog.text.borrow().is_none() && !dialog.load.get_visible());
+            assert!(!fetched.load(Ordering::Acquire));
+            dialog.window.destroy();
+            parent.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_denied_token_can_be_corrected_and_a_new_attempt_outlives_the_old_one() {
+        use okp_core::scribe_jobs::ScribeJobs;
+        const SERVER: &str = "https://scribe.invalid";
+        on_gtk_thread(|| {
+            let app = test_application();
+            let parent = gtk::ApplicationWindow::builder().application(&app).build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let folder = tempfile::tempdir().unwrap();
+            let sent = ScribeJobs::new(folder.path());
+            let page = current_youtube_page(&state.borrow()).unwrap();
+            sent.sent(&page, SERVER, 5).unwrap();
+            let (dialog, fetched, go_on) = remembering(&parent, &state, folder.path(), SERVER);
+            let watched = || dialog.watching.get() && dialog.link.borrow().is_some();
+
+            dialog.send.emit_clicked();
+            run_until(watched);
+            assert!(!dialog.connection.get_visible());
+            let asked = state.borrow().scribe_send.jobs.tokens.clone();
+            jobs::deny(&mut state.borrow_mut(), &asked, SERVER, "Check the token.");
+            run_until(|| !dialog.busy());
+            assert_eq!(dialog.banner_title.text(), "Scribe denied access");
+            assert!(dialog.connection.get_visible() && dialog.send.get_visible());
+            assert!(sent.of(&page).is_some(), "the job stays");
+
+            // Forgotten, and sent afresh before the old attempt has noticed.
+            dialog.send.emit_clicked();
+            run_until(watched);
+            dialog.forget.emit_clicked();
+            run_until(|| sent.of(&page).is_none() && !dialog.busy());
+            go_on.store(false, Ordering::Release);
+            dialog.send.emit_clicked();
+            run_until(|| fetched.load(Ordering::Acquire));
+            let later = Instant::now() + WATCH * 2;
+            run_until(|| Instant::now() > later);
+            assert!(dialog.sending.get() && dialog.stop.get_visible());
+            // So a private session still stops it.
+            state.borrow().scribe_send.stop();
+            run_until(|| !dialog.busy());
+            assert!(dialog.canceled.get());
             dialog.window.destroy();
             parent.close();
         });
@@ -1407,17 +1964,18 @@ mod tests {
             // A job without a transcript can be sent again.
             dialog.window.close();
             dialog.transcript.set(None);
-            dialog.failed.set(true);
+            dialog.again.set(true);
             dialog.notice(
                 "danger",
                 "Scribe did not finish this video",
                 "Job 5 failed.",
             );
-            run_until(|| says("Open in Scribe"));
-            // Its window is hidden, so ask the button itself.
-            assert!(dialog.send.get_visible());
+            run_until(|| says("Check Scribe"));
+            // The button opens the window, and only a press there sends it.
             button.emit_clicked();
-            press_row(&popover, "Try Again");
+            assert!(dialog.window.is_visible() && dialog.send.get_visible());
+            assert_eq!(fetches.load(Ordering::Acquire), 2);
+            dialog.send.emit_clicked();
             run_until(|| fetches.load(Ordering::Acquire) == 3);
             assert!(dialog.link.borrow().is_none());
             dialog.cancel_sending();

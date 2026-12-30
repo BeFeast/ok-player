@@ -1,8 +1,10 @@
 //! Translate a server stream index to a file-local mpv track ID only after
 //! re-reading PlaybackInfo. External streams never count as embedded tracks.
+use super::same_file::SameFile;
 use super::*;
+use crate::jellyfin::subtitle_loader::SubtitleFile;
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::path::Path;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,11 +24,30 @@ impl Selection {
     }
 }
 
+/// A subtitle file of the server that was chosen on the page of the film.
+#[derive(Clone)]
+pub(super) struct PageSubtitle {
+    pub(super) index: i32,
+    pub(super) language: String,
+    pub(super) srt: Arc<str>,
+}
+
+impl PageSubtitle {
+    pub(super) fn at(&self, path: String) -> subtitles::Chosen {
+        subtitles::Chosen::File {
+            path,
+            index: self.index,
+            language: self.language.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Initial {
     pub(super) options: Vec<(&'static str, String)>,
-    pub(super) file: Option<tempfile::NamedTempFile>,
-    pub(super) subtitle: Option<i32>,
+    pub(super) page: Option<PageSubtitle>,
+    /// `page` on the disk, for one opening: the stream has it, and it goes with the stream.
+    pub(super) file: Option<SubtitleFile>,
     pub(super) chosen: Option<subtitles::Chosen>,
 }
 
@@ -124,11 +145,25 @@ pub(in crate::jellyfin) fn revision(source: &Value, multiple: bool) -> String {
     base64::engine::general_purpose::STANDARD.encode(Sha256::digest(projection.to_string()))
 }
 
+/// `place`: the name of the last place kept in the title. The version it is in says so.
 pub(in crate::jellyfin) fn details(
     server: &Server,
     item: Uuid,
+    place: Option<&str>,
 ) -> Result<(Vec<Value>, bool), Failure> {
-    describe(&media_sources(server, item)?)
+    let sources = media_sources(server, item)?;
+    let (mut versions, multiple) = describe(&sources)?;
+    if let Some(place) = place {
+        for version in &mut versions {
+            let mut same = sources
+                .iter()
+                .filter(|source| source["Id"] == version["id"]);
+            if same.any(|source| SameFile::of(source, multiple).has(place)) {
+                version["kept"] = true.into();
+            }
+        }
+    }
+    Ok((versions, multiple))
 }
 
 /// The edition that plays when nobody chose one.
@@ -261,22 +296,21 @@ pub(super) fn resolve(
                     continue;
                 }
             };
-            let mut file = subtitles::page_file(&language).map_err(|_| Failure::Unavailable)?;
-            file.write_all(crate::srt::without_reversed_cues(&text).as_bytes())
-                .map_err(|_| Failure::Unavailable)?;
-            let path = file.path().to_str().ok_or(Failure::Unavailable)?.to_owned();
+            let page = PageSubtitle {
+                index,
+                language,
+                srt: crate::srt::without_reversed_cues(&text).into(),
+            };
+            let path = subtitles::page_file(&page.language).ok_or(Failure::Unavailable)?;
+            let file = SubtitleFile::write(Path::new(&path), &page.srt);
+            initial.file = Some(file.map_err(|_| Failure::Unavailable)?);
             initial.options.push(("sub-file", path.clone()));
             initial.options.push((
                 "sid",
                 (1 + tracks.iter().filter(|t| t["external"] == false).count()).to_string(),
             ));
-            initial.file = Some(file);
-            initial.subtitle = Some(index);
-            initial.chosen = Some(subtitles::Chosen::File {
-                path,
-                index,
-                language,
-            });
+            initial.chosen = Some(page.at(path));
+            initial.page = Some(page);
         }
     }
     Ok(initial)

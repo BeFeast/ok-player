@@ -76,8 +76,9 @@ struct PhonePlay: Decodable, Equatable {
     struct Media: Decodable, Equatable {
         enum Source: String, Decodable { case jellyfin, youtube }
         var source: Source
-        /// The Jellyfin item and the resume point its list showed.
+        /// The Jellyfin item. Where it goes on is asked of the core when it opens.
         var item: String?
+        /// The resume point its list showed. Only the Apple TV still reads it.
         var position: Double?
         /// The YouTube watch page.
         var url: String?
