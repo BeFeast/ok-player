@@ -6,7 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{lrc, srt, subtitle_tracks};
+use crate::{ass, lrc, srt, subtitle_tracks};
+
+/// A larger file is not read for its text.
+pub const MAX_SEARCHABLE_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleCue {
@@ -193,6 +196,11 @@ impl SubtitleCueIndex {
         )
     }
 
+    /// ASS and SSA: what is said, without the styling.
+    pub fn from_ass_text(text: Option<&str>) -> Self {
+        Self::new(ass::parse(text.unwrap_or_default()))
+    }
+
     pub fn from_lrc_text(text: Option<&str>) -> Self {
         let document = lrc::parse(text);
         if !document.has_timings {
@@ -222,6 +230,7 @@ impl SubtitleCueIndex {
             .as_deref()
         {
             Some("srt") => Some(Self::from_srt_text(text)),
+            Some("ass" | "ssa") => Some(Self::from_ass_text(text)),
             Some("lrc") => Some(Self::from_lrc_text(text)),
             _ => None,
         }
@@ -340,7 +349,7 @@ pub fn is_supported_subtitle_path(path: &Path) -> bool {
             .and_then(|extension| extension.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("srt" | "lrc")
+        Some("srt" | "ass" | "ssa" | "lrc")
     )
 }
 
@@ -367,10 +376,10 @@ impl SubtitleSearchSource {
     #[must_use]
     pub const fn message(&self) -> &'static str {
         match self {
-            Self::Available(_) => "Search the selected external SRT/LRC subtitle track",
+            Self::Available(_) => "Search the selected external SRT, ASS or LRC subtitle track",
             Self::NoActiveTrack => "Select a subtitle track to search",
-            Self::NotExternal => "Search supports external SRT/LRC subtitle files",
-            Self::UnsupportedFormat => "Search supports SRT and LRC subtitle files",
+            Self::NotExternal => "Search supports external SRT, ASS and LRC subtitle files",
+            Self::UnsupportedFormat => "Search supports SRT, ASS and LRC subtitle files",
             Self::MissingPath => "Subtitle file path is unavailable",
         }
     }
@@ -388,7 +397,7 @@ impl SubtitleSearchSource {
 }
 
 /// Resolve whether the currently selected primary subtitle track exposes a searchable local
-/// SRT/LRC file. Secondary tracks are excluded via `subtitle_tracks::is_primary_subtitle`.
+/// SRT, ASS, SSA or LRC file. Secondary tracks are excluded via `subtitle_tracks::is_primary_subtitle`.
 #[must_use]
 pub fn select_subtitle_search_source<'a>(
     tracks: impl IntoIterator<Item = SubtitleSearchTrack<'a>>,
@@ -493,6 +502,27 @@ mod tests {
         );
         assert!(index.search("", 8).is_empty());
         assert!(index.search("line", 0).is_empty());
+    }
+
+    #[test]
+    fn a_styled_script_is_searched_and_stepped_through_by_what_is_said() {
+        let script = "[Events]\n\
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+            Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Good\\Nnight, all\n\
+            Dialogue: 0,0:00:01.00,0:00:02.00,Sign,,0,0,0,,{\\an8\\c&H0000FF&}Harbour\n";
+        for name in ["film.ass", "film.ssa"] {
+            let path = Path::new(name);
+            assert!(is_supported_subtitle_path(path));
+            let index = SubtitleCueIndex::from_path_text(path, Some(script)).unwrap();
+            let found = index.search("good NIGHT, all", 8);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].start_seconds, 4.0);
+            assert_eq!(index.search("harbour", 8)[0].text, "Harbour");
+            assert!(index.search("an8", 8).is_empty());
+            let step = |from, way| index.adjacent_start(from, way);
+            assert_seconds(step(1.0, SubtitleCueDirection::Next), Some(4.0));
+            assert_seconds(step(4.5, SubtitleCueDirection::Previous), Some(4.0));
+        }
     }
 
     #[test]
@@ -728,7 +758,9 @@ mod tests {
         assert!(empty.is_empty());
         assert!(empty.search("anything", 8).is_empty());
         assert_eq!(empty.adjacent_start(12.0, SubtitleCueDirection::Next), None);
-        assert!(SubtitleCueIndex::from_path_text(Path::new("movie.ass"), Some("x")).is_none());
+        assert!(SubtitleCueIndex::from_path_text(Path::new("movie.sub"), Some("x")).is_none());
+        let script = SubtitleCueIndex::from_path_text(Path::new("movie.ASS"), Some("x"));
+        assert!(script.is_some_and(|index| index.is_empty()));
         assert!(!is_supported_subtitle_path(Path::new("movie.vtt")));
     }
 }

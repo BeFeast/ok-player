@@ -15,6 +15,7 @@ use okp_core::scribe_subtitles::{
 };
 use okp_core::settings_store::{SettingsStore, SubtitleSettingsPatch};
 use okp_core::subtitle_format::SubtitlePresetApplicability;
+use okp_core::subtitle_search::MAX_SEARCHABLE_SUBTITLE_BYTES;
 use okp_core::subtitle_search::{
     self, SubtitleCueDirection, SubtitleCueIndex, SubtitleSearchSource, SubtitleSearchTrack,
 };
@@ -27,7 +28,6 @@ use crate::protocol::{MediaSource, SessionSnapshot, Status, TrackKind};
 use crate::tracks::{SubtitleValue, TrackChoice, TrackState};
 
 /// Maximum external subtitle file size read for in-memory text search (8 MiB).
-const MAX_SEARCHABLE_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_SEARCH_LIMIT: usize = 8;
 /// The lines offered without a search, each with its own number key on the Mac.
 const NEARBY_LINES: usize = 9;
@@ -549,7 +549,7 @@ fn load_with_revision(path: &Path) -> Result<(SubtitleCueIndex, u64), String> {
     }
     let text = okp_core::subtitle_text::decode(&bytes);
     let Some(index) = SubtitleCueIndex::from_path_text(path, Some(&text)) else {
-        return Err("Search supports SRT and LRC subtitle files".to_owned());
+        return Err("Search supports SRT, ASS and LRC subtitle files".to_owned());
     };
     if index.is_empty() {
         return Err("No searchable subtitle cues".to_owned());
