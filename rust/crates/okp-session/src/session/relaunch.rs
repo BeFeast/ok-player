@@ -153,6 +153,12 @@ impl Relaunch {
         self.pending.is_some()
     }
 
+    /// The library has said nothing that the rows of Up Next still wait for.
+    #[cfg(test)]
+    pub(super) fn settled(&self) -> bool {
+        !self.asks_again && self.rows.is_none() && self.library == okp_core::jellyfin::row_changes()
+    }
+
     #[cfg(test)]
     pub(super) fn holding(&self) -> bool {
         self.waiting.is_some() && self.pending.is_none()
