@@ -193,8 +193,12 @@ fn replay_service_roundtrip() {
         }
         panic!("service did not reach {state:?}");
     };
-    await_state(State::NeedsUpload);
-    desktop.progress(&id, 1_000).unwrap();
+    let pending = await_state(State::NeedsUpload);
+    let first_revision = pending.progress_revision.unwrap();
+    let desktop_update = desktop
+        .conditional_progress(&id, 1_000, first_revision)
+        .unwrap();
+    assert_ne!(desktop_update.progress_revision, Some(first_revision));
     let hash: String = Sha256::digest(&fixture)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -240,7 +244,14 @@ fn replay_service_roundtrip() {
         .unwrap();
     assert_eq!(prefix.len(), 16);
     assert_eq!(&prefix[4..8], b"ftyp");
-    television.progress(&id, 1_750).unwrap();
+    let television_revision = collection[0].progress_revision.unwrap();
+    television
+        .conditional_progress(&id, 1_750, television_revision)
+        .unwrap();
+    assert!(matches!(
+        desktop.conditional_progress(&id, 1_250, television_revision),
+        Err(Error::Status(409))
+    ));
     assert_eq!(desktop.get(&id).unwrap().unwrap().position_ms, 1_750);
     assert_eq!(desktop.save(&id).unwrap().state, State::Saved);
     assert_eq!(television.get(&id).unwrap().unwrap().state, State::Saved);
