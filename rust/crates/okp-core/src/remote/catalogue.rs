@@ -2,7 +2,7 @@
 //! YouTube manager's read-only client. Ids are opaque to the phone.
 use super::http::ApiError;
 use super::{PlayMedia, RemoteHost, YoutubeAccount};
-use crate::jellyfin::remote::{RemoteFailure, RemotePage};
+use crate::jellyfin::remote::{RemoteFailure, RemoteLibraries, RemotePage};
 use crate::jellyfin::{Jellyfin, in_turn, turn_is_over};
 use crate::youtube_access::WebCookie;
 use crate::youtube_browse::{
@@ -138,7 +138,7 @@ impl RemoteCatalogue {
             // Signed out or not, every source keeps its folder.
             Node::Top => Ok(self.top(
                 &self
-                    .jellyfin(host, Jellyfin::remote_movie_libraries)
+                    .jellyfin(host, Jellyfin::remote_libraries)
                     .unwrap_or_default(),
                 host.features().youtube,
             )),
@@ -167,8 +167,10 @@ impl RemoteCatalogue {
     }
 
     /// The main film library keeps one id whatever the server calls it. Others
-    /// stand beside it, never mixed into it.
-    fn top(&self, films: &[Value], youtube: bool) -> Value {
+    /// stand beside it, never mixed into it. A library that is neither for films
+    /// nor for shows is a folder with its own name.
+    fn top(&self, libraries: &RemoteLibraries, youtube: bool) -> Value {
+        let films = &libraries.films;
         let folder = |id: &str, source: &str, role: &str, title: &str| json!({"id":id,"type":"folder","source":source,"role":role,"title":title});
         let mut items = vec![folder(
             "jellyfin.continue",
@@ -192,6 +194,11 @@ impl RemoteCatalogue {
             ))
         }));
         items.push(folder("jellyfin.shows", "jellyfin", "shows", "TV shows"));
+        items.extend(libraries.others.iter().filter_map(|library| {
+            let root = Uuid::try_parse(library["id"].as_str()?).ok()?;
+            let title = library["title"].as_str()?;
+            Some(folder(&folder_id(root, root), "jellyfin", "library", title))
+        }));
         if youtube {
             items.push(folder(
                 "youtube.subscriptions",

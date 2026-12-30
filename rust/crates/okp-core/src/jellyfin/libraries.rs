@@ -208,6 +208,19 @@ fn gathered_folder(row: &Value) -> bool {
     }
 }
 
+/// Whether a library of this collection type can have a video in it. One without a type is mixed.
+pub(super) fn holds_videos(collection: Option<&str>) -> bool {
+    const WITHOUT: [&str; 6] = [
+        "music",
+        "books",
+        "audiobooks",
+        "photos",
+        "playlists",
+        "livetv",
+    ];
+    !collection.is_some_and(|kind| WITHOUT.iter().any(|it| kind.eq_ignore_ascii_case(it)))
+}
+
 fn ordered_folder(row: &Value) -> bool {
     matches!(
         row["Type"].as_str(),

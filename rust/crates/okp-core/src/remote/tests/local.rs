@@ -884,3 +884,44 @@ fn what_was_seen_to_its_end_here_is_not_offered_to_go_on_with() {
     assert!(titles(&phone.browse("jellyfin.continue")).is_empty());
     assert_eq!(phone.plays(FILM)["start"], 0.0);
 }
+
+/// #1817: what is neither for films nor for shows was offered after the sign-in and then listed nowhere.
+#[test]
+fn every_chosen_library_with_videos_can_be_opened_and_music_is_not_offered() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut libraries = films();
+    libraries.extend([
+        root(4, "Home Videos", "homevideos"),
+        root(5, "Songs", "music"),
+        json!({"Id":hex(6),"Name":"Everything","Type":"CollectionFolder"}),
+    ]);
+    let server = Server::start(libraries, vec![row(4, 41, "Garden", "Video")]);
+    let (phone, offered) = Phone::new(&server, folder.path(), &[1, 4, 5], false);
+    let offered: Vec<_> = offered["choices"].as_array().unwrap().iter().collect();
+    let names: Vec<_> = offered
+        .iter()
+        .map(|it| it["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Movies", "Shows", "Home Videos", "Everything"]);
+
+    let top = phone.answer(&json!({"browse":{}}));
+    assert_eq!(
+        titles(&top),
+        ["Continue watching", "Movies", "TV shows", "Home Videos"]
+    );
+    let home = &top["items"][3];
+    assert_eq!(
+        (&home["type"], &home["role"]),
+        (&json!("folder"), &json!("library"))
+    );
+    let inside = phone.browse(home["id"].as_str().unwrap());
+    assert_eq!(
+        (titles(&inside), &inside["title"]),
+        (vec!["Garden"], &json!("Home Videos"))
+    );
+    assert!(phone.plays(41)["place"].is_string());
+
+    // The mixed one was not chosen, and its id opens nothing.
+    let hidden = phone.browse(&format!("jellyfin.folder.{0}.{0}", hex(6)));
+    assert_eq!(hidden["error"]["code"], "not_found");
+}

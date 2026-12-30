@@ -188,6 +188,10 @@ impl Visibility {
                 if policy.forbidden.contains(&root) || !listed.insert(root) {
                     continue;
                 }
+                // Such a device plays videos only.
+                if !super::libraries::holds_videos(view["CollectionType"].as_str()) {
+                    continue;
+                }
                 choices.push(json!({
                     "id":root.simple().to_string(), "title":root_text(view, "Name")?,
                     "collection":view["CollectionType"].as_str(), "shown":allowed.contains(&root),
