@@ -96,6 +96,51 @@ fn a_load_that_fails_shows_the_cores_card_with_its_source_until_the_next_open() 
     assert!(matches!(surface(&session), StatusSurface::Loading { .. }));
 }
 
+/// #1833: libmpv has no title once the file is unloaded, and the address stood in its place.
+#[test]
+fn a_web_video_keeps_its_name_beside_its_failure_card() {
+    let (session, engine) = fake_session();
+    let web = |name: &str| Command::Open {
+        source: MediaSource {
+            kind: SourceKind::Url,
+            location: format!("https://media.example/{name}"),
+            path_bytes: None,
+        },
+        resume_from: None,
+        audio_track: None,
+        subtitle_track: None,
+    };
+    let _ = session.dispatch(&web("one.mkv"));
+    engine.publish(
+        |observation| observation.title = Some("Long 2".to_owned()),
+        vec![MpvEvent::FileLoaded {
+            video_dimensions: None,
+        }],
+    );
+    assert!(wait_for(
+        || session.snapshot().title.as_deref() == Some("Long 2")
+    ));
+    engine.publish(
+        |observation| observation.title = None,
+        vec![MpvEvent::EndFile {
+            reason: EndFileReason::Error(-13),
+            path: None,
+            diagnostic_messages: Vec::new(),
+            last_duration: None,
+        }],
+    );
+    assert!(matches!(surface(&session), StatusSurface::Failed { .. }));
+    assert_eq!(session.snapshot().title.as_deref(), Some("Long 2"));
+    let QueryResult::QueueView { view } = session.query(&Query::QueueView {}) else {
+        panic!("no queue view");
+    };
+    assert_eq!(view.rows[0].title, "Long 2");
+
+    // The next one does not take the name over.
+    let _ = session.dispatch(&web("two.mkv"));
+    assert_ne!(session.snapshot().title.as_deref(), Some("Long 2"));
+}
+
 #[test]
 fn an_open_the_engine_refuses_at_once_shows_a_card_and_a_close_clears_it() {
     let (session, engine) = fake_session();

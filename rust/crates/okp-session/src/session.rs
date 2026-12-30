@@ -222,6 +222,8 @@ struct State {
     resolved_engine_url: Option<String>,
     /// Title reported by this open's resolver or public page preview.
     resolved_title: Option<String>,
+    /// The title of what plays, for when libmpv has unloaded it and its card or end is shown.
+    played_title: Option<String>,
     resolved_youtube: Option<YoutubeVideo>,
     resolved_web_page: Option<WebPage>,
     resolved_resume_from: Option<f64>,
@@ -985,6 +987,7 @@ impl Session {
                 })),
                 resolved_engine_url: None,
                 resolved_title: None,
+                played_title: None,
                 resolved_youtube: None,
                 resolved_web_page: None,
                 resolved_resume_from: None,
@@ -3424,6 +3427,12 @@ impl State {
         self.poll_clip_export();
         self.poll_save_video();
         self.status.observe(observation.buffering_percent);
+        if self.machine.machine().status().is_active()
+            && self.replay_engine_path.is_none()
+            && observation.title.is_some()
+        {
+            self.played_title.clone_from(&observation.title);
+        }
         // Use one page title for the player, queue and History. libmpv may
         // lose media-title at EOF or expose the local replay filename.
         let source = self.machine.machine().snapshot().source.as_ref();
@@ -4962,6 +4971,7 @@ impl State {
         self.resolved_engine_url = None;
         self.clip_stream = None;
         self.resolved_title = None;
+        self.played_title = None;
         self.resolved_youtube = None;
         self.resolved_web_page = None;
         self.resolved_resume_from = None;
@@ -10636,6 +10646,9 @@ impl State {
         };
         let idle = core.status == PlaybackStatus::Idle;
         let loaded = is_loaded(core.status);
+        // A page has names of its own, and never the one of the stream.
+        let youtube = matches!(&core.source, Some(PlaylistItem::Url(url))
+            if okp_core::youtube_open::is_youtube_url(url));
         SessionSnapshot {
             status: core.status.into(),
             source: core.source.as_ref().map(MediaSource::from_item),
@@ -10672,8 +10685,10 @@ impl State {
                     .clone()
                     .filter(|title| cached_filename.is_none_or(|name| title != name));
                 if loaded {
+                    let ended = core.status == PlaybackStatus::Ended;
                     observed_title
                         .or_else(|| self.resolved_title.clone())
+                        .or_else(|| self.played_title.clone().filter(|_| ended && !youtube))
                         .or_else(opening_title)
                 } else {
                     self.resolved_title
