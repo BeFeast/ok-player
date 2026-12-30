@@ -1416,6 +1416,7 @@ fn a_film_that_the_viewer_goes_back_to_goes_on_where_it_was_left() {
     };
     let place = Some(2400.0);
     assert_eq!(starts(&mut playlist, PlaylistAction::Previous {}), place);
+    assert_eq!(starts(&mut playlist, PlaylistAction::Next {}), place);
     let click = PlaylistAction::Jump { index: 0 };
     assert_eq!(starts(&mut playlist, click.clone()), place);
     // The queue comes round to it by itself.
@@ -1428,8 +1429,31 @@ fn a_film_that_the_viewer_goes_back_to_goes_on_where_it_was_left() {
     assert_eq!((round.item(), round.resume_from()), (&film, None));
     playlist.opened_with(round.clone(), &accepted());
     assert_eq!(
-        starts(&mut playlist, click),
+        starts(&mut playlist, click.clone()),
         None,
         "it is the one that plays"
     );
+
+    // A row that was not opened since the player started (#1801).
+    let ask = json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false});
+    let profile = request(ask)["playlistProfile"].clone();
+    let pin = json!({"kind":"jellyfin","profile":profile,"item":FILM,"edition":FILM});
+    let reply = request(json!({"action":"prepareplaylist","sources":[pin]}));
+    let row = PlaylistItem::Url(reply["playlistStreams"][0].as_str().unwrap().to_owned());
+    let mut playlist = SessionPlaylist::from(Playlist::from_items(
+        vec![row.clone(), next.clone()],
+        Some(&next),
+        false,
+    ));
+    let mut starts = |action: PlaylistAction| {
+        let Step::Open(open) = playlist.dispatch(&action, None) else {
+            panic!("{action:?} opens nothing")
+        };
+        assert_eq!(open.item(), &row);
+        open.resume_from()
+    };
+    assert_eq!(starts(PlaylistAction::Previous {}), place);
+    assert_eq!(starts(click), place);
+    assert_eq!(starts(PlaylistAction::Next {}), None);
 }
