@@ -128,8 +128,17 @@ impl LibrarySurface {
             });
             let Some(streams) = streams else {
                 // One title that the account may not see refuses them all.
-                let current = me.state.borrow().playlist.list().current().cloned();
-                if let Some(one) = current.and_then(|row| asked.only(&row)) {
+                let one = if let Some(chosen) = &chosen {
+                    asked.only(chosen.row())
+                } else {
+                    let state = me.state.borrow();
+                    state
+                        .playlist
+                        .list()
+                        .current()
+                        .and_then(|row| asked.only(row))
+                };
+                if let Some(one) = one {
                     me.ask_for(one, chosen);
                     return;
                 }
@@ -137,6 +146,9 @@ impl LibrarySurface {
                 return;
             };
             if !asked.still_in(me.state.borrow().playlist.list()) {
+                if let Some(chosen) = &chosen {
+                    queue_resume::title_given_up(&mut me.state.borrow_mut(), Some(chosen));
+                }
                 return; // something else was opened
             }
             let activate = json!({"action":"activateplaylist","batch":reply["playlistBatch"]});
