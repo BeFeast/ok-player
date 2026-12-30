@@ -34,6 +34,8 @@ final class OwnVideo: NSObject {
     @ObservationIgnored private var note: UILabel?
     /// Subtitles that are loading or did not load.
     @ObservationIgnored private var captionNote: UILabel?
+    /// Shown while the first frame is loading so the screen never sits blank.
+    @ObservationIgnored private var loadingOverlay: UIView?
 
     init(session: TVSession, artwork: @escaping (String) async -> Data?) {
         self.session = session
@@ -102,6 +104,8 @@ final class OwnVideo: NSObject {
         isFloating = false
         note = nil
         captionNote = nil
+        loadingOverlay?.removeFromSuperview()
+        loadingOverlay = nil
         lockScreen.clear()
         // Nothing sounds any more, and the last place and the end of the stream are still on their way.
         if isInBackground { takeTime() }
@@ -134,13 +138,15 @@ final class OwnVideo: NSObject {
     private func watch(_ runner: VideoRunner) async {
         while !Task.isCancelled, self.runner === runner {
             look(at: runner)
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: .milliseconds(runner.loading ? 50 : 250))
         }
     }
 
     private func look(at runner: VideoRunner) {
         let controller = runner.controller
         guard runner.failure == nil else {
+            loadingOverlay?.removeFromSuperview()
+            loadingOverlay = nil
             lockScreen.clear()
             // The message is below the player. So the player has to arrive first and then to go.
             guard !isComing, !controller.isBeingPresented else { return }
@@ -172,6 +178,7 @@ final class OwnVideo: NSObject {
         wasPlaying = playing
         rests(runner, isPaused: now.status == .paused, isOpening: now.status == .opening)
         lockScreen.show(now, session.presentation?.item)
+        tellLoading(runner, controller)
         tellWhatIsMissing(controller)
         tellAboutCaptions(runner.note, controller)
     }
@@ -272,6 +279,60 @@ final class OwnVideo: NSObject {
         var top = scenes.flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController
         while let next = top?.presentedViewController { top = next }
         return top
+    }
+
+    private func tellLoading(_ runner: VideoRunner, _ controller: AVPlayerViewController) {
+        let show = runner.loading && session.opening.picture == nil && runner.failure == nil && !isFloating
+        guard show else {
+            if let existing = loadingOverlay {
+                loadingOverlay = nil
+                UIView.animate(withDuration: 0.15, animations: { existing.alpha = 0 }) { _ in
+                    existing.removeFromSuperview()
+                }
+            }
+            return
+        }
+        guard loadingOverlay == nil, let overlay = controller.contentOverlayView else { return }
+        let pill = UIView()
+        pill.backgroundColor = UIColor.black.withAlphaComponent(0.72)
+        pill.layer.cornerRadius = 16
+        pill.isUserInteractionEnabled = false
+        pill.translatesAutoresizingMaskIntoConstraints = false
+
+        let spinner = UIActivityIndicatorView(style: .large)
+        spinner.color = .white
+        spinner.startAnimating()
+
+        let title = UILabel()
+        title.text = runner.request.item.title
+        title.font = .preferredFont(forTextStyle: .headline)
+        title.textColor = .white
+        title.textAlignment = .center
+        title.numberOfLines = 2
+
+        let subtitle = UILabel()
+        subtitle.text = "Opening video…"
+        subtitle.font = .preferredFont(forTextStyle: .subheadline)
+        subtitle.textColor = UIColor.white.withAlphaComponent(0.78)
+        subtitle.textAlignment = .center
+
+        let stack = UIStackView(arrangedSubviews: [spinner, title, subtitle])
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        pill.addSubview(stack)
+        overlay.addSubview(pill)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 20),
+            stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -20),
+            stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -24),
+            pill.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+            pill.centerYAnchor.constraint(equalTo: overlay.centerYAnchor),
+            pill.widthAnchor.constraint(lessThanOrEqualTo: overlay.widthAnchor, multiplier: 0.8),
+        ])
+        loadingOverlay = pill
     }
 
     private func tellWhatIsMissing(_ controller: AVPlayerViewController) {
