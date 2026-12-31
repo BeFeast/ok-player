@@ -7,6 +7,11 @@ use std::process::{Command, Stdio};
 
 pub const PLATFORM: Platform = Platform::Linux;
 const MANAGED_IMAGE: &str = "OK-Player.AppImage";
+/// What the viewer reads. It says what to do.
+const FOREIGN: &str = "OK Player on this computer was replaced by a file that is not its own, so it \
+     cannot update itself. Download OK Player again and install it once.";
+const MEANWHILE: &str =
+    "Another update was installed just now. Close OK Player and open it again to use it.";
 
 pub fn watch_process(pid: libc::pid_t) -> io::Result<OwnedFd> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) } as libc::c_int;
@@ -83,6 +88,7 @@ pub fn installation(target: &Path, build: &str, _: &str, fixture: bool) -> Resul
     let previous = fs::read_link(&target)?;
     managed_build(&directory, &previous)?;
     let inode = image_identity(&directory.join(&previous))?;
+    require_as_installed(&directory.join(&previous))?;
     Ok(Installation {
         directory,
         target,
@@ -103,14 +109,14 @@ fn managed_build(directory: &Path, link: &Path) -> Result<String> {
         .ok()
         .and_then(|rest| rest.iter().next())
         .and_then(|name| name.to_str())
-        .ok_or("The managed AppImage link does not name an installed build.")?;
-    PLATFORM.build(build)?;
+        .ok_or(FOREIGN)?;
+    PLATFORM.build(build).map_err(|_| FOREIGN)?;
     if link != image_link(build) {
-        return Err("The managed AppImage link does not name an installed build.".into());
+        return Err(FOREIGN.into());
     }
     let image = directory.join(link);
     if image.canonicalize()? != image {
-        return Err("The installed AppImage path contains an unexpected link.".into());
+        return Err(FOREIGN.into());
     }
     Ok(build.to_owned())
 }
@@ -132,7 +138,7 @@ impl Installation {
     /// this updater, so when it does not start, the build that was open comes back.
     pub fn open_installed(&self, release: &Release, stage: &Path) -> Result<()> {
         if !self.only_needs_restart(release)? {
-            let error = "The managed AppImage changed during the update.";
+            let error = MEANWHILE;
             self.reopen_after_failure(error)?;
             return Err(error.into());
         }
@@ -158,6 +164,7 @@ impl Installation {
         let build = managed_build(&self.directory, &link)?;
         let image = self.directory.join(link);
         image_identity(&image)?;
+        require_as_installed(&image)?;
         Ok((build, image))
     }
 
@@ -207,7 +214,7 @@ impl Installation {
         if fs::read_link(&self.target)? != self.previous
             || image_identity(&previous_image)? != self.inode
         {
-            return Err("The managed AppImage changed during the update.".into());
+            return Err(MEANWHILE.into());
         }
         self.set_current(relative, stage)?;
         let synchronized = File::open(&self.directory).and_then(|directory| directory.sync_all());
@@ -283,6 +290,22 @@ impl Installation {
         }
         Ok(command.spawn()?)
     }
+}
+
+/// The note beside an image has the sum of the bytes that were installed there. An image without one
+/// is from before there were notes.
+fn require_as_installed(image: &Path) -> Result<()> {
+    let note = match fs::read(image.with_file_name("release.json")) {
+        Ok(note) => note,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let note: serde_json::Value = serde_json::from_slice(&note)?;
+    let sum = okp_core::sha256sums::sha256_hex(&fs::read(image)?);
+    if note["sha256"] != sum.as_str() {
+        return Err(FOREIGN.into());
+    }
+    Ok(())
 }
 
 fn image_identity(path: &Path) -> Result<(u64, u64)> {

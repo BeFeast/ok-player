@@ -283,7 +283,7 @@ int main(void) {
         self.confirmed_then_quit(release, record, take_back)
         build, error = self.opened(record)
         self.assertEqual(build, OLD_BUILD)
-        self.assertIn("changed during the update", error)
+        self.assertIn("was installed just now", error)
 
     def test_an_offer_newer_than_the_build_installed_meanwhile_is_installed(self):
         release = self.release(build=NEW_BUILD + 1)
@@ -307,7 +307,7 @@ int main(void) {
         link = Path(f"builds/{NEW_BUILD + 1}/{name(NEW_BUILD + 1)}")
         build, error = self.opened(record)
         self.assertEqual(build, NEW_BUILD + 1)
-        self.assertIn("changed during the update", error)
+        self.assertIn("was installed just now", error)
         self.assertEqual(self.target.readlink(), link)
 
     def test_a_link_that_leaves_the_builds_is_refused(self):
@@ -319,7 +319,20 @@ int main(void) {
         status, phase, error = self.apply(release)
         self.assertNotEqual(status, 0)
         self.assertEqual(phase, "")
-        self.assertIn("does not name an installed build", error)
+        self.assertIn("a file that is not its own", error)
+
+    def test_a_damaged_build_is_not_updated_over(self):
+        release = self.release()
+        note = (self.work / self.previous).with_name("release.json")
+        note.write_text(json.dumps({"sha256": sha((self.work / self.previous).read_bytes())}))
+        with (self.work / self.previous).open("ab") as image:
+            image.write(b"more")
+        status, phase, error = self.apply(release)
+        self.assertNotEqual(status, 0)
+        self.assertEqual(phase, "")
+        self.assertIn("a file that is not its own", error)
+        self.assertIn("Download OK Player again", error)
+        self.assertEqual(self.target.readlink(), self.previous)
 
     def test_release_replaced_after_staging_is_not_installed(self):
         release = self.release()
