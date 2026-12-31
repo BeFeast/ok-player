@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use uuid::Uuid;
 
 // A burst of covers must leave a slot for the focused title. Neither wait holds a client.
-static COVERS: Pool = Pool::new(3);
+static COVERS: Pool = Pool::new(ARTWORK_BATCH);
 static BACKDROPS: Pool = Pool::new(1);
 
 struct Pool {

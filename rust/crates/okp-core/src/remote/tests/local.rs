@@ -1447,19 +1447,22 @@ fn picture_wait_is_bounded_across_batches_and_local_browsing() {
     let chosen = phone.answer(&json!({"choose":{"item":page["items"][0]["id"]}}));
     let id = chosen["item"].as_str().unwrap();
     std::thread::scope(|scope| {
-        let batch = scope.spawn(|| {
+        let covers = || {
             Jellyfin::shared_request(
                 &phone.client,
                 json!({"action":"artworks","ids":vec![id; 6]})
                     .to_string()
                     .as_bytes(),
             )
-        });
+        };
+        let batch = scope.spawn(covers);
+        let next = scope.spawn(covers);
         let wide = scope.spawn(|| phone.answer(&json!({"backdrop":{"item":id}})));
+        assert!(next.join().unwrap()["images"][id].is_string());
         assert!(batch.join().unwrap()["images"][id].is_string());
         assert!(wide.join().unwrap()["jpeg"].is_string());
     });
-    assert!((1..=4).contains(&server.image_peak.load(Ordering::SeqCst)));
+    assert!((1..=7).contains(&server.image_peak.load(Ordering::SeqCst)));
 }
 
 #[test]
@@ -1511,4 +1514,45 @@ fn picture_wait_a_refused_image_does_not_expire_the_library() {
         titles(&phone.browse("jellyfin.movies")),
         ["Low Tide", "High Tide"]
     );
+}
+
+#[test]
+#[ignore = "manual comparison of desktop artwork latency"]
+fn first_24_posters() {
+    for delay in [50, 300] {
+        for shared in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let server = pictured(delay);
+            let ids: Vec<_> = (100..124).map(hex).collect();
+            *server.titles.lock().unwrap() = (100..124)
+                .map(|i| {
+                    let mut film = row(1, i, &format!("Title {i}"), "Movie");
+                    film["ImageTags"] = json!({"Primary":hex(i)});
+                    film
+                })
+                .collect();
+            let (phone, _) = Phone::new(&server, folder.path(), &[1], false);
+            let page = phone.ask(json!({"action":"movies","browse":true}));
+            assert_eq!(page["items"].as_array().map(Vec::len), Some(24), "{page}");
+            let start = Instant::now();
+            for batch in ids.chunks(6) {
+                let request = json!({"action":"artworks","ids":batch});
+                let reply = if shared {
+                    Jellyfin::shared_request(&phone.client, request.to_string().as_bytes())
+                } else {
+                    phone.ask(request)
+                };
+                assert_eq!(
+                    reply["images"].as_object().map(|images| images.len()),
+                    Some(6),
+                    "{reply}"
+                );
+            }
+            eprintln!(
+                "delay={delay} shared={shared} elapsed={:?} peak={}",
+                start.elapsed(),
+                server.image_peak.load(Ordering::Relaxed)
+            );
+        }
+    }
 }
