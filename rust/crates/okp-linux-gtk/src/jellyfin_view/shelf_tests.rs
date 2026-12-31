@@ -81,6 +81,8 @@ struct Host {
     account: AtomicU8,
     /// Every answer is an error, or that the sign-in is no longer good.
     away: AtomicBool,
+    /// It does not tell its newest titles.
+    no_newest: AtomicBool,
     /// The film does not come: it hangs, and is refused after a while.
     hangs: AtomicBool,
     expired: AtomicBool,
@@ -148,6 +150,7 @@ impl Server {
             damaged_subtitles: Mutex::new(HashSet::from(["2".to_owned()])),
             account: AtomicU8::new(1),
             away: AtomicBool::new(false),
+            no_newest: AtomicBool::new(false),
             hangs: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
@@ -284,6 +287,7 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (401, String::new(), NOT_PERMITTED.to_vec())
     } else if refuses_saved
         || host.away.load(Ordering::SeqCst)
+        || host.no_newest.load(Ordering::SeqCst) && query.contains("DateCreated")
         || host.no_views.load(Ordering::SeqCst) && route.ends_with("/UserViews")
     {
         (503, String::new(), Vec::new())
@@ -471,7 +475,14 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         let named = |item: &Value| item["Name"].as_str().unwrap().contains("Harbour");
         items.into_iter().filter(named).collect()
     } else if route.ends_with("/Items") && query.contains("DateCreated") {
-        let listed = |item: &Value| item["Unlisted"] != true;
+        // The list of films alone has all of them, unless their library is closed to the account.
+        let films = query
+            .split('&')
+            .any(|part| part == "includeItemTypes=Movie");
+        let closed = films && host.refused.lock().unwrap().contains(MOVIES);
+        let listed = |item: &Value| {
+            !closed && item["Unlisted"] != true && (films || item["AmongFilms"] != true)
+        };
         items.into_iter().filter(listed).collect()
     } else {
         Vec::new()

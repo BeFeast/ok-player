@@ -188,3 +188,167 @@ fn a_server_that_is_away_takes_nothing_off_home() {
         assert!(home() == before);
     });
 }
+
+/// A folder whose rows the client does not know any more.
+fn unknown(player: &Player) -> Value {
+    player.library.model.borrow_mut().path[0].since = Some(UNKNOWN);
+    json!({"root":MOVIES, "parent":MOVIES})
+}
+
+fn asked(server: &Server, what: &str) -> usize {
+    let lines = server.host.lines.lock().unwrap();
+    lines.iter().filter(|line| line.contains(what)).count()
+}
+
+/// The server names a film before it has its poster.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_poster_that_comes_later_takes_the_place_of_a_frame() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        server.change(&number(1), |film| film["ImageTags"] = json!({}));
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        player.settle();
+        let id = number(1);
+        let frame = gdk::MemoryTexture::new(
+            1,
+            1,
+            gdk::MemoryFormat::R8g8b8,
+            &glib::Bytes::from_static(&[1, 2, 3]),
+            3,
+        );
+        {
+            let mut model = player.library.model.borrow_mut();
+            model.requested_art.insert(id.clone());
+            model.textures.insert(id.clone(), frame.upcast());
+        }
+        let poster = format!("/Items/{id}/Images/Primary");
+        assert_eq!(asked(&server, &poster), 0);
+        server.library_changed("ItemsUpdated", &id, |films| {
+            let film = films.iter_mut().find(|film| film["Id"] == id.as_str());
+            film.unwrap()["ImageTags"] = json!({"Primary":"the poster"});
+        });
+        player.until("the poster", || asked(&server, &poster) > 0);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn home_asks_again_for_the_newest_films_that_did_not_come() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        server.host.no_newest.store(true, Ordering::SeqCst);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        assert!(player.library.model.borrow().home_movies.is_empty());
+        server.host.no_newest.store(false, Ordering::SeqCst);
+        player.until("the newest films", || {
+            player.library.model.borrow().home_movies.len() == 3
+        });
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_was_read_behind_the_page_can_be_read_on() {
+    on_gtk_thread(|| {
+        let server = a_library(50);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        for away in [false, true] {
+            let folder = unknown(&player);
+            server.host.away.store(away, Ordering::SeqCst);
+            player.library.read_behind(&folder);
+            player.library.show_loading(); // as Back does
+            player.settle();
+            assert!(!player.library.status.is_visible(), "Loading… stays");
+            assert!(player.library.more_button.is_sensitive());
+        }
+        // What failed is read again soon, and not from where the rows end.
+        server.host.away.store(false, Ordering::SeqCst);
+        player.until("the rows", || {
+            player.library.model.borrow().path[0].since != Some(UNKNOWN)
+        });
+        player.library.load_more();
+        player.settle();
+        let rows = names(&player);
+        let once: HashSet<_> = rows.iter().collect();
+        assert_eq!((rows.len(), once.len()), (50, 50));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_change_while_a_folder_is_read_has_it_read_once_more() {
+    on_gtk_thread(|| {
+        let server = a_library(5);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        player.library.open_root(MOVIES);
+        player.settle();
+        let folder = unknown(&player);
+        let read = || asked(&server, &format!("parentId={MOVIES}"));
+        let before = read();
+        player.library.read_behind(&folder);
+        player.settle();
+        let once = read() - before;
+        assert!(once > 0);
+        unknown(&player);
+        player.library.read_behind(&folder);
+        player.library.read_behind(&folder);
+        player.settle();
+        assert_eq!(read() - before, 3 * once);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_private_viewer_does_not_listen_and_sees_afterwards_what_came() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, directory.path());
+        server.listens(&player);
+        assert!(crate::playback::switch_private_session(&player.state));
+        player.until("the end of the connection", || {
+            let mut peers = server.host.peers.lock().unwrap();
+            peers.last_mut().unwrap().read().is_err()
+        });
+        server.host.peers.lock().unwrap().clear();
+        server
+            .host
+            .items
+            .lock()
+            .unwrap()
+            .insert(0, film(NEW, "Film 155"));
+        assert!(!crate::playback::switch_private_session(&player.state));
+        server.listens(&player);
+        player.until("the new film", || {
+            let model = player.library.model.borrow();
+            model.home_movies.iter().any(|film| film.id == NEW)
+        });
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_new_client_is_listened_to_as_well() {
+    on_gtk_thread(|| {
+        let server = a_library(3);
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(directory.path());
+        player.library.unusable_client.set(true);
+        player.library.renew_client();
+        player.sign_in(&server);
+        server.listens(&player);
+        server.library_changed("ItemsAdded", NEW, |films| films.push(film(NEW, "Film 155")));
+        player.until("the new film", || {
+            let model = player.library.model.borrow();
+            model.home_movies.iter().any(|film| film.id == NEW)
+        });
+    });
+}

@@ -1011,6 +1011,10 @@ pub(crate) struct LibrarySurface {
     /// The last policy was sent and has not been answered, or did not get through, so the client
     /// opens nothing. Retry and opening the library send it again.
     policy_owed: Cell<bool>,
+    /// The newest titles did not come. They are asked for again.
+    recent_owed: Cell<bool>,
+    /// The server closed these libraries. It names their newest titles again when they are open.
+    closed_libraries: RefCell<HashSet<String>>,
     /// It was sent, and its answer is on its way. Whether it is that of a private session.
     policy_sent: Cell<Option<bool>>,
     /// How often "Show adult content" was turned off. What was asked for before that is answered
@@ -1299,6 +1303,8 @@ impl LibrarySurface {
             earlier_profiles: RefCell::default(),
             private_policy: Cell::new(false),
             policy_owed: Cell::new(false),
+            recent_owed: Cell::new(false),
+            closed_libraries: RefCell::default(),
             policy_sent: Cell::new(None),
             hidings: Cell::new(0),
             search_turn: Cell::new(0),
@@ -2108,6 +2114,10 @@ impl LibrarySurface {
                 return; // its answer opens the collection
             }
             self.read_rest_of_albums();
+            if !self.closed_libraries.borrow().is_empty() {
+                self.recent_owed.set(true); // one of them can be open by now
+            }
+            self.ask_owed_recent();
             let pending = self.pending_collection.borrow_mut().take();
             if let Some(pending) = pending {
                 self.open_collection(&pending);
@@ -2923,23 +2933,33 @@ impl LibrarySurface {
     /// is asked again.
     fn recent_again(&self, turn: u64, reply: &Value) {
         let failed = reply["error"].is_string() && reply["expired"] != true;
-        if !failed && reply["filmsMissing"] != true {
+        let owed = failed || reply["filmsMissing"] == true;
+        self.recent_owed.set(owed);
+        if !owed {
             return;
         }
         let me = self.me.borrow().clone();
         glib::timeout_add_local_once(ASK_AGAIN, move || {
-            let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) else {
+            if let Some(me) = me.upgrade().filter(|me| me.shelf_turn.get() == turn) {
+                me.ask_owed_recent();
+            }
+        });
+    }
+
+    /// Ask for the newest titles when they did not come, or were taken away with a library.
+    fn ask_owed_recent(&self) {
+        if !self.recent_owed.take() {
+            return;
+        }
+        let turn = self.shelf_turn.get();
+        self.send(ShelfReply::Recent.request(), move |me, reply| {
+            if me.shelf_turn.get() != turn {
                 return;
-            };
-            me.send(ShelfReply::Recent.request(), move |me, reply| {
-                if me.shelf_turn.get() != turn {
-                    return;
-                }
-                if reply["error"].is_null() {
-                    me.take_shelf(turn, &reply);
-                }
-                me.recent_again(turn, &reply);
-            });
+            }
+            if reply["error"].is_null() {
+                me.take_shelf(turn, &reply);
+            }
+            me.recent_again(turn, &reply);
         });
     }
 
@@ -3216,6 +3236,12 @@ impl LibrarySurface {
                 return;
             }
             me.read_stale(&id);
+            if offset == 0 && reply["error"].is_null() {
+                if me.closed_libraries.borrow_mut().remove(&id) {
+                    me.recent_owed.set(true);
+                }
+                me.ask_owed_recent();
+            }
             if !on_screen {
                 return;
             }
@@ -3315,6 +3341,16 @@ impl LibrarySurface {
         }
         if albums_changed {
             self.notify_music_albums();
+        }
+        if reply["home"].is_object() {
+            let libraries = closed.iter().filter(|(root, id)| root == id);
+            let mut closed_libraries = self.closed_libraries.borrow_mut();
+            closed_libraries.extend(libraries.map(|(root, _)| (*root).to_owned()));
+            drop(closed_libraries);
+            // The newest titles of the other libraries come back at once.
+            self.take_shelf(self.shelf_turn.get(), reply);
+            self.recent_owed.set(true);
+            self.ask_owed_recent();
         }
         self.forget_songs(okp_core::jellyfin::is_withdrawn_song);
         crate::music_lane::withdraw_songs(&self.state);

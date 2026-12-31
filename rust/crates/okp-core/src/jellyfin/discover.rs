@@ -512,6 +512,13 @@ impl Catalogue {
         .any(|shelf| self.rows(shelf).iter().any(|row| self.is_hidden(row)))
     }
 
+    /// A library is closed. The newest titles come from all libraries in one list, and nobody knows
+    /// which of them were in that one: they are to be read again.
+    pub(super) fn forget_newest(&mut self) {
+        self.pages.remove(&Shelf::Recent);
+        self.pages.remove(&Shelf::NewFilms);
+    }
+
     /// Recently Added is read, and lists enough that this set does not hide.
     pub(super) fn fills_recent(&mut self, set: u64) {
         self.recent_for = set;

@@ -1974,6 +1974,9 @@ impl Jellyfin {
         let stream = stream.filter(|stream| stream.source.touches(&closed));
         titles.extend(stream.map(|stream| stream.id.clone()));
         self.catalogue.forget_folders(&closed, &titles);
+        if closed.iter().any(|(root, folder)| root == folder) {
+            self.catalogue.forget_newest();
+        }
         self.remote.catalogue.forget_folders(&closed, &titles);
         if let Some(stream) = &mut self.tv_stream {
             let TvStream { id, source, .. } = stream;
@@ -1996,6 +1999,9 @@ impl Jellyfin {
             json!({"root":root.simple().to_string(), "id":folder.simple().to_string()})
         });
         reply["closed"] = folders.collect();
+        if closed.iter().any(|(root, folder)| root == folder) {
+            reply["home"] = self.catalogue.home(&self.viewing);
+        }
         reply["queued"] = self.queue.rows();
     }
 
