@@ -2905,6 +2905,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     }
     state.resolved_engine_url = None;
     state.resolved_url_title = None;
+    state.direct_web_title = None;
     state.resolved_youtube = None;
     state.resolved_web_page = None;
     reset_storyboard_state(state);

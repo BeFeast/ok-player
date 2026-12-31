@@ -27,6 +27,45 @@ pub fn is_web_address(location: &str) -> bool {
     scheme.is_some_and(|it| it.eq_ignore_ascii_case("http") || it.eq_ignore_ascii_case("https"))
 }
 
+/// Whether the original HTTP stream supplies the title, rather than a library or page resolver.
+pub fn uses_direct_title(url: &str) -> bool {
+    is_web_address(url)
+        && !crate::youtube_open::is_youtube_url(url)
+        && !crate::jellyfin::is_direct_play(url)
+}
+
+/// Ignore libmpv placeholders and titles that repeat a network address or its query.
+pub fn named_title(title: &str) -> Option<&str> {
+    let title = title.trim();
+    (!title.is_empty()
+        && title != "Untitled media"
+        && !title.contains("://")
+        && !title.starts_with('/')
+        && !title
+            .split_once('?')
+            .is_some_and(|(_, query)| query.contains('=')))
+    .then_some(title)
+}
+
+/// Choose a display title without exposing the URL, including credentials and query parameters.
+pub fn direct_title(url: &str, playlist_title: Option<&str>, media_title: Option<&str>) -> String {
+    if let Some(title) = playlist_title.and_then(named_title).or(media_title) {
+        return title.to_owned();
+    }
+    let Some(segment) = crate::media_formats::url_last_segment(url) else {
+        return "Network media".to_owned();
+    };
+    let decoded = String::from_utf8(crate::media_formats::percent_decode_lenient(segment));
+    decoded
+        .ok()
+        .filter(|name| !name.chars().any(char::is_control))
+        .as_deref()
+        .and_then(named_title)
+        .or_else(|| named_title(segment))
+        .unwrap_or("Network media")
+        .to_owned()
+}
+
 /// Whether this line of the log says that a read from the server failed. ffmpeg writes it up to
 /// mpv 0.41, and curl since. A server that answers after that with an error leaves only the first line
 /// of a try behind.

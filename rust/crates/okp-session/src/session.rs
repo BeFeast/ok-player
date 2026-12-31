@@ -230,6 +230,7 @@ struct State {
     resolved_engine_url: Option<String>,
     /// Title reported by this open's resolver or public page preview.
     resolved_title: Option<String>,
+    direct_web_title: Option<String>,
     resolved_youtube: Option<YoutubeVideo>,
     resolved_web_page: Option<WebPage>,
     resolved_resume_from: Option<f64>,
@@ -1008,6 +1009,7 @@ impl Session {
                 told_captions: Vec::new(),
                 resolved_engine_url: None,
                 resolved_title: None,
+                direct_web_title: None,
                 resolved_youtube: None,
                 resolved_web_page: None,
                 resolved_resume_from: None,
@@ -1534,6 +1536,7 @@ impl Session {
                 state.page_starts_over(engine, place);
                 let private = state.history.is_private();
                 if was_private && !private {
+                    state.direct_web_title = None;
                     state.page_waits_again();
                 }
                 if state.lyrics.set_private(private) {
@@ -5070,6 +5073,7 @@ impl State {
         self.resolved_engine_url = None;
         self.clip_stream = None;
         self.resolved_title = None;
+        self.direct_web_title = None;
         self.resolved_youtube = None;
         self.resolved_web_page = None;
         self.resolved_resume_from = None;
@@ -10805,6 +10809,17 @@ impl State {
         if !is_loaded(self.machine.machine().status()) || self.pending_guest_resume.is_some() {
             return;
         }
+        let core = self.machine.machine().snapshot();
+        if core.status.is_active()
+            && let Some(PlaylistItem::Url(url)) = &core.source
+            && self.uses_direct_web_title(url)
+            && let Some(title) = observation
+                .title
+                .as_deref()
+                .and_then(okp_core::web_stream::named_title)
+        {
+            self.direct_web_title = Some(title.to_owned());
+        }
         if self.pending_handoff_subtitles.is_some() {
             match local_handoff::finish_pending_handoff_subtitles(
                 engine,
@@ -10925,6 +10940,12 @@ impl State {
         self.resolved_is_live || playback.seekable == Some(false)
     }
 
+    fn uses_direct_web_title(&self, url: &str) -> bool {
+        self.resolved_engine_url.is_none()
+            && self.replay_engine_path.is_none()
+            && okp_core::web_stream::uses_direct_title(url)
+    }
+
     fn project(&self, observation: &Observation) -> SessionSnapshot {
         let core = self.machine.machine().snapshot();
         let opening_title = || {
@@ -10961,6 +10982,14 @@ impl State {
                 // A retry can acquire its title after libmpv started the load.
                 // Keep the queue and Now Playing on the same verified label.
                 opening_title()
+            } else if let Some(item @ PlaylistItem::Url(url)) = &core.source
+                && self.uses_direct_web_title(url)
+            {
+                Some(okp_core::web_stream::direct_title(
+                    url,
+                    self.playlist.entry_title(item).as_deref(),
+                    self.direct_web_title.as_deref(),
+                ))
             } else {
                 let cached_filename = self
                     .replay_engine_path
@@ -11138,11 +11167,22 @@ fn media_info_sheet(
                 .as_ref()
                 .map_or("Network media", |page| page.site.as_str())
         };
-        let name = state
-            .resolved_title
-            .as_deref()
-            .or(snapshot.title.as_deref())
-            .filter(|text| !crate::media_info::is_address(text));
+        // The window can use a filename from the URL, but the sheet and Copy All
+        // should only name a stream from metadata or a playlist label.
+        let playlist_title;
+        let name = if state.uses_direct_web_title(&source.location) {
+            playlist_title = state.playlist.entry_title(&source.to_item());
+            playlist_title
+                .as_deref()
+                .and_then(okp_core::web_stream::named_title)
+                .or(state.direct_web_title.as_deref())
+        } else {
+            state
+                .resolved_title
+                .as_deref()
+                .or(snapshot.title.as_deref())
+        }
+        .filter(|text| !crate::media_info::is_address(text));
         (
             okp_core::nfo_metadata::display_title(None, name, fallback),
             youtube,

@@ -115,9 +115,13 @@ pub(crate) fn update_up_next_panel(
 /// Up Next with the names of its rows, when they have others than their files or addresses.
 pub(crate) fn titled_queue(state: &PlayerState) -> Option<okp_session::queue::QueueView> {
     let playlist = &state.playlist;
-    playlist
-        .has_entry_titles()
-        .then(|| playlist.queue_view(None))
+    let current_title = state.current_url.as_deref().and_then(|url| {
+        (crate::nfo_title::uses_direct_web_title(state, url)
+            && matches!(playlist.list().current(), Some(PlaylistItem::Url(current)) if current == url))
+        .then(|| current_media_title(state))
+    });
+    (current_title.is_some() || playlist.has_entry_titles())
+        .then(|| playlist.queue_view(current_title.as_deref()))
 }
 
 fn apply_side_panel_snapshot(
