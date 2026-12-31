@@ -45,6 +45,7 @@ mod trickplay;
 mod tv_format;
 mod tv_parts;
 mod tv_proxy;
+mod tv_resume;
 mod tv_subtitles;
 mod viewers;
 mod viewing;
@@ -207,6 +208,9 @@ enum Action {
         iphone: bool,
         #[serde(default)]
         resume: bool,
+        /// First open from a phone on Apple TV. The reply then includes `start`.
+        #[serde(rename = "phoneResume")]
+        phone_resume: Option<tv_resume::PhoneResume>,
     },
     /// How long the server took for each part of the open TV stream.
     TvTimes,
@@ -945,8 +949,10 @@ impl Jellyfin {
                         tv,
                         iphone,
                         resume,
+                        phone_resume,
                     } => {
                         self.catalogue.title(&id)?;
+                        let row = self.catalogue.row(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
                         close_stream(&mut self.tv_stream, &mut self.tv_ending);
                         self.viewing.forget_streams(self.tv_place.take());
@@ -955,7 +961,17 @@ impl Jellyfin {
                         let keeps = self.viewing.settled();
                         let edition = keeps.then(|| self.viewing.kept_edition(item)).flatten();
                         let (source, multiple, edition) = server::tv_source(&info, edition)?;
-                        let mut start = start;
+                        let phone_resume = phone_resume.filter(|_| !iphone);
+                        let mut start = match &phone_resume {
+                            Some(_) if self.viewing.private => 0.0,
+                            Some(phone) => phone.resolve(
+                                server,
+                                item,
+                                source,
+                                multiple || row["multiple"] == true,
+                            )?,
+                            None => start,
+                        };
                         let mut place = None;
                         if keeps {
                             // The loopback address is another one each time and ends with it.
@@ -965,7 +981,7 @@ impl Jellyfin {
                             let mut kept = json!({"stream":key, "canReport":false});
                             let original = viewing::Original {
                                 item,
-                                row: self.catalogue.row(&id)?,
+                                row,
                                 source,
                                 multiple,
                                 length: 0,
@@ -973,7 +989,7 @@ impl Jellyfin {
                             let own = viewing::Own { edition };
                             self.viewing
                                 .open_for(Some(own), server, original, &mut kept)?;
-                            if resume {
+                            if resume && phone_resume.is_none() {
                                 start = kept["resumeAt"].as_f64().unwrap_or(0.0);
                             }
                             place = Some(key);
@@ -990,6 +1006,8 @@ impl Jellyfin {
                         let mut reply = json!({"stream":stream.url(),"copied":copied});
                         if let Some(place) = &place {
                             reply["place"] = place.as_str().into();
+                        }
+                        if place.is_some() || phone_resume.is_some() {
                             reply["start"] = start.into();
                         }
                         if iphone {

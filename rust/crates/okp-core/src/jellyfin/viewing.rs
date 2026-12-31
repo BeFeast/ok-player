@@ -46,7 +46,7 @@ pub(super) fn digest(text: &str) -> String {
     crate::sha256sums::sha256_hex(text.as_bytes())
 }
 
-fn uuid(row: &Value, key: &str) -> Option<Uuid> {
+pub(super) fn uuid(row: &Value, key: &str) -> Option<Uuid> {
     Uuid::parse_str(row[key].as_str()?)
         .ok()
         .filter(|id| !id.is_nil())
@@ -489,7 +489,7 @@ impl Viewing {
             item["position"] = 0.0.into();
             item["progress"] = 0.0.into();
             if let Some(fields) = item.as_object_mut() {
-                for key in ["lastPlayed", "played", "favorite"] {
+                for key in ["lastPlayed", "played", "favorite", "positionEdition"] {
                     fields.remove(key);
                 }
             }
@@ -518,6 +518,9 @@ impl store::Pages {
             item["lastPlayed"] = local.when.into();
             item["played"] = local.finished.into();
             item["position"] = local.position.into();
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("positionEdition");
+            }
             item["duration"] = local.duration.into();
             item["progress"] = (local.position / local.duration).clamp(0.0, 1.0).into();
             item["previewFrom"] = local.preview.into();

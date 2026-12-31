@@ -670,7 +670,7 @@ fn play(state: &Rc<RefCell<PlayerState>>, request: PlayRequest) {
     } = request;
     state.borrow_mut().remote.wanted_play = Some(id.clone());
     match media {
-        PlayMedia::Jellyfin { item, position } => {
+        PlayMedia::Jellyfin { item, position, .. } => {
             let Some(library) = state.borrow().library.upgrade() else {
                 report_failure(state, &id, "The library is not available.");
                 return;

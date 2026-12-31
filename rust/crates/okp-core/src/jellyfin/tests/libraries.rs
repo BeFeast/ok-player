@@ -2368,10 +2368,12 @@ fn phone_tv_start(sources: &[&str], phone: Value, stamp: Option<Value>, expected
     use std::time::{Duration, Instant};
 
     let item = Uuid::from_u128(2).simple().to_string();
+    let selected = sources[0];
     let sources: Vec<_> = sources
         .iter()
         .map(|id| json!({"Id":id,"Protocol":"File","SupportsTranscoding":true}))
         .collect();
+    const STALLED: &str = "delayed UserData body";
     let silent = stamp.is_none();
     let lookup = format!("/UserItems/{item}/UserData");
     let (origin, calls) = serve_with_writer(
@@ -2380,22 +2382,24 @@ fn phone_tv_start(sources: &[&str], phone: Value, stamp: Option<Value>, expected
             page(vec![root(1, "Films", "movies")]),
             page(vec![child(1, 2, "Film", "Movie")]),
             body(&json!({"MediaSources":sources}).to_string()),
-            stamp.map_or_else(|| (200, vec![]), |data| body(&data.to_string())),
+            stamp.map_or_else(|| body(STALLED), |data| body(&data.to_string())),
+            body(concat!(
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nmain.m3u8?variant=small\n",
+                "#EXT-X-STREAM-INF:BANDWIDTH=2000000\nmain.m3u8?variant=large\n",
+            )),
             (204, vec![]),
         ]
         .into_iter()
         .map(|(status, bytes)| (status, bytes, ""))
         .collect(),
-        {
-            let lookup = lookup.clone();
-            move |request| {
-                if silent && request.line.contains(&lookup) {
-                    std::thread::sleep(Duration::from_millis(2800));
-                }
-            }
-        },
+        |_| {},
         |stream, body| {
-            let _ = stream.write_all(body);
+            if body == STALLED.as_bytes() {
+                std::thread::sleep(Duration::from_millis(2800));
+                let _ = stream.write_all(body);
+            } else {
+                stream.write_all(body).unwrap();
+            }
         },
     );
     let mut client = Jellyfin::default();
@@ -2414,9 +2418,35 @@ fn phone_tv_start(sources: &[&str], phone: Value, stamp: Option<Value>, expected
         assert!(elapsed < Duration::from_millis(2700), "{elapsed:?}");
     }
     assert_eq!(reply["start"], expected, "{reply}");
+    let url = reply["stream"].as_str().unwrap();
+    let http = ureq::Agent::config_builder()
+        .proxy(None)
+        .build()
+        .new_agent();
+    let master = http
+        .get(url)
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert_eq!(
+        master.contains(&format!(
+            "#EXT-X-START:TIME-OFFSET={expected:.3},PRECISE=YES"
+        )),
+        expected > 0.0,
+        "{master}"
+    );
     request(&mut client, json!({"action":"tvstop"}));
     let calls = calls.join().unwrap();
     assert!(calls[4].line.contains(&lookup), "{}", calls[4].line);
+    assert!(
+        calls[5]
+            .line
+            .contains(&format!("MediaSourceId={selected}&")),
+        "{}",
+        calls[5].line
+    );
 }
 
 #[test]
@@ -2478,4 +2508,14 @@ fn phone_tv_timeout_uses_only_a_position_tagged_with_its_edition() {
     ] {
         phone_tv_start(&["cut", "other"], phone, None, expected);
     }
+}
+
+#[test]
+fn phone_tv_distrusts_an_untagged_server_position_after_an_edition_change() {
+    let item = Uuid::from_u128(2).simple().to_string();
+    let phone = json!({"position":19.0,"edition":"removed"});
+    let mut data = json!({"ItemId":item,"PlaybackPositionTicks":480_000_000});
+    phone_tv_start(&["cut"], phone.clone(), Some(data.clone()), 0.0);
+    data["MediaSourceId"] = json!("cut");
+    phone_tv_start(&["cut"], phone, Some(data), 48.0);
 }

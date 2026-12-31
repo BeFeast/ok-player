@@ -213,6 +213,9 @@ pub enum PlayMedia {
     Jellyfin {
         item: String,
         position: f64,
+        /// Source of this position, when the list identified it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edition: Option<String>,
     },
     Youtube {
         url: String,
