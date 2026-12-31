@@ -206,6 +206,7 @@ pub(super) enum OnScreen {
 pub(super) fn on_screen(location: &str, seconds: f64) -> Option<OnScreen> {
     let source = sources().get(location)?.clone();
     source.version?;
+    source.server.upgrade().filter(|server| !server.stopped())?;
     let Some(scenes) = source.scenes.get() else {
         return Some(if source.offline.load(Ordering::Relaxed) {
             OnScreen::Offline

@@ -63,6 +63,10 @@ pub(crate) struct Chosen {
 }
 
 impl Chosen {
+    pub(crate) fn row(&self) -> &PlaylistItem {
+        &self.row
+    }
+
     pub(crate) fn is_last(&self, state: &PlayerState) -> bool {
         state.last_choice.is_last(self.choice)
     }
@@ -1101,11 +1105,12 @@ pub(crate) fn refused_at_once(state: &PlayerState, url: &str) -> bool {
 /// Nobody is asked for the title `chosen` any more, or for any when it is `None`. When nothing
 /// plays, the queue had stayed only for it.
 pub(crate) fn title_given_up(state: &mut PlayerState, chosen: Option<&Chosen>) {
-    if chosen.is_some_and(|chosen| !chosen.is_last(state)) || !title_on_its_way(state) {
+    if chosen.is_some_and(|chosen| !chosen.is_last(state)) {
         return;
     }
+    let waiting = title_on_its_way(state);
     state.title_asked = None;
-    if !crate::playback::has_loaded_media_state(state) {
+    if waiting && !crate::playback::has_loaded_media_state(state) {
         state.playlist.closed();
     }
 }
@@ -1125,18 +1130,35 @@ pub(crate) fn retry(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
     open_again(state, url, true)
 }
 
+/// A title whose address came during a private session waits on its `Waits::Ready` card.
+/// One that played and broke off keeps its failure card until the viewer presses Play or Retry.
+pub(crate) fn open_answered(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
+    let ready = {
+        let state = state.borrow();
+        state.media_load_state == network_media::MediaLoadState::Failed
+            && state
+                .last_load_diagnostic
+                .as_ref()
+                .is_some_and(|card| card.message == Waits::Ready.text())
+    };
+    ready && open_again(state, url, false)
+}
+
 /// The saved copy of `url` failed. A restored video goes on from the network with its queue.
 /// The viewer chose nothing, so a video removed from History stays removed.
 pub(crate) fn goes_on_without_copy(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
     open_again(state, url, false)
 }
 
+/// History waits for a Playing report. Play can precede a load failure,
+/// and must survive both Retry and setting the film aside under a song.
+pub(crate) fn restored_wants_play(state: &PlayerState) -> bool {
+    let requested = state.played_while_loading == Some(state.source_generation);
+    (!state.history.awaiting_play() || requested) && !state.history.is_held()
+}
+
 fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool {
-    // It played before it broke off, and the viewer asks for it again.
-    let plays = chosen && {
-        let state = state.borrow();
-        !state.history.awaiting_play() && !state.history.is_held()
-    };
+    let plays = chosen && restored_wants_play(&state.borrow());
     if open_page_in_front(state, None, chosen) {
         return true;
     }
@@ -1265,10 +1287,16 @@ pub(crate) fn answered(
     let (mut start, chosen) = {
         let mut state = state.borrow_mut();
         let state = &mut *state;
-        let answered = state
-            .queue_resume
-            .answered(asked, streams, state.playlist.list())?;
         let chosen = chosen.filter(|chosen| chosen.is_last(state));
+        let Some(answered) = state
+            .queue_resume
+            .answered(asked, streams, state.playlist.list())
+        else {
+            if let Some(chosen) = &chosen {
+                title_given_up(state, Some(chosen));
+            }
+            return None;
+        };
         let mut plays = None;
         for (row, stream) in answered.rows {
             let (PlaylistItem::Url(old), PlaylistItem::Url(new)) = (&row, &stream) else {
@@ -1287,6 +1315,9 @@ pub(crate) fn answered(
                 plays = Some(stream.clone());
             }
             state.playlist.authorized_row(&row, stream);
+        }
+        if let Some(chosen) = &chosen {
+            title_given_up(state, Some(chosen));
         }
         (answered.start, plays)
     };

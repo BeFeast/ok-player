@@ -23,6 +23,7 @@ mod queue;
 pub(crate) mod remote;
 mod scenes;
 pub use scenes::{local_scene_movie, scene_at};
+pub use sign_out::SignOut;
 #[cfg(feature = "faces")]
 mod scout;
 #[cfg(not(feature = "faces"))]
@@ -30,6 +31,7 @@ mod scout;
 mod scout;
 pub use scout::people_on_screen;
 mod server;
+mod sign_out;
 mod subtitle_audio;
 mod subtitle_choices;
 mod subtitle_loader;
@@ -44,6 +46,7 @@ mod tv_format;
 mod tv_parts;
 mod tv_proxy;
 mod tv_subtitles;
+mod viewers;
 mod viewing;
 mod visibility;
 
@@ -58,8 +61,10 @@ use uuid::Uuid;
 use visibility::Visibility;
 
 pub use direct::saved::{
-    is_saved_playlist_stream, is_unavailable_playlist_stream, saved_account_closed,
-    saved_open_failure, server_unavailable, unavailable_reason, unavailable_title,
+    RowTracks, add_row, added_film, added_row_lives, choose_row_tracks, hold_added_rows,
+    is_saved_playlist_stream, is_unavailable_playlist_stream, names_tracks, release_added_row,
+    row_changes, row_tracks, saved_account_closed, saved_open_failure, server_unavailable,
+    unavailable_reason, unavailable_title, watch_rows,
 };
 #[cfg(any(test, feature = "loopback-fixtures"))]
 #[doc(hidden)]
@@ -68,8 +73,8 @@ pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening, broke_off,
     chosen_in_private, direct_play_title, discard_music_stream, goes_on, hold_break,
     initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice, is_song,
-    is_withdrawn_song, load_options, opens_again, outlives_policy, played, private_session_over,
-    queued_music_album, queued_music_track, resume_pin, starts_over,
+    is_withdrawn_song, load_options, names_subtitles, opens_again, outlives_policy, played,
+    private_session_over, queued_music_album, queued_music_track, resume_pin, starts_over,
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
@@ -81,6 +86,9 @@ use hidden_folders::Progress;
 use server::end_turn;
 use server::{Failure, Server};
 pub(crate) use server::{in_turn, turn_is_over, turn_left};
+pub use viewers::{
+    add_viewers, forget_viewers, is_row_of_another_viewer, learn_viewers, save_viewers,
+};
 pub use viewing::{Places, place_kept, place_left};
 
 /// What the listener reads when the server went away in the middle of a song.
@@ -89,12 +97,14 @@ pub const SONG_BROKE_OFF: &str = "The connection was lost before the end of the 
 pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
 pub use subtitle_audio::subtitle_audio;
 pub use subtitle_choices::{Choice as SubtitleChoice, Pick as SubtitlePick, SubtitleChoices};
+pub(crate) use subtitle_loader::SubtitleFile;
 #[cfg(unix)]
 pub use subtitle_loader::remove_left_behind as remove_left_behind_subtitles;
 pub use subtitle_loader::{SUBTITLE_TITLE, ServerSubtitle, SubtitleLoader};
 pub use subtitle_memory::{
     Action as SubtitleAction, Film as SubtitleFilm, Listing as SubtitleListing,
     Loads as SubtitleLoads, OpenTrack, Playing, Request as SubtitleRequest, SubtitleMemory,
+    SubtitlePlayback,
 };
 pub use subtitles::{has_subtitle_audio, page_subtitle_language, subtitle_as_written, subtitles};
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};
@@ -167,6 +177,9 @@ enum Action {
         viewing: Option<viewing::Config>,
         #[serde(default)]
         libraries: bool,
+        /// Start the folder check alongside the first shelf request.
+        #[serde(default)]
+        check_folders: bool,
     },
     Children(libraries::Page),
     QueueMusic {
@@ -210,7 +223,10 @@ enum Action {
     /// applied, and again for as long as `folders` is `loading`, or after `again` seconds. With another
     /// `hiddenSet` than before, all that is shown is to be asked for again. `home` is already here.
     /// After `refill` Recently Added is to be read once more: it has gaps.
-    Folders,
+    Folders {
+        #[serde(default)]
+        retry: bool,
+    },
     /// The page of this title is open.
     Opened {
         id: String,
@@ -240,6 +256,12 @@ enum Action {
         version: Option<String>,
         selection: Option<direct::options::Selection>,
     },
+    /// Play Next: a row for the queue of the session (#1827).
+    QueueRow {
+        id: String,
+        version: Option<String>,
+        selection: Option<direct::options::Selection>,
+    },
     Unqueue {
         id: String,
     },
@@ -256,6 +278,11 @@ enum Action {
         videos: Option<Vec<Uuid>>,
     },
     PreparePlaylist {
+        sources: Vec<crate::playlist_library::PlaylistSource>,
+    },
+    /// The rows of the last start. No request names it: only the session of this process asks.
+    #[serde(skip)]
+    AuthorizeRows {
         sources: Vec<crate::playlist_library::PlaylistSource>,
     },
     ActivatePlaylist {
@@ -358,15 +385,19 @@ enum Session {
 
 impl Action {
     /// A request, and the number [`Places::ahead`] gave it, if it did.
-    fn read(request: &[u8]) -> Result<(Self, Option<u64>), Failure> {
+    /// And the last sign-out before it was made, as [`SignOut::now`] has numbered it.
+    fn read(request: &[u8]) -> Result<(Self, Option<u64>, Option<u64>), Failure> {
         let mut request: Value =
             serde_json::from_slice(request).map_err(|_| Failure::InvalidRequest)?;
-        let ask = request.as_object_mut().and_then(|all| all.remove("ask"));
-        let ask = ask
-            .map(|ask| ask.as_u64().ok_or(Failure::InvalidRequest))
-            .transpose()?;
+        let mut number = |name: &str| {
+            let number = request.as_object_mut().and_then(|all| all.remove(name));
+            number
+                .map(|number| number.as_u64().ok_or(Failure::InvalidRequest))
+                .transpose()
+        };
+        let (ask, after) = (number("ask")?, number("after")?);
         let action = serde_json::from_value(request).map_err(|_| Failure::InvalidRequest)?;
-        Ok((action, ask))
+        Ok((action, ask, after))
     }
 
     /// No place may be written ahead of a request that decides whose it is, whether it is kept,
@@ -506,6 +537,8 @@ pub struct Jellyfin {
     page_preview: Option<trickplay::PreviewLease>,
     scout: Option<scout::Scout>,
     scenes: focus::ScenePermission,
+    /// That of the request that is being answered.
+    term: sign_out::Term,
     remote: remote::Remote,
     /// The stream for which the server said last that the account is outside its hours.
     out_of_hours: Option<(String, Instant)>,
@@ -522,6 +555,11 @@ impl Jellyfin {
         self.viewing.places.reports()
     }
 
+    /// How a shell ends what an account has given out without waiting for its turn.
+    pub fn sign_out(&self) -> SignOut {
+        self.viewing.places.sign_out()
+    }
+
     /// Stays valid across sign-ins too, and needs no turn among the requests.
     pub fn places(&self) -> Places {
         self.viewing.places.clone()
@@ -536,7 +574,7 @@ impl Jellyfin {
     /// viewing profile. Returns one fresh `okpjellyfin://` stream URI per
     /// reference (matching order, with unavailable rows marked unavailable)
     /// and activates the batch, or `None` if signed out, private, or the
-    /// active profile does not match every reference.
+    /// server says nothing. A row that is not this viewer's gets a stand-in.
     pub fn authorize_resume_pins(
         &mut self,
         refs: &[crate::queue_resume::JellyfinRef],
@@ -544,37 +582,86 @@ impl Jellyfin {
         if refs.is_empty() {
             return Some(Vec::new());
         }
-        let sources = refs
+        // Rows of another viewer do not keep the ones of this viewer from opening. The same viewer may
+        // have chosen something else to be shown since: then the rows are asked for under that.
+        let Session::Ready(server) = &self.session else {
+            return None;
+        };
+        let profile = self
+            .viewing
+            .playlist_profile(server.visibility().ok()?.as_ref())?;
+        let viewer = self.viewing.preference_profile()?;
+        let whose: Vec<_> = refs
             .iter()
-            .map(crate::queue_resume::JellyfinRef::to_playlist_source)
+            .map(|film| {
+                if film.profile == profile {
+                    Some(true)
+                } else {
+                    viewers::viewer_of(&film.profile).map(|it| it == viewer)
+                }
+            })
             .collect();
+        let sources: Vec<_> = refs
+            .iter()
+            .zip(&whose)
+            .filter(|(_, own)| **own == Some(true))
+            .map(|(film, _)| {
+                let mut film = film.clone();
+                film.profile.clone_from(&profile);
+                film.to_playlist_source()
+            })
+            .collect();
+        let mut own = self.authorize_own(sources)?.into_iter();
+        let row = |(film, own_row): (&crate::queue_resume::JellyfinRef, &Option<bool>)| {
+            if *own_row == Some(true) {
+                return own.next();
+            }
+            let row = film.unavailable_row();
+            if *own_row == Some(false) {
+                viewers::note_row_of_another(&row);
+            }
+            Some(row)
+        };
+        refs.iter().zip(&whose).map(row).collect()
+    }
+
+    fn authorize_own(
+        &mut self,
+        sources: Vec<crate::playlist_library::PlaylistSource>,
+    ) -> Option<Vec<String>> {
+        let asked = sources.len();
+        if asked == 0 {
+            return Some(Vec::new());
+        }
         let reply = self
-            .dispatch(Action::PreparePlaylist { sources }, None)
+            .dispatch(Action::AuthorizeRows { sources }, None)
             .ok()?;
-        let batch = Uuid::parse_str(reply["playlistBatch"].as_str()?).ok()?;
         let streams = reply["playlistStreams"]
             .as_array()?
             .iter()
             .map(|value| value.as_str().map(str::to_owned))
             .collect::<Option<Vec<_>>>()?;
-        if streams.len() != refs.len() {
+        if streams.len() != asked {
             return None;
         }
-        self.dispatch(Action::ActivatePlaylist { batch }, None)
-            .ok()?;
+        self.saved.activate_beside();
         Some(streams)
     }
 
     /// The small JSON envelope is shared by every shell. Never forward raw
     /// server errors, which can contain the request URL or credentials.
     pub fn request(&mut self, request: &[u8]) -> Value {
-        let (action, ask) = match Action::read(request) {
-            Ok((action, ask)) => (Ok(action), ask),
-            Err(error) => (Err(error), None),
+        let (action, ask, after) = match Action::read(request) {
+            Ok((action, ask, after)) => (Ok(action), ask, after),
+            Err(error) => (Err(error), None, None),
         };
+        self.term = self.viewing.places.term(ask, after);
         let polling = matches!(action, Ok(Action::Poll));
         let reply = match action.and_then(|action| self.dispatch(action, ask)) {
             Ok(response) => response,
+            // The viewer has signed out, and that is why. The account stays until `logout`, which tells
+            // the server, and saves what it has to save before that.
+            Err(error) if error.expired() && self.is_left() => refusal(&Failure::Unavailable),
             Err(error) => {
                 // Retryable polls return the current code. A terminal failure
                 // must discard the secret and link together, even before expiry.
@@ -607,7 +694,8 @@ impl Jellyfin {
                 route,
             } => {
                 self.logout();
-                let server = Server::for_pairing(&server, allow_lan_http)?.with_route(route);
+                let mut server = Server::for_pairing(&server, allow_lan_http)?.with_route(route);
+                server.term = self.term.clone();
                 server.lan.restore(hint.as_deref());
                 let reply = server.post("/QuickConnect/Initiate", None)?;
                 let code = PairingCode::new(&server, field(&reply, "Code")?)?;
@@ -671,7 +759,8 @@ impl Jellyfin {
                 route,
             } => {
                 self.logout();
-                let server = Server::new(&server)?.with_route(route);
+                let mut server = Server::new(&server)?.with_route(route);
+                server.term = self.term.clone();
                 server.lan.restore(hint.as_deref());
                 if username.trim().is_empty() {
                     return Err(Failure::InvalidRequest);
@@ -693,8 +782,9 @@ impl Jellyfin {
                 if !matches!(self.session, Session::SignedOut) {
                     return Err(Failure::InvalidRequest);
                 }
-                let (server, grant, login) =
+                let (mut server, grant, login) =
                     credential::Credential::restore(&server, &credential, route, hint.as_deref())?;
+                server.term = self.term.clone();
                 self.activate(server, &login, Some(grant), Scope::AwaitingPolicy)
             }
             Action::Disconnect => {
@@ -734,16 +824,18 @@ impl Jellyfin {
                         private_session,
                         viewing,
                         libraries,
+                        check_folders,
                     } => {
                         self.policy_refused = false;
                         self.out_of_hours = None;
                         if self.viewing.private != private_session {
                             self.held_queue = None;
                             self.queue = queue::Queue::default();
+                            self.saved = direct::saved::Playlists::default();
                         }
                         self.viewing.hold(private_session);
                         let prior = std::mem::take(&mut self.queue);
-                        self.saved = direct::saved::Playlists::default();
+                        self.saved.hold_added();
                         self.rows = Default::default();
                         self.comparison = None;
                         self.catalogue = Catalogue::default();
@@ -775,6 +867,9 @@ impl Jellyfin {
                         };
                         let mut reply = self.viewing.configure(viewing, private_session);
                         if let Some(profile) = self.viewing.playlist_profile(&policy) {
+                            if let Some(viewer) = self.viewing.preference_profile() {
+                                viewers::note(&profile, &viewer);
+                            }
                             reply["playlistProfile"] = profile.into();
                         }
                         if let Some(profile) = self.viewing.preference_profile() {
@@ -788,7 +883,14 @@ impl Jellyfin {
                         }
                         self.catalogue = Catalogue::within(policy.folders());
                         self.remote.catalogue = Catalogue::within(policy.folders());
+                        let profile = self.viewing.playlist_profile(&policy);
                         server.set_visibility(policy)?;
+                        if let Err(error) = self.saved.recheck(server, profile.as_deref()) {
+                            self.policy_refused = matches!(error, Failure::AccountClosed);
+                            self.held_queue.get_or_insert(prior);
+                            server.set_visibility(Visibility::closed())?;
+                            return Err(error);
+                        }
                         if let Some(mut held) = self.held_queue.take() {
                             if let Err(error) = held.recheck(server) {
                                 self.policy_refused = matches!(error, Failure::AccountClosed);
@@ -800,6 +902,10 @@ impl Jellyfin {
                             reply["queued"] = self.queue.rows();
                         }
                         self.scope = Scope::Configured;
+                        if check_folders {
+                            server.visibility()?.folders().start(server);
+                        }
+                        direct::saved::rows_changed();
                         return Ok(reply);
                     }
                     Action::Children(page) => {
@@ -944,9 +1050,12 @@ impl Jellyfin {
                     Action::Home => {
                         return Ok(json!({"home":self.catalogue.home(&self.viewing)}));
                     }
-                    Action::Folders => {
+                    Action::Folders { retry } => {
                         let folders = visibility.folders();
                         if matches!(self.scope, Scope::Configured) {
+                            if retry {
+                                folders.retry();
+                            }
                             folders.start(server);
                         }
                         let mut reply = match folders.progress() {
@@ -961,7 +1070,13 @@ impl Jellyfin {
                         if self.catalogue.recent_has_gaps(set) {
                             reply["refill"] = true.into();
                         }
-                        if set > 0 {
+                        if folders.needs_proof() {
+                            let locations = self.catalogue.home_locations();
+                            if !locations.is_empty() {
+                                visibility.prove_short(server, &locations)?;
+                                reply["home"] = self.catalogue.home(&self.viewing);
+                            }
+                        } else if set > 0 {
                             reply["home"] = self.catalogue.home(&self.viewing);
                         }
                         return Ok(reply);
@@ -1041,6 +1156,24 @@ impl Jellyfin {
                             .queue
                             .insert(server, &self.catalogue, id, version, selection);
                     }
+                    Action::QueueRow {
+                        id,
+                        version,
+                        selection,
+                    } => {
+                        self.catalogue.row(&id)?;
+                        let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
+                        let profile = self.viewing.playlist_profile(visibility);
+                        let account = self.viewing.account().unwrap_or_default().to_owned();
+                        return self.saved.add(
+                            server,
+                            &self.viewing.places,
+                            &account,
+                            profile.as_deref(),
+                            item,
+                            (version, selection),
+                        );
+                    }
                     Action::Unqueue { id } => return Ok(json!({"queued":self.queue.remove(&id)})),
                     Action::CapturePlaylist {
                         streams,
@@ -1055,7 +1188,13 @@ impl Jellyfin {
                             None => direct::saved::capture(self, server, streams, album),
                         };
                     }
-                    Action::PreparePlaylist { sources } => {
+                    action @ (Action::PreparePlaylist { .. } | Action::AuthorizeRows { .. }) => {
+                        let one_by_one = matches!(action, Action::AuthorizeRows { .. });
+                        let (Action::PreparePlaylist { sources }
+                        | Action::AuthorizeRows { sources }) = action
+                        else {
+                            return Err(Failure::InvalidRequest);
+                        };
                         let profile = self
                             .viewing
                             .playlist_profile(visibility)
@@ -1067,6 +1206,7 @@ impl Jellyfin {
                             &account,
                             &profile,
                             sources,
+                            one_by_one,
                         );
                     }
                     Action::ActivatePlaylist { batch } => {
@@ -1247,6 +1387,11 @@ impl Jellyfin {
                         (Shelf::Recent, browse, page, identities)
                     }
                     Action::Movies { offset, browse } => {
+                        if visibility.folders().needs_proof() {
+                            return Ok(
+                                json!({"items":[], "missing":Failure::FoldersUnavailable.message()}),
+                            );
+                        }
                         let (page, identities) = movies(
                             server,
                             visibility,
@@ -1293,7 +1438,14 @@ impl Jellyfin {
                         )?;
                         (Shelf::Found(root, parent), true, page, identities)
                     }
-                    Action::Discover(options) => return Ok(self.catalogue.discover(options)),
+                    Action::Discover(options) => {
+                        if visibility.folders().needs_proof() {
+                            return Ok(
+                                json!({"items":[], "missing":Failure::FoldersUnavailable.message()}),
+                            );
+                        }
+                        return Ok(self.catalogue.discover(options));
+                    }
                     Action::VideoThumbnail { id } => {
                         if self.viewing.private {
                             return Ok(json!({"images":{}}));
@@ -1452,7 +1604,7 @@ impl Jellyfin {
                                 }
                                 let item =
                                     Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
-                                found = title(server, visibility, item, self.viewing.private)?;
+                                found = title(server, visibility, item, &self.viewing)?;
                                 &found
                             }
                             listed => listed?,
@@ -1579,6 +1731,11 @@ impl Jellyfin {
         Ok(reply)
     }
 
+    /// The viewer has signed out, and `logout` has not had its turn.
+    fn is_left(&self) -> bool {
+        matches!(&self.session, Session::Ready(server) if server.term.is_over())
+    }
+
     fn logout(&mut self) {
         self.clear_playback();
         if let Session::Ready(server) = std::mem::take(&mut self.session) {
@@ -1700,14 +1857,17 @@ fn title(
     server: &Server,
     visibility: &Visibility,
     item: Uuid,
-    private: bool,
+    viewing: &viewing::Viewing,
 ) -> Result<Value, Failure> {
     visibility.retry_absent();
     let reply = server.get(
         "/Items",
         &[
             ("ids", &item.simple().to_string()),
-            ("enableUserData", if private { "false" } else { "true" }),
+            (
+                "enableUserData",
+                if viewing.private { "false" } else { "true" },
+            ),
             ("fields", fields(true)),
             ("collapseBoxSetItems", "false"),
             ("limit", "1"),
@@ -1716,7 +1876,25 @@ fn title(
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
     match rows.as_slice() {
         [] => Err(Failure::NotListed),
-        [row] => allowed(server, visibility, item, row),
+        [row] => {
+            let title = allowed(server, visibility, item, row)?;
+            let folders = visibility.folders();
+            if !viewing.is_playing(item) {
+                if folders.waiting() || folders.hides_some() {
+                    visibility.prepare_found(server, rows)?;
+                    if !visibility.permits_found(row) {
+                        return Err(Failure::Hidden);
+                    }
+                }
+                // The complete list may have arrived while the ancestry was in flight.
+                if !folders.waiting()
+                    && (folders.hides_row(row) || folders.hides(&item.simple().to_string()))
+                {
+                    return Err(Failure::Hidden);
+                }
+            }
+            Ok(title)
+        }
         _ => Err(Failure::InvalidReply),
     }
 }
@@ -1804,7 +1982,9 @@ fn catalogue(
         let reply = server.get(path, &page_params)?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let listed = &rows[..rows.len().min(PAGE_SIZE)];
-        if query.is_some() {
+        if visibility.folders().needs_proof() {
+            visibility.prove_short(server, listed)?;
+        } else if query.is_some() {
             visibility.prepare_found(server, listed)?;
         } else {
             visibility.prepare(server, listed)?;
@@ -1830,7 +2010,9 @@ fn catalogue(
             {
                 identities.entry(id.to_owned()).or_insert(identity);
             }
-            shown += usize::from(!visibility.folders().hides_row(row));
+            // Keep one page for the first answer. Unknown folders must not make Home scan ahead.
+            shown +=
+                usize::from(visibility.folders().waiting() || !visibility.folders().hides_row(row));
             items.push(item);
         }
         if shown == PAGE_SIZE
@@ -1957,7 +2139,7 @@ fn similar(
     )?;
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
     let rows = &rows[..rows.len().min(16)];
-    visibility.prepare(server, rows)?;
+    visibility.prepare_shelf(server, rows)?;
     Ok(rows
         .iter()
         .filter(|row| row["Type"] == "Movie" && visibility.permits(row))

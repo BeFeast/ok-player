@@ -6,6 +6,7 @@
 //! debug build panics when a thread that holds the lock asks a server.
 use super::{Failure, ReportCancellation, store};
 use crate::jellyfin::direct::same_file::SameFile;
+use crate::jellyfin::sign_out::{SignOut, Term};
 use crate::jellyfin::{Action, direct, films, refusal};
 use crate::local_catalog::identity::VerifiedFile;
 use crate::watch_activity::PreviewGuard;
@@ -36,6 +37,7 @@ pub(in crate::jellyfin) fn assert_free() {
 pub struct Places {
     kept: Arc<Mutex<Kept>>,
     pub(super) reports: ReportCancellation,
+    leaves: SignOut,
 }
 
 impl Places {
@@ -58,6 +60,18 @@ impl Places {
         self.reports.clone()
     }
 
+    pub(in crate::jellyfin) fn sign_out(&self) -> SignOut {
+        self.leaves.clone()
+    }
+
+    /// The sign-in that the request `ask` would begin. `after`: what a shell says that does not use
+    /// [`Self::ahead`].
+    pub(in crate::jellyfin) fn term(&self, ask: Option<u64>, after: Option<u64>) -> Term {
+        let known = |ask| self.with(|kept| kept.terms.iter().find(|it| it.0 == ask).copied());
+        self.leaves
+            .term(ask.and_then(known).map(|it| it.1).or(after))
+    }
+
     /// Every request passes here first, in the order the shell makes them. It waits for the disk,
     /// never for a server.
     ///
@@ -67,7 +81,13 @@ impl Places {
     #[must_use]
     pub fn ahead(&self, request: &[u8]) -> Option<Value> {
         // One that cannot be read raises nothing here, because nothing would lower it.
-        let (action, _) = Action::read(request).ok()?;
+        let (action, ..) = Action::read(request).ok()?;
+        // Another account, or none: what the last one gave out ends now, and not at the turn of this.
+        let term = if action.changes_the_account() {
+            self.leaves.now()
+        } else {
+            self.leaves.number()
+        };
         match action {
             Action::Observe(sample) => Some(self.with(|kept| kept.arrives(&sample, &self.reports))),
             Action::Consent { enabled } => Some(self.with(|kept| kept.decides(enabled))),
@@ -76,7 +96,13 @@ impl Places {
                 kept.change = number;
                 if action.changes_the_account() {
                     kept.account = number;
+                    kept.terms.push_back((number, term));
                 }
+                json!({"ask": number})
+            })),
+            Action::Restore { .. } => Some(self.with(|kept| {
+                let number = kept.next();
+                kept.terms.push_back((number, term));
                 json!({"ask": number})
             })),
             _ => None,
@@ -88,6 +114,7 @@ impl Places {
     pub(in crate::jellyfin) fn settle(&self, number: u64) {
         self.with(|kept| {
             kept.settled = kept.settled.max(number);
+            kept.terms.retain(|(asked, _)| *asked > number);
             kept.waiting.retain(|sample| sample.arrival.number > number);
             kept.owed.retain(|(owed, _)| *owed > number);
         });
@@ -136,7 +163,8 @@ impl PlaceOf {
     pub(in crate::jellyfin) fn get(&self) -> Option<f64> {
         let places = Places {
             kept: self.kept.upgrade()?,
-            reports: ReportCancellation::default(),
+            reports: Default::default(),
+            leaves: Default::default(),
         };
         places.with(|kept| {
             kept.forget_cleared();
@@ -273,6 +301,8 @@ impl Playback {
 
 #[derive(Default)]
 pub(super) struct Kept {
+    /// The sign-in that a request would begin, by the number of the request: see [`SignOut`].
+    terms: VecDeque<(u64, u64)>,
     pub(super) profile: Option<store::Profile>,
     /// Where the places are. Also while a new policy is on its way and there is no profile.
     pub(super) folder: Option<PathBuf>,
@@ -311,6 +341,7 @@ impl Kept {
     /// The account is left. Numbers go on: requests with earlier ones may still come.
     pub(super) fn leave(&mut self) {
         *self = Self {
+            terms: std::mem::take(&mut self.terms),
             numbers: self.numbers,
             change: self.change,
             settled: self.settled,

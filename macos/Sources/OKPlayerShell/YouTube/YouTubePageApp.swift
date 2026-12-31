@@ -13,7 +13,11 @@ extension PlayerApp {
         model.notify = { [weak self] text in self?.statusLayer.show(toast: text) }
         youTubeAccess.isPrivate = { [weak self] in self?.client?.store.privateSession ?? true }
         youTubeAccess.onAccountReplaced = { [weak self, weak model] in
-            self?.remote.accountReplaced()
+            guard let self else { return }
+            remote.accountReplaced()
+            let selection = browser.chrome.saved.youTubeSelection
+            selection.stop()
+            MainActor.assumeIsolated { self.browser.playlists.youTubeAccountReplaced(selection) }
             model?.accountReplaced()
         }
         browser.chrome.youTube = model

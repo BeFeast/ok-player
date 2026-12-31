@@ -19,6 +19,8 @@ struct Server {
     lines: Arc<Mutex<Vec<String>>>,
     /// It cannot say anything about a film for a while.
     away: Arc<AtomicBool>,
+    /// One `/Ancestors` check fails before the server answers again.
+    ancestors_away_once: Arc<AtomicBool>,
     /// The account does not see the film any more.
     gone: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -33,10 +35,15 @@ impl Server {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let away = Arc::new(AtomicBool::new(false));
+        let ancestors_away_once = Arc::new(AtomicBool::new(false));
         let gone = Arc::new(AtomicBool::new(false));
         let thread = {
             let (lines, stop) = (Arc::clone(&lines), Arc::clone(&stop));
-            let (away, gone) = (Arc::clone(&away), Arc::clone(&gone));
+            let (away, ancestors_away_once, gone) = (
+                Arc::clone(&away),
+                Arc::clone(&ancestors_away_once),
+                Arc::clone(&gone),
+            );
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -44,7 +51,7 @@ impl Server {
                             stream.set_nonblocking(false).unwrap();
                             let (away, gone) =
                                 (away.load(Ordering::SeqCst), gone.load(Ordering::SeqCst));
-                            answer(&stream, &lines, away, gone);
+                            answer(&stream, &lines, away, &ancestors_away_once, gone);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
@@ -58,6 +65,7 @@ impl Server {
             url,
             lines,
             away,
+            ancestors_away_once,
             gone,
             stop,
             thread: Some(thread),
@@ -78,7 +86,13 @@ impl Drop for Server {
     }
 }
 
-fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>, away: bool, gone: bool) {
+fn answer(
+    mut stream: &TcpStream,
+    lines: &Mutex<Vec<String>>,
+    away: bool,
+    ancestors_away_once: &AtomicBool,
+    gone: bool,
+) {
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -111,7 +125,12 @@ fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>, away: bool, gone: 
             format!("Content-Range: bytes 0-0/{LENGTH}\r\nETag: \"one\"\r\n"),
             vec![0],
         )
-    } else if away && (route.ends_with("/PlaybackInfo") || route.ends_with("/Items")) {
+    } else if (away
+        && (route.ends_with("/PlaybackInfo")
+            || route.ends_with("/Items")
+            || route.ends_with("/Ancestors")))
+        || (route.ends_with("/Ancestors") && ancestors_away_once.swap(false, Ordering::SeqCst))
+    {
         (503, String::new(), Vec::new())
     } else {
         let json = if route.ends_with("/Users/AuthenticateByName") {
@@ -122,6 +141,9 @@ fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>, away: bool, gone: 
         } else if route.ends_with(&format!("/Items/{ID}/PlaybackInfo")) {
             json!({"MediaSources":[{"Id":"edit","Protocol":"File","SupportsDirectPlay":true,
                 "Container":"mkv","RunTimeTicks":RUNTIME_TICKS,"Size":LENGTH}]})
+        } else if route.ends_with("/Ancestors") {
+            json!([{"Id":"0000000000000000000000000000f00d","Name":"Library",
+                "Type":"CollectionFolder"}])
         } else if gone && route.ends_with("/Items") {
             json!({"Items":[],"TotalRecordCount":0})
         } else if route.ends_with("/UserItems/Resume") || route.ends_with("/Items") {
@@ -559,7 +581,8 @@ fn a_playhead_the_core_cannot_take_is_no_sample() {
         Some(Playhead {
             position: 10.0,
             duration: 10.0,
-            playing: false
+            playing: false,
+            seeking: None,
         })
     );
     assert_eq!(retention_days(-3), 0);
@@ -588,7 +611,40 @@ fn a_film_keeps_its_place_across_a_new_content_policy() {
     assert!(player.viewing.follows(&stream));
     player.poll(Some(&stream), 4800.0, true, false);
     player.poll(None, 0.0, false, false);
-    assert!(player.notices.borrow().is_empty());
+    assert!(player.notices.borrow().is_empty(), "{:?}", player.notices);
+    let again = Player::start(&server, folder.path(), false);
+    assert_eq!(again.play(false).1, 4800.0);
+    no_report_reached_the_server(&server);
+}
+
+/// #1859: one failed `/Ancestors` check after a policy change tells the viewer at most once,
+/// keeps following the film, and saves the next place once `/Ancestors` answers.
+#[test]
+fn a_film_stays_followed_when_ancestors_fails_once_after_a_new_content_policy() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let player = Player::start(&server, folder.path(), false);
+    let (stream, _) = player.play(false);
+    player.poll(Some(&stream), 1200.0, true, false);
+    player.new_policy(Some(&stream));
+    server.ancestors_away_once.store(true, Ordering::SeqCst);
+    player.poll(Some(&stream), 2400.0, true, false);
+    assert!(!server.ancestors_away_once.load(Ordering::SeqCst));
+    assert!(
+        player.notices.borrow().len() <= 1,
+        "{:?}",
+        player.notices.borrow()
+    );
+    assert!(player.viewing.follows(&stream));
+    player.poll(Some(&stream), 3600.0, false, false);
+    assert!(player.viewing.follows(&stream));
+    player.poll(Some(&stream), 4800.0, true, false);
+    player.poll(None, 0.0, false, false);
+    assert!(
+        player.notices.borrow().len() <= 1,
+        "{:?}",
+        player.notices.borrow()
+    );
     let again = Player::start(&server, folder.path(), false);
     assert_eq!(again.play(false).1, 4800.0);
     no_report_reached_the_server(&server);
@@ -644,4 +700,113 @@ fn the_viewer_is_told_that_a_film_is_let_go_also_after_an_outage() {
         notices[1],
         "Your place in this film is not kept from here on."
     );
+}
+
+#[test]
+fn a_seek_counts_only_on_leaving_the_film_while_the_server_can_still_answer() {
+    use okp_mpv::SeekUnderWay;
+    let server = Server::start();
+    for (leave, expected) in [
+        ("close", 1900.0),
+        ("switch", 1900.0),
+        ("quit", 1900.0),
+        ("late", 400.0),
+        ("broken", 410.0),
+        ("failed read", 400.0),
+        ("arrived", 1899.0),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        player.poll(Some(&stream), 400.0, true, false);
+        player.poll(Some(&stream), 400.0, false, false);
+        if leave == "failed read" {
+            // The fixture answers only the initial probe. A later range fails before
+            // the engine has exhausted its buffer and called cut_short.
+            let mut reader = okp_core::jellyfin::DirectStream::open(&stream).unwrap();
+            assert!(reader.seek_to(1_048_576));
+            assert!(reader.read_chunk(4096).is_err());
+            assert!(okp_core::jellyfin::broke_off(&stream));
+        }
+        let mut since = Instant::now();
+        if leave == "late" {
+            since -= SeekUnderWay::ANSWERS_WITHIN;
+        }
+        let target = Playhead::from_clock(
+            Some(1900.0),
+            Some(7200.0),
+            false,
+            Some(SeekUnderWay::since(since)),
+        );
+        player.on_loop(|| player.viewing.follow(Some(&stream), target, false));
+        player.settle();
+        assert_eq!(
+            player
+                .viewing
+                .tracking
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .last
+                .unwrap()
+                .position,
+            400.0
+        );
+        match leave {
+            "quit" => player
+                .on_loop(|| player.viewing.finish())
+                .unwrap()
+                .join()
+                .unwrap(),
+            "switch" => player.poll(Some("other"), 0.0, false, false),
+            _ => {
+                if leave == "broken" {
+                    player.on_loop(|| player.viewing.cut_short(&stream, 410.0));
+                } else if leave == "arrived" {
+                    player.poll(Some(&stream), 1899.0, false, false);
+                }
+                player.poll(None, 0.0, false, false);
+            }
+        }
+        drop(player);
+        let again = Player::start(&server, folder.path(), false);
+        assert_eq!(again.play(false).1, expected, "{leave}");
+    }
+}
+
+#[test]
+fn a_hung_request_cannot_cost_the_place_at_quit() {
+    let server = Server::start();
+    for (earlier, closed) in [(false, false), (true, false), (true, true)] {
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        if earlier {
+            player.poll(Some(&stream), 1800.0, true, false);
+        }
+        let hangs = player.client.lock().unwrap();
+        let worker = player.on_loop(|| {
+            player.viewing.follow(
+                Some(&stream),
+                Playhead::new(Some(1900.0), Some(7200.0), true),
+                false,
+            );
+            if closed {
+                player.viewing.stop(false);
+            }
+            player.viewing.finish().unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let finished = worker.is_finished();
+        let fresh = Player::start(&server, folder.path(), false);
+        let place = fresh.play(false).1;
+        drop(hangs);
+        worker.join().unwrap();
+        player.settle();
+        assert_eq!(place, 1900.0, "earlier checkpoint: {earlier}");
+        assert!(finished, "closing waited for the network");
+    }
 }

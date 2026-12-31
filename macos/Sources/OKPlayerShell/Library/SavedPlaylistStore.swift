@@ -10,6 +10,27 @@ struct SavedPlaylist: Identifiable, Codable, Equatable, Sendable {
 struct SavedPlaylistEntry: Codable, Equatable, Sendable {
     let label: String
     let source: SavedPlaylistSource
+
+    static func validLabel(_ label: String) -> Bool {
+        !label.utf8.contains(0) && label.withCString { okp_playlist_valid_label($0) }
+    }
+
+    func withSafeLabel(at index: Int) -> SavedPlaylistEntry {
+        let fallback: String
+        var isURLFragment = false
+        switch source {
+        case .local: fallback = "Local video"
+        case .youtube(let url):
+            fallback = "YouTube video"
+            // An untitled URL can be published as a trailing part of its page.
+            isURLFragment = label.contains("?") && url.hasSuffix(label)
+        case .jellyfin: fallback = "Jellyfin title"
+        }
+        guard Self.validLabel(label), !isURLFragment else {
+            return SavedPlaylistEntry(label: "\(fallback) \(index + 1)", source: source)
+        }
+        return self
+    }
 }
 
 // The core tags its enums with a flat "kind" field. Keep associated values

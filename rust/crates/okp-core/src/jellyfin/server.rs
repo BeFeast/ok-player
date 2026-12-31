@@ -90,6 +90,13 @@ pub(super) enum Failure {
     /// A title asked for by its id is not there, or it is in a library that is closed to the account, or
     /// the content policy hides it. Which one is not said.
     NotListed,
+    Hidden,
+    /// A 500 for one title's ancestry. That title is not shown now, and is
+    /// asked again on the next request; it is never cached as hidden.
+    AncestryRefused,
+    FoldersUnavailable,
+    FoldersLoading,
+    CollectionsUnavailable,
 }
 
 impl Failure {
@@ -135,6 +142,13 @@ impl Failure {
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
             Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
             Self::NotKept => super::NOT_KEPT,
+            Self::CollectionsUnavailable => "Some collections could not be checked. Try again.",
+            Self::FoldersLoading => "Jellyfin folders are still loading. Try again shortly.",
+            Self::FoldersUnavailable => {
+                "Jellyfin could not list the folders. Try again to load all movies."
+            }
+            Self::Hidden => "This title is hidden by your Jellyfin folder settings.",
+            Self::AncestryRefused => "Jellyfin could not check this title. Try again.",
             Self::NotListed => "This title is not in your Jellyfin library now.",
             Self::HistoryStore => "Could not save this profile’s Jellyfin history or preference.",
             Self::InvalidRange => {
@@ -173,6 +187,8 @@ pub(super) struct Server {
     /// How long a request for a list may take.
     pub(super) patience: Duration,
     stopped: AtomicBool,
+    /// The sign-in that this is of.
+    pub(super) term: super::sign_out::Term,
     visibility: RwLock<Arc<Visibility>>,
 }
 
@@ -279,6 +295,7 @@ impl Server {
             user: None,
             patience: Duration::from_secs(12),
             stopped: AtomicBool::new(false),
+            term: Default::default(),
             visibility: RwLock::default(),
         })
     }
@@ -383,7 +400,7 @@ impl Server {
     pub(super) fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
         let bytes = match self.get_bytes(path, params) {
             Err(refusal @ (Failure::Expired | Failure::Denied))
-                if params.iter().any(|(name, _)| *name == "parentId") && !self.stopped() =>
+                if params.iter().any(|(name, _)| *name == "parentId") && !self.closed() =>
             {
                 self.refused_folder(&refusal, || self.get_bytes(path, params))?
             }
@@ -416,6 +433,53 @@ impl Server {
     /// does not look at the libraries of the account then.
     pub(super) fn item(&self, item: Uuid) -> Result<Value, Failure> {
         self.of_title(&format!("/Items/{}", item.simple()), false)
+    }
+
+    /// A 500 or a refusal of this set does not end the checks of the other sets.
+    pub(super) fn collection_members(&self, params: &[(&str, &str)]) -> Result<Value, Failure> {
+        let path = "/Items";
+        let request = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .query_pairs(params.iter().copied());
+        let response = self.ask(request, self.patience);
+        match response.as_ref().ok().map(|r| r.status().as_u16()) {
+            Some(500) => return Err(Failure::InvalidReply),
+            Some(404) => return Err(Failure::NotListed),
+            Some(401) => {
+                self.account()?;
+                return Err(Failure::Denied);
+            }
+            Some(201..=299) => return Err(Failure::InvalidReply),
+            _ => {}
+        }
+        let body = Self::read(path, response)?;
+        serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
+    }
+
+    /// What is above `item`. A 500 concerns that one title, as with a title
+    /// itself and with a set's members: the others can still be checked. A
+    /// 503, a timeout and no connection are a server that is away.
+    pub(super) fn ancestors(&self, item: Uuid) -> Result<Value, Failure> {
+        let path = format!("/Items/{}/Ancestors", item.simple());
+        let request = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone());
+        let response = self.ask(request, self.patience);
+        if response
+            .as_ref()
+            .is_ok_and(|reply| reply.status().as_u16() == 500)
+        {
+            return Err(Failure::AncestryRefused);
+        }
+        // As in `get`: a 403 here is the hours of the account, or a gateway.
+        let body = Self::read(&path, response).map_err(|error| match error {
+            Failure::Denied => Failure::AccountClosed,
+            other => other,
+        })?;
+        serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
     }
 
     /// An HTTP 5xx answers this probe, so the other items can still be checked.
@@ -528,7 +592,13 @@ impl Server {
         self.stopped.store(true, Ordering::Release);
     }
 
+    /// Nothing opens or goes on: the viewer has signed out, or the client has left this server.
     pub(super) fn stopped(&self) -> bool {
+        self.closed() || self.term.is_over()
+    }
+
+    /// The client has left it. Before that it still saves what the account has to save.
+    pub(super) fn closed(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
 
@@ -544,6 +614,28 @@ impl Server {
     pub(super) fn set_visibility(&self, visibility: Visibility) -> Result<(), Failure> {
         *self.visibility.write().map_err(|_| Failure::Expired)? = Arc::new(visibility);
         Ok(())
+    }
+
+    /// Fetch `/Items/{item}/Ancestors` for a batch check: HTTP 500 concerns only
+    /// that title, while 502..=599, 429, timeouts and connection errors report an outage.
+    pub(super) fn probe_ancestors(&self, item: Uuid) -> Result<Value, Failure> {
+        let path = format!("/Items/{}/Ancestors", item.simple());
+        let request = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone());
+        let response = self.ask(request, self.patience);
+        if response
+            .as_ref()
+            .is_ok_and(|reply| reply.status().as_u16() == 500)
+        {
+            return Err(Failure::InvalidReply);
+        }
+        let body = Self::read(&path, response).map_err(|error| match error {
+            Failure::Denied => Failure::AccountClosed,
+            other => other,
+        })?;
+        serde_json::from_slice(&body).map_err(|_| Failure::InvalidReply)
     }
 
     /// Trickplay uses the signed-in origin and a short timeout. Fetch the JPEG

@@ -82,7 +82,12 @@ fn films() -> MutexGuard<'static, VecDeque<Film>> {
 
 impl Film {
     fn is_live(&self) -> bool {
-        self.leave.scope.strong_count() > 0 && self.server.upgrade().is_some_and(|s| !s.stopped())
+        self.is_known() && self.server.upgrade().is_some_and(|s| !s.stopped())
+    }
+
+    /// Its place may be saved, a little longer than it opens.
+    fn is_known(&self) -> bool {
+        self.leave.scope.strong_count() > 0 && self.server.upgrade().is_some_and(|s| !s.closed())
     }
 }
 
@@ -112,7 +117,7 @@ pub(super) fn opened(location: &str, entry: &Pending) {
     let Some(leave) = entry.leave.clone() else {
         return;
     };
-    films.retain(Film::is_live);
+    films.retain(Film::is_known);
     if leave.scope.strong_count() == 0 {
         return;
     }
@@ -237,7 +242,7 @@ impl Film {
         };
         // Without the file the film opens all the same, and has it as one of the others.
         if let Some(path) = &self.page_file
-            && let Ok(file) = SubtitleFile::write(Path::new(path), &page.srt)
+            && let Ok(file) = SubtitleFile::write(Path::new(path), &page.text)
         {
             entry.initial.file = Some(file);
             entry.initial.chosen = Some(page.at(path.clone()));
@@ -267,6 +272,14 @@ impl Film {
     }
 }
 
+/// Whether [`options`] has a subtitle for it, or none.
+pub(super) fn names_subtitles(location: &str) -> bool {
+    film(location).is_some_and(|film| {
+        let on = film.tracks.as_ref().map(|it| &it.subtitle);
+        film.subtitle_stands() || matches!(on, Some(Selected::Inside(_) | Selected::Nothing))
+    })
+}
+
 /// What the engine opens `location` with, when it has been open before.
 pub(super) fn options(location: &str) -> Vec<(&'static str, String)> {
     let mut films = films();
@@ -277,7 +290,7 @@ pub(super) fn options(location: &str) -> Vec<(&'static str, String)> {
     let stands = film.subtitle_stands();
     // Every opening has a file of its own: the stream before this one still has the last.
     let page = film.page.as_ref().filter(|_| stands);
-    film.page_file = page.and_then(|page| subtitles::page_file(&page.language));
+    film.page_file = page.and_then(|page| subtitles::page_file(&page.language, page.format));
 
     let mut options = vec![("force-media-title", film.title.clone())];
     let of_page = |name: &'static str| film.of_page(name).map(|value| (name, value.to_owned()));
@@ -412,7 +425,9 @@ pub(super) fn start(location: &str, start: Option<f64>) -> Option<f64> {
 
 /// Whether the places of `stream` are to be followed anew: it is open for the second time at least.
 fn followed(server: &Arc<Server>, stream: &str) -> Option<Film> {
-    film(stream).filter(|it| it.opened > 1 && it.server.ptr_eq(&Arc::downgrade(server)))
+    let film = films().iter().find(|it| it.location == stream).cloned()?;
+    let known = film.is_known() && film.opened > 1;
+    (known && film.server.ptr_eq(&Arc::downgrade(server))).then_some(film)
 }
 
 pub(in crate::jellyfin) fn can_follow(server: &Arc<Server>, stream: &str) -> bool {
@@ -430,7 +445,9 @@ pub(in crate::jellyfin) fn follow(
         return Ok(());
     };
     let row = json!({"multiple": film.leave.multiple});
-    saved::follow_edition(server, viewing, stream, film.item, &film.edition, &row)?;
+    let info = server.playback_info(film.item)?;
+    let edition = (film.item, film.edition.as_str());
+    saved::follow_edition(server, viewing, stream, &info, edition, &row)?;
     viewing.begins_again(stream);
     Ok(())
 }

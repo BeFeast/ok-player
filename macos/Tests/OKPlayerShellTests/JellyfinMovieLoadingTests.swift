@@ -219,7 +219,7 @@ extension JellyfinMovieLoadingTests {
                 if request["offset"] as? Int == 0 { reply(JellyfinReply(items: [sea], page: first)) }
                 else { finish = reply }
             case "discover": reply(JellyfinReply(items: [grouped ? merged : sea]))
-            case "enqueue": queued = request["id"] as? String
+            case "queuerow": queued = request["id"] as? String
             default: XCTFail("Unexpected request")
             }
         }

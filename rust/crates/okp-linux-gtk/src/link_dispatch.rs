@@ -1439,6 +1439,99 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_playlist_outliving_its_launch_ticket_opens_with_its_subtitles() {
+        main_context!(context);
+        let player = Player::running(GatedProbe::new(true));
+        let film = player.clip("films", "film.mkv");
+        let list = player.root.path().join("list.m3u");
+        fs::write(&list, film.to_str().unwrap()).unwrap();
+        let subtitles = vec![player.clip("films", "film.srt")];
+        let args = LaunchArgs {
+            playlists: vec![list],
+            subtitles: subtitles.clone(),
+            ..LaunchArgs::default()
+        };
+        let request = LaunchRequest::Args(args.clone());
+        let released = player.delivery.borrow_mut().push(request).unwrap();
+        assert!(apply_launch_args(&player.state, &args));
+        wait_for_m3u_launch(&player.state, &player.delivery, released.ticket);
+        // Retire the ticket exactly as the launch deadline does, before the first poll.
+        finish_launch_request(&player.delivery, &player.state, released.ticket);
+        assert!(player.delivery.borrow().is_idle());
+        run_until(&context, || {
+            poll_playlist(&player.state);
+            player.state.borrow().m3u_opening.choice().is_none()
+        });
+        assert_eq!(player.current_file(), Some(film));
+        assert_eq!(player.state.borrow().pending_subtitles, subtitles);
+    }
+
+    #[test]
+    fn a_playlist_launch_keeps_what_was_added_during_its_read() {
+        main_context!(context);
+        let player = Player::running(GatedProbe::new(true));
+        let old = player.clip("old", "old.mkv");
+        let film = player.clip("films", "film.mkv");
+        let extra = player.clip("other", "extra.mkv");
+        let list = player.root.path().join("list.m3u");
+        fs::write(&list, film.to_str().unwrap()).unwrap();
+        load_media_path(&player.state, old);
+        settle_playlist(&player.state);
+        player.forward(&[list.to_str().unwrap()]);
+        let queued =
+            queue_playlist_items(&player.state, vec![local(&extra)], QueueInsertMode::Append);
+        assert_eq!(queued, QueueOutcome::Queued(1));
+        run_until(&context, || {
+            poll_playlist(&player.state);
+            player.current_file().as_ref() == Some(&film) && player.delivery.borrow().is_idle()
+        });
+        assert_eq!(player.playlist(), [local(&film), local(&extra)]);
+        assert!(player.delivery.borrow().is_idle());
+    }
+
+    #[test]
+    fn a_playlist_behind_a_private_link_stays_private_when_read_later() {
+        main_context!(context);
+        let probe = GatedProbe::new(false);
+        let player = Player::running(probe);
+        let target = player.clip("private", "target.mkv");
+        let film = player.clip("films", "film.mkv");
+        let list = player.root.path().join("list.m3u");
+        fs::write(&list, film.to_str().unwrap()).unwrap();
+        set_private_session(&mut player.state.borrow_mut(), true);
+        player.forward_link(&path_link("open", &target, ""));
+        player.forward(&[list.to_str().unwrap()]);
+        set_private_session(&mut player.state.borrow_mut(), false);
+        probe.open();
+        run_until(&context, || {
+            poll_playlist(&player.state);
+            player.current_file().as_ref() == Some(&film) && player.delivery.borrow().is_idle()
+        });
+        assert_eq!(player.current_file(), Some(film.clone()));
+        let state = player.state.borrow();
+        assert!(state.playlist.is_private());
+        assert!(state.history.is_source_suppressed(&local(&film)));
+        assert!(names_nothing(&state));
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn close_in_an_empty_window_cancels_a_playlist_read() {
+        crate::tests::on_gtk_thread(|| {
+            main_context!(context);
+            let player = Player::running(GatedProbe::new(true));
+            let film = player.clip("films", "film.mkv");
+            let list = player.root.path().join("list.m3u");
+            fs::write(&list, film.to_str().unwrap()).unwrap();
+            player.forward(&[list.to_str().unwrap()]);
+            let toast = StatusToast::new();
+            assert!(crate::playback::close_current_media(&player.state, &toast));
+            settle(&context, &player.delivery);
+            assert_eq!(player.current_file(), None);
+        });
+    }
+
     /// #1664: a film of the library, whose server has not answered, or a folder that is being read.
     #[test]
     fn a_launch_that_opens_nothing_gives_up_nothing_that_was_chosen() {
@@ -2048,5 +2141,85 @@ mod tests {
                 .take()
                 .contains(&toast(Reason::RelativePath.message()))
         );
+    }
+
+    #[test]
+    fn a_file_behind_a_private_link_starts_anew_and_stays_out_of_history_after_the_session() {
+        main_context!(context);
+        for (known_before, via_mpris) in [(false, false), (true, false), (true, true)] {
+            let probe = GatedProbe::new(false);
+            let player = Player::running(probe);
+            let target = player.clip("private", "target.mkv");
+            let film = player.clip("films", "film.mkv");
+            let source = local(&film);
+            if known_before {
+                let mut state = player.state.borrow_mut();
+                state.history.record_source_with_title(
+                    &source,
+                    120.0,
+                    600.0,
+                    false,
+                    false,
+                    okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+                );
+                state.history.record_source_preferences(
+                    &source,
+                    history::PlaybackPreferences {
+                        subtitle_enabled: Some(true),
+                        subtitle_track_id: Some(2),
+                        ..history::PlaybackPreferences::default()
+                    },
+                    false,
+                );
+                let _ = state.history.poll_events();
+            }
+
+            set_private_session(&mut player.state.borrow_mut(), true);
+            player.forward_link(&path_link("open", &target, ""));
+            if via_mpris {
+                crate::mpris::route_mpris_open_uri(&player.state, local_file_uri(&film));
+            } else {
+                player.forward(&[film.to_str().unwrap()]);
+            }
+            set_private_session(&mut player.state.borrow_mut(), false);
+            probe.open();
+            settle(&context, &player.delivery);
+            settle_playlist(&player.state);
+
+            assert_eq!(player.current_file(), Some(film.clone()));
+            let mut state = player.state.borrow_mut();
+            assert!(state.playlist.is_private());
+            assert!(names_nothing(&state));
+            assert!(state.remote.is_unnamed(state.source_generation));
+            assert!(!state.history.records(&source));
+            assert_eq!(
+                state.pending_resume, None,
+                "known_before={known_before}, via_mpris={via_mpris}"
+            );
+            let followed = state.history.refresh(okp_session::history::EngineReport {
+                loaded: true,
+                status: okp_core::player::PlaybackStatus::Playing,
+                duration: Some(600.0),
+                ..okp_session::history::EngineReport::default()
+            });
+            assert_eq!(followed.apply, None);
+            assert!(
+                !state.history.poll_events().iter().any(|event| matches!(
+                    event,
+                    okp_session::history::HistoryEvent::Resumed { .. }
+                ))
+            );
+            let _ = state.history.refresh(okp_session::history::EngineReport {
+                loaded: false,
+                status: okp_core::player::PlaybackStatus::Paused,
+                time_pos: Some(240.0),
+                duration: Some(600.0),
+                ..okp_session::history::EngineReport::default()
+            });
+            assert_eq!(
+                state.history.resume_position_for_source(&source),
+                known_before.then_some(120.0)
+            );
+        }
     }
 }

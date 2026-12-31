@@ -726,3 +726,87 @@ fn closed_policy_reason_reaches_the_viewer_and_phone() {
         assert_eq!(player.library.notice.text().as_str(), reason);
     });
 }
+
+/// The Music page and Play need the same pages, whether the cover or its badge was first.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_long_album_is_read_once_for_the_page_and_play() {
+    on_gtk_thread(|| {
+        for play_first in [false, true] {
+            let server = two_films_and_an_album();
+            let mut songs = vec![json!({"Id":SONG,"Name":"First","Type":"Audio","AlbumId":ALBUM})];
+            songs.extend((1..37).map(|n| {
+                json!({"Id":format!("000000000000000000000000000b{n:04}"),
+                    "Name":format!("Song {n}"),"Type":"Audio","AlbumId":ALBUM})
+            }));
+            server
+                .host
+                .folders
+                .lock()
+                .unwrap()
+                .insert(ALBUM.to_owned(), songs);
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            let listed = Rc::new(Cell::new(0));
+            let page = || {
+                let listed = Rc::clone(&listed);
+                player.library.load_music_album_tracks(
+                    MUSIC.to_owned(),
+                    ALBUM.to_owned(),
+                    move |tracks| {
+                        listed.set(tracks.unwrap_or_default().len());
+                    },
+                );
+            };
+            let play = || {
+                player.library.read_and_play_album(
+                    MUSIC.to_owned(),
+                    ALBUM.to_owned(),
+                    0,
+                    false,
+                    false,
+                    |_| {},
+                )
+            };
+            if play_first {
+                play();
+                page();
+            } else {
+                page();
+                play();
+            }
+            player.settle();
+            assert_eq!(asked(&server, &format!("parentId={ALBUM}")), 2);
+            assert_eq!(listed.get(), 37);
+            assert_eq!(player.told("Check the Jellyfin"), 0);
+            assert!(player.stream().ends_with("/Music.audio"));
+            player.is_on_screen(&player.stream());
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_library_retries_a_failed_policy_inside_a_private_session() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.set_show_adult(true);
+        player.settle();
+        assert!(player.library.policy_owed.get());
+        player.set_private(true);
+        server.host.away.store(false, Ordering::SeqCst);
+        player.library.open_root(MUSIC);
+        player.settle();
+        assert!(!player.library.policy_owed.get());
+        assert!(player.library.private_policy.get());
+        assert_eq!(player.listed(), 2);
+        player.set_private(false);
+        player.settle();
+        assert!(!player.library.private_policy.get());
+    });
+}

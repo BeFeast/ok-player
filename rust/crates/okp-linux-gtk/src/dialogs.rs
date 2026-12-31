@@ -530,7 +530,7 @@ pub(crate) fn open_playlist_dialog(
         if response == gtk::ResponseType::Accept
             && let Some(path) = dialog.file().and_then(|file| file.path())
         {
-            load_m3u_playlist(&state, &path, &status_toast);
+            load_m3u_playlist(&state, path, Rc::clone(&status_toast));
         }
         dialog.close();
     });

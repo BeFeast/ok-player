@@ -78,6 +78,15 @@ pub(super) fn add_date(projected: &mut Value, row: &Value) {
 }
 
 impl Viewing {
+    /// Only playback actually observed under this policy can continue through a folder refresh.
+    pub(super) fn is_playing(&self, item: Uuid) -> bool {
+        self.places.with(|kept| {
+            kept.active
+                .iter()
+                .any(|open| open.item == item && open.observed_playing && !open.unproven)
+        })
+    }
+
     pub(super) fn account(&self) -> Option<&str> {
         self.identity.as_deref()
     }
@@ -262,7 +271,7 @@ impl Viewing {
             let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
             // DatePlayed pages can end with a full shelf of unwatched items.
             // These rows cannot enter History and need no membership lookup.
-            visibility.prepare_rows(
+            visibility.prepare_shelf(
                 server,
                 rows.iter().take(PAGE).filter(|row| {
                     uuid(row, "Id").is_some_and(|id| {
@@ -313,7 +322,7 @@ impl Viewing {
                 ],
             )?;
             let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-            visibility.prepare_rows(
+            visibility.prepare_shelf(
                 server,
                 rows.iter().take(PAGE).filter(|row| {
                     uuid(row, "Id").is_some_and(|id| chunk.contains(&id) && !seen.contains(&id))
@@ -416,7 +425,7 @@ impl Viewing {
             ],
         )?;
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-        visibility.prepare_rows(server, rows.iter().take(PAGE))?;
+        visibility.prepare_shelf(server, rows.iter().take(PAGE))?;
         let begun: HashSet<_> = begun.iter().map(|mark| mark.item).collect();
         Ok(rows
             .iter()
@@ -555,7 +564,7 @@ impl store::Pages {
             .filter(|item| item["played"] == true)
             .filter_map(|item| item["seriesID"].as_str())
             .collect();
-        visibility.prepare_rows(
+        visibility.prepare_shelf(
             server,
             rows.iter().take(PAGE).filter(|row| {
                 row["Type"] == "Episode"
@@ -663,7 +672,7 @@ impl Viewing {
         {
             return Ok(json!({"items":[]}));
         }
-        visibility.prepare(server, std::slice::from_ref(next))?;
+        visibility.prepare_shelf(server, [next])?;
         if !visibility.permits(next) {
             return Ok(json!({"items":[]}));
         }

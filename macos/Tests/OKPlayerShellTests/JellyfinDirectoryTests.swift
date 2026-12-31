@@ -75,6 +75,28 @@ final class JellyfinDirectoryTests: XCTestCase {
         return try XCTUnwrap(library.directory)
     }
 
+    func testRetryAddsOnlyRecoveredCollectionsWithoutRestoringWithdrawnRows() throws {
+        func node(_ n: Int) throws -> JellyfinNode {
+            let data = Data("""
+            {"id":"\(n)","title":"Set \(n)","kind":"BoxSet","folder":true,"folderIndex":\(n)}
+            """.utf8)
+            return try JSONDecoder().decode(JellyfinNode.self, from: data)
+        }
+        library.openLibrary(try login())
+        try deliver(JellyfinReply(entries: try (0..<36).map(node), nextOffset: 36))
+        let page = try XCTUnwrap(library.directory)
+        library.loadMore(page)
+        try deliver(JellyfinReply(entries: try [36, 38, 39].map(node), missing: "One unchecked collection"))
+        _ = page.withdraw { $0.id == "2" }
+        library.loadMore(page, retry: 36)
+        XCTAssertEqual(requests.last?["offset"] as? Int, 36)
+        XCTAssertEqual(requests.last?["retry"] as? Bool, true)
+        try deliver(JellyfinReply(entries: [try node(37)]))
+        XCTAssertEqual(page.entries.map(\.id), (0..<40).filter { $0 != 2 }.map { String($0) })
+        XCTAssertTrue(page.missingPages.isEmpty)
+        XCTAssertNil(page.nextOffset)
+    }
+
     /// ok-player#1761
     func testTheFilterAlsoFindsWhatIsInTheFoldersBelow() throws {
         let page = try openFolder()
@@ -100,7 +122,7 @@ final class JellyfinDirectoryTests: XCTestCase {
         page.pick(deep, through: false, in: page.shown)
         page.filter = "side"
         XCTAssertEqual(page.shown.map(\.id), ["below"], "what was found is about the text before")
-        XCTAssertEqual(page.pickedVideos.map(\.id), ["deep"])
+        XCTAssertEqual(page.playlistPicks.map(\.id), ["deep"])
     }
 
     /// ok-player#1761

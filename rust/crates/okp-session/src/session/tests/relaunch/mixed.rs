@@ -330,7 +330,7 @@ fn a_saved_video_cursor_or_missing_current_never_opens_another_occurrence() {
 }
 
 /// Closed 40 seconds into the video of the mix.
-fn closed_in_a_video() -> tempfile::TempDir {
+pub(super) fn closed_in_a_video() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (session, engine) = session_at(root);
@@ -349,7 +349,7 @@ fn closed_in_a_video() -> tempfile::TempDir {
     dir
 }
 
-fn video_document(root: &Path) -> PathBuf {
+pub(super) fn video_document(root: &Path) -> PathBuf {
     root.join("queue-resume-youtube.json")
 }
 
@@ -363,7 +363,7 @@ fn with_the_video(root: &Path) -> (Session, Arc<FakeState>) {
     (session, engine)
 }
 
-fn opened(engine: &FakeState) -> bool {
+pub(super) fn opened(engine: &FakeState) -> bool {
     engine
         .forwarded()
         .iter()

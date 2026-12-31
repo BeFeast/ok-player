@@ -3,6 +3,7 @@
 //! A window holds a validated preview or a single-use upload plan.
 //! Credentials and audio never enter replies.
 use crate::{
+    cue_lines::{self, TimedWord, TokenKind},
     jellyfin, nfo_metadata,
     scribe_jobs::{Job, Reason, ScribeJobs, State, Upload},
     scribe_subtitles::{
@@ -487,7 +488,8 @@ impl SubtitleServices {
             ) => {
                 let client = Scribe::new(media.as_deref(), private, &server, &token, trusted_ip)?;
                 let id = transcript_id(&client.base, &reference)?;
-                let bytes = client.get(&format!("/transcripts/{id}/segments.json"))?;
+                let bytes =
+                    client.get(&format!("/transcripts/{id}/segments.json?include=words"))?;
                 Preview {
                     target: media.map_or_else(
                         || PreviewTarget::Playback("und".into()),
@@ -734,7 +736,7 @@ pub fn follow(
     let text = match (reply["transcript"].as_u64(), reply["status"].as_str()) {
         (Some(id), _) => {
             job.transcript = Some(id);
-            let bytes = get(format!("/transcripts/{id}/segments.json"))?;
+            let bytes = get(format!("/transcripts/{id}/segments.json?include=words"))?;
             convert(&bytes, Some(id), 0.0).map_err(|reason| match reason {
                 NO_CUES => Reason::Silent,
                 _ => Reason::Timing,
@@ -1009,6 +1011,220 @@ struct Segment {
     end: f64,
     text: String,
     speaker: Option<String>,
+    /// Missing from older transcripts and from providers without word times.
+    #[serde(default)]
+    words: Option<Vec<SpokenWord>>,
+}
+
+#[derive(Deserialize)]
+struct SpokenWord {
+    start: Option<f64>,
+    end: Option<f64>,
+    text: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+impl Segment {
+    // Scribe restarts the chunk counter independently of the speaker number.
+    fn speaker_id(&self) -> Option<&str> {
+        let name = self.speaker.as_deref()?;
+        if let Some((chunk, speaker)) = name.strip_prefix('c').and_then(|s| s.split_once('_'))
+            && !chunk.is_empty()
+            && chunk.bytes().all(|b| b.is_ascii_digit())
+            && speaker.starts_with("speaker_")
+        {
+            return Some(speaker);
+        }
+        Some(name)
+    }
+
+    /// Paragraph text without `audio_event` annotations.
+    fn speech_text(&self) -> String {
+        let Some(words) = &self.words else {
+            return plain(&self.text);
+        };
+        let mut rest = self.text.as_str();
+        let words_only = rest.trim().is_empty();
+        let mut kept = String::with_capacity(self.text.len());
+        for word in words {
+            let token = word.text.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let is_event = word.kind.as_deref() == Some("audio_event");
+            if words_only {
+                if is_event {
+                    continue;
+                }
+                let join = kept.ends_with(is_cjk) && token.starts_with(is_cjk);
+                if !kept.is_empty() && !join {
+                    kept.push(' ');
+                }
+                kept.push_str(token);
+            } else if let Some(at) = rest.find(token) {
+                if is_event {
+                    kept.push_str(&rest[..at]);
+                } else {
+                    kept.push_str(&rest[..at + token.len()]);
+                }
+                rest = &rest[at + token.len()..];
+            } else if is_event && let Some(at) = kept.find(token) {
+                kept.replace_range(at..at + token.len(), " ");
+            }
+        }
+        kept.push_str(rest);
+        plain(&kept)
+    }
+
+    /// Align against speech only. Some providers leave untimed words out of
+    /// the list, and an event may be absent from the paragraph altogether.
+    fn timed_words(&self, speech: &str, offset: f64, prev_char: Option<char>) -> Vec<TimedWord> {
+        let Some(source) = self.words.as_ref().filter(|words| !words.is_empty()) else {
+            return Vec::new();
+        };
+        let mut rest = speech;
+        let mut words = Vec::new();
+        let speaker = self.speaker_id().map(str::to_owned);
+        let fill = |words: &mut Vec<TimedWord>, gap: &str| {
+            for (i, part) in gap.split(' ').enumerate() {
+                if !part.is_empty() {
+                    words.push(TimedWord {
+                        text: part.to_owned(),
+                        space_before: i != 0,
+                        speaker: speaker.clone(),
+                        ..TimedWord::default()
+                    });
+                }
+            }
+        };
+        for word in source {
+            if word.kind.as_deref() == Some("audio_event") {
+                words.push(TimedWord {
+                    kind: TokenKind::Event,
+                    ..TimedWord::default()
+                });
+                continue;
+            }
+            let text = plain(&word.text);
+            if text.is_empty() {
+                continue;
+            }
+            let Some((gap, tail)) = rest.split_once(&text) else {
+                // Mismatched or reordered tokens cannot safely supply times.
+                return Vec::new();
+            };
+            fill(&mut words, gap);
+            words.push(TimedWord {
+                text,
+                space_before: gap.ends_with(' '),
+                time: word
+                    .start
+                    .zip(word.end)
+                    .map(|(start, end)| (start + offset, end + offset)),
+                speaker: speaker.clone(),
+                kind: TokenKind::Word,
+            });
+            rest = tail;
+        }
+        fill(&mut words, rest);
+        if let Some(first) = words.iter_mut().find(|w| w.kind == TokenKind::Word) {
+            first.space_before = self.text.starts_with(char::is_whitespace)
+                || !(prev_char.is_some_and(is_cjk) && first.text.starts_with(is_cjk));
+        }
+        words
+    }
+
+    /// The whole paragraph as one cue, for a transcript without word times. A
+    /// sentence break does not tell us when the next word was spoken.
+    fn paragraph(&self, offset: f64, text: String) -> Option<cue_lines::Cue> {
+        let speaker = plain(self.speaker.as_deref().unwrap_or_default());
+        (!text.is_empty()).then(|| cue_lines::Cue {
+            start: self.start + offset,
+            end: self.end + offset,
+            text: if speaker.is_empty() {
+                text
+            } else {
+                format!("{speaker}: {text}")
+            },
+        })
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2E80}'..='\u{2EFF}'
+            | '\u{2F00}'..='\u{2FDF}'
+            | '\u{3001}'..='\u{303F}'
+            | '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{3100}'..='\u{312F}'
+            | '\u{31A0}'..='\u{31BF}'
+            | '\u{31C0}'..='\u{31EF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF01}'..='\u{FF0F}'
+            | '\u{FF1A}'..='\u{FF20}'
+            | '\u{FF3B}'..='\u{FF40}'
+            | '\u{FF5B}'..='\u{FF65}'
+            | '\u{20000}'..='\u{2FA1F}'
+            | '\u{30000}'..='\u{323AF}'
+    )
+}
+
+/// Short cues where the words have times, whole paragraphs where they do not.
+fn cues(segments: &[Segment], offset: f64) -> Result<Vec<cue_lines::Cue>> {
+    let mut cues = Vec::new();
+    let mut run = Vec::new();
+    let flush = |run: &mut Vec<TimedWord>, cues: &mut Vec<cue_lines::Cue>| -> Result<()> {
+        cues.extend(cue_lines::cut(run).map_err(|_| TIMING)?);
+        run.clear();
+        Ok(())
+    };
+    let mut last_start = None;
+    let mut last_char = None;
+    for segment in segments {
+        let speech_text = segment.speech_text();
+        let words = segment.timed_words(&speech_text, offset, last_char);
+        let mut speech = 0;
+        let mut timed = 0;
+        let mut previous = last_start;
+        let mut ordered = true;
+        for word in &words {
+            if word.kind == TokenKind::Event {
+                continue;
+            }
+            let spoken = word.text.chars().any(char::is_alphanumeric);
+            speech += usize::from(spoken);
+            if let Some((start, end)) = word.time {
+                ordered &= start >= previous.unwrap_or(offset)
+                    && end >= start
+                    && end.max(start + 1.0) < 359_999.999_5;
+                previous = Some(start);
+                timed += usize::from(spoken);
+            }
+        }
+        if speech_text.is_empty() && words.iter().any(|w| w.kind == TokenKind::Event) {
+            continue;
+        }
+        // Punctuation alone neither supplies nor needs a speech anchor.
+        if ordered && timed > 0 && timed * 2 >= speech {
+            run.extend(words);
+            last_start = previous;
+            last_char = speech_text.chars().last();
+        } else {
+            flush(&mut run, &mut cues)?;
+            cues.extend(segment.paragraph(offset, speech_text));
+            last_start = None;
+            last_char = None;
+        }
+    }
+    flush(&mut run, &mut cues)?;
+    Ok(cues)
 }
 
 fn stamp(seconds: f64) -> String {
@@ -1034,11 +1250,8 @@ fn convert(bytes: &[u8], expected: Option<u64>, offset: f64) -> Result<String> {
     {
         return Err(TIMING);
     }
-    let mut output = String::new();
-    let mut count = 0;
     let mut previous = 0.0;
-    // Keep paragraph timings. A sentence break does not tell us when the next word was spoken.
-    for segment in transcript.segments {
+    for segment in &transcript.segments {
         let start = segment.start + offset;
         let end = segment.end + offset;
         if segment.start < 0.0
@@ -1049,22 +1262,17 @@ fn convert(bytes: &[u8], expected: Option<u64>, offset: f64) -> Result<String> {
             return Err("Scribe returned invalid or unordered timestamps.");
         }
         previous = start;
-        let text = plain(&segment.text);
-        if text.is_empty() {
-            continue;
-        }
-        let speaker = plain(segment.speaker.as_deref().unwrap_or_default());
-        let label = if speaker.is_empty() {
-            String::new()
-        } else {
-            format!("{speaker}: ")
-        };
+    }
+    let mut output = String::new();
+    let mut count = 0;
+    for cue in cues(&transcript.segments, offset)? {
         count += 1;
         let _ = writeln!(
             output,
-            "{count}\n{} --> {}\n{label}{text}\n",
-            stamp(start),
-            stamp(end)
+            "{count}\n{} --> {}\n{}\n",
+            stamp(cue.start),
+            stamp(cue.end),
+            cue.text
         );
         if output.len() as u64 > MAX_BYTES {
             return Err(TOO_LARGE);
@@ -1942,6 +2150,394 @@ mod tests {
         assert_eq!(convert(EXPORT.as_bytes(), Some(99), 0.0), Err(TIMING));
     }
 
+    fn with_words(words: Value, text: &str) -> Value {
+        json!({"start":1.2, "end":30.0, "text":text, "speaker":"speaker_0", "words":words})
+    }
+
+    #[test]
+    fn scribe_words_become_short_cues_with_the_clip_offset() {
+        let words: Vec<_> =
+            "One long paragraph of a talk goes on and on, and then it ends. After that \
+             somebody asks a question about it, and the answer takes a while as well."
+                .split(' ')
+                .enumerate()
+                .map(|(i, text)| {
+                    let start = 1.2 + i as f64 * 0.4;
+                    json!({"start":start, "end":start + 0.3, "text":text, "type":"word"})
+                })
+                .collect();
+        let text = words
+            .iter()
+            .map(|w| w["text"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let export = json!({"transcript_id":7, "segments":[with_words(json!(words), &text)]});
+        let track = convert(export.to_string().as_bytes(), Some(7), 100.0).unwrap();
+        let cues = srt::parse(Some(&track));
+        assert_eq!(cues.len(), 2, "{track}");
+        assert!((cues[0].start_seconds - 101.2).abs() < 0.001, "{track}");
+        assert!(
+            cues.iter()
+                .all(|cue| cue.end_seconds - cue.start_seconds <= 7.0),
+            "{track}"
+        );
+        assert!(!track.contains("speaker_0"), "{track}");
+    }
+
+    #[test]
+    fn scribe_words_take_their_spaces_from_the_paragraph() {
+        let word = |text: &str, start: f64| json!({"start":start, "end":start + 0.2, "text":text, "type":"word"});
+        let export = json!({"transcript_id":7, "segments":[with_words(
+            json!([
+                word("שלום", 1.2), word(",", 1.4), word("<b>", 1.6),
+                {"start":null, "end":null, "text":"OK", "type":"word"},
+                {"start":2.0, "end":2.4, "text":"(laughter)", "type":"audio_event"},
+                word("123", 2.5),
+            ]),
+            "שלום, <b> OK (laughter) 123",
+        )]});
+        let track = convert(export.to_string().as_bytes(), None, 0.0).unwrap();
+        assert_eq!(srt::parse(Some(&track))[0].text, "שלום, ‹b› OK 123");
+    }
+
+    fn spoken(start: f64, text: &str, speaker: &str) -> Value {
+        json!({"start":start, "end":start+0.4, "text":text, "speaker":speaker,
+            "words":[{"start":start,"end":start+0.4,"text":text}]})
+    }
+
+    fn transcript_track(segments: Value) -> String {
+        let export = json!({"transcript_id":7,"segments":segments});
+        convert(export.to_string().as_bytes(), Some(7), 0.0).unwrap()
+    }
+
+    #[test]
+    fn only_the_disordered_paragraph_loses_word_timing() {
+        let track = transcript_track(json!([
+            spoken(0.0,"Before","a"),
+            {"start":2.0,"end":13.0,"speaker":"b","text":"bad order","words":[
+                {"start":3.0,"end":3.4,"text":"bad"},
+                {"start":2.0,"end":2.4,"text":"order"}]},
+            spoken(14.0,"After","c")
+        ]));
+        let cues = srt::parse(Some(&track));
+        assert_eq!(
+            cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["Before", "b: bad order", "After"]
+        );
+        assert_eq!((cues[1].start_seconds, cues[1].end_seconds), (2.0, 13.0));
+    }
+
+    #[test]
+    fn a_sound_only_segment_neither_appears_nor_breaks_the_sentence() {
+        let track = transcript_track(json!([
+            spoken(0.0,"Hello","speaker_0"),
+            {"start":0.5,"end":1.0,"text":"[music]","speaker":"speaker_0",
+             "words":[{"start":0.5,"end":1.0,"type":"audio_event","text":"[music]"}]},
+            spoken(1.2,"world","speaker_0")
+        ]));
+        let cues = srt::parse(Some(&track));
+        assert_eq!(cues.len(), 1, "{track}");
+        assert_eq!(cues[0].text, "Hello world");
+    }
+
+    #[test]
+    fn chunk_numbers_do_not_change_the_speaker() {
+        let track = transcript_track(json!([
+            spoken(0.0, "See", "c1_speaker_0"),
+            spoken(1.2, "you", "c2_speaker_0"),
+            spoken(2.4, "Bye", "c2_speaker_1")
+        ]));
+        let cues = srt::parse(Some(&track));
+        assert_eq!(
+            cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["See you", "- Bye"]
+        );
+    }
+
+    #[test]
+    fn sparse_word_times_keep_the_full_paragraph_and_its_span() {
+        for words in [
+            json!([{"start":8.0,"end":8.2,"text":"one"},{"text":"two"},{"text":"three"},{"text":"four"}]),
+            json!([{"start":8.0,"end":8.2,"text":"one"}]),
+        ] {
+            let track = transcript_track(json!([with_words(words, "one two three four")]));
+            let cues = srt::parse(Some(&track));
+            assert_eq!(cues.len(), 1);
+            assert_eq!((cues[0].start_seconds, cues[0].end_seconds), (1.2, 30.0));
+            assert_eq!(cues[0].text, "speaker_0: one two three four");
+        }
+    }
+
+    #[test]
+    fn missing_speech_stays_in_place_with_or_without_event_annotations() {
+        let hello = json!({"start":2.0, "end":2.3, "text":"Hello"});
+        let world = json!({"start":2.4, "end":2.7, "text":"world"});
+        let event = json!({"type":"audio_event", "text":"(music)", "start":1.2, "end":1.5});
+        for (text, words, expected) in [
+            ("", json!([event, hello, world]), "Hello world"),
+            ("(music) Hello world", json!([event, hello]), "Hello world"),
+            ("Hello world", json!([hello]), "Hello world"),
+            ("Hello world", json!([world]), "Hello world"),
+            (
+                "Hello dear world",
+                json!([hello, world]),
+                "Hello dear world",
+            ),
+            ("Hello, world!", json!([hello]), "Hello, world!"),
+            ("Hello — world!", json!([hello]), "Hello — world!"),
+            (
+                "今天真好。",
+                json!([
+                    {"start":2.0,"end":2.3,"text":"今天"},
+                    {"start":2.4,"end":2.7,"text":"好"}
+                ]),
+                "今天真好。",
+            ),
+        ] {
+            let track = transcript_track(json!([with_words(words, text)]));
+            let cues = srt::parse(Some(&track));
+            assert_eq!(cues.len(), 1, "{track}");
+            assert_eq!(cues[0].text, expected, "{track}");
+            assert!(cues[0].end_seconds < 4.0, "{track}");
+        }
+    }
+
+    #[test]
+    fn mismatched_speech_falls_back_to_the_event_free_paragraph() {
+        let words = json!([
+            {"type":"audio_event", "text":"(music)"},
+            {"start":2.0, "end":2.3, "text":"Goodbye"}
+        ]);
+        let track = transcript_track(json!([with_words(words, "(music) Hello world")]));
+        let cues = srt::parse(Some(&track));
+        assert_eq!(cues[0].text, "speaker_0: Hello world");
+        assert_eq!((cues[0].start_seconds, cues[0].end_seconds), (1.2, 30.0));
+    }
+
+    #[test]
+    fn an_event_time_cannot_replace_untimed_speech() {
+        let words = json!([
+            {"start":1.2,"end":1.4,"text":"(noise)","type":"audio_event"},
+            {"text":"Hello"}
+        ]);
+        let export = json!({"transcript_id":7, "segments":[with_words(words, "Hello")]});
+        let track = convert(export.to_string().as_bytes(), None, 0.0).unwrap();
+        assert_eq!(srt::parse(Some(&track))[0].text, "speaker_0: Hello");
+    }
+
+    #[test]
+    fn event_only_timestamps_render_speech_as_paragraph_without_event_text_in_mixed_files() {
+        // Standalone segment with timestamps ONLY on audio_event, speech in segment.text.
+        let single = transcript_track(json!([{
+            "start": 1.0,
+            "end": 9.5,
+            "speaker": null,
+            "text": "(music) Quiet opening line",
+            "words": [{"start": 1.0, "end": 1.5, "type": "audio_event", "text": "(music)"}]
+        }]));
+        let single_cues = srt::parse(Some(&single));
+        assert_eq!(single_cues.len(), 1, "{single}");
+        assert_eq!(
+            (single_cues[0].start_seconds, single_cues[0].end_seconds),
+            (1.0, 9.5)
+        );
+        assert_eq!(single_cues[0].text, "Quiet opening line");
+
+        // Mixed file: timed segments before and after stay cut into short cues, while
+        // event-only-timed segments render speech as full paragraphs without event text.
+        let timed_segment = |from: f64, speaker: &str, sentence: &str| {
+            let words: Vec<_> = sentence
+                .split(' ')
+                .enumerate()
+                .map(|(i, w)| {
+                    let s = from + i as f64 * 0.45;
+                    json!({"start": s, "end": s + 0.35, "text": w, "type": "word"})
+                })
+                .collect();
+            let end = from + words.len() as f64 * 0.45;
+            json!({"start":from, "end":end, "speaker":speaker, "text":sentence, "words":words})
+        };
+
+        let before = "We arrived at the station early in the morning, and we waited on the platform until the train doors finally opened.";
+        let after = "After the break everyone returned to their seats, and the speaker answered three more questions from the back row.";
+        let track = transcript_track(json!([
+            timed_segment(0.0, "speaker_0", before),
+            {
+                "start": 14.0,
+                "end": 25.0,
+                "speaker": "speaker_0",
+                "text": "(laughter) Welcome back to the second part of our evening talk.",
+                "words": [
+                    {"start": 14.2, "end": 14.8, "type": "audio_event", "text": "(laughter)"}
+                ]
+            },
+            {
+                "start": 26.0,
+                "end": 36.0,
+                "speaker": "speaker_1",
+                "text": "Thank you [applause] all.",
+                "words": [
+                    {"start": 26.1, "end": 26.5, "type": "audio_event", "text": "[applause]"},
+                    {"start": null, "end": null, "type": "word", "text": "Thank"},
+                    {"start": null, "end": null, "type": "word", "text": "you"},
+                    {"start": null, "end": null, "type": "word", "text": "all."}
+                ]
+            },
+            timed_segment(37.0, "speaker_1", after),
+        ]));
+        let cues = srt::parse(Some(&track));
+        assert!(!track.contains("laughter"), "{track}");
+        assert!(!track.contains("applause"), "{track}");
+
+        let p1 = cues
+            .iter()
+            .find(|c| (c.start_seconds - 14.0).abs() < 1e-6)
+            .expect("event-only segment rendered as paragraph");
+        assert_eq!(p1.end_seconds, 25.0);
+        assert_eq!(
+            p1.text,
+            "speaker_0: Welcome back to the second part of our evening talk."
+        );
+
+        let p2 = cues
+            .iter()
+            .find(|c| (c.start_seconds - 26.0).abs() < 1e-6)
+            .expect("untimed speech with timed event rendered as paragraph");
+        assert_eq!(p2.end_seconds, 36.0);
+        assert_eq!(p2.text, "speaker_1: Thank you all.");
+
+        let before_cues: Vec<_> = cues.iter().filter(|c| c.end_seconds <= 14.0).collect();
+        let after_cues: Vec<_> = cues.iter().filter(|c| c.start_seconds >= 37.0).collect();
+        assert!(
+            before_cues.len() >= 2,
+            "neighbor before stays short: {before_cues:?}"
+        );
+        assert!(
+            after_cues.len() >= 2,
+            "neighbor after stays short: {after_cues:?}"
+        );
+        assert!(
+            before_cues
+                .iter()
+                .chain(after_cues.iter())
+                .all(|c| c.end_seconds - c.start_seconds <= 7.001),
+            "{cues:?}"
+        );
+    }
+
+    #[test]
+    fn cjk_segments_join_without_extra_spaces_while_latin_and_hebrew_keep_theirs() {
+        let zh = transcript_track(json!([
+            {"start": 0.0, "end": 0.6, "speaker": "speaker_0", "text": "今天天气", "words": [
+                {"start": 0.0, "end": 0.3, "text": "今天"},
+                {"start": 0.3, "end": 0.6, "text": "天气"}
+            ]},
+            {"start": 0.7, "end": 1.3, "speaker": "speaker_0", "text": "真不错", "words": [
+                {"start": 0.7, "end": 1.0, "text": "真"},
+                {"start": 1.0, "end": 1.3, "text": "不错"}
+            ]}
+        ]));
+        assert_eq!(srt::parse(Some(&zh))[0].text, "今天天气真不错");
+
+        let ja = transcript_track(json!([
+            spoken(0.0, "今日は", "speaker_0"),
+            spoken(0.5, "いい天気。", "speaker_0")
+        ]));
+        assert_eq!(srt::parse(Some(&ja))[0].text, "今日はいい天気。");
+
+        let en = transcript_track(json!([
+            spoken(0.0, "Good", "speaker_0"),
+            spoken(0.5, "morning", "speaker_0")
+        ]));
+        assert_eq!(srt::parse(Some(&en))[0].text, "Good morning");
+
+        let he = transcript_track(json!([
+            spoken(0.0, "בוקר", "speaker_0"),
+            spoken(0.5, "טוב", "speaker_0")
+        ]));
+        assert_eq!(srt::parse(Some(&he))[0].text, "בוקר טוב");
+    }
+
+    #[test]
+    fn every_source_word_is_preserved_in_order_across_mixed_segments() {
+        let segments = json!([
+            spoken(0.0, "Good", "speaker_0"),
+            spoken(0.5, "morning", "speaker_0"),
+            {
+                "start": 2.0,
+                "end": 11.0,
+                "speaker": "speaker_0",
+                "text": "(cough) שלום לכל האורחים שהגיעו הבוקר",
+                "words": [
+                    {"start": 2.1, "end": 2.4, "type": "audio_event", "text": "(cough)"}
+                ]
+            },
+            spoken(12.0, "שלום", "speaker_1"),
+            spoken(12.5, "עולם", "speaker_1"),
+            {"start": 15.0, "end": 15.6, "speaker": "speaker_1", "text": "今天", "words": [
+                {"start": 15.0, "end": 15.3, "text": "今"},
+                {"start": 15.3, "end": 15.6, "text": "天"}
+            ]},
+            {"start": 15.7, "end": 16.3, "speaker": "speaker_1", "text": "出发", "words": [
+                {"start": 15.7, "end": 16.0, "text": "出"},
+                {"start": 16.0, "end": 16.3, "text": "发"}
+            ]},
+            {
+                "start": 17.0,
+                "end": 18.0,
+                "speaker": "speaker_0",
+                "text": "Wait here",
+                "words": [
+                    {"start": 17.0, "end": 17.4, "type": "word", "text": "Wait"},
+                    {"start": null, "end": null, "type": "word", "text": "here"}
+                ]
+            }
+        ]);
+        let track = transcript_track(segments);
+        let cues = srt::parse(Some(&track));
+        assert!(!track.contains("cough"), "{track}");
+        let texts: Vec<_> = cues
+            .iter()
+            .flat_map(|c| c.lines.lines())
+            .map(|line| {
+                line.strip_prefix("- ")
+                    .or_else(|| line.strip_prefix("speaker_0: "))
+                    .or_else(|| line.strip_prefix("speaker_1: "))
+                    .unwrap_or(line)
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Good morning",
+                "שלום לכל האורחים שהגיעו הבוקר",
+                "שלום עולם",
+                "今天出发",
+                "Wait here",
+            ],
+            "no word is lost or moved: {track}"
+        );
+    }
+
+    #[test]
+    fn a_paragraph_without_usable_word_times_stays_whole() {
+        let timed = json!([{"start":31.0, "end":31.4, "text":"Yes.", "type":"word"}]);
+        let export = json!({"transcript_id":7, "segments":[
+            with_words(json!([]), "No words here"),
+            {"start":31.0, "end":32.0, "text":"Yes.", "speaker":null, "words":timed},
+            {"start":33.0, "end":34.0, "text":"a b", "speaker":null, "words":[
+                {"start":33.5, "end":33.6, "text":"a", "type":"word"},
+                {"start":33.0, "end":33.1, "text":"b", "type":"word"},
+            ]},
+        ]});
+        let track = convert(export.to_string().as_bytes(), None, 0.0).unwrap();
+        let texts: Vec<_> = srt::parse(Some(&track))
+            .into_iter()
+            .map(|cue| cue.text)
+            .collect();
+        assert_eq!(texts, ["speaker_0: No words here", "Yes.", "a b"]);
+    }
+
     #[test]
     fn invalid_timing_and_untimed_text_do_not_produce_a_track() {
         for value in [
@@ -2583,6 +3179,27 @@ mod youtube_transcription_tests {
     }
 
     #[test]
+    fn scribe_preview_requests_word_timing() {
+        let scribe = FakeScribe::answering(
+            "200 OK",
+            r#"{"transcript_id":9,"segments":[{"start":1.0,"end":2.0,"text":"Hello"}]}"#,
+            || {},
+        );
+        let request = json!({"action":"fetch","jellyfin":true,"private":false,
+            "server":scribe.origin,"token":"fixture","reference":"9"});
+        PLAIN_HTTP.with(|allowed| allowed.set(true));
+        let reply = SubtitleServices::default().request(request.to_string().as_bytes());
+        PLAIN_HTTP.with(|allowed| allowed.set(false));
+        assert_eq!(reply["count"], 1, "{reply}");
+        let received = scribe.received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            received[0].line,
+            "GET /transcripts/9/segments.json?include=words HTTP/1.1"
+        );
+    }
+
+    #[test]
     fn the_text_of_a_remembered_job_comes_later_and_a_lost_server_costs_nothing() {
         let folder = tempfile::tempdir().unwrap();
         let jobs = ScribeJobs::new(folder.path());
@@ -2631,7 +3248,7 @@ mod youtube_transcription_tests {
             lines,
             [
                 "GET /jobs/5 HTTP/1.1",
-                "GET /transcripts/9/segments.json HTTP/1.1"
+                "GET /transcripts/9/segments.json?include=words HTTP/1.1"
             ]
         );
     }

@@ -3048,6 +3048,54 @@ fn waiting_report(loaded: bool, status: PlaybackStatus) -> EngineReport {
     }
 }
 
+#[test]
+fn local_waiting_row_appears_on_play_even_before_the_first_sample() {
+    use okp_core::history::HistoryOpenIntent::QueueAdvance;
+    let file = PlaylistItem::Local("film.mkv".into());
+    for private in [false, true] {
+        for early in [false, true] {
+            let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+            let mut queue = Coalescer::new();
+            let now = Instant::now();
+            history.open_dispatched(file.clone(), true, QueueAdvance);
+            history.defer_restored_open();
+            if !early {
+                history.observe(
+                    waiting_report(true, PlaybackStatus::Paused),
+                    &mut queue,
+                    now,
+                );
+            }
+            assert!(!history.store().knows(&file));
+            if private {
+                for enabled in [true, false] {
+                    history.act(&HistoryAction::SetPrivate { enabled }, &mut queue);
+                }
+            }
+            queue.drain();
+            history.play_restored(&mut queue, now);
+            if early {
+                assert!(!history.store().knows(&file));
+                history.observe(
+                    waiting_report(true, PlaybackStatus::Playing),
+                    &mut queue,
+                    now,
+                );
+            }
+            assert_eq!(history.store().knows(&file), !private);
+            let changed = queue.drain().into_iter().any(|event| {
+                matches!(
+                    event,
+                    Event::History {
+                        event: HistoryEvent::Changed {}
+                    }
+                )
+            });
+            assert_eq!(changed, !private);
+        }
+    }
+}
+
 /// A row that nobody has chosen waits for Play. Whatever happens to it before that, nothing is
 /// stored, and then it is listed with its title, its length and what the viewer has set.
 #[test]
@@ -3629,4 +3677,52 @@ fn what_was_chosen_while_a_film_waited_is_told_before_its_load() {
     let found = history.open_dispatched(film, true, Explicit).unwrap();
     let found = (found.subtitle_track_id, found.secondary_subtitle_track_id);
     assert_eq!(found, (Some(1), Some(2)));
+}
+
+#[test]
+fn an_item_marked_private_after_dispatch_does_not_apply_or_announce_remembered_state_on_load() {
+    use okp_core::history::HistoryOpenIntent::{Automatic, Explicit};
+    use okp_core::player::PlaybackStatus;
+
+    let mut history = ShellHistory::in_memory();
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    assert_eq!(history.prepare(&film, None), None);
+    history.dispatched(film.clone(), true, Explicit);
+    let _ = history.refresh(EngineReport {
+        loaded: true,
+        status: PlaybackStatus::Playing,
+        duration: Some(600.0),
+        ..EngineReport::default()
+    });
+    history.choose(Preferences {
+        subtitle_enabled: Some(true),
+        subtitle_track_id: Some(2),
+        ..Preferences::default()
+    });
+    let _ = history.refresh(EngineReport {
+        loaded: false,
+        status: PlaybackStatus::Paused,
+        time_pos: Some(120.0),
+        duration: Some(600.0),
+        ..EngineReport::default()
+    });
+    history.close();
+    let _ = history.poll();
+
+    let _ = history.prepare(&film, None);
+    history.dispatched(film.clone(), true, Automatic);
+    history.suppress_private(&film);
+    let followed = history.refresh(EngineReport {
+        loaded: true,
+        status: PlaybackStatus::Playing,
+        duration: Some(600.0),
+        ..EngineReport::default()
+    });
+    assert_eq!(followed.apply, None);
+    assert!(
+        !history
+            .poll()
+            .iter()
+            .any(|event| matches!(event, HistoryEvent::Resumed { .. }))
+    );
 }

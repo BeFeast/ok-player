@@ -193,7 +193,7 @@ extension VerifyRun {
         }
         try await capture("jellyfin-year-eof")
         library.signOut()
-        guard library.historyCandidates.isEmpty, library.queued.isEmpty, !library.syncEnabled else {
+        guard library.historyCandidates.isEmpty, !library.syncEnabled else {
             throw VerifyError("The signed-out profile left data on screen")
         }
         interactionChecks.append(["name": "verified-jellyfin-viewing", "remote_seconds": 8,

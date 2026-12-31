@@ -12,6 +12,7 @@ mod c_text;
 #[cfg(feature = "live-mpv")]
 mod history_poster;
 mod jellyfin;
+mod jellyfin_subtitle_memory;
 mod local_catalog;
 #[cfg(feature = "live-mpv")]
 mod music;
@@ -27,6 +28,7 @@ mod visual_search;
 #[cfg(feature = "live-mpv")]
 pub use history_poster::*;
 pub use jellyfin::*;
+pub use jellyfin_subtitle_memory::*;
 pub use local_catalog::*;
 #[cfg(feature = "live-mpv")]
 pub use music::*;

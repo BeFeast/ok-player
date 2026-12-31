@@ -967,6 +967,20 @@ extension JellyfinLibraryTests {
         func share(with server: OpaquePointer) {}
     }
 
+    /// A private session leaves the account, and the saved sign-in comes back after it. That one is new to
+    /// the core only when it is said to come after the last sign-out, also when it is tried again.
+    func testASignInSaysAfterWhichSignOutItWasAskedFor() {
+        var signOuts = JellyfinSignOuts()
+        var count: UInt64 = 0
+        let actions = ["restore", "visibility", "disconnect", "restore", "disconnect", "disconnect", "restore",
+                       "restore", "logout", "login", "poll", "connect"]
+        let after = actions.map { action in
+            signOuts.passes(["action": action]) { count += 1; return count }["after"] as? UInt64
+        }
+        XCTAssertEqual(after, [0, nil, nil, 1, nil, nil, 3, 3, nil, 5, nil, 6])
+        XCTAssertEqual(count, 6)
+    }
+
     /// The very init of the player, with a stand-in for the core and for what this Mac remembers.
     func testThePlayerTellsTheCoreWhatThisMacRemembersBeforeTheFirstRequest() throws {
         let defaults = try sceneDefaults()
