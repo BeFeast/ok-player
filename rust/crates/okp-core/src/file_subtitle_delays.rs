@@ -466,6 +466,32 @@ mod tests {
         assert_eq!(player.delay, -2.0);
     }
 
+    /// A released version writes the whole of History again, and does not know the delays of each subtitle. Its
+    /// one delay is what is left, and it goes to what was on.
+    #[test]
+    fn after_an_older_version_has_saved_history_its_one_delay_is_left() {
+        let mut player = Player::open(Preferences::default());
+        player.choose(Some(1));
+        player.moves(-2.0);
+        player.choose(Some(2));
+        player.moves(1.0);
+        let mut entry = serde_json::to_value(&player.history).unwrap();
+        for unknown in ["subtitle_delays", "subtitle_delay_of"] {
+            assert!(entry.as_object_mut().unwrap().remove(unknown).is_some());
+        }
+        player.history = serde_json::from_value(entry).unwrap();
+        let mut player = player.again();
+        assert_eq!((player.first, player.delay), (Some(2), 1.0));
+        player.choose(Some(1));
+        assert_eq!(player.delay, 0.0);
+        // And from here each has its own again.
+        player.moves(0.5);
+        let mut player = player.again();
+        assert_eq!(player.delay, 0.5);
+        player.choose(Some(2));
+        assert_eq!(player.delay, 1.0);
+    }
+
     #[test]
     fn nothing_of_a_private_session_is_kept() {
         let mut player = Player::open(Preferences::default());
@@ -585,7 +611,10 @@ mod tests {
             let mut delays =
                 FileSubtitleDelays::loaded(&Preferences::default(), &shown(&tracks, before, 0.0));
             delays.look(&shown(&tracks, before, 0.0), false);
+            // Its drive may not answer yet, so nobody reads it now. What counts is the text that comes.
+            std::fs::write(file, "still being copied").unwrap();
             delays.moved_for_added(file, 0.25);
+            std::fs::write(file, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
             // The engine has one delay for all, and nothing has to be asked of it when the file comes on.
             let with_file = vec![track(1, "eng", None), track(2, "und", Some(file))];
             let answer = delays.look(&shown(&with_file, Some(2), 0.25), true);
