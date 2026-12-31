@@ -76,7 +76,7 @@ public sealed partial class PlayerView
             return false;
         title = video.Title;
         if (_history.Records(path))
-            _youTubeWatch.Report(_youTubeWindow?.Browser, path, _reachedEnd ? Vm.Duration : Vm.Position, Vm.Duration, _reachedEnd);
+            _youTubeWatch.Report(_youTubeWindow?.Browser, path, _queueResume.ReachedEnd ? Vm.Duration : Vm.Position, Vm.Duration, _queueResume.ReachedEnd);
         return true;
     }
 

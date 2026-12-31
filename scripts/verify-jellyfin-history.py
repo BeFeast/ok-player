@@ -425,7 +425,8 @@ class Libraries(History):
             "Viewer/login", "Viewer/views", "Viewer/Vinyl", "Viewer/studio-ancestry", "Viewer/Studio",
             "Viewer/Night Shift@0", "Viewer/Night Shift@36", "Viewer/Live Sessions", "Viewer/On Stage",
             "Viewer/Cinema", "Viewer/edition", "Viewer/details", "Viewer/similar",
-            "Viewer/renamed", "Viewer/private-Vinyl", "Viewer/studio-ancestry", "Viewer/logout",
+            # The movie that plays on into Private Session is opened from its folder once more.
+            "Viewer/renamed", "Viewer/Cinema", "Viewer/private-Vinyl", "Viewer/studio-ancestry", "Viewer/logout",
             "Guest/login", "Guest/views", "Guest/Cinema", "Guest/logout",
         ]
 

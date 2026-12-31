@@ -66,6 +66,7 @@ extension PlayerApp {
             self?.client?.query(.history(query: .libraryMarks(paths: paths)))
         }
         connectYouTubePage(config)
+        if let client { jellyfinLibrary.connectMusicRecovery(client) }
         jellyfinLibrary.configureHistory(directory: directory,
                                          dataDirectory: URL(fileURLWithPath: config.dataDir, isDirectory: true),
                                          cacheDirectory: cache)
@@ -117,9 +118,24 @@ extension PlayerApp {
         history.page.resetBrowsing()
         history.welcome.showAll = false
         history.posters.setPrivate(guest)
+        let wasWatching = navigation.section == nil
         navigation.clear()
         jellyfinLibrary.selection = nil
-        if store.snapshot.source != nil { closeMedia() }
+        // Use live state. The playlist event for a restored queue can lag the snapshot.
+        if case .snapshot(let live)? = client?.query(.snapshot), let source = live.source,
+           case .playlist(let queue)? = client?.query(.playlist) {
+            let localPlayback = source.kind == .local && (live.status == .playing || live.status == .paused)
+                && queue.currentIndex.map { index in
+                    queue.items.indices.contains(index) && queue.items[index].source == source
+                } == true
+            if guest ? !localPlayback : queue.guest == true {
+                client?.dispatch(.close)
+            } else if wasWatching && localPlayback {
+                navigation.expand()
+                leaveBrowser(keepingSelection: false)
+                return
+            }
+        }
         MainActor.assumeIsolated { browse(.home) }
     }
 

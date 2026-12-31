@@ -679,7 +679,7 @@ fn hand_over(state: &mut PlayerState) {
         .server_subtitles
         .next_file(|path| id_of(path).is_some())
         && let Some(path) = file.path().to_str()
-        && let Err(error) = mpv.add_server_subtitle(path, file.language())
+        && let Err(error) = mpv.add_server_subtitle(path, &file.title(), file.language())
     {
         eprintln!("Failed to add a subtitle of the server: {error}");
     }

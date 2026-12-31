@@ -3,27 +3,18 @@ import XCTest
 @testable import OKPlayerShell
 
 final class ReopenVerificationTests: XCTestCase {
-    func testPrivateReopenResumesOnlyTheExpectedPausedMovieAndNeedsANewFrame() {
+    func testRelaunchNeedsAutoplayOfTheExpectedMovieAndANewFrame() {
         let source = MediaSource(kind: .local, location: "bookmarks-clip.mkv")
-        var check = BookmarkReopenCheck(fixture: source, afterPrivacyChange: true, baseline: 10)
-        var snapshot = SessionSnapshot(status: .paused, source: MediaSource(kind: .local, location: "other.mkv"))
+        let check = BookmarkReopenCheck(fixture: source, baseline: 10)
+        var snapshot = SessionSnapshot(status: .playing, source: MediaSource(kind: .local, location: "other.mkv"))
         XCTAssertEqual(check.step(snapshot, swaps: 11, chapters: 2), .waiting)
         snapshot.source = source
-        XCTAssertEqual(check.step(snapshot, swaps: 12, chapters: 2), .resume)
-        XCTAssertEqual(check.step(snapshot, swaps: 12, chapters: 2), .waiting)
+        snapshot.status = .paused
+        XCTAssertEqual(check.step(snapshot, swaps: 11, chapters: 2), .waiting)
         snapshot.status = .playing
-        XCTAssertEqual(check.step(snapshot, swaps: 12, chapters: 2), .waiting)
-        XCTAssertEqual(check.step(snapshot, swaps: 13, chapters: 1), .waiting)
-        XCTAssertEqual(check.step(snapshot, swaps: 13, chapters: 2), .ready)
-    }
-
-    func testFirstRelaunchStillRequiresAutoplay() {
-        let source = MediaSource(kind: .local, location: "bookmarks-clip.mkv")
-        var check = BookmarkReopenCheck(fixture: source, afterPrivacyChange: false, baseline: 0)
-        var snapshot = SessionSnapshot(status: .paused, source: source)
-        XCTAssertEqual(check.step(snapshot, swaps: 1, chapters: 2), .waiting)
-        snapshot.status = .playing
-        XCTAssertEqual(check.step(snapshot, swaps: 1, chapters: 2), .ready)
+        XCTAssertEqual(check.step(snapshot, swaps: 10, chapters: 2), .waiting)
+        XCTAssertEqual(check.step(snapshot, swaps: 11, chapters: 1), .waiting)
+        XCTAssertEqual(check.step(snapshot, swaps: 11, chapters: 2), .ready)
     }
 
     func testHistoryFilterFindsTheShortFixtureThroughTheRealSession() throws {

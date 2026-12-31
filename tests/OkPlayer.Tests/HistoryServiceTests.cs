@@ -234,7 +234,7 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
-    public void Private_StillReadsExistingHistory_AndAllowsDeletion()
+    public void Private_ReadsExistingHistory_PreservesBookmarks_AndAllowsHistoryDeletion()
     {
         var seed = New();
         seed.Record(Movie, 90, 600); // recorded normally
@@ -244,10 +244,10 @@ public class HistoryServiceTests : IDisposable
         var h = New();
         h.Private = true;
         Assert.NotNull(h.Get(Movie));    // existing history stays readable in incognito
-        Assert.True(h.RemoveBookmark(Movie, 5));
+        Assert.False(h.RemoveBookmark(Movie, 5));
         Assert.True(h.RemoveUserChapter(Movie, 20));
         var saved = New();
-        Assert.Empty(saved.GetBookmarks(Movie));
+        Assert.Equal([5d], saved.GetBookmarks(Movie));
         Assert.Empty(saved.GetUserChapters(Movie));
         Assert.Equal(1, h.Clear());      // deletions still apply
         Assert.Null(h.Get(Movie));

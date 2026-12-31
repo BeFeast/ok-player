@@ -377,6 +377,11 @@ impl HistoryStore {
         self.recording_session.queue_reached(source);
     }
 
+    /// See [`HistoryRecordingSession::release_private`].
+    pub(crate) fn release_private(&mut self, source: &PlaylistItem) {
+        self.recording_session.release_private(source);
+    }
+
     /// Why `source` is kept out of History.
     pub fn marks(&self, source: &PlaylistItem) -> HistoryMarks {
         self.recording_session.marks(source)

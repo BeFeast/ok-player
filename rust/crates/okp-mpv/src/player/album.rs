@@ -52,7 +52,20 @@ impl AlbumPlayer {
         silent: bool,
         volume: f64,
     ) -> Option<Self> {
-        if !Self::valid(stream) {
+        Self::open_at(stream, start, count, silent, volume, None)
+    }
+
+    /// Apply pause before the decoder can output its first sample. The start
+    /// option belongs only to this recording, never the prepared successor.
+    pub fn open_at(
+        stream: &str,
+        start: usize,
+        count: usize,
+        silent: bool,
+        volume: f64,
+        paused_at: Option<f64>,
+    ) -> Option<Self> {
+        if !Self::valid(stream) || paused_at.is_some_and(|at| !at.is_finite() || at < 0.0) {
             return None;
         }
         let queue = AlbumQueue::new(start, count)?;
@@ -82,14 +95,22 @@ impl AlbumPlayer {
         mpv.discover_subtitles = false;
         mpv.prepare_subtitle_layout = false;
         mpv.start_event_pump_without_audio_devices();
-        mpv.command(&["loadfile", stream, "replace"]).ok()?;
+        if let Some(at) = paused_at {
+            mpv.command(&["set", "pause", "yes"]).ok()?;
+            let options = [("start", at.to_string())];
+            let args = load_command_args(stream, &options, mpv.loadfile_has_index);
+            mpv.command(&args.iter().map(String::as_str).collect::<Vec<_>>())
+                .ok()?;
+        } else {
+            mpv.command(&["loadfile", stream, "replace"]).ok()?;
+        }
         Some(Self {
             mpv,
             queue,
             grants: [stream.to_owned(), String::new()],
             eof: false,
             failed: false,
-            start: 0.0,
+            start: paused_at.unwrap_or(0.0),
             broken: None,
         })
     }
@@ -249,7 +270,11 @@ impl AlbumPlayer {
         Ok(AlbumState {
             index: self.queue.current(),
             next: self.next_request(),
-            position: self.broken.or(position),
+            // A second switch can pause the restored song before its first time report.
+            position: self
+                .broken
+                .or(position)
+                .or_else(|| paused.then_some(self.start)),
             paused: paused || broken,
             codec,
             finished: drained && self.queue.finished() && !broken,

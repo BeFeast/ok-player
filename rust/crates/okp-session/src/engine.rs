@@ -356,7 +356,12 @@ pub(crate) trait Engine: Send + Sync {
         Err("screenshots are unavailable on this engine".to_owned())
     }
 
-    fn preload_jellyfin_subtitle(&self, _path: &str, _language: &str) -> Result<(), String> {
+    fn preload_jellyfin_subtitle(
+        &self,
+        _path: &str,
+        _title: &str,
+        _language: &str,
+    ) -> Result<(), String> {
         Err("Subtitle preloading is unavailable.".to_owned())
     }
 
@@ -2204,9 +2209,14 @@ impl Engine for MpvEngine {
             .map_err(|error| error.to_string())
     }
 
-    fn preload_jellyfin_subtitle(&self, path: &str, language: &str) -> Result<(), String> {
+    fn preload_jellyfin_subtitle(
+        &self,
+        path: &str,
+        title: &str,
+        language: &str,
+    ) -> Result<(), String> {
         self.mpv
-            .add_server_subtitle(path, language)
+            .add_server_subtitle(path, title, language)
             .map_err(|error| error.to_string())
     }
 

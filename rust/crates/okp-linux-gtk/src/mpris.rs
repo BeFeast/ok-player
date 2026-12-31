@@ -377,6 +377,13 @@ pub(crate) fn mpris_invalidated_properties(
     properties
 }
 
+fn mpris_same_source(previous: &MprisSnapshot, next: &MprisSnapshot) -> bool {
+    // A private session hides the URI without loading another source.
+    // Only compare public URIs when both snapshots expose one.
+    previous.source_generation == next.source_generation
+        && !matches!((&previous.uri, &next.uri), (Some(a), Some(b)) if a != b)
+}
+
 /// Reset the reported position to 0 when another source starts, so a
 /// controller never shows the previous track's last position on the new one.
 /// Keyed on the media identity (source generation and URI), not the tracklist
@@ -386,9 +393,7 @@ pub(crate) fn mpris_track_transition_seek(
     previous: &MprisSnapshot,
     next: &mut MprisSnapshot,
 ) -> Option<i64> {
-    let track_changed = previous.has_media
-        && next.has_media
-        && (previous.source_generation != next.source_generation || previous.uri != next.uri);
+    let track_changed = previous.has_media && next.has_media && !mpris_same_source(previous, next);
     if track_changed {
         next.position_us = 0;
         return Some(0);
@@ -398,10 +403,7 @@ pub(crate) fn mpris_track_transition_seek(
 
 pub(crate) fn mpris_seeked_position(previous: &MprisSnapshot, next: &MprisSnapshot) -> Option<i64> {
     // Not the title or the duration: both arrive late, in the same poll as the resume jump.
-    let same_media = previous.has_media
-        && next.has_media
-        && previous.source_generation == next.source_generation
-        && previous.uri == next.uri;
+    let same_media = previous.has_media && next.has_media && mpris_same_source(previous, next);
     if !same_media {
         return None;
     }

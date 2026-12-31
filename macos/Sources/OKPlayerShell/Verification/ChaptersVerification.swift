@@ -3,20 +3,13 @@ import AppKit
 /// A privacy change closes a paused file. libmpv can keep that pause across
 /// stop/loadfile. Request Play once, then require a swap after the request.
 struct BookmarkReopenCheck {
-    enum Step: Equatable { case waiting, resume, ready }
+    enum Step: Equatable { case waiting, ready }
 
     let fixture: MediaSource
-    let afterPrivacyChange: Bool
-    var baseline: Int
-    var requestedPlay = false
+    let baseline: Int
 
-    mutating func step(_ snapshot: SessionSnapshot, swaps: Int, chapters: Int) -> Step {
+    func step(_ snapshot: SessionSnapshot, swaps: Int, chapters: Int) -> Step {
         guard snapshot.source == fixture else { return .waiting }
-        if snapshot.status == .paused, afterPrivacyChange, !requestedPlay {
-            requestedPlay = true
-            baseline = swaps
-            return .resume
-        }
         return snapshot.status == .playing && swaps > baseline && chapters == 2 ? .ready : .waiting
     }
 }
@@ -319,26 +312,19 @@ extension VerifyRun {
         }
     }
 
-    private func reopenBookmarksFixture(afterPrivacyChange: Bool = false) async throws {
+    private func reopenBookmarksFixture() async throws {
         guard let client = app.client else { throw VerifyError("Missing bookmark session") }
         let fixture = MediaSource(kind: .local, location: options.fixture.path)
-        var check = BookmarkReopenCheck(fixture: fixture, afterPrivacyChange: afterPrivacyChange, baseline: swaps)
+        let check = BookmarkReopenCheck(fixture: fixture, baseline: swaps)
         app.application(NSApp, open: [options.fixture])
         do {
             try await wait("reopened bookmarks fixture with a fresh video frame") {
-                switch check.step(self.snapshot, swaps: self.swaps, chapters: self.chaptersPane.view.chapters.count) {
-                case .waiting: return false
-                case .resume:
-                    client.dispatch(.setPaused(paused: false))
-                    return false
-                case .ready: return true
-                }
+                check.step(self.snapshot, swaps: self.swaps, chapters: self.chaptersPane.view.chapters.count) == .ready
             }
         } catch {
             throw VerifyError("\(error.localizedDescription). Fixture selected: \(snapshot.source == fixture), "
                 + "status: \(snapshot.status.rawValue), new swaps: \(swaps - check.baseline), "
-                + "chapters: \(chaptersPane.view.chapters.count), private: \(client.store.privateSession), "
-                + "requested play: \(check.requestedPlay).")
+                + "chapters: \(chaptersPane.view.chapters.count), private: \(client.store.privateSession).")
         }
 
         positionStandardWindow()
@@ -352,18 +338,33 @@ extension VerifyRun {
     }
 
     private func switchBookmarkPrivacy(enabled: Bool) async throws {
-        // Entering and leaving Private Session both close the current file.
+        // A local movie plays through the change, in both directions. Nothing is opened here.
+        let fixture = MediaSource(kind: .local, location: options.fixture.path)
+        let paused = swaps
+        _ = app.client?.dispatch(.setPaused(paused: false))
+        try await wait("bookmarks fixture plays before the privacy change") {
+            self.snapshot.status == .playing && self.swaps > paused
+        }
+        guard let generation = app.osc.seekDetails?.sourceGeneration, let start = snapshot.timePos else {
+            throw VerifyError("No playback clock before the privacy change")
+        }
+        let before = swaps
         guard app.commands.run("private-session") == .performed else {
             throw VerifyError("Could not toggle Private Session")
         }
-        try await wait("privacy change closed the previous media and Chapters") {
-            self.app.client?.store.privateSession == enabled && self.snapshot.source == nil &&
-                self.app.history.showsWelcome && !self.app.upNext.isShown
+        try await wait("the same movie plays on and Chapters shows the new privacy mode") {
+            self.app.client?.store.privateSession == enabled && self.swaps > before &&
+                self.chaptersPane.view.privateSession == enabled && self.chaptersPane.privacyBanner.isHidden != enabled
         }
-        try await reopenBookmarksFixture(afterPrivacyChange: true)
-        try await wait("Chapters reflects the new privacy mode") {
-            self.chaptersPane.view.privateSession == enabled && self.chaptersPane.privacyBanner.isHidden != enabled
+        guard snapshot.source == fixture, snapshot.status == .playing, let now = snapshot.timePos,
+              now >= start, now < start + 3, app.osc.seekDetails?.sourceGeneration == generation,
+              app.upNext.isShown, sidePanel.selectedTab == .chapters, chaptersPane.view.chapters.count == 2 else {
+            throw VerifyError("The privacy change interrupted the playing movie or its Chapters")
         }
+        interactionChecks.append(["name": "bookmark-privacy-playback", "private": enabled, "start": start,
+                                  "end": now, "generation": generation])
+        _ = app.client?.dispatch(.setPaused(paused: true))
+        try await wait("paused after the privacy change") { self.snapshot.status == .paused }
     }
 
     private func bookmarksReopenPrivateDeleteAndUnwritable() async throws {
@@ -395,9 +396,10 @@ extension VerifyRun {
         }
 
         // 3. Repeat add and rename while Private Session is active.
+        let saved = savedBookmarks()
         try await switchBookmarkPrivacy(enabled: true)
         // Bypass the guard only for the negative control's real button press.
-        // Reopen on both sides so the write targets the same isolated fixture.
+        // The same movie stays open, so the write targets the same isolated fixture.
         let bypass = options.control == "bookmark_private_guard_disabled"
         if bypass { try await switchBookmarkPrivacy(enabled: false) }
         try seek(14.0)
@@ -444,9 +446,27 @@ extension VerifyRun {
         }
 
         try await switchBookmarkPrivacy(enabled: false)
-        guard chaptersPane.view.bookmarks.count == 1, chaptersPane.view.bookmarks.first?.title == "Key scene" else {
+        guard chaptersPane.view.bookmarks.count == 1, chaptersPane.view.bookmarks.first?.title == "Key scene",
+              savedBookmarks() == saved else {
             throw VerifyError("Private Session changed the saved bookmark")
         }
+
+        // The same buttons write again once the session is public.
+        chaptersPane.addBookmarkButton.performClick(nil)
+        try await wait("a bookmark is saved again after Private Session") {
+            self.chaptersPane.view.bookmarks.count == 2 &&
+                (self.historyBookmarkEntry()?["bookmarks"] as? [Double])?.count == 2
+        }
+        guard let added = chaptersPane.view.bookmarks.first(where: { abs($0.time - expectedTime) >= 0.5 }) else {
+            throw VerifyError("The bookmark after Private Session has the wrong time")
+        }
+        chaptersPane.commitRename(at: added.time, title: "Public again")
+        try await wait("a bookmark is renamed again after Private Session") {
+            self.chaptersPane.view.bookmarks.contains { $0.title == "Public again" }
+        }
+        _ = app.client?.dispatch(.chapters(action: .removeBookmark(time: added.time)))
+        app.upNext.refreshChapters()
+        try await wait("only the first bookmark is left") { self.chaptersPane.view.bookmarks.count == 1 }
 
         // 4. Delete the bookmark and verify it persists empty to history.json.
         chaptersPane.bookmarkRows.first?.removeButton.performClick(nil)
@@ -490,6 +510,11 @@ extension VerifyRun {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let files = json["files"] as? [String: Any] else { return nil }
         return files[options.fixture.path] as? [String: Any]
+    }
+
+    private func savedBookmarks() -> NSDictionary {
+        let entry = historyBookmarkEntry() ?? [:]
+        return ["bookmarks": entry["bookmarks"] ?? [Any](), "bookmark_labels": entry["bookmark_labels"] ?? [Any]()]
     }
 
     private func historyBookmarksEmpty() -> Bool {

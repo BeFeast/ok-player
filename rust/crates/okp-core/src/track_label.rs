@@ -6,6 +6,8 @@
 //! port can share verbatim.
 
 use crate::subtitle_format::{self, SubtitlePresetFormat};
+use crate::subtitle_kind::SubtitleKind;
+use crate::subtitle_sidecars::Language;
 use crate::youtube_captions;
 
 /// The primary name shown for a track: its title, else its language code, else
@@ -104,18 +106,17 @@ pub fn subtitle_track_label(
         format,
         SubtitlePresetFormat::Ass | SubtitlePresetFormat::Ssa
     );
-    if title == Some(crate::jellyfin::SUBTITLE_TITLE)
-        && external
+    if external
         && (styled || format == SubtitlePresetFormat::SubRip)
+        && let Some(name) = title.and_then(crate::jellyfin::server_subtitle_name)
     {
-        let name = match lang.unwrap_or("und") {
-            "und" | "" => format!("Track {id}"),
-            code => language_name(code).map_or_else(|| code.to_ascii_uppercase(), str::to_owned),
+        let name = match name {
+            "" => subtitle_language(lang).unwrap_or_else(|| format!("Track {id}")),
+            name => name.to_owned(),
         };
         // It has a look of its own: the style and the font of Settings do not reach it.
         let kind = format.label().filter(|_| styled);
-        let kind = kind.map(|kind| format!(" · {kind}")).unwrap_or_default();
-        return format!("{name} · Jellyfin{kind}");
+        return kind.map_or_else(|| name.clone(), |kind| format!("{name} · {kind}"));
     }
     if external
         && let Some(title @ (youtube_captions::TITLE | youtube_captions::AUTOMATIC_TITLE)) = title
@@ -186,6 +187,81 @@ pub fn duplicate_label_suffixes(rows: &[(i64, &str)]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// The name of a language as the menus of subtitles write it. None when it is not known.
+fn subtitle_language(code: Option<&str>) -> Option<String> {
+    let code = clean(code)?.to_ascii_lowercase();
+    if matches!(code.as_str(), "und" | "zxx") {
+        return None;
+    }
+    // `Modern Greek (1453-)` is `Modern Greek` for the viewer.
+    let short = |name: &'static str| name.split([',', '(', ';']).next().map(str::trim_end);
+    let known = || Language::of_code(&code).map(Language::name).and_then(short);
+    let name = language_name(&code).or_else(known);
+    Some(name.map_or_else(|| code.to_ascii_uppercase(), str::to_owned))
+}
+
+/// A subtitle that a server lists for a film.
+pub(crate) struct ServerSubtitleRow<'a> {
+    pub(crate) index: i32,
+    pub(crate) language: Option<&'a str>,
+    pub(crate) kind: SubtitleKind,
+    /// `ASS` or `PGS`, where the viewer has to know it.
+    pub(crate) format: Option<&'static str>,
+    /// What the server calls it. Never an address or the name of a file.
+    pub(crate) title: Option<&'a str>,
+    /// A file beside the film, not a track inside it.
+    pub(crate) external: bool,
+}
+
+/// What the viewer reads for the subtitles of one film, the same in every list: `English`,
+/// `English · SDH`, `English · Forced` (#1881). Two rows that would read the same get the title from
+/// the server as well, then the source, and in the end a number. The format is not in the name, but
+/// rows that differ by it are not the same.
+pub(crate) fn server_subtitle_names(rows: &[ServerSubtitleRow<'_>]) -> Vec<String> {
+    let mut names: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let language = subtitle_language(row.language);
+            let name = language.unwrap_or_else(|| format!("Track {}", row.index));
+            match row.kind {
+                SubtitleKind { forced: true, .. } => format!("{name} · Forced"),
+                SubtitleKind {
+                    hearing_impaired: true,
+                    ..
+                } => format!("{name} · SDH"),
+                SubtitleKind { .. } => name,
+            }
+        })
+        .collect();
+    type Step<'a> = &'a dyn Fn(&ServerSubtitleRow<'_>, &str) -> Option<String>;
+    let steps: [Step<'_>; 3] = [
+        &|row, name| {
+            let title = clean(row.title)?;
+            (!name.to_lowercase().contains(&title.to_lowercase())).then_some(title)
+        },
+        &|row, _| row.external.then(|| "Jellyfin".to_owned()),
+        &|row, _| Some(format!("#{}", row.index)),
+    ];
+    for (step, more) in steps.iter().enumerate() {
+        let before = names.clone();
+        let same = |one: usize, other: usize| {
+            before[one] == before[other] && rows[one].format == rows[other].format
+        };
+        for at in 0..rows.len() {
+            let group: Vec<_> = (0..rows.len()).filter(|other| same(at, *other)).collect();
+            // A source that all of them have tells nothing.
+            let tells = step != 1 || group.iter().any(|other| !rows[*other].external);
+            if group.len() > 1
+                && tells
+                && let Some(more) = more(&rows[at], &before[at])
+            {
+                names[at] = format!("{} · {more}", before[at]);
+            }
+        }
+    }
+    names
+}
+
 fn subtitle_codec_label(codec: &str) -> String {
     if let Some(name) = crate::subtitle_format::image_format_name(Some(codec)) {
         return name.to_owned();
@@ -221,9 +297,104 @@ mod tests {
                     true,
                     false
                 ),
-                format!("{name} · Jellyfin")
+                name
             );
         }
+        let titled = |name: &str| crate::jellyfin::server_subtitle_title(Some(name));
+        let label = |title: &str, codec| {
+            subtitle_track_label(1, Some(title), Some("eng"), Some(codec), None, true, false)
+        };
+        assert_eq!(label(&titled("English · SDH"), "subrip"), "English · SDH");
+        assert_eq!(label(&titled("English"), "ass"), "English · ASS");
+        // A file of the viewer that only begins with the same word.
+        assert_eq!(
+            label("Jellyfin notes.srt", "subrip"),
+            "Jellyfin notes.srt · ENG · SRT · External"
+        );
+    }
+
+    #[test]
+    fn subtitles_of_one_language_are_told_apart_in_words() {
+        const FULL: SubtitleKind = SubtitleKind {
+            forced: false,
+            hearing_impaired: false,
+        };
+        const SDH: SubtitleKind = SubtitleKind {
+            forced: false,
+            hearing_impaired: true,
+        };
+        const FORCED: SubtitleKind = SubtitleKind {
+            forced: true,
+            hearing_impaired: true,
+        };
+        type Row = (Option<&'static str>, SubtitleKind, Option<&'static str>);
+        let named = |rows: &[(Row, Option<&'static str>, bool)]| {
+            let rows: Vec<_> = rows
+                .iter()
+                .zip(2..)
+                .map(
+                    |(((language, kind, title), format, external), index)| ServerSubtitleRow {
+                        index,
+                        language: *language,
+                        kind: *kind,
+                        format: *format,
+                        title: *title,
+                        external: *external,
+                    },
+                )
+                .collect();
+            server_subtitle_names(&rows)
+        };
+        let file = |row: Row| (row, None, true);
+        let eng = Some("eng");
+        assert_eq!(
+            named(&[
+                file((eng, FULL, Some("English"))),
+                file((eng, SDH, None)),
+                file((eng, FORCED, Some("anything"))),
+                file((Some("pol"), FULL, None)),
+                file((Some("gre"), FULL, None)),
+                file((Some("qqq"), FULL, None)),
+                file((Some("und"), FULL, None)),
+            ]),
+            [
+                "English",
+                "English · SDH",
+                "English · Forced",
+                "Polish",
+                "Modern Greek",
+                "QQQ",
+                "Track 8"
+            ],
+        );
+        // The title only where it is needed, and a number only where nothing else helps.
+        assert_eq!(
+            named(&[
+                file((eng, FULL, Some("English"))),
+                file((eng, FULL, Some("Commentary"))),
+                file((eng, SDH, None)),
+                file((eng, SDH, None)),
+            ]),
+            [
+                "English",
+                "English · Commentary",
+                "English · SDH · #4",
+                "English · SDH · #5"
+            ],
+        );
+        // One inside the film and one beside it.
+        assert_eq!(
+            named(&[((eng, FULL, None), None, false), file((eng, FULL, None))]),
+            ["English", "English · Jellyfin"],
+        );
+        // The format is read beside the name, so that is enough.
+        assert_eq!(
+            named(&[
+                file((eng, FULL, None)),
+                ((eng, FULL, None), Some("ASS"), true)
+            ]),
+            ["English", "English"],
+        );
     }
 
     #[test]
@@ -463,13 +634,10 @@ mod tests {
             subtitle_track_label(7, title, lang, Some(codec), Some(file), true, false)
         };
         let eng = Some("eng");
-        assert_eq!(label(eng, "/t/a.srt", "subrip"), "English · Jellyfin");
-        assert_eq!(label(eng, "/t/a.ass", "ass"), "English · Jellyfin · ASS");
-        assert_eq!(label(None, "/t/a.ass", "ass"), "Track 7 · Jellyfin · ASS");
-        assert_eq!(
-            label(Some("pol"), "/t/a.ass", "ass"),
-            "POL · Jellyfin · ASS"
-        );
+        assert_eq!(label(eng, "/t/a.srt", "subrip"), "English");
+        assert_eq!(label(eng, "/t/a.ass", "ass"), "English · ASS");
+        assert_eq!(label(None, "/t/a.ass", "ass"), "Track 7 · ASS");
+        assert_eq!(label(Some("pol"), "/t/a.ass", "ass"), "Polish · ASS");
     }
 
     #[test]

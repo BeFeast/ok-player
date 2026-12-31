@@ -17,8 +17,27 @@ use std::time::{Duration, Instant};
 /// How long the engine may take for one file before the next is given to it all the same.
 const ENGINE_WAIT: Duration = Duration::from_secs(2);
 
-/// The title that the track gets in the engine: the labels know it by that.
+/// The title that the track gets in the engine begins with this: the labels know it by that.
 pub const SUBTITLE_TITLE: &str = "Jellyfin";
+
+/// The title for the engine. It carries the name that the film lists the file under.
+#[must_use]
+pub fn server_subtitle_title(name: Option<&str>) -> String {
+    match name.map(str::trim) {
+        Some(name) if !name.is_empty() => format!("{SUBTITLE_TITLE} · {name}"),
+        _ => SUBTITLE_TITLE.to_owned(),
+    }
+}
+
+/// The name in such a title, empty when it has none. None for a track that is not the server's.
+#[must_use]
+pub fn server_subtitle_name(title: &str) -> Option<&str> {
+    let rest = title.strip_prefix(SUBTITLE_TITLE)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix(" · ")
+}
 
 const FILE_PREFIX: &str = ".okp-server-subtitle-";
 
@@ -77,6 +96,7 @@ impl SubtitleFile {
 pub struct ServerSubtitle {
     index: i32,
     language: String,
+    name: Option<String>,
     file: SubtitleFile,
 }
 
@@ -93,16 +113,29 @@ impl ServerSubtitle {
         &self.language
     }
 
+    /// The title for the engine.
+    #[must_use]
+    pub fn title(&self) -> String {
+        server_subtitle_title(self.name.as_deref())
+    }
+
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.file.path
     }
 
-    fn write(index: i32, language: &str, format: &str, text: &str) -> std::io::Result<Self> {
+    fn write(
+        index: i32,
+        language: &str,
+        name: Option<&str>,
+        format: &str,
+        text: &str,
+    ) -> std::io::Result<Self> {
         let path = SubtitleFile::place(FILE_PREFIX, language, format);
         Ok(Self {
             index,
             language: language.to_owned(),
+            name: name.map(str::to_owned),
             file: SubtitleFile::write(&path, text)?,
         })
     }
@@ -236,7 +269,13 @@ impl SubtitleLoader {
                     }
                     let file = ["ass", "srt"].iter().find_map(|format| {
                         let text = reply[*format].as_str().filter(|text| !text.is_empty())?;
-                        Some(ServerSubtitle::write(index, language, format, text))
+                        Some(ServerSubtitle::write(
+                            index,
+                            language,
+                            track["name"].as_str(),
+                            format,
+                            text,
+                        ))
                     });
                     if sender.send(file.and_then(Result::ok).ok_or(index)).is_err() {
                         return;
@@ -594,7 +633,7 @@ mod tests {
     #[test]
     fn a_start_removes_what_a_killed_player_left_and_nothing_of_one_that_runs() {
         let folder = tempfile::tempdir().unwrap();
-        let of_running = ServerSubtitle::write(0, "heb", "srt", SRT).unwrap();
+        let of_running = ServerSubtitle::write(0, "heb", None, "srt", SRT).unwrap();
         let running = folder.path().join(format!("{FILE_PREFIX}running.srt"));
         let left = folder.path().join(format!("{FILE_PREFIX}left.srt"));
         let of_page = folder.path().join(".okp-jellyfin-left.rus.srt");
