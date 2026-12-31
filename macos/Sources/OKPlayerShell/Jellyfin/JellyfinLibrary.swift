@@ -324,6 +324,15 @@ final class JellyfinLibrary {
     @ObservationIgnored private var sessionGeneration = 0
     @ObservationIgnored private var usingSavedLogin = false
     @ObservationIgnored private var pendingSignInWrites = 0
+    /// The saved sign-in while its server cannot be reached. It is taken up again by itself: see `tryAgain`.
+    @ObservationIgnored private var unreached: JellyfinSavedSession?
+    /// Counts the waits. Only the last one that was begun ends in something.
+    @ObservationIgnored private var comeback = 0
+    @ObservationIgnored private var comebackTries = 0
+    /// One request at a time: a server that is silent holds it for some seconds.
+    @ObservationIgnored private var comebackRuns = false
+    @ObservationIgnored private var networkWatch: AnyObject?
+    @ObservationIgnored private var wakeWatch: NSObjectProtocol?
 
     var server = ""
     private var configuredServer: String?
@@ -913,19 +922,18 @@ final class JellyfinLibrary {
             case .success(let saved?):
                 guard saved.valid else { expireSignIn(); return }
                 server = saved.server
-                var request: [String: Any] = ["action": "restore", "server": saved.server, "credential": saved.credential]
-                if let route = lanRoute() { request["route"] = route }
-                if let hint = hintCache()?.load() { request["hint"] = hint }
-                send(request) { [weak self] reply in
+                send(restoreRequest(saved)) { [weak self] reply in
                     guard let self, generation == sessionGeneration, !privateSession, restoring else { return }
                     if reply.expired == true { expireSignIn(); return }
                     guard reply.error == nil, let name = reply.user else {
                         // The core supplies fixed, sanitized messages, including
                         // when this address now belongs to a different server.
                         let reason = reply.error ?? "Couldn’t reconnect to Jellyfin."
-                        restoreFailed(reason + " Your sign-in is still saved.", retry: reply.serverChanged != true)
+                        restoreFailed(reason + " Your sign-in is still saved.", retry: reply.serverChanged != true,
+                                      saved: saved)
                         return
                     }
+                    unreached = saved // until the first policy has been applied as well
                     verifiedLAN = reply.verifiedLAN == true
                     applyVisibility(false, user: name, hint: reply.hint)
                 }
@@ -933,7 +941,96 @@ final class JellyfinLibrary {
         }
     }
 
-    private func restoreFailed(_ message: String, retry: Bool = true) {
+    private func restoreRequest(_ saved: JellyfinSavedSession) -> [String: Any] {
+        var request: [String: Any] = ["action": "restore", "server": saved.server, "credential": saved.credential]
+        if let route = lanRoute() { request["route"] = route }
+        if let hint = hintCache()?.load() { request["hint"] = hint }
+        return request
+    }
+
+    /// Between two tries: every 2 s for a minute, then every 5 s, and after ten minutes every 30 s. The
+    /// server can come back without a word from the network.
+    static func comebackPause(_ tries: Int) -> TimeInterval {
+        tries < 30 ? 2 : tries < 140 ? 5 : 30
+    }
+
+    /// The network has changed, or this Mac was asleep: what could not be reached may be there again.
+    func networkChanged() {
+        comebackTries = 0
+        // An address comes a moment before the way to it, and often several come at once.
+        waitForServer(0.5)
+    }
+
+    /// Follows the network for as long as the library is there.
+    func followNetwork() {
+        guard networkWatch == nil else { return }
+        networkWatch = RemoteNetworkWatch { [weak self] in self?.networkChanged() }
+        wakeWatch = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.networkChanged()
+        }
+    }
+
+    private func waitForServer(_ delay: TimeInterval) {
+        comeback += 1
+        later(delay) { [weak self, turn = comeback] in
+            guard let self, turn == comeback else { return }
+            if unreached != nil { tryAgain() } else { homeMayBeOld() }
+        }
+    }
+
+    /// Take the saved sign-in up again without a press of Retry. Nothing on the screen moves until the
+    /// server has answered, so whoever is signing in somewhere else is not disturbed.
+    private func tryAgain() {
+        guard let saved = unreached, !privateSession, !previewing, user == nil else { return }
+        // The viewer is at it. If that fails, it goes on after this pause.
+        guard !busy, pairing == nil, !comebackRuns else { waitForServer(Self.comebackPause(comebackTries)); return }
+        comebackTries += 1
+        comebackRuns = true
+        send(restoreRequest(saved)) { [weak self, generation = sessionGeneration] reply in
+            guard let self else { return }
+            comebackRuns = false
+            // Signed out, signed in elsewhere, or private by now. What was asked for since is behind
+            // this in the queue, and the core has taken that instead.
+            guard generation == sessionGeneration, unreached != nil, !privateSession, !busy, user == nil else { return }
+            if reply.expired == true { restoring = true; expireSignIn(); return }
+            if reply.serverChanged == true {
+                restoreFailed((reply.error ?? "Couldn’t reconnect to Jellyfin.") + " Your sign-in is still saved.", retry: false)
+                return
+            }
+            guard reply.error == nil, let name = reply.user else {
+                waitForServer(Self.comebackPause(comebackTries))
+                return
+            }
+            busy = true
+            restoring = true
+            canRetryRestore = false
+            sessionNotice = nil
+            problem = nil
+            server = saved.server
+            verifiedLAN = reply.verifiedLAN == true
+            applyVisibility(false, user: name, hint: reply.hint)
+        }
+    }
+
+    /// The same account, after a time in which the server could not tell what is new. Home is replaced in
+    /// place. A list that could not be read is read again.
+    func homeMayBeOld() {
+        guard user != nil, !privateSession, !previewing, !applyingVisibility else { return }
+        if policyOwed { payPolicy(); return }
+        if onMovieShelf, !indexed, !fetchingMovies, problem != nil { loadMovies() }
+        send(["action": "recent", "browse": true]) { [weak self, epoch = account] reply in
+            guard let self, epoch == account else { return }
+            if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            if let home = reply.home {
+                if shelf == .home, searchTerm.isEmpty { problem = nil }
+                applyHome(home)
+            }
+        }
+    }
+
+    /// `saved`: only the server could not be reached. The other failures wait for the viewer.
+    private func restoreFailed(_ message: String, retry: Bool = true, saved: JellyfinSavedSession? = nil) {
         // Closing the local client is different from revoking the device on
         // the server. Keep the saved sign-in through temporary failures.
         let disconnect = applyingVisibility || user != nil
@@ -942,6 +1039,8 @@ final class JellyfinLibrary {
         canRetryRestore = retry
         needsFreshLogin = !retry
         sessionNotice = message
+        unreached = retry ? saved : nil
+        if unreached != nil { waitForServer(Self.comebackPause(comebackTries)) }
     }
 
     private func expireSignIn() {
@@ -1014,6 +1113,7 @@ final class JellyfinLibrary {
         }
         if user != nil || applyingVisibility { reset() }
         sessionGeneration += 1
+        unreached = nil // the viewer goes somewhere else
         sessionNotice = nil
         canRetryRestore = false
         needsFreshLogin = false
@@ -1259,7 +1359,7 @@ final class JellyfinLibrary {
                 // The first policy of a sign-in: there is nowhere to go but back.
                 if restoring {
                     let reason = reply.error ?? "Couldn’t verify access to your library."
-                    restoreFailed(reason + " Your sign-in is still saved.")
+                    restoreFailed(reason + " Your sign-in is still saved.", saved: unreached)
                     return
                 }
                 signOut()
@@ -1282,6 +1382,8 @@ final class JellyfinLibrary {
             if restoring {
                 restoring = false
                 usingSavedLogin = true
+                unreached = nil
+                comebackTries = 0
             } else if let remember, !guest {
                 finishSignIn(remember: remember)
             }
@@ -2417,6 +2519,7 @@ final class JellyfinLibrary {
         canRetryRestore = false
         needsFreshLogin = false
         sessionNotice = nil
+        unreached = nil
         let stop = user != nil
         let closed = lastPlace()
         followed = nil
