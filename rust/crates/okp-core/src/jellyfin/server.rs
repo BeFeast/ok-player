@@ -20,6 +20,12 @@ use uuid::Uuid;
 
 const MAX_BODY: u64 = 2 * 1024 * 1024;
 const MAX_PREVIEW_BODY: u64 = 4 * 1024 * 1024;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+fn parse_retry_after(header: Option<&HeaderValue>) -> Option<Duration> {
+    let secs = header?.to_str().ok()?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
 
 thread_local! {
     /// When the turn of this thread is over.
@@ -425,6 +431,35 @@ impl Server {
     /// does not look at the libraries of the account then.
     pub(super) fn item(&self, item: Uuid) -> Result<Value, Failure> {
         self.of_title(&format!("/Items/{}", item.simple()), false)
+    }
+
+    /// Check one held queue title during `Queue::recheck`.
+    /// - 404 -> `NotListed`
+    /// - 401/403 -> probe `/Users/Me` first so a single-item refusal does not log out the account
+    /// - 500 -> `InvalidReply` (affects only this row, like collection checks)
+    /// - 429/5xx -> carry any `Retry-After` delay so callers wait before retrying held rows
+    pub(super) fn recheck_item(&self, item: Uuid) -> Result<Value, (Failure, Option<Duration>)> {
+        let path = format!("/Items/{}", item.simple());
+        let reply = self
+            .agent()
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone());
+        let reply = self.ask(reply, self.patience);
+        let retry_after = reply
+            .as_ref()
+            .ok()
+            .and_then(|response| parse_retry_after(response.headers().get("Retry-After")));
+        match reply.as_ref().ok().map(|r| r.status().as_u16()) {
+            Some(404) => return Err((Failure::NotListed, None)),
+            Some(401 | 403) => {
+                self.account().map_err(|error| (error, None))?;
+                return Err((Failure::Denied, None));
+            }
+            Some(500) => return Err((Failure::InvalidReply, None)),
+            _ => {}
+        }
+        let bytes = Self::read(&path, reply).map_err(|error| (error, retry_after))?;
+        serde_json::from_slice(&bytes).map_err(|_| (Failure::InvalidReply, None))
     }
 
     /// A 500 or a refusal of this set does not end the checks of the other sets.

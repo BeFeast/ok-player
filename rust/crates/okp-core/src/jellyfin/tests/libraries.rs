@@ -572,6 +572,470 @@ fn refusing_a_folder_retires_its_cached_navigation_and_video_actions() {
 }
 
 #[test]
+fn transient_429_or_503_opens_library_and_preserves_unchecked_tail_in_order() {
+    for status in [503, 429] {
+        let root = root(2, "Screen", "movies");
+        let a = child(2, 3, "A", "Movie");
+        let b = child(2, 4, "B", "Movie");
+        let c = child(2, 5, "C", "Movie");
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root.clone()]),
+            page(vec![a.clone(), b.clone(), c.clone()]),
+            (403, OUT_OF_HOURS.to_vec()),
+            // Round 1: library opens; A verified, B hits 429/503, C not queried yet.
+            page(vec![root.clone()]),
+            body(&a.to_string()),
+            (status, Vec::new()),
+            // Next request automatically retries [B, C], then serves the children page.
+            body(&b.to_string()),
+            body(&c.to_string()),
+            page(vec![a.clone(), b.clone(), c.clone()]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        let configure = |client: &mut Jellyfin| {
+            request(
+                client,
+                json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]}),
+            )
+        };
+        assert!(configure(&mut client)["error"].is_null());
+        let page = children(&mut client, 2, 2, 0);
+        for entry in page["entries"].as_array().unwrap().iter().rev() {
+            let id = &entry["video"]["id"];
+            let queued = request(
+                &mut client,
+                json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+            );
+            assert_eq!(queued["queued"][0]["id"], *id);
+        }
+        assert_eq!(
+            configure(&mut client)["error"],
+            Failure::AccountClosed.message()
+        );
+
+        let opened = configure(&mut client);
+        assert!(opened["error"].is_null(), "{opened}");
+        let live: Vec<_> = opened["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| &row["id"])
+            .collect();
+        assert_eq!(live, [&a["Id"]]);
+        let held_ids: Vec<_> = client
+            .held_queue
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(
+            held_ids,
+            [&b["Id"], &c["Id"]].map(|id| id.as_str().unwrap())
+        );
+
+        // Next request works normally (library is open) and automatically retries [B, C].
+        let next_page = children(&mut client, 2, 2, 0);
+        assert!(next_page["error"].is_null(), "{next_page}");
+        assert!(client.held_queue.is_none());
+        let final_ids: Vec<_> = client
+            .queue
+            .entries()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(
+            final_ids,
+            [&a["Id"], &b["Id"], &c["Id"]].map(|id| id.as_str().unwrap())
+        );
+        assert_eq!(calls.join().unwrap().len(), 10);
+    }
+}
+
+#[test]
+fn http_500_on_one_held_row_keeps_checking_others_and_restores_original_order() {
+    let root = root(2, "Screen", "movies");
+    let a = child(2, 3, "A", "Movie");
+    let b = child(2, 4, "B", "Movie");
+    let c = child(2, 5, "C", "Movie");
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root.clone()]),
+        page(vec![a.clone(), b.clone(), c.clone()]),
+        (403, OUT_OF_HOURS.to_vec()),
+        // Round 1: A hits 500 (affects only A), B and C still get checked and open immediately.
+        page(vec![root]),
+        (500, Vec::new()),
+        body(&b.to_string()),
+        body(&c.to_string()),
+        // Next request retries A and restores it BEFORE B -> [A, B, C].
+        body(&a.to_string()),
+        page(vec![a.clone(), b.clone(), c.clone()]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let configure = |client: &mut Jellyfin| {
+        request(
+            client,
+            json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]}),
+        )
+    };
+    assert!(configure(&mut client)["error"].is_null());
+    let page = children(&mut client, 2, 2, 0);
+    for entry in page["entries"].as_array().unwrap().iter().rev() {
+        let id = &entry["video"]["id"];
+        request(
+            &mut client,
+            json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+        );
+    }
+    assert_eq!(
+        configure(&mut client)["error"],
+        Failure::AccountClosed.message()
+    );
+
+    let opened = configure(&mut client);
+    assert!(opened["error"].is_null(), "{opened}");
+    let live: Vec<_> = opened["queued"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["id"])
+        .collect();
+    assert_eq!(live, [&b["Id"], &c["Id"]]);
+    let held_ids: Vec<_> = client
+        .held_queue
+        .as_ref()
+        .unwrap()
+        .entries()
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(held_ids, [a["Id"].as_str().unwrap()]);
+
+    let next_page = children(&mut client, 2, 2, 0);
+    assert!(next_page["error"].is_null(), "{next_page}");
+    assert!(client.held_queue.is_none());
+    let final_ids: Vec<_> = client
+        .queue
+        .entries()
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(
+        final_ids,
+        [&a["Id"], &b["Id"], &c["Id"]].map(|id| id.as_str().unwrap())
+    );
+    assert_eq!(calls.join().unwrap().len(), 10);
+}
+
+#[test]
+fn recheck_honors_retry_after_without_closing_library_and_policy_change_resets_it() {
+    let root = root(2, "Screen", "movies");
+    let a = child(2, 3, "A", "Movie");
+    let b = child(2, 4, "B", "Movie");
+    let c = child(2, 5, "C", "Movie");
+    let (address, calls) = serve_with_hook(
+        vec![
+            (200, LOGIN.as_bytes().to_vec(), ""),
+            (200, page(vec![root.clone()]).1, ""),
+            (200, page(vec![a.clone(), b.clone(), c.clone()]).1, ""),
+            (403, OUT_OF_HOURS.to_vec(), ""),
+            // Round 1: A verified, B returns 429 + Retry-After: 60, library opens with [A].
+            (200, page(vec![root.clone()]).1, ""),
+            (200, a.to_string().into_bytes(), ""),
+            (429, Vec::new(), "Retry-After: 60\r\n"),
+            // During Retry-After: browsing works WITHOUT rechecking held rows.
+            (200, page(vec![a.clone(), b.clone(), c.clone()]).1, ""),
+            // Same-policy visibility also opens WITHOUT rechecking held rows.
+            (200, page(vec![root.clone()]).1, ""),
+            // Policy change (show_adult: false) resets Retry-After and rechecks [A, B, C].
+            (200, page(vec![root]).1, ""),
+            (200, a.to_string().into_bytes(), ""),
+            (200, b.to_string().into_bytes(), ""),
+            (200, c.to_string().into_bytes(), ""),
+        ],
+        |_| {},
+    );
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let configure = |client: &mut Jellyfin, show_adult: bool| {
+        request(
+            client,
+            json!({"action":"visibility","libraries":true,"show_adult":show_adult,"private_libraries":[]}),
+        )
+    };
+    assert!(configure(&mut client, true)["error"].is_null());
+    let page = children(&mut client, 2, 2, 0);
+    for entry in page["entries"].as_array().unwrap().iter().rev() {
+        let id = &entry["video"]["id"];
+        request(
+            &mut client,
+            json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+        );
+    }
+    assert_eq!(
+        configure(&mut client, true)["error"],
+        Failure::AccountClosed.message()
+    );
+
+    let opened = configure(&mut client, true);
+    assert!(opened["error"].is_null(), "{opened}");
+    assert_eq!(opened["queued"].as_array().unwrap().len(), 1);
+    assert_eq!(opened["queued"][0]["id"], a["Id"]);
+    assert_eq!(client.held_queue.as_ref().unwrap().entries().len(), 2);
+
+    // Browsing during Retry-After succeeds and does NOT query held rows.
+    let browsed = children(&mut client, 2, 2, 0);
+    assert!(browsed["error"].is_null(), "{browsed}");
+    assert_eq!(client.held_queue.as_ref().unwrap().entries().len(), 2);
+
+    // Same-policy Visibility keeps [A] live and does NOT query held rows during Retry-After.
+    let same = configure(&mut client, true);
+    assert!(same["error"].is_null(), "{same}");
+    assert_eq!(same["queued"][0]["id"], a["Id"]);
+    assert_eq!(client.held_queue.as_ref().unwrap().entries().len(), 2);
+
+    // Policy change resets Retry-After and rechecks all rows in original order.
+    let changed = configure(&mut client, false);
+    assert!(changed["error"].is_null(), "{changed}");
+    assert!(client.held_queue.is_none());
+    let ids: Vec<_> = changed["queued"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["id"])
+        .collect();
+    assert_eq!(ids, [&a["Id"], &b["Id"], &c["Id"]]);
+    assert_eq!(calls.join().unwrap().len(), 13);
+}
+
+#[test]
+fn recheck_stops_at_overall_time_bound_and_keeps_unchecked_rows_in_order() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let root = root(2, "Screen", "movies");
+    let a = child(2, 3, "A", "Movie");
+    let b = child(2, 4, "B", "Movie");
+    let c = child(2, 5, "C", "Movie");
+    let a_path = format!("/Items/{}", Uuid::from_u128(3).simple());
+    let replies: Vec<(u16, Vec<u8>)> = vec![
+        body(LOGIN),
+        page(vec![root.clone()]),
+        page(vec![a.clone(), b.clone(), c.clone()]),
+        (403, OUT_OF_HOURS.to_vec()),
+        // Round 1: views succeeds, A stalls past the 60ms turn; B and C are not queried.
+        page(vec![root]),
+        body(&a.to_string()),
+        // Next request retries [A, B, C] and serves the children page.
+        body(&a.to_string()),
+        body(&b.to_string()),
+        body(&c.to_string()),
+        page(vec![a.clone(), b.clone(), c.clone()]),
+    ];
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}/jf/", listener.local_addr().unwrap());
+    let calls = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        let mut delayed = false;
+        for (status, payload) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            if line.contains(&a_path) && !delayed {
+                delayed = true;
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            lines.push(line);
+            let head = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&payload);
+        }
+        lines
+    });
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let configure = |client: &mut Jellyfin| {
+        request(
+            client,
+            json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]}),
+        )
+    };
+    assert!(configure(&mut client)["error"].is_null());
+    let page = children(&mut client, 2, 2, 0);
+    for entry in page["entries"].as_array().unwrap().iter().rev() {
+        let id = &entry["video"]["id"];
+        request(
+            &mut client,
+            json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+        );
+    }
+    assert_eq!(
+        configure(&mut client)["error"],
+        Failure::AccountClosed.message()
+    );
+
+    // Library opens even when recheck hits the overall time bound; all unchecked rows stay held.
+    let opened =
+        super::super::server::in_turn(Duration::from_millis(60), || configure(&mut client));
+    assert!(opened["error"].is_null(), "{opened}");
+    assert!(client.queue.entries().is_empty());
+    let held_ids: Vec<_> = client
+        .held_queue
+        .as_ref()
+        .unwrap()
+        .entries()
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(
+        held_ids,
+        [&a["Id"], &b["Id"], &c["Id"]].map(|id| id.as_str().unwrap())
+    );
+
+    let next_page = children(&mut client, 2, 2, 0);
+    assert!(next_page["error"].is_null(), "{next_page}");
+    assert!(client.held_queue.is_none());
+    let ids: Vec<_> = client
+        .queue
+        .entries()
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [&a["Id"], &b["Id"], &c["Id"]].map(|id| id.as_str().unwrap())
+    );
+    assert_eq!(calls.join().unwrap().len(), 10);
+}
+
+#[test]
+fn single_item_401_or_403_in_recheck_does_not_sign_out_the_account() {
+    for status in [401, 403] {
+        let root = root(2, "Screen", "movies");
+        let a = child(2, 3, "A", "Movie");
+        let b = child(2, 4, "B", "Movie");
+        let c = child(2, 5, "C", "Movie");
+        let user = json!({"Id": Uuid::from_u128(33), "Name": "Ada"}).to_string();
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root.clone()]),
+            page(vec![a.clone(), b.clone(), c.clone()]),
+            (403, OUT_OF_HOURS.to_vec()),
+            page(vec![root.clone()]),
+            body(&a.to_string()),
+            (status, Vec::new()),
+            body(&user),
+            body(&c.to_string()),
+            page(vec![root]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        let configure = |client: &mut Jellyfin| {
+            request(
+                client,
+                json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]}),
+            )
+        };
+        assert!(configure(&mut client)["error"].is_null());
+        let page = children(&mut client, 2, 2, 0);
+        for entry in page["entries"].as_array().unwrap().iter().rev() {
+            let id = &entry["video"]["id"];
+            request(
+                &mut client,
+                json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+            );
+        }
+        assert_eq!(
+            configure(&mut client)["error"],
+            Failure::AccountClosed.message()
+        );
+
+        let recovered = configure(&mut client);
+        assert!(recovered["error"].is_null(), "{recovered}");
+        assert_ne!(recovered["expired"], true, "{recovered}");
+        assert!(client.held_queue.is_none());
+        let ids: Vec<_> = recovered["queued"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| &row["id"])
+            .collect();
+        assert_eq!(ids, [&a["Id"], &c["Id"]]);
+
+        // Account stays signed in for subsequent actions.
+        let follow_up = configure(&mut client);
+        assert!(follow_up["error"].is_null(), "{follow_up}");
+        assert_ne!(follow_up["expired"], true, "{follow_up}");
+        assert_eq!(calls.join().unwrap().len(), 10);
+    }
+}
+
+#[test]
+fn expired_or_account_closed_during_recheck_still_closes_the_library() {
+    for (account_status, expected, expect_expired) in [
+        (403, Failure::AccountClosed.message(), false),
+        (401, Failure::Expired.message(), true),
+    ] {
+        let root = root(2, "Screen", "movies");
+        let a = child(2, 3, "A", "Movie");
+        let b = child(2, 4, "B", "Movie");
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root.clone()]),
+            page(vec![a.clone(), b.clone()]),
+            (403, OUT_OF_HOURS.to_vec()),
+            page(vec![root]),
+            body(&a.to_string()),
+            (401, Vec::new()),
+            (account_status, Vec::new()),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        let configure = |client: &mut Jellyfin| {
+            request(
+                client,
+                json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]}),
+            )
+        };
+        assert!(configure(&mut client)["error"].is_null());
+        let page = children(&mut client, 2, 2, 0);
+        for entry in page["entries"].as_array().unwrap().iter().rev() {
+            let id = &entry["video"]["id"];
+            request(
+                &mut client,
+                json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+            );
+        }
+        assert_eq!(
+            configure(&mut client)["error"],
+            Failure::AccountClosed.message()
+        );
+
+        let failed = configure(&mut client);
+        assert_eq!(failed["error"], expected, "{failed}");
+        assert_eq!(failed["expired"] == true, expect_expired, "{failed}");
+        // Library is closed: subsequent browse fails with the same closure/expiry.
+        let blocked = children(&mut client, 2, 2, 0);
+        assert_eq!(blocked["error"], expected, "{blocked}");
+        assert_eq!(calls.join().unwrap().len(), 8);
+    }
+}
+
+#[test]
 fn virtual_album_cannot_launder_a_denied_item_through_a_physical_page() {
     let visible = root(1, "Cinema", "movies");
     let hidden = root(99, "Other", "movies");

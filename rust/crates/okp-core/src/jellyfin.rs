@@ -488,6 +488,37 @@ struct TvStream {
     source: discover::Source,
 }
 
+#[derive(PartialEq, Eq)]
+struct PolicyKey {
+    show_adult: bool,
+    private_libraries: Vec<String>,
+    allowed_libraries: Option<Vec<String>>,
+    private_session: bool,
+}
+
+impl PolicyKey {
+    fn new(
+        show_adult: bool,
+        mut private_libraries: Vec<String>,
+        allowed_libraries: Option<Vec<String>>,
+        private_session: bool,
+    ) -> Self {
+        private_libraries.sort_unstable();
+        private_libraries.dedup();
+        let allowed_libraries = allowed_libraries.map(|mut ids| {
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        });
+        Self {
+            show_adult,
+            private_libraries,
+            allowed_libraries,
+            private_session,
+        }
+    }
+}
+
 /// Dispatch requests serially on a worker thread. Logout revokes the remote
 /// session when reachable. Dropping this client only discards local state.
 #[derive(Default)]
@@ -507,6 +538,8 @@ pub struct Jellyfin {
     queue: queue::Queue,
     // Unreachable until a successful policy rechecks every pin.
     held_queue: Option<queue::Queue>,
+    hold_generation: u64,
+    last_policy: Option<PolicyKey>,
     policy_refused: bool,
     saved: direct::saved::Playlists,
     /// Films of the library open again from their rows as long as this is the same one.
@@ -765,7 +798,8 @@ impl Jellyfin {
                 let Session::Ready(server) = &self.session else {
                     return Err(Failure::Expired);
                 };
-                if (self.held_queue.is_some() || self.policy_refused)
+                if ((self.held_queue.is_some() && matches!(self.scope, Scope::Closed))
+                    || self.policy_refused)
                     && !matches!(action, Action::Visibility { .. } | Action::Observe(_))
                 {
                     return Err(if self.policy_refused {
@@ -779,6 +813,19 @@ impl Jellyfin {
                 {
                     return Err(Failure::InvalidRequest);
                 }
+                if matches!(self.scope, Scope::Configured)
+                    && !matches!(action, Action::Visibility { .. } | Action::Observe(_))
+                    && self
+                        .held_queue
+                        .as_ref()
+                        .is_some_and(|held| !held.retry_wait_active())
+                {
+                    let server = Arc::clone(server);
+                    self.recheck_held(&server)?;
+                }
+                let Session::Ready(server) = &self.session else {
+                    return Err(Failure::Expired);
+                };
                 self.viewing.forget_cleared();
                 let visibility = &server.visibility()?;
                 let (shelf, browse, mut page, identities) = match action {
@@ -791,6 +838,17 @@ impl Jellyfin {
                         libraries,
                         check_folders,
                     } => {
+                        let server = Arc::clone(server);
+                        let policy_key = PolicyKey::new(
+                            show_adult,
+                            private_libraries.clone(),
+                            allowed_libraries.clone(),
+                            private_session,
+                        );
+                        let policy_changed = self
+                            .last_policy
+                            .as_ref()
+                            .is_some_and(|previous| previous != &policy_key);
                         self.policy_refused = false;
                         self.out_of_hours = None;
                         if self.viewing.private != private_session {
@@ -817,7 +875,7 @@ impl Jellyfin {
                         }
                         server.set_visibility(Visibility::closed())?;
                         let policy = match Visibility::load(
-                            server,
+                            &server,
                             show_adult,
                             private_libraries,
                             allowed_libraries,
@@ -825,7 +883,11 @@ impl Jellyfin {
                         ) {
                             Err(Failure::AccountClosed) => {
                                 self.policy_refused = true;
-                                self.held_queue.get_or_insert(prior);
+                                queue::Queue::hold_into(
+                                    prior,
+                                    &mut self.held_queue,
+                                    &mut self.hold_generation,
+                                );
                                 return Err(Failure::AccountClosed);
                             }
                             other => other?,
@@ -850,25 +912,36 @@ impl Jellyfin {
                         self.remote.catalogue = Catalogue::within(policy.folders());
                         let profile = self.viewing.playlist_profile(&policy);
                         server.set_visibility(policy)?;
-                        if let Err(error) = self.saved.recheck(server, profile.as_deref()) {
+                        if let Err(error) = self.saved.recheck(&server, profile.as_deref()) {
                             self.policy_refused = matches!(error, Failure::AccountClosed);
-                            self.held_queue.get_or_insert(prior);
+                            queue::Queue::hold_into(
+                                prior,
+                                &mut self.held_queue,
+                                &mut self.hold_generation,
+                            );
                             server.set_visibility(Visibility::closed())?;
                             return Err(error);
                         }
-                        if let Some(mut held) = self.held_queue.take() {
-                            if let Err(error) = held.recheck(server) {
-                                self.policy_refused = matches!(error, Failure::AccountClosed);
-                                self.held_queue = Some(held);
-                                server.set_visibility(Visibility::closed())?;
-                                return Err(error);
+                        if self.held_queue.is_some() {
+                            if policy_changed {
+                                queue::Queue::hold_into(
+                                    prior,
+                                    &mut self.held_queue,
+                                    &mut self.hold_generation,
+                                );
+                                if let Some(held) = self.held_queue.as_mut() {
+                                    held.clear_retry_wait();
+                                }
+                            } else if !prior.is_empty() {
+                                self.queue = prior;
                             }
-                            self.queue = held;
+                            self.recheck_held(&server)?;
                             reply["queued"] = self.queue.rows();
                         }
+                        self.last_policy = Some(policy_key);
                         self.scope = Scope::Configured;
                         if check_folders {
-                            server.visibility()?.folders().start(server);
+                            server.visibility()?.folders().start(&server);
                         }
                         direct::saved::rows_changed();
                         return Ok(reply);
@@ -1136,7 +1209,15 @@ impl Jellyfin {
                             (version, selection),
                         );
                     }
-                    Action::Unqueue { id } => return Ok(json!({"queued":self.queue.remove(&id)})),
+                    Action::Unqueue { id } => {
+                        if let Some(held) = self.held_queue.as_mut() {
+                            held.remove(&id);
+                            if held.is_empty() {
+                                self.held_queue = None;
+                            }
+                        }
+                        return Ok(json!({"queued":self.queue.remove(&id)}));
+                    }
                     Action::CapturePlaylist {
                         streams,
                         album,
@@ -1700,12 +1781,35 @@ impl Jellyfin {
         }
     }
 
+    fn recheck_held(&mut self, server: &Server) -> Result<(), Failure> {
+        let Some(mut held) = self.held_queue.take() else {
+            return Ok(());
+        };
+        match held.recheck(server) {
+            Ok(verified) => {
+                self.queue.merge_ordered(verified);
+                if !held.is_empty() {
+                    self.held_queue = Some(held);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.policy_refused = matches!(error, Failure::AccountClosed);
+                self.scope = Scope::Closed;
+                self.held_queue = Some(held);
+                server.set_visibility(Visibility::closed())?;
+                Err(error)
+            }
+        }
+    }
+
     fn clear_playback(&mut self) {
         self.scope = Scope::Legacy;
         self.credential = None;
         self.viewing.reset();
         self.queue = queue::Queue::default();
         self.held_queue = None;
+        self.last_policy = None;
         self.policy_refused = false;
         self.saved = direct::saved::Playlists::default();
         self.rows = Default::default();
