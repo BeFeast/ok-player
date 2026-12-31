@@ -939,7 +939,7 @@ pub(crate) struct LibrarySurface {
     grid: gtk::FlowBox,
     filtered_page: RefCell<Option<FilteredPage>>,
     live: live::Live,
-    sleep: RefCell<Option<gio::SignalSubscription>>,
+    sleep: RefCell<Option<gtk::gio::SignalSubscription>>,
     status: gtk::Label,
     model: RefCell<Model>,
     /// A video plays: the disk, the network and the decoder are its own, so no frames are made.

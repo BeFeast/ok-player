@@ -2167,10 +2167,6 @@ fn catalogue(
 }
 
 /// The newest films and episodes.
-#[expect(
-    clippy::type_complexity,
-    reason = "the rows and who they are, as in `catalogue`"
-)]
 fn recent(
     server: &Server,
     visibility: &Visibility,

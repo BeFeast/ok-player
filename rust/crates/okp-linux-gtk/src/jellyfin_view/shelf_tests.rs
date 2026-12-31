@@ -376,6 +376,15 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             let page: Vec<_> = rows.iter().filter(named).collect();
             return json!({"TotalRecordCount":page.len(),"StartIndex":0,"Items":page});
         }
+        if let Some(term) = query
+            .split('&')
+            .find_map(|part| part.strip_prefix("searchTerm="))
+        {
+            let term = term.replace("%20", " ").replace('+', " ");
+            let named = |row: &&Value| row["Name"].as_str().unwrap().contains(&term);
+            let page: Vec<_> = rows.iter().filter(named).collect();
+            return json!({"TotalRecordCount":page.len(),"StartIndex":0,"Items":page});
+        }
         let page: Vec<_> = rows.iter().skip(start).take(36).collect();
         return json!({"TotalRecordCount":rows.len(),"StartIndex":start,"Items":page});
     }

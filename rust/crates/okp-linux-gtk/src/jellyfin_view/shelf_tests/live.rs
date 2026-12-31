@@ -106,6 +106,14 @@ fn a_filter_and_a_chosen_order_hold_when_films_come_and_go() {
         player.library.model.borrow_mut().sort = LibrarySort::NameDescending;
         player.library.toolbar.filter.set_text("Film 1");
         player.until("the filter", || cards(&player).len() == 10);
+        // The server has looked for it as well, and found the same films.
+        player.until("the search", || {
+            let model = player.library.model.borrow();
+            model
+                .found
+                .as_ref()
+                .is_some_and(|found| found.rows.len() == 10)
+        });
         player.settle();
         let before = cards(&player);
         server.library_changed("ItemsAdded", NEW, |films| films.push(film(NEW, "Film 155")));

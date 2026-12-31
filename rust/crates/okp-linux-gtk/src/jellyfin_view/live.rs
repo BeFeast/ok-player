@@ -3,6 +3,7 @@
 //! filter and the focus stay.
 
 use super::*;
+use gtk::gio;
 use okp_core::jellyfin::News;
 
 thread_local! {
@@ -186,6 +187,11 @@ impl LibrarySurface {
                 let Some(depth) = depth else { continue };
                 if patch(&mut model.path[depth], &news) {
                     on_screen |= depth + 1 == model.path.len();
+                    // A search inside may have found what is gone.
+                    let removed = news["removed"].as_array();
+                    if let (Some(found), Some(removed)) = (&mut model.found, removed) {
+                        found.rows.retain(|row| !removed.contains(&row["id"]));
+                    }
                 } else {
                     again.push(news);
                 }
