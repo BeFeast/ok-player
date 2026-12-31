@@ -2672,6 +2672,7 @@ pub(crate) fn drain_mpv_events(
         }
     }
 
+    crate::mpv_bridge::set_video_withdrawn(&state.borrow(), false);
     auto_fit_dimensions
 }
 

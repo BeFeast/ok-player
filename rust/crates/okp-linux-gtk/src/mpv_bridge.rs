@@ -419,6 +419,7 @@ pub(crate) fn connect_mpv(
     state: Rc<RefCell<PlayerState>>,
     launch_delivery: LaunchDeliveryGate,
 ) {
+    state.borrow_mut().video_widget = video_host.widget().downgrade();
     let fullscreen_area = match video_host {
         VideoHost::Native { area, .. } => Some(area.clone()),
         VideoHost::Gtk(_) | VideoHost::Software(_) => None,
@@ -1626,6 +1627,45 @@ pub(crate) fn commit_native_embed_parent(state: &PlayerState) {
         && let Some(plane) = state.native_video_plane.as_ref()
     {
         plane.commit_embed_parent();
+    }
+}
+
+/// Suppress the last frame as soon as a Jellyfin source is withdrawn. The
+/// render widget stays mapped so its context and engine can open another source.
+pub(crate) fn set_video_withdrawn(state: &PlayerState, withdrawn: bool) {
+    let Some(widget) = state.video_widget.upgrade() else {
+        return;
+    };
+    let opacity = if withdrawn { 0.0 } else { 1.0 };
+    if widget.opacity() == opacity {
+        return;
+    }
+    if !withdrawn {
+        // FileLoaded can still expose the old frame. Wait for the current
+        // source's PlaybackRestart and a video track, including when an
+        // audio-only source plays before the next video.
+        if state.presented_generation != Some(state.source_generation)
+            || !state
+                .mpv
+                .as_ref()
+                .is_some_and(|mpv| mpv.observed_video_dimensions().is_some())
+        {
+            return;
+        }
+        if let Some(redraw) = state.video_redraw.as_ref() {
+            redraw.queue_on_main_thread();
+        }
+    }
+    widget.set_opacity(opacity);
+
+    // The native Wayland buffer sits below GTK's window and is independent of
+    // the video widget. An opaque parent also covers it in compact mode.
+    if let Some(window) = widget.root().and_downcast::<gtk::ApplicationWindow>() {
+        if withdrawn {
+            window.add_css_class("video-withdrawn");
+        } else {
+            window.remove_css_class("video-withdrawn");
+        }
     }
 }
 

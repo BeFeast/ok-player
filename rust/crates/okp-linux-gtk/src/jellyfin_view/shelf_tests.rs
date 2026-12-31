@@ -6,6 +6,7 @@
 mod folder_queue;
 mod resumed_queue;
 mod server_subtitles;
+mod withdrawn_frame;
 
 use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop};
@@ -80,6 +81,8 @@ struct Host {
     account: AtomicU8,
     /// Every answer is an error, or that the sign-in is no longer good.
     away: AtomicBool,
+    /// Requests are received but receive no reply while this is set.
+    silent: AtomicBool,
     /// The film does not come: it hangs, and is refused after a while.
     hangs: AtomicBool,
     expired: AtomicBool,
@@ -144,6 +147,7 @@ impl Server {
             damaged_subtitles: Mutex::new(HashSet::from(["2".to_owned()])),
             account: AtomicU8::new(1),
             away: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             hangs: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
@@ -236,6 +240,9 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     }
     reader.read_exact(&mut vec![0; length])?;
     host.lines.lock().unwrap().push(line.trim_end().to_owned());
+    while host.silent.load(Ordering::SeqCst) && !host.stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let address = line.split(' ').nth(1).unwrap_or("");
     let (route, query) = address.split_once('?').unwrap_or((address, ""));
     let bad = host.bad_status.load(Ordering::SeqCst);

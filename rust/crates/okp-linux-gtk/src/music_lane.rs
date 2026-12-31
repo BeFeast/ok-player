@@ -38,9 +38,6 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
     let remote = |item: &PlaylistItem| is_library_stream(item) && !waits_for_account(item);
     let playing = current_history_source(&state.borrow()).is_some_and(|item| remote(&item));
     if playing {
-        if let Some(mpv) = state.borrow().mpv.as_ref() {
-            let _ = mpv.stop();
-        }
         crate::playlist_ops::retire_but_the_last_choice(state);
         state.borrow_mut().lanes.set_loaded(false);
     }
