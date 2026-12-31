@@ -556,6 +556,11 @@ impl RawReader {
         self.handle
     }
 
+    pub(crate) fn command_async(&self, args: &[&str], request: u64) -> Result<(), MpvError> {
+        let (_c_args, ptrs) = command_args(args)?;
+        check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), request, ptrs.as_ptr()) })
+    }
+
     pub(crate) fn command(&self, args: &[&str]) -> Result<(), MpvError> {
         // `_c_args` owns the CString buffers `ptrs` points into; it must outlive
         // the mpv call, so it is bound (not dropped) for the whole scope.
@@ -757,7 +762,7 @@ impl RawReader {
 
     pub(crate) fn tracks_with_imports(
         &self,
-        mut include: impl FnMut(u64, &Track) -> bool,
+        mut include: impl FnMut(u64, &mut Track) -> bool,
     ) -> Result<Vec<Track>, MpvError> {
         let count = self.get_i64("track-list/count")?.unwrap_or(0).max(0);
         let mut tracks = Vec::new();
@@ -792,7 +797,7 @@ impl RawReader {
                 hearing_impaired: flag("hearing-impaired")?,
             };
             let marks = subtitle_kind::kind_of(flags, told);
-            let track = Track {
+            let mut track = Track {
                 id: self.get_i64(&format!("{prefix}/id"))?.unwrap_or(0),
                 kind,
                 selected: self
@@ -811,7 +816,7 @@ impl RawReader {
                 codec: self.get_string(&format!("{prefix}/codec"))?,
                 audio_channels: self.get_string(&format!("{prefix}/audio-channels"))?,
             };
-            if external && import.is_some_and(|request| !include(request, &track)) {
+            if external && import.is_some_and(|request| !include(request, &mut track)) {
                 continue;
             }
             tracks.push(track);
@@ -2763,9 +2768,12 @@ impl Mpv {
             title
         };
         let tagged = format!("{label}{IMPORT_TAG}{request_id}");
-        pump.begin_subtitle_import(request_id, path);
-        self.command_async_with_userdata(&["sub-add", path, "auto", &tagged, language], request_id)
-            .inspect_err(|_| pump.cancel_subtitle_import(request_id))
+        let prepare = pump.prepare_subtitle(request_id, path, tagged, language);
+        std::thread::Builder::new()
+            .name("okp-subtitle-read".into())
+            .spawn(prepare)
+            .map_err(|_| MpvError::LibMpv(ffi::MPV_ERROR_LOADING_FAILED))?;
+        Ok(())
     }
 
     /// Add a file again that the viewer had added before the same media was loaded once more, and
@@ -3511,14 +3519,13 @@ impl Mpv {
         args: &[&str],
         request_id: u64,
     ) -> Result<(), MpvError> {
-        let (_c_args, ptrs) = command_args(args)?;
         if matches!(args.first(), Some(&"seek" | &"sub-seek"))
             && let Some(pump) = &self.pump
             && pump.seeks(args)
         {
             self.command_async(&["set", crate::pump::KEEP_OPEN, crate::pump::HOLDS])?;
         }
-        check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), request_id, ptrs.as_ptr()) })
+        self.reader().command_async(args, request_id)
     }
 
     fn set_string_property(&self, name: &str, value: &str) -> Result<(), MpvError> {
@@ -6464,6 +6471,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_utf16_import_prepared_after_its_owner_closed_never_reaches_the_next_file() {
+        if !enter_real_mpv_case(
+            "late-utf16",
+            "player::tests::a_utf16_import_prepared_after_its_owner_closed_never_reaches_the_next_file",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-late-utf16");
+        let mut mpv = test_mpv();
+        mpv.start_event_pump_without_audio_devices();
+        let load = |name| {
+            let song = root.path().join(name);
+            write_silent_wav(&song);
+            mpv.load_file(&song).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !mpv
+                .take_lifecycle_events()
+                .iter()
+                .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+            {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        load("first.wav");
+        let path = root.path().join("extra.srt");
+        let cue = "\u{feff}1\n00:00:00,000 --> 00:00:05,000\nВы здесь?\n\n";
+        fs::write(
+            &path,
+            cue.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        // Run the exact worker task only once the next song has its own copy.
+        let late = mpv.pump.as_ref().unwrap().prepare_subtitle(
+            41,
+            path,
+            format!("extra.srt{IMPORT_TAG}41"),
+            "",
+        );
+        load("second.wav");
+        mpv.import_subtitle_async(path, "", "", 42).unwrap();
+        assert_eq!(wait_for_command_reply(&mpv, 42), Some(0));
+        let before = mpv.reader().tracks().unwrap();
+        assert_eq!(
+            before
+                .iter()
+                .filter(|t| t.kind == TrackKind::Subtitle)
+                .count(),
+            1
+        );
+        late();
+        assert!(wait_for_command_reply(&mpv, 41).is_some_and(|error| error < 0));
+        assert_eq!(mpv.reader().tracks().unwrap(), before);
+    }
+
+    #[test]
+    fn an_untitled_import_without_a_pump_keeps_the_native_file_label() {
+        if !enter_real_mpv_case(
+            "untitled-no-pump",
+            "player::tests::an_untitled_import_without_a_pump_keeps_the_native_file_label",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-label");
+        let song = root.path().join("Film.wav");
+        write_silent_wav(&song);
+        let mpv = test_mpv();
+        mpv.load_file(&song).unwrap();
+        let wait = |wanted| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                // Without a pump the test owns the event queue.
+                let event = unsafe { &*ffi::mpv_wait_event(mpv.handle.as_ptr(), 0.1) };
+                if event.event_id == wanted
+                    && (wanted != ffi::MPV_EVENT_COMMAND_REPLY || event.reply_userdata == 41)
+                {
+                    assert!(event.error >= 0);
+                    return;
+                }
+                assert!(Instant::now() < deadline, "missing event {wanted}");
+            }
+        };
+        wait(ffi::MPV_EVENT_FILE_LOADED);
+        let file = root.path().join("my subtitles.srt");
+        fs::write(&file, "1\n00:00:00,000 --> 00:00:05,000\nHello\n\n").unwrap();
+        mpv.import_subtitle_async(file.to_str().unwrap(), "", "", 41)
+            .unwrap();
+        wait(ffi::MPV_EVENT_COMMAND_REPLY);
+        let reader = mpv.reader();
+        let tracks = reader.tracks().unwrap();
+        let index = tracks
+            .iter()
+            .position(|track| track.kind == TrackKind::Subtitle)
+            .unwrap();
+        let raw = reader
+            .get_string(&format!("track-list/{index}/title"))
+            .unwrap();
+        assert_eq!(raw.as_deref(), Some("my subtitles.srt"));
+        assert_eq!(tracks[index].title, raw);
+        assert_eq!(
+            reader.info_tracks().unwrap()[index].title,
+            "my subtitles.srt"
+        );
     }
 
     #[cfg(target_os = "macos")]

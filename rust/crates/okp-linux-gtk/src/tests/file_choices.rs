@@ -1146,3 +1146,103 @@ fn late_sub_add_leaves_the_next_film_alone() {
 fn late_sub_add_keeps_the_same_file_chosen_for_the_next_film() {
     late_sub_add(false, true);
 }
+
+/// Read the text the decoder actually gave libmpv, independently of the
+/// window's subtitle search (which decodes files itself).
+fn subtitle_on_screen(socket: &Path) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut ipc = BufReader::new(stream);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        ipc.get_mut()
+            .write_all(b"{\"command\":[\"get_property\",\"sub-text\"]}\n")
+            .unwrap();
+        loop {
+            assert!(Instant::now() < deadline, "no subtitle on screen");
+            let mut line = Vec::new();
+            assert_ne!(ipc.read_until(b'\n', &mut line).unwrap(), 0);
+            let reply: serde_json::Value =
+                serde_json::from_str(&String::from_utf8_lossy(&line)).unwrap();
+            if let Some(text) = reply["data"].as_str().filter(|s| !s.is_empty()) {
+                return text.to_owned();
+            }
+            if reply.get("error").is_some() {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn utf16_import_preserves_the_first_letter_and_the_file_label() {
+    let text = "Вы здесь?\nВы видите?";
+    let mut results = Vec::new();
+    for big in [false, true] {
+        for select in [false, true] {
+            let player = Player::new();
+            let socket = player.root.path().join("mpv.sock");
+            player
+                .mpv(|mpv| {
+                    mpv.apply_options(&[("input-ipc-server".into(), socket.display().to_string())])
+                })
+                .unwrap();
+            player.queue(&[0]);
+            assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+            let name = "my subtitles.srt";
+            let file = player.root.path().join(name);
+            let cue = format!("\u{feff}1\n00:00:00,000 --> 00:00:50,000\n{text}\n\n");
+            let bytes: Vec<_> = cue
+                .encode_utf16()
+                .flat_map(|unit| {
+                    if big {
+                        unit.to_be_bytes()
+                    } else {
+                        unit.to_le_bytes()
+                    }
+                })
+                .collect();
+            fs::write(&file, bytes).unwrap();
+            if select {
+                assert!(load_subtitle_path(&player.state, file));
+            } else {
+                restore_subtitles(&mut player.state.borrow_mut(), vec![file], None);
+            }
+            player.wait_for_imports(1);
+            let id = player.number_of(name).unwrap();
+            assert_eq!(player.shown().first, select.then_some(id));
+            if !select {
+                assert!(pick_track(&player.state, TrackSlot::Subtitle, Some(id)));
+                player.engine_has_answered();
+            }
+            let tracks = player.mpv(Mpv::observed_tracks);
+            let track = tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Subtitle && t.id == id)
+                .unwrap();
+            assert_eq!(
+                crate::track_popovers::track_label(track),
+                "my subtitles.srt · SRT · External"
+            );
+            let info = player.mpv(Mpv::observed_media_info).unwrap();
+            assert!(
+                info.tracks
+                    .iter()
+                    .any(|t| t.kind == TrackKind::Subtitle && t.id == id && t.title == name)
+            );
+            let shown = subtitle_on_screen(&socket);
+            eprintln!(
+                "UTF16 big={big} select={select} shown={shown:?} title={:?}",
+                track.title
+            );
+            results.push(shown);
+        }
+    }
+    assert_eq!(results, [text; 4]);
+}
