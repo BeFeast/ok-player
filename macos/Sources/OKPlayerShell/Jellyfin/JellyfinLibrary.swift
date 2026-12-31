@@ -672,6 +672,18 @@ final class JellyfinLibrary {
         return .film(JellyfinSubtitleMemory.digest(account: preferenceProfile, item: item, version: edition))
     }
 
+    /// The same film by its names, for the files that are kept for it.
+    func subtitleEdition(_ listing: JellyfinSubtitleReply?) -> JellyfinStoredSubtitles.Edition? {
+        guard !privateSession, let preferenceProfile, let item = listing?.item, let edition = listing?.edition
+        else { return nil }
+        return .init(account: preferenceProfile, item: item, edition: edition)
+    }
+
+    /// The viewer signed out of this account, and nothing of it stays here. Not when it has only expired.
+    @ObservationIgnored var accountSignedOut: ((String) -> Void)?
+    /// The account that was here last. A sign-in can be forgotten while its server is away.
+    @ObservationIgnored private var lastProfile: String?
+
     func subtitleChoicesRemain() { problem = "The saved subtitle choices could not be removed." }
 
     /// What this library opened as `source`, while its account is signed in.
@@ -1074,6 +1086,7 @@ final class JellyfinLibrary {
 
     private func policyApplied(_ reply: JellyfinReply, showsAdult: Bool, roots: Set<String>) {
         preferenceProfile = privateSession ? nil : reply.preferenceProfile
+        if let preferenceProfile { lastProfile = preferenceProfile }
         viewingAvailable = !privateSession && reply.viewing == true
         playlistProfile = viewingAvailable ? reply.playlistProfile : nil
         viewingWritable = viewingAvailable && reply.writable == true
@@ -2402,7 +2415,12 @@ final class JellyfinLibrary {
         if discard { hintCache()?.clear() }
         // "Forget sign-in" while the server is away: the account that would have come back does not.
         if discard, user == nil { accountEnds += 1 }
+        let left = discard ? lastProfile : nil
         reset()
+        if let left {
+            lastProfile = nil
+            accountSignedOut?(left)
+        }
         if discard { forgetSignIn() }
         send(["action": "logout"]) { _ in }
     }

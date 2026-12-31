@@ -16,7 +16,7 @@ struct JellyfinSubtitlePlayback: Codable, Equatable {
     let active: Bool
     let run: UInt64
     let privateSession: Bool
-    let tracks: [OpenTrack]
+    var tracks: [OpenTrack]
     let selected: Int64?
     let other: Int64?
     let carried: Bool
@@ -81,6 +81,9 @@ final class JellyfinSubtitleMemory {
         let failed: Set<Int32>
         let film: Film
         var storedPending = false
+        /// The tracks with the files that the player itself has. In `playback` an added file has the name of
+        /// its copy.
+        var tracksOfPlayer: [JellyfinSubtitlePlayback.OpenTrack] = []
 
         func json() -> [String: Any]? {
             guard let bytes = try? SessionJSON.makeEncoder().encode(playback),
@@ -112,8 +115,12 @@ final class JellyfinSubtitleMemory {
         deinit { if let raw { okp_jellyfin_subtitle_memory_free(raw) } }
 
         func call<T: Decodable>(_ request: [String: Any]) -> T? {
-            guard let raw, let data = try? JSONSerialization.data(withJSONObject: request),
-                  let reply = String(decoding: data, as: UTF8.self).withCString({
+            guard let data = try? JSONSerialization.data(withJSONObject: request) else { return nil }
+            return call(data)
+        }
+
+        func call<T: Decodable>(_ data: Data) -> T? {
+            guard let raw, let reply = String(decoding: data, as: UTF8.self).withCString({
                       okp_jellyfin_subtitle_memory_request(raw, $0)
                   }) else { return nil }
             defer { okp_string_free(reply) }
@@ -151,6 +158,8 @@ final class JellyfinSubtitleMemory {
     }
 
     private var bridge = Handle()
+    /// The files of the films are read, written and removed here, one after the other.
+    private let disk = DispatchQueue(label: "jellyfin-subtitle-files", qos: .userInitiated)
     private var waits = false
     private var delaySamples: Task<Void, Never>?
 
@@ -173,6 +182,30 @@ final class JellyfinSubtitleMemory {
             "operation": "film_key", "account": account, "item": item, "edition": version ?? "",
         ])
         return key ?? ""
+    }
+
+    /// For a request that waits for the disk.
+    func offMain<T: Decodable & Sendable>(_ request: [String: Any]) async -> T? {
+        guard let data = try? JSONSerialization.data(withJSONObject: request) else { return nil }
+        return await withCheckedContinuation { [bridge, disk] continuation in
+            disk.async { continuation.resume(returning: bridge.call(data)) }
+        }
+    }
+
+    /// Ends the opening at once, also one that still waits for the disk.
+    func closeStored(_ opening: UInt64) {
+        let _: Bool? = bridge.call(["operation": "close_stored", "opening": opening])
+    }
+
+    /// The account has signed out. When the disk or another player keeps the files from going now, the core
+    /// removes them later and offers them to nobody.
+    func removeStored(account: String) async {
+        let _: Bool? = await offMain(["operation": "remove_stored", "account": account])
+    }
+
+    /// What an earlier launch has left: files that were to go, and those of a write that broke off.
+    func tidyStored(privateSession: Bool) async {
+        let _: Bool? = await offMain(["operation": "reconcile_stored", "private_session": privateSession])
     }
 
     func choice(for film: String) -> Choice? { bridge.call(["operation": "choice", "key": film]) }
@@ -288,7 +321,11 @@ extension PlayerApp {
     @MainActor private func subtitleCommand(_ command: Command, _ result: DispatchResult) {
         guard !restoringSubtitles, let request = command.subtitleRequest else { return }
         switch result {
-        case .accepted, .applied, .noOp, .subtitles(.done), .subtitles(.unchanged): updateJellyfinSubtitles(after: request)
+        case .accepted, .applied, .noOp, .subtitles(.done), .subtitles(.unchanged):
+            if case .file(let path) = request, let now = jellyfinPlaying(asksPlayer: false) {
+                jellyfinStoredSubtitles.wasAdded(path, playback: now.playback)
+            }
+            updateJellyfinSubtitles(after: request)
         default: break
         }
     }
@@ -303,12 +340,41 @@ extension PlayerApp {
             }
             return
         }
+        followStoredSubtitles(now, client: client)
         if observeJellyfinSubtitles(now, client: client, after: request) {
             jellyfinSubtitleMemory.sampleDelay(restart: request == .delay) { [weak self, weak client] in
                 guard let self, let client, let now = jellyfinPlaying(asksPlayer: false) else { return false }
                 return observeJellyfinSubtitles(now, client: client, timed: true)
             }
         }
+    }
+
+    @MainActor private func followStoredSubtitles(_ now: JellyfinSubtitleMemory.Playing, client: SessionClient) {
+        var playback = now.playback
+        playback.tracks = now.tracksOfPlayer
+        jellyfinStoredSubtitles.follow(
+            playback, film: now.film, edition: jellyfinLibrary.subtitleEdition(now.listing),
+            serverFiles: Set(now.sidecars.map(\.url.path)),
+            add: { [weak client] file in
+                // Only a name of two or three letters is one for the engine.
+                let known = (2...3).contains(file.language.utf8.count)
+                    && file.language.allSatisfy { $0.isASCII && $0.isLowercase }
+                switch client?.dispatch(.subtitles(action: .preloadJellyfin(
+                    path: file.path, language: known ? file.language : "und", name: file.label,
+                    sourceGeneration: playback.opening, kept: true, location: playback.location))) {
+                case .applied?: return true
+                case .noOp?: return nil // the film does not play yet
+                default: return false
+                }
+            },
+            changed: { [weak self] in self?.updateJellyfinSubtitles() },
+            chosen: { [weak self] path in
+                guard let self, let now = jellyfinPlaying(asksPlayer: false) else { return }
+                let on = now.tracksOfPlayer.first { $0.file == path }?.id
+                let copy = now.playback.tracks.first { $0.id == on }?.file
+                let isOn = on != nil && on == now.playback.selected
+                updateJellyfinSubtitles(after: isOn ? copy.map { .file($0) } : nil)
+            })
     }
 
     @MainActor private func observeJellyfinSubtitles(_ now: JellyfinSubtitleMemory.Playing, client: SessionClient,
@@ -332,13 +398,18 @@ extension PlayerApp {
             self?.updateJellyfinSubtitles()
         }
         jellyfinSubtitlePreloader.onChange = { [weak self] in self?.updateJellyfinSubtitles() }
+        let film: JellyfinSubtitleMemory.Film = playback.privateSession ? .nobody : jellyfinLibrary.subtitleFilm(listing)
+        var named = playback
+        named.tracks = jellyfinStoredSubtitles.named(playback.tracks, film: film)
         return .init(
-            playback: playback,
+            playback: named,
             sidecars: jellyfinSubtitleFiles.sidecars(at: playback.location),
             listing: listing,
             loads: settings.autoLoadExternal ? (playback.privateSession ? "not_now" : "yes") : "no",
             failed: jellyfinSubtitlePreloader.failed,
-            film: playback.privateSession ? .nobody : jellyfinLibrary.subtitleFilm(listing)
+            film: film,
+            storedPending: jellyfinStoredSubtitles.isPending(playback, film: film),
+            tracksOfPlayer: playback.tracks
         )
     }
 }
