@@ -16,6 +16,7 @@ struct OKPlayerTV: App {
     @State private var confirmingSignOut = false
     @State private var libraries = false
     @FocusState private var libraryButtonFocused: Bool
+    @State private var waitingForFirstCard = false
     @State private var showingRemote = false
     @State private var remote = TVRemoteModel()
     @Environment(\.scenePhase) private var phase
@@ -55,7 +56,8 @@ struct OKPlayerTV: App {
                         }
                         Spacer()
                     } else {
-                        TVHome(session: session, connection: connection, libraries: $libraries) {
+                        TVHome(session: session, connection: connection, libraries: $libraries,
+                               mayFocusFirstCard: { waitingForFirstCard && libraryButtonFocused }) {
                             libraryButtonFocused = true
                         }
                             .id(session.policies)
@@ -71,7 +73,20 @@ struct OKPlayerTV: App {
             .background(Color(.canvas).ignoresSafeArea())
             .preferredColorScheme(.dark)
             .pairingCode(remote)
-            .onChange(of: session.user) { _, _ in libraries = false }
+            .onChange(of: session.user) { _, user in
+                libraries = false
+                waitingForFirstCard = user != nil
+                libraryButtonFocused = user != nil
+            }
+            .onChange(of: session.libraries.isEmpty) { _, empty in
+                if empty && session.user != nil && !showingRemote && !libraries {
+                    waitingForFirstCard = true
+                    libraryButtonFocused = true
+                }
+            }
+            .onChange(of: libraryButtonFocused) { _, focused in
+                if !focused { waitingForFirstCard = false }
+            }
             .task {
                 session.showsHDR = { AVPlayer.eligibleForHDRPlayback }
                 remote.connect(session, connection: connection)
@@ -121,7 +136,10 @@ struct OKPlayerTV: App {
                 .accessibilityHidden(true)
             Text("OK Player").font(.headline)
             if !showingRemote, session.user != nil {
-                Button(libraries ? "Home" : "Libraries") { libraries.toggle() }
+                Button(libraries ? "Home" : "Libraries") {
+                    waitingForFirstCard = false
+                    libraries.toggle()
+                }
                     .systemLabel().focused($libraryButtonFocused)
             }
             Spacer()
@@ -211,6 +229,7 @@ struct LibraryScreen: View {
     @State private var arrived = false
     /// The row that gets the focus. A distant one exists only after the list has scrolled to it.
     @State private var target: String?
+    @State private var beforeMore: String?
 
     var body: some View {
         HStack(alignment: .top, spacing: 52) {
@@ -241,10 +260,10 @@ struct LibraryScreen: View {
                                 .focused($focus, equals: .library(library.id))
                             }
                         }
-                        .padding(12)
+                        .padding(.horizontal, 30).padding(.vertical, 24)
                     }
                 }
-                .frame(width: 475)
+                .frame(width: 511)
             }
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
@@ -283,7 +302,10 @@ struct LibraryScreen: View {
                     .frame(maxWidth: .infinity, minHeight: 190, alignment: .leading)
                 }
                 contents
-                if session.entries.contains(where: { $0.video != nil }) {
+                if session.hasMissingItems {
+                    Text("Some items could not be checked. Reopen this library to try again.")
+                        .font(.caption).foregroundStyle(Color(.warning))
+                } else if session.entries.contains(where: { $0.video != nil }) {
                     Label("Select for details   ·   Play/Pause to watch", systemImage: "play.circle")
                         .font(.caption).foregroundStyle(Color(.textMuted))
                 }
@@ -316,7 +338,8 @@ struct LibraryScreen: View {
         .modifier(FolderExit(enabled: !inspecting && session.presentation == nil) {
             if session.path.count > 1 { back() } else { libraries = false }
         })
-        .onChange(of: focus) { _, focus in
+        .onChange(of: focus) { old, focus in
+            if focus == .more, case let .row(id) = old { beforeMore = id }
             if focus == left { arrived = true }
         }
         .onChange(of: session.status) { _, status in
@@ -364,7 +387,8 @@ struct LibraryScreen: View {
                                     Color(.surfaceRaised)
                                     Image(systemName: symbol(item)).font(.title)
                                     TVPicture(artwork: artwork, id: item.id,
-                                              fallbackID: item.kind == "Season" ? session.path.last?.id : nil)
+                                              fallbackID: item.kind == "Season" ? session.path.last?.id : nil,
+                                              tag: item.kind == "BoxSet" ? item.artworkTag : nil)
                                 }
                                 .frame(height: episodes ? 272 : 354)
                                 .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -399,6 +423,11 @@ struct LibraryScreen: View {
                         Button("Load More") { open(session.path, offset: offset, from: .more) }
                             .systemLabel()
                             .focused($focus, equals: .more)
+                            .onMoveCommand { direction in
+                                guard direction == .up, let beforeMore,
+                                      session.entries.contains(where: { $0.id == beforeMore }) else { return }
+                                focus = .row(beforeMore)
+                            }
                         if loadsMore {
                             if let error = session.error {
                                 Text(error).font(.callout).foregroundStyle(Color(.warning))
@@ -408,6 +437,9 @@ struct LibraryScreen: View {
                             }
                         }
                     }
+                    // Each column needs a focus target directly below it.
+                    .frame(maxWidth: .infinity, minHeight: 88)
+                    .focusSection()
                 }
             }
             .padding(18)
@@ -442,6 +474,7 @@ struct LibraryScreen: View {
 
     private func open(_ path: [TVItem], offset: Int = 0, from spot: Spot) {
         lastPlayed = nil
+        if spot != .more { beforeMore = nil }
         left = spot
         arrived = focus == spot
         target = nil

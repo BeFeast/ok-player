@@ -8,6 +8,7 @@ struct TVItem: Decodable, Identifiable, Equatable {
     let folder: Bool
     let collection: String?
     var video: TVVideo?
+    var artworkTag: String?
 }
 
 /// A folder that a refusal has closed, under the library that listed it.
@@ -50,6 +51,7 @@ struct TVReply: Decodable {
     var libraries: [TVItem]?
     var entries: [TVItem]?
     var nextOffset: Int?
+    var missing: String?
     var server: String?
     var credential: String?
     var stream: String?
@@ -93,6 +95,8 @@ final class TVSession {
     private(set) var libraries: [TVItem] = []
     private(set) var path: [TVItem] = []
     private(set) var entries: [TVItem] = []
+    private(set) var awaitingFolderIndex = false
+    private(set) var hasMissingItems = false
     private(set) var nextOffset: Int?
     /// The row that the focus belongs on after a load, unless the viewer has moved it meanwhile.
     private(set) var returnFocusID: String?
@@ -106,7 +110,7 @@ final class TVSession {
 
     /// Whether `entries` are what the server listed for `path`.
     private var loaded = false
-    private typealias Page = (path: [TVItem], entries: [TVItem], next: Int?, loaded: Bool)
+    private typealias Page = (path: [TVItem], entries: [TVItem], next: Int?, loaded: Bool, missing: Bool)
     /// A repeated choice must not replace the original page with its loading screen.
     private var returnPage: Page?
     /// What refusals have closed since the libraries were loaded, until it is listed again. The core
@@ -294,6 +298,7 @@ final class TVSession {
         libraries = []
         path = []
         entries = []
+        hasMissingItems = false
         nextOffset = nil
         loaded = false
         choices = []
@@ -340,6 +345,7 @@ final class TVSession {
         libraries = []
         path = []
         entries = []
+        hasMissingItems = false
         nextOffset = nil
         loaded = false
         resetNavigation()
@@ -391,12 +397,17 @@ final class TVSession {
             // During the first scan the core has no answer. After a failure it verifies
             // each offered item instead, keeping unverified titles out of every list.
             let deadline = ContinuousClock.now + .seconds(15)
+            awaitingFolderIndex = true
             status = "Checking libraries…"
             while current == epoch {
                 let reply = await send(["action": "folders"])
                 guard current == epoch else { return }
                 if reply.error != nil { _ = accept(reply, current); return }
-                if reply.folders == "later" || (reply.folders == "ready" && (reply.hiddenSet ?? 0) > 0) { break }
+                if reply.folders == "later" { break }
+                if reply.folders == "ready", (reply.hiddenSet ?? 0) > 0 {
+                    awaitingFolderIndex = false
+                    break
+                }
                 guard reply.folders == "loading", !Task.isCancelled, ContinuousClock.now < deadline else {
                     status = nil
                     error = "Could not check library folders. Try again shortly."
@@ -506,13 +517,14 @@ final class TVSession {
         let folder = TVClosedFolder(root: root.id, id: parent.id)
         let alreadyClosed = refused[folder] != nil
         let previous = (destination == path ? returnPage : nil)
-            ?? (path: path, entries: entries, next: nextOffset, loaded: loaded)
+            ?? (path: path, entries: entries, next: nextOffset, loaded: loaded, missing: hasMissingItems)
         returnPage = previous
         let current = begin("Loading \(parent.title)…")
         let music = root.collection?.lowercased() == "music"
         path = destination
         if offset == 0 {
             entries = []
+            hasMissingItems = false
             nextOffset = nil // The rest of a list stays on offer while it loads, and holds the focus.
         }
         loaded = false
@@ -543,6 +555,7 @@ final class TVSession {
         var seen = Set(entries.map(\.id))
         entries.append(contentsOf: page.filter { seen.insert($0.id).inserted })
         pages = offset == 0 ? 1 : pages + 1
+        hasMissingItems = hasMissingItems || reply.missing != nil
         nextOffset = reply.nextOffset
         loaded = true
         return true
@@ -557,12 +570,14 @@ final class TVSession {
         if open.count == page.path.count, page.loaded || open.isEmpty {
             path = open
             entries = page.entries.filter { !$0.folder || !gone($0) }
+            hasMissingItems = page.missing
             nextOffset = page.next
             loaded = page.loaded
             return true
         }
         path = open
         entries = []
+        hasMissingItems = false
         nextOffset = nil
         guard !open.isEmpty else { return true }
         guard await load(open, offset: 0) else { return false }

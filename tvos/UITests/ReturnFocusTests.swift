@@ -103,6 +103,13 @@ final class ReturnFocusTests: XCTestCase {
 
     func testLoadMoreGoesOnAtTheNewRowsAndBackReturnsToTheFolder() {
         enterShows()
+        for name in ["Show 033", "Show 034", "Show 035", "Show 036"] {
+            walk(to: name)
+            press(.down)
+            assertFocus("Load More", "reachable from \(name)")
+            press(.up)
+            assertFocus(name, "return to the same column")
+        }
         loadMore(after: "Show 036")
         assertFocus("Show 037", "the first new row")
         loadMore(after: "Show 072")

@@ -41,6 +41,7 @@ final class SessionTests: XCTestCase {
             }
             await session.pair()
             XCTAssertEqual(polls, 2)
+            XCTAssertEqual(session.awaitingFolderIndex, state != "ready")
             XCTAssertEqual(session.libraries, state == "unknown" ? [] : [root])
             XCTAssertEqual(session.error == nil, state != "unknown")
         }
@@ -155,6 +156,19 @@ final class SessionTests: XCTestCase {
         }
         await session.start()
         return session
+    }
+
+    @MainActor func testMissingNoticeFollowsTheFolderAcrossPages() async throws {
+        let session = try await browsing { [self] parent, offset in
+            guard parent == root.id else { return TVReply(entries: []) }
+            if offset == 0 { return TVReply(entries: [folder(1)], nextOffset: 2, missing: "Unavailable") }
+            return TVReply(entries: [folder(2)])
+        }
+        XCTAssertTrue(session.hasMissingItems)
+        await session.open([root], offset: 2)
+        XCTAssertTrue(session.hasMissingItems)
+        await session.open([root, folder(1)])
+        XCTAssertFalse(session.hasMissingItems)
     }
 
     @MainActor func testBackRestoresFolderOnThirdPage() async throws {

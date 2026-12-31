@@ -20,8 +20,8 @@ final class TVArtwork {
         return (try? JSONDecoder().decode(Selection.self, from: data))?.item
     }
 
-    func image(_ id: String, wide: Bool) async -> UIImage? {
-        let key = (wide ? "wide:" : "cover:") + id
+    func image(_ id: String, wide: Bool, tag: String? = nil) async -> UIImage? {
+        let key = (wide ? "wide:" : "cover:") + id + ":" + (tag ?? "")
         if let hit = cache.object(forKey: key as NSString) { return hit }
         if let existing = requests[key] { return await existing.value }
         // A background must never wait for an entire shelf of posters.
@@ -55,6 +55,7 @@ struct TVPicture: View {
     var wide = false
     var enabled = true
     var fallbackID: String?
+    var tag: String?
     @State private var image: UIImage?
     @State private var softened = false
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -68,11 +69,11 @@ struct TVPicture: View {
                     .accessibilityHidden(true)
             }
         }
-        .task(id: id) {
+        .task(id: id + ":" + (tag ?? "")) {
             if wide {
                 do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             } else { image = nil }
-            var next = enabled ? await artwork.image(id, wide: wide) : nil
+            var next = enabled ? await artwork.image(id, wide: wide, tag: tag) : nil
             guard !Task.isCancelled else { return }
             let needsStill = wide && next == nil && enabled
             if needsStill { next = await artwork.image(id, wide: false) }
