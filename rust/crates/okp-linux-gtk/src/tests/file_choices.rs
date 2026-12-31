@@ -1302,3 +1302,67 @@ fn utf16_import_preserves_the_first_letter_and_the_file_label() {
     }
     assert_eq!(results, [text; 4]);
 }
+
+/// The page of Settings and the small window stay open while another subtitle is chosen.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_step_of_an_open_page_goes_on_from_the_subtitle_that_is_on() {
+    fn all<T: glib::object::IsA<gtk::Widget>>(
+        widget: &impl glib::object::IsA<gtk::Widget>,
+    ) -> Vec<T> {
+        let mut found = Vec::new();
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            found.extend(widget.downcast_ref::<T>().cloned());
+            found.extend(all(&widget));
+            child = widget.next_sibling();
+        }
+        found
+    }
+    on_gtk_thread(|| {
+        let player = Player::new();
+        player.own();
+        player.queue(&[0]);
+        let app = crate::tests::test_application();
+        let window = gtk::ApplicationWindow::builder().application(&app).build();
+        let toast = Rc::new(StatusToast::new());
+        let page = settings_subtitles_page(&window, Rc::clone(&player.state), toast);
+        let small = compact_subtitle_delay_row(&player.state);
+        let plus = |row: &gtk::Box| {
+            let buttons = all::<gtk::Button>(row).into_iter();
+            let mut plus = buttons.filter(|it| {
+                it.label().as_deref() == Some("+50 ms")
+                    || it.tooltip_text().is_some_and(|it| it.contains("later"))
+            });
+            plus.next().unwrap()
+        };
+        let shows = |row: &gtk::Box, text: &str| {
+            assert!(
+                all::<gtk::Label>(row).iter().any(|it| it.text() == text),
+                "{text}"
+            );
+        };
+        let choose = |id| assert!(pick_track(&player.state, TrackSlot::Subtitle, Some(id)));
+        let delay = || crate::file_choices::subtitle_delay(&player.state.borrow());
+        choose(1);
+        adjust_subtitle_delay(&player.state, 1.0);
+        for (row, id, wanted) in [(&page, 2, 0.05), (&small, 1, 1.05)] {
+            choose(id);
+            let before = subtitle_delay::format_label(wanted - 0.05);
+            for row in [&page, &small] {
+                shows(row, &before);
+            }
+            plus(row).emit_clicked();
+            okp_test_fixtures::assert_close(delay(), wanted, 1e-6);
+            // At once and before the engine has told of the one before.
+            plus(row).emit_clicked();
+            okp_test_fixtures::assert_close(delay(), wanted + 0.05, 1e-6);
+            for row in [&page, &small] {
+                shows(row, &subtitle_delay::format_label(wanted + 0.05));
+            }
+            player.until("the engine has it", || {
+                (player.shown().subtitle_delay - wanted - 0.05).abs() < 1e-6
+            });
+        }
+    });
+}

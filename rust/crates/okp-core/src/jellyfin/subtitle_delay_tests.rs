@@ -427,6 +427,59 @@ fn what_an_older_player_moves_while_the_film_is_open_is_kept() {
     }
 }
 
+/// Only a second subtitle is on, and another one is chosen after an older player has moved the first.
+#[test]
+fn what_an_older_player_moves_goes_to_the_second_that_was_on() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut player = Player::film_of(folder.path());
+    player.choose(None);
+    player.choose_second(Some(2));
+    player.set_delay(1.0);
+    player.rests();
+    let mut entry = on_disk(folder.path());
+    assert_eq!(entry["delay"], 1.0, "of the one that is on alone");
+    entry["delay"] = json!(3.0);
+    entry["used"] = json!(time());
+    write(folder.path(), &entry);
+    player.choose_second(Some(3));
+    let entry = on_disk(folder.path());
+    assert_eq!(
+        (&entry["delay"], &entry["delayOf"]),
+        (&json!(0.0), &json!("s:7:rus:0"))
+    );
+    player.rests();
+    let mut player = Player::film_of(folder.path());
+    player.choose_second(None);
+    for (id, wanted) in [(2, 3.0), (3, 0.0)] {
+        player.choose(Some(id));
+        assert_eq!(player.now.delay, wanted, "{id}");
+    }
+}
+
+/// The engine has not answered when the next episode opens, which has the same numbers.
+#[test]
+fn a_second_subtitle_that_was_asked_for_is_not_that_of_the_next_film() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut player = Player::film_of(folder.path());
+    player.choose(None);
+    player.at_once = false;
+    player.choose_second(Some(3));
+    player.waiting.clear();
+    player.at_once = true;
+    player.film("next");
+    player.open(&["fra"]);
+    player.arrive_all(&[HEBREW, RUSSIAN]);
+    player.now.selected = None;
+    player.now.other = Some(2);
+    player.now.asked_delay = -2.0;
+    player.now.delay = -2.0;
+    player.memory.asked(Request::Delay, &player.now);
+    player.rests();
+    let kept = player.memory.choices.choice("next").unwrap();
+    let kept: Vec<_> = kept.delays.unwrap().into_iter().collect();
+    assert_eq!(kept, [("s:4:heb:0".to_owned(), -2.0)]);
+}
+
 /// The engine still tells of the one before, twice.
 #[test]
 fn a_step_right_after_another_second_subtitle_is_of_that_one() {

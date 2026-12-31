@@ -733,6 +733,7 @@ pub(crate) fn follow_delays(state: &mut PlayerState) {
             Ok(()) => state.choices.file.chosen.subtitle_delay = Some(delay),
             Err(error) => eprintln!("Failed to give the subtitle its delay: {error}"),
         }
+        refresh_delay_labels(state);
     }
 }
 
@@ -986,6 +987,7 @@ fn carry_out(state: &mut PlayerState, actions: Vec<SubtitleAction>) {
             eprintln!("Failed to give the film its subtitles: {error}");
         }
     }
+    refresh_delay_labels(state);
 }
 
 /// [`playing`] right after a command: the next film can be there before the event pump has seen

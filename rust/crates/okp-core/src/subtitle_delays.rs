@@ -241,7 +241,8 @@ impl SubtitleDelays {
         if known != now {
             self.delays.retain(|it, _| !known.contains(it));
         }
-        if now.len() == 1 && delay == 0.0 {
+        // Half of a kind would say nothing, so one that is larger than the limit is not kept at all.
+        if now.len() == 1 && delay == 0.0 || now.len() > LIMIT {
             self.delays.remove(&name);
             return;
         }
@@ -502,6 +503,11 @@ mod tests {
             }
             assert_eq!(delays.get(&film[LIMIT - 1], &film), delay);
         }
+        // A kind that does not fit is not kept, not even in part.
+        let many: Vec<_> = (0..=LIMIT as i32).map(|it| server(it, "all", 0)).collect();
+        let mut full = delays.clone();
+        full.set(&many[0], 1.0, &many);
+        assert_eq!(full, delays);
         // One more takes the place of a pair and not of half of one.
         let mut more = film.clone();
         more.push(server(500, "new", 0));

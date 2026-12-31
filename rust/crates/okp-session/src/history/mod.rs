@@ -999,7 +999,8 @@ impl SessionHistory {
     }
 
     /// Fold in the session state after the engine's latest report, collect
-    /// what the writer did, and save if a change has waited long enough.
+    /// what the writer did, and save if a change has waited long enough. Returns the second
+    /// subtitle, or none, that came back with a file that has loaded.
     pub(crate) fn refresh(
         &mut self,
         report: Report<'_>,
@@ -1008,7 +1009,7 @@ impl SessionHistory {
         queue: &mut Coalescer,
         now: Instant,
         before_subtitles: &mut dyn FnMut(&FileChoices),
-    ) {
+    ) -> Option<Option<i64>> {
         let snapshot = machine.snapshot();
         let title = match (&self.current, report.title) {
             (Some(current), Some(title)) => Some(engine_title_update(&current.source, title)),
@@ -1033,8 +1034,9 @@ impl SessionHistory {
                 current.loaded_choices = Some(choices.clone());
                 choices.subtitle_delay = None;
             }
-            apply_file_choices(&choices, &snapshot.tracks, engine, queue, before_subtitles);
+            return apply_file_choices(&choices, &snapshot.tracks, engine, queue, before_subtitles);
         }
+        None
     }
 
     /// Collect what the writer did, follow the current media through what the
@@ -2303,13 +2305,14 @@ impl FileChoices {
     }
 }
 
+/// Returns the second subtitle, or none, that the engine has taken.
 fn apply_file_choices(
     choices: &Preferences,
     tracks: &[TrackInfo],
     engine: &dyn Engine,
     queue: &mut Coalescer,
     before_subtitles: &mut dyn FnMut(&FileChoices),
-) {
+) -> Option<Option<i64>> {
     let choices = FileChoices::for_loaded_file(choices, |kind, id| {
         tracks
             .iter()
@@ -2324,9 +2327,11 @@ fn apply_file_choices(
             forward(engine, &Command::SelectTrack { kind, id }, queue);
         }
     }
-    if let Some(target) = choices.secondary_subtitle
+    let mut second = choices.secondary_subtitle;
+    if let Some(target) = second
         && let Err(message) = engine.select_secondary_subtitle(target)
     {
+        second = None;
         queue.push(Event::Error {
             kind: ErrorKind::CommandFailed,
             message,
@@ -2348,6 +2353,7 @@ fn apply_file_choices(
             queue,
         );
     }
+    second
 }
 
 /// Hand the engine a command the session issues on its own behalf.

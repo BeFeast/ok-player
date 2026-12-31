@@ -384,6 +384,11 @@ impl SubtitleChoices {
         Some(Choice::of_entry(&entry))
     }
 
+    /// The second subtitle that is kept for the film.
+    pub(super) fn has_second(&self, film: Option<&str>) -> Option<(Pick, u8)> {
+        self.choice(film?)?.of(Place::Second)
+    }
+
     pub(super) fn keep_pick(&mut self, place: Place, film: &str, pick: Pick, rank: u8) {
         let known = self.choice(film).and_then(|it| it.of(place));
         if known != Some((pick.clone(), rank)) {

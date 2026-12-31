@@ -3004,6 +3004,7 @@ pub(crate) fn save_current_preferences_with_subtitle_delay(
 ) {
     save_current_preferences_impl(state, Some(subtitle_delay), None, None);
     crate::file_choices::delay_asked(&mut state.borrow_mut());
+    refresh_delay_labels(&mut state.borrow_mut());
 }
 
 /// Persist the subtitle scale just sent to mpv instead of re-reading the asynchronous observed

@@ -3603,8 +3603,7 @@ impl State {
         let first = shown.find(|it| Some(it.id) != second).map(|it| it.id);
         let (tracks, generation) = (&self.tracks, self.source_generation);
         let direction = &mut self.text_direction;
-        let mut second_back = None;
-        self.history.refresh(
+        let second_back = self.history.refresh(
             Report {
                 loaded,
                 end_failed: self.end_failed,
@@ -3616,7 +3615,6 @@ impl State {
             &mut self.queue,
             now,
             &mut |chosen| {
-                second_back = chosen.secondary_subtitle;
                 if (chosen.subtitle, chosen.secondary_subtitle) == (None, None)
                     || !engine.offers_subtitle_text_direction()
                 {
@@ -9826,7 +9824,7 @@ impl State {
         let (tracks, [mut first, mut second]) = self.open_subtitles();
         // The engine tells of what it was asked for a moment later.
         if let Some((asked, at)) = self.file_delays.asked {
-            if asked == first || at.elapsed() > FileDelays::ANSWERS {
+            if asked == first || at.elapsed() > crate::tracks::ANSWERS {
                 self.file_delays.asked = None;
             } else {
                 first = asked;
@@ -9891,7 +9889,10 @@ impl State {
         if let Some(seconds) = answer.delay {
             let command = Command::SetSubtitleDelay { seconds };
             match engine.forward(&command, 0) {
-                Ok(_) => self.tracks.forwarded(&command),
+                Ok(_) => {
+                    self.tracks.forwarded(&command);
+                    self.queue.push_once(Event::SubtitlesChanged {});
+                }
                 Err(message) => self.queue.push(Event::Error {
                     kind: ErrorKind::CommandFailed,
                     message,
@@ -11189,11 +11190,6 @@ struct FileDelays {
     chosen: bool,
 }
 
-impl FileDelays {
-    /// By then the engine has the track, or has refused it.
-    const ANSWERS: Duration = Duration::from_secs(2);
-}
-
 /// The film of a server has rules of its own for its subtitles.
 pub(crate) fn is_server_film(source: &PlaylistItem) -> bool {
     matches!(source, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url))
@@ -11444,6 +11440,7 @@ mod tests {
         loads: AtomicI64,
         listener: Mutex<Option<ChangeListener>>,
         refuse_with: Mutex<Option<String>>,
+        refuse_second: AtomicBool,
         observations: AtomicUsize,
         dropped: AtomicBool,
         /// The render side: the installed update callback, whether a frame is
@@ -11786,6 +11783,9 @@ mod tests {
         }
 
         fn select_secondary_subtitle(&self, id: Option<i64>) -> Result<(), String> {
+            if self.0.refuse_second.load(Ordering::Acquire) {
+                return Err("no second subtitle".to_owned());
+            }
             if let Some(message) = lock(&self.0.refuse_with).take() {
                 return Err(message);
             }

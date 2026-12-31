@@ -892,6 +892,41 @@ fn primary_command(id: Option<i64>) -> Command {
     }
 }
 
+/// #1880. The film comes back with only a second subtitle, which the engine refuses or never tells of.
+#[test]
+fn a_second_subtitle_that_does_not_come_back_gets_no_delay() {
+    for refused in [true, false] {
+        let dir = unique_temp_dir("okp-session-second-refused");
+        let (session, handle) = session_with_profile(dir.path());
+        let source = "/media/test.mkv";
+        let tracks = |second| {
+            vec![
+                mpv_sub(1, "en", "subrip", false, None, false),
+                mpv_sub(2, "he", "subrip", false, None, second),
+            ]
+        };
+        let delay = |seconds| Command::SetSubtitleDelay { seconds };
+        load_file(&session, &handle, source, tracks(false));
+        let second = SubtitleAction::SelectSecondary { id: Some(2) };
+        subtitle_action(&session, second);
+        handle.publish(|obs| obs.tracks = tracks(true), vec![]);
+        session.dispatch(&delay(1.0));
+        load_file(&session, &handle, "/media/Other.mkv", vec![]);
+        handle.refuse_second.store(refused, Ordering::Release);
+        load_file(&session, &handle, source, tracks(false));
+        if !refused {
+            std::thread::sleep(crate::tracks::ANSWERS + Duration::from_millis(100));
+        }
+        sub_settings(&session);
+        // Nothing is on, so this one waits for the first subtitle that is chosen.
+        session.dispatch(&delay(3.0));
+        session.dispatch(&primary_command(Some(1)));
+        assert_eq!(sub_settings(&session).delay.value, 3.0, "{refused}");
+        session.dispatch(&primary_command(Some(2)));
+        assert_eq!(sub_settings(&session).delay.value, 1.0, "{refused}");
+    }
+}
+
 /// #1880. Nothing of this waits for the engine to tell which subtitle is on.
 #[test]
 fn a_delay_right_after_the_choice_of_a_subtitle_is_of_that_one() {

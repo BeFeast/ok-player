@@ -741,8 +741,12 @@ impl SubtitleMemory {
     /// does not play the film.
     pub fn settle(&mut self, now: Option<&Playing>) {
         self.first.settle(&mut self.choices, now);
-        let of_second = now.map(Playing::of_second);
-        self.second.settle(&mut self.choices, of_second.as_ref());
+        match now {
+            Some(now) => self.with_second(now, None, |second, choices, now| {
+                second.settle(choices, Some(now));
+            }),
+            None => self.second.settle(&mut self.choices, None),
+        }
         self.choices.save();
     }
 
@@ -781,13 +785,13 @@ impl SubtitleMemory {
                 self.first
                     .leaves(&mut self.choices, now, &Request::Track(id));
             }
+            self.first.begin(&mut self.choices, now);
             self.first.second_asked = Some((id, Rules::ANSWERS));
             let first = self.first.observe(&mut self.choices, now, sample_delay);
             let request = Request::Track(id);
-            let now_second = now.of_second();
-            let second = self
-                .second
-                .asked(&mut self.choices, request, &now_second, sample_delay);
+            let second = self.with_second(now, Some(id), |second, choices, now| {
+                second.asked(choices, request, now, sample_delay)
+            });
             return self.both(now, first, second);
         }
         if request != Request::Delay {
@@ -796,9 +800,9 @@ impl SubtitleMemory {
         let first = self
             .first
             .asked(&mut self.choices, request, now, sample_delay);
-        let second = self
-            .second
-            .observe(&mut self.choices, &now.of_second(), sample_delay);
+        let second = self.with_second(now, None, |second, choices, now| {
+            second.observe(choices, now, sample_delay)
+        });
         self.both(now, first, second)
     }
 
@@ -807,8 +811,9 @@ impl SubtitleMemory {
     pub fn asked_away(&mut self, request: &Request, last: &Playing) {
         match request {
             Request::Second(id) => {
-                let last = last.of_second();
-                self.second.asked_away(&mut self.choices, *id, &last);
+                self.with_second(last, Some(*id), |second, choices, last| {
+                    second.asked_away(choices, *id, last);
+                });
             }
             Request::Track(id) => {
                 self.second.gives_way();
@@ -816,6 +821,31 @@ impl SubtitleMemory {
             }
             Request::File(_) | Request::Delay => {}
         }
+    }
+
+    /// What the second place does now, `asked` for something or not. Without a first subtitle the
+    /// delay is that of the second, so the other one is told before it is written down whose place
+    /// that is, and after.
+    fn with_second<T>(
+        &mut self,
+        now: &Playing,
+        asked: Option<Option<i64>>,
+        does: impl FnOnce(&mut Rules, &mut SubtitleChoices, &Playing) -> T,
+    ) -> T {
+        let of_second = now.of_second();
+        let is_alone = now.selected.is_none();
+        let writes = is_alone && (asked.is_some() || self.second.confirms(&of_second));
+        if writes {
+            self.first.take_over_delays(&mut self.choices, now);
+        }
+        // Read only when something is written: this runs with every poll.
+        let kept = |choices: &SubtitleChoices| choices.has_second(now.film.key());
+        let before = writes.then(|| kept(&self.choices));
+        let done = does(&mut self.second, &mut self.choices, &of_second);
+        if before.is_some_and(|before| before != kept(&self.choices)) {
+            self.first.chosen(&mut self.choices, now, None);
+        }
+        done
     }
 
     /// Whether what the viewer chose for the first place has ended the wait of the second one.
@@ -842,9 +872,9 @@ impl SubtitleMemory {
             self.first.second_asked = waits.then(|| (id, looks - 1));
         }
         let first = self.first.observe(&mut self.choices, now, sample_delay);
-        let second = self
-            .second
-            .observe(&mut self.choices, &now.of_second(), sample_delay);
+        let second = self.with_second(now, None, |second, choices, now| {
+            second.observe(choices, now, sample_delay)
+        });
         self.both(now, first, second)
     }
 
@@ -1283,6 +1313,7 @@ impl Rules {
                 return self.playback.insert(playback);
             }
             self.write_delay(choices);
+            self.second_asked = None;
             let again = playback.is_retried_by(now);
             let delay = playback.asked_delay.filter(|_| again);
             let delays = Delays {
@@ -1508,6 +1539,14 @@ impl Rules {
         if ready {
             playback.wish.by_language(now, actions);
         }
+    }
+
+    /// Whether the engine has what was asked for, so that it is written down now.
+    fn confirms(&self, now: &Playing) -> bool {
+        let playback = self.playback.as_ref().filter(|it| it.is_of(now));
+        playback.is_some_and(|it| {
+            it.owed || matches!(&it.asked, Some(Request::Track(id)) if now.selected == *id)
+        })
     }
 
     /// Keep what was asked for when the engine has it, once.
