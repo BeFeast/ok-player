@@ -3521,6 +3521,7 @@ pub(crate) fn install_resize_frame(
     content.set_overflow(gtk::Overflow::Hidden);
     layer.set_child(Some(content));
     window_frame::add_outline(&layer);
+    layer.add_overlay(&window_frame::always_drawn());
     for grip in grips {
         layer.add_overlay(grip);
     }

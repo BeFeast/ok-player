@@ -16,6 +16,23 @@ pub(crate) fn custom_title(window: &impl IsA<gtk::Window>) {
     window.set_decorated(wayland);
 }
 
+/// Something for GTK to draw, whatever else is on the window (#1923).
+///
+/// GTK draws a window only when that comes to anything at all. Over a film on its own Wayland surface
+/// the window can be all see-through: the controls have faded and nothing else is open. Then GTK draws
+/// nothing, and what it drew before stays: the screen of the last song lies over the film until the
+/// mouse brings the controls back. One pixel without a colour is enough.
+pub(crate) fn always_drawn() -> gtk::DrawingArea {
+    let point = gtk::DrawingArea::new();
+    point.set_content_width(1);
+    point.set_content_height(1);
+    point.set_halign(gtk::Align::Start);
+    point.set_valign(gtk::Align::Start);
+    point.set_can_target(false);
+    point.set_draw_func(|_, _, _, _| {});
+    point
+}
+
 /// Whether the desktop, not the application, owns the minimize, maximize and close buttons.
 /// Desktops that decorate windows themselves (a tiling compositor's titlebar plugin, for
 /// one) publish an empty `gtk-decoration-layout`, exactly as GTK's own header bars read it.
@@ -103,4 +120,48 @@ pub(crate) fn add_outline(layer: &gtk::Overlay) {
     outline.add_css_class("okp-window-outline");
     outline.set_can_target(false);
     layer.add_overlay(&outline);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{on_gtk_thread, settle_main_loop};
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_window_with_nothing_on_it_is_drawn_all_the_same() {
+        on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(320)
+                .default_height(180)
+                .build();
+            let content = gtk::Overlay::new();
+            let screen = gtk::Label::new(Some("No lyrics found"));
+            content.add_overlay(&screen);
+            crate::window::install_resize_frame(&window, &content, &[]);
+            window.present();
+            settle_main_loop(40);
+            let layer = window.child().unwrap();
+            // As in a window that fills the screen.
+            let mut child = layer.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if widget.has_css_class("okp-window-outline") {
+                    widget.set_visible(false);
+                }
+            }
+            let drawn = || {
+                settle_main_loop(40);
+                let snapshot = gtk::Snapshot::new();
+                gtk::WidgetPaintable::new(Some(&layer)).snapshot(&snapshot, 320.0, 180.0);
+                snapshot.to_node().is_some()
+            };
+            assert!(drawn());
+            screen.set_visible(false);
+            assert!(
+                drawn(),
+                "GTK would leave the screen of the song where it was"
+            );
+        });
+    }
 }
