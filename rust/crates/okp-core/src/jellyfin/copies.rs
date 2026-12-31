@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 /// How long after one word of the end the next one follows, while a part is still asked for.
 const AGAIN: Duration = Duration::from_millis(100);
-/// No answer takes longer.
+/// The same while the server cannot be reached.
+const AWAY: Duration = Duration::from_millis(500);
+/// No answer takes longer. By then the server has ended the copy by itself.
 const MOST: Duration = Duration::from_secs(60);
 
 pub(super) struct FilmCopy {
@@ -35,8 +37,8 @@ impl FilmCopy {
         (!self.over.load(Ordering::Acquire)).then(request)
     }
 
-    /// Returns once the server has ended the copy. `tell` asks it to.
-    pub(super) fn end(&self, tell: impl Fn()) {
+    /// Returns once the server has ended the copy. `tell` asks it to, and says whether it has heard.
+    pub(super) fn end(&self, tell: impl Fn() -> bool) {
         self.over.store(true, Ordering::Release);
         let since = Instant::now();
         while !self.is_free() && since.elapsed() < MOST {
@@ -44,7 +46,9 @@ impl FilmCopy {
             std::thread::sleep(AGAIN);
         }
         // Nothing can begin it any more. The last request may have done so after the word before.
-        tell();
+        while !tell() && since.elapsed() < MOST {
+            std::thread::sleep(AWAY);
+        }
     }
 
     /// Whether nothing is asked for.
@@ -78,8 +82,9 @@ mod tests {
             }
         }
 
-        fn end(&self) {
+        fn end(&self) -> bool {
             self.runs.store(false, Ordering::Release);
+            true
         }
     }
 
@@ -98,6 +103,17 @@ mod tests {
         assert_eq!(server.starts.load(Ordering::Acquire), 1);
         assert!(!server.runs.load(Ordering::Acquire));
         assert!(copy.ask(|| ()).is_none());
+    }
+
+    /// A film goes on in another copy when the server is back, and the one before ran on meanwhile.
+    #[test]
+    fn a_server_that_was_away_hears_of_the_end_later() {
+        let (server, copy) = (Server::default(), FilmCopy::new(String::new()));
+        copy.ask(|| server.part(0, 0));
+        let tries = AtomicUsize::new(0);
+        copy.end(|| tries.fetch_add(1, Ordering::AcqRel) == 2 && server.end());
+        assert!(!server.runs.load(Ordering::Acquire));
+        assert_eq!(tries.load(Ordering::Acquire), 3);
     }
 
     /// The server hears of the end just before a request begins the copy, which is answered soon.

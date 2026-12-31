@@ -720,13 +720,14 @@ impl Server {
             // already started.
             move |copy: &FilmCopy| {
                 copy.end(|| {
-                    let _ = owner
+                    let answer = owner
                         .agent()
                         .delete(format!("{}/Videos/ActiveEncodings", owner.base))
                         .header("Authorization", owner.auth.clone())
                         .query("deviceId", device.to_string())
                         .query("playSessionId", &copy.session)
                         .call();
+                    matches!(answer, Ok(_) | Err(ureq::Error::StatusCode(_)))
                 });
             }
         };

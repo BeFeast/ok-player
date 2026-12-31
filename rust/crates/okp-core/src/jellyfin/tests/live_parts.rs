@@ -471,6 +471,52 @@ fn a_film_is_watched() {
     stop(&mut client);
 }
 
+/// The server cannot be reached for a while in the middle of a film, and the player asks again each
+/// second. Whoever runs it cuts the connection at `AWAY`, and counts at `HOLD`.
+#[test]
+#[ignore = "needs a Jellyfin server"]
+fn a_server_that_is_away_is_measured() {
+    let mut client = signed_in();
+    let root = std::env::var("OKP_JELLYFIN_ROOT").unwrap();
+    let list = json!({"action":"children","root":root,"parent":root,"offset":0});
+    let film = request(&mut client, list)["entries"][0]["video"]["id"].clone();
+    let reply = request(
+        &mut client,
+        json!({"action":"tvplay","id":film,"start":0.0}),
+    );
+    let url = reply["stream"].as_str().unwrap();
+    let origin = &url[..url[7..].find('/').unwrap() + 7];
+    let text = |uri: &str| String::from_utf8(load(uri)).unwrap();
+    let main = text(&format!("{origin}{}", text(url).lines().last().unwrap()));
+    let (parts, _) = listed(&main);
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .build()
+        .new_agent();
+    let (mut failed, mut came) = (0, 0);
+    let begun = std::time::Instant::now();
+    for (index, path) in parts.iter().enumerate().take(20) {
+        if index == 2 {
+            println!("AWAY");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        while begun.elapsed().as_secs() < 90 {
+            let answer = agent.get(format!("{origin}{path}")).call();
+            if answer.is_ok_and(|mut it| it.body_mut().read_to_vec().is_ok_and(|it| !it.is_empty()))
+            {
+                came += 1;
+                break;
+            }
+            failed += 1;
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    println!("OUT and back: {failed} tries failed, {came} of 20 parts came");
+    println!("HOLD");
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    stop(&mut client);
+}
+
 /// Ten steps back, one part each, as fast as they are pressed. Whoever runs it looks at the server
 /// between `HOLD` and the end.
 #[test]

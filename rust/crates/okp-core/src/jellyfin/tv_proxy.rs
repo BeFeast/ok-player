@@ -540,23 +540,19 @@ impl Asking {
         self.copy.is_some() && begins < self.from && !has_come
     }
 
-    fn answered(&mut self, part: usize, has_come: bool) {
-        if let Some(at) = self.open.iter().position(|open| *open == part) {
-            self.open.remove(at);
-        }
-        if !has_come {
-            // Nobody knows whether the server has begun there, or at the next one that was asked for.
-            self.from = self.from.max(part + 1);
-        }
-    }
-
     /// Another copy begins, in a play session without any files.
     fn begin(&mut self, part: usize, begins: usize) {
-        self.restarts += 1;
+        self.forget();
         (self.copy, self.from) = (Some(part), begins);
-        self.came.clear();
-        self.open.clear();
-        self.line = Arc::default();
+    }
+
+    /// The next part that is asked for begins another copy, whichever that is.
+    fn forget(&mut self) {
+        *self = Self {
+            last: self.last,
+            restarts: self.restarts + 1,
+            ..Self::default()
+        };
     }
 
     /// Whether the player still wants `part`: it is the last one that it asked for, or that follows.
@@ -604,6 +600,11 @@ const JUMP_WAITS: Duration = Duration::from_millis(600);
 /// Further ahead than that the server begins another copy by itself, unless the one that runs is
 /// close by then. Its first part takes about a second where the server copies slowly.
 const FAR_JUMP_WAITS: Duration = Duration::from_millis(1500);
+/// How often a part is asked for that does not come, or for which another copy has begun.
+const TRIES: usize = 4;
+const TRY_AGAIN: Duration = Duration::from_millis(300);
+/// A server that takes longer than this to fail is not asked again.
+const TRIES_LAST: Duration = Duration::from_secs(3);
 /// How many requests of the player may wait at the same time.
 const MOST_REQUESTS: usize = 32;
 
@@ -758,8 +759,9 @@ impl Session {
         let begins = earlier.as_deref().and_then(tv_parts::number);
         let begins = begins.unwrap_or(part);
         // Again for each copy that is begun meanwhile, for this part or for one beside it.
+        let since = Instant::now();
         let mut next = self.first_attempt(part, begins, far);
-        for _ in 0..4 {
+        for tries in 1..=TRIES {
             let attempt = next.take();
             let Some(attempt) = attempt.or_else(|| self.attempt(part, begins, far)) else {
                 break;
@@ -804,22 +806,29 @@ impl Session {
             let has_come = matches!(&answer, Some(Ok(response)) if response.status().is_success());
             let mut asking = self.asking.lock().unwrap();
             if asking.restarts == restarts {
-                if !is_reached {
-                    // From here ffmpeg would count wrong. It keeps its place: the server may not
-                    // have begun yet, and the next one in line would begin it further on.
-                    let same = Attempt {
+                if has_come {
+                    if let Some(at) = asking.open.iter().position(|open| *open == part) {
+                        asking.open.remove(at);
+                    }
+                    asking.copy = asking.copy.max(Some(part));
+                    asking.came.extend([begins, part]);
+                    return answer.unwrap_or(Err(Failure::Unavailable));
+                }
+                let is_wanted = asking.wants_again(part) && !self.done.load(Ordering::Acquire);
+                let can_begin = self.anew.is_some() || earlier.is_some();
+                if tries < TRIES && can_begin && is_wanted && since.elapsed() < TRIES_LAST {
+                    // It keeps its place. The server may not have begun yet, and the next one in
+                    // line would begin the copy further on.
+                    drop(asking);
+                    next = Some(Attempt {
                         restarts,
                         patience,
                         get,
-                    };
-                    next = Some(same);
+                    });
+                    thread::sleep(TRY_AGAIN);
                     continue;
                 }
-                asking.answered(part, has_come);
-                if has_come {
-                    asking.copy = asking.copy.max(Some(part));
-                    asking.came.extend([begins, part]);
-                }
+                self.lose(&mut asking);
                 return answer.unwrap_or(Err(Failure::Unavailable));
             }
             // The copy that it waited for was ended. What came of it is still right, unless the
@@ -831,8 +840,12 @@ impl Session {
                 break;
             }
         }
-        if next.is_some() {
-            self.asking.lock().unwrap().answered(part, false);
+        // A copy that was begun for this part, and it is not asked for any more.
+        if let Some(attempt) = next {
+            let mut asking = self.asking.lock().unwrap();
+            if asking.restarts == attempt.restarts {
+                self.lose(&mut asking);
+            }
         }
         Err(Failure::Unavailable)
     }
@@ -868,6 +881,9 @@ impl Session {
             }
             self.begin(asking, anew, part, begins);
         }
+        if asking.copy.is_none() {
+            (asking.copy, asking.from) = (Some(part), begins);
+        }
         Some(self.in_line(asking, part, far))
     }
 
@@ -887,6 +903,24 @@ impl Session {
     /// Under the lock of `asking`, so that a request is never for one copy and asked of another.
     fn begin(&self, asking: &mut Asking, anew: &Anew, part: usize, begins: usize) {
         asking.begin(part, begins);
+        self.renew(anew);
+    }
+
+    /// Nobody knows where the server has begun, after a part that did not come. Whatever is asked
+    /// for next begins another copy, and so does what waits in line now.
+    fn lose(&self, asking: &mut Asking) {
+        if self.done.load(Ordering::Acquire) {
+            return; // the copy is being ended
+        }
+        if let Some(anew) = &self.anew {
+            asking.forget();
+            self.renew(anew);
+        } else {
+            asking.open.clear();
+        }
+    }
+
+    fn renew(&self, anew: &Anew) {
         let (get, end) = anew();
         *self.get.lock().unwrap() = get;
         let mut ends = self.ends.lock().unwrap();
@@ -2535,16 +2569,33 @@ mod tests {
             assert!(wanted.join().unwrap());
         });
         assert_eq!(film.asked(), ["11", "11", "12", "13"]);
-        // Without an earlier part the player hears of it, and asks again.
         film.fails.store(1, Ordering::Release);
         thread::scope(|scope| {
             let wanted = scope.spawn(|| film.plays(39));
             thread::sleep(Duration::from_millis(80));
             assert!(film.plays(40));
-            assert!(!wanted.join().unwrap());
+            assert!(wanted.join().unwrap(), "the player hears nothing of it");
         });
-        assert!(film.plays(39));
-        assert_eq!(film.asked(), ["39", "40", "anew", "39"]);
+        assert_eq!(film.asked(), ["39", "39", "40"]);
+    }
+
+    /// Where the server has begun is not known then, and what waits may be in any order.
+    #[test]
+    fn a_part_that_does_not_come_at_all_takes_its_copy_with_it() {
+        let film = Copying::start(even_keys(), 0.0, 99, Duration::ZERO);
+        assert!(film.plays(0) && film.plays(39));
+        film.asked();
+        film.fails.store(TRIES, Ordering::Release);
+        thread::scope(|scope| {
+            let lost = scope.spawn(|| film.plays(10));
+            thread::sleep(Duration::from_millis(60));
+            let next = scope.spawn(|| film.plays(12));
+            thread::sleep(Duration::from_millis(60));
+            assert!(film.plays(11));
+            assert!(next.join().unwrap() && !lost.join().unwrap());
+        });
+        assert_eq!(film.asked()[..6], ["anew", "10", "10", "10", "10", "anew"]);
+        assert!(film.plays(10));
     }
 
     /// Two parts that the player asks for in the wrong order are no jump.
