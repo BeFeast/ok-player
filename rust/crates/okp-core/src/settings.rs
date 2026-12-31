@@ -191,9 +191,13 @@ pub struct SubtitleSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
     /// Preferred subtitle language(s) passed to mpv `slang` (comma-separated ISO codes);
-    /// absent means Auto (file default).
+    /// absent means that only the last choice counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_language: Option<String>,
+    /// The language of the subtitles that the viewer chose last, or `off`
+    /// (see [`crate::hand_picked_tracks::LastSubtitle`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_choice: Option<String>,
     /// Whether same-stem and tagged external sidecar subtitles load automatically.
     /// Absent means enabled (the default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +210,7 @@ impl SubtitleSettings {
             && self.position.is_none()
             && self.style.is_none()
             && self.default_language.is_none()
+            && self.last_choice.is_none()
             && self.auto_load_external.is_none()
     }
 }
@@ -712,6 +717,7 @@ impl WindowsSettings {
                 position: self.subtitle_position,
                 style: self.subtitle_style,
                 default_language: None,
+                last_choice: None,
                 auto_load_external: None,
             },
             appearance: AppearanceSettings {
@@ -1095,6 +1101,7 @@ mod tests {
                 position: Some(90),
                 style: text("Contrast"),
                 default_language: text("ru"),
+                last_choice: text("he"),
                 auto_load_external: Some(false),
             },
             appearance: AppearanceSettings {

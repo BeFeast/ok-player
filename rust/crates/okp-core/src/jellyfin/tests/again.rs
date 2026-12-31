@@ -407,6 +407,7 @@ fn what_was_chosen_on_the_page_holds_until_the_viewer_changes_it() {
     let mut client = host.client(&dir, false);
     let selection = json!({"audio":5,"subtitle":4});
     let stream = play(&mut client, Some(selection));
+    assert!(names_subtitles(&stream), "on the page");
     let first = load_options(&stream, None);
     let text = option(&first, "sub-file").unwrap();
     let sound = option(&first, "audio-file").unwrap();
@@ -415,7 +416,10 @@ fn what_was_chosen_on_the_page_holds_until_the_viewer_changes_it() {
     let again = |audio: i64, subtitle: i64| {
         let files = [Some(sound.as_str()), Some(text.as_str())];
         played(&stream, 3.0, &tracks(audio, subtitle, files), None);
-        load_options(&stream, None)
+        let named = names_subtitles(&stream);
+        let options = load_options(&stream, None);
+        assert_eq!(named, option(&options, "sid").is_some());
+        options
     };
     let of_page = again(3, 2);
     for name in ["audio-file", "aid", "sid"] {
@@ -461,6 +465,7 @@ fn what_was_chosen_on_the_page_holds_until_the_viewer_changes_it() {
     drop(open);
     // Subtitles off on the page.
     let stream = play(&mut client, Some(json!({"subtitle":-1})));
+    assert!(names_subtitles(&stream), "Off is a choice too");
     let _ = load_options(&stream, None);
     drop(DirectStream::open(&stream).unwrap());
     played(&stream, 3.0, &tracks(1, 0, [None, None]), None);
@@ -476,6 +481,7 @@ fn a_second_opening_is_a_viewing_of_its_own() {
     let (host, dir) = (Host::start(), tempfile::tempdir().unwrap());
     let mut client = host.client(&dir, false);
     let stream = play(&mut client, None);
+    assert!(!names_subtitles(&stream), "nothing was chosen on its page");
     let mut observe = |position: f64, stopped: bool, finished: bool| {
         let ask = json!({"action":"observe","stream":stream,"position":position,
             "duration":7200.0,"playing":!stopped,"stopped":stopped,"finished":finished});

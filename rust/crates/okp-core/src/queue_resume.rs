@@ -23,7 +23,9 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
+mod added;
 mod play_next;
+pub use added::{forget_added, has_source};
 pub use play_next::forget_play_next;
 
 const STATE: &str = "queue-resume.json";
@@ -1081,6 +1083,17 @@ impl ResumeQueue {
         }
     }
 
+    fn document(&self, current: Option<Current>) -> Document<'_> {
+        Document {
+            version: self.version(),
+            paths: Cow::Borrowed(&self.entries),
+            index: self.index,
+            position: self.position,
+            current,
+            playback: self.playback.clone(),
+        }
+    }
+
     /// Whether the queue may be written down and read again. Asks no disk.
     fn check(&self, slot: Slot) -> io::Result<()> {
         if self.index >= self.entries.len() {
@@ -1258,7 +1271,7 @@ pub fn may_have_pending_queue(config_dir: &Path) -> bool {
         state_path(config_dir, slot)
             .and_then(|path| path.try_exists())
             .unwrap_or(true)
-    })
+    }) || added::is_there(config_dir)
 }
 
 /// Atomically replace a profile's pending queue. A rejected save leaves the
@@ -1358,6 +1371,17 @@ pub(crate) fn prepare_with(
     wait: Option<Duration>,
     ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send + 'static,
 ) -> io::Result<PreparedSave> {
+    prepare_and_sync(config_dir, slot, queue, wait, ask, File::sync_all)
+}
+
+pub(crate) fn prepare_and_sync(
+    config_dir: &Path,
+    slot: Slot,
+    queue: &ResumeQueue,
+    wait: Option<Duration>,
+    ask: impl FnOnce(&Path) -> io::Result<Option<Fingerprint>> + Send + 'static,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<PreparedSave> {
     // Windows paths lose `..` before they reach a queue.
     let queue = if cfg!(windows) {
         Cow::Borrowed(queue)
@@ -1365,7 +1389,7 @@ pub(crate) fn prepare_with(
         queue.without_parent_steps(parent_steps::wait(cfg!(test)), parent_steps::folder)
     };
     let current = queue.current(slot, wait, ask)?;
-    stage(config_dir, slot, &queue, current)
+    stage(config_dir, slot, &queue, current, sync)
 }
 
 /// Write the document of `queue` beside its place. `current` is what is known of its current file.
@@ -1374,16 +1398,10 @@ fn stage(
     slot: Slot,
     queue: &ResumeQueue,
     current: Option<Current>,
+    sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<PreparedSave> {
     let path = state_path(config_dir, slot)?;
-    let bytes = serde_json::to_vec(&Document {
-        version: queue.version(),
-        paths: Cow::Borrowed(&queue.entries),
-        index: queue.index,
-        position: queue.position,
-        current,
-        playback: queue.playback.clone(),
-    })?;
+    let bytes = serde_json::to_vec(&queue.document(current))?;
     if bytes.len() > MAX_BYTES {
         return Err(ErrorKind::InvalidInput.into());
     }
@@ -1398,7 +1416,7 @@ fn stage(
     // NamedTempFile creates a private file (0600 on Unix) on the same volume.
     let mut staged = tempfile::NamedTempFile::new_in(config_dir)?;
     staged.write_all(&bytes)?;
-    staged.as_file().sync_all()?;
+    sync(staged.as_file())?;
     Ok(PreparedSave { staged, path })
 }
 
@@ -1662,7 +1680,7 @@ impl Unshown {
         if queue.entries.len() == rows {
             return Ok(Some(same(generation)));
         }
-        let staged = stage(folder, self.slot, &queue, current)?;
+        let staged = stage(folder, self.slot, &queue, current, File::sync_all)?;
         if let Some(saved) = self.generation.modified {
             staged.staged.as_file().set_modified(saved)?;
         }
@@ -1782,7 +1800,10 @@ fn decode(bytes: &[u8]) -> Option<(ResumeQueue, Option<Current>)> {
     if bytes.len() > MAX_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
         return None;
     }
-    let doc = serde_json::from_slice::<Document>(bytes).ok()?;
+    decode_document(serde_json::from_slice(bytes).ok()?)
+}
+
+fn decode_document(doc: Document) -> Option<(ResumeQueue, Option<Current>)> {
     let queue = ResumeQueue {
         entries: doc.paths.into_owned(),
         index: doc.index,

@@ -10,7 +10,7 @@
         "default_language": null,
         "auto_load_external": true,
         "language_options": [
-          { "value": null, "label": "Auto (file default)" },
+          { "value": null, "label": "Last chosen language" },
           { "value": "en,eng", "label": "English" }
         ],
         "style_options": [
