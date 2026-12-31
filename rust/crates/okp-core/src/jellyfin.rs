@@ -199,6 +199,8 @@ enum Action {
     },
     /// How long the server took for each part of the open TV stream.
     TvTimes,
+    /// The viewer has chosen a subtitle track.
+    TvText,
     TvStop,
     PlayMusic {
         root: Uuid,
@@ -963,6 +965,12 @@ impl Jellyfin {
                             "times":self.tv_stream.as_ref().map(|s| s.proxy.times()),
                             "captions":self.tv_stream.as_ref().map(|s| s.proxy.subtitles()),
                         }));
+                    }
+                    Action::TvText => {
+                        if let Some(stream) = &self.tv_stream {
+                            stream.proxy.ask_again_for_subtitles();
+                        }
+                        return Ok(json!({}));
                     }
                     Action::TvStop => {
                         self.tv_stream = None;

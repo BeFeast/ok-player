@@ -46,15 +46,12 @@ struct SavedPlaylistQueue: Equatable {
                       ["http", "https"].contains(scheme),
                       host == "youtube.com" || host.hasSuffix(".youtube.com") || host == "youtu.be"
                 else { throw Failure.unsupported }
-                // An untitled URL may have a whole query as its display name.
-                let fallback = "YouTube video \(rows.count + 1)"
-                let title = entry.title.isEmpty || entry.title.contains("://") ||
-                    (entry.title.contains("?") && source.location.hasSuffix(entry.title)) ? fallback : entry.title
-                rows.append(SavedPlaylistEntry(label: title, source: .youtube(url: source.location)))
+                rows.append(SavedPlaylistEntry(label: entry.title, source: .youtube(url: source.location)))
             }
         }
-        guard let first = rows.first else { throw Failure.unavailable }
-        entries = rows
+        let safeEntries = rows.enumerated().map { $0.element.withSafeLabel(at: $0.offset) }
+        guard let first = safeEntries.first else { throw Failure.unavailable }
+        entries = safeEntries
         originalURL = playlist.originalUrl
         suggestedName = first.label
     }
@@ -62,7 +59,7 @@ struct SavedPlaylistQueue: Equatable {
     init(album: String, tracks: [SavedPlaylistEntry]) throws {
         guard !tracks.isEmpty, tracks.allSatisfy({ if case .jellyfin = $0.source { return true }; return false })
         else { throw Failure.jellyfin }
-        entries = tracks
+        entries = tracks.enumerated().map { $0.element.withSafeLabel(at: $0.offset) }
         originalURL = nil
         suggestedName = album
     }

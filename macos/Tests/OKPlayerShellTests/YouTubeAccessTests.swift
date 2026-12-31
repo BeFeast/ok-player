@@ -69,6 +69,39 @@ final class YouTubeAccessTests: XCTestCase {
                   httpOnly: httpOnly, expires: 1_900_000_000)
     }
 
+    @MainActor
+    func testAccountReplacementDropsPickedVideosEvenWhenTheFeedStaysTheSame() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = PlayerApp()
+        let web = FakeWebAccess()
+        let access = YouTubeAccessController(web: web)
+        app.youTubeAccess = access
+        app.connectYouTubePage(SessionConfig(app: AppIdentity(name: "OK Player", platform: .macos),
+                                             dataDir: root.path, configDir: root.path, cacheDir: root.path, hwdec: nil))
+        let page = try XCTUnwrap(app.browser.chrome.youTube)
+        let selection = app.browser.chrome.saved.youTubeSelection
+        let old = PlaylistVideoPick(id: "old", title: "Old account clip",
+                                   source: .saved(.youtube(url: "https://youtu.be/fixture0001")))
+        let new = PlaylistVideoPick(id: "new", title: "New account clip",
+                                   source: .saved(.youtube(url: "https://youtu.be/fixture0002")))
+        let feed = page.feed
+        selection.pick(old, through: false, in: [old])
+        access.signOut {}
+        XCTAssertEqual(page.feed, feed)
+        XCTAssertFalse(selection.picking)
+        XCTAssertTrue(selection.picked.isEmpty)
+
+        selection.pick(old, through: false, in: [old])
+        web.beforeSignInReply = {
+            XCTAssertTrue(selection.picked.isEmpty)
+        }
+        access.signIn { XCTAssertTrue($0) }
+        XCTAssertEqual(page.feed, feed)
+        selection.pick(new, through: false, in: [new])
+        XCTAssertEqual(selection.ordered(in: [new]).map(\.id), [new.id])
+    }
+
     func testTheChannelOfTheAccountEndsWithItsSignIn() throws {
         let web = FakeWebAccess()
         web.storeCookies = [Self.cookie("SAPISID")]

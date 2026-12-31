@@ -449,34 +449,6 @@ pub(crate) fn run_yt_dlp_download(
 /// off the session thread. When `cached_probe` is `Some`, reuses the saved
 /// probe and access steps without re-running `--dump-single-json`.
 #[cfg(feature = "engine")]
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_yt_dlp_replay_download(
-    job_id: DownloadJobId,
-    request: &MediaDownloadRequest,
-    executable: &Path,
-    js_runtime: &[String],
-    control: &Arc<DownloadControl>,
-    events: &Arc<Mutex<VecDeque<MediaDownloadEvent>>>,
-    notify: &Notify,
-    cached_probe: Option<&CachedReplayProbe>,
-    probe_out: &Arc<Mutex<Option<CachedReplayProbe>>>,
-) -> Result<CompletedReplayDownload, MediaDownloadOutcome> {
-    run_yt_dlp_replay_download_with_cookies(
-        job_id,
-        request,
-        executable,
-        js_runtime,
-        &[],
-        control,
-        events,
-        notify,
-        cached_probe,
-        probe_out,
-    )
-}
-
-#[cfg(feature = "engine")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_yt_dlp_replay_download_with_cookies(
     job_id: DownloadJobId,
@@ -2220,16 +2192,6 @@ enum CompletedOutputError {
     TooLarge,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn validate_completed_output(
-    staging: &Path,
-    file_stem: &str,
-    reported: Option<&Path>,
-    max_bytes: u64,
-) -> Result<DownloadedMedia, CompletedOutputError> {
-    validate_completed_output_with_limits(staging, file_stem, reported, max_bytes, max_bytes)
-}
-
 fn validate_completed_output_with_limits(
     staging: &Path,
     file_stem: &str,
@@ -3286,7 +3248,8 @@ exit 9
             let file = staging.join(format!("media.{ext}"));
             fs::write(&file, b"not-ready").unwrap();
             assert!(
-                validate_completed_output(&staging, "media", Some(&file), 1024).is_err(),
+                validate_completed_output_with_limits(&staging, "media", Some(&file), 1024, 1024)
+                    .is_err(),
                 "{ext} must be rejected"
             );
             fs::remove_file(&file).unwrap();
@@ -3308,14 +3271,18 @@ exit 9
             let file = staging.join("media.mp4");
             fs::write(&file, payload).unwrap();
             assert!(
-                validate_completed_output(&staging, "media", Some(&file), 1024).is_err(),
+                validate_completed_output_with_limits(&staging, "media", Some(&file), 1024, 1024)
+                    .is_err(),
                 "text payload #{idx} must be rejected"
             );
         }
 
         let dummy = staging.join("media.mp4");
         fs::write(&dummy, b"fixture-vod-bytes").unwrap();
-        assert!(validate_completed_output(&staging, "media", Some(&dummy), 1024).is_ok());
+        assert!(
+            validate_completed_output_with_limits(&staging, "media", Some(&dummy), 1024, 1024)
+                .is_ok()
+        );
     }
 
     fn valid_1s_wav() -> Vec<u8> {
@@ -3398,10 +3365,11 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         let control = Arc::new(DownloadControl::default());
         let notify: Notify = Arc::new(|| {});
         let probe_slot = Arc::new(Mutex::new(None));
-        let completed = run_yt_dlp_replay_download(
+        let completed = run_yt_dlp_replay_download_with_cookies(
             DownloadJobId(11),
             &req_good,
             &program,
+            &[],
             &[],
             &control,
             &events,
@@ -3441,10 +3409,11 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         )
         .unwrap();
         let bad_probe_slot = Arc::new(Mutex::new(None));
-        let err = run_yt_dlp_replay_download(
+        let err = run_yt_dlp_replay_download_with_cookies(
             DownloadJobId(12),
             &req_bad,
             &program,
+            &[],
             &[],
             &control,
             &events,
@@ -3501,10 +3470,11 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         let control = Arc::new(DownloadControl::default());
         let notify: Notify = Arc::new(|| {});
         let probe_slot = Arc::new(Mutex::new(None));
-        let first = run_yt_dlp_replay_download(
+        let first = run_yt_dlp_replay_download_with_cookies(
             DownloadJobId(21),
             &req_first,
             &program,
+            &[],
             &[],
             &control,
             &events,
@@ -3532,10 +3502,11 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         )
         .unwrap();
         let probe_slot_resume = Arc::new(Mutex::new(None));
-        let resumed = run_yt_dlp_replay_download(
+        let resumed = run_yt_dlp_replay_download_with_cookies(
             DownloadJobId(22),
             &req_resume,
             &program,
+            &[],
             &[],
             &control,
             &events,
@@ -3634,10 +3605,11 @@ printf '%s\n' '{meta_line}'
             let control = Arc::new(DownloadControl::default());
             let notify: Notify = Arc::new(|| {});
             let probe_slot = Arc::new(Mutex::new(None));
-            let res = run_yt_dlp_replay_download(
+            let res = run_yt_dlp_replay_download_with_cookies(
                 DownloadJobId(91),
                 &req,
                 &program,
+                &[],
                 &[],
                 &control,
                 &events,
@@ -3787,10 +3759,11 @@ printf '%s\n' '{meta_line}'
             let control = Arc::new(DownloadControl::default());
             let notify: Notify = Arc::new(|| {});
             let probe_slot = Arc::new(Mutex::new(None));
-            let err = run_yt_dlp_replay_download(
+            let err = run_yt_dlp_replay_download_with_cookies(
                 DownloadJobId(99),
                 &req,
                 &program,
+                &[],
                 &[],
                 &control,
                 &events,
@@ -3920,10 +3893,11 @@ printf 'OKP-TRACKS\t["137","140"]\t["wav","wav"]\t["avc1","none"]\t["none","pcm_
         let control = Arc::new(DownloadControl::default());
         let notify: Notify = Arc::new(|| {});
         let probe_slot = Arc::new(Mutex::new(None));
-        let completed_ok = run_yt_dlp_replay_download(
+        let completed_ok = run_yt_dlp_replay_download_with_cookies(
             DownloadJobId(101),
             &req_ok,
             &prog_ok,
+            &[],
             &[],
             &control,
             &events,
@@ -3970,7 +3944,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["wav","wav"]\t["avc1","none"]\t["none","pcm_
             tight_budget,
         )
         .unwrap();
-        let tight_res = run_yt_dlp_replay_download(
+        let tight_res = run_yt_dlp_replay_download_with_cookies(
             DownloadJobId(102),
             &req_tight,
             &make_program(
@@ -3988,6 +3962,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["wav","wav"]\t["avc1","none"]\t["none","pcm_
                     wav = wav_path.display(),
                 ),
             ),
+            &[],
             &[],
             &control,
             &events,
@@ -4013,7 +3988,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["wav","wav"]\t["avc1","none"]\t["none","pcm_
             256 * 1024,
         )
         .unwrap();
-        let symlink_res = run_yt_dlp_replay_download(
+        let symlink_res = run_yt_dlp_replay_download_with_cookies(
             DownloadJobId(103),
             &req_symlink,
             &make_program(
@@ -4032,6 +4007,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["wav","wav"]\t["avc1","none"]\t["none","pcm_
                     outside = outside_target.display(),
                 ),
             ),
+            &[],
             &[],
             &control,
             &events,
@@ -4058,7 +4034,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["wav","wav"]\t["avc1","none"]\t["none","pcm_
             256 * 1024,
         )
         .unwrap();
-        let corrupt_res = run_yt_dlp_replay_download(
+        let corrupt_res = run_yt_dlp_replay_download_with_cookies(
             DownloadJobId(104),
             &req_corrupt,
             &make_program(
@@ -4077,6 +4053,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","wav"]\t["avc1","none"]\t["none","pcm_
                     corrupt = corrupt_path.display(),
                 ),
             ),
+            &[],
             &[],
             &control,
             &events,

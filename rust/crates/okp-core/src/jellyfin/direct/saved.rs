@@ -259,7 +259,7 @@ pub(in crate::jellyfin) fn capture(
 
 /// References to videos picked in a list, whatever plays now. A title without
 /// exactly one playable file is left out: nothing here chooses an edition for
-/// the viewer. The shell compares the counts and says how many are missing.
+/// the viewer. Only visible videos can be named in the version notice.
 pub(in crate::jellyfin) fn capture_videos(
     client: &Jellyfin,
     server: &Arc<Server>,
@@ -275,9 +275,22 @@ pub(in crate::jellyfin) fn capture_videos(
     }
     let rows = visible_rows(server, &videos)?;
     let mut entries = Vec::new();
+    let mut version_choices = Vec::new();
     for item in videos {
         let Some(row) = rows.get(&item) else { continue };
-        let Ok([original]) = versions(row) else {
+        if !matches!(
+            row["Type"].as_str(),
+            Some("Movie" | "Episode" | "Video" | "MusicVideo")
+        ) {
+            continue;
+        }
+        let Ok(files) = versions(row) else { continue };
+        let [original] = files else {
+            if files.len() > 1
+                && let Ok(title) = field(row, "Name")
+            {
+                version_choices.push(json!({"item":item,"label":title}));
+            }
             continue;
         };
         let Some(edition) = file_source_id(original) else {
@@ -285,13 +298,11 @@ pub(in crate::jellyfin) fn capture_videos(
         };
         // The same check as when the playlist opens, so that one title which
         // cannot play never closes the whole playlist.
-        if let Ok(Some(video)) = resolve(Some(row), edition)
-            && !video.music
-        {
+        if let Ok(Some(video)) = resolve(Some(row), edition) {
             entries.push(Pin::new(item, edition, video.title).entry(profile)?);
         }
     }
-    Ok(json!({"playlistEntries":entries}))
+    Ok(json!({"playlistEntries":entries,"playlistVersionChoices":version_choices}))
 }
 
 #[derive(Clone, Copy, PartialEq)]

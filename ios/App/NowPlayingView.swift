@@ -21,6 +21,9 @@ struct NowPlayingView: View {
             if link.phase == .connected, let advice = link.advice {
                 Label(advice.text, systemImage: "lock.open").font(.footnote).foregroundStyle(Color(.warning)).padding(.bottom, 8)
             }
+            if link.phase == .needsPairing {
+                Button("Pair again") { model.pairAgain() }.buttonStyle(FilledButton()).padding(.bottom, 12)
+            }
             Button { model.goHome() } label: {
                 PlayerLabel().padding(.horizontal, 14).frame(height: 44)
                     .background(Color(.surfaceRaised), in: Capsule()).contentShape(Capsule())
@@ -70,7 +73,7 @@ struct NowPlayingView: View {
     private func message(_ state: PlayerState) -> (text: String, role: PaletteRole)? {
         switch link.phase {
         case .lost(let problem): return (problem.title + ". " + problem.detail, .warning)
-        case .needsPairing: return ("Pair with this player again.", .warning)
+        case .needsPairing: return link.advice.map { ($0.text, .warning) }
         case .connecting: return ("Reconnecting…", .textMuted)
         case .connected, .noPlayer: break
         }

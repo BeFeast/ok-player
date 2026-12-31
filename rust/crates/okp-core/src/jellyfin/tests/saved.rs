@@ -1058,7 +1058,7 @@ fn narrow_1667_account_reason_fits_the_linux_toast() {
 }
 
 #[test]
-fn picked_videos_keep_their_order_and_leave_out_what_has_no_single_file() {
+fn picked_videos_keep_their_order_and_name_only_visible_version_choices() {
     let dir = tempfile::tempdir().unwrap();
     let id = |n: u128| Uuid::from_u128(n);
     let source = |edition: &str| {
@@ -1090,6 +1090,11 @@ fn picked_videos_keep_their_order_and_leave_out_what_has_no_single_file() {
             entry("Third", id(13), "three"),
             entry("First", id(11), "one")
         ]),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["playlistVersionChoices"],
+        json!([{"item":id(12),"label":"Two cuts"}]),
         "{reply}"
     );
     assert!(request(&mut client, ask(vec![]))["error"].is_string());
