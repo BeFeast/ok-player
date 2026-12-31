@@ -1658,7 +1658,13 @@ fn retry_adds_only_missing_films_without_replacing_later_pages() {
 fn retry_recovers_only_the_missing_music_album() {
     let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
     fake.lists(List::Unavailable);
-    *fake.world.folders.lock().unwrap() = (0..2).map(|i| json!({"Id":hex(0x600+i),"ParentId":hex(0xa3),"Type":"MusicAlbum","Name":"Album","AncestorFailure":if i==1 {Some(500)} else {None}})).collect();
+    // Siblings share an ancestry proof. Give each album its own storage folder.
+    *fake.world.folders.lock().unwrap() = (0..2)
+        .map(|i| {
+            json!({"Id":hex(0x600+i),"ParentId":hex(0x800+i),"Type":"MusicAlbum",
+            "Name":"Album","AncestorFailure":if i==1 {Some(500)} else {None}})
+        })
+        .collect();
     let mut client = fake.client(&dir);
     settled(&mut client);
     let mut list =
