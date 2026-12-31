@@ -1,5 +1,6 @@
 //! Tracks, delays and the A-B loop belong to one file (#1662), over the real libmpv.
 
+mod last_subtitle;
 mod live_statistics;
 mod page_repeat;
 mod youtube_captions;
@@ -346,7 +347,7 @@ fn the_row_for_the_subtitle_language_shows_and_saves_the_choice() {
         };
         let on_disk = || settings::SettingsStore::open_at(path.clone()).subtitle_default_language();
         let list = row(None);
-        assert_eq!(shown(&list), "Auto (file default)");
+        assert_eq!(shown(&list), "Last chosen language");
         list.set_selected(3);
         assert_eq!(shown(&list), "Hebrew");
         assert_eq!(on_disk().as_deref(), Some("he,heb"));
@@ -377,9 +378,11 @@ fn tracks_picked_by_hand_go_on_and_delays_and_the_loop_end_with_their_file() {
     player.has(tracks_only, "the next episode");
     assert_eq!(player.in_history(1), (all.audio, all.first, None, None));
 
-    // A film that is opened by itself has nothing of them, and episode 1 has all of its own.
+    // A film that is opened by itself has only the language that was chosen last, and not as its own
+    // choice. Episode 1 has all of its own.
     player.queue(&[2]);
-    assert_eq!(player.shown(), own);
+    let first = all.first;
+    player.has(Shown { first, ..own }, "a film by itself");
     assert_eq!(player.in_history(2), (None, None, None, None));
     player.queue(&[0]);
     let without_loop = Shown {

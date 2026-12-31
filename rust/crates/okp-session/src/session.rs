@@ -12,7 +12,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use okp_core::ab_loop::{self, AbLoopPoints};
-use okp_core::hand_picked_tracks::{HandPickedTracks, Opens, PickedTracks, TrackSlot};
+use okp_core::hand_picked_tracks::{
+    HandPickedTracks, Opens, PickedTracks, SubtitleWish, TrackSlot,
+};
 use okp_core::history::{HistoryOpenIntent, trash_unloads_current_source};
 use okp_core::integration::evaluate_integration_status;
 use okp_core::launch_args::{self, TrackSelection};
@@ -876,6 +878,7 @@ impl Session {
         );
         let mut playlist = SessionPlaylist::new(Arc::new(move || playlist_signal.notify()));
         let mut initial_tracks = TrackState::default();
+        let mut hand_picked = HandPickedTracks::default();
         let mut default_subtitle_scale = None;
         if let Some(store) = settings.as_ref() {
             history.set_resume_enabled(store.resume_enabled());
@@ -912,9 +915,14 @@ impl Session {
             let _ = engine.set_subtitle_style(store.subtitle_style().options);
             let explicit_slang = mpv_options
                 .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("slang"));
-            if !explicit_slang && let Some(languages) = store.subtitle_default_language() {
-                let _ = engine.set_subtitle_language_preference(&languages);
+                .rfind(|(name, _)| name.eq_ignore_ascii_case("slang"));
+            if let Some((_, languages)) = explicit_slang {
+                hand_picked.set_wish(SubtitleWish::new(None, Some(languages)));
+            } else {
+                if let Some(languages) = store.subtitle_default_language() {
+                    let _ = engine.set_subtitle_language_preference(&languages);
+                }
+                hand_picked.set_wish(store.subtitle_wish());
             }
             let _ = engine.set_external_subtitle_autoload(store.subtitle_auto_load_external());
         }
@@ -958,7 +966,7 @@ impl Session {
                 pending_speed: None,
                 status: StatusState::default(),
                 tracks: initial_tracks,
-                hand_picked: HandPickedTracks::default(),
+                hand_picked,
                 subtitle_carried: None,
                 subtitle_run: 0,
                 cue_sync: None,
@@ -1752,7 +1760,16 @@ impl Session {
             }
             Route::Player(_) => state.dispatch_player(engine, command),
         };
+        let last = state.hand_picked.take_unsaved();
         drop(state);
+        if let Some(last) = last {
+            let patch = SubtitleSettingsPatch {
+                last_choice: Some(last),
+                ..SubtitleSettingsPatch::default()
+            };
+            // It holds until the player quits, also when it cannot be written.
+            let _ = subtitles::save_subtitle_settings(lock(&self.settings).as_mut(), patch);
+        }
         self.shared.signal.notify();
         result
     }
@@ -2750,6 +2767,7 @@ impl Session {
                     position: *position,
                     style: style.clone(),
                     default_language: language_patch,
+                    last_choice: None,
                     auto_load_external: *auto_load_external,
                 };
                 // Keep the persisted defaults and their live application ordered with opens
@@ -2800,6 +2818,12 @@ impl Session {
                         engine.set_subtitle_language_preference(saved_lang.as_deref().unwrap_or(""))
                 {
                     apply_error = apply_error.or(Some(error));
+                }
+                if default_language.is_some() || *clear_default_language {
+                    let settings = lock(&self.settings);
+                    let wish = settings.as_ref().map(SettingsStore::subtitle_wish);
+                    drop(settings);
+                    state.hand_picked.set_wish(wish.unwrap_or_default());
                 }
                 if auto_load_external.is_some()
                     && let Err(error) = engine.set_external_subtitle_autoload(saved_autoload)
@@ -8853,6 +8877,18 @@ impl State {
                     } => {
                         self.hand_picked
                             .picked(TrackSlot::Subtitle, *id, in_private);
+                        if !in_private {
+                            let tracks = &self.machine.machine().snapshot().tracks;
+                            let mut tracks = tracks.iter();
+                            let chosen = id.map(|id| {
+                                tracks.find(|t| t.kind == CoreTrackKind::Subtitle && t.id == id)
+                            });
+                            match chosen {
+                                None => self.hand_picked.chose(None),
+                                Some(Some(track)) => self.hand_picked.chose(Some(track)),
+                                Some(None) => {}
+                            }
+                        }
                         self.cue_sync = None;
                     }
                     Command::AddSubtitle { .. } => {
@@ -9607,10 +9643,16 @@ impl State {
                     TrackSlot::Audio
                 }
                 TrackKind::Subtitle => {
-                    self.subtitle_carried = Some(self.source_generation);
+                    if !self.hand_picked.gave_last() {
+                        self.subtitle_carried = Some(self.source_generation);
+                    }
                     TrackSlot::Subtitle
                 }
             };
+            if slot == TrackSlot::Subtitle && self.hand_picked.gave_last() {
+                // Not a choice for this file: it follows the next one as well.
+                continue;
+            }
             let choice = PickedTracks::only(slot, id).into();
             self.history.record_choice(choice, now);
         }
