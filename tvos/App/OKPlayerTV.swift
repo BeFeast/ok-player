@@ -14,6 +14,7 @@ private extension Color {
 struct OKPlayerTV: App {
     @State private var session: TVSession
     @State private var confirmingSignOut = false
+    @State private var libraries = false
     @State private var showingRemote = false
     @State private var remote = TVRemoteModel()
     @Environment(\.scenePhase) private var phase
@@ -40,7 +41,18 @@ struct OKPlayerTV: App {
                 if showingRemote {
                     TVRemoteScreen(model: remote) { showingRemote = false }
                 } else if session.user != nil {
-                    LibraryScreen(session: session)
+                    if session.libraries.isEmpty {
+                        if let status = session.status {
+                            ProgressView(status)
+                        } else {
+                            Text(session.error ?? "No visible libraries for this account.")
+                            Button("Try Again") { Task { await session.refresh() } }.systemLabel()
+                        }
+                        Spacer()
+                    } else {
+                        TVHome(session: session, connection: connection, libraries: $libraries)
+                            .id(session.policies)
+                    }
                 } else {
                     SignInScreen(session: session)
                 }
@@ -52,6 +64,7 @@ struct OKPlayerTV: App {
             .background(Color(.canvas).ignoresSafeArea())
             .preferredColorScheme(.dark)
             .pairingCode(remote)
+            .onChange(of: session.user) { _, _ in libraries = false }
             .task {
                 session.showsHDR = { AVPlayer.eligibleForHDRPlayback }
                 remote.connect(session, connection: connection)
@@ -100,17 +113,20 @@ struct OKPlayerTV: App {
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 13))
                 .accessibilityHidden(true)
             Text("OK Player").font(.headline)
-            Text("Jellyfin").foregroundStyle(Color(.textMuted))
+            if !showingRemote, session.user != nil {
+                Button(libraries ? "Home" : "Libraries") { libraries.toggle() }.systemLabel()
+            }
             Spacer()
             // The page has its own way out, and its switch must get the focus.
             if !showingRemote { Button("Phone Remote") { showingRemote = true }.systemLabel() }
             if !showingRemote, let user = session.user {
-                Label(user, systemImage: "person.crop.circle")
-                    .lineLimit(1).font(.callout)
-                Button("Refresh") { Task { await session.refresh() } }
-                    .systemLabel()
-                    .disabled(session.status != nil)
-                Button("Sign Out") { confirmingSignOut = true }.systemLabel()
+                Menu {
+                    Button("Refresh") { Task { await session.refresh() } }
+                        .disabled(session.status != nil)
+                    Button("Sign Out", role: .destructive) { confirmingSignOut = true }
+                } label: {
+                    Label(user, systemImage: "person.crop.circle").lineLimit(1)
+                }.systemLabel()
             }
         }
     }
@@ -167,7 +183,10 @@ private struct SignInScreen: View {
     }
 }
 
-private struct LibraryScreen: View {
+struct LibraryScreen: View {
+    let artwork: TVArtwork
+    let inspect: (TVCard) -> Void
+    @Binding var libraries: Bool
     let session: TVSession
     private enum Spot: Hashable {
         case row(String), library(String), back, more, loading
@@ -255,7 +274,9 @@ private struct LibraryScreen: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .modifier(FolderExit(enabled: session.path.count > 1 && session.presentation == nil, back: back))
+        .modifier(FolderExit(enabled: session.presentation == nil) {
+            if session.path.count > 1 { back() } else { libraries = false }
+        })
         .onChange(of: session.presentation?.id) { old, current in
             if old != nil, current == nil { focus = lastPlayed.map(Spot.row) }
         }
@@ -290,40 +311,42 @@ private struct LibraryScreen: View {
 
     private var rows: some View {
         ScrollView {
-            LazyVStack(spacing: 18) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 32), count: episodes ? 3 : 4),
+                      alignment: .leading, spacing: 32) {
                 ForEach(session.entries) { item in
                     Button {
                         if item.folder {
                             open(session.path + [item], from: .loading)
                         } else {
                             lastPlayed = item.id
-                            session.play(item)
+                            inspect(card(item))
                         }
                     } label: {
-                        HStack(spacing: 24) {
-                            Image(systemName: symbol(item)).frame(width: 48).foregroundStyle(Color(.focus))
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.title).lineLimit(1)
-                                if let video = item.video, let series = video.series {
-                                    Text(episodeLabel(series, video))
-                                        .font(.caption).foregroundStyle(Color(.textMuted)).lineLimit(1)
-                                }
+                        VStack(alignment: .leading, spacing: 8) {
+                            ZStack {
+                                Color(.surfaceRaised)
+                                Image(systemName: symbol(item)).font(.title)
+                                TVPicture(artwork: artwork, id: item.id)
                             }
-                            Spacer()
-                            if let year = item.video?.year {
-                                Text(String(year)).font(.caption).foregroundStyle(Color(.textMuted))
+                            .frame(height: episodes ? 196 : 354)
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                            Text(item.title).font(.callout).lineLimit(1)
+                            if let subtitle = card(item).subtitle {
+                                Text(subtitle).font(.caption).lineLimit(1).foregroundStyle(Color(.textMuted))
                             }
-                            Text(item.kind).font(.caption).foregroundStyle(Color(.textMuted))
-                            if item.folder { Image(systemName: "chevron.right") }
-                            else if item.video != nil { Image(systemName: "play.fill") }
                         }
-                        .padding(.horizontal, 28)
-                        .frame(maxWidth: .infinity, minHeight: 80)
-                        .background(Color(.surface))
+                        .padding(10).background(Color(.surface))
                     }
                     .buttonStyle(.card)
                     .disabled(!item.folder && item.video == nil)
                     .focused($focus, equals: .row(item.id))
+                    .accessibilityLabel(item.title)
+                    .onPlayPauseCommand {
+                        if item.video != nil {
+                            lastPlayed = item.id
+                            session.play(item)
+                        }
+                    }
                     .onChange(of: target, initial: true) { _, id in
                         guard id == item.id else { return }
                         focus = .row(item.id)
@@ -349,6 +372,14 @@ private struct LibraryScreen: View {
             }
             .padding(18)
         }
+    }
+
+    private var episodes: Bool { session.entries.contains { $0.kind == "Episode" } }
+
+    private func card(_ item: TVItem) -> TVCard {
+        var caption = item.video?.year.map { String($0) }
+        if let video = item.video, let series = video.series { caption = episodeLabel(series, video) }
+        return TVCard(id: item.id, title: item.title, subtitle: caption)
     }
 
     private func episodeLabel(_ series: String, _ video: TVVideo) -> String {

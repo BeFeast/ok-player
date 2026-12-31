@@ -1,0 +1,239 @@
+import SwiftUI
+
+struct TVHome: View {
+    let session: TVSession
+    let connection: TVConnection
+    @Binding var libraries: Bool
+    @State private var artwork: TVArtwork
+    @State private var continuing: [TVCard] = []
+    @State private var recent: [TVCard] = []
+    @State private var selected: TVCard?
+    @State private var details: TVCard?
+    @State private var problem: String?
+    @State private var revision = 0
+    @State private var loading = true
+    @State private var opening = false
+    @State private var origin: String?
+    @FocusState private var focus: String?
+    @Namespace private var homeScope
+    @Environment(\.resetFocus) private var resetFocus
+
+    init(session: TVSession, connection: TVConnection, libraries: Binding<Bool>) {
+        self.session = session
+        self.connection = connection
+        _libraries = libraries
+        _artwork = State(initialValue: TVArtwork(connection))
+    }
+
+    var body: some View {
+        ZStack {
+            if libraries {
+                LibraryScreen(artwork: artwork, inspect: { card in
+                    details = continuing.first(where: { $0.id == card.id })
+                        ?? recent.first(where: { $0.id == card.id }) ?? card
+                }, libraries: $libraries, session: session)
+                .disabled(details != nil)
+            } else {
+                home
+            }
+            if let card = details {
+                film(card)
+                    .onExitCommand { closeDetails() }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: revision) { await load() }
+        .onChange(of: session.presentation?.id) { old, new in
+            if old != nil && new == nil {
+                revision += 1
+                if details == nil && !libraries { focus = origin }
+            }
+        }
+        .onChange(of: libraries) { _, _ in details = nil }
+    }
+
+    private var home: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let card = selected ?? continuing.first ?? recent.first {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(metadata(card)).font(.callout).foregroundStyle(.white.opacity(0.88))
+                    Text(card.title).font(.system(size: 84, weight: .bold))
+                        .lineLimit(1).minimumScaleFactor(0.55)
+                    Label(card.resume ? "Resume" : "Play", systemImage: "play.fill")
+                        .font(.headline).padding(.vertical, 12).padding(.horizontal, 28)
+                        .foregroundStyle(.black).background(.white, in: Capsule())
+                }
+                .frame(maxWidth: .infinity, minHeight: 245, alignment: .leading)
+            }
+            if let problem {
+                HStack {
+                    Text(problem).font(.callout)
+                    Button("Try Again") { revision += 1 }.systemLabel()
+                }
+            }
+            if continuing.isEmpty && recent.isEmpty {
+                if loading { ProgressView().frame(maxWidth: .infinity) }
+                else { Button("Browse Libraries") { libraries = true }.systemLabel() }
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    shelf("Continue Watching", cards: continuing, wide: true)
+                    shelf("Recently Added", cards: recent, wide: false)
+                }
+            }
+            .scrollClipDisabled()
+        }
+        .focusScope(homeScope)
+        .disabled(details != nil)
+        .background {
+            if let card = selected ?? continuing.first ?? recent.first {
+                backdrop(card)
+            }
+        }
+    }
+
+    private func backdrop(_ card: TVCard) -> some View {
+        ZStack {
+            Color.black
+            TVPicture(artwork: artwork, id: card.id, wide: true)
+            LinearGradient(colors: [.black.opacity(0.88), .black.opacity(0.12)], startPoint: .leading, endPoint: .trailing)
+            LinearGradient(colors: [.clear, .black.opacity(0.94)], startPoint: .top, endPoint: .bottom)
+        }
+        .padding(.horizontal, -100).padding(.bottom, -100)
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder private func shelf(_ title: String, cards: [TVCard], wide: Bool) -> some View {
+        if !cards.isEmpty {
+            Text(title).font(.headline)
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 32) {
+                    ForEach(cards) { card in
+                        let key = (wide ? "continue:" : "recent:") + card.id
+                        Button {
+                            origin = key
+                            details = card
+                        } label: {
+                            tile(card, wide: wide, focused: focus == key)
+                        }
+                        .buttonStyle(.plain)
+                        .focused($focus, equals: key)
+                        .prefersDefaultFocus(card.id == cards.first?.id && (wide || continuing.isEmpty), in: homeScope)
+                        .onChange(of: focus == key) { _, active in
+                            if active { selected = card; origin = key }
+                        }
+                        .onPlayPauseCommand { play(card, resume: card.resume) }
+                        .accessibilityLabel(card.title)
+                    }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 18)
+            }
+            .frame(height: wide ? 266 : 415)
+            .focusSection()
+        }
+    }
+
+    private func tile(_ card: TVCard, wide: Bool, focused: Bool) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            Color(white: 0.15)
+            Text(card.title).font(.headline).lineLimit(3).padding(22)
+            TVPicture(artwork: artwork, id: card.id, enabled: card.hasImage)
+            if wide {
+                LinearGradient(colors: [.clear, .black.opacity(0.92)], startPoint: .center, endPoint: .bottom)
+                Text(card.title).font(.headline).lineLimit(1).padding(22)
+                GeometryReader { bounds in
+                    Color.mint.frame(width: bounds.size.width * CGFloat(card.progress), height: 8)
+                }.frame(height: 8)
+            }
+        }
+        .foregroundStyle(.white)
+        .frame(width: wide ? 400 : 245, height: wide ? 225 : 368)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white, lineWidth: focused ? 7 : 0))
+        .scaleEffect(focused ? 1.04 : 1)
+    }
+
+    private func metadata(_ card: TVCard) -> String {
+        var fields = [card.subtitle].compactMap { $0 }
+        if let seconds = card.duration, seconds > 0 {
+            let minutes = Int(ceil((seconds - (card.resume ? card.position : 0)) / 60))
+            fields.append("\(minutes) min" + (card.resume ? " left" : ""))
+        }
+        return fields.joined(separator: "   ·   ")
+    }
+
+    private func film(_ card: TVCard) -> some View {
+        VStack(alignment: .leading, spacing: 24) {
+            Spacer()
+            Text(metadata(card)).font(.headline)
+            Text(card.title).font(.system(size: 84, weight: .bold)).lineLimit(2).minimumScaleFactor(0.6)
+            if let description = card.overview {
+                Text(description).lineLimit(3).frame(maxWidth: 960, alignment: .leading)
+            }
+            if let problem { Text(problem).font(.callout) }
+            HStack(spacing: 32) {
+                Button(card.resume ? "Resume" : "Play") { play(card, resume: card.resume) }
+                    .focused($focus, equals: "play")
+                if card.resume {
+                    Button("Play from Beginning") { play(card, resume: false) }
+                }
+                Button("Back") { closeDetails() }
+            }
+            .systemLabel().disabled(opening)
+            Spacer().frame(height: 80)
+        }
+        .padding(48)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background { backdrop(card) }
+        .onAppear { focus = "play" }
+        .onPlayPauseCommand { play(card, resume: card.resume) }
+    }
+
+    private func closeDetails() {
+        details = nil
+        if !libraries { focus = origin }
+    }
+
+    private func play(_ card: TVCard, resume: Bool) {
+        guard !opening, session.presentation == nil else { return }
+        opening = true
+        let before = session.opens
+        let wasDetail = details != nil
+        Task {
+            defer { opening = false }
+            let wanted = { session.opens == before && session.user != nil && (wasDetail ? details?.id == card.id : details == nil) }
+            guard let id = await artwork.choose(card.id) else {
+                if wanted() { problem = "This title is no longer available." }
+                return
+            }
+            guard wanted() else { return }
+            await session.playChosen(id, from: resume ? card.position : 0, resumes: resume, wanted: wanted) {
+                problem = $0
+            }
+        }
+    }
+
+    private func load() async {
+        loading = true
+        problem = nil
+        let first = continuing.isEmpty && recent.isEmpty
+        let data = await connection.ask(library: ["browse": ["node": "jellyfin.continue"]])
+        guard !Task.isCancelled else { return }
+        if let page = data.flatMap({ try? JSONDecoder().decode(TVCard.ContinuePage.self, from: $0) }) {
+            continuing = page.cards
+        } else { problem = "Could not load Continue Watching." }
+        let latest = await connection.requestData(["action": "recent", "browse": true], as: TVCard.Latest.self)
+        guard !Task.isCancelled else { return }
+        if let latest {
+            let shown = Set(continuing.map(\.id))
+            recent = latest.cards.filter { !shown.contains($0.id) }
+        } else { problem = "Could not load Recently Added." }
+        loading = false
+        if problem != nil { await session.checkSignIn() }
+        guard !Task.isCancelled else { return }
+        let all = continuing + recent
+        if let card = details, let fresh = all.first(where: { $0.id == card.id }) { details = fresh }
+        selected = all.first { $0.id == selected?.id } ?? all.first
+        if first && !libraries && details == nil { resetFocus(in: homeScope) }
+    }
+}
