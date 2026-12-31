@@ -1283,37 +1283,71 @@ fn server_subtitle_observation_includes_unselected_files_and_identifies_a_retry(
 fn the_mac_server_subtitle_rules_receive_the_carried_second_before_the_engine_selects_it() {
     let dir = unique_temp_dir("okp-mac-carried-second");
     let (session, engine) = session_with_profile(dir.path());
-    let source = "okpjellyfin://first/movie.mkv";
-    session.dispatch(&open_url_at(source, None));
-    engine.publish(
-        |observation| {
-            observation.playback.duration = Some(60.0);
-            observation.tracks = vec![
-                mpv_sub(1, "eng", "subrip", false, None, true),
-                mpv_sub(2, "rus", "subrip", false, None, false),
-            ];
-        },
-        vec![MpvEvent::FileLoaded {
-            video_dimensions: None,
-        }],
-    );
-    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    lock(&session.shared.state).defer_server_secondary_subtitle = true;
+    let first = "okpjellyfin://first/movie.mkv";
+    let second = "okpjellyfin://second/movie.mkv";
+    let loaded = |location| {
+        assert!(
+            wait_for(|| session
+                .snapshot()
+                .source
+                .is_some_and(|source| source.location == location)),
+            "never opened {location}"
+        );
+        engine.publish(
+            |observation| {
+                observation.playback.duration = Some(60.0);
+                observation.tracks = vec![
+                    mpv_sub(1, "eng", "subrip", false, None, true),
+                    mpv_sub(2, "rus", "subrip", false, None, false),
+                ];
+            },
+            vec![MpvEvent::FileLoaded {
+                video_dimensions: None,
+            }],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    };
+    assert!(matches!(
+        session.dispatch(&Command::Open {
+            source: MediaSource::url(first),
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    loaded(first);
+    assert!(matches!(
+        subtitle_action(&session, SubtitleAction::SelectSecondary { id: Some(2) }),
+        SubtitleActionResult::Done { .. }
+    ));
     let told_before = lock(&engine.secondary_subtitles).len();
     {
         let mut state = lock(&session.shared.state);
-        state.defer_server_secondary_subtitle = true;
-        state
-            .hand_picked
-            .picked(TrackSlot::SecondarySubtitle, Some(2), false);
-        state.hand_picked.opening(Opens::InQueue, false);
-        state.give_hand_picked_tracks(&*session.shared.engine, Instant::now());
+        let current = PlaylistItem::Url(first.to_owned());
+        assert_eq!(
+            state.playlist.queue_direct_play_items(
+                vec![PlaylistItem::Url(second.to_owned())],
+                Some(&current),
+            ),
+            crate::playlist::QueueOutcome::Queued(1)
+        );
     }
+    assert!(matches!(
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        }),
+        DispatchResult::Accepted { .. }
+    ));
+    loaded(second);
     let QueryResult::JellyfinSubtitlePlayback {
         playback: Some(playback),
     } = session.query(&Query::JellyfinSubtitlePlayback { at_engine: false })
     else {
         panic!("the bridge did not receive the film");
     };
+    assert_eq!(playback.location, second);
     assert!(playback.carried_second);
     assert_eq!(playback.carried_second_id, Some(2));
     assert_eq!(playback.other, None);
