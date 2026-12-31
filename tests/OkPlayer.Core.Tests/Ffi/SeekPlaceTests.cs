@@ -143,49 +143,61 @@ public sealed class SeekPlaceTests
         Assert.Equal(35, song.Played);
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Cached_steps_cannot_clear_a_break_or_make_the_tail_count(bool sawEnd)
+    [Fact]
+    public void Cached_steps_do_not_make_a_confirmed_short_read_a_real_end()
     {
         _place.Observe(180, false, false, duration: 600);
         _place.Diagnostic("http: transfer failed");
         foreach (double at in new[] { 180.1, 180.2, 180.3 })
-            _place.Observe(at, false, false);
+            _place.Observe(at, false, false, read: 300000, size: 1000000);
         Assert.Equal(180.3, _place.Played);
-        if (sawEnd)
-            Assert.False(_place.Ended(600, 300000, 1000000));
+        Assert.False(_place.Ended(600)); // the byte properties are gone at EOF
         foreach (double at in new[] { 598.0, 598.1, 598.2, 599.9 })
             Assert.False(_place.Observe(at, false, false));
-        Assert.False(_place.Ended(600, 999999, 1000000)); // the last picture itself came
+        Assert.False(_place.Ended(600, 999999, 1000000));
         Assert.Equal(180.3, _place.Played);
         Assert.Equal(180.3, _place.Leaving);
     }
 
+    [Fact]
+    public void A_reconnect_does_not_freeze_the_clock_after_an_unannounced_jump()
+    {
+        _place.Diagnostic("http: Will reconnect");
+        Assert.False(_place.Observe(62, false, false));
+        Assert.False(_place.Observe(62.1, false, false));
+        Assert.True(_place.Observe(62.2, false, false));
+        Assert.Equal(62.2, _place.Played);
+        _place.Asked(1, 90);
+        _place.Rejected(1, true);
+        Assert.True(_place.Observe(89.5, false, false, restart: true, paused: true));
+        _clock.Milliseconds = 10000;
+        Assert.Equal(89.5, _place.Settled);
+        Assert.Equal(89.5, _place.Leaving);
+    }
+
     [Theory]
-    [InlineData(300000, false)]
-    [InlineData(999999, true)]
-    public void A_reconnected_film_ends_only_when_the_reader_also_reaches_the_end(long read, bool complete)
+    [InlineData(-1, -1)]
+    [InlineData(300000, 1000000)]
+    [InlineData(999999, 1000000)]
+    public void A_reconnect_near_the_real_end_does_not_block_the_queue(long read, long size)
     {
         _place.Observe(59.5, false, false, duration: 60);
-        _place.Diagnostic("http: transfer failed");
+        _place.Diagnostic("http: Will reconnect");
         _place.Observe(59.6, false, false);
         _place.Observe(59.7, false, false);
         Assert.True(_place.Observe(59.8, false, false));
         _place.Observe(60, false, true);
-        Assert.Equal(complete, _place.Ended(60, read, 1000000));
+        Assert.True(_place.Ended(60, read, size));
     }
 
     [Fact]
-    public void A_seek_to_the_edge_after_a_break_cannot_authorize_the_tail()
+    public void A_seek_to_the_edge_after_reconnecting_can_finish_the_film()
     {
-        _place.Diagnostic("http: transfer failed");
+        _place.Diagnostic("http: Will reconnect");
         _place.Asked(1, 600);
         _place.Rejected(1, true);
-        foreach (double at in new[] { 598.0, 598.1, 598.2, 599.9 })
-            Assert.False(_place.Observe(at, false, false, restart: true, duration: 600));
-        Assert.False(_place.Ended(600, 999999, 1000000));
-        Assert.Equal(42, _place.Leaving);
+        Assert.True(_place.Ended(600, 999999, 1000000));
+        Assert.Equal(600, _place.Leaving);
     }
 
     [Fact]
@@ -199,7 +211,7 @@ public sealed class SeekPlaceTests
         _place.Observe(42, false, false);
         _place.Asked(2, 60);
         _place.Diagnostic("http: transfer failed");
-        Assert.False(_place.Ended(60));
+        Assert.False(_place.Ended(60, 300000, 1000000));
         Assert.Equal(42, _place.Leaving);
     }
 

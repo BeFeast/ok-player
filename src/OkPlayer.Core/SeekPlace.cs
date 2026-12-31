@@ -62,7 +62,7 @@ public sealed class SeekPlace : IDisposable
 
     public double Played => _last.Played;
     public double Leaving => Send(new()).Leaving;
-    public double? Settled => _last.Pending == 0 ? _last.Played : null;
+    public double? Settled => _last.Pending == 0 ? _last.Leaving : null;
 
     public void Asked(ulong id, double target, bool resume = false, bool repeat = false) =>
         Send(new() { Kind = ClockAction.Seek, Id = id, Position = target, Opening = Flag(resume || repeat) });
@@ -82,10 +82,11 @@ public sealed class SeekPlace : IDisposable
         return (reply.Ended != 0, reply.Resume != 0);
     }
 
-    public bool Observe(double at, bool seeking, bool? eof, bool restart = false, double duration = 0, bool paused = false) =>
+    public bool Observe(double at, bool seeking, bool? eof, bool restart = false, double duration = 0, bool paused = false,
+        long read = -1, long size = -1) =>
         Send(new()
         {
-            Kind = ClockAction.Sample, Position = at, Duration = duration, Seeking = Flag(seeking),
+            Kind = ClockAction.Sample, Position = at, Duration = duration, Seeking = Flag(seeking), Read = read, Size = size,
             Eof = eof is bool end ? Flag(end) : (byte)2, Restart = Flag(restart), Paused = Flag(paused),
         }).Show != 0;
 }

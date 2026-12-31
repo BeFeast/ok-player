@@ -361,7 +361,7 @@ public partial class PlayerViewModel : ObservableObject
 
     private void OnPlaybackRestart(object? sender, System.EventArgs e) => ReadClock(restart: true);
 
-    // Take all three properties together on the pump. A restart for the previous
+    // Take the clock and stream properties together on the pump. A restart for the previous
     // seek can arrive while the next command is already seeking.
     private void ReadClock(bool restart)
     {
@@ -370,9 +370,12 @@ public partial class PlayerViewModel : ObservableObject
             return;
         bool seeking = engine.GetPropertyBool("seeking") != false;
         bool? eof = engine.GetPropertyBool("eof-reached");
+        long read = engine.GetPropertyLong("stream-pos") ?? -1;
+        long size = engine.GetPropertyLong("file-size") ?? -1;
         _dispatcher?.TryEnqueue(() =>
         {
-            if (open == Opens.Current && HasMedia && _place.Observe(at, seeking, eof, restart, Duration, IsPaused))
+            if (open == Opens.Current && HasMedia &&
+                _place.Observe(at, seeking, eof, restart, Duration, IsPaused, read, size))
                 Position = at;
         });
     }

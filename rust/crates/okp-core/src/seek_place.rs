@@ -1,4 +1,5 @@
 //! Which clock readings count as playback, including for hosts with their own libmpv pump.
+use crate::web_stream::{LastSeen, is_lost_connection, is_web_address};
 use std::time::{Duration, Instant};
 
 /// A seek whose target a server has still to send.
@@ -152,7 +153,8 @@ pub struct PlaybackClock {
     request: Option<Request>,
     course: Course,
     run: Run,
-    web_lost: bool,
+    web: LastSeen,
+    paused_at: Option<f64>,
     false_end: bool,
     dragging: bool,
     resume_drag: bool,
@@ -171,7 +173,8 @@ impl PlaybackClock {
             request: None,
             course: Course::default(),
             run: Run::default(),
-            web_lost: false,
+            web: LastSeen::default(),
+            paused_at: None,
             false_end: false,
             dragging: false,
             resume_drag: false,
@@ -181,17 +184,31 @@ impl PlaybackClock {
         }
     }
 
-    fn broken(&self) -> bool {
-        self.web_lost || crate::jellyfin::broke_off(&self.location)
+    fn broke_off(&self) -> bool {
+        crate::jellyfin::broke_off(&self.location)
     }
 
     pub fn diagnostic(&mut self, message: &str) {
-        if crate::web_stream::is_web_address(&self.location)
-            && crate::web_stream::is_lost_connection(message)
-        {
-            self.web_lost = true;
-            self.run = Run::default();
+        if !is_on_disk(&self.location) && is_lost_connection(message) {
+            self.web.lost = true;
         }
+    }
+
+    /// libmpv may have unloaded the file when it reports EOF. Keep the last
+    /// available counts, just as the native pump does during recompute.
+    pub fn bytes(&mut self, read: i64, size: i64) {
+        if read >= 0 {
+            self.web.read = Some(read);
+        }
+        if size >= 0 {
+            self.web.size = Some(size);
+        }
+    }
+
+    fn web_cut_short(&mut self, read: i64, size: i64) -> bool {
+        self.bytes(read, size);
+        self.web.duration = self.length.is_finite().then_some(self.length);
+        is_web_address(&self.location) && self.web.cut_short()
     }
 
     fn duration(&mut self, duration: f64) {
@@ -213,6 +230,7 @@ impl PlaybackClock {
             self.held_end = false;
             self.finished = false;
         }
+        self.paused_at = None;
         self.request = Some(Request {
             id,
             target,
@@ -253,14 +271,20 @@ impl PlaybackClock {
     #[must_use]
     pub fn place(&self, now: Instant, leaving: bool) -> f64 {
         let Some(request) = &self.request else {
-            return self.played;
+            // The queue uses the displayed clock after a settled paused seek.
+            // The last moving picture can still be waiting for two steps.
+            return if leaving {
+                self.paused_at.unwrap_or(self.played)
+            } else {
+                self.played
+            };
         };
         let recent = self
             .course
             .sought
             .is_some_and(|at| SeekUnderWay::since(at).is_place_on_leaving(now));
-        let gone =
-            !is_on_disk(&self.location) && (!leaving || !recent || request.failed || self.broken());
+        let gone = !is_on_disk(&self.location)
+            && (!leaving || !recent || request.failed || self.broke_off());
         place_before_seek(gone, false, Some(self.played)).unwrap_or(request.target)
     }
 
@@ -278,6 +302,7 @@ impl PlaybackClock {
         if !at.is_finite() || at < 0.0 {
             return false;
         }
+        self.web.position = Some(at);
         if let Some(r) = &mut self.request {
             if !r.accepted {
                 return false;
@@ -288,7 +313,7 @@ impl PlaybackClock {
                 return false;
             }
         }
-        let broken = self.broken();
+        let broken = self.broke_off();
         if seeking || eof != Some(false) {
             self.run = Run::default();
             if eof == Some(true) && crate::jellyfin::broke_off(&self.location) {
@@ -309,7 +334,7 @@ impl PlaybackClock {
         } else {
             self.run.update(now, at);
         }
-        if self.false_end && broken {
+        if self.false_end && (broken || is_web_address(&self.location)) {
             return false;
         }
         let on_course = !broken || self.course.near(at, self.length);
@@ -326,10 +351,21 @@ impl PlaybackClock {
         let tail = at > self.length - (self.length / 10.0).min(15.0);
         let plays = self.run.interval().filter(|_| on_course || !tail);
         crate::jellyfin::goes_on(&self.location, self.course.sought, plays);
-        let doubtful = self.broken() || self.request.as_ref().is_some_and(|r| r.failed);
+        let failed = self.broke_off() || self.request.as_ref().is_some_and(|r| r.failed);
+        let doubtful = failed || self.web.lost;
         if !may_report(doubtful, if on_course { self.run.steps } else { 0 }) {
+            if !failed {
+                // A settled clock ends the seek, even if a reconnect warning
+                // means we still need two moving steps to update last_place.
+                self.request = None;
+                if paused {
+                    self.paused_at = Some(at);
+                    return !self.dragging;
+                }
+            }
             return false;
         }
+        self.paused_at = None;
         self.played = at;
         self.request = None;
         if at < self.length - 1.0 {
@@ -339,9 +375,8 @@ impl PlaybackClock {
         !self.dragging
     }
 
-    /// The end can precede the last picture or follow it. The web reader must
-    /// show that the stream reached its tail as well as playing there. Cached
-    /// clock steps by themselves say nothing about a failed connection.
+    /// For direct web streams the core decides whether the server cut the
+    /// file short. A reconnect warning alone does not invalidate a later EOF.
     pub fn end(&mut self, duration: f64, read: i64, size: i64) -> bool {
         self.duration(duration);
         if self.dragging
@@ -353,24 +388,23 @@ impl PlaybackClock {
             self.resume_after_end |= self.resume_drag;
             return false;
         }
-        let near = self.length - 1.0;
-        let arrived = self.played >= near;
-        let web_complete =
-            arrived && size > 0 && read > 0 && size.saturating_sub(read) <= (size / 50).max(65_536);
-        if crate::jellyfin::broke_off(&self.location) || (self.web_lost && !web_complete) {
+        if self.broke_off() || self.web_cut_short(read, size) {
             self.false_end = true;
+            self.request = None;
             self.held_end = false;
             return false;
         }
-        if let Some(r) = &mut self.request {
-            if r.target < near {
-                r.failed = true;
+        if !is_web_address(&self.location) {
+            let near = self.length - 1.0;
+            if let Some(r) = &mut self.request {
+                if r.target < near {
+                    r.failed = true;
+                    return false;
+                }
+            } else if self.paused_at.unwrap_or(self.played) < near {
                 return false;
             }
-        } else if !arrived {
-            return false;
         }
-        self.web_lost = false; // at the end only, with both clock and byte evidence
         if self.dragging {
             self.held_end = true;
             return false;
@@ -382,7 +416,10 @@ impl PlaybackClock {
         if self.finished || self.false_end {
             return false;
         }
-        self.played = self.length;
+        if self.length.is_finite() {
+            self.played = self.length;
+        }
+        self.paused_at = None;
         self.finished = true;
         self.request = None;
         self.held_end = false;
@@ -398,7 +435,7 @@ impl PlaybackClock {
             return (false, false);
         }
         let resume = std::mem::take(&mut self.resume_after_end);
-        let ended = self.held_end && !self.broken() && self.finish();
+        let ended = self.held_end && !self.broke_off() && self.finish();
         (ended, resume && !ended)
     }
 }

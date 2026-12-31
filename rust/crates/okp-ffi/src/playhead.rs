@@ -89,6 +89,7 @@ pub unsafe extern "C" fn okp_playhead_event(
         1 => clock.ask(event.id, event.position, event.opening != 0, now),
         2 => answer.rejected = u8::from(clock.reply(event.id, event.accepted != 0)),
         3 => {
+            clock.bytes(event.read, event.size);
             answer.show = u8::from(clock.observe(
                 Reading {
                     at: event.position,
@@ -176,5 +177,73 @@ mod tests {
             }
             unsafe { okp_playhead_free(handle) };
         }
+    }
+
+    #[test]
+    fn web_reconnects_match_the_native_pump() {
+        use okp_test_fixtures::seek::{RECONNECT, WebEvent, web};
+        let message = CString::new(RECONNECT).unwrap();
+        let mut differences = Vec::new();
+        for &(name, events) in web::CASES {
+            let location = CString::new(web::location(name)).unwrap();
+            let handle = unsafe { okp_playhead_new(location.as_ptr()) };
+            assert!(!handle.is_null());
+            let mut at = 0.0;
+            for (i, &event) in events.iter().enumerate() {
+                let send = |kind, position| {
+                    let (read, size) = match event {
+                        WebEvent::Bytes(read, size) => (read, size),
+                        _ => (-1, -1),
+                    };
+                    let input = OkpClockEvent {
+                        millis: (i as u64 + 1) * 100,
+                        kind,
+                        position,
+                        duration: 600.0,
+                        id: 1,
+                        accepted: 1,
+                        restart: 1,
+                        read,
+                        size,
+                        paused: u8::from(matches!(event, WebEvent::Paused(_))),
+                        ..OkpClockEvent::default()
+                    };
+                    unsafe { okp_playhead_event(handle, input, message.as_ptr()) }
+                };
+                match event {
+                    WebEvent::Reconnect => {
+                        send(4, at);
+                    }
+                    WebEvent::Seek(to) => {
+                        send(1, to);
+                        send(2, to);
+                    }
+                    WebEvent::Position(pos) | WebEvent::Paused(pos) => {
+                        at = pos;
+                        send(3, at);
+                    }
+                    WebEvent::Bytes(..) => {
+                        send(3, at);
+                    }
+                    WebEvent::Played(expected) => {
+                        if send(0, at).played != expected {
+                            differences.push((name, event));
+                        }
+                    }
+                    WebEvent::Leave(expected) => {
+                        if send(0, at).leaving != expected {
+                            differences.push((name, event));
+                        }
+                    }
+                    WebEvent::End(real) => {
+                        if (send(5, at).ended != 0) != real {
+                            differences.push((name, event));
+                        }
+                    }
+                }
+            }
+            unsafe { okp_playhead_free(handle) };
+        }
+        assert!(differences.is_empty(), "{differences:?}");
     }
 }

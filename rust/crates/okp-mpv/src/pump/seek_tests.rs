@@ -34,3 +34,49 @@ fn reader_breaks_match_the_host_clock() {
         }
     }
 }
+
+#[test]
+fn web_reconnects_match_the_host_clock() {
+    use okp_core::web_stream::{is_lost_connection, is_web_address};
+    use okp_test_fixtures::seek::{RECONNECT, WebEvent, web};
+    for &(name, events) in web::CASES {
+        let location = web::location(name);
+        let mut snapshot = Snapshot {
+            location: Some(location.clone()),
+            ..Snapshot::default()
+        };
+        snapshot.playback.duration = Some(600.0);
+        let mut now = Instant::now();
+        for &event in events {
+            now += Duration::from_millis(100);
+            match event {
+                WebEvent::Reconnect => snapshot.web.lost |= is_lost_connection(RECONNECT),
+                WebEvent::Bytes(read, size) => {
+                    snapshot.web.read = Some(read);
+                    snapshot.web.size = Some(size);
+                }
+                WebEvent::Seek(to) => snapshot.heads(&["seek", &to.to_string(), "absolute"], now),
+                WebEvent::Position(at) | WebEvent::Paused(at) => {
+                    snapshot.playback.paused = matches!(event, WebEvent::Paused(_));
+                    snapshot.playback.time_pos = Some(at);
+                    if is_web_address(&location) {
+                        snapshot.web.position = Some(at);
+                    }
+                    snapshot.moves_to(Some(at), true, now);
+                }
+                WebEvent::Played(at) => assert_eq!(snapshot.place, Some(at), "{name}"),
+                WebEvent::Leave(at) => {
+                    // No seek is outstanding: queue_resume::place_to_keep uses the displayed clock.
+                    assert!(snapshot.diagnostics().arriving().is_none());
+                    assert_eq!(snapshot.told().time_pos, Some(at), "{name}");
+                }
+                WebEvent::End(real) => {
+                    snapshot.ends(true, now);
+                    snapshot.web.duration = snapshot.playback.duration;
+                    snapshot.cut_short = is_web_address(&location) && snapshot.web.cut_short();
+                    assert_eq!(!snapshot.cut_short, real, "{name}");
+                }
+            }
+        }
+    }
+}
