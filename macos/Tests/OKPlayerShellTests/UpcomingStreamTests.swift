@@ -30,4 +30,55 @@ final class UpcomingStreamTests: XCTestCase {
         XCTAssertEqual(left(65), "1:05")
         XCTAssertNil(left(0))
     }
+
+    @MainActor func testItIsTriedOnceAMinuteFromTheStartOn() {
+        let overlay = StatusOverlay(frame: .init(x: 0, y: 0, width: 900, height: 700))
+        let start = Date(timeIntervalSince1970: 1_798_963_200)
+        var now = start.addingTimeInterval(-5)
+        var isCurrent = true
+        var tries: [String] = []
+        overlay.asksYouTube = false
+        overlay.now = { now }
+        overlay.isCurrentFailure = { _ in isCurrent }
+        overlay.onAction = { action, card in
+            XCTAssertEqual(action, .retry)
+            tries.append(card.source.location)
+        }
+        let first = card("Premieres in 5 seconds", "https://youtu.be/abcdefghijk")
+        let details = UpcomingStream.Details(title: "Film", channel: "Channel", start: start)
+        overlay.show(.failure(first))
+        overlay.upcomingDetails = details
+        overlay.upcomingTick()
+        XCTAssertEqual(tries.count, 0, "before the start")
+        now = start
+        overlay.upcomingTick()
+        overlay.upcomingTick()
+        XCTAssertEqual(tries.count, 1)
+        // It is not out yet, and the card comes back as it was.
+        overlay.show(.progress("Loading"))
+        overlay.show(.failure(first))
+        XCTAssertEqual(overlay.upcomingDetails, details)
+        XCTAssertTrue(overlay.messageLabel.stringValue.contains("Film"))
+        overlay.upcomingTick()
+        XCTAssertEqual(tries.count, 1, "not without a pause")
+        now = start.addingTimeInterval(60)
+        overlay.upcomingTick()
+        XCTAssertEqual(tries.count, 2)
+        // Another video does not wait for the minute of the first one.
+        let second = card("Premieres in 1 second", "https://youtu.be/zyxwvutsrqp")
+        overlay.show(.failure(second))
+        XCTAssertNil(overlay.upcomingDetails.start)
+        overlay.upcomingDetails = details
+        overlay.upcomingTick()
+        XCTAssertEqual(tries.last, second.source.location)
+        XCTAssertEqual(tries.count, 3)
+        // Playback has moved on, or the card is gone.
+        now = start.addingTimeInterval(600)
+        isCurrent = false
+        overlay.upcomingTick()
+        isCurrent = true
+        overlay.show(.clear)
+        overlay.upcomingTick()
+        XCTAssertEqual(tries.count, 3)
+    }
 }

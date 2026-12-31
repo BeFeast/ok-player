@@ -63,7 +63,11 @@ final class StatusOverlay: NSView {
     let messageLabel = NSTextField(wrappingLabelWithString: "")
     /// A premiere or a live stream that has not begun, on the card in place of an error.
     private(set) var upcoming: UpcomingStream?
-    private var upcomingDetails = UpcomingStream.Details()
+    /// They stay for the same video: each try brings the card anew.
+    var upcomingDetails = UpcomingStream.Details()
+    private var knownVideo: String?
+    var now: () -> Date = { Date() }
+    var asksYouTube = true
     private var upcomingTask: Task<Void, Never>?
     private var upcomingTimer: Timer?
     private var nextTry = Date.distantPast
@@ -251,9 +255,6 @@ final class StatusOverlay: NSView {
         upcomingTask?.cancel()
         upcomingTimer?.invalidate()
         (upcoming, upcomingTask, upcomingTimer) = (nil, nil, nil)
-        upcomingDetails = .init()
-        poster.image = nil
-        poster.isHidden = true
     }
 
     private func showUpcoming() {
@@ -262,14 +263,25 @@ final class StatusOverlay: NSView {
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold))
         iconView.contentTintColor = upcoming == nil ? .systemOrange : .controlAccentColor
         guard let upcoming else { return }
+        if knownVideo != upcoming.video {
+            knownVideo = upcoming.video
+            upcomingDetails = .init()
+            poster.image = nil
+            nextTry = .distantPast
+        }
         titleLabel.stringValue = upcoming.heading
-        messageLabel.stringValue = upcoming.text(upcomingDetails)
+        messageLabel.stringValue = upcoming.text(upcomingDetails, now: now())
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.upcomingTick() }
+        upcomingTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        guard asksYouTube else { return }
         let session = thumbnailSession
         upcomingTask = Task { @MainActor [weak self] in
             let details = await upcoming.details(session)
             guard !Task.isCancelled, let self, self.upcoming == upcoming else { return }
-            self.upcomingDetails = details
-            self.messageLabel.stringValue = upcoming.text(details)
+            if details.start != nil || self.upcomingDetails.start == nil { self.upcomingDetails = details }
+            self.messageLabel.stringValue = upcoming.text(self.upcomingDetails, now: self.now())
+            if self.poster.image != nil { return }
             for size in ["maxresdefault", "mqdefault"] {
                 let url = URL(string: "https://i.ytimg.com/vi/\(upcoming.video)/\(size).jpg")!
                 guard let (data, response) = try? await session.data(for: URLRequest(url: url, timeoutInterval: 8)),
@@ -280,16 +292,13 @@ final class StatusOverlay: NSView {
                 return
             }
         }
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.upcomingTick() }
-        upcomingTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func upcomingTick() {
+    func upcomingTick() {
         guard let upcoming, let start = upcomingDetails.start, case .failure(let card) = display else { return }
-        let text = upcoming.text(upcomingDetails)
+        let now = now()
+        let text = upcoming.text(upcomingDetails, now: now)
         if messageLabel.stringValue != text { messageLabel.stringValue = text }
-        let now = Date()
         // YouTube can be late. It is asked once a minute from the scheduled time on.
         guard now >= start, now >= nextTry, isCurrentFailure(card) else { return }
         nextTry = now.addingTimeInterval(60)
@@ -344,7 +353,7 @@ final class StatusOverlay: NSView {
     }
 
     private func updateCardLayout() {
-        let hidesPoster = poster.image == nil || bounds.height < 520
+        let hidesPoster = upcoming == nil || poster.image == nil || bounds.height < 520
         if poster.isHidden != hidesPoster { poster.isHidden = hidesPoster }
         let placement = FailureCardPlacement.layout(width: bounds.width,
                                                     panelVisible: queuePanel != nil && !cardPanel.isHidden)
