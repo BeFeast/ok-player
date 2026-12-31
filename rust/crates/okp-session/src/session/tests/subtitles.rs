@@ -892,6 +892,31 @@ fn primary_command(id: Option<i64>) -> Command {
     }
 }
 
+/// #1880. Nothing of this waits for the engine to tell which subtitle is on.
+#[test]
+fn a_delay_right_after_the_choice_of_a_subtitle_is_of_that_one() {
+    let dir = unique_temp_dir("okp-session-delay-at-once");
+    let (session, handle) = session_with_profile(dir.path());
+    load_file(
+        &session,
+        &handle,
+        "/media/test.mkv",
+        vec![
+            mpv_sub(1, "en", "subrip", true, None, false),
+            mpv_sub(9, "he", "subrip", false, None, false),
+        ],
+    );
+    let delay = |seconds| Command::SetSubtitleDelay { seconds };
+    session.dispatch(&delay(1.0));
+    session.dispatch(&primary_command(Some(9)));
+    assert_eq!(handle.forwarded().last(), Some(&delay(0.0)));
+    session.dispatch(&delay(2.0));
+    session.dispatch(&primary_command(Some(1)));
+    assert_eq!(handle.forwarded().last(), Some(&delay(1.0)));
+    session.dispatch(&primary_command(Some(9)));
+    assert_eq!(handle.forwarded().last(), Some(&delay(2.0)));
+}
+
 #[test]
 fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
     let dir = unique_temp_dir("okp-session-replay-off");
