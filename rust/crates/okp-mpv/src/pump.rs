@@ -1016,6 +1016,7 @@ impl EventPump {
     /// returned to the owner so handle destruction can be deferred without
     /// blocking the caller or racing the in-flight API call.
     pub(crate) fn shutdown(mut self) -> Option<JoinHandle<()>> {
+        ffmpeg_log::leave(Arc::as_ptr(&self.shared).cast());
         unsafe {
             ffi::mpv_set_wakeup_callback(self.handle.as_ptr(), None, ptr::null_mut());
         }

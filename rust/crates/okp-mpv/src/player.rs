@@ -5039,6 +5039,34 @@ mod tests {
         Some(missing.to_str().unwrap())
     }
 
+    /// libmpv can refuse the first engine of a process, and the next one is no worse for it. An engine
+    /// that goes is no listener any more, whoever still has a part of it.
+    #[test]
+    fn the_log_of_ffmpeg_has_a_keeper_after_a_failure_and_no_listener_that_is_gone() {
+        if !enter_real_mpv_case(
+            "ffmpeg-log-keeper",
+            "player::tests::the_log_of_ffmpeg_has_a_keeper_after_a_failure_and_no_listener_that_is_gone",
+        ) {
+            return;
+        }
+        use crate::ffmpeg_log::{keep_from, state};
+        unsafe extern "C" fn refuses() -> *mut ffi::mpv_handle {
+            ptr::null_mut()
+        }
+        keep_from(refuses);
+        assert_eq!(state(), (false, 0));
+        let mut mpv = test_mpv();
+        mpv.start_event_pump_without_audio_devices();
+        assert_eq!(state(), (true, 1));
+        let mut other = test_mpv();
+        other.start_event_pump_without_audio_devices();
+        assert_eq!(state(), (true, 2));
+        drop(mpv);
+        assert_eq!(state(), (true, 1));
+        drop(other);
+        assert_eq!(state(), (true, 0));
+    }
+
     fn enter_real_mpv_case(case: &str, test_name: &str) -> bool {
         if std::env::var(REAL_MPV_CASE_ENV).as_deref() == Ok(case) {
             return true;

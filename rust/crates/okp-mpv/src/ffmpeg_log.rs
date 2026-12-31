@@ -29,7 +29,9 @@ struct Keeper(NonNull<ffi::mpv_handle>);
 unsafe impl Send for Keeper {}
 unsafe impl Sync for Keeper {}
 
-static KEEPER: OnceLock<Option<Keeper>> = OnceLock::new();
+static KEEPER: OnceLock<Keeper> = OnceLock::new();
+/// Held while a keeper is created, so that there is one.
+static CREATING: Mutex<()> = Mutex::new(());
 static READING: Mutex<()> = Mutex::new(());
 /// Never held while libmpv is asked for anything: its callback takes this.
 static LISTENERS: Mutex<Vec<Weak<dyn Listener>>> = Mutex::new(Vec::new());
@@ -50,23 +52,38 @@ pub(crate) fn level() -> &'static CStr {
     }
 }
 
-/// Has to come before the first engine is created, with the locale that libmpv wants. Without a keeper
-/// the first engine has the log, as libmpv does it.
+/// Has to come before the first engine is created. libmpv refuses in a locale that it does not want, so a
+/// failure is not the last word: the next engine tries again. Until then the first engine has the log.
 pub(crate) fn keep() {
-    KEEPER.get_or_init(|| {
-        let handle = NonNull::new(unsafe { ffi::mpv_create() })?;
-        unsafe {
-            ffi::mpv_request_log_messages(handle.as_ptr(), level().as_ptr());
-            ffi::mpv_set_wakeup_callback(handle.as_ptr(), Some(has_lines), ptr::null_mut());
-        }
-        Some(Keeper(handle))
-    });
+    keep_from(ffi::mpv_create);
+}
+
+pub(crate) fn keep_from(create: unsafe extern "C" fn() -> *mut ffi::mpv_handle) {
+    let _creating = lock(&CREATING);
+    if KEEPER.get().is_some() {
+        return;
+    }
+    let Some(handle) = NonNull::new(unsafe { create() }) else {
+        eprintln!("[okp-mpv] nobody keeps the log of ffmpeg: libmpv gave no engine for it");
+        return;
+    };
+    unsafe {
+        ffi::mpv_request_log_messages(handle.as_ptr(), level().as_ptr());
+        ffi::mpv_set_wakeup_callback(handle.as_ptr(), Some(has_lines), ptr::null_mut());
+    }
+    let _ = KEEPER.set(Keeper(handle));
 }
 
 unsafe extern "C" fn has_lines(_: *mut c_void) {
     for listener in lock(&LISTENERS).iter().filter_map(Weak::upgrade) {
         listener.wakes();
     }
+}
+
+/// Whether there is a keeper, and how many listen to it.
+#[cfg(test)]
+pub(crate) fn state() -> (bool, usize) {
+    (KEEPER.get().is_some(), lock(&LISTENERS).len())
 }
 
 /// From now on. What was said before is of other engines.
@@ -77,10 +94,16 @@ pub(crate) fn listen(listener: Weak<dyn Listener>) {
     listeners.push(listener);
 }
 
+/// Not any more, and libmpv is not in the middle of a call to it either: its last owner would else go
+/// inside that call.
+pub(crate) fn leave(listener: *const ()) {
+    lock(&LISTENERS).retain(|it| it.as_ptr().cast::<()>() != listener);
+}
+
 /// Everyone gets what ffmpeg has said so far. It says that a read failed before the file ends of it, so
 /// the line is there for whoever reads after the event of that end.
 pub(crate) fn read() {
-    let Some(Some(Keeper(handle))) = KEEPER.get() else {
+    let Some(Keeper(handle)) = KEEPER.get() else {
         return;
     };
     let _reading = lock(&READING);
