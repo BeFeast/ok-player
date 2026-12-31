@@ -497,10 +497,10 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             try await wait("the next one opens with its tracks") { client.store.snapshot.source != before && subtitles.count == 3 }
             try await Task.sleep(nanoseconds: 500_000_000)
             let shown = subtitles.first(where: \.selected)?.label
-            XCTAssertEqual(shown, choice == -1 ? "Off" : "עברית · Jellyfin")
+            XCTAssertEqual(shown, choice == -1 ? "Off" : "עברית")
         }
         // The one from the page has the name of the server's tracks wherever it is seen.
-        let names: Set = ["Off", "עברית · Jellyfin", "Русский · Jellyfin"]
+        let names: Set = ["Off", "עברית", "Русский"]
         XCTAssertEqual(Set(subtitles.map(\.label)), names)
         app.tracks.query = { [client] in if case .tracks(let view)? = client!.query(.tracks) { return view }; return nil }
         let menu = app.tracks.menuItems(.subtitle).map(\.title)
