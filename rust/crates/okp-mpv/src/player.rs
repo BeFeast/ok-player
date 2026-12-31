@@ -2754,6 +2754,18 @@ impl Mpv {
         language: &str,
         request_id: u64,
     ) -> Result<(), MpvError> {
+        self.import_subtitle_while(path, title, language, request_id, None)
+    }
+
+    /// As with an owned import, but also discard a late subtitle if the shell closes its scope.
+    pub fn import_subtitle_while(
+        &self,
+        path: &str,
+        title: &str,
+        language: &str,
+        request_id: u64,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(), MpvError> {
         let Some(pump) = &self.pump else {
             return self.command_async_with_userdata(
                 &["sub-add", path, "auto", title, language],
@@ -2768,7 +2780,7 @@ impl Mpv {
             title
         };
         let tagged = format!("{label}{IMPORT_TAG}{request_id}");
-        let prepare = pump.prepare_subtitle(request_id, path, tagged, language);
+        let prepare = pump.prepare_subtitle(request_id, path, tagged, language, cancelled);
         std::thread::Builder::new()
             .name("okp-subtitle-read".into())
             .spawn(prepare)
@@ -6520,6 +6532,7 @@ mod tests {
             path,
             format!("extra.srt{IMPORT_TAG}41"),
             "",
+            None,
         );
         load("second.wav");
         mpv.import_subtitle_async(path, "", "", 42).unwrap();
