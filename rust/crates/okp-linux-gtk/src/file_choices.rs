@@ -123,6 +123,19 @@ impl AddedSubtitles {
 }
 
 impl OfFile {
+    /// Keep the file and the viewer's choice in memory, without changing settings or History.
+    fn remember_subtitle(&mut self, file: &Path, private: bool, select: bool) {
+        self.private |= private;
+        if !self.added.files.iter().any(|added| added == file) {
+            self.added.files.push(file.to_owned());
+        }
+        if select {
+            self.given_first = None;
+            self.first_has_no_number();
+            self.added.first = Some(file.to_owned());
+        }
+    }
+
     /// The first subtitle is no track that keeps its number: a file of the server is there only some
     /// time after the film, and has another number in the engine each time.
     fn first_has_no_number(&mut self) {
@@ -398,8 +411,8 @@ pub(crate) fn loaded(
     }
     choices.merge(state.choices.file.chosen.clone());
     // A film of a server has rules of its own for its subtitles.
-    if let (PlaylistItem::Url(page), Some(mpv)) = (&source, state.mpv.as_ref())
-        && !okp_core::jellyfin::is_direct_play(page)
+    if let Some(mpv) = state.mpv.as_ref()
+        && !has_film_of_server(state)
     {
         state.choices.file.added.give_back(mpv, &mut choices);
     }
@@ -924,6 +937,18 @@ pub(crate) fn named_by_link(state: &mut PlayerState, slot: TrackSlot, id: Option
     state.choices.file.chosen.merge(named.into());
 }
 
+/// Keep a choice that the engine has not confirmed yet with the file it was made for.
+/// The next load discards the command, so its reply cannot select anything on the song.
+pub(crate) fn park_choices(state: &mut PlayerState) {
+    let mut choices = std::mem::take(&mut state.choices);
+    if let Some((file, private)) = crate::playlist_ops::pending_subtitle_choice(state) {
+        choices
+            .file
+            .remember_subtitle(file, private || in_private(state), true);
+    }
+    state.parked_choices = choices;
+}
+
 /// The viewer added a file of subtitles to the open file.
 pub(crate) fn subtitle_added(
     state: &mut PlayerState,
@@ -932,21 +957,13 @@ pub(crate) fn subtitle_added(
     select: bool,
 ) {
     let private = private_request || in_private(state);
-    let of_file = &mut state.choices.file;
-    of_file.private |= private;
-    if !of_file.added.files.iter().any(|added| added == file) {
-        of_file.added.files.push(file.to_owned());
-    }
+    state.choices.file.remember_subtitle(file, private, select);
     if !select {
         return;
     }
     follow_settings(state);
-    state.choices.file.given_first = None;
     state.choices.hand_picked.subtitle_added(private);
     save_last_subtitle(state);
-    let of_file = &mut state.choices.file;
-    of_file.first_has_no_number();
-    of_file.added.first = Some(file.to_owned());
     if let Some(file) = file.to_str() {
         asked_for(state, SubtitleRequest::File(file.to_owned()));
     }

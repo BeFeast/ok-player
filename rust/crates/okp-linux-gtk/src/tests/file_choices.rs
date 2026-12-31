@@ -656,6 +656,37 @@ fn delayed_subtitle_cannot_replace_a_track_or_off() {
 }
 
 #[test]
+fn only_the_last_subtitle_choice_returns_with_a_local_film() {
+    for off in [false, true] {
+        let player = Player::new();
+        player.queue(&[0, 1]);
+        let file = player.root.path().join("mine.srt");
+        fs::write(&file, "1\n00:00:00,000 --> 00:00:50,000\nMine\n\n").unwrap();
+        assert!(load_subtitle_path(&player.state, file));
+        if off {
+            assert!(pick_track(&player.state, TrackSlot::Subtitle, None));
+        }
+        // No command reply has reached the window, even for the initial read.
+        let song = vec![player.song.clone()];
+        assert!(start_lane(&player.state, MediaLane::Music, song, 0, 0.0));
+        player.has_loaded(&player.song);
+        assert_eq!(player.number_of("mine.srt"), None);
+        assert_eq!(swap_lanes(&player.state), LaneReturn::Swapped);
+        player.has_loaded(&player.films[0]);
+        if off {
+            assert_eq!(player.shown().first, None);
+        } else {
+            let chosen = player
+                .number_of("mine.srt")
+                .expect("the added file is back");
+            assert_eq!(player.shown().first, Some(chosen));
+        }
+        player.next(1);
+        assert_eq!(player.number_of("mine.srt"), None);
+    }
+}
+
+#[test]
 fn a_subtitle_waiting_for_media_keeps_a_later_off_choice() {
     let player = Player::new();
     player.queue(&[0]);

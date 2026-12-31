@@ -3881,6 +3881,19 @@ pub(crate) struct PendingSubtitleCommand {
     submitted: Option<Instant>,
 }
 
+impl PendingSubtitleCommand {
+    fn is_private(&self, state: &PlayerState) -> bool {
+        self.private || self.private_switches != state.private_switches
+    }
+}
+
+/// Only the latest choice can still turn a subtitle on. An older read may finish after it.
+pub(crate) fn pending_subtitle_choice(state: &PlayerState) -> Option<(&Path, bool)> {
+    let pending = state.subtitle_commands.back()?;
+    (pending.select && pending.submitted.is_some())
+        .then(|| (pending.path.as_path(), pending.is_private(state)))
+}
+
 /// A later track, Off or another file wins even when the disk has not answered yet.
 pub(crate) fn supersede_subtitle_import(state: &mut PlayerState) {
     if !state.pending_subtitles.is_empty() {
@@ -4028,7 +4041,7 @@ pub(crate) fn complete_subtitle_import(
     }
     let pending = state.subtitle_commands.remove(index)?;
     if success {
-        let private = pending.private || pending.private_switches != state.private_switches;
+        let private = pending.is_private(state);
         crate::file_choices::subtitle_added(state, &pending.path, private, pending.select);
     } else {
         eprintln!("Could not add subtitles: libmpv error {error}");

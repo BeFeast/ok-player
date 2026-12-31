@@ -793,7 +793,7 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     crate::playlist_ops::look_at_waiting_choices(state);
     state.parked_opened_as = state.history.opened_as();
     state.parked_row_is_new = false;
-    state.parked_choices = std::mem::take(&mut state.choices);
+    crate::file_choices::park_choices(state);
     crate::file_choices::park_server_subtitles(state);
     // An open that was still being read gives way to what is chosen now. A queue that waits for it
     // would not come back at the next start. The folder of the film itself is read to its end.

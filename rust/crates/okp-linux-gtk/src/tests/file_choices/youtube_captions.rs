@@ -69,6 +69,64 @@ fn a_subtitle_of_youtube_is_on_again_after_a_song_over_the_video() {
     assert_eq!(host.asked().len(), 1, "and is not read twice");
 }
 
+/// Hold a real engine reply until the test delivers it to the window.
+fn subtitle_reply(player: &Player) -> (u64, i32) {
+    let reply = std::cell::Cell::new(None);
+    player.until("the engine replies to sub-add", || {
+        poll(&player.state);
+        for event in player.mpv(Mpv::take_lifecycle_events) {
+            if let MpvEvent::CommandReply { request_id, error } = event {
+                assert!(error >= 0);
+                reply.set(Some((request_id, error)));
+            }
+        }
+        reply.get().is_some()
+    });
+    reply.get().unwrap()
+}
+
+#[test]
+fn a_caption_confirmed_after_the_song_opens_belongs_only_to_the_video() {
+    const PAGE: &str = "https://www.youtube.com/watch?v=capsgtk0003";
+    let host = TextHost::start(|_| (200, TEXT.to_owned()));
+    let address = host.address("lang=en");
+    okp_core::youtube_captions::remember_for_tests(PAGE, &[("en", false, address.as_str())]);
+    let player = Player::with_pages(false);
+    player.private(true);
+    player.open_page(PAGE);
+    player.choose_caption();
+
+    // The read has succeeded. Deliver the reply to selection only after the song opens.
+    let (id, error) = subtitle_reply(&player);
+    assert_eq!(
+        complete_subtitle_import(&mut player.state.borrow_mut(), id, error),
+        None
+    );
+    let (selected, error) = subtitle_reply(&player);
+    assert_eq!(selected, id);
+    player.until("on before the song", || {
+        player.title_on().as_deref() == Some("YouTube")
+    });
+
+    let song = vec![player.song.clone()];
+    assert!(start_lane(&player.state, MediaLane::Music, song, 0, 0.0));
+    player.has_loaded(&player.song);
+    assert_eq!(
+        complete_subtitle_import(&mut player.state.borrow_mut(), selected, error),
+        None
+    );
+    player.has_files(&[], None, None, "the song has no subtitle");
+
+    assert_eq!(swap_lanes(&player.state), LaneReturn::Swapped);
+    player.page_loads(PAGE);
+    player.has_caption("the chosen subtitle returns with its video");
+    assert_eq!(host.asked().len(), 1);
+    player.private(false);
+    player.open_page(OTHER);
+    player.has_files(&[], None, None, "the next video has no subtitle");
+    assert_eq!(player.state.borrow().settings.last_subtitle_choice(), None);
+}
+
 #[test]
 fn a_file_that_the_viewer_adds_while_youtube_answers_stays_on() {
     const PAGE: &str = "https://www.youtube.com/watch?v=capsgtk0002";
