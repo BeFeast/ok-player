@@ -2157,11 +2157,10 @@ fn recompute(
     let sized = web && (size.is_some() || is_still_open(shared, playback.duration));
     let subtitle_scale = reader.subtitle_scale().unwrap_or(1.0);
     let speed = reader.speed().unwrap_or(1.0);
-    let secondary_subtitle_id = reader.secondary_subtitle_id().unwrap_or_default();
 
     // track-list can change before the command reply arrives. A pending
     // track must not become a candidate for a new file's explicit selection.
-    let tracks = flags.tracks.then(|| {
+    let read_tracks = || {
         reader
             .tracks_with_imports(|id, track| {
                 if let Some((path, _)) = imports.copies.get(&id) {
@@ -2170,7 +2169,12 @@ fn recompute(
                 !imports.pending.contains_key(&id)
             })
             .unwrap_or_default()
-    });
+    };
+    let subtitles = of_one_moment(
+        flags.tracks,
+        || reader.secondary_subtitle_id().unwrap_or_default(),
+        read_tracks,
+    );
     let audio_metadata = flags
         .audio_metadata
         .then(|| reader.audio_metadata().ok().flatten());
@@ -2209,8 +2213,9 @@ fn recompute(
         snapshot.audio_delay = audio_delay;
         snapshot.subtitle_scale = subtitle_scale;
         snapshot.speed = speed;
-        snapshot.secondary_subtitle_id = secondary_subtitle_id;
-        if let Some(tracks) = tracks {
+        // Never one without the other: a change of either brings a look at both.
+        if let Some((second, tracks)) = subtitles {
+            snapshot.secondary_subtitle_id = second;
             snapshot.tracks = tracks;
         }
         if let Some(audio_metadata) = audio_metadata {
@@ -2483,12 +2488,73 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The second subtitle and the tracks as they were together. libmpv marks both subtitles as selected, so with the
+/// number of another moment a second one would pass for the first, and a delay that the viewer moves right then
+/// would be written down for the wrong one (#1880).
+///
+/// None leaves both as they were known: nothing has been said of the tracks (`told`), or the engine has changed
+/// them at every look. Each such change is still to be told, and brings the next look.
+fn of_one_moment<T>(
+    told: bool,
+    second: impl Fn() -> Option<i64>,
+    tracks: impl Fn() -> T,
+) -> Option<(Option<i64>, T)> {
+    if !told {
+        return None;
+    }
+    let mut before = second();
+    for _ in 0..4 {
+        let read = tracks();
+        let after = second();
+        if after == before {
+            return Some((after, read));
+        }
+        before = after;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
 
     use super::*;
     use crate::player::SeekUnderWay;
+
+    /// #1880. The engine changes the second subtitle between two looks.
+    #[test]
+    fn the_second_subtitle_never_passes_for_the_first() {
+        let looks = std::cell::Cell::new(0);
+        for changes_at in 0..8 {
+            looks.set(0);
+            // What the engine has at each look.
+            let now = || {
+                let look = looks.replace(looks.get() + 1);
+                if look < changes_at { Some(1) } else { Some(2) }
+            };
+            let (second, selected) = of_one_moment(true, now, now).unwrap();
+            assert_eq!(second, selected, "changed at look {changes_at}");
+        }
+        // It changes at every look. That ends, and what was known stays as a whole.
+        looks.set(0);
+        let now = || Some(looks.replace(looks.get() + 1));
+        assert_eq!(of_one_moment(true, now, now), None);
+        assert_eq!(looks.get(), 9);
+    }
+
+    /// The clock moves on after the engine has changed the second subtitle and before it tells of the tracks. The
+    /// new number does not come beside the old list.
+    #[test]
+    fn an_event_of_something_else_takes_no_half_of_the_subtitles() {
+        let asked = std::cell::Cell::new(false);
+        let now = || {
+            asked.set(true);
+            Some(2)
+        };
+        assert_eq!(of_one_moment(false, now, now), None);
+        assert!(!asked.get(), "nor is the engine asked");
+        assert_eq!(of_one_moment(true, now, now), Some((Some(2), Some(2))));
+    }
 
     #[test]
     fn the_search_for_a_last_picture_is_nobodys_place() {
