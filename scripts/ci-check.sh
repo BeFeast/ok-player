@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One check of the job "Linux smokes" in .forgejo/workflows/rust.yml (#1577).
+# One check of the two smoke jobs in .forgejo/workflows/rust.yml (#1577).
 #
 # ci-check.sh [--needs NAME] [--provides NAME] COMMAND [ARGUMENT...]
 #     Runs COMMAND, records its result and time, and exits with its status. A failed check

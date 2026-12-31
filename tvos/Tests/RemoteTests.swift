@@ -95,6 +95,24 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(session.remoteState().status, .playing, "loading more is not opening")
     }
 
+    func testAChosenTrackOfPicturesComesWithTheNextStreamAtTheSamePlaceUntilOff() async throws {
+        let session = await makeSession()
+        _ = await choose(session, "film", from: 1500)
+        let shown = try XCTUnwrap(session.presentation)
+        _ = await session.stream(shown)
+        XCTAssertNil(plays[0]["picture"])
+        session.keepSubtitles(.picture(5), of: shown)
+        session.lostStream(shown)
+        _ = await session.stream(shown)
+        XCTAssertEqual(plays[1]["picture"] as? Int, 5)
+        XCTAssertEqual(plays[1]["start"] as? Double, 1500)
+        session.keepSubtitles(.off, of: shown)
+        session.lostStream(shown)
+        _ = await session.stream(shown)
+        XCTAssertEqual(plays.count, 3)
+        XCTAssertNil(plays[2]["picture"])
+    }
+
     func testTheStreamIsAskedForAtTheResumePointAndForTheScreenItGoesTo() async throws {
         let session = await makeSession()
         session.showsHDR = { true }

@@ -82,7 +82,8 @@ private final class CaptionMenu {
         switch kept {
         case .off: wanted = .some(nil)
         case .track(let name): wanted = names.firstIndex(of: name).map { .some($0) }
-        case nil: break
+        // Pictures are offered only where the film has no text, and then this menu is not made.
+        case .picture, nil: break
         }
         let changed = AVPlayerItem.mediaSelectionDidChangeNotification
         changes = NotificationCenter.default.addObserver(forName: changed, object: item, queue: .main) { [weak self] _ in
@@ -144,6 +145,9 @@ final class VideoRunner {
     let request: TVPresentation
     /// Made when it is first shown: SwiftUI can make a runner that it then throws away.
     @ObservationIgnored private(set) lazy var controller = AVPlayerViewController()
+    /// Another number, another `controller`.
+    private(set) var screen = 0
+    @ObservationIgnored private var screenIsUsed = false
 
     private(set) var failure: String?
     private(set) var loading = true
@@ -192,6 +196,8 @@ final class VideoRunner {
     func fellAsleep() {
         guard failure == nil else { return }
         releasePlayer()
+        // Now, while nobody looks. Made after the sleep, it would hold the picture back a little.
+        renewScreen()
         loading = true
     }
 
@@ -207,6 +213,7 @@ final class VideoRunner {
 
     func run() async {
         guard !session.asleep, failure == nil else { return }
+        renewScreen()
         let url = await session.stream(request, safe: safe)
         guard !Task.isCancelled, !session.asleep, session.presentation?.id == request.id else { return }
         guard let url else {
@@ -230,6 +237,7 @@ final class VideoRunner {
         prepare(player)
         let transport = PlayerTransport(player, from: session.place)
         controller.player = player
+        screenIsUsed = true
         session.attach(transport, for: request)
         let captions = Task { await watchCaptions(of: player) }
         defer { captions.cancel() }
@@ -323,6 +331,8 @@ final class VideoRunner {
                         switch choice {
                         case .off: item.select(nil, in: group)
                         case .track(let name): if let at = names.firstIndex(of: name) { item.select(group.options[at], in: group) }
+                        // The server draws it into the film.
+                        case .picture: break
                         }
                     }
                     (asked, kept) = (nil, nil)
@@ -367,13 +377,46 @@ final class VideoRunner {
         #if os(tvOS)
         guard let absence = captions.absence else { return }
         guard controller.transportBarCustomMenuItems.isEmpty else { return }
-        let line = UIAction(title: absence, attributes: .disabled) { _ in }
         let image = UIImage(systemName: "captions.bubble")
+        guard captions.drawable.isEmpty else {
+            let chosen = session.subtitles(of: request)
+            let isDrawn = captions.drawable.contains { chosen == .picture($0.index) }
+            var rows = [drawing("Off", .off, isOn: !isDrawn)]
+            rows += captions.drawable.map { drawing($0.name, .picture($0.index), isOn: chosen == .picture($0.index)) }
+            controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, options: .singleSelection, children: rows)]
+            return
+        }
+        let line = UIAction(title: absence, attributes: .disabled) { _ in }
         controller.transportBarCustomMenuItems = [UIMenu(title: "Subtitles", image: image, children: [line])]
         #endif
     }
 
-    /// The core's server is gone, because the app was suspended. The core starts another one.
+    #if os(tvOS)
+    /// The server draws the subtitles into the film, so another choice is another stream. It opens
+    /// at the same place.
+    private func drawing(_ title: String, _ choice: TVSubtitleChoice, isOn: Bool) -> UIAction {
+        UIAction(title: title, state: isOn ? .on : .off) { [weak self] _ in
+            guard let self, !isOn, controller.player != nil else { return }
+            session.keepSubtitles(choice, of: request)
+            reopen()
+        }
+    }
+    #endif
+
+    /// A player screen remembers how much of it the transport bar covered. A film that opens again
+    /// paused has no bar, and its subtitles would stay above the place of the last one. A phone
+    /// presents its screen, so it keeps the one it has.
+    private func renewScreen() {
+        #if os(tvOS)
+        guard screenIsUsed else { return }
+        screenIsUsed = false
+        controller = AVPlayerViewController()
+        screen += 1
+        #endif
+    }
+
+    /// The core's server is gone, because the app was suspended, or the film is to come with other
+    /// subtitles in its picture. The core starts another one.
     private func reopen() {
         session.lostStream(request)
         releasePlayer()

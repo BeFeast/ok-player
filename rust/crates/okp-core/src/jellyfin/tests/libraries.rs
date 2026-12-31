@@ -1069,7 +1069,16 @@ fn tv_plays_granted_camera_video_with_hls_and_stops_only_that_session() {
     }
     let segment = main.lines().find(|line| line.ends_with(".ts")).unwrap();
     assert_eq!(get(&format!("{base}{segment}")), "media");
+    assert_eq!(
+        request(&mut client, json!({"action":"tvtimes"}))["ending"],
+        false
+    );
     assert_eq!(request(&mut client, json!({"action":"tvstop"})), json!({}));
+    let asked = std::time::Instant::now();
+    while request(&mut client, json!({"action":"tvtimes"}))["ending"] == true {
+        assert!(asked.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let requests = calls.join().unwrap();
     let start = &requests[4].line;
     assert!(start.starts_with(&format!(
@@ -1097,6 +1106,159 @@ fn tv_plays_granted_camera_video_with_hls_and_stops_only_that_session() {
     for req in &requests[3..] {
         assert!(req.auth.contains("private-token"));
         assert!(!req.line.contains("api_key") && !req.line.contains("/Sessions/Playing"));
+    }
+}
+
+/// The clock and the picture were minutes apart after a seek: the server lists equal parts.
+#[test]
+fn a_copied_mp4_film_is_listed_by_its_key_frames() {
+    let item = format!("{:032x}", 2);
+    let index = crate::jellyfin::mp4::tests::index(&[1, 11, 41]);
+    let film = |container: &str| {
+        json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+            "RunTimeTicks":1_000_000_000_u64,"Container":container,"Size":index.len(),
+            "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Profile":"High","Level":40,
+                "Width":1920,"Height":1080,"VideoRangeType":"SDR"}]}]})
+        .to_string()
+    };
+    let equal = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nhls1/main/0.mp4?runtimeTicks=0\n\
+        #EXTINF:6,\nhls1/main/1.mp4?runtimeTicks=60000000\n#EXT-X-ENDLIST\n";
+    // What the server lists when it cannot read the key frames of a Matroska film.
+    let made_up = "#EXTM3U\n#EXTINF:1.000000, nodesc\nhls1/main/0.mp4?runtimeTicks=0\n\
+        #EXTINF:1.000000, nodesc\nhls1/main/1.mp4?runtimeTicks=10000000\n\
+        #EXTINF:0.5, nodesc\nhls1/main/2.mp4?runtimeTicks=20000000\n#EXT-X-ENDLIST\n";
+    for (container, own, unread) in [
+        ("mov,mp4,m4a,3gp,3g2,mj2", true, false),
+        ("mkv", false, false),
+        ("mkv", false, true),
+    ] {
+        let mut replies = vec![
+            body(LOGIN),
+            page(vec![root(1, "Clips", "homevideos")]),
+            page(vec![child(1, 2, "Clip", "Video")]),
+            body(&film(container)),
+        ];
+        if own {
+            // The first answer is lost, and it is asked for once more.
+            replies.push((503, vec![]));
+            replies.push((206, index[..16].to_vec()));
+            replies.push((206, index[8..].to_vec()));
+        }
+        replies.push(body(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?x=1&SegmentLength=1&y=1\n",
+        ));
+        if unread {
+            replies.push(body(made_up));
+        }
+        replies.push(body(equal));
+        replies.push(body("part"));
+        replies.push((204, vec![]));
+        let (origin, calls) = serve(replies);
+        let mut client = Jellyfin::default();
+        login(&mut client, &origin);
+        configure(&mut client, false);
+        children(&mut client, 1, 1, 0);
+        let reply = request(&mut client, json!({"action":"tvplay","id":item}));
+        assert_eq!(reply["copied"], true, "{reply}");
+        let get = |uri: &str| {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent();
+            let mut response = agent.get(uri).call().unwrap();
+            response.body_mut().read_to_string().unwrap()
+        };
+        let url = reply["stream"].as_str().unwrap();
+        let origin = &url[..url[7..].find('/').unwrap() + 7];
+        let list = get(&format!("{origin}{}", get(url).lines().last().unwrap()));
+        let lengths: Vec<_> = list
+            .lines()
+            .filter_map(|line| line.strip_prefix("#EXTINF:"))
+            .collect();
+        if own {
+            assert_eq!(
+                lengths,
+                ["10.000000,", "30.000000,", "60.000000,"],
+                "{list}"
+            );
+        } else {
+            assert_eq!(lengths, ["6,", "6,"], "{list}");
+        }
+        // It is asked for ahead of the player.
+        let first = list.lines().find(|line| line.starts_with('/')).unwrap();
+        assert_eq!(get(&format!("{origin}{first}")), "part");
+        request(&mut client, json!({"action":"tvstop"}));
+        let asked = calls.join().unwrap();
+        let master = asked
+            .iter()
+            .find(|c| c.line.contains("master.m3u8"))
+            .unwrap();
+        // Also Matroska: after a seek the parts have to be the same as from the beginning.
+        assert!(master.line.contains("SegmentLength=1&"), "{}", master.line);
+        let lists = asked.iter().filter(|c| c.line.contains("main.m3u8"));
+        let long: Vec<_> = lists.map(|c| c.line.contains("SegmentLength=6&")).collect();
+        let expected: &[bool] = if unread { &[false, true] } else { &[false] };
+        assert_eq!(long, expected, "{container}");
+    }
+}
+
+#[test]
+fn the_server_draws_a_track_of_pictures_into_the_film_when_it_is_chosen() {
+    let item = format!("{:032x}", 2);
+    let film = json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+        "RunTimeTicks":1_250_000_000_u64,
+        "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Profile":"High","Level":40,
+            "Width":1920,"Height":1080,"VideoRangeType":"SDR"},
+            {"Type":"Subtitle","Index":2,"Codec":"subrip","Language":"eng"},
+            {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng"}]}]})
+    .to_string();
+    // The number of a text track, or of none, changes nothing.
+    for (picture, drawn) in [
+        (None, false),
+        (Some(2), false),
+        (Some(9), false),
+        (Some(3), true),
+    ] {
+        let (origin, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Clips", "homevideos")]),
+            page(vec![child(1, 2, "Clip", "Video")]),
+            body(&film),
+            body("#EXTM3U\n"),
+            (204, vec![]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &origin);
+        configure(&mut client, false);
+        children(&mut client, 1, 1, 0);
+        let play = json!({"action":"tvplay","id":item,"picture":picture});
+        let reply = request(&mut client, play);
+        assert_eq!(reply["copied"], !drawn, "{picture:?}: {reply}");
+        let master = ureq::Agent::config_builder()
+            .proxy(None)
+            .build()
+            .new_agent()
+            .get(reply["stream"].as_str().unwrap())
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        // The text of another track does not stand over the drawn one.
+        assert_eq!(master.contains("TYPE=SUBTITLES"), !drawn, "{master}");
+        let captions = &request(&mut client, json!({"action":"tvtimes"}))["captions"];
+        assert_eq!(
+            captions["pictureTracks"],
+            json!([{"index":3,"name":"English"}])
+        );
+        request(&mut client, json!({"action":"tvstop"}));
+        let asked = &calls.join().unwrap()[4].line;
+        assert_eq!(
+            asked.contains("&SubtitleStreamIndex=3&SubtitleMethod=Encode"),
+            drawn,
+            "{asked}"
+        );
+        assert_eq!(asked.contains("Subtitle"), drawn, "{asked}");
     }
 }
 
@@ -1370,6 +1532,46 @@ fn a_tv_stream_ends_only_with_the_folder_it_came_from() {
     assert!(client.tv_stream.is_some());
     assert_eq!(children(&mut client, 1, 1, 0)["accessDenied"], true);
     assert!(client.tv_stream.is_none());
+    // The app hears of it before it sleeps.
+    assert_eq!(client.tv_ending.len(), 1);
+}
+
+#[test]
+fn a_tv_stream_that_a_new_choice_of_libraries_ends_is_still_told_to_the_server() {
+    let (address, _calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Clips", "homevideos"),
+            root(8, "Attic", "movies"),
+        ]),
+        page(vec![child(1, 2, "Clip", "Video")]),
+        body(
+            &json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+                "Container":"mov","MediaStreams":[{"Type":"Video","Codec":"prores"}]}]})
+            .to_string(),
+        ),
+        body("#EXTM3U\n"),
+        page(vec![root(1, "Clips", "homevideos")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    children(&mut client, 1, 1, 0);
+    let play = json!({"action":"tvplay","id":format!("{:032x}", 2)});
+    let reply = request(&mut client, play);
+    let stream = reply["stream"].as_str().expect("missing stream");
+    // Let tv-hls-prime consume its master.m3u8 mock reply before issuing folder requests.
+    let _ = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+        .get(stream)
+        .call();
+    assert!(client.tv_stream.is_some() && client.tv_ending.is_empty());
+    configure(&mut client, false);
+    assert!(client.tv_stream.is_none());
+    assert_eq!(client.tv_ending.len(), 1);
 }
 
 /// The queued title was found in another folder too, and its own one is refused.
