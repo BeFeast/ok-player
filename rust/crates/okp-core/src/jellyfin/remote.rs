@@ -90,6 +90,7 @@ impl Jellyfin {
 
     pub(crate) fn remote_continue(&mut self) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
+            policy.folders().require_list_or_fallback()?;
             if me.viewing.private {
                 return Ok(RemotePage {
                     rows: Vec::new(),
@@ -173,6 +174,7 @@ impl Jellyfin {
         offset: u32,
     ) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
+            policy.folders().require_list_or_fallback()?;
             let known = library_ids(policy, "movies");
             let within = match library {
                 Some(root) if !known.contains(&root) => return Err(Failure::InvalidRequest),
@@ -214,6 +216,7 @@ impl Jellyfin {
         query: &str,
     ) -> Result<RemoteShows, RemoteFailure> {
         let (found, missing) = self.remote(|me, server, policy| {
+            policy.folders().require_list_or_fallback()?;
             let mut found = Vec::new();
             let mut missing = None;
             for root in library_ids(policy, "tvshows") {
@@ -243,6 +246,7 @@ impl Jellyfin {
     /// Films and episodes with that name.
     pub(crate) fn remote_search(&mut self, query: &str) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
+            policy.folders().require_list_or_fallback()?;
             let (page, _) = catalogue(
                 server,
                 policy,
@@ -329,6 +333,7 @@ impl Jellyfin {
     /// JPEG bytes for a row the phone or the window lists.
     pub(crate) fn remote_artwork(&mut self, id: Uuid) -> Result<Vec<u8>, RemoteFailure> {
         self.remote(|me, server, policy| {
+            me.prove_browsed(server, policy, id)?;
             let item = id;
             let id = me
                 .listed_id(id, |catalogue, id| catalogue.allows_artwork(id))
@@ -348,6 +353,7 @@ impl Jellyfin {
     /// is what authorizes `play`. Returns the row.
     pub(crate) fn remote_adopt(&mut self, id: Uuid) -> Result<Value, RemoteFailure> {
         self.remote(|me, server, policy| {
+            me.prove_browsed(server, policy, id)?;
             let item = id;
             let id = me
                 .listed_id(id, |catalogue, id| catalogue.row(id).is_ok())
@@ -367,6 +373,27 @@ impl Jellyfin {
                 .keep_copies(Shelf::Offered, chosen, ADOPTED, &me.viewing)?;
             Ok(row)
         })
+    }
+
+    /// Only a row actually offered to this phone can request an individual check.
+    /// A poster and a tap share that check until the complete folder list replaces it.
+    fn prove_browsed(
+        &self,
+        server: &Server,
+        policy: &Visibility,
+        item: Uuid,
+    ) -> Result<(), Failure> {
+        let folders = policy.folders();
+        if folders.waiting()
+            && let Some(id) = [item.simple().to_string(), item.hyphenated().to_string()]
+                .into_iter()
+                .find(|id| self.remote.catalogue.copy(id).is_some())
+            && folders.hides(&id)
+            && let Some(row) = folders.location(&id)
+        {
+            policy.prove_short(server, &[row])?;
+        }
+        Ok(())
     }
 
     /// Servers write ids with or without hyphens. Rows keep the spelling they

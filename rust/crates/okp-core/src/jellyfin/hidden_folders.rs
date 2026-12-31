@@ -147,6 +147,14 @@ impl HiddenFolders {
         self.state().waiting()
     }
 
+    pub(super) fn require_list_or_fallback(&self) -> Result<(), Failure> {
+        let state = self.state();
+        if state.waiting() && state.failures == 0 {
+            return Err(Failure::FoldersLoading);
+        }
+        Ok(())
+    }
+
     pub(super) fn needs_proof(&self) -> bool {
         let state = self.state();
         state.set == 0 && state.failures > 0
@@ -154,7 +162,7 @@ impl HiddenFolders {
 
     pub(super) fn prove(&self, item: Uuid) {
         let mut state = self.state();
-        if state.set == 0 && state.failures > 0 && state.proven.len() < MAX_TITLES {
+        if state.waiting() && state.proven.len() < MAX_TITLES {
             state.proven.insert(item);
         }
     }

@@ -1161,3 +1161,45 @@ fn lookup_in_x_uses_the_same_rule_as_home() {
     );
     assert!(play["stream"].is_string(), "{play}");
 }
+
+#[test]
+fn phone_waiting_for_folders_gets_retryable_lists() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    fake.lists(List::Waits);
+    folders(&mut client);
+    for page in [
+        client.remote_movies(None, 0),
+        client.remote_continue(),
+        client.remote_search("Film"),
+    ] {
+        assert!(
+            matches!(page,Err(remote::RemoteFailure::Unavailable(why)) if why.contains("loading"))
+        );
+    }
+}
+
+#[test]
+fn phone_can_use_the_video_it_browsed_before_folder_discovery() {
+    for list in [List::Waits, List::Fails] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        let mut client = fake.client(&dir);
+        fake.lists(list);
+        if list == List::Waits {
+            folders(&mut client);
+        } else {
+            settled(&mut client);
+        }
+        let root = Uuid::from_u128(LIBRARY);
+        client.remote_children(root, root, 0).unwrap();
+        let page = client
+            .remote_children(root, Uuid::from_u128(TRIPS), 0)
+            .unwrap();
+        assert!(page.rows.iter().any(|row| row["id"] == hex(OPEN_FILM)));
+        let film = Uuid::from_u128(OPEN_FILM);
+        assert!(client.remote_artwork(film).is_ok());
+        assert!(client.remote_adopt(film).is_ok());
+        assert!(plays(&mut client, OPEN_FILM));
+        assert_eq!(fake.asked("/Ancestors"), 1);
+    }
+}

@@ -91,6 +91,7 @@ pub(super) enum Failure {
     NotListed,
     Hidden,
     FoldersUnavailable,
+    FoldersLoading,
 }
 
 impl Failure {
@@ -136,6 +137,7 @@ impl Failure {
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
             Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
             Self::NotKept => super::NOT_KEPT,
+            Self::FoldersLoading => "Jellyfin folders are still loading. Try again shortly.",
             Self::FoldersUnavailable => {
                 "Jellyfin could not list the folders. Try again to load all movies."
             }
