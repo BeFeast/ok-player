@@ -15,6 +15,8 @@ struct TVCaptions: Decodable, Equatable {
     var late = 0
     /// Tracks with only the foreign lines of a film.
     var forced: Int?
+    /// The chosen track has not one line.
+    var silent: Bool?
 
     /// Not offered yet. On an Apple TV the film with a drawn track had grey blacks and was softer than
     /// the film itself, and the menu does not say so.
@@ -99,10 +101,14 @@ struct TVCaptionRows: Equatable {
     var chosen: String?
     /// The text of the chosen track did not come.
     var failed = false
+    var silent = false
     var pictures = 0
 
     /// Under the row that is on.
-    var trouble: String? { failed && chosen != nil ? "Did not load. Choose it again to retry." : nil }
+    var trouble: String? {
+        guard chosen != nil else { return nil }
+        return failed ? "Did not load. Choose it again to retry." : silent ? "There are no lines in it." : nil
+    }
 
     /// A row that cannot be chosen, about the tracks that are not there.
     var remark: String? {

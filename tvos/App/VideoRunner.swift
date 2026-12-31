@@ -181,7 +181,7 @@ final class VideoRunner {
         guard captionRows != nil else { return }
         asked = choice
         if case .track(let name) = choice { captionRows?.chosen = name } else { captionRows?.chosen = nil }
-        captionRows?.failed = false
+        (captionRows?.failed, captionRows?.silent) = (false, false)
     }
 
     func tryAgain() {
@@ -323,7 +323,7 @@ final class VideoRunner {
                         await session.askAgainForCaptions(request)
                         guard !Task.isCancelled, controller.player === player else { break }
                         // What failed was the choice before.
-                        captions.failed = false
+                        (captions.failed, captions.silent) = (false, false)
                         item.select(nil, in: group)
                     }
                     if let choice = asked ?? kept {
@@ -354,7 +354,8 @@ final class VideoRunner {
                 if asked == nil, session.opening.picture != nil {
                     // Also a track with only the foreign lines, and the check mark is on it when the system shows it.
                     let rows = names.isEmpty ? nil : TVCaptionRows(names: names, chosen: on.map { names[$0] },
-                                                                   failed: captions.failed, pictures: captions.pictures)
+                                                                   failed: captions.failed, silent: captions.silent ?? false,
+                                                                   pictures: captions.pictures)
                     if captionRows != rows { captionRows = rows }
                 }
                 #endif

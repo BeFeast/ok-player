@@ -53,6 +53,8 @@ pub(super) struct Report {
     pub(super) loading: bool,
     /// The text of the track chosen last did not come.
     failed: bool,
+    /// The text of the track chosen last came, and there is not one line in it.
+    silent: bool,
     /// Goes up when a text comes for a track that has been answered without it. AVPlayer keeps
     /// the empty parts until the shell chooses nothing and then the same track again.
     late: u32,
@@ -144,6 +146,7 @@ impl Subtitles {
             picture_tracks: self.picture_tracks.clone(),
             loading: matches!(last, Some(Text::Asked)),
             failed: matches!(last, Some(Text::Failed(_))),
+            silent: matches!(last, Some(Text::Here(cues)) if cues.is_empty()),
             late: loads.late,
         }
     }
@@ -704,11 +707,12 @@ mod tests {
         assert!(film.wanted(id, 0).is_some());
         film.arrived(0, Ok(b"1\n00:00:01,000 --> 00:00:02,000\nhere\n".to_vec()));
         assert!(part(&film, 0).contains("here"));
-        assert!(!film.report().failed && !film.report().loading);
+        assert!(!film.report().failed && !film.report().loading && !film.report().silent);
         assert_eq!(film.report().late, 1, "the player still has the empty part");
         // Nobody speaks in it. That is no failure.
         let silent = one("\n");
         assert!(part(&silent, 0).starts_with("WEBVTT"));
         assert_eq!(silent.report().late, 0, "nobody was answered without it");
+        assert!(silent.report().silent && !silent.report().failed);
     }
 }
