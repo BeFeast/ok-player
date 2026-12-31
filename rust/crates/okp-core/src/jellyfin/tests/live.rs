@@ -2,7 +2,7 @@
 //! the connection for its events at one address, as a real one does.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tungstenite::{Message, WebSocket};
 
@@ -28,6 +28,8 @@ struct World {
     silent: AtomicBool,
     /// It takes no connection for events.
     deaf: AtomicBool,
+    /// This film was begun, unless it is 0.
+    resumes: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -83,10 +85,25 @@ impl World {
                 return None;
             }
             return Some(page(self.folders.lock().unwrap().clone(), start, limit));
+        } else if path.starts_with("/UserItems/Resume") {
+            let begun = hex(self.resumes.load(Ordering::SeqCst).into());
+            let films = self.films.lock().unwrap();
+            let mut rows: Vec<_> = films
+                .iter()
+                .filter(|film| film["Id"] == begun)
+                .cloned()
+                .collect();
+            for row in &mut rows {
+                row["UserData"]["PlaybackPositionTicks"] = 31_200_000_000u64.into();
+            }
+            return Some(page(rows, 0, 10));
         } else if !path.starts_with("/Items?") {
             return Some(page(Vec::new(), 0, 10));
         }
         let mut films = self.films.lock().unwrap().clone();
+        if query("includeItemTypes").as_deref() == Some("Movie") {
+            films.retain(|film| film["Type"] == "Movie");
+        }
         if query("sortBy").as_deref() == Some("DateCreated") {
             films.reverse();
         } else {
@@ -585,4 +602,43 @@ fn a_shell_that_does_not_ask_for_it_gets_nothing_new() {
     assert!(movies["rows"].is_null());
     thread::sleep(Duration::from_millis(300));
     assert!(fake.world.peers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_season_that_was_just_added_does_not_push_the_newest_films_off_home() {
+    let fake = Fake::new(&[(1, "Zoe"), (2, "Anna")]);
+    let mut client = fake.client();
+    let recent = json!({"action":"recent","browse":true,"films":true});
+    let home = good(&mut client, recent)["home"].clone();
+    assert_eq!(titles(&home["films"]), ["Anna", "Zoe"], "the newest first");
+    for n in 0..40 {
+        let mut episode = film(0x400 + n, DISK, &format!("Episode {n}"));
+        episode["Type"] = "Episode".into();
+        fake.world.films.lock().unwrap().push(episode);
+    }
+    fake.say("ItemsAdded", &[0x400]);
+    grown(&client, 0);
+    let home = good(&mut client, json!({"action":"news"}))["home"].clone();
+    assert!(!home["recent"].to_string().contains("Anna"));
+    assert_eq!(titles(&home["films"]), ["Anna", "Zoe"]);
+    let before = client.news().number();
+    fake.add(3, "Berta", DISK);
+    fake.say("ItemsAdded", &[3]);
+    grown(&client, before);
+    let home = good(&mut client, json!({"action":"news"}))["home"].clone();
+    assert_eq!(titles(&home["films"]), ["Berta", "Anna", "Zoe"]);
+}
+
+#[test]
+fn a_film_that_is_continued_is_not_among_the_newest_as_well() {
+    let fake = Fake::new(&[(1, "Anna"), (2, "Berta")]);
+    let mut client = fake.client();
+    fake.world.resumes.store(2, Ordering::SeqCst);
+    good(&mut client, json!({"action":"resume","browse":true}));
+    let recent = json!({"action":"recent","browse":true,"films":true});
+    let home = good(&mut client, recent)["home"].clone();
+    assert_eq!(titles(&home["continuing"]), ["Berta"]);
+    assert_eq!(titles(&home["films"]), ["Anna"]);
+    let plain = good(&mut client, json!({"action":"home"}));
+    assert_eq!(titles(&plain["home"]["films"]), ["Anna"]);
 }

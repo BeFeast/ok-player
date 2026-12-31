@@ -205,25 +205,6 @@ impl LibrarySurface {
         for folder in again {
             self.read_behind(&folder);
         }
-        if reply["home"].is_object() {
-            self.renew_home_films();
-        }
-    }
-
-    /// Home takes films from the start of a library as well.
-    fn renew_home_films(&self) {
-        let Some(root) = self.films_from.borrow().clone() else {
-            return;
-        };
-        let open = {
-            let model = self.model.borrow();
-            let library = model.path.first().filter(|folder| folder.id == root);
-            library.map(|library| library.entries.clone())
-        };
-        match open {
-            Some(entries) => self.take_home_films(&entries),
-            None => self.fetch_home_movies_fallback(),
-        }
     }
 
     /// Read a folder from its start, and change the rows on screen only when all of them are there.

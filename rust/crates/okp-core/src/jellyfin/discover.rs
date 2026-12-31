@@ -20,6 +20,8 @@ pub(super) enum Shelf {
     Following,
     Resume,
     Recent,
+    /// The films among what was added last.
+    NewFilms,
     Search,
     Lookup,
     Related,
@@ -486,11 +488,16 @@ impl Catalogue {
 
     /// The first check can fail after Home has received server and local history.
     pub(super) fn home_locations(&self) -> Vec<Value> {
-        [Shelf::Resume, Shelf::Recent, Shelf::History]
-            .into_iter()
-            .flat_map(|shelf| self.rows(shelf).iter().take(super::PAGE_SIZE))
-            .filter_map(|row| self.folders.location(row["id"].as_str()?))
-            .collect()
+        [
+            Shelf::Resume,
+            Shelf::Recent,
+            Shelf::NewFilms,
+            Shelf::History,
+        ]
+        .into_iter()
+        .flat_map(|shelf| self.rows(shelf).iter().take(super::PAGE_SIZE))
+        .filter_map(|row| self.folders.location(row["id"].as_str()?))
+        .collect()
     }
 
     /// Recently Added is read, and lists enough that this set does not hide.
@@ -501,8 +508,11 @@ impl Catalogue {
     /// Whether Recently Added has gaps, because this set hides what it listed. Reading it for this set
     /// ends that, however much it lists then.
     pub(super) fn recent_has_gaps(&self, set: u64) -> bool {
-        let rows = self.rows(Shelf::Recent);
-        self.recent_for != set && rows.iter().any(|row| self.is_hidden(row))
+        let mut rows = self
+            .rows(Shelf::Recent)
+            .iter()
+            .chain(self.rows(Shelf::NewFilms));
+        self.recent_for != set && rows.any(|row| self.is_hidden(row))
     }
 
     /// The page of a title is open, and opens it from now on, also when a folder hides it later.
@@ -626,7 +636,7 @@ impl Catalogue {
                 },
             );
         }
-        if matches!(shelf, Shelf::Resume | Shelf::Recent) {
+        if matches!(shelf, Shelf::Resume | Shelf::Recent | Shelf::NewFilms) {
             for row in rows {
                 strip_routes(row);
             }
@@ -901,24 +911,35 @@ impl Catalogue {
                 continuing.push(title);
             }
         }
-        let recent: Vec<_> = self
-            .rows(Shelf::Recent)
-            .iter()
-            .filter(|row| !shown.contains(&row["id"]) && !self.is_hidden(row))
-            .take(super::PAGE_SIZE)
-            .filter_map(|row| {
-                let badge = latest
-                    .get(&row["id"])
-                    .copied()
-                    .filter(|item| item["kind"] == row["kind"]);
-                let mut title = with_badge(row, badge).into_owned();
-                if hidden(&title) {
-                    return None;
-                }
-                strip_routes(&mut title);
-                Some(Cow::Owned(title))
-            })
-            .collect();
+        let added = |shelf: Shelf| -> Vec<_> {
+            self.rows(shelf)
+                .iter()
+                .filter(|row| !shown.contains(&row["id"]) && !self.is_hidden(row))
+                .take(super::PAGE_SIZE)
+                .filter_map(|row| {
+                    let badge = latest
+                        .get(&row["id"])
+                        .copied()
+                        .filter(|item| item["kind"] == row["kind"]);
+                    let mut title = with_badge(row, badge).into_owned();
+                    if hidden(&title) {
+                        return None;
+                    }
+                    strip_routes(&mut title);
+                    Some(Cow::Owned(title))
+                })
+                .collect()
+        };
+        let recent = added(Shelf::Recent);
+        let films = self.pages.contains_key(&Shelf::NewFilms).then(|| {
+            // Another copy of a film that is continued is that film.
+            let identities =
+                self.shelf_identities(|s| matches!(s, Shelf::Resume | Shelf::NewFilms));
+            let rows = continuing.iter().cloned().map(Cow::Owned);
+            let rows = grouped_cards(rows.chain(added(Shelf::NewFilms)), None, &identities);
+            let rows = rows.into_iter().filter(|row| !shown.contains(&row["id"]));
+            rows.map(Cow::into_owned).collect::<Vec<_>>()
+        });
         // Continue is already newest first. Keep its chosen ID even when
         // Recently Added contains another copy with its own resume point.
         let identities = self.shelf_identities(|s| matches!(s, Shelf::Resume | Shelf::Recent));
@@ -926,7 +947,11 @@ impl Catalogue {
         let (continuing, recent): (Vec<_>, Vec<_>) = grouped_cards(rows, None, &identities)
             .into_iter()
             .partition(|row| shown.contains(&row["id"]));
-        json!({"continuing":continuing,"recent":recent})
+        let mut home = json!({"continuing":continuing,"recent":recent});
+        if let Some(films) = films {
+            home["films"] = films.into();
+        }
+        home
     }
 
     /// Retain the raw search/lookup page so clearing local marks restores exactly

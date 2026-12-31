@@ -78,6 +78,8 @@ pub(crate) struct HomeMovieItem {
     pub(crate) cover: Option<String>,
     /// The server holds a backdrop for it: a still composed for a wide crop.
     pub(crate) backdrop: bool,
+    /// It was begun, and is not one of the films that were added last.
+    pub(crate) continues: bool,
 }
 
 /// Where a film's backdrop is kept among the textures the Home handler receives.
@@ -540,8 +542,8 @@ struct Shelves {
     /// The films and episodes to continue, the latest first.
     continuing: Vec<Value>,
     recent: Vec<Value>,
-    /// The first films of the Movies library, for Home.
-    movies: Vec<Value>,
+    /// The films that were added last, the newest first, for Home.
+    films: Vec<Value>,
 }
 
 /// Which request a shelf reply answers.
@@ -558,7 +560,11 @@ impl ShelfReply {
             Self::Resume => overview_request("resume"),
             // What the server knows and the places kept on this computer.
             Self::History => json!({"action":"history"}),
-            Self::Recent => overview_request("recent"),
+            Self::Recent => {
+                let mut request = overview_request("recent");
+                request["films"] = true.into();
+                request
+            }
         }
     }
 }
@@ -570,6 +576,7 @@ impl Shelves {
         let rows = |shelf: &str| home[shelf].as_array().cloned().unwrap_or_default();
         self.continuing = rows("continuing");
         self.recent = rows("recent");
+        self.films = rows("films");
     }
 
     /// The edition in which this film has its place, when that was kept on this computer.
@@ -620,28 +627,16 @@ impl Shelves {
             .collect()
     }
 
-    /// Home's rail: what to continue, then what is new, then films to pick from. Only the first have
-    /// a place.
-    fn home(&self, private: bool, include_movies: bool) -> Vec<HomeMovieItem> {
+    /// Home's rails: what to continue, then the films that were added last. Only the first have a
+    /// place.
+    fn home(&self, private: bool) -> Vec<HomeMovieItem> {
         let continuing: &[Value] = if private { &[] } else { &self.continuing };
-        let mut rail: Vec<HomeMovieItem> = continuing
-            .iter()
-            .filter_map(|row| home_item(row, true))
+        let continuing = continuing.iter().filter_map(|row| home_item(row, true));
+        let films = self.films.iter().filter_map(|row| home_item(row, false));
+        continuing
             .take(HOME_MOVIE_LIMIT)
-            .collect();
-        let mut others = 0;
-        let new = self.recent.iter().filter(|row| row["kind"] == "Movie");
-        let films = new.chain(self.movies.iter().filter(|_| include_movies));
-        for film in films.filter_map(|row| home_item(row, false)) {
-            if others == HOME_MOVIE_LIMIT {
-                break;
-            }
-            if rail.iter().all(|listed| listed.id != film.id) {
-                rail.push(film);
-                others += 1;
-            }
-        }
-        rail
+            .chain(films.take(HOME_MOVIE_LIMIT))
+            .collect()
     }
 }
 
@@ -676,6 +671,7 @@ fn home_item(entry: &Value, continues: bool) -> Option<HomeMovieItem> {
         duration: of("duration").and_then(Value::as_f64),
         position: of("position").and_then(Value::as_f64).filter(|_| continues),
         backdrop: video["backdrop"] == true || entry["backdrop"] == true,
+        continues,
     })
 }
 
@@ -813,7 +809,7 @@ impl Model {
         let shelves = [
             &self.shelves.continuing,
             &self.shelves.recent,
-            &self.shelves.movies,
+            &self.shelves.films,
         ];
         let folders = self.path.iter().map(|folder| &folder.entries);
         let found = self.found.iter().map(|found| &found.rows);
@@ -979,8 +975,6 @@ pub(crate) struct LibrarySurface {
     /// opens the Music page or the Library.
     albums_left: RefCell<Vec<String>>,
     /// The library whose films Home offers, and whether they are to be read again.
-    films_from: RefCell<Option<String>>,
-    films_left: Cell<bool>,
     /// Why the last policy did not get through. Until one does the client refuses everything.
     policy_error: RefCell<Option<String>>,
     /// When the last one did not get through.
@@ -1257,8 +1251,6 @@ impl LibrarySurface {
             incoming: RefCell::default(),
             albums_failed: Cell::new(None),
             albums_left: RefCell::default(),
-            films_from: RefCell::default(),
-            films_left: Cell::new(false),
             policy_error: RefCell::default(),
             policy_failed: Cell::new(None),
             policy_turn: Cell::new(0),
@@ -1570,16 +1562,10 @@ impl LibrarySurface {
         }
     }
 
-    /// The viewer looks: ask for the albums that did not come, and for the films on Home.
+    /// The viewer looks: ask for the albums that did not come.
     pub(crate) fn read_rest_of_albums(&self) {
         for root in self.albums_left.take() {
             self.fetch_music_album_page(root, 0, false);
-        }
-        // Not under the viewer who has read further in that library.
-        let films = self.films_from.borrow().clone();
-        let open = self.model.borrow().path.first().map(|f| f.root.clone());
-        if self.films_left.get() && open != films {
-            self.fetch_home_movies_fallback();
         }
     }
 
@@ -2567,7 +2553,6 @@ impl LibrarySurface {
             me.render_collections();
             me.resume_queue(None);
             me.fetch_music_albums_for_shell();
-            me.fetch_home_movies_fallback();
             let pending = me.pending_collection.borrow_mut().take();
             if let Some(pending) = pending {
                 me.open_collection(&pending);
@@ -2622,8 +2607,6 @@ impl LibrarySurface {
         crate::queue_resume::title_given_up(&mut self.state.borrow_mut(), None);
         self.albums_failed.set(None);
         self.albums_left.take();
-        self.films_from.take();
-        self.films_left.set(false);
         self.policy_error.take();
         self.plain_roots.take();
         self.close_title_windows();
@@ -2965,7 +2948,7 @@ impl LibrarySurface {
         let (overview, home, artwork, bare) = {
             let mut model = self.model.borrow_mut();
             let overview = model.shelves.overview(private);
-            let home = model.shelves.home(private, model.folder_status.is_none());
+            let home = model.shelves.home(private);
             let artwork: Vec<String> = home
                 .iter()
                 .filter_map(|movie| movie.cover.clone())
@@ -2994,56 +2977,6 @@ impl LibrarySurface {
             self.make_stills(bare);
             self.notify_home_movies();
         }
-    }
-
-    /// Films to pick from on Home when the server has little that is new.
-    fn fetch_home_movies_fallback(&self) {
-        let root_id = {
-            let model = self.model.borrow();
-            let titled = |r: &&Value| {
-                r["title"]
-                    .as_str()
-                    .is_some_and(|t| t.eq_ignore_ascii_case("Movies"))
-            };
-            let collected = |r: &&Value| {
-                r["collection"]
-                    .as_str()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("movies"))
-            };
-            model
-                .roots
-                .iter()
-                .find(titled)
-                .or_else(|| model.roots.iter().find(collected))
-                .and_then(|r| r["id"].as_str())
-                .map(str::to_owned)
-        };
-        *self.films_from.borrow_mut() = root_id.clone();
-        self.films_left.set(false);
-        let Some(root_id) = root_id else { return };
-        let hidings = self.hidings.get();
-        self.send(
-            json!({"action":"children","root":root_id,"parent":root_id,"offset":0}),
-            move |me, reply| {
-                if me.hidings.get() != hidings {
-                    return; // some of these may be hidden now
-                }
-                me.withdraw(&reply);
-                match reply["entries"].as_array() {
-                    Some(entries) => me.take_home_films(entries),
-                    None => me.films_left.set(true),
-                }
-            },
-        );
-    }
-
-    /// The first page of the library that Home takes its films from.
-    fn take_home_films(&self, entries: &[Value]) {
-        self.films_left.set(false);
-        let films = entries.iter().filter(|entry| entry["folder"] != true);
-        self.model.borrow_mut().shelves.movies =
-            films.take(2 * HOME_MOVIE_LIMIT).cloned().collect();
-        self.shelves_changed();
     }
 
     fn notify_home_movies(&self) {
@@ -3183,14 +3116,6 @@ impl LibrarySurface {
                 me.render_grid();
                 return;
             }
-            let films = me.films_from.borrow().as_ref() == Some(&id);
-            if let Some(entries) = reply["entries"].as_array()
-                && films
-                && me.films_left.get()
-                && offset == 0
-            {
-                me.take_home_films(entries);
-            }
             if !on_screen {
                 return;
             }
@@ -3221,8 +3146,6 @@ impl LibrarySurface {
             return;
         }
         let gone = |root: &str, id: &str| closed.contains(&(root, id));
-        let films_from = self.films_from.borrow().clone();
-        let films = films_from.is_some_and(|root| gone(&root, &root));
         let (left_page, page_changed, albums_changed) = {
             let mut model = self.model.borrow_mut();
             let model = &mut *model;
@@ -3249,9 +3172,6 @@ impl LibrarySurface {
                 album.root_id = root;
                 true
             });
-            if films {
-                model.shelves.movies.clear();
-            }
             // The client gives no cover of a closed folder. It is asked for again when that is listed
             // again.
             let listed = model.listed();
@@ -3292,10 +3212,6 @@ impl LibrarySurface {
         if left_page || page_changed {
             self.show_loading();
             self.render_grid();
-        }
-        if films {
-            self.films_left.set(true);
-            self.shelves_changed();
         }
         if albums_changed {
             self.notify_music_albums();
@@ -6030,7 +5946,7 @@ mod tests {
             assert_eq!(found.len(), 2, "{name}");
         }
 
-        let home = shelves.home(false, true);
+        let home = shelves.home(false);
         let covers: Vec<_> = home.iter().map(|movie| movie.cover.as_deref()).collect();
         assert_eq!(covers, [Some("s"), Some("b")]);
         assert_eq!(home[0].id, "e");

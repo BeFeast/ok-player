@@ -86,7 +86,8 @@ struct Folder {
 
 #[derive(Default)]
 struct State {
-    recent: Option<(bool, HashSet<Uuid>)>,
+    /// Whether with details and with the newest films, and what was listed.
+    recent: Option<((bool, bool), HashSet<Uuid>)>,
     home: Option<Tape>,
     gone: HashSet<Uuid>,
     movies: Option<(bool, List)>,
@@ -109,7 +110,7 @@ pub(in crate::jellyfin) struct Lists(Option<Arc<Mutex<State>>>);
 /// What a request can take.
 #[derive(Default)]
 pub(in crate::jellyfin) struct Ready {
-    pub(in crate::jellyfin) home: Option<(bool, Tape)>,
+    pub(in crate::jellyfin) home: Option<((bool, bool), Tape)>,
     pub(in crate::jellyfin) gone: HashSet<Uuid>,
     pub(in crate::jellyfin) movies: Option<(bool, News)>,
 }
@@ -139,10 +140,10 @@ impl Lists {
         self.0.as_deref().map(lock)
     }
 
-    pub(in crate::jellyfin) fn read_recent(&self, browse: bool, page: &Value) {
+    pub(in crate::jellyfin) fn read_recent(&self, how: (bool, bool), page: &Value) {
         if let Some(mut state) = self.state() {
             let rows = page["items"].as_array().into_iter().flatten();
-            state.recent = Some((browse, rows.filter_map(|row| id(row, "id")).collect()));
+            state.recent = Some((how, rows.filter_map(|row| id(row, "id")).collect()));
         }
     }
 
@@ -207,7 +208,8 @@ impl Lists {
         let Some(mut state) = self.state() else {
             return Ready::default();
         };
-        let browse = state.recent.as_ref().is_some_and(|(browse, _)| *browse);
+        let how = state.recent.as_ref().map(|(how, _)| *how);
+        let how = how.unwrap_or_default();
         let movies = state.movies.as_mut();
         let movies = movies.and_then(|(browse, list)| Some((*browse, list.news.take()?)));
         if let Some((_, news)) = &movies
@@ -222,7 +224,7 @@ impl Lists {
             }
         }
         Ready {
-            home: state.home.take().map(|tape| (browse, tape)),
+            home: state.home.take().map(|tape| (how, tape)),
             gone: std::mem::take(&mut state.gone),
             movies,
         }
@@ -300,19 +302,19 @@ impl Lists {
 
         let home = {
             let state = lock(state);
-            state.recent.as_ref().and_then(|(browse, rows)| {
+            state.recent.as_ref().and_then(|(how, rows)| {
                 let new = change.compare || !change.added.is_empty() || change.touches(rows);
-                new.then_some(*browse)
+                new.then_some(*how)
             })
         };
-        if let Some(browse) = home {
+        if let Some((browse, films)) = home {
             let (page, tape) =
-                server::record(|| recent(server, &visibility, browse, &Viewing::default()));
-            let (page, _) = page?;
+                server::record(|| recent(server, &visibility, browse, films, &Viewing::default()));
+            let (page, _) = page?.titles;
             let rows = page["items"].as_array().into_iter().flatten();
             let rows = rows.filter_map(|row| id(row, "id")).collect();
             let mut state = lock(state);
-            state.recent = Some((browse, rows));
+            state.recent = Some(((browse, films), rows));
             state.home = Some(tape);
             told = true;
         }

@@ -36,8 +36,9 @@ impl Server {
             let mut folders = self.host.folders.lock().unwrap();
             let films = folders.get_mut(MOVIES).unwrap();
             change(films);
-            films.sort_by_key(|film| film["Name"].as_str().unwrap().to_owned());
+            // The last one that came is the newest.
             *self.host.items.lock().unwrap() = films.iter().rev().cloned().collect();
+            films.sort_by_key(|film| film["Name"].as_str().unwrap().to_owned());
         }
         let message = json!({"MessageType":"LibraryChanged",
             "Data":{(event):[id],"CollectionFolders":[MOVIES]}});
@@ -74,7 +75,7 @@ fn a_new_film_comes_between_the_cards_that_are_there() {
         let before = cards(&player);
         assert_eq!(before.len(), 20);
         let begun = Instant::now();
-        server.library_changed("ItemsAdded", NEW, |films| films.push(film(NEW, "Film 055")));
+        server.library_changed("ItemsAdded", NEW, |films| films.push(film(NEW, "Film 155")));
         player.until("the new film", || names(&player).len() == 21);
         assert!(
             begun.elapsed() < Duration::from_secs(2),
@@ -82,14 +83,14 @@ fn a_new_film_comes_between_the_cards_that_are_there() {
             begun.elapsed()
         );
         player.settle();
-        assert_eq!(names(&player)[6], "Film 055");
+        assert_eq!(names(&player)[16], "Film 155");
         let mut after = cards(&player);
         assert_eq!(after.len(), 21);
-        after.remove(6);
+        after.remove(16);
         assert!(after == before, "the other cards were drawn anew");
         let model = player.library.model.borrow();
-        let home = &model.home_movies;
-        assert!(home.iter().any(|film| film.id == NEW), "not on Home");
+        // From the middle of a library it is the first on Home, not one of the many behind.
+        assert_eq!(model.home_movies[0].id, NEW);
     });
 }
 

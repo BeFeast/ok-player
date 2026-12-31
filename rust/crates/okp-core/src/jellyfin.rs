@@ -151,9 +151,14 @@ enum Action {
         #[serde(default)]
         browse: bool,
     },
+    /// With `films` the reply's `home` also has `films`: the films that were added last, the newest
+    /// first, without what can be continued. A season that was just added leaves none of them in
+    /// `recent`.
     Recent {
         #[serde(default)]
         browse: bool,
+        #[serde(default)]
+        films: bool,
     },
     Movies {
         #[serde(default)]
@@ -992,12 +997,14 @@ impl Jellyfin {
                             self.remote.catalogue.withdraw_title(&id);
                         }
                         let mut fits = true;
-                        if let Some((browse, tape)) = ready.home {
-                            let page = server::replay(tape, || {
-                                recent(server, visibility, browse, &self.viewing)
+                        if let Some(((browse, films), tape)) = ready.home {
+                            let newest = server::replay(tape, || {
+                                recent(server, visibility, browse, films, &self.viewing)
                             });
-                            match page {
-                                Ok((page, identities)) => {
+                            match newest {
+                                Ok(newest) => {
+                                    let (page, identities) =
+                                        newest.shelve(&mut self.catalogue, &self.viewing)?;
                                     self.catalogue.update_with_identities(
                                         Shelf::Recent,
                                         page,
@@ -1511,10 +1518,12 @@ impl Jellyfin {
                             catalogue(server, visibility, None, true, None, browse, &self.viewing)?;
                         (Shelf::Resume, browse, page, identities)
                     }
-                    Action::Recent { browse } => {
+                    Action::Recent { browse, films } => {
                         let set = visibility.folders().set();
-                        let (page, identities) = recent(server, visibility, browse, &self.viewing)?;
-                        self.libraries.lists.read_recent(browse, &page);
+                        let (page, identities) =
+                            recent(server, visibility, browse, films, &self.viewing)?
+                                .shelve(&mut self.catalogue, &self.viewing)?;
+                        self.libraries.lists.read_recent((browse, films), &page);
                         self.catalogue.fills_recent(set);
                         (Shelf::Recent, browse, page, identities)
                     }
@@ -2076,6 +2085,34 @@ fn catalogue(
     ),
     Failure,
 > {
+    let kinds = "Movie,Episode,Video";
+    catalogue_of(
+        kinds,
+        server,
+        visibility,
+        (within, resume),
+        query,
+        browse,
+        viewing,
+    )
+}
+
+/// The same for these kinds of titles.
+fn catalogue_of(
+    kinds: &str,
+    server: &Server,
+    visibility: &Visibility,
+    (within, resume): (Option<Uuid>, bool),
+    query: Option<&str>,
+    browse: bool,
+    viewing: &viewing::Viewing,
+) -> Result<
+    (
+        Value,
+        std::collections::HashMap<String, discover::MovieIdentity>,
+    ),
+    Failure,
+> {
     visibility.retry_absent();
     let limit = PAGE_SIZE.to_string();
     let mut params = vec![
@@ -2097,7 +2134,7 @@ fn catalogue(
         params.extend([
             ("recursive", "true"),
             ("collapseBoxSetItems", "false"),
-            ("includeItemTypes", "Movie,Episode,Video"),
+            ("includeItemTypes", kinds),
         ]);
         match query {
             Some("") => return Ok((json!({"items":[]}), std::collections::HashMap::new())),
@@ -2166,20 +2203,55 @@ fn catalogue(
     Ok((json!({"items":items}), identities))
 }
 
-/// The newest films and episodes.
+type Listed = (
+    Value,
+    std::collections::HashMap<String, discover::MovieIdentity>,
+);
+
+/// What was added last.
+struct Newest {
+    titles: Listed,
+    films: Option<Listed>,
+}
+
+impl Newest {
+    /// Keep the films, and give back the titles for a shelf of their own.
+    fn shelve(
+        self,
+        catalogue: &mut Catalogue,
+        viewing: &viewing::Viewing,
+    ) -> Result<Listed, Failure> {
+        if let Some((page, identities)) = self.films {
+            catalogue.update_with_identities(Shelf::NewFilms, page, identities, viewing)?;
+        }
+        Ok(self.titles)
+    }
+}
+
+/// The newest films and episodes. With `films` also the newest films, whatever else came since.
 fn recent(
     server: &Server,
     visibility: &Visibility,
     browse: bool,
+    films: bool,
     viewing: &viewing::Viewing,
-) -> Result<
-    (
-        Value,
-        std::collections::HashMap<String, discover::MovieIdentity>,
-    ),
-    Failure,
-> {
-    catalogue(server, visibility, None, false, None, browse, viewing)
+) -> Result<Newest, Failure> {
+    let titles = catalogue(server, visibility, None, false, None, browse, viewing)?;
+    let films = films.then(|| {
+        catalogue_of(
+            "Movie",
+            server,
+            visibility,
+            (None, false),
+            None,
+            browse,
+            viewing,
+        )
+    });
+    Ok(Newest {
+        titles,
+        films: films.transpose()?,
+    })
 }
 
 /// These titles, as far as they are films, as the pages of all films list them.
