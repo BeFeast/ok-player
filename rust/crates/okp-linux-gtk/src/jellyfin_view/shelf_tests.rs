@@ -2158,6 +2158,15 @@ fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
             let lines = server.host.lines.lock().unwrap();
             lines.iter().filter(|line| line.contains(what)).count()
         };
+        // Recently Added of all kinds, and of films alone.
+        let filled = || {
+            let lines = server.host.lines.lock().unwrap();
+            let lists = lines
+                .iter()
+                .filter(|line| line.contains("sortBy=DateCreated"));
+            let (all, films): (Vec<_>, Vec<_>) = lists.partition(|line| line.contains("Episode"));
+            (all.len(), films.len())
+        };
         // The shelves have arrived, but no title is offered before the first folder check.
         assert_eq!(shown(), (list(&[]), list(&[]), list(&[])));
         // A choice made before the policy change proves just this title by id.
@@ -2169,7 +2178,7 @@ fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
         let start = VideoStart::Resume(0.0);
         player.library.open_choice(film, start, None);
         player.settle();
-        let (first, before) = (player.stream(), asked("sortBy=DateCreated"));
+        let (first, before) = (player.stream(), filled());
 
         server.host.slow_folders.store(false, Ordering::SeqCst);
         let rest = (list(&[FILM]), list(&[]), list(&[FILM]));
@@ -2178,7 +2187,7 @@ fn a_film_of_a_hidden_folder_leaves_home_and_up_next_keeps_it() {
         let since = Instant::now();
         player.until("a while", || since.elapsed() > Duration::from_secs(1));
         assert_eq!(shown(), rest);
-        assert_eq!(asked("sortBy=DateCreated"), before + 1, "filled up once");
+        assert_eq!(filled(), (before.0 + 1, before.1 + 1), "filled up once");
         assert_eq!(asked(FOLDER_LIST), 1);
 
         // The film that is open goes on, and so does the hidden one that is its next row.
