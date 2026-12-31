@@ -4194,7 +4194,14 @@ fn private_jellyfin_held_eof_returns_paused_with_a_fresh_grant() {
         assert!(crate::playback::switch_private_session(&player.state));
         assert!(crate::playback::seek_absolute(&player.state, LENGTH - 1.0));
         player.until("the film is held at EOF", || {
-            player.state.borrow().mpv.as_ref().unwrap().observed_end().is_some()
+            player
+                .state
+                .borrow()
+                .mpv
+                .as_ref()
+                .unwrap()
+                .observed_end()
+                .is_some()
                 && player.playback().paused
         });
 
@@ -4223,12 +4230,19 @@ fn private_jellyfin_sign_out_returns_the_local_queue() {
         assert!(crate::music_lane::start_lane(
             &player.state,
             MediaLane::Video,
-            vec![local[0].clone(), PlaylistItem::Url(stream), local[1].clone()],
+            vec![
+                local[0].clone(),
+                PlaylistItem::Url(stream),
+                local[1].clone()
+            ],
             0,
             35.0,
         ));
         player.until("the local file plays at its public place", || {
-            player.playback().time_pos.is_some_and(|time| (34.0..40.0).contains(&time))
+            player
+                .playback()
+                .time_pos
+                .is_some_and(|time| (34.0..40.0).contains(&time))
         });
         player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
         assert!(crate::playback::switch_private_session(&player.state));
@@ -4243,7 +4257,10 @@ fn private_jellyfin_sign_out_returns_the_local_queue() {
                 && state.playlist.list().current_index() == Some(0)
                 && state.mpv.as_ref().is_some_and(|mpv| {
                     let playback = mpv.observed_playback_state();
-                    playback.paused && playback.time_pos.is_some_and(|time| (34.0..40.0).contains(&time))
+                    playback.paused
+                        && playback
+                            .time_pos
+                            .is_some_and(|time| (34.0..40.0).contains(&time))
                 })
         });
     });

@@ -219,7 +219,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         ReachedEnd = true;
         if (_private && lane == MediaLane.Video && source is not null
-            && !source.Contains("://", StringComparison.Ordinal))
+            && (!source.Contains("://", StringComparison.Ordinal) || Jellyfin.JellyfinPlayback.IsStream(source)))
             Cancel();
     }
 

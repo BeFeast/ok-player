@@ -580,17 +580,15 @@ impl ShellQueueResume {
         self.displaced.then_some(queue)
     }
 
-    /// Signing out invalidates a checkpoint containing Jellyfin rows.
+    /// Signing out invalidates Jellyfin grants and removes their rows from a held local queue.
     pub fn forget_jellyfin_checkpoint(&mut self) {
         let jellyfin = self.public_jellyfin.take().is_some();
-        let mixed = self.public_local.as_ref().is_some_and(|queue| {
-            queue.playlist.items().iter().any(|row| {
-                matches!(row, PlaylistItem::Url(url)
-                    if jellyfin::is_direct_play(url) || jellyfin::is_unavailable_playlist_stream(url))
-            })
+        let mixed = self.public_local.as_mut().is_some_and(|queue| {
+            queue.playlist.remove_unavailable_matching(
+                |row| matches!(row, PlaylistItem::Url(url) if jellyfin::is_direct_play(url)),
+            ) > 0
         });
         if jellyfin || mixed {
-            self.public_local = None;
             self.drop_checkpoint();
         }
     }

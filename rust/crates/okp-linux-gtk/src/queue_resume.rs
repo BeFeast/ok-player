@@ -808,6 +808,23 @@ pub(crate) fn hold_for_private(state: &mut PlayerState) {
 
 /// Retire a replacement under its original history policy.
 pub(crate) fn prepare_private_return(shared: &Rc<RefCell<PlayerState>>) {
+    {
+        let mut state = shared.borrow_mut();
+        // With keep-open, mpv can reach EOF without emitting EndFile or retiring the source.
+        if state.queue_resume.has_public_local()
+            && state.lanes.active() == MediaLane::Video
+            && state
+                .current_url
+                .as_deref()
+                .is_some_and(okp_core::jellyfin::is_direct_play)
+            && state
+                .mpv
+                .as_ref()
+                .is_some_and(|mpv| mpv.observed_end().is_some())
+        {
+            state.queue_resume.leaves();
+        }
+    }
     if shared.borrow().queue_resume.returns_local() {
         crate::playlist_ops::choose(shared);
         save_current_progress(shared);
