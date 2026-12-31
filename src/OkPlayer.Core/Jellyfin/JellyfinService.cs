@@ -49,6 +49,12 @@ public sealed partial class JellyfinService(
     /// <summary>The account or its libraries changed: everything listed before is void.</summary>
     public event Action? Changed;
 
+    /// <summary>The location open in the player, including while it is loading or paused.</summary>
+    public Func<string?>? CurrentMedia { get; set; }
+
+    /// <summary>Close the open Jellyfin stream after an explicit sign-out.</summary>
+    public event Action? ClosePlayback;
+
     /// <summary>The server refuses a folder that it had listed. The account and everything of its other folders stay. Told
     /// with the songs that came from there, which open no more. What the server lists itself, such as what to continue, may
     /// have had titles of it.</summary>
@@ -146,6 +152,8 @@ public sealed partial class JellyfinService(
         bool forget = _session is { Saved: true } || !isPrivate();
         Notice = null;
         Close(logout: true);
+        if (JellyfinPlayback.IsStream(CurrentMedia?.Invoke()))
+            ClosePlayback?.Invoke();
         log("jellyfin: signed out");
         if (forget && !await Task.Run(store.Forget))
             throw new JellyfinException(JellyfinFailureKind.Failed,

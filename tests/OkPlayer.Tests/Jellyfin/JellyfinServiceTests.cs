@@ -234,6 +234,31 @@ public sealed class JellyfinServiceTests : IDisposable
         Assert.Equal(1, Core.Closed);
     }
 
+    [Theory]
+    [InlineData(FakeJellyfin.Stream)]
+    [InlineData("okpjellyfin://song/Music.audio")]
+    public async Task Signing_out_closes_open_jellyfin_media(string stream)
+    {
+        await _app.SignInAsync();
+        Service.CurrentMedia = () => stream;
+        int closes = 0;
+        Service.ClosePlayback += () => closes++;
+
+        await Service.SignOutAsync();
+
+        Assert.Equal(1, closes);
+    }
+
+    [Fact]
+    public async Task Signing_out_leaves_a_local_file_and_its_queue_open()
+    {
+        await _app.SignInAsync();
+        Service.CurrentMedia = () => "C:/Media/Film.mkv";
+        Service.ClosePlayback += () => Assert.Fail("Closing playback would unload the local file and its queue.");
+
+        await Service.SignOutAsync();
+    }
+
     [Fact]
     public async Task Signing_out_works_without_the_server_but_reports_a_file_left_behind()
     {

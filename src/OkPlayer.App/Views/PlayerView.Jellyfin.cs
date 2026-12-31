@@ -57,8 +57,10 @@ public sealed partial class PlayerView
         {
             PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
             FromPrivate = _history.IsPrivate,
+            CurrentMedia = () => _viewUnloaded ? null : _currentPath,
         };
         jellyfin.Refused += OnJellyfinRefused;
+        jellyfin.ClosePlayback += CloseJellyfinPlayback;
         return jellyfin;
     }
 
@@ -81,9 +83,7 @@ public sealed partial class PlayerView
                 ShowQueueWaiting(next!);
                 break;
             case AfterRefusal.Closes:
-                Unload();
-                ApplyMediaPresence(); // a song that was still loading says nothing by itself
-                _queueReturn.Settle();
+                CloseJellyfinPlayback();
                 break;
         }
         RebuildUpNext();
@@ -91,6 +91,13 @@ public sealed partial class PlayerView
             ApplyPage(); // the way back leads elsewhere now
         if (parked || then != AfterRefusal.Stays)
             ShowToast("Your Jellyfin account cannot open this album any more", TimeSpan.FromSeconds(7));
+    }
+
+    private void CloseJellyfinPlayback()
+    {
+        Unload();
+        ApplyMediaPresence(); // media that was still loading says nothing by itself
+        _queueReturn.Settle();
     }
 
     /// <summary>The queue goes on with the next entry that is none of these, unless the viewer has turned that off.</summary>
