@@ -153,9 +153,7 @@ struct TVHome: View {
         ZStack(alignment: .bottomLeading) {
             Color(white: 0.15)
             if !wide { Text(card.title).font(.headline).lineLimit(3).padding(22) }
-            TVPicture(artwork: artwork, id: wide ? card.id : card.posterID ?? card.id,
-                      enabled: card.hasImage || (!wide && card.posterID != nil),
-                      fallbackID: !wide && card.posterID != nil && card.hasImage ? card.id : nil)
+            TVPicture(artwork: artwork, id: card.id, enabled: card.hasImage)
             if wide {
                 LinearGradient(colors: [.clear, .black.opacity(0.92)], startPoint: .center, endPoint: .bottom)
                 Text(card.title).font(.headline).lineLimit(1).padding(22)
@@ -258,9 +256,9 @@ struct TVHome: View {
         if let page = data.flatMap({ try? JSONDecoder().decode(TVCard.ContinuePage.self, from: $0) }) {
             continuing = page.cards
         } else { problem = "Could not load Continue Watching." }
-        let latest = await connection.requestData(["action": "recent", "browse": true], as: TVCard.Latest.self)
+        let latest = await connection.requestData(["action": "recent", "browse": true, "films": true], as: TVCard.Latest.self)
         guard !Task.isCancelled else { return }
-        if let latest {
+        if let latest, latest.filmsMissing != true {
             let shown = Set(continuing.map(\.id))
             recent = latest.cards.filter { !shown.contains($0.id) }
         } else { problem = "Could not load Recently Added." }
