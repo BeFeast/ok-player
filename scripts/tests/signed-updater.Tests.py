@@ -1755,6 +1755,28 @@ class FirstStart:
                 self.assertEqual(self.verdict(release), verdict)
                 self.assert_settled()
 
+    def test_click_that_is_overtaken_by_install_and_relaunch_does_not_start_a_refused_build(self):
+        release = self.release(publish_startup=False)
+        self.goes_in(release)
+        click = self.launch("film.mkv", wait=False, OKP_TEST_STOPS_AFTER="wanted")
+
+        def stopped():
+            children = Path(f"/proc/{click.pid}/task/{click.pid}/children").read_text().split()
+            states = [Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] for pid in children]
+            return [int(pid) for pid, state in zip(children, states) if state == "T"]
+
+        self.until(stopped, "the stop")
+        updater, = stopped()
+        self.addCleanup(lambda: Path(f"/proc/{updater}").exists() and os.kill(updater, signal.SIGKILL))
+        self.assertNotEqual(self.apply(release)[0], 0)
+        self.assertEqual(self.verdict(release), "refused")
+        before = self.opened()
+        os.kill(updater, signal.SIGCONT)
+        self.assertEqual(click.wait(timeout=20), 0)
+        self.assertEqual(self.opened(), [*before, f"{OLD_BUILD}|film.mkv"])
+        self.assertEqual(self.verdict(release), "refused")
+        self.assert_settled()
+
     def test_owner_who_went_back_from_a_candidate_that_was_installed_by_hand(self):
         release = self.release()
         self.goes_in(release)

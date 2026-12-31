@@ -38,7 +38,12 @@ impl Verdict {
         };
         Some(sha256)
             .filter(|sha256| is_digest(sha256))
-            .and_then(|sha256| read(sha256).or_else(|| read(&format!("{sha256}{CHECKED}"))))
+            .and_then(|sha256| {
+                // "In vain" is a word of the check, and says nothing here.
+                read(sha256)
+                    .filter(|known| !matches!(known, Self::InVain(_)))
+                    .or_else(|| read(&format!("{sha256}{CHECKED}")))
+            })
             .unwrap_or(Self::InVain(0))
     }
 
@@ -136,6 +141,15 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         Verdict::Refused.write_checked(root.path(), BUILD).unwrap();
         Verdict::Passed.write(root.path(), BUILD).unwrap();
+        assert_eq!(Verdict::read(root.path(), BUILD), Verdict::Passed);
+    }
+
+    #[test]
+    fn a_start_that_does_not_count_leaves_the_word_to_the_check() {
+        let root = tempfile::tempdir().unwrap();
+        // What was known had gone when the start began.
+        Verdict::InVain(0).write(root.path(), BUILD).unwrap();
+        Verdict::Passed.write_checked(root.path(), BUILD).unwrap();
         assert_eq!(Verdict::read(root.path(), BUILD), Verdict::Passed);
     }
 

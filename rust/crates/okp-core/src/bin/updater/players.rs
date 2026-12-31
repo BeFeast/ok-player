@@ -82,7 +82,7 @@ fn try_share(file: &File) -> bool {
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
 }
 
-fn is_same(file: &fs::Metadata, path: &Path) -> bool {
+pub fn is_same(file: &fs::Metadata, path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|it| (it.dev(), it.ino()) == (file.dev(), file.ino()))
 }

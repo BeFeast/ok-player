@@ -132,8 +132,13 @@ impl Candidate {
     }
 
     fn step(&self, name: &str) {
-        if self.fixture.is_some() && env::var("OKP_TEST_DIES_AFTER").is_ok_and(|it| it == name) {
-            unsafe { libc::kill(process::id() as libc::pid_t, libc::SIGKILL) };
+        for (what, signal) in [
+            ("OKP_TEST_DIES_AFTER", libc::SIGKILL),
+            ("OKP_TEST_STOPS_AFTER", libc::SIGSTOP),
+        ] {
+            if self.fixture.is_some() && env::var(what).is_ok_and(|it| it == name) {
+                unsafe { libc::kill(process::id() as libc::pid_t, signal) };
+            }
         }
     }
 }
@@ -294,10 +299,21 @@ pub fn first_start(root: &Path, args: &[OsString]) -> Result<i32> {
         remove_candidate(&directory, &candidate)?;
         return Ok(AS_ALWAYS);
     }
+    candidate.step("wanted");
     // With a player open there is no first start: it gets the files.
     let Ok(players) = players::lock_out(&directory, Duration::ZERO) else {
         return Ok(AS_ALWAYS);
     };
+    // Until now Install & Relaunch could go in. Then this is not the claim any more, and all is decided.
+    let is_current = players::is_same(&claim.metadata()?, &directory.join(FOLDER).join(CLAIM))
+        && Candidate::read(&directory).is_some_and(|it| it.sha256 == candidate.sha256)
+        && !matches!(
+            Verdict::read(&directory, &candidate.sha256),
+            Verdict::Refused | Verdict::Opened
+        );
+    if !is_current {
+        return Ok(AS_ALWAYS);
+    }
     let mut command = Command::new(directory.join(candidate.image()));
     command.args(args);
     let (mut child, leader) = match candidate.open(&directory, &claim, players, command)? {
