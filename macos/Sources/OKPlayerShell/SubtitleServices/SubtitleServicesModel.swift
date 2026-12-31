@@ -271,11 +271,13 @@ final class SubtitleServicesModel {
             }
             file = playbackFiles.file(for: track.index, at: source.location) ?? copy
         }
+        let isNew = playbackFiles.file(for: track.index, at: source.location) == nil
+        if isNew { playbackFiles.keep(file, index: track.index, at: source.location) }
         guard attach(file.url) else {
+            if isNew { playbackFiles.forget(track.index) }
             problem = "The player could not add this Jellyfin subtitle track."
             return
         }
-        playbackFiles.keep(file, index: track.index, at: source.location)
         note = "Requested subtitles for this playback · \(track.label)"
     }
 

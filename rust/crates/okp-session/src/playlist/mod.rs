@@ -1638,7 +1638,7 @@ impl SessionPlaylist {
     }
 
     fn ask_disk(&self, job: u64, file: PathBuf, patience: Duration) {
-        let about = (Arc::clone(&self.fs), job, file.clone());
+        let about = scan::Check::Remembered(Arc::clone(&self.fs), job, file.clone());
         self.checks.ask([(job.to_string(), Some(file), about)]);
         self.checks.settle(patience);
     }
@@ -2224,6 +2224,13 @@ impl SessionPlaylist {
         }
     }
 
+    /// A private session begins, and these rows stay in sight. Those without their account follow nothing
+    /// that is opened in it. The others lose their marks when it puts the queue back.
+    pub(crate) fn films_stay_behind(&mut self) {
+        self.added
+            .retain(|url, _| !okp_core::jellyfin::is_resume_placeholder(url));
+    }
+
     /// None of them is played any more.
     pub(crate) fn forget_waiting(&mut self) {
         self.closed();
@@ -2530,6 +2537,20 @@ impl SessionPlaylist {
     /// Fold in finished jobs and decide what plays after an end of file.
     /// `ended` is the media the caller is at the end of, if it is.
     pub fn poll(&mut self, ended: Option<&PlaylistItem>) -> Vec<Background> {
+        self.poll_with(ended, None)
+    }
+
+    /// A tentative open must not cancel a read in the visible queue until it succeeds.
+    /// Keep additions in the order they still have there, including any moves or removals.
+    pub fn poll_replacement(&mut self, visible: &Playlist) -> Vec<Background> {
+        self.poll_with(None, Some(visible))
+    }
+
+    fn poll_with(
+        &mut self,
+        ended: Option<&PlaylistItem>,
+        visible: Option<&Playlist>,
+    ) -> Vec<Background> {
         let finished = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|p| p.into_inner()));
         self.checks.take(); // they are in the inbox
         let mut steps = Vec::new();
@@ -2566,7 +2587,12 @@ impl SessionPlaylist {
                         JobKind::Resolve { queued, .. } => queued,
                         JobKind::Folder { .. } => Vec::new(),
                     };
-                    let step = self.resolved(resolution, &queued, active.subtitles);
+                    let step = self.resolved(
+                        visible.unwrap_or(&self.list),
+                        resolution,
+                        &queued,
+                        active.subtitles,
+                    );
                     if matches!(step, Background::NothingPlayable { .. }) {
                         self.guest_open = false; // it was about this read
                     }
@@ -2623,12 +2649,12 @@ impl SessionPlaylist {
     /// `queued` is still in the playlist, in playlist order.
     fn resolved(
         &self,
+        visible: &Playlist,
         resolution: scan::Resolution,
         queued: &[PlaylistItem],
         subtitles: Vec<PathBuf>,
     ) -> Background {
-        let queued = self
-            .list
+        let queued = visible
             .items()
             .iter()
             // Films of Play Next go right behind what opens, each in its turn.
@@ -2724,18 +2750,8 @@ impl SessionPlaylist {
         let inserted = self
             .list
             .queue_insert(current_file, current_url, additions.clone(), mode);
-        // While an open is read, what is queued is kept for the opened list.
-        if inserted.is_some()
-            && let Some(ActiveJob {
-                kind: JobKind::Resolve { queued, .. },
-                ..
-            }) = &mut self.active
-        {
-            for item in additions {
-                if item != *current && !queued.contains(&item) {
-                    queued.push(item);
-                }
-            }
+        if inserted.is_some() {
+            self.queued_during_open(additions, current);
         }
         match inserted {
             Some(count) => {
@@ -2743,6 +2759,21 @@ impl SessionPlaylist {
                 QueueOutcome::Queued(count)
             }
             None => QueueOutcome::AlreadyQueued,
+        }
+    }
+
+    /// Carry additions accepted by the visible queue into a pending replacement.
+    pub fn queued_during_open(&mut self, additions: Vec<PlaylistItem>, current: &PlaylistItem) {
+        if let Some(ActiveJob {
+            kind: JobKind::Resolve { queued, .. },
+            ..
+        }) = &mut self.active
+        {
+            for item in additions {
+                if item != *current && !queued.contains(&item) {
+                    queued.push(item);
+                }
+            }
         }
     }
 
@@ -2837,14 +2868,30 @@ impl SessionPlaylist {
             },
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        let started = scan::spawn(
-            Arc::clone(&self.fs),
-            job,
-            self.next_job,
-            Arc::clone(&cancel),
-            Arc::clone(&self.inbox),
-            Arc::clone(&self.notify),
-        );
+        let started = if let Job::Resolve(sources) = &job
+            && let [row @ PlaylistItem::Local(path)] = sources.as_slice()
+            && scan::is_playlist_file(path)
+        {
+            let about = scan::Check::Playlist(
+                Arc::clone(&self.fs),
+                self.next_job,
+                row.clone(),
+                Arc::clone(&cancel),
+            );
+            self.checks.retain(|_| false);
+            self.checks
+                .ask([(self.next_job.to_string(), Some(path.clone()), about)]);
+            true
+        } else {
+            scan::spawn(
+                Arc::clone(&self.fs),
+                job,
+                self.next_job,
+                Arc::clone(&cancel),
+                Arc::clone(&self.inbox),
+                Arc::clone(&self.notify),
+            )
+        };
         if started {
             self.active = Some(ActiveJob {
                 id: self.next_job,

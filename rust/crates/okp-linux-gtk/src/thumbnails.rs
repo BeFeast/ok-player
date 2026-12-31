@@ -20,7 +20,7 @@ use okp_core::poster_frame::{
 };
 use okp_core::recents_shelf::HistoryItem;
 use okp_mpv::Chapter;
-use okp_session::history::disk::{Volume, volume_of};
+use okp_session::history::disk::{DiskQuestions, Volume, volume_of};
 
 const THUMB_WIDTH: u32 = 144;
 const THUMB_HEIGHT: u32 = 81;
@@ -158,7 +158,7 @@ fn make_chapter_pictures(
 
 /// Decode a frame with ffmpeg, or take it from the image cache. It is kept there only when
 /// [`keeps_pictures`] says so; otherwise it never touches the disk.
-pub fn decode_hover_thumbnail(media_path: &Path, seconds: f64) -> Option<Vec<u8>> {
+fn decode_hover_thumbnail(media_path: &Path, seconds: f64) -> Option<Vec<u8>> {
     let kept = hover_thumbnail_path(media_path, seconds);
     if let Ok(picture) = fs::read(&kept) {
         return Some(picture);
@@ -172,6 +172,38 @@ pub fn decode_hover_thumbnail(media_path: &Path, seconds: f64) -> Option<Vec<u8>
         keep_picture(media_path, &kept, &picture);
     }
     Some(picture)
+}
+
+struct HoverDecode {
+    path: PathBuf,
+    seconds: f64,
+    answer: Sender<Option<Vec<u8>>>,
+}
+
+/// A blocked metadata lookup belongs to its volume and cannot monopolize the seek preview worker.
+pub(crate) fn hover_decoder() -> impl Fn(&Path, f64) -> Option<Vec<u8>> + Send + 'static {
+    let disks = DiskQuestions::new(|request: &HoverDecode| {
+        let _ = request
+            .answer
+            .send(decode_hover_thumbnail(&request.path, request.seconds));
+    });
+    move |path, seconds| {
+        let (answer, result) = std::sync::mpsc::channel();
+        disks.retain(|_| false);
+        disks.ask([(
+            "hover".to_owned(),
+            Some(path.to_owned()),
+            HoverDecode {
+                path: path.to_owned(),
+                seconds,
+                answer,
+            },
+        )]);
+        result
+            .recv_timeout(THUMBNAIL_LIMIT + KILL_LIMIT)
+            .ok()
+            .flatten()
+    }
 }
 
 /// The files whose pictures may stay on the disk: what plays, unless History must not know of it.
@@ -219,7 +251,8 @@ fn decode_frame(media_path: &Path, seconds: f64) -> Option<Vec<u8>> {
     let filter = format!(
         "scale={THUMB_WIDTH}:{THUMB_HEIGHT}:force_original_aspect_ratio=increase,crop={THUMB_WIDTH}:{THUMB_HEIGHT}"
     );
-    let output = Command::new("ffmpeg")
+    let mut command = Command::new("ffmpeg");
+    command
         .arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")
@@ -233,25 +266,40 @@ fn decode_frame(media_path: &Path, seconds: f64) -> Option<Vec<u8>> {
         .arg(filter)
         .arg("-q:v")
         .arg("4")
-        .args(["-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output();
+        .args(["-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"]);
+    run_thumbnail_command(&mut command, media_path, THUMBNAIL_LIMIT)
+}
 
-    match output {
-        Ok(output) if output.status.success() && !output.stdout.is_empty() => Some(output.stdout),
-        Ok(output) => {
-            eprintln!(
-                "ffmpeg thumbnail generation failed with status {}",
-                output.status
-            );
-            None
-        }
-        Err(error) => {
-            eprintln!("ffmpeg thumbnail generation failed: {error}");
-            None
-        }
+fn run_thumbnail_command(
+    command: &mut Command,
+    media_path: &Path,
+    limit: Duration,
+) -> Option<Vec<u8>> {
+    static HUNG: OnceLock<Mutex<HashSet<Volume>>> = OnceLock::new();
+    let hung = HUNG.get_or_init(Mutex::default);
+    let volume = volume_of(media_path);
+    if hung
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&volume)
+    {
+        return None;
     }
+    let mut cancel = Arc::new(PosterController::default()).token();
+    cancel.limit = limit;
+    let result = run_poster_command_with_output(command, &cancel);
+    if let Some(mut child) = cancel.take_hung() {
+        hung.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(volume.clone());
+        thread::spawn(move || {
+            let _ = child.wait();
+            hung.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&volume);
+        });
+    }
+    result.filter(|output| !output.is_empty())
 }
 
 const PICTURES_DIR: &str = "chapter-thumbnails";
@@ -348,6 +396,8 @@ struct PosterJob {
 
 /// How long a decoder may take for one frame. A drive that wakes up needs some seconds.
 const DECODER_LIMIT: Duration = Duration::from_secs(30);
+/// An interactive picture can be retried when the drive wakes up.
+const THUMBNAIL_LIMIT: Duration = Duration::from_secs(6);
 /// A file whose decoder took longer is tried again after this.
 const LATE_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// A decoder that is not gone this long after it was killed hangs in a question to its disk.
@@ -1765,6 +1815,24 @@ mod tests {
     }
 
     const PATIENCE: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_thumbnail_decoder_has_a_deadline_and_the_next_frame_can_decode() {
+        let root = tempfile::tempdir().unwrap();
+        let film = root.path().join("film.mkv");
+        let mut stalled = Command::new("sh");
+        stalled.args(["-c", "sleep 2; printf late"]);
+        assert_eq!(
+            run_thumbnail_command(&mut stalled, &film, Duration::from_millis(100)),
+            None
+        );
+        let mut ready = Command::new("printf");
+        ready.arg("frame");
+        assert_eq!(
+            run_thumbnail_command(&mut ready, &film, PATIENCE).as_deref(),
+            Some(b"frame".as_slice())
+        );
+    }
 
     #[test]
     fn a_volume_that_hangs_does_not_stop_the_posters_of_the_others() {

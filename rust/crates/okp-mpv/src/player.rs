@@ -2643,15 +2643,37 @@ impl Mpv {
     /// Like [`Self::add_subtitle_file`], without waiting for the file: the reply to `request_id`
     /// tells how it went.
     pub fn add_subtitle_file_async(&self, path: &str, request_id: u64) -> Result<(), MpvError> {
-        let (title, language) = crate::subtitle_charset::names(&self.reader(), Path::new(path));
-        let mut args = vec!["sub-add", path, "cached"];
+        let path = Path::new(path);
+        let (title, language) = crate::subtitle_charset::names(&self.reader(), path);
+        self.add_named_subtitle_path_async(path, &title, &language, request_id)
+    }
+
+    /// Submit a subtitle import with labels the shell already knows, without querying the engine.
+    pub fn add_named_subtitle_path_async(
+        &self,
+        path: &Path,
+        title: &str,
+        language: &str,
+        request_id: u64,
+    ) -> Result<(), MpvError> {
+        let file = path_to_cstring(path)?;
+        let (title, language) = (CString::new(title)?, CString::new(language)?);
+        let mut args = [
+            c"sub-add".as_ptr(),
+            file.as_ptr(),
+            c"cached".as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        ];
         if !title.is_empty() {
-            args.extend([title.as_str(), language.as_str()]);
+            args[3] = title.as_ptr();
+            args[4] = language.as_ptr();
         }
         if let Some(pump) = &self.pump {
-            pump.note_subtitle(request_id, PathBuf::from(path));
+            pump.note_subtitle(request_id, path.to_owned());
         }
-        self.command_async_with_userdata(&args, request_id)
+        check(unsafe { ffi::mpv_command_async(self.handle.as_ptr(), request_id, args.as_ptr()) })
     }
 
     /// Add a subtitle file of the server that the film is from. Unlike a file the viewer adds, it

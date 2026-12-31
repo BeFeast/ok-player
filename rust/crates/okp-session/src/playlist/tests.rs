@@ -1855,7 +1855,8 @@ fn a_film_that_is_added_during_a_read_is_the_next_one() {
     }
     let read = vec![local("/new/1.mkv"), local("/new/2.mkv")];
     let list = scan::Resolution::List(read.clone());
-    let step = playlist.resolved(list, std::slice::from_ref(&first), Vec::new());
+    let queued = std::slice::from_ref(&first);
+    let step = playlist.resolved(&playlist.list, list, queued, Vec::new());
     let Background::Open(open) = step else {
         panic!("{step:?}")
     };

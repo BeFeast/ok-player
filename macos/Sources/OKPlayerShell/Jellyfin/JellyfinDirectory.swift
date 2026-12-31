@@ -9,6 +9,7 @@ final class JellyfinNode: Decodable, Identifiable {
     let collection: String?
     let artists: [String]?
     let number, disc, year: Int?
+    fileprivate(set) var folderIndex: Int?
     let artwork: Bool?
     let artworkTag: String?
     let duration: Double?
@@ -22,6 +23,7 @@ final class JellyfinNode: Decodable, Identifiable {
         (id, title, kind) = (video.id, video.title, video.kind)
         folder = false
         (collection, artists, number, disc) = (nil, nil, nil, nil)
+        folderIndex = nil
         year = video.year
         (artwork, artworkTag, duration) = (video.artwork, video.artworkTag, video.duration)
         self.video = video
@@ -43,12 +45,26 @@ final class JellyfinDirectory {
     private var seen: Set<String> = []
     private(set) var files: [String: [JellyfinTitle]] = [:]
 
+    // Retry only the unchecked sets of this page. The ordinary cursor keeps advancing.
+    private(set) var missingPages: [Int: String] = [:]
+
+    func showPage(_ nodes: [JellyfinNode], offset: Int, retry: Bool, missing: String?) {
+        missingPages[offset] = missing
+        guard retry else { append(nodes); return }
+        for node in nodes {
+            guard let index = node.folderIndex, seen.insert(node.id).inserted else { continue }
+            let position = entries.firstIndex { ($0.folderIndex ?? -1) > index } ?? entries.endIndex
+            entries.insert(node, at: position)
+        }
+    }
+
     // The core supplies the grouping key. Preserve the first row's identity
     // and scroll position when another file arrives on a later page.
     func append(_ nodes: [JellyfinNode]) {
         for fresh in nodes where seen.insert(fresh.id).inserted {
             // A reordered list keeps the objects a queue or Home card holds.
             let node = retained.removeValue(forKey: fresh.id) ?? fresh
+            node.folderIndex = fresh.folderIndex
             if let video = node.video, let key = video.movieKey {
                 files[key, default: []].append(video)
                 if files[key]?.count != 1 { continue }
@@ -168,6 +184,7 @@ final class JellyfinDirectory {
         entries = []
         seen = []
         files = [:]
+        missingPages.removeAll()
         nextOffset = 0
         loading = false
         error = nil

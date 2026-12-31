@@ -4,6 +4,8 @@ use std::sync::mpsc;
 const VERSION: &str = "edition-2";
 const SRT: &str = "\u{feff}1\r\n00:00:01,100 --> 00:00:03,500\r\n<i>Привет</i>\r\n \t\r\n2\r\n00:00:04,000 --> 00:00:06,000\r\nשלום\r\n";
 
+const ASS: &str = "[Script Info]\r\nTitle: x\r\n[Events]\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\r\n";
+
 fn replies() -> Vec<(u16, Vec<u8>, &'static str)> {
     let info = json!({"MediaSources":[
         {"Id":ID,"Container":"mkv","Protocol":"File","SupportsDirectPlay":true,
@@ -123,7 +125,6 @@ fn lists_only_the_selected_editions_sidecars_and_fetches_by_stream_index() {
 
 #[test]
 fn webvtt_comes_as_srt_and_ass_as_written_only_for_an_engine_that_draws_it() {
-    const ASS: &str = "[Script Info]\r\nTitle: x\r\n[Events]\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\r\n";
     let info = json!({"MediaSources":[{"Id":VERSION,"Container":"mkv","Protocol":"File",
     "SupportsDirectPlay":true,"MediaStreams":[
         {"Type":"Subtitle","IsExternal":true,"Codec":"webvtt","Index":0,"Language":"eng"},
@@ -253,6 +254,54 @@ fn the_choice_on_the_page_reaches_its_own_film_also_as_the_next_one() {
             }
             drop(reader);
             calls.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn styled_page_subtitle_keeps_layout_and_falls_back_to_subrip() {
+    for (codec, fallback) in [("ass", false), ("ssa", true)] {
+        let info = json!({"MediaSources":[{"Id":VERSION,"Container":"mkv","Protocol":"File",
+        "SupportsDirectPlay":true,"MediaStreams":[
+            {"Type":"Video","Codec":"h264","Index":1},
+            {"Type":"Subtitle","IsExternal":true,"Codec":codec,"Index":0,"Language":"rus"}
+        ]}]});
+        let info = || (200, info.to_string().into_bytes(), "");
+        let mut replies = vec![
+            (200, LOGIN.as_bytes().to_vec(), ""),
+            (200, item_page(), ""),
+            info(),
+            focus::page(json!([focus::film()])),
+            info(),
+        ];
+        if fallback {
+            replies.push((200, b"bad script".to_vec(), ""));
+        }
+        let text = if fallback { SRT } else { ASS };
+        replies.push((200, text.as_bytes().to_vec(), ""));
+        replies.push((206, vec![7], PROBE));
+        let (address, calls) = serve_with_headers(replies);
+        let mut client = signed_in(&address);
+        let details = request(&mut client, json!({"action":"details","id":ID}));
+        let revision = &details["versions"][0]["revision"];
+        let reply = request(
+            &mut client,
+            json!({"action":"play","id":ID,"version":VERSION,
+            "selection":{"revision":revision,"subtitle":0}}),
+        );
+        let uri = reply["stream"].as_str().expect("film");
+        let _reader = DirectStream::open(uri).unwrap();
+        let listed = subtitles(uri, None).unwrap();
+        let path = listed["chosen"]["file"]["path"]
+            .as_str()
+            .expect("page file");
+        assert_eq!(page_subtitle_language(path), Some("rus"));
+        assert!(path.ends_with(if fallback { ".srt" } else { ".ass" }));
+        assert_eq!(std::fs::read(path).unwrap(), text.as_bytes());
+        let calls = calls.join().unwrap();
+        assert!(calls[5].line.contains("Stream.ass"));
+        if fallback {
+            assert!(calls[6].line.contains("Stream.srt"));
         }
     }
 }

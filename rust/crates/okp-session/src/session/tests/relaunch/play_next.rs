@@ -8,6 +8,7 @@ mod chains;
 mod kept;
 mod private;
 mod restart;
+mod unshown;
 
 struct Player {
     root: tempfile::TempDir,
@@ -24,6 +25,12 @@ impl Player {
 
     /// A launch. `signed_in`: the library can give the rows new addresses.
     fn starts(&self, signed_in: bool) -> (Session, Arc<FakeState>) {
+        let (session, engine) = self.starts_without_a_queue(signed_in);
+        session.dispatch(&Command::RestoreQueue {});
+        (session, engine)
+    }
+
+    fn starts_without_a_queue(&self, signed_in: bool) -> (Session, Arc<FakeState>) {
         let (session, engine) = session_at(self.root.path());
         if signed_in {
             let library = Arc::clone(&self.library);
@@ -31,7 +38,6 @@ impl Player {
                 library.lock().unwrap().client.authorize_resume_pins(refs)
             })));
         }
-        session.dispatch(&Command::RestoreQueue {});
         (session, engine)
     }
 

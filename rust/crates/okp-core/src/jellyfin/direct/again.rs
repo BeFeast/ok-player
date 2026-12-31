@@ -237,7 +237,7 @@ impl Film {
         };
         // Without the file the film opens all the same, and has it as one of the others.
         if let Some(path) = &self.page_file
-            && let Ok(file) = SubtitleFile::write(Path::new(path), &page.srt)
+            && let Ok(file) = SubtitleFile::write(Path::new(path), &page.text)
         {
             entry.initial.file = Some(file);
             entry.initial.chosen = Some(page.at(path.clone()));
@@ -267,6 +267,14 @@ impl Film {
     }
 }
 
+/// Whether [`options`] has a subtitle for it, or none.
+pub(super) fn names_subtitles(location: &str) -> bool {
+    film(location).is_some_and(|film| {
+        let on = film.tracks.as_ref().map(|it| &it.subtitle);
+        film.subtitle_stands() || matches!(on, Some(Selected::Inside(_) | Selected::Nothing))
+    })
+}
+
 /// What the engine opens `location` with, when it has been open before.
 pub(super) fn options(location: &str) -> Vec<(&'static str, String)> {
     let mut films = films();
@@ -277,7 +285,7 @@ pub(super) fn options(location: &str) -> Vec<(&'static str, String)> {
     let stands = film.subtitle_stands();
     // Every opening has a file of its own: the stream before this one still has the last.
     let page = film.page.as_ref().filter(|_| stands);
-    film.page_file = page.and_then(|page| subtitles::page_file(&page.language));
+    film.page_file = page.and_then(|page| subtitles::page_file(&page.language, page.format));
 
     let mut options = vec![("force-media-title", film.title.clone())];
     let of_page = |name: &'static str| film.of_page(name).map(|value| (name, value.to_owned()));

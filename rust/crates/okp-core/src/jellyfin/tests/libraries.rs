@@ -665,7 +665,7 @@ fn a_server_that_ignores_the_text_inside_a_collection_is_not_asked() {
         login(&mut client, &address);
         request(
             &mut client,
-            json!({"action":"visibility","libraries":true,"show_adult":false,
+            json!({"action":"visibility","libraries":true,"show_adult":true,
             "private_libraries":[]}),
         );
         children(&mut client, 1, 1, 0);
@@ -1922,4 +1922,180 @@ fn a_folder_says_how_much_of_it_the_viewer_can_open() {
     assert!(private["entries"][0]["itemCount"].is_null());
     let calls = calls.join().unwrap();
     assert!(calls[2].line.contains("RecursiveItemCount"));
+}
+
+#[test]
+fn gathered_filter_needs_every_page_before_reporting_no_match() {
+    for (kind, collection) in [("BoxSet", "boxsets"), ("Playlist", "playlists")] {
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Gathered", collection)]),
+            page(vec![child(1, 2, "Water", kind)]),
+            body(&json!({"Items":[node(3,"Sea","Movie")],"TotalRecordCount":2}).to_string()),
+            body(
+                &json!({"Items":[node(4,"River","Movie")],"StartIndex":1,"TotalRecordCount":2})
+                    .to_string(),
+            ),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        everything(&mut client);
+        assert_eq!(children(&mut client, 1, 1, 0)["filterLocally"], true);
+        let first = children(&mut client, 1, 2, 0);
+        assert_eq!(first["filterLocally"], true);
+        let next = first["nextOffset"].as_u64().unwrap();
+        let last = children(&mut client, 1, 2, next as u32);
+        assert_eq!(last["entries"][0]["title"], "River");
+        assert!(last["nextOffset"].is_null());
+        calls.join().unwrap();
+    }
+}
+
+#[test]
+fn collection_failure_is_local_and_an_album_can_prove_a_set() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Collections", "boxsets"),
+            root(2, "Records", "music"),
+        ]),
+        page(vec![
+            child(1, 3, "Offline", "BoxSet"),
+            child(1, 4, "Works", "BoxSet"),
+        ]),
+        body("{}"),
+        page(vec![child(2, 5, "Quartets", "MusicAlbum")]),
+        body(&json!([root(2, "Records", "music")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let sets = children(&mut client, 1, 1, 0);
+    assert_eq!(sets["entries"].as_array().unwrap().len(), 1);
+    assert!(sets["missing"].is_string());
+    let calls = calls.join().unwrap();
+    let kept = sets["entries"][0]["id"].as_str().unwrap();
+    assert!(calls[4].line.contains(&format!("parentId={kept}")));
+    assert!(!calls[3].line.contains(kept));
+}
+
+#[test]
+fn window_playlist_filters_hidden_ancestry() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Lists", "playlists"),
+            root(2, "Films", "movies"),
+        ]),
+        page(vec![child(1, 3, "Both", "Playlist")]),
+        page(vec![
+            child(4, 5, "Secret", "Movie"),
+            child(2, 6, "Public", "Movie"),
+        ]),
+        body(&json!([node(4, "Adult", "Folder"), root(2, "Films", "movies")]).to_string()),
+        body(&json!([root(2, "Films", "movies")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    children(&mut client, 1, 1, 0);
+    let rows = children(&mut client, 1, 3, 0);
+    assert_eq!(rows["entries"][0]["title"], "Public", "{rows}");
+    assert_eq!(rows["entries"].as_array().unwrap().len(), 1);
+    assert!(client.catalogue.title(&format!("{:032x}", 5)).is_err());
+    calls.join().unwrap();
+}
+
+#[test]
+fn a_complete_empty_folder_check_still_checks_member_labels_without_ancestry() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Collections", "boxsets")]),
+        page(vec![]),
+        page(vec![
+            child(1, 2, "Shows", "BoxSet"),
+            child(1, 3, "More", "BoxSet"),
+        ]),
+        page(vec![child(4, 5, "Season", "Season")]),
+        page(vec![child(4, 6, "Album", "MusicAlbum")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    let deadline = Instant::now() + SERVER_WAIT;
+    while request(&mut client, json!({"action":"folders"}))["folders"] == "loading" {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    let sets = children(&mut client, 1, 1, 0);
+    assert_eq!(sets["entries"].as_array().unwrap().len(), 2);
+    let calls = calls.join().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(!calls.iter().any(|call| call.line.contains("/Ancestors")));
+}
+
+#[test]
+fn empty_folder_list_never_exposes_a_set_of_labelled_films() {
+    for phone in [false, true] {
+        let mut set = child(1, 2, "Private Set", "BoxSet");
+        set["ImageTags"] = json!({"Primary":"cover"});
+        let mut film = child(4, 3, "Private Film", "Movie");
+        film["Tags"] = json!(["Adult"]);
+        let (address, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![
+                root(1, "Collections", "boxsets"),
+                root(4, "Films", "movies"),
+            ]),
+            page(vec![]),
+            page(vec![set]),
+            page(vec![film]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        request(
+            &mut client,
+            json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+        );
+        let deadline = Instant::now() + SERVER_WAIT;
+        while request(&mut client, json!({"action":"folders"}))["folders"] == "loading" {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let root = Uuid::from_u128(1);
+        let id = format!("{:032x}", 2);
+        if phone {
+            let page = client.remote_children(root, root, 0).unwrap();
+            assert!(page.rows.is_empty(), "{:?}", page.rows);
+            assert!(!client.remote.catalogue.allows_artwork(&id));
+        } else {
+            let page = children(&mut client, 1, 1, 0);
+            assert_eq!(page["entries"], json!([]), "{page}");
+            assert!(!client.catalogue.allows_artwork(&id));
+        }
+        assert_eq!(calls.join().unwrap().len(), 5);
+    }
+}
+
+#[test]
+fn failed_set_members_are_reported_for_retry() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Collections", "boxsets")]),
+        page(vec![child(1, 2, "Unverified", "BoxSet")]),
+        (429, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let reply = children(&mut client, 1, 1, 0);
+    assert_eq!(reply["entries"], json!([]));
+    assert!(reply["missing"].is_string(), "{reply}");
+    calls.join().unwrap();
 }

@@ -114,6 +114,7 @@ struct JellyfinReply: Decodable {
     var home: JellyfinHome?
     /// How far the list of hidden folders is: `loading`, `ready`, or `later` with the seconds until then.
     var folders: String?
+    var missing: String?
     var again: Double?
     /// The number of the set of hidden folders. With another one, all that is shown is asked for again.
     var hiddenSet: Int?
@@ -796,6 +797,7 @@ final class JellyfinLibrary {
     @ObservationIgnored private var askingFolders = false
     /// The set of hidden folders that is applied to what is shown. An open search follows it.
     private(set) var hiddenSet = 0
+    private(set) var folderStatus: String?
     /// The one Recently Added was filled up for.
     @ObservationIgnored private var filledSet = 0
     private(set) var comparisonProblem: String?
@@ -1035,6 +1037,7 @@ final class JellyfinLibrary {
 
     private func policyRequest(_ enabled: Bool, libraries: [String]) -> [String: Any] {
         var request: [String: Any] = ["action": "visibility", "show_adult": enabled, "private_libraries": libraries, "libraries": true]
+        if asksForFolders { request["check_folders"] = true }
         if privateSession {
             request["private_session"] = true
         } else if let directory = viewingDirectory {
@@ -1533,13 +1536,14 @@ final class JellyfinLibrary {
         else { folders.removeLast() }
     }
 
-    func loadMore(_ page: JellyfinDirectory) {
+    func loadMore(_ page: JellyfinDirectory, retry: Int? = nil) {
         guard let root = folders.first, user != nil, !applyingVisibility else { return }
         let grid = musicGrid
         let album = albumPages[ObjectIdentifier(page.node)] === page &&
             grid?.holds(page.node) == true
         guard directory === page || grid === page || album else { return }
-        fetchChildren(page, in: root)
+        if let retry, page.missingPages[retry] == nil { return }
+        fetchChildren(page, in: root, retry: retry)
     }
 
     /// The page that the last search was for. The core knows what that one found, and no other.
@@ -1589,12 +1593,13 @@ final class JellyfinLibrary {
         }
     }
 
-    private func fetchChildren(_ page: JellyfinDirectory, in root: JellyfinDirectory) {
-        guard !page.loading, let offset = page.nextOffset else { return }
+    private func fetchChildren(_ page: JellyfinDirectory, in root: JellyfinDirectory, retry: Int? = nil) {
+        guard !page.loading, let offset = retry ?? page.nextOffset else { return }
         let album = albumPages[ObjectIdentifier(page.node)] === page
         page.loading = true
         page.error = nil
         var request: [String: Any] = ["action": "children", "root": root.node.id, "parent": page.node.id, "offset": offset]
+        if retry != nil { request["retry"] = true }
         if isMusic(root.node) { request["music"] = true }
         // Album tracks always arrive in Disc -> Track order.
         if !album, let sort = page.sort { request["sort"] = sort.rawValue }
@@ -1622,7 +1627,8 @@ final class JellyfinLibrary {
                 finishAlbumPage(page)
                 return
             }
-            page.append(entries)
+            page.showPage(entries, offset: offset, retry: retry != nil, missing: reply.missing)
+            if retry != nil { return }
             page.nextOffset = reply.nextOffset
             if let sortable = reply.sortable { page.sortable = sortable }
             // Starting a playlist reads its remaining pages without scrolling.
@@ -1979,17 +1985,27 @@ final class JellyfinLibrary {
         }
     }
 
+    func retryFolders() { followFolders(retry: true) }
+
     /// Ask the core which folders are hidden, for as long as it does not know. It answers at once and
     /// reads them on a thread of its own. This goes on whatever is shown, until another policy applies.
-    private func followFolders() {
+    private func followFolders(retry: Bool = false) {
         guard asksForFolders, !askingFolders, !previewing, user != nil, !applyingVisibility else { return }
         askingFolders = true
         folderTurn += 1
-        send(["action": "folders"]) { [weak self, epoch = account, turn = folderTurn] reply in
+        if hiddenSet == 0 { folderStatus = "loading" }
+        var request: [String: Any] = ["action": "folders"]
+        if retry { request["retry"] = true }
+        send(request) { [weak self, epoch = account, turn = folderTurn] reply in
             guard let self, epoch == account else { return }
             askingFolders = false
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
-            guard reply.error == nil else { return }
+            guard reply.error == nil else { folderStatus = "later"; return }
+            folderStatus = reply.hiddenSet == 0 && reply.folders != "ready" ? reply.folders : nil
+            if folderStatus == "later" {
+                if let home = reply.home { applyHome(home) }
+                if !searchTerm.isEmpty { searchAgain() }
+            }
             if let set = reply.hiddenSet { applyHidden(set, reply) }
             let wait = reply.folders == "loading" ? 0.25 : reply.folders == "later" ? reply.again : nil
             guard let wait else { return }
@@ -2007,7 +2023,9 @@ final class JellyfinLibrary {
             if let home = reply.home { applyHome(home) }
             refreshViewingHistory()
             cachedFilter = nil // the movies as they were
-            if searchTerm.isEmpty { project() } else { searchAgain() }
+            if onMovieShelf && !indexed && !fetchingMovies {
+                loadMovies()
+            } else if searchTerm.isEmpty { project() } else { searchAgain() }
             findAgain()
         }
         guard reply.refill == true, filledSet != set else { return }
@@ -2055,6 +2073,11 @@ final class JellyfinLibrary {
             guard let self, epoch == account else { return }
             fetchingMovies = false
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
+            if reply.missing != nil {
+                folderStatus = "later"
+                if onMovieShelf { loading = false }
+                return
+            }
             guard reply.error == nil, let rows = reply.items, let received = reply.page,
                   received.offset == offset,
                   received.next.map({ $0 > offset && received.last > offset }) ?? true else {
@@ -2424,6 +2447,7 @@ final class JellyfinLibrary {
         payingPolicy = false
         askingFolders = false
         hiddenSet = 0
+        folderStatus = nil
         filledSet = 0
         answerWaiting(JellyfinReply(error: "Open the library again."))
         invalidateViewing()

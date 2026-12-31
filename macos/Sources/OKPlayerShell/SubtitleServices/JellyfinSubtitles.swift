@@ -2,7 +2,7 @@ import COKPCore
 import Foundation
 import Observation
 
-struct JellyfinSubtitleTrack: Decodable, Equatable, Identifiable, Sendable {
+struct JellyfinSubtitleTrack: Codable, Equatable, Identifiable, Sendable {
     let index: Int32
     let language: String
     var forced: Bool? = nil
@@ -23,9 +23,9 @@ struct JellyfinSubtitleTrack: Decodable, Equatable, Identifiable, Sendable {
     }
 }
 
-struct JellyfinSubtitleReply: Decodable, Sendable {
+struct JellyfinSubtitleReply: Codable, Sendable {
     /// What the viewer chose on the page of the film. The player has it already.
-    enum Chosen: Decodable, Equatable, Sendable {
+    enum Chosen: Codable, Equatable, Sendable {
         case off
         case track(id: Int64)
         case file(path: String, index: Int32, language: String)
