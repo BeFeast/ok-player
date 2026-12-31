@@ -625,3 +625,132 @@ fn a_row_that_the_server_refuses_during_the_sign_out_keeps_no_place() {
     request(&mut client, json!({"action":"logout"}));
     assert_eq!(logouts(&server.calls.join().unwrap()), 1);
 }
+
+#[derive(Clone, Copy)]
+enum SignOutFolderOutcome {
+    UnavailableStatus,
+    UnavailableMalformed,
+    HiddenFolder,
+}
+
+/// Signing out while a saved row's parent folders are being checked keeps the exit position when
+/// the folder check ends in `FoldersUnavailable`, and drops it when the folder turns out hidden.
+#[test]
+fn sign_out_during_folder_check_preserves_place_on_unavailable_and_drops_it_when_hidden() {
+    for outcome in [
+        SignOutFolderOutcome::UnavailableStatus,
+        SignOutFolderOutcome::UnavailableMalformed,
+        SignOutFolderOutcome::HiddenFolder,
+    ] {
+        let saves = !matches!(outcome, SignOutFolderOutcome::HiddenFolder);
+        let dir = tempfile::tempdir().unwrap();
+        let root = Uuid::from_u128(0xa1);
+        let parent_folder = Uuid::from_u128(0xb1);
+        let views = serde_json::to_vec(&json!({
+            "Items": [{
+                "Id": root.simple().to_string(),
+                "Name": "Films",
+                "Type": "CollectionFolder",
+                "CollectionType": "movies",
+            }]
+        }))
+        .unwrap();
+
+        let mut row = movie();
+        let sources: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+        row["MediaSources"] = sources["MediaSources"].clone();
+        row["ParentId"] = parent_folder.simple().to_string().into();
+        let page_bytes = serde_json::to_vec(&json!({"Items": [row.clone()]})).unwrap();
+        let listed = (
+            200,
+            serde_json::to_vec(&json!({"Items": [row]})).unwrap(),
+            "",
+        );
+
+        let folder_reply = match outcome {
+            SignOutFolderOutcome::UnavailableStatus => (500, Vec::new(), ""),
+            SignOutFolderOutcome::UnavailableMalformed => (200, b"[]".to_vec(), ""),
+            SignOutFolderOutcome::HiddenFolder => (
+                200,
+                serde_json::to_vec(&json!([
+                    {
+                        "Id": parent_folder.simple().to_string(),
+                        "ParentId": root.simple().to_string(),
+                        "Name": "Trips",
+                        "Type": "Folder",
+                        "IsFolder": true,
+                        "Tags": ["Adult"],
+                    },
+                    {
+                        "Id": root.simple().to_string(),
+                        "Name": "Films",
+                        "Type": "CollectionFolder",
+                        "CollectionType": "movies",
+                    }
+                ]))
+                .unwrap(),
+                "",
+            ),
+        };
+
+        let mut replies = vec![
+            (200, account(1), ""),
+            (200, views, ""),
+            (200, page_bytes, ""),
+        ];
+        replies.extend(film());
+        replies.extend([listed.clone(), (200, original(&["other"]), "")]);
+        replies.push(listed.clone());
+        replies.extend(film());
+        replies.extend([listed, folder_reply]);
+        if saves {
+            replies.push((200, original(&["edit"]), ""));
+        }
+        replies.push((204, Vec::new(), ""));
+
+        let server = silent(replies, "/Ancestors", 1);
+        let mut client = Jellyfin::default();
+        login(&mut client, &server.url);
+        let mut visible = scope(&dir, false);
+        visible["show_adult"] = false.into();
+        visible["libraries"] = true.into();
+        request(&mut client, visible);
+        request(&mut client, json!({"action": "history"}));
+        let play = request(&mut client, json!({"action": "play", "id": ID}));
+        let pin = direct::resume_pin(play["stream"].as_str().unwrap()).unwrap();
+        let film_ref = crate::queue_resume::JellyfinRef {
+            profile: pin.0,
+            item: pin.1,
+            edition: pin.2,
+        };
+        let rows = client
+            .authorize_resume_pins(std::slice::from_ref(&film_ref))
+            .unwrap();
+        let row_stream = json!(rows[0]);
+        assert!(!opens(&row_stream), "edition temporarily gone");
+        assert!(opens(&row_stream), "Retry restores row");
+
+        let again = {
+            let row_stream = row_stream.clone();
+            thread::spawn(move || opens(&row_stream))
+        };
+        server.asked.recv_timeout(SERVER_WAIT).unwrap();
+        let Session::Ready(account) = &client.session else {
+            panic!("signed out");
+        };
+        let account = Arc::clone(account);
+        client.sign_out().now();
+        assert!(direct::saved::can_follow(&account, &rows[0]));
+        server.go.send(()).unwrap();
+        assert!(!again.join().unwrap());
+        assert_eq!(direct::saved::can_follow(&account, &rows[0]), saves);
+
+        request(&mut client, observe(&row_stream, 3190.0, false));
+        let said = request(&mut client, observe(&row_stream, 3200.0, true));
+        assert_eq!(said == json!({"saved": true}), saves, "{said}");
+        assert_eq!(is_kept(&dir, "3200"), saves);
+        request(&mut client, json!({"action": "logout"}));
+        assert!(!direct::saved::can_follow(&account, &rows[0]));
+        assert_eq!(logouts(&server.calls.join().unwrap()), 1);
+    }
+}
