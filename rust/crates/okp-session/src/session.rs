@@ -2573,6 +2573,7 @@ impl Session {
             SubtitleAction::PreloadJellyfin {
                 path,
                 language,
+                name,
                 source_generation,
                 kept,
                 location,
@@ -2609,7 +2610,11 @@ impl Session {
                 {
                     return rejected(RejectReason::InvalidArgument);
                 }
-                match engine.preload_jellyfin_subtitle(path, language) {
+                let name = name
+                    .as_deref()
+                    .filter(|name| name.len() <= 400 && !name.chars().any(char::is_control));
+                let title = okp_core::jellyfin::server_subtitle_title(name);
+                match engine.preload_jellyfin_subtitle(path, &title, language) {
                     Ok(()) => DispatchResult::Applied {},
                     Err(message) => DispatchResult::Subtitles {
                         result: SubtitleActionResult::Failed { message },
@@ -11274,7 +11279,7 @@ mod tests {
         screenshots: Mutex<Vec<(bool, u64)>>,
         screenshot_refuse: Mutex<Option<String>>,
         secondary_subtitles: Mutex<Vec<Option<i64>>>,
-        preloaded_subtitles: Mutex<Vec<(String, String)>>,
+        preloaded_subtitles: Mutex<Vec<(String, String, String)>>,
         /// What the engine answers when it is asked itself, and what happens before it does.
         subtitle_now: Mutex<Option<(Option<i64>, f64)>>,
         on_question: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -11577,8 +11582,14 @@ mod tests {
             Ok(())
         }
 
-        fn preload_jellyfin_subtitle(&self, path: &str, language: &str) -> Result<(), String> {
-            lock(&self.0.preloaded_subtitles).push((path.to_owned(), language.to_owned()));
+        fn preload_jellyfin_subtitle(
+            &self,
+            path: &str,
+            title: &str,
+            language: &str,
+        ) -> Result<(), String> {
+            let file = (path.to_owned(), title.to_owned(), language.to_owned());
+            lock(&self.0.preloaded_subtitles).push(file);
             Ok(())
         }
 

@@ -146,7 +146,7 @@ fn after_each(
     };
     for (count, name) in [TEXT, STYLED].into_iter().enumerate() {
         let file = folder.join(name);
-        mpv.add_server_subtitle(file.to_str().unwrap(), "eng")
+        mpv.add_server_subtitle(file.to_str().unwrap(), "Jellyfin", "eng")
             .unwrap();
         while subtitles().len() <= count {
             assert!(Instant::now() < deadline, "the file was not added");

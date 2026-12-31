@@ -70,6 +70,7 @@ fn choices(source: &Value, kind: &str) -> Vec<Value> {
     let streams = &source["MediaStreams"];
     let audio = audio::choices(streams);
     let subs = subtitles::tracks(streams);
+    let names = subtitles::names(streams);
     let mut result = vec![];
     for row in streams
         .as_array()
@@ -89,6 +90,14 @@ fn choices(source: &Value, kind: &str) -> Vec<Value> {
                 subs.iter().any(|s| s.index == index)
             })
         {
+            continue;
+        }
+        if kind == "Subtitle"
+            && let Some((name, format)) = names.get(&index)
+        {
+            // The words of the menus of the player.
+            let label = format.map_or_else(|| name.clone(), |format| format!("{name} · {format}"));
+            result.push(json!({"index":index,"label":label,"external":external}));
             continue;
         }
         let mut parts = vec![
