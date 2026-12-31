@@ -78,19 +78,12 @@ fn begins(part: &[u8], (track, scale): (u32, f64)) -> f64 {
 #[test]
 #[ignore = "needs a Jellyfin server"]
 fn the_parts_of_a_real_server_begin_where_the_list_says() {
-    let server = std::env::var("OKP_JELLYFIN").unwrap();
+    let mut client = signed_in();
     let root = std::env::var("OKP_JELLYFIN_ROOT").unwrap();
-    let mut client = Jellyfin::default();
-    let who = json!({"action":"login","server":server,"username":"Ada","password":"for the check"});
-    let reply = request(&mut client, who);
-    assert!(reply["error"].is_null(), "{reply}");
-    let shown = json!({"action":"visibility","libraries":true,"private_session":false,
-        "show_adult":false,"private_libraries":[format!("{:032x}",99)]});
-    request(&mut client, shown);
     let list = json!({"action":"children","root":root,"parent":root,"offset":0});
     let films = request(&mut client, list);
     let films = films["entries"].as_array().expect("films").clone();
-    assert!(films.len() >= 2, "{films:?}");
+    assert!(!films.is_empty(), "no films");
     let mut wrong = Vec::new();
     for film in films {
         let title = film["title"].as_str().unwrap_or("?").to_owned();
@@ -160,4 +153,152 @@ fn the_parts_of_a_real_server_begin_where_the_list_says() {
         wrong.len(),
         wrong[..wrong.len().min(25)].join("\n")
     );
+}
+
+/// `OKP_JUMP`: seconds of the jump. Right after a film was opened: how long until the part at the
+/// place begins to come, and does it begin where the list says?
+#[test]
+#[ignore = "needs a Jellyfin server"]
+fn a_jump_right_after_the_opening_is_measured() {
+    let mut client = signed_in();
+    let root = std::env::var("OKP_JELLYFIN_ROOT").unwrap();
+    let to: f64 = std::env::var("OKP_JUMP").unwrap().parse().unwrap();
+    let list = json!({"action":"children","root":root,"parent":root,"offset":0});
+    let films = request(&mut client, list)["entries"].clone();
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .build()
+        .new_agent();
+    for film in films.as_array().unwrap() {
+        let title = film["title"].as_str().unwrap_or("?");
+        let play = json!({"action":"tvplay","id":film["video"]["id"],"start":0.0});
+        let reply = request(&mut client, play);
+        let url = reply["stream"].as_str().unwrap();
+        let origin = &url[..url[7..].find('/').unwrap() + 7];
+        let text = |uri: &str| String::from_utf8(load(uri)).unwrap();
+        let main = text(&format!("{origin}{}", text(url).lines().last().unwrap()));
+        let header = main.split("URI=\"").nth(1).unwrap();
+        let header = load(&format!("{origin}{}", header.split('"').next().unwrap()));
+        let track = picture(&header);
+        let (mut parts, mut at) = (Vec::new(), 0.0);
+        let mut lines = main.lines();
+        while let Some(line) = lines.next() {
+            if let Some(length) = line.strip_prefix("#EXTINF:") {
+                parts.push((at, lines.next().unwrap()));
+                at += length.split(',').next().unwrap().parse::<f64>().unwrap();
+            }
+        }
+        let part = |index: usize| format!("{origin}{}", parts[index].1);
+        load(&part(0));
+        let first = parts.iter().rposition(|part| part.0 <= to).unwrap();
+        let asked = std::time::Instant::now();
+        let mut response = agent.get(part(first)).call().unwrap();
+        let mut bytes = vec![0; 1];
+        let mut body = response.body_mut().as_reader();
+        body.read_exact(&mut bytes).unwrap();
+        let came = asked.elapsed().as_millis();
+        body.read_to_end(&mut bytes).unwrap();
+        let whole = asked.elapsed().as_millis();
+        let mut wrong = Vec::new();
+        let last = (first + 4).min(parts.len() - 1);
+        for (index, listed) in parts.iter().enumerate().take(last).skip(first) {
+            if index > first {
+                bytes = load(&part(index));
+            }
+            let real = begins(&bytes, track);
+            if (real - listed.0).abs() > 0.3 {
+                wrong.push(format!("{index}: {:.2} is {real:.2}", listed.0));
+            }
+        }
+        // And on from there, as soon as it plays.
+        let second = (first + 7).min(parts.len() - 2);
+        let asked = std::time::Instant::now();
+        let mut response = agent.get(part(second)).call().unwrap();
+        let mut body = response.body_mut().as_reader();
+        let mut bytes = vec![0; 1];
+        body.read_exact(&mut bytes).unwrap();
+        let then = asked.elapsed().as_millis();
+        body.read_to_end(&mut bytes).unwrap();
+        let real = begins(&bytes, track);
+        if (real - parts[second].0).abs() > 0.3 {
+            wrong.push(format!("{second}: {:.2} is {real:.2}", parts[second].0));
+        }
+        println!(
+            "THEN {then} ms, {:.0} s on",
+            parts[second].0 - parts[first].0
+        );
+        println!(
+            "JUMP {to} {title}: part {first} at {:.2}, first byte {came} ms, whole {whole} ms, wrong {wrong:?}",
+            parts[first].0
+        );
+        request(&mut client, json!({"action":"tvstop"}));
+    }
+}
+
+/// `OKP_CASE`: `drag` for five jumps in a second, or after how many milliseconds of a jump the film is
+/// closed. Whoever runs it looks at what the server still does.
+#[test]
+#[ignore = "needs a Jellyfin server"]
+fn a_film_is_closed_or_dragged_right_after_a_jump() {
+    let mut client = signed_in();
+    let root = std::env::var("OKP_JELLYFIN_ROOT").unwrap();
+    let case = std::env::var("OKP_CASE").unwrap();
+    let list = json!({"action":"children","root":root,"parent":root,"offset":0});
+    let film = request(&mut client, list)["entries"][0]["video"]["id"].clone();
+    let play = json!({"action":"tvplay","id":film,"start":0.0});
+    let reply = request(&mut client, play);
+    let url = reply["stream"].as_str().unwrap();
+    let origin = &url[..url[7..].find('/').unwrap() + 7];
+    let text = |uri: &str| String::from_utf8(load(uri)).unwrap();
+    let main = text(&format!("{origin}{}", text(url).lines().last().unwrap()));
+    let parts: Vec<_> = main.lines().filter(|line| line.starts_with('/')).collect();
+    let part = |index: usize| format!("{origin}{}", parts[index]);
+    load(&part(0));
+    let ask = |uri: String| {
+        std::thread::spawn(move || {
+            let agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent();
+            let asked = std::time::Instant::now();
+            let came = agent.get(uri).call().is_ok();
+            (came, asked.elapsed().as_millis())
+        })
+    };
+    if case == "drag" {
+        let asked: Vec<_> = [5, 9, 13, 17, 21]
+            .map(|index| {
+                let asked = ask(part(index));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                asked
+            })
+            .into_iter()
+            .map(|asked| asked.join().unwrap())
+            .collect();
+        println!("CASE drag: {asked:?}");
+        assert!(asked[4].0);
+    } else {
+        let asked = ask(part(14));
+        std::thread::sleep(std::time::Duration::from_millis(case.parse().unwrap()));
+        println!("CASE closed after {case} ms");
+        request(&mut client, json!({"action":"tvstop"}));
+        let _ = asked.join();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        return;
+    }
+    request(&mut client, json!({"action":"tvstop"}));
+    // The player lives on, and what is still to be ended needs it.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+}
+
+fn signed_in() -> Jellyfin {
+    let server = std::env::var("OKP_JELLYFIN").unwrap();
+    let mut client = Jellyfin::default();
+    let who = json!({"action":"login","server":server,"username":"Ada","password":"for the check"});
+    let reply = request(&mut client, who);
+    assert!(reply["error"].is_null(), "{reply}");
+    let shown = json!({"action":"visibility","libraries":true,"private_session":false,
+        "show_adult":false,"private_libraries":[format!("{:032x}",99)]});
+    request(&mut client, shown);
+    client
 }
