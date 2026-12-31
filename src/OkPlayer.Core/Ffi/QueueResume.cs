@@ -44,7 +44,7 @@ public sealed record FrontQueue(
 /// Up Next across a restart of the player. What is kept, what is dropped and the document are the shared core's
 /// (<c>okp_core::queue_handoff</c>); this passes it the shell's queue and knows whether that queue may come back.
 /// Without a usable core nothing is kept and nothing comes back. Call it from one thread. Only
-/// <see cref="Finish"/> and <see cref="HoldLocal"/> wait.
+/// <see cref="Finish"/> waits for the writer.
 /// </summary>
 /// <param name="configDirectory">The absolute directory of the settings and the history.</param>
 /// <param name="log">Told once why the core cannot be used.</param>
@@ -316,7 +316,9 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>Only a displaced public queue needs the guest source retired before leaving private mode.</summary>
     public bool ReturnsLocal { get; private set; }
 
-    /// <summary>Checkpoint a public video while it continues playing.</summary>
+    /// <summary>Capture the public queue in memory while the video keeps playing.
+    /// With resume enabled, the core can write a checkpoint in the background.</summary>
+    /// <returns>True when the core captured the queue, even if the disk write is still pending.</returns>
     public bool HoldLocal(FrontQueue front, bool resume)
     {
         if (_private || _guest || _withheld || _across || PutAway is not null

@@ -406,8 +406,9 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `setPrivate` (`private`): the private session was switched. In it nothing comes
 ///   back, and what waits stays on disk. On exit the reply may carry a local queue to reopen paused.
 /// - `hold`: a private session begins, before `setPrivate`. The shell has put away what waits,
-///   or supplies an active local `queue`, `position` and `resume` for a bounded checkpoint.
-///   `heldLocal` acknowledges the snapshot. Playback continues. Only `returnsLocal` asks
+///   or supplies an active local `queue`, `position` and `resume`. `heldLocal` acknowledges
+///   the in-memory snapshot. With resume enabled a worker can write the checkpoint
+///   while playback continues. Only `returnsLocal` asks
 ///   the shell to retire guest playback before exiting private mode. For a waiting queue,
 ///   until `giveBack` neither `leaves` nor `pagePlays` drops the document.
 /// - `giveBack` (`row`, `position`, `parked`): the session is over, and the queue is shown as it
@@ -420,7 +421,7 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 ///   not loaded yet.
 /// - `finish`: wait for that thread, at most until the grace period is over.
 ///
-/// Only `finish` and a local checkpoint wait, so the other steps may run on the UI thread. The reply is
+/// Only `finish` waits for the writer. The other steps may run on the UI thread. The reply is
 /// `{"queue", "position", "reading", "waits"}`: `queue` is null except after a
 /// successful `take` or return from private playback, and `reading` says that asking again is worth it. A queue is
 /// `items` (paths or addresses), `index`, `repeat` (`off`, `one`, `all`),
