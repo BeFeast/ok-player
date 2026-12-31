@@ -34,11 +34,16 @@ struct WaitingBar: View {
     let waiting: WaitingVideo
     let play: () -> Void
 
+    private var label: String {
+        if waiting.asked { return "Do not play \(waiting.title) when the server answers" }
+        return waiting.place > 0 ? "Play \(waiting.title) from \(waiting.clock)" : "Play \(waiting.title)"
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "play.rectangle").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
-                Text(waiting.heading).font(.system(size: 13, weight: .medium))
+                Text(waiting.asked ? "Waiting for the Jellyfin server…" : waiting.heading).font(.system(size: 13, weight: .medium))
                 Text(waiting.title).font(.caption).foregroundStyle(.secondary).help(waiting.title)
             }
             .lineLimit(1)
@@ -46,12 +51,14 @@ struct WaitingBar: View {
             if waiting.place > 0 {
                 Text(waiting.clock).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
+            if waiting.asked { ProgressView().controlSize(.small).accessibilityHidden(true) }
             HistoryButton("waiting-play", action: play) {
-                Label("Play", systemImage: "play.fill").font(.system(size: 13, weight: .medium))
+                Label(waiting.asked ? "Cancel" : "Play", systemImage: waiting.asked ? "xmark" : "play.fill")
+                    .font(.system(size: 13, weight: .medium))
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
-            .accessibilityLabel(waiting.place > 0 ? "Play \(waiting.title) from \(waiting.clock)" : "Play \(waiting.title)")
+            .accessibilityLabel(label)
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: 640)

@@ -55,7 +55,11 @@ extension PlayerApp {
         jellyfinLibrary.musicSession.suspendPlayer = { [weak self] in
             guard let client = self?.client else { return .unavailable }
             let snapshot = client.store.snapshot
-            guard let source = snapshot.source else { return .idle }
+            guard let source = snapshot.source else {
+                // The album is what the viewer wants now, not the film that waits for its server.
+                if client.store.playlist.playAsked == true { client.dispatch(.setPaused(paused: true)) }
+                return .idle
+            }
             switch snapshot.status {
             case .idle, .ended: return .idle
             case .opening: return .unavailable
