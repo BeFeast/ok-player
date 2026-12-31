@@ -80,7 +80,7 @@ extension PlayerApp {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.jellyfinStoredSubtitles.forget()
-                Task { [memory = self.jellyfinSubtitleMemory] in await memory.removeStored(account: account) }
+                self.jellyfinSubtitleMemory.removeStored(account: account)
             }
         }
         jellyfinLibrary.viewingChanged = { [weak self] in

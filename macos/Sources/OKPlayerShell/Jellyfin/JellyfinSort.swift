@@ -56,4 +56,12 @@ struct JellyfinSortStore {
         all[profile] = orders
         defaults.set(all, forKey: Self.key)
     }
+
+    /// The account that was signed in last, by the same digest. It says whose files go when the viewer forgets
+    /// a sign-in that never came back.
+    static let lastProfileKey = "jellyfin.lastProfile"
+    var lastProfile: String? {
+        get { defaults.string(forKey: Self.lastProfileKey) }
+        nonmutating set { defaults.set(newValue, forKey: Self.lastProfileKey) }
+    }
 }

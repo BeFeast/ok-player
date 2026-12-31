@@ -467,10 +467,9 @@ impl SubtitleChoices {
             item: item.map(str::to_owned),
         };
         let noted = note_removal(&file, &wish);
-        let legacy = self.legacy.clone();
         match lock(&file, LOCK_TRIES) {
             Ok(_lock) => {
-                let mut films = read_store(&file, legacy.as_deref())?;
+                let mut films = read_store(&file, self.legacy.as_deref())?;
                 if noted.is_err() {
                     carry_out(&file, &mut films, &wish)?;
                 }
@@ -479,21 +478,62 @@ impl SubtitleChoices {
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 noted?;
-                std::thread::Builder::new()
-                    .name("okp-subtitle-removal".into())
-                    .spawn(move || {
-                        let removed = lock_while(&file, &|| true).and_then(|_lock| {
-                            let mut films = read_store(&file, legacy.as_deref())?;
-                            finish_removals(&file, &mut films)
-                        });
-                        if let Err(error) = removed {
-                            eprintln!("Stored subtitles are removed later: {error}");
-                        }
-                    })
-                    .map(|_| ())
+                self.finish_removals_soon()
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// The same for a thread that may wait for nothing, not even for a moment. The wish is on the disk when
+    /// this returns, so the player can be closed right after it.
+    pub fn remove_subtitle_editions_soon(
+        &self,
+        account: &str,
+        item: Option<&str>,
+    ) -> io::Result<()> {
+        let Some(file) = self.file.as_deref() else {
+            return Ok(());
+        };
+        if !root(file).try_exists()? {
+            return Ok(());
+        }
+        let wish = Removal::Films {
+            account: account.to_owned(),
+            item: item.map(str::to_owned),
+        };
+        note_removal(file, &wish)?;
+        self.finish_removals_soon()
+    }
+
+    /// The history is cleared, and another player holds the store.
+    pub(super) fn remove_all_files_soon(&self) -> io::Result<()> {
+        let Some(file) = self.file.as_deref() else {
+            return Ok(());
+        };
+        if !root(file).try_exists()? {
+            return Ok(());
+        }
+        note_removal(file, &Removal::All)?;
+        self.finish_removals_soon()
+    }
+
+    fn finish_removals_soon(&self) -> io::Result<()> {
+        let Some(file) = self.file.clone() else {
+            return Ok(());
+        };
+        let legacy = self.legacy.clone();
+        std::thread::Builder::new()
+            .name("okp-subtitle-removal".into())
+            .spawn(move || {
+                let removed = lock_while(&file, &|| true).and_then(|_lock| {
+                    let mut films = read_store(&file, legacy.as_deref())?;
+                    finish_removals(&file, &mut films)
+                });
+                if let Err(error) = removed {
+                    eprintln!("Stored subtitles are removed later: {error}");
+                }
+            })
+            .map(|_| ())
     }
 
     pub(super) fn has_stored_subtitle(&self, film: &str, id: &str) -> bool {
@@ -502,7 +542,7 @@ impl SubtitleChoices {
         };
         digest_name(film)
             && digest_name(id)
-            && fs::read_dir(removals(file)).map_or(true, |mut wishes| wishes.next().is_none())
+            && !has_removals(file)
             && read_store(file, self.legacy.as_deref()).is_ok_and(|films| {
                 films.get(film).is_some_and(|entry| {
                     assets(entry).any(|asset| {
@@ -539,6 +579,19 @@ fn note_removal(file: &Path, wish: &Removal) -> io::Result<()> {
     )
 }
 
+fn wish_at(path: &Path) -> Option<Removal> {
+    let is_whole = path.extension().is_some_and(|it| it == "json");
+    serde_json::from_slice(&fs::read(path).ok().filter(|_| is_whole)?).ok()
+}
+
+fn has_removals(file: &Path) -> bool {
+    let wishes = fs::read_dir(removals(file)).into_iter().flatten();
+    wishes.flatten().any(|it| wish_at(&it.path()).is_some())
+}
+
+/// What a player that broke off has left of a wish. Another one may be writing one at this moment.
+const BROKEN_OFF: Duration = Duration::from_secs(3600);
+
 /// Under the lock. A wish goes only once it is carried out.
 fn finish_removals(file: &Path, films: &mut Map<String, Value>) -> io::Result<()> {
     let folder = match fs::read_dir(removals(file)) {
@@ -546,13 +599,18 @@ fn finish_removals(file: &Path, films: &mut Map<String, Value>) -> io::Result<()
         folder => folder?,
     };
     for wish in folder {
-        let path = wish?.path();
-        if path.extension().is_none_or(|it| it != "json") {
-            continue; // it is still being written
-        }
+        let entry = wish?;
+        let path = entry.path();
         // One that a newer version has written stays for that.
-        if let Ok(wish) = serde_json::from_slice(&fs::read(&path)?) {
+        if let Some(wish) = wish_at(&path) {
             carry_out(file, films, &wish)?;
+            absent_ok(fs::remove_file(path))?;
+        } else if path.extension().is_none_or(|it| it != "json")
+            && entry
+                .metadata()
+                .and_then(|it| it.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > BROKEN_OFF))
+        {
             absent_ok(fs::remove_file(path))?;
         }
     }
