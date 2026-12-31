@@ -88,6 +88,15 @@ impl ResumeQueue {
                             == entry.jellyfin_ref().map(|it| it.item)
                 })
         };
+        // They stand there already: the joined queue was written, and this file had not gone yet. The
+        // marks of the films may be lost. Rows elsewhere are the viewer's own.
+        let front = self.index.checked_sub(added.index).filter(|_| for_play);
+        let there = front.into_iter().chain([self.index + 1]);
+        if let Some(first) = there.into_iter().find(|row| self.has_at(*row, added)) {
+            let mut queue = self.clone();
+            queue.entries[first..first + added.entries.len()].clone_from_slice(&added.entries);
+            return Some(queue);
+        }
         let rows = self.entries.iter().enumerate();
         let stays: Vec<bool> = rows
             .map(|(row, entry)| !again(entry) || row == self.index && !ahead)
@@ -134,6 +143,17 @@ impl ResumeQueue {
             }
         }
         Some(queue)
+    }
+
+    /// Whether these rows stand here from `row` on, whatever is known of their films.
+    fn has_at(&self, row: usize, added: &Self) -> bool {
+        let same = |(one, other): (&Entry, &Entry)| match (one.jellyfin_ref(), other.jellyfin_ref())
+        {
+            (Some(one), Some(other)) => one == other,
+            _ => one == other,
+        };
+        let rows = self.entries.get(row..row + added.entries.len());
+        rows.is_some_and(|rows| rows.iter().zip(&added.entries).all(same))
     }
 
     /// Whether a row is this source.
@@ -286,6 +306,37 @@ mod tests {
             let joined = kept.with_added(&added()).unwrap();
             assert_eq!(plays(&joined)[..2], [one.clone(), two.clone()]);
             assert_eq!(joined.entries.len(), 4);
+        }
+        // The joined queue was written without its marks, and what was beside it is still there. A row
+        // that the viewer has put there twice stays twice.
+        let own = film(3, false);
+        let bare = |kept: ResumeQueue| {
+            let mut kept = kept;
+            for entry in &mut kept.entries {
+                if let Entry::Jellyfin(film) = entry {
+                    film.waits = false;
+                }
+            }
+            kept
+        };
+        for front in [file("a"), film(4, true)] {
+            for for_play in [false, true] {
+                let kept = queue(vec![front.clone(), own.clone(), own.clone()], 0, &[]);
+                let join = |kept: &ResumeQueue| {
+                    if for_play {
+                        kept.with_added(&added())
+                    } else {
+                        kept.with_added_behind(&added())
+                    }
+                };
+                let once = join(&kept).unwrap();
+                assert_eq!(once.entries.len(), 5);
+                let again = join(&bare(once.clone())).unwrap();
+                assert_eq!(again.entries.len(), 5, "{for_play}");
+                assert_eq!((again.index, &again.position), (once.index, &once.position));
+                let waiting = again.play_next_rows();
+                assert_eq!(waiting.len(), 2, "{for_play}");
+            }
         }
         // A film that has played, or comes from an ordinary queue, is another row.
         let kept = queue(vec![file("a"), film(1, false)], 0, &[]);
