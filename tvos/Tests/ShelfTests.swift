@@ -14,14 +14,13 @@ final class ShelfTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(page.cards.last).hasImage)
     }
 
-    func testLatestUsesGroupedHomeAndDoesNotResumeAtTheEnd() throws {
+    func testLatestUsesTheFilmShelfAndDoesNotResumeAtTheEnd() throws {
         let reply = try JSONDecoder().decode(TVCard.Latest.self, from: Data(#"""
-        {"items":[{"id":"other"}],"home":{"recent":[{"id":"a","title":"Arrival","series":"Space","season":1,"episode":2,
-        "seriesPoster":{"id":"show"},"duration":60,"position":60,"artwork":false}]}}
+        {"items":[{"id":"other"}],"home":{"recent":[{"id":"e","title":"Episode"}],"films":[{"id":"a","title":"Arrival","year":2024,
+        "duration":60,"position":60,"artwork":false}]}}
         """#.utf8))
         let card = try XCTUnwrap(reply.cards.first)
-        XCTAssertEqual(card.subtitle, "Space · S1 E2")
-        XCTAssertEqual(card.posterID, "show")
+        XCTAssertEqual(card.subtitle, "2024")
         XCTAssertEqual(card.id, "a")
         XCTAssertFalse(card.resume)
         XCTAssertFalse(card.hasImage)

@@ -9,7 +9,6 @@ struct TVCard: Identifiable, Equatable {
     var duration: Double?
     var position: Double = 0
     var hasImage = true
-    var posterID: String?
 
     var progress: Double {
         guard let duration, duration > 0 else { return 0 }
@@ -48,26 +47,21 @@ struct TVCard: Identifiable, Equatable {
     }
 
     struct Latest: Decodable {
-        struct Home: Decodable { let recent: [Entry] }
+        struct Home: Decodable { let films: [Entry] }
+        let filmsMissing: Bool?
         struct Entry: Decodable {
             let id, title: String
-            let year, season, episode: Int?
-            let series, overview: String?
+            let year: Int?
+            let overview: String?
             let duration, position: Double?
-            struct Poster: Decodable { let id: String }
-            let seriesPoster: Poster?
             let artwork: Bool?
         }
         let home: Home
         var cards: [TVCard] {
-            home.recent.map { row in
-                var label = row.year.map { String($0) }
-                if let series = row.series, let s = row.season, let e = row.episode {
-                    label = "\(series) · S\(s) E\(e)"
-                }
-                return TVCard(id: row.id, title: row.title, subtitle: label, overview: row.overview,
-                              duration: row.duration, position: row.position ?? 0, hasImage: row.artwork == true,
-                              posterID: row.seriesPoster?.id)
+            home.films.map { row in
+                TVCard(id: row.id, title: row.title, subtitle: row.year.map { String($0) },
+                       overview: row.overview, duration: row.duration, position: row.position ?? 0,
+                       hasImage: row.artwork == true)
             }
         }
     }
