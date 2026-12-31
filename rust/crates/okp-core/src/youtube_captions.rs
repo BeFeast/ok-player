@@ -60,7 +60,7 @@ impl Caption {
                     .bytes()
                     .all(|it| it.is_ascii_alphanumeric() || it == b'-')
         };
-        let query = url.strip_prefix(ADDRESS)?;
+        let (_, query) = split(url)?;
         let translated = query.split('&').any(|it| it.starts_with("tlang="));
         if translated || !is_tag(language) {
             return None;
@@ -96,6 +96,23 @@ impl Caption {
     pub fn is(&self, other: &Self) -> bool {
         (&self.language, self.automatic) == (&other.language, other.automatic)
     }
+}
+
+/// The address up to the query, and the query. None when it is not one of YouTube.
+fn split(url: &str) -> Option<(&str, &str)> {
+    let (place, query) = url.split_at(url.find('?')? + 1);
+    (place == ADDRESS || is_fixture(place)).then_some((place, query))
+}
+
+/// The tests have a host of their own, on this computer.
+#[cfg(any(test, feature = "loopback-fixtures"))]
+fn is_fixture(place: &str) -> bool {
+    place.starts_with("http://127.0.0.1:")
+}
+
+#[cfg(not(any(test, feature = "loopback-fixtures")))]
+fn is_fixture(_: &str) -> bool {
+    false
 }
 
 /// `language` is a tag as in [`Caption::language`].
@@ -193,6 +210,14 @@ fn remember(url: &str, captions: Option<Vec<Caption>>) {
         return;
     };
     let mut videos = VIDEOS.lock().unwrap_or_else(PoisonError::into_inner);
+    // One client can say that there are none where another one has named them.
+    if captions.is_empty()
+        && videos
+            .iter()
+            .any(|(video, known)| *video == id && !known.is_empty())
+    {
+        return;
+    }
     videos.retain(|(video, _)| *video != id);
     videos.push_back((id, captions));
     while videos.len() > MAX_VIDEOS {
@@ -266,36 +291,52 @@ impl CaptionFile {
 }
 
 /// Read `caption` of the page `url` into a file. The address of a list that is some hours old does not
-/// hold any more, so that is asked for once more. Blocks for the network.
-pub fn read(url: &str, caption: &Caption) -> Result<CaptionFile, &'static str> {
+/// hold any more, so that is asked for once more. Blocks for the network. In a `private` session it
+/// shares no connection with what is read outside of it.
+pub fn read(url: &str, caption: &Caption, private: bool) -> Result<CaptionFile, &'static str> {
+    read_with(url, caption, private, look_up)
+}
+
+fn read_with(
+    url: &str,
+    caption: &Caption,
+    private: bool,
+    look_up: impl FnOnce(&str),
+) -> Result<CaptionFile, &'static str> {
     const REFUSED: &str = "YouTube did not give these subtitles. Try again later.";
-    let text = fetch(caption).or_else(|| {
+    let agent = if private {
+        crate::youtube_stream::private_stream_agent()
+    } else {
+        crate::youtube_stream::shared_http_agent()
+    };
+    let text = fetch(&agent, caption).or_else(|| {
         look_up(url);
-        fetch(known(url)?.iter().find(|it| it.is(caption))?)
+        fetch(&agent, known(url)?.iter().find(|it| it.is(caption))?)
     });
     write(caption, &text.ok_or(REFUSED)?).ok_or("The subtitles could not be stored.")
 }
 
-fn fetch(caption: &Caption) -> Option<String> {
-    let query = caption.url.strip_prefix(ADDRESS)?;
-    let mut url = ADDRESS.to_owned();
+fn fetch(agent: &ureq::Agent, caption: &Caption) -> Option<String> {
+    let (place, query) = split(&caption.url)?;
+    let mut url = place.to_owned();
     for part in query.split('&').filter(|it| !it.starts_with("fmt=")) {
         url.push_str(part);
         url.push('&');
     }
     url.push_str("fmt=srt");
-    let answer = crate::youtube_stream::shared_http_agent()
+    let answer = agent
         .get(&url)
         .config()
         .timeout_global(Some(PATIENCE))
         .build()
         .call()
-        .ok()?;
+        .ok()
+        .filter(|answer| answer.status().is_success())?;
     let mut text = String::new();
     let mut body = answer.into_body().into_reader().take(MAX_TEXT);
     body.read_to_string(&mut text).ok()?;
     // Without the right token YouTube answers with nothing, and calls that a success.
-    one_at_a_time(&text)
+    lines_of(&text, caption.automatic)
 }
 
 fn write(caption: &Caption, text: &str) -> Option<CaptionFile> {
@@ -308,9 +349,12 @@ fn write(caption: &Caption, text: &str) -> Option<CaptionFile> {
     SubtitleFile::write(&path, text).ok().map(CaptionFile)
 }
 
-/// The lines that YouTube recognized stay on until long after the next one has begun, and would be on
-/// the screen two or three at once. Each ends now when the next begins. None when there is no line.
-fn one_at_a_time(srt: &str) -> Option<String> {
+/// The lines of a text, or None when there is none.
+///
+/// Those that YouTube recognized stay on until long after the next one has begun, and would be on
+/// the screen two or three at once. Each of them ends now when the next begins. Where somebody wrote
+/// the text, lines that are on together are meant to be.
+fn lines_of(srt: &str, automatic: bool) -> Option<String> {
     let srt = srt.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let mut lines: Vec<(u64, u64, String)> = Vec::new();
     for block in srt.split("\n\n") {
@@ -329,7 +373,7 @@ fn one_at_a_time(srt: &str) -> Option<String> {
         // Two that begin together are meant to be there together.
         let mut later = lines[index + 1..].iter().map(|(next, ..)| *next);
         let to = later
-            .find(|next| next > from)
+            .find(|next| automatic && next > from)
             .map_or(*to, |next| next.min(*to));
         let (from, to) = (stamp(*from), stamp(to));
         write!(out, "{}\n{from} --> {to}\n{text}\n\n", index + 1).ok()?;
@@ -408,6 +452,11 @@ mod tests {
         // Another client keeps quiet about them, and what is known stays.
         remember_player_reply(url, &json!({"videoDetails": {}}));
         assert_eq!(known(url).unwrap().len(), 5);
+        remember(
+            url,
+            of_extractor(r#"{"subtitles":{},"automatic_captions":{}}"#),
+        );
+        assert_eq!(known(url).unwrap().len(), 5, "nor does one that has none");
         assert_eq!(known("https://example.org/cap00000001"), None);
     }
 
@@ -452,18 +501,74 @@ mod tests {
         assert_eq!(named(Path::new("/films/Harbour.ru.srt")), None);
     }
 
+    const OVERLAP: &str =
+        "1\n00:00:01,000 --> 00:00:10,000\nsign\n\n2\n00:00:03,000 --> 00:00:04,000\nline\n\n";
+
+    fn text_of(file: &CaptionFile) -> String {
+        std::fs::read_to_string(file.path()).unwrap()
+    }
+
+    #[test]
+    fn a_text_that_somebody_wrote_keeps_the_lines_that_are_on_together() {
+        let host = okp_test_fixtures::TextHost::start(|_| (200, OVERLAP.to_owned()));
+        for private in [false, true] {
+            for (automatic, end) in [(false, "00:00:10,000"), (true, "00:00:03,000")] {
+                let url = host.address("lang=en&fmt=json3&v=x");
+                let caption = Caption::new("en", automatic, &url).unwrap();
+                let file = read_with("", &caption, private, |_| unreachable!()).unwrap();
+                let first = format!("1\n00:00:01,000 --> {end}\nsign\n");
+                assert!(text_of(&file).starts_with(&first), "{}", text_of(&file));
+            }
+        }
+        // Whatever the list named, the text is asked for in the format that is read here.
+        let asked = host.asked();
+        assert_eq!(asked.len(), 4);
+        for asked in asked {
+            assert!(asked.ends_with("?lang=en&v=x&fmt=srt"), "{asked}");
+        }
+    }
+
+    #[test]
+    fn an_address_that_does_not_hold_any_more_is_asked_for_once_more() {
+        let page = "https://www.youtube.com/watch?v=cap00000002";
+        // YouTube refuses it, or answers with nothing and calls that a success.
+        for (status, body) in [(404, OVERLAP), (200, "")] {
+            let host = okp_test_fixtures::TextHost::start(move |asked| {
+                if asked.contains("at=new") {
+                    (200, OVERLAP.to_owned())
+                } else {
+                    (status, body.to_owned())
+                }
+            });
+            let [old, new] = ["at=old", "at=new"].map(|at| host.address(at));
+            remember_for_tests(page, &[("en", false, &old)]);
+            let caption = known(page).unwrap().remove(0);
+            let refused = read_with(page, &caption, false, |_| {}).unwrap_err();
+            assert_eq!(
+                refused,
+                "YouTube did not give these subtitles. Try again later."
+            );
+            let file = read_with(page, &caption, false, |asked| {
+                assert_eq!(asked, page);
+                remember_for_tests(page, &[("en", false, &new)]);
+            });
+            assert!(text_of(&file.unwrap()).contains("sign"));
+        }
+    }
+
     #[test]
     fn a_line_ends_when_the_next_one_begins() {
         let srt = "1\n00:00:01,000 --> 00:00:06,000\nпервая\n\n2\n00:00:03,500 --> 00:00:08,000\nвторая\nстрока\n\n\
             3\n00:00:09,000 --> 00:00:10,000\nleft\n\n4\n00:00:09,000 --> 00:00:10,000\nright\n\n\
             5\n01:00:00,000 --> 01:00:01,250\n\n\n6\nbroken\n";
         assert_eq!(
-            one_at_a_time(srt).unwrap(),
+            lines_of(srt, true).unwrap(),
             "1\n00:00:01,000 --> 00:00:03,500\nпервая\n\n2\n00:00:03,500 --> 00:00:08,000\nвторая\nстрока\n\n\
              3\n00:00:09,000 --> 00:00:10,000\nleft\n\n4\n00:00:09,000 --> 00:00:10,000\nright\n\n"
         );
         for nothing in ["", "\n\n", "<html>no</html>"] {
-            assert_eq!(one_at_a_time(nothing), None);
+            assert_eq!(lines_of(nothing, true), None);
+            assert_eq!(lines_of(nothing, false), None);
         }
     }
 }

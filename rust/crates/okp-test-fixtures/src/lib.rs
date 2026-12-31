@@ -7,9 +7,11 @@
 //! this crate stays engine- and media-free.
 
 use std::fs;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
 
@@ -203,6 +205,62 @@ fn velopack_cli() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let path = PathBuf::from(home).join(".dotnet/tools/vpk");
     path.is_file().then_some(path)
+}
+
+type AnswerText = dyn Fn(&str) -> (u16, String) + Send + Sync;
+
+/// A host on this computer that answers with a short text, and knows what it was asked for.
+pub struct TextHost {
+    port: u16,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl TextHost {
+    /// `answer` has the path with its query, and gives the status and the body. It may wait.
+    #[must_use]
+    pub fn start(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port on this computer");
+        let port = listener.local_addr().expect("it has an address").port();
+        let asked = Arc::<Mutex<Vec<String>>>::default();
+        let (answer, notes): (Arc<AnswerText>, _) = (Arc::new(answer), Arc::clone(&asked));
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else { return };
+                let (answer, notes) = (Arc::clone(&answer), Arc::clone(&notes));
+                std::thread::spawn(move || Self::answer(socket, &*answer, &notes));
+            }
+        });
+        Self { port, asked }
+    }
+
+    fn answer(mut socket: TcpStream, answer: &AnswerText, notes: &Mutex<Vec<String>>) {
+        let Ok(reader) = socket.try_clone() else {
+            return;
+        };
+        let mut lines = BufReader::new(reader).lines().map_while(Result::ok);
+        let first = lines.next().unwrap_or_default();
+        while lines.next().is_some_and(|line| !line.is_empty()) {}
+        let path = first.split(' ').nth(1).unwrap_or_default().to_owned();
+        notes.lock().expect("no test has failed").push(path.clone());
+        let (status, body) = answer(&path);
+        let _ = write!(
+            socket,
+            "HTTP/1.1 {status} Answer\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    /// An address of it with this query.
+    #[must_use]
+    pub fn address(&self, query: &str) -> String {
+        format!("http://127.0.0.1:{}/api/timedtext?{query}", self.port)
+    }
+
+    /// The paths that were asked for so far.
+    #[must_use]
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().expect("no test has failed").clone()
+    }
 }
 
 #[cfg(test)]

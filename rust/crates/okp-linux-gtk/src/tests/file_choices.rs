@@ -2,6 +2,7 @@
 
 mod live_statistics;
 mod page_repeat;
+mod youtube_captions;
 
 use super::*;
 use crate::file_choices::{looped, pick_track};

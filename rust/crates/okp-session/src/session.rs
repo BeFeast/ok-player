@@ -1651,7 +1651,8 @@ impl Session {
                 automatic,
             } => {
                 state.refresh(engine, Instant::now());
-                if !state.captions.choose(language, automatic) {
+                let private = state.history.is_private() || state.playlist.is_guest();
+                if !state.captions.choose(language, automatic, private) {
                     return rejected(RejectReason::InvalidArgument);
                 }
                 state.poll_captions(engine);
@@ -13757,6 +13758,7 @@ printf '{"title":"Prefetched","duration":120,"url":"http://127.0.0.1:9/video.mp4
         mod media_information;
         mod playlist;
         mod seek_preview_storyboard;
+        mod youtube_captions;
         mod youtube_interruptions;
 
         #[test]
