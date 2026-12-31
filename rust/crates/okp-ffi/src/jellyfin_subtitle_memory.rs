@@ -205,7 +205,8 @@ impl OkpJellyfinSubtitleMemory {
                         lease: None,
                     });
                 }
-                match self.store.open_subtitle_edition(&film, private_session) {
+                let current = || !private_session && !cancelled.load(Ordering::Acquire);
+                match self.store.open_subtitle_edition_while(&film, current) {
                     Ok(Some((open, files))) => {
                         let mut active = self.opening.lock().unwrap();
                         if let Some(active) = active

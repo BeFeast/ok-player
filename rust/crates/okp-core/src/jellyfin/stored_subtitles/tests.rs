@@ -356,3 +356,49 @@ fn a_choice_that_finds_the_store_full_is_not_lost() {
     let restarted = SubtitleChoices::at(store);
     assert_eq!(pick(&restarted), Some(Pick::Off));
 }
+
+/// Another player writes to a slow disk. The film opens and keeps its file once that is over.
+#[test]
+fn a_store_that_another_player_holds_for_a_while_costs_no_file() {
+    let profile = Profile::new();
+    let file = profile.choices.file.clone().unwrap();
+    let edition = film("a", "cut");
+    let held = || {
+        let lock = lock(&file, LOCK_TRIES).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(lock);
+        })
+    };
+    let writer = held();
+    let (open, _) = profile.open(&edition);
+    writer.join().unwrap();
+    let writer = held();
+    assert!(profile.save(&open).path.is_file());
+    writer.join().unwrap();
+
+    // Nobody waits for a film that has gone meanwhile.
+    let _held = lock(&file, LOCK_TRIES).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let current = || asked.replace(asked.get() + 1) < 2;
+    let gone = profile
+        .choices
+        .open_subtitle_edition_while(&edition, current);
+    assert!(gone.unwrap().is_none());
+}
+
+/// A player from before this makes room in the index and does not know that the film is open here.
+#[test]
+fn an_open_film_keeps_its_files_when_an_older_player_drops_its_entry() {
+    let profile = Profile::new();
+    let store = profile.choices.file.clone().unwrap();
+    let edition = film("a", "cut");
+    let (open, _) = profile.open(&edition);
+    let kept = profile.save(&open);
+    persist_films(&store, &Map::new()).unwrap();
+    drop(profile.open(&film("b", "cut")));
+    assert!(kept.path.is_file(), "it plays with this file");
+    drop(open);
+    drop(profile.open(&film("b", "cut")));
+    assert!(!kept.path.exists());
+}
