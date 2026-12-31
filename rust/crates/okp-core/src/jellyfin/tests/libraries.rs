@@ -1532,6 +1532,46 @@ fn a_tv_stream_ends_only_with_the_folder_it_came_from() {
     assert!(client.tv_stream.is_some());
     assert_eq!(children(&mut client, 1, 1, 0)["accessDenied"], true);
     assert!(client.tv_stream.is_none());
+    // The app hears of it before it sleeps.
+    assert_eq!(client.tv_ending.len(), 1);
+}
+
+#[test]
+fn a_tv_stream_that_a_new_choice_of_libraries_ends_is_still_told_to_the_server() {
+    let (address, _calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Clips", "homevideos"),
+            root(8, "Attic", "movies"),
+        ]),
+        page(vec![child(1, 2, "Clip", "Video")]),
+        body(
+            &json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+                "Container":"mov","MediaStreams":[{"Type":"Video","Codec":"prores"}]}]})
+            .to_string(),
+        ),
+        body("#EXTM3U\n"),
+        page(vec![root(1, "Clips", "homevideos")]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    children(&mut client, 1, 1, 0);
+    let play = json!({"action":"tvplay","id":format!("{:032x}", 2)});
+    let reply = request(&mut client, play);
+    let stream = reply["stream"].as_str().expect("missing stream");
+    // Let tv-hls-prime consume its master.m3u8 mock reply before issuing folder requests.
+    let _ = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+        .get(stream)
+        .call();
+    assert!(client.tv_stream.is_some() && client.tv_ending.is_empty());
+    configure(&mut client, false);
+    assert!(client.tv_stream.is_none());
+    assert_eq!(client.tv_ending.len(), 1);
 }
 
 /// The queued title was found in another folder too, and its own one is refused.

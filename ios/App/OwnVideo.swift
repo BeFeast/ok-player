@@ -197,14 +197,10 @@ final class OwnVideo: NSObject {
     // MARK: Out of sight
 
     func enterBackground() {
-        // Without this the app stops at once when the video is paused. One that failed needs nothing.
-        if let runner {
-            if runner.failure == nil { takeTime() }
-        } else {
-            // It was closed a moment ago, and the server still copies it until it hears of that.
-            takeTime()
-            giveTimeBackWhenSettled()
-        }
+        // Without this the app stops at once when the video is paused.
+        takeTime()
+        // One that was closed or failed a moment ago: the server still copies it until it hears of that.
+        if runner?.failure != nil || runner == nil { giveTimeBackWhenSettled() }
     }
 
     func enterForeground() {
@@ -240,7 +236,7 @@ final class OwnVideo: NSObject {
     private func giveTimeBackWhenSettled() {
         Task {
             await session.settled()
-            if runner == nil || !isInBackground { giveTimeBack() }
+            if runner == nil || runner?.failure != nil || !isInBackground { giveTimeBack() }
         }
     }
 
