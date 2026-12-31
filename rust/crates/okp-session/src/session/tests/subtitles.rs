@@ -952,6 +952,52 @@ fn a_delay_right_after_the_choice_of_a_subtitle_is_of_that_one() {
     assert_eq!(handle.forwarded().last(), Some(&delay(2.0)));
 }
 
+/// #1880. The viewer adds a file and moves it before the engine has read it. The one that was on until then
+/// keeps its own delay, and gets the new one only when the file never comes.
+#[test]
+fn a_delay_right_after_a_file_was_added_is_of_that_file() {
+    for on in [None, Some(1)] {
+        for comes in [true, false] {
+            let said = format!("on: {on:?}, comes: {comes}");
+            let dir = unique_temp_dir("okp-session-delay-added");
+            let path = dir.path().join("extra.srt");
+            fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+            let (session, handle) = session_with_profile(dir.path());
+            let inside = |on: Option<i64>| mpv_sub(1, "en", "subrip", false, None, on == Some(1));
+            load_file(&session, &handle, "/media/test.mkv", vec![inside(on)]);
+            let delay = |seconds| Command::SetSubtitleDelay { seconds };
+            if on.is_some() {
+                session.dispatch(&delay(1.0));
+            }
+            session.dispatch(&Command::AddSubtitle {
+                path: path.to_string_lossy().into_owned(),
+            });
+            session.dispatch(&delay(0.25));
+            handle.publish(|obs| obs.subtitle_delay = 0.25, vec![]);
+            assert_eq!(sub_settings(&session).delay.value, 0.25, "{said}");
+            if comes {
+                let added = mpv_sub(2, "und", "subrip", true, path.to_str(), true);
+                handle.publish(|obs| obs.tracks = vec![inside(None), added], vec![]);
+                assert_eq!(sub_settings(&session).delay.value, 0.25, "{said}");
+                session.dispatch(&primary_command(Some(1)));
+                let own = if on.is_some() { 1.0 } else { 0.0 };
+                assert_eq!(handle.forwarded().last(), Some(&delay(own)), "{said}");
+                session.dispatch(&primary_command(Some(2)));
+                assert_eq!(handle.forwarded().last(), Some(&delay(0.25)), "{said}");
+            } else if on.is_some() {
+                let mut state = lock(&session.shared.state);
+                let (_, _, at) = state.file_delays.added.as_mut().unwrap();
+                *at = Instant::now() - 2 * super::super::ADDED_FILE_COMES;
+                drop(state);
+                handle.publish(|_| {}, vec![]);
+                session.dispatch(&primary_command(None));
+                session.dispatch(&primary_command(Some(1)));
+                assert_eq!(handle.forwarded().last(), Some(&delay(0.25)), "{said}");
+            }
+        }
+    }
+}
+
 #[test]
 fn replay_from_off_keeps_the_last_language_and_uses_the_rendered_line_time() {
     let dir = unique_temp_dir("okp-session-replay-off");

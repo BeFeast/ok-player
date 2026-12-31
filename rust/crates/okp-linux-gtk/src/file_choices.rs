@@ -748,7 +748,14 @@ pub(crate) fn delay_waited(state: &mut PlayerState) {
 /// a file do not hold.
 fn delay_moved(state: &mut PlayerState, delay: f64) -> Option<Preferences> {
     let mut delays = state.choices.file.delays.take()?;
-    let keep = with_shown(state, |shown| delays.moved(delay, shown));
+    // A file that was just added comes on next, and is the one that is meant.
+    let added = crate::playlist_ops::pending_subtitle_choice(state)
+        .and_then(|(path, _)| path.to_str())
+        .map(str::to_owned);
+    let keep = with_shown(state, |shown| match &added {
+        Some(file) => delays.moved_for_added(file, delay, shown),
+        None => delays.moved(delay, shown),
+    });
     state.choices.file.delays = Some(delays);
     keep.map(Option::unwrap_or_default)
 }

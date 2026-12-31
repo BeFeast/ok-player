@@ -946,6 +946,147 @@ printf 'OKP-META\tdQw4w9WgXcQ\t30.0\t1080\tavc1.640028\tmp4a.40.2\t24.0\tpublic\
     assert_eq!(dl_count_after, 1, "restart must not re-download");
 }
 
+/// #1880: each subtitle has its own delay, and the viewer has after the handoff what was there before it. No
+/// site is asked: the video comes from a server of this test.
+#[test]
+fn subtitles_and_their_delays_are_after_the_handoff_as_before() {
+    let _guard = engine_lock();
+    let fx = fixtures();
+    for case in ["added", "off", "two", "moved meanwhile"] {
+        let mut routes = HashMap::new();
+        routes.insert("/1080p.mp4".to_owned(), fx.vod_1080p.clone());
+        let server = RangeHttpServer::start(routes);
+        let root = TestDir::new("delays");
+        let gate = root.path().join("gate");
+        let yt_dlp_path = root.path().join("fake-yt-dlp");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -eu
+is_dump=0
+paths=""
+for ((i=1; i<=$#; i++)); do
+  if [[ "${{!i}}" == "--dump-single-json" ]]; then is_dump=1; fi
+  if [[ "${{!i}}" == "--paths" ]]; then next=$((i+1)); paths="${{!next}}"; fi
+done
+if [[ "$is_dump" == "1" ]]; then
+  cat <<EOF
+{{"id":"dQw4w9WgXcQ","title":"Local Handoff 1080p Fixture","duration":30.0,"height":1080,"vcodec":"avc1.640028","acodec":"mp4a.40.2","is_live":false,"availability":"public","url":"{stream_url}","chapters":{chapters}}}
+EOF
+  exit 0
+fi
+[[ -n "$paths" ]] || exit 1
+while [[ ! -e "{gate}" ]]; do sleep 0.05; done
+out="$paths/media.mp4"
+cp "{vod}" "$out"
+size=$(wc -c < "$out" | tr -d '[:space:]')
+printf 'OKP-PROGRESS\t%s\t%s\t%s\n' "$size" "$size" "$size"
+printf 'OKP-OUTPUT\t"%s"\n' "$out"
+printf 'OKP-META\tdQw4w9WgXcQ\t30.0\t1080\tavc1.640028\tmp4a.40.2\t24.0\tpublic\tfalse\tnot_live\tnone\n'
+"#,
+            stream_url = server.url("/1080p.mp4"),
+            chapters = json_escape_chapters_22(),
+            gate = gate.display(),
+            vod = fx.vod_1080p.display(),
+        );
+        write_executable(&yt_dlp_path, script);
+        let session = Session::new(&session_config(root.path(), root.path().join("cache")))
+            .expect("create real mpv session");
+        configure_yt_dlp(&session, &yt_dlp_path);
+        let _ = open_and_play(&session, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+        let on = |snapshot: &SessionSnapshot| {
+            let mut tracks = snapshot.tracks.iter();
+            let on = tracks.find(|it| it.kind == TrackKind::Subtitle && it.selected);
+            on.map(|it| it.id)
+        };
+        let has = |what: &str, id: Option<i64>, delay: f64| {
+            let now = wait_snapshot(&session, Duration::from_secs(8), |it| {
+                on(it) == id && (it.subtitle_delay - delay).abs() < 0.01
+            });
+            assert!(
+                on(&now) == id && (now.subtitle_delay - delay).abs() < 0.01,
+                "{case}, {what}: subtitle {:?} with {}, not {id:?} with {delay}",
+                on(&now),
+                now.subtitle_delay
+            );
+        };
+        let moves = |seconds| {
+            let _ = session.dispatch(&Command::SetSubtitleDelay { seconds });
+        };
+        let picks = |id| {
+            let _ = session.dispatch(&Command::SelectTrack {
+                kind: TrackKind::Subtitle,
+                id,
+            });
+        };
+        let adds = |path: &Path| {
+            let before = on(&session.snapshot());
+            let _ = session.dispatch(&Command::AddSubtitle {
+                path: path.to_string_lossy().into_owned(),
+            });
+            let now = wait_snapshot(&session, Duration::from_secs(8), |it| {
+                on(it).is_some() && on(it) != before
+            });
+            on(&now).expect("the added file is on")
+        };
+        let other = root.path().join("other.srt");
+        fs::write(&other, "1\n00:00:00,000 --> 00:00:30,000\nAnother text\n").unwrap();
+        let first = adds(&fx.srt_path);
+        moves(0.25);
+        let mut expected = (Some(first), 0.25);
+        let mut second = None;
+        match case {
+            "off" => {
+                picks(None);
+                expected = (None, 0.0);
+            }
+            "two" => {
+                second = Some(adds(&other));
+                has("the second has its own", second, 0.0);
+                moves(-0.5);
+                expected = (second, -0.5);
+            }
+            _ => {}
+        }
+        has("before", expected.0, expected.1);
+
+        fs::write(&gate, b"go").expect("release the download");
+        let is_cached = || {
+            let _ = session.drain_events();
+            replay_query(&session).active_source_state == ReplayCacheSourceState::PlayingCached
+        };
+        let mut step = 0;
+        assert!(
+            wait_until(Duration::from_secs(30), || {
+                if case == "moved meanwhile" && !is_cached() {
+                    step += 1;
+                    expected.1 = f64::from(step % 20) * 0.05 + 0.3;
+                    moves(expected.1);
+                }
+                is_cached()
+            }),
+            "{case}: no handoff: {:?}",
+            replay_query(&session)
+        );
+        thread::sleep(Duration::from_millis(700));
+        // The numbers of the tracks stay: the same files are added in the same order.
+        has("after", expected.0, expected.1);
+        match case {
+            "off" => {
+                picks(Some(first));
+                has("on again", Some(first), 0.25);
+            }
+            "two" => {
+                picks(Some(first));
+                has("the first again", Some(first), 0.25);
+                picks(second);
+                has("the second again", second, -0.5);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn rejects_truncated_foreign_downgraded_and_corrupted_candidates_while_preserving_online_playback()
 {

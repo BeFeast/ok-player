@@ -9878,6 +9878,7 @@ impl State {
         if !self.has_file_delays() {
             return;
         }
+        self.look_for_added_file(now);
         let chosen = self.file_delays.chosen;
         let answer = self.with_file_delays(|rules, shown| rules.look(shown, chosen));
         if answer.keep.is_some() {
@@ -9902,6 +9903,26 @@ impl State {
         }
     }
 
+    /// The file that was added is there, or it does not come: then the delay that was asked for meanwhile is
+    /// of what is on.
+    fn look_for_added_file(&mut self, now: Instant) {
+        let Some((path, delay, at)) = &self.file_delays.added else {
+            return;
+        };
+        let is_there = self.tracks.subtitle_from(path).is_some();
+        if !is_there && now.saturating_duration_since(*at) < ADDED_FILE_COMES {
+            return;
+        }
+        let delay = delay.filter(|_| !is_there);
+        self.file_delays.added = None;
+        if let Some(seconds) = delay {
+            let keep = self.with_file_delays(|rules, shown| rules.moved(seconds, shown));
+            if let Some(keep) = keep {
+                self.history.record_choice(keep, now);
+            }
+        }
+    }
+
     /// The viewer turned another subtitle on, or moved the one that is on.
     fn file_delays_dispatched(&mut self, command: &Command, engine: &dyn Engine) {
         if !self.has_file_delays() {
@@ -9913,12 +9934,25 @@ impl State {
                 id,
             } => {
                 self.file_delays.asked = Some((*id, Instant::now()));
+                self.file_delays.added = None;
                 self.file_delays.chosen = true;
                 self.follow_file_delays(engine, Instant::now());
             }
-            Command::AddSubtitle { .. } => self.file_delays.chosen = true,
+            Command::AddSubtitle { path } => {
+                self.file_delays.chosen = true;
+                let is_there = self.tracks.subtitle_from(path).is_some();
+                self.file_delays.added = (!is_there).then(|| (path.clone(), None, Instant::now()));
+            }
             Command::SetSubtitleDelay { seconds } => {
-                let keep = self.with_file_delays(|rules, shown| rules.moved(*seconds, shown));
+                self.look_for_added_file(Instant::now());
+                let added = self.file_delays.added.as_mut().map(|(path, delay, _)| {
+                    *delay = Some(*seconds);
+                    path.clone()
+                });
+                let keep = self.with_file_delays(|rules, shown| match &added {
+                    Some(path) => rules.moved_for_added(path, *seconds, shown),
+                    None => rules.moved(*seconds, shown),
+                });
                 if let Some(keep) = keep {
                     self.history.record_choice(keep, Instant::now());
                 }
@@ -11178,6 +11212,9 @@ fn page_names_tracks(source: &PlaylistItem) -> (bool, bool) {
         .map_or((false, false), okp_core::jellyfin::names_tracks)
 }
 
+/// How long the engine may read a file that was added. A drive can be slow.
+const ADDED_FILE_COMES: Duration = Duration::from_secs(10);
+
 /// The delays of the subtitles of the file or the link that is open.
 #[derive(Default)]
 struct FileDelays {
@@ -11186,6 +11223,8 @@ struct FileDelays {
     rules: FileSubtitleDelays,
     /// The first subtitle that the engine was asked for, until it tells of it.
     asked: Option<(Option<i64>, Instant)>,
+    /// A file that the viewer added, until the engine has it, and the delay that was asked for meanwhile.
+    added: Option<(String, Option<f64>, Instant)>,
     /// The viewer has asked for another one, and it is not seen yet.
     chosen: bool,
 }

@@ -174,6 +174,32 @@ impl FileSubtitleDelays {
         self.to_keep(track.as_ref(), shown, &subtitles)
     }
 
+    /// The same right after the viewer added `file`, which the engine still reads: it is the one that comes on
+    /// next, and the one that is meant.
+    pub fn moved_for_added(
+        &mut self,
+        file: &str,
+        delay: f64,
+        shown: &Shown,
+    ) -> Option<Preferences> {
+        let comes = OpenTrack {
+            id: 0,
+            language: None,
+            rank: 0,
+            file: Some(file.to_owned()),
+        };
+        let track = shown.of_film(&comes);
+        let track = track.unwrap_or_else(|| Subtitle::added(file));
+        let subtitles = shown.subtitles();
+        self.given = delay;
+        self.now.moved(Some(&track), delay, &subtitles);
+        if !shown.private {
+            self.kept.moved(Some(&track), delay, &subtitles);
+        }
+        let on = shown.leading().and_then(|id| shown.subtitle(id));
+        self.to_keep(on.as_ref(), shown, &subtitles)
+    }
+
     fn to_keep(
         &self,
         on: Option<&Subtitle>,
@@ -508,5 +534,42 @@ mod tests {
         (player.tracks, player.first) = (tracks, Some(1));
         player.look(false);
         assert_eq!(player.delay, -2.0);
+    }
+
+    /// A file is added and moved before the engine has read it. Another one can be on until then, or none.
+    #[test]
+    fn a_delay_right_after_a_file_was_added_is_of_that_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("extra.srt");
+        std::fs::write(&file, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+        let file = file.to_str().unwrap();
+        for before in [None, Some(1)] {
+            let tracks = vec![track(1, "eng", None)];
+            let shown = |tracks, first, delay| Shown {
+                film: None,
+                tracks,
+                first,
+                second: None,
+                delay,
+                private: false,
+            };
+            let mut delays =
+                FileSubtitleDelays::loaded(&Preferences::default(), &shown(&tracks, before, 0.0));
+            delays.look(&shown(&tracks, before, 0.0), false);
+            assert!(
+                delays
+                    .moved_for_added(file, 0.25, &shown(&tracks, before, 0.0))
+                    .is_some()
+            );
+            // The engine has one delay for all, and nothing has to be asked of it when the file comes on.
+            let with_file = vec![track(1, "eng", None), track(2, "und", Some(file))];
+            let answer = delays.look(&shown(&with_file, Some(2), 0.25), true);
+            assert_eq!(answer.delay, None, "{before:?}");
+            let kept = answer.keep.unwrap().subtitle_delays.unwrap();
+            assert_eq!(kept.into_values().collect::<Vec<_>>(), [0.25]);
+            // The one that was on before has kept its own.
+            let back = delays.look(&shown(&with_file, Some(1), 0.25), true);
+            assert_eq!(back.delay, Some(0.0));
+        }
     }
 }
