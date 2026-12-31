@@ -84,8 +84,18 @@ impl Player {
     /// A new address every time. `languages` are the film's own tracks, the first one selected.
     /// `rus!` is a forced one, and `rus~` one for the hard of hearing.
     fn open_with(&mut self, languages: &[&str], listing: Option<Listing>) {
+        self.new_address();
+        self.load(languages, listing);
+    }
+
+    fn new_address(&mut self) {
         self.opened += 1;
         self.now.location = format!("okpjellyfin://{}/Film.mkv", self.opened);
+    }
+
+    fn open_in_run(&mut self, run: u64, languages: &[&str], listing: Option<Listing>) {
+        self.new_address();
+        self.memory.enters_run(run, &self.now);
         self.load(languages, listing);
     }
 
@@ -656,6 +666,104 @@ fn an_event_driven_queue_carries_a_choice_but_not_its_delay() {
         assert_eq!(player.now.delay, 0.0);
         assert_eq!(player.kept_delay("film"), Some(-2.0));
     }
+}
+
+#[test]
+fn retrying_an_unseen_film_in_a_new_queue_keeps_its_own_choice() {
+    for chosen_on_page in [false, true] {
+        let mut player = Player::new("rus");
+        player.memory.choices.keep_delay("film", -2.0, time());
+        player.open_in_run(1, &["eng", "heb"], Some(player.listing()));
+        player.choose(Some(2));
+        assert_eq!(player.now.delay, -2.0);
+
+        player.film("next");
+        player.now.again = true;
+        let mut listing = player.listing();
+        if chosen_on_page {
+            listing.chosen = Some(Chosen::Track(1));
+        }
+        player.open_in_run(2, &["rus", "heb"], Some(listing));
+        player.arrive(HEBREW);
+        assert_eq!((player.on(), player.now.delay), (Some(1), 0.0));
+        assert_eq!(
+            player.kept("next"),
+            chosen_on_page.then(|| embedded(1, "rus")).flatten()
+        );
+    }
+}
+
+#[test]
+fn retrying_an_unseen_row_carries_the_queue_language_without_the_delay() {
+    let mut player = Player::new("rus");
+    player.memory.choices.keep_delay("film", -2.0, time());
+    player.open_in_run(1, &["eng", "heb"], Some(player.listing()));
+    player.choose(Some(2));
+    assert_eq!(player.now.delay, -2.0);
+
+    player.film("next");
+    player.now.again = true;
+    player.open_in_run(1, &["eng", "rus", "heb"], Some(player.listing()));
+    assert_eq!((player.on(), player.now.delay), (Some(3), 0.0));
+    assert_eq!(player.kept("next"), None);
+}
+
+#[test]
+fn a_queue_step_takes_nothing_from_a_private_session() {
+    let mut player = Player::new("");
+    player.open_in_run(1, &["eng", "heb"], Some(player.listing()));
+    assert_eq!(player.on(), Some(1));
+    player.now.film = Film::Nobody;
+    player.open_in_run(2, &["eng", "heb"], Some(player.listing()));
+    player.choose(Some(2));
+    player.film("next");
+    player.open_in_run(2, &["eng", "heb"], Some(player.listing()));
+    assert_eq!(player.on(), Some(1));
+    assert_eq!(player.kept("next"), None);
+}
+
+#[test]
+fn carried_off_waits_for_the_films_remembered_subtitle() {
+    let mut player = Player::new("rus");
+    player.open_in_run(1, &[], Some(player.listing()));
+    player.arrive(HEBREW);
+    player.choose(Some(1));
+    player.film("previous");
+    player.open_in_run(1, &["eng"], Some(player.listing()));
+    player.choose(None);
+
+    player.film("film");
+    player.now.carried = true;
+    player.open_in_run(1, &[], Some(player.listing()));
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), None);
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(2));
+}
+
+#[test]
+fn the_queue_language_survives_rows_with_a_carried_track() {
+    let mut player = Player::new("rus");
+    player.open_in_run(1, &["eng", "heb", "heb"], Some(player.listing()));
+    player.choose(Some(3));
+    for film in ["two", "three"] {
+        player.film(film);
+        player.now.carried = true;
+        player.open_in_run(1, &["eng", "heb", "heb"], None);
+        player.now.selected = Some(3);
+        player.now.listing = Some(player.listing());
+        player.look();
+        player.arrive(HEBREW);
+        assert_eq!(player.on(), Some(3));
+        assert_eq!(player.kept(film), None);
+    }
+    player.film("four");
+    player.now.carried = false;
+    player.open_in_run(1, &["eng"], Some(player.listing()));
+    player.arrive(RUSSIAN);
+    assert_eq!(player.on(), Some(1));
+    player.arrive(HEBREW);
+    assert_eq!(player.on(), Some(3));
 }
 
 #[test]

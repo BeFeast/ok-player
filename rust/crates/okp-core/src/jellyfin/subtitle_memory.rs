@@ -578,7 +578,12 @@ impl SubtitleMemory {
             .following
             .as_ref()
             .is_some_and(|(next, _)| next == &now.location);
-        if follows || now.again {
+        let again = self
+            .first
+            .playback
+            .as_ref()
+            .is_some_and(|before| before.is_retried_by(now));
+        if follows || again {
             return;
         }
         if previous == Some(run) {
@@ -899,17 +904,18 @@ impl Rules {
                 return self.playback.insert(playback);
             }
             self.write_delay(choices);
+            let again = playback.is_retried_by(now);
             let delay = playback.asked_delay;
-            let delay = delay.filter(|_| now.again && !playback.delay_of_added);
+            let delay = delay.filter(|_| again && !playback.delay_of_added);
             let waits = playback.owed || playback.asked.is_some() && !playback.asked_in_private;
-            let own = playback.own.filter(|_| now.again);
+            let own = playback.own.filter(|_| again);
             let own_rank = playback.own_rank;
-            let habit = playback.habit.filter(|_| now.again);
-            let begun = playback.begun.filter(|_| now.again);
-            let begun_delay = playback.begun_delay.filter(|_| now.again);
-            let gave_way = playback.gave_way && now.again;
+            let habit = playback.habit.filter(|_| again);
+            let begun = playback.begun.filter(|_| again);
+            let begun_delay = playback.begun_delay.filter(|_| again);
+            let gave_way = playback.gave_way && again;
             self.playback = Some(Playback {
-                cleared: playback.cleared && now.again,
+                cleared: playback.cleared && again,
                 delayed: delay.is_some(),
                 asked_delay: delay,
                 owed: waits && own.is_some(),
@@ -1206,6 +1212,11 @@ impl Rules {
 impl Playback {
     fn is_of(&self, now: &Playing) -> bool {
         self.location == now.location && self.opening == now.opening
+    }
+
+    fn is_retried_by(&self, now: &Playing) -> bool {
+        // The engine can retry a film that never reached a subtitle observation.
+        now.again && self.location == now.location
     }
 
     /// The wish is for this file. When that could not be read, another takes its place, and the
