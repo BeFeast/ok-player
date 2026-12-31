@@ -1898,3 +1898,33 @@ fn unavailable_library_checks_playlist_members_instead_of_the_virtual_container(
     let page = request(&mut client, list);
     assert_eq!(ids(&page["entries"]), [0x502], "{page}");
 }
+
+#[test]
+fn restricted_phone_can_fetch_the_cover_and_still_open_a_checked_collection() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    let set = 0x500;
+    let mut movie = film(0x501, TRIPS);
+    movie["InSet"] = hex(set).into();
+    *fake.world.films.lock().unwrap() = vec![
+        json!({"Id":hex(set),"ParentId":hex(FILMS_DISK),"Type":"BoxSet","Name":"Set","AncestorFailure":404}),
+        movie,
+    ];
+    let mut client = fake.client(&dir);
+    let policy = request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,
+        "private_libraries":[],"allowed_libraries":[hex(LIBRARY)],"check_folders":true}),
+    );
+    assert!(policy["error"].is_null(), "{policy}");
+    settled(&mut client);
+    let root = Uuid::from_u128(LIBRARY);
+    let page = client.remote_children(root, root, 0).unwrap();
+    assert!(page.rows.iter().any(|row| row["id"] == hex(set)));
+    assert!(client.remote_artwork(Uuid::from_u128(set)).is_ok());
+    let contents = client
+        .remote_children(root, Uuid::from_u128(set), 0)
+        .unwrap();
+    assert!(contents.rows.iter().any(|row| row["id"] == hex(0x501)));
+    assert_eq!(fake.asked(&format!("{}/Ancestors", hex(set))), 0);
+}
