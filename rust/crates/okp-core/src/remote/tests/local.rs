@@ -11,6 +11,8 @@ const EPISODE: u128 = 31;
 /// A server that answers by path, because giving a stream back asks it on a thread of its own.
 struct Server {
     address: String,
+    image_delay: Arc<AtomicU64>,
+    image_peak: Arc<AtomicU64>,
     asked: Arc<Mutex<Vec<String>>>,
     libraries: Arc<Mutex<Vec<Value>>>,
     titles: Arc<Mutex<Vec<Value>>>,
@@ -42,12 +44,17 @@ impl Server {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let server = Self {
             address: format!("http://{}", listener.local_addr().unwrap()),
+            image_delay: Arc::default(),
+            image_peak: Arc::default(),
             asked: Arc::default(),
             libraries: Arc::new(Mutex::new(libraries)),
             titles: Arc::new(Mutex::new(titles)),
             files: Arc::new(Mutex::new(vec![file("file")])),
             refused: Arc::default(),
         };
+        let image_delay = server.image_delay.clone();
+        let image_peak = server.image_peak.clone();
+        let active = Arc::new(AtomicU64::new(0));
         let asked = Arc::clone(&server.asked);
         let libraries = Arc::clone(&server.libraries);
         let titles = Arc::clone(&server.titles);
@@ -73,6 +80,27 @@ impl Server {
                 }
                 reader.read_exact(&mut vec![0; length]).unwrap();
                 asked.lock().unwrap().push(line.trim().to_owned());
+                if line.contains("/Images/") && image_delay.load(Ordering::Relaxed) > 0 {
+                    let wait = image_delay.load(Ordering::Relaxed);
+                    let active = active.clone();
+                    image_peak
+                        .fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(wait));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        let mut jpg = vec![];
+                        image::codecs::jpeg::JpegEncoder::new(&mut jpg)
+                            .encode_image(&image::RgbImage::new(64, 64))
+                            .unwrap();
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            jpg.len()
+                        );
+                        let _ = stream.write_all(&jpg);
+                    });
+                    continue;
+                }
                 let reply = if line.contains("/PlaybackInfo") {
                     json!({"MediaSources":*files.lock().unwrap()})
                 } else {
@@ -1323,4 +1351,113 @@ fn videos_beside_photos_are_found() {
     let album = phone.browse(first["items"][0]["id"].as_str().unwrap());
     assert_eq!(super::titles(&album), ["Boat"]);
     assert!(phone.plays(43)["place"].is_string());
+}
+
+fn pictured(delay: u64) -> Server {
+    let mut films_with_covers = untouched();
+    films_with_covers[0]["ImageTags"] = json!({"Primary":"first"});
+    films_with_covers[0]["BackdropImageTags"] = json!(["scene"]);
+    let server = Server::start(films(), films_with_covers);
+    server.image_delay.store(delay, Ordering::Relaxed);
+    server
+}
+
+fn wait_for_images(server: &Server, count: usize) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while server
+        .asked()
+        .iter()
+        .filter(|line| line.contains("/Images/"))
+        .count()
+        < count
+    {
+        assert!(Instant::now() < until, "{:?}", server.asked());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn picture_wait_does_not_hold_play_or_continue() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = pictured(5000);
+    let (phone, _) = Phone::new(&server, folder.path(), &[1], false);
+    let page = phone.browse("jellyfin.movies");
+    let path = &page["items"][0]["artwork"];
+    assert!(path.is_string(), "{page}");
+    phone.answer(&json!({"choose":{"item":page["items"][0]["id"]}}));
+    std::thread::scope(|scope| {
+        let wide = scope.spawn(|| {
+            Jellyfin::shared_request(
+                &phone.client,
+                json!({"action":"backdrop","id":hex(FILM)})
+                    .to_string()
+                    .as_bytes(),
+            )
+        });
+        let cover = scope.spawn(|| phone.answer(&json!({"artwork":{"path":path}})));
+        wait_for_images(&server, 2);
+        let start = Instant::now();
+        assert!(phone.browse("jellyfin.continue")["items"].is_array());
+        assert_eq!(phone.plays(FILM)["start"], 0.0);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(wide.join().unwrap()["images"][hex(FILM)].is_string());
+        assert!(cover.join().unwrap()["jpeg"].is_string());
+    });
+}
+
+#[test]
+fn picture_wait_rechecks_access_before_saving() {
+    for change in ["policy", "sign_out", "another_account"] {
+        let folder = tempfile::tempdir().unwrap();
+        let server = pictured(550);
+        let (phone, _) = Phone::new(&server, folder.path(), &[1], false);
+        let page = phone.browse("jellyfin.movies");
+        let path = &page["items"][0]["artwork"];
+        std::thread::scope(|scope| {
+            let cover = scope.spawn(|| phone.answer(&json!({"artwork":{"path":path}})));
+            wait_for_images(&server, 1);
+            match change {
+                "policy" => {
+                    phone.shows(folder.path(), &[], false);
+                }
+                "sign_out" => {
+                    phone.client.lock().unwrap().sign_out().now();
+                }
+                _ => {
+                    phone.ask(json!({"action":"login","server":server.address,"username":"b","password":"c"}));
+                }
+            }
+            assert!(cover.join().unwrap()["jpeg"].is_null());
+        });
+        let cache = folder.path().join("jellyfin-posters-v1");
+        if cache.exists() {
+            for bucket in cache.read_dir().unwrap() {
+                assert_eq!(bucket.unwrap().path().read_dir().unwrap().count(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn picture_wait_is_bounded_across_batches_and_local_browsing() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = pictured(220);
+    let (phone, _) = Phone::new(&server, folder.path(), &[1], false);
+    let page = phone.browse("jellyfin.movies");
+    let chosen = phone.answer(&json!({"choose":{"item":page["items"][0]["id"]}}));
+    let id = chosen["item"].as_str().unwrap();
+    std::thread::scope(|scope| {
+        let batch = scope.spawn(|| {
+            Jellyfin::shared_request(
+                &phone.client,
+                json!({"action":"artworks","ids":vec![id; 6]})
+                    .to_string()
+                    .as_bytes(),
+            )
+        });
+        let wide = scope.spawn(|| phone.answer(&json!({"backdrop":{"item":id}})));
+        assert!(batch.join().unwrap()["images"][id].is_string());
+        assert!(wide.join().unwrap()["jpeg"].is_string());
+    });
+    assert!((1..=4).contains(&server.image_peak.load(Ordering::SeqCst)));
 }
