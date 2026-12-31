@@ -21,8 +21,10 @@ extension VerifyRun {
     /// How long it took goes into the report: a viewer sees nothing for that time.
     func waitForPicture(_ step: String) async throws {
         let start = ProcessInfo.processInfo.systemUptime
+        print("OKP_PROBE before \(step): \(pictureState)")
         do {
             try await wait(step) { self.app.video?.isSeen == true }
+            print("OKP_PROBE after \(step): \(pictureState)")
             interactionChecks.append(["name": "picture", "step": step,
                                       "waited_ms": Int((ProcessInfo.processInfo.systemUptime - start) * 1000)])
         } catch let error as VerifyError {
@@ -35,7 +37,8 @@ extension VerifyRun {
         guard let video = app.video else { return "no video view" }
         return "status=\(snapshot.status.rawValue) presented=\(snapshot.presented) size=\(snapshot.video != nil) " +
             "hasVideo=\(video.hasVideo) drawn=\(video.showsFrame) layerHidden=\(video.videoLayer.isHidden) " +
-            "opacity=\(video.videoLayer.opacity) frame=\(video.frame.size) swaps=\(swaps)"
+            "opacity=\(video.videoLayer.opacity) frame=\(video.frame.size) swaps=\(swaps) " +
+            "PROBE \(video.videoLayer.probeState)"
     }
 
     func returnFromJellyfinWithCommandJ(_ window: NSWindow, to source: MediaSource) async throws {

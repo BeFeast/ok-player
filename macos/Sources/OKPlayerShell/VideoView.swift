@@ -141,6 +141,21 @@ final class VideoLayer: CAOpenGLLayer {
     private var errorReported = false
 
     private let countersLock = NSLock()
+    /// PROBE: `display()` calls for a wipe and for a picture, `draw` calls of Core Animation with and without a
+    /// size, and pictures asked for with `reveal`; with the time of the last change of each.
+    private var probe: [String: (count: Int, at: TimeInterval)] = [:]
+    private func note(_ name: String) {
+        countersLock.lock()
+        probe[name] = ((probe[name]?.count ?? 0) + 1, ProcessInfo.processInfo.systemUptime)
+        countersLock.unlock()
+    }
+    var probeState: String {
+        countersLock.lock()
+        defer { countersLock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        return probe.sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value.count)@-\(Int((now - $0.value.at) * 1000))ms" }.joined(separator: " ")
+    }
     private var renders = 0
     private var swaps = 0
 
@@ -258,6 +273,7 @@ final class VideoLayer: CAOpenGLLayer {
 
     private func wipe() {
         (drawing, wiping, cleared) = (true, true, false)
+        note("wipeDisplay")
         display()
         CATransaction.flush()
         (drawing, wiping) = (false, false)
@@ -282,6 +298,7 @@ final class VideoLayer: CAOpenGLLayer {
             concealed = false
             wiped = nil
             revealed = drawn
+            note("reveal")
             present()
         }
     }
@@ -297,6 +314,7 @@ final class VideoLayer: CAOpenGLLayer {
         drawing = true
         drewFrame = false
         renderFailed = false
+        note(concealed ? "concealedDisplay" : revealed != nil ? "revealDisplay" : "shownDisplay")
         display()
         CATransaction.flush()
         drawing = false
@@ -353,6 +371,7 @@ final class VideoLayer: CAOpenGLLayer {
         // Core Animation sets the viewport to the layer's size in pixels.
         var viewport = [GLint](repeating: 0, count: 4)
         glGetIntegerv(GLenum(GL_VIEWPORT), &viewport)
+        note(viewport[2] > 0 && viewport[3] > 0 ? "draw" : "drawNoSize")
         if !wiping, let render, viewport[2] > 0, viewport[3] > 0 {
             if render(viewport[2], viewport[3]) {
                 drewFrame = true
@@ -511,7 +530,9 @@ final class VideoView: NSView {
     private var isWiped = true
     var showsFrame: Bool { hasVideo && frameIsDrawn }
     /// The layer can be seen. It is also there, but transparent, while it is drawn for the first time or wiped.
-    var isSeen: Bool { !videoLayer.isHidden && videoLayer.opacity > 0 }
+    var isSeen: Bool { !videoLayer.isHidden && videoLayer.opacity > 0.5 }
+    /// PROBE: `OKP_PROBE_OPACITY=0.002` lets the window server take the frames of a layer that nobody sees.
+    private static let unseen = ProcessInfo.processInfo.environment["OKP_PROBE_OPACITY"].flatMap(Float.init) ?? 0
     /// Counts the changes of `hasVideo`. Only the last `reveal` shows the layer.
     private var reveals = 0
     var hidesInactiveVideo = true {
@@ -527,7 +548,7 @@ final class VideoView: NSView {
         let hidden = !seen && !hasVideo && isWiped
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if videoLayer.opacity != (seen ? 1 : 0) { videoLayer.opacity = seen ? 1 : 0 }
+        if videoLayer.opacity != (seen ? 1 : Self.unseen) { videoLayer.opacity = seen ? 1 : Self.unseen }
         if videoLayer.isHidden != hidden { videoLayer.isHidden = hidden }
         CATransaction.commit()
     }
