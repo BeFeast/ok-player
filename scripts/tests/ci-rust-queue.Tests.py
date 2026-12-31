@@ -647,7 +647,8 @@ class Commands(Bench):
     """ci-rust-check.sh with a stand-in cargo that records its calls."""
 
     def run_check(self, task, fail="nothing"):
-        targets = [{"kind": ["test"], "name": name} for name in ("one", "real_mpv_local_handoff")]
+        targets = [{"kind": ["test"], "name": name}
+                   for name in ("one", "real_mpv_local_handoff", "real_mpv_web", "real_mpv_web_two")]
         metadata = json.dumps({"packages": [{"name": "p", "targets": targets}]})
         self.program("cargo", "#!/bin/sh\n"
                      f"if [ \"$1\" = metadata ]; then echo '{metadata}'; exit 0; fi\n"
@@ -663,9 +664,10 @@ class Commands(Bench):
         self.assertEqual((code, calls), (0, ["clippy --workspace --all-targets -- -D warnings",
                                              "check --locked -p okp-ffi"]))
 
-    def test_tests_leave_out_only_the_playback_binary(self):
+    def test_tests_leave_out_only_the_playback_binaries(self):
         code, calls = self.run_check("tests")
-        self.assertEqual((code, calls), (0, ["test --workspace --lib --bins --test=one",
+        self.assertEqual((code, calls), (0, ["test --workspace --lib --bins --test=one"
+                                             " --test=real_mpv_web_two",
                                              "test --workspace --doc"]))
 
     def test_failure_is_the_exit_code(self):
