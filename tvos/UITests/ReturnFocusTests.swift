@@ -76,10 +76,11 @@ final class ReturnFocusTests: XCTestCase {
         assertFocus("Last Local", "the first Home card")
         XCTAssertFalse(button("Hidden child").exists)
         press(.select)
-        XCTAssertTrue(button("Play").waitForExistence(timeout: 5))
+        assertFocus("Play", "the action on the film page")
         press(.menu)
         assertFocus("Last Local", "Back from the movie")
         press(.up)
+        if focused.hasPrefix("Play") { press(.up) }
         for _ in 0..<3 where !focused.hasPrefix("Libraries") { press(.left) }
         assertFocus("Libraries", "open the library picker")
         press(.select)

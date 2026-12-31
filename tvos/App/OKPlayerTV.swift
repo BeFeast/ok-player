@@ -194,6 +194,8 @@ struct LibraryScreen: View {
         case row(String), library(String), back, more, loading
     }
     @FocusState private var focus: Spot?
+    @Namespace private var gridScope
+    @Environment(\.resetFocus) private var resetGridFocus
     /// Where a choice leaves the focus until its page has loaded. It is only moved on from there:
     /// once the viewer has gone elsewhere meanwhile, it is theirs.
     @State private var left: Spot?
@@ -300,15 +302,19 @@ struct LibraryScreen: View {
                 await session.open([first])
             }
         }
-        .onChange(of: inspecting) { _, shown in
-            if !shown { focus = lastPlayed.map(Spot.row) }
+        .focusScope(gridScope)
+        .task(id: inspecting || session.presentation != nil) {
+            guard !inspecting, session.presentation == nil, let id = lastPlayed,
+                  session.entries.contains(where: { $0.id == id }) else { return }
+            // Let the detail overlay leave the focus engine before restoring the grid.
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            resetGridFocus(in: gridScope)
+            focus = .row(id)
         }
         .modifier(FolderExit(enabled: !inspecting && session.presentation == nil) {
             if session.path.count > 1 { back() } else { libraries = false }
         })
-        .onChange(of: session.presentation?.id) { old, current in
-            if old != nil, current == nil { focus = lastPlayed.map(Spot.row) }
-        }
         .onChange(of: focus) { _, focus in
             if focus == left { arrived = true }
         }
@@ -356,7 +362,8 @@ struct LibraryScreen: View {
                                 ZStack {
                                     Color(.surfaceRaised)
                                     Image(systemName: symbol(item)).font(.title)
-                                    TVPicture(artwork: artwork, id: item.id)
+                                    TVPicture(artwork: artwork, id: item.id,
+                                              fallbackID: item.kind == "Season" ? session.path.last?.id : nil)
                                 }
                                 .frame(height: episodes ? 272 : 354)
                                 .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -370,6 +377,7 @@ struct LibraryScreen: View {
                         .buttonStyle(.card)
                         .disabled(!item.folder && item.video == nil)
                         .focused($focus, equals: .row(item.id))
+                        .prefersDefaultFocus(lastPlayed == item.id, in: gridScope)
                         .accessibilityLabel(item.title)
                         .onPlayPauseCommand {
                             if item.video != nil {
@@ -431,6 +439,7 @@ struct LibraryScreen: View {
     private var mayMoveFocus: Bool { left != nil && (focus == left || !arrived) }
 
     private func open(_ path: [TVItem], offset: Int = 0, from spot: Spot) {
+        lastPlayed = nil
         left = spot
         arrived = focus == spot
         target = nil

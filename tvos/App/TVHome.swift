@@ -154,7 +154,8 @@ struct TVHome: View {
             Color(white: 0.15)
             if !wide { Text(card.title).font(.headline).lineLimit(3).padding(22) }
             TVPicture(artwork: artwork, id: wide ? card.id : card.posterID ?? card.id,
-                      enabled: card.hasImage || (!wide && card.posterID != nil))
+                      enabled: card.hasImage || (!wide && card.posterID != nil),
+                      fallbackID: !wide && card.posterID != nil && card.hasImage ? card.id : nil)
             if wide {
                 LinearGradient(colors: [.clear, .black.opacity(0.92)], startPoint: .center, endPoint: .bottom)
                 Text(card.title).font(.headline).lineLimit(1).padding(22)
