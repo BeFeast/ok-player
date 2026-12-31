@@ -601,12 +601,12 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
                     "OK Player build 186 is available in Settings → Updates.",
                 ),
             ] {
-                std::fs::write(&updates.helper, offer).unwrap();
+                okp_test_fixtures::write_executable(&updates.helper, offer);
                 updates.check(false, Some(Rc::clone(&toast)));
                 wait_for_update(&check);
                 assert_eq!(toast.label.text(), said);
             }
-            std::fs::write(&updates.helper, &offered).unwrap();
+            okp_test_fixtures::write_executable(&updates.helper, &offered);
             check.emit_clicked();
             assert!(!check.is_sensitive());
             assert!(result.text().contains("Checking for updates"));
