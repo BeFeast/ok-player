@@ -4392,7 +4392,7 @@ mod queue_tests {
         let path = root.path().join("movie.mkv");
         let source = PlaylistItem::Local(path.clone());
         let choices = history::PlaybackPreferences {
-            subtitle_delay: Some(0.25),
+            audio_delay: Some(0.25),
             ..history::PlaybackPreferences::default()
         };
         let mut store = history::HistoryStore::open_test(root.path().join("history.json"));
