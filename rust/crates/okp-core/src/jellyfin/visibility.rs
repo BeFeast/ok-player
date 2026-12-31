@@ -384,10 +384,22 @@ impl Visibility {
             .is_ok_and(|unchecked| unchecked.contains(&item))
     }
 
-    fn remember(&self, item: Uuid, root: Option<Uuid>) {
+    fn clear_unchecked(&self, item: Uuid) {
         if let Ok(mut unchecked) = self.unchecked.write() {
             unchecked.remove(&item);
         }
+    }
+
+    fn mark_unchecked(&self, item: Uuid) {
+        if let Ok(mut unchecked) = self.unchecked.write()
+            && unchecked.len() < MAX_ENTRIES
+        {
+            unchecked.insert(item);
+        }
+    }
+
+    fn remember(&self, item: Uuid, root: Option<Uuid>) {
+        self.clear_unchecked(item);
         if let Ok(mut membership) = self.membership.write() {
             if let Some(previous) = membership.get_mut(&item) {
                 // A concurrent In Focus lookup can finish after this listing.
@@ -499,12 +511,15 @@ impl Visibility {
                 .iter()
                 .filter(|row| row["Type"] != "BoxSet" && self.permits(row))
             {
-                if let (Ok(item), Some(place)) = (id(row), Place::of(row))
-                    && !known.open.contains_key(&place)
-                    && unique.insert(place)
-                {
-                    items.push(item);
-                    places.insert(item, place);
+                if let (Ok(item), Some(place)) = (id(row), Place::of(row)) {
+                    if known.open.contains_key(&place) {
+                        // A sibling already proved this place. Whatever an
+                        // earlier 500 left unanswered is answered by it.
+                        self.clear_unchecked(item);
+                    } else if unique.insert(place) {
+                        items.push(item);
+                        places.insert(item, place);
+                    }
                 }
             }
         }
@@ -516,17 +531,17 @@ impl Visibility {
                     return Err(Failure::InvalidRequest);
                 }
                 let open = match server.ancestors(item) {
-                    Ok(reply) => self.open_ancestry(item, &reply),
+                    Ok(reply) => {
+                        self.clear_unchecked(item);
+                        self.open_ancestry(item, &reply)
+                    }
                     // Nobody knows where it is, so it is not shown. The next search asks again.
                     Err(Failure::NotListed | Failure::Denied | Failure::InvalidReply) => {
+                        self.clear_unchecked(item);
                         return Ok(());
                     }
                     Err(Failure::AncestryRefused) => {
-                        if let Ok(mut unchecked) = self.unchecked.write()
-                            && unchecked.len() < MAX_ENTRIES
-                        {
-                            unchecked.insert(item);
-                        }
+                        self.mark_unchecked(item);
                         return Ok(());
                     }
                     Err(error) => return Err(error),
@@ -765,13 +780,7 @@ impl Visibility {
             }
             Err(Failure::Denied | Failure::InvalidReply) => self.remember(item, None),
             // Not shown now, but never cached as hidden: the next request asks again.
-            Err(Failure::AncestryRefused) => {
-                if let Ok(mut unchecked) = self.unchecked.write()
-                    && unchecked.len() < MAX_ENTRIES
-                {
-                    unchecked.insert(item);
-                }
-            }
+            Err(Failure::AncestryRefused) => self.mark_unchecked(item),
             Err(error) => return Err(error),
         }
         Ok(())

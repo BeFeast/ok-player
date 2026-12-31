@@ -2112,6 +2112,39 @@ fn a_set_whose_member_ancestry_got_a_500_is_missing_then_restored() {
     calls.join().unwrap();
 }
 
+/// #1864 review, without a restricted policy: a set whose member's ancestry
+/// got a 500 is missing, and the next ask, answered with a 200, shows it and
+/// clears the notice. The unchecked mark must not outlive the 200.
+#[test]
+fn a_set_whose_member_ancestry_got_a_500_is_missing_then_restored_without_a_policy() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Collections", "boxsets"),
+            root(4, "Films", "movies"),
+        ]),
+        page(vec![child(1, 2, "Unverified", "BoxSet")]),
+        page(vec![child(4, 3, "Film", "Movie")]),
+        (500, vec![]),
+        page(vec![child(1, 2, "Unverified", "BoxSet")]),
+        page(vec![child(4, 3, "Film", "Movie")]),
+        body(&json!([root(4, "Films", "movies")]).to_string()),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    let first = children(&mut client, 1, 1, 0);
+    assert_eq!(first["entries"], json!([]), "{first}");
+    assert!(first["missing"].is_string(), "{first}");
+    let second = children(&mut client, 1, 1, 0);
+    assert_eq!(second["entries"][0]["title"], "Unverified", "{second}");
+    assert!(second["missing"].is_null(), "{second}");
+    calls.join().unwrap();
+}
+
 #[test]
 fn failed_set_members_are_reported_for_retry() {
     let (address, calls) = serve(vec![

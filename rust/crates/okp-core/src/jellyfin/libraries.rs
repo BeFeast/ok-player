@@ -443,12 +443,12 @@ fn visible_set(
                 return Err(Failure::Unavailable);
             }
             visibility.prepare_found(server, std::slice::from_ref(member))?;
+            if visibility.permits_found(member) {
+                return Ok(true);
+            }
             if visibility.ancestry_unchecked(child) {
                 unchecked = true;
                 continue;
-            }
-            if visibility.permits_found(member) {
-                return Ok(true);
             }
         }
         let Some(start) = next else {
