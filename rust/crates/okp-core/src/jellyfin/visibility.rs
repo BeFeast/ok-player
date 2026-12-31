@@ -322,17 +322,71 @@ impl Visibility {
         !self.physical.is_empty()
     }
 
-    /// Whether `reply` from `/Items/{item}/Ancestors` is a complete chain that browsing shows.
-    pub(super) fn allows_ancestry(&self, item: Uuid, reply: &Value) -> Result<bool, Failure> {
+    pub(super) fn cached_ancestry(&self, item: Uuid, row: &Value, set: u64) -> Option<bool> {
+        if self.restricted() {
+            return self.membership.read().ok()?.get(&item).map(Option::is_some);
+        }
+        let place = Place::of(row)?;
+        let known = self.places.read().ok()?;
+        if known.set == set {
+            known.open.get(&place).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Validate `reply` from `/Items/{item}/Ancestors` and cache the verdict for this policy/set.
+    pub(super) fn record_ancestry(
+        &self,
+        item: Uuid,
+        row: &Value,
+        set: u64,
+        reply: &Value,
+        overwrite: bool,
+    ) -> Result<bool, Failure> {
         let chain = reply.as_array().ok_or(Failure::InvalidReply)?;
-        if chain.iter().any(|row| id(row).is_err()) {
+        if chain.iter().any(|entry| id(entry).is_err()) {
             return Err(Failure::InvalidReply);
         }
-        Ok(if self.restricted() {
-            self.public_ancestry(item, reply).is_some()
-        } else {
-            self.open_ancestry(item, reply)
-        })
+        if self.restricted() {
+            let root = self.public_ancestry(item, reply);
+            if overwrite {
+                if let Ok(mut membership) = self.membership.write()
+                    && (membership.len() < MAX_ENTRIES || membership.contains_key(&item))
+                {
+                    membership.insert(item, root);
+                }
+            } else {
+                self.remember(item, root);
+            }
+            return Ok(root.is_some());
+        }
+        let open = self.open_ancestry(item, reply);
+        if let Some(place) = Place::of(row)
+            && let Ok(mut known) = self.places.write()
+        {
+            if known.set != set {
+                *known = Places {
+                    set,
+                    open: HashMap::new(),
+                };
+            }
+            if known.open.len() < MAX_ENTRIES || known.open.contains_key(&place) {
+                known.open.insert(place, open);
+            }
+        }
+        Ok(open)
+    }
+
+    pub(super) fn record_absent_item(&self, item: Uuid) {
+        if self.restricted() {
+            self.remember(item, None);
+            if let Ok(mut absent) = self.absent.write()
+                && absent.len() < MAX_ENTRIES
+            {
+                absent.insert(item);
+            }
+        }
     }
 
     // Keep posters visible for ordinary cinema (including R-rated and unrated

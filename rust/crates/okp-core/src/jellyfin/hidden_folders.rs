@@ -198,6 +198,25 @@ impl HiddenFolders {
         Ok(())
     }
 
+    /// Read the folder list in this bounded turn when a large saved list needs it
+    /// before any background folder check has run.
+    pub(super) fn load_in_turn(self: &Arc<Self>, server: &Server) -> Result<(), Failure> {
+        {
+            let mut state = self.state();
+            if !self.filters || state.asks || state.failures > 0 || state.set != 0 {
+                return Ok(());
+            }
+            state.asks = true;
+        }
+        let asking = Asking(Some(Arc::clone(self)));
+        match read(server, self) {
+            Ok(hidden) => asking.learned(hidden),
+            Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn retry(&self) {
         let mut state = self.state();
         if state.failures > 0 {
