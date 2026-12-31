@@ -1368,7 +1368,9 @@ public sealed partial class PlayerView : UserControl
     {
         if (sender is FrameworkElement { DataContext: BookmarkEntry b } && _currentPath is { } path)
         {
-            if (!_history.RemoveBookmark(path, b.Time))
+            if (_history.Private)
+                ShowToast("Private session — bookmark not removed");
+            else if (!_history.RemoveBookmark(path, b.Time))
                 ShowToast("Bookmark not removed: the history could not be saved");
             LoadBookmarks();
         }
@@ -1755,6 +1757,8 @@ public sealed partial class PlayerView : UserControl
     {
         PreparePrivateSwitch(PrivateModeToggle.IsChecked);
         _history.Private = _filmTracks.Private = PrivateModeToggle.IsChecked;
+        if (!_history.Private)
+            _history.ResumePublicLocal(Vm.CurrentSubtitleId, Vm.CurrentAudioId, Vm.Position);
         MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // first: the lock screen names what plays
         _posters.PrivateChanged();
         var returning = _queueReturn.PrivateChanged(_history.Private);
@@ -3417,7 +3421,7 @@ public sealed partial class PlayerView : UserControl
         // nor mark anything watched. A real EOF leaves position at (≈) duration.
         bool atRealEof = Vm.Duration > 0 && Vm.Position >= Vm.Duration - 1.0;
         _jellyfin?.ReachedEnd(); // it asks the same about its own film
-        if (atRealEof)
+        if (atRealEof && !_history.Private)
         {
             _reachedEnd = true;
             SaveProgress(); // latch Finished now — before any auto-advance swaps the current file out

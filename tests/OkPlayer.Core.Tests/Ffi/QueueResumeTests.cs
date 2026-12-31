@@ -199,6 +199,63 @@ public sealed class QueueResumeTests : IDisposable
     }
 
     [Fact]
+    public void Private_local_history_restores_recording_without_saving_private_playback()
+    {
+        string path = _files[0];
+        var history = new HistoryService(Path.Combine(_profile, "history.json"));
+        history.Opened(path, byViewer: true);
+        history.Loaded();
+        history.Record(path, 37, 120, subtitleId: 1, audioId: 2);
+        Assert.True(history.AddBookmark(path, 30));
+        Assert.True(history.PreparePrivateLocal(path));
+        history.Private = true;
+        history.Record(path, 0, 120, finished: true, subtitleId: 8, audioId: 9);
+        Assert.False(history.RemoveBookmark(path, 30));
+        Assert.False(history.AddBookmark(path, 65));
+        Assert.Equal("Private session — bookmark not saved",
+            HistoryFormat.NotAddedLabel(history.Private, history.IsRemoved(path), history.IsFromPrivate(path), "bookmark"));
+        history.Private = false;
+        history.ResumePublicLocal(subtitle: 8, audio: 9, position: 65);
+        history.PublicPlaybackAdvanced(path, 65);
+        history.Record(path, 65, 120, subtitleId: 8, audioId: 9);
+
+        var beforePlay = history.Get(path)!;
+        Assert.Equal((37d, false, (int?)1, (int?)2), (beforePlay.Position, beforePlay.Finished, beforePlay.SubtitleId, beforePlay.AudioId));
+        Assert.Equal([30d], history.GetBookmarks(path));
+        Assert.True(history.AddBookmark(path, 65));
+        history.PublicPlaybackAdvanced(path, 70);
+        history.Record(path, 70, 120, subtitleId: 3, audioId: 9);
+        Assert.Equal(70d, history.Get(path)!.Position);
+        Assert.Equal(3, history.Get(path)!.SubtitleId);
+        Assert.Equal(2, history.Get(path)!.AudioId);
+        history.Record(path, 0, 120, finished: true, subtitleId: 3, audioId: 4);
+        Assert.True(history.Get(path)!.Finished);
+        Assert.Equal(4, history.Get(path)!.AudioId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Private_local_history_does_not_release_a_guest_or_removed_file(bool guest)
+    {
+        string path = _files[0];
+        var history = new HistoryService(Path.Combine(_profile, "history.json"));
+        history.Private = guest;
+        history.Opened(path, byViewer: true);
+        history.Loaded();
+        if (!guest)
+            history.Record(path, 37, 120);
+        Assert.Equal(!guest, history.PreparePrivateLocal(path));
+        history.Private = true;
+        if (!guest)
+            Assert.Equal(HistoryEditResult.Done, history.Remove(path));
+        history.Private = false;
+        history.ResumePublicLocal(subtitle: null, audio: null);
+        Assert.False(history.Records(path));
+        Assert.False(history.AddBookmark(path, 65));
+    }
+
+    [Fact]
     public void Clear_history_in_private_drops_the_public_copy_and_checkpoint()
     {
         using var player = Start();

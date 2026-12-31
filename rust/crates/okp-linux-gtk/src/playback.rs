@@ -744,6 +744,10 @@ pub(crate) fn remove_bookmark_at(
         let Some(path) = state.current_file.clone() else {
             return;
         };
+        if state.private_session {
+            status_toast.show("Private session — bookmark not removed");
+            return;
+        }
         match state
             .history
             .remove_bookmark_persisted(&PlaylistItem::Local(path), time)
@@ -1203,11 +1207,28 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
 pub(crate) fn switch_private_session(state: &Rc<RefCell<PlayerState>>) -> bool {
     let enabled = !state.borrow().private_session;
     if enabled {
+        let saves_public_history = {
+            let mut state = state.borrow_mut();
+            state.lanes.active() == okp_core::media_lanes::MediaLane::Video
+                && current_history_source(&state)
+                    .is_some_and(|source| state.history.prepare_private_local(&source))
+        };
+        if saves_public_history {
+            save_current_progress(state);
+        }
         crate::queue_resume::hold_for_private(&mut state.borrow_mut());
     } else {
         crate::queue_resume::prepare_private_return(state);
     }
     set_private_session(&mut state.borrow_mut(), enabled);
+    if !enabled {
+        let mut state = state.borrow_mut();
+        if let Some(mpv) = &state.mpv {
+            let playhead = crate::queue_resume::place_to_keep(mpv);
+            let choices = crate::playlist_ops::read_current_playback_preferences(mpv);
+            state.history.resume_public_local(playhead, choices);
+        }
+    }
     set_replay_cache_private_session(state, enabled);
     if enabled {
         let mut state = state.borrow_mut();

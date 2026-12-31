@@ -321,6 +321,79 @@ fn private_local_queue_keeps_its_public_place_until_playing_again() {
 }
 
 #[test]
+fn private_local_history_freezes_the_playhead_and_bookmarks_until_public_playback() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    let item = folder.item(1);
+    seek_absolute(&run.state, 37.0);
+    run.until("the public playhead", |run| run.position() >= 37.0);
+    run.state
+        .borrow_mut()
+        .history
+        .add_bookmark_persisted(&item, 30.0, None, false)
+        .unwrap();
+    run.private(true);
+    let saved = run
+        .state
+        .borrow()
+        .history
+        .resume_position_for_source(&item)
+        .unwrap();
+    assert!((36.5..40.0).contains(&saved), "{saved}");
+    seek_absolute(&run.state, 65.0);
+    run.until("the private playhead", |run| run.position() >= 65.0);
+    run.state
+        .borrow()
+        .mpv
+        .as_ref()
+        .unwrap()
+        .set_paused(true)
+        .unwrap();
+    run.until("paused inside private mode", |run| run.playback().paused);
+    {
+        let mut state = run.state.borrow_mut();
+        assert_eq!(
+            state
+                .history
+                .add_bookmark_persisted(&item, 65.0, None, true)
+                .unwrap(),
+            okp_core::history::HistoryWriteResult::Suppressed
+        );
+        assert!(
+            !state
+                .history
+                .remove_bookmark_persisted(&item, 30.0)
+                .unwrap()
+        );
+    }
+    run.private(false);
+    save_current_progress(&run.state);
+    {
+        let mut state = run.state.borrow_mut();
+        assert_eq!(state.history.resume_position_for_source(&item), Some(saved));
+        assert_eq!(state.history.bookmarks(&item), vec![30.0]);
+        assert_eq!(
+            state
+                .history
+                .add_bookmark_persisted(&item, 65.0, None, false)
+                .unwrap(),
+            okp_core::history::HistoryWriteResult::Changed
+        );
+        state.mpv.as_ref().unwrap().set_paused(false).unwrap();
+    }
+    run.until("the public playhead advances", |run| run.position() > 66.0);
+    save_current_progress(&run.state);
+    assert!(
+        run.state
+            .borrow()
+            .history
+            .resume_position_for_source(&item)
+            .unwrap()
+            > 65.0
+    );
+}
+
+#[test]
 fn private_local_queue_auto_advance_returns_to_the_previous_row_paused() {
     let folder = Folder::new();
     let run = folder.playing();
@@ -2588,7 +2661,7 @@ fn what_follows_a_private_queue_stays_private_and_a_returned_public_queue_plays_
             run.is_told_to_nobody();
         } else {
             let state = run.state.borrow();
-            assert!(state.history.is_source_suppressed(&folder.item(0)));
+            assert!(!state.history.is_source_suppressed(&folder.item(0)));
             assert!(!state.playlist.is_private());
         }
         let check: fn(&Run) = if chosen_in_private {

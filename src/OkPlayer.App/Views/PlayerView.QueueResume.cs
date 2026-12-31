@@ -52,10 +52,14 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     {
         if (entering)
         {
-            if (MediaActive && _currentPath is not null)
-                _queueResume.HoldLocal(new FrontQueue(_playlist, _currentPath,
+            if (MediaActive && _currentPath is { } path)
+            {
+                if (_lanes.Active == MediaLane.Video && _history.PreparePrivateLocal(path))
+                    SaveProgress();
+                _queueResume.HoldLocal(new FrontQueue(_playlist, path,
                     _history.KeptPlace ?? ((IQueueReturnPlayer)this).Place ?? _resume.Remembered, _autoAdvance, _lanes.Active),
                     App.Settings.Current.ResumePlayback);
+            }
             return;
         }
         if (!_queueResume.ReturnsLocal)
@@ -261,6 +265,8 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             // Use the queue's normalized path, as in the original snapshot.
             if (!Vm.IsPaused && _playlist?.Current is { } row)
                 _queueResume.LocalPlayed(row, Vm.Position);
+            if (!Vm.IsPaused && _currentPath is { } path)
+                _history.PublicPlaybackAdvanced(path, Vm.Position);
             _queueReturn.Plays(Vm.Position, Vm.Duration, keepsPlace: _youTubeVideo is not { CanResume: false });
         }
     }
