@@ -118,17 +118,22 @@ extension PlayerApp {
         history.page.resetBrowsing()
         history.welcome.showAll = false
         history.posters.setPrivate(guest)
+        let wasWatching = navigation.section == nil
         navigation.clear()
         jellyfinLibrary.selection = nil
-        // Snapshot and playlist changes can drain separately. A guest video holds the
-        // public queue back until Close. Once the core has returned it, never close it.
-        if case .snapshot(let live)? = client?.query(.snapshot), live.source != nil {
-            // observePlayback already retired the previous album. Leave any new
-            // album restoration in flight when closing the previous video.
-            if guest {
+        // Use live state. The playlist event for a restored queue can lag the snapshot.
+        if case .snapshot(let live)? = client?.query(.snapshot), let source = live.source,
+           case .playlist(let queue)? = client?.query(.playlist) {
+            let localPlayback = source.kind == .local && (live.status == .playing || live.status == .paused)
+                && queue.currentIndex.map { index in
+                    queue.items.indices.contains(index) && queue.items[index].source == source
+                } == true
+            if guest ? !localPlayback : queue.guest == true {
                 client?.dispatch(.close)
-            } else if case .playlist(let queue)? = client?.query(.playlist), queue.guest == true {
-                client?.dispatch(.close)
+            } else if wasWatching && localPlayback {
+                navigation.expand()
+                leaveBrowser(keepingSelection: false)
+                return
             }
         }
         MainActor.assumeIsolated { browse(.home) }

@@ -1525,6 +1525,12 @@ impl Session {
                 {
                     state.public_chapter_replay = state.current_public_replay();
                 }
+                if matches!(action, HistoryAction::SetPrivate { enabled } if *enabled != was_private)
+                    && state.relaunch.closes_on_private_switch
+                {
+                    // Account for an EOF or playhead sample already waiting in the engine.
+                    state.refresh(engine, Instant::now());
+                }
                 let place = state.page_place();
                 state.history_relaunch_boundary(action);
                 let result = match action {
@@ -1536,7 +1542,10 @@ impl Session {
                 state.page_starts_over(engine, place);
                 let private = state.history.is_private();
                 if was_private && !private {
-                    state.page_waits_again();
+                    state.restore_after_private(engine);
+                    if let Some(playlist) = state.changed_playlist() {
+                        state.queue.set_playlist(playlist);
+                    }
                 } else if !was_private && private {
                     checkpoint = state.private_checkpoint();
                 }
@@ -3369,6 +3378,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.finish_album_write();
         let karaoke = lock(&self.shared.state).quit(&*self.shared.engine);
         self.shared.running.store(false, Ordering::Release);
         self.shared.engine.set_listener(None);
@@ -3601,11 +3611,13 @@ impl State {
         let mut shown = self.tracks.shown_subtitles().into_iter();
         let first = shown.find(|it| Some(it.id) != second).map(|it| it.id);
         let (tracks, generation) = (&self.tracks, self.source_generation);
+        let hold_playhead = self.place_before_private().is_some();
         let direction = &mut self.text_direction;
         self.history.refresh(
             Report {
                 loaded,
                 end_failed: self.end_failed,
+                hold_playhead,
                 arriving: observation.arriving,
                 title: history_title,
             },

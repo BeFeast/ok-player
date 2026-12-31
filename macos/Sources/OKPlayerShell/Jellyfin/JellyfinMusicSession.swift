@@ -150,6 +150,10 @@ final class JellyfinMusicSession {
     @ObservationIgnored var schedulePauseTimeout: (@escaping () -> Void) -> Void = { timeout in
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { timeout() }
     }
+    @ObservationIgnored var scheduleOpenTimeout: (@escaping () -> Void) -> Void = { timeout in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { timeout() }
+    }
+    @ObservationIgnored private var confirmingOpen = false
     @ObservationIgnored private var awaitingPause: (source: MediaSource, start: () -> Void)?
     @ObservationIgnored private var resumingSource: MediaSource?
     @ObservationIgnored var restorePlayer: () -> Void = {}
@@ -182,6 +186,7 @@ final class JellyfinMusicSession {
     /// Whatever was asked for before is of no interest any more, and so its answer ends nothing either.
     private func newGeneration() {
         generation &+= 1
+        confirmingOpen = false
         retrying = false
     }
 
@@ -259,7 +264,7 @@ final class JellyfinMusicSession {
     }
 
     func freeze(profile: String, path: [String]) -> AlbumReturn? {
-        guard let playing, let decoder = decoder as? MusicResuming else { return nil }
+        guard track != nil || parkedTrack != nil, let playing, let decoder = decoder as? MusicResuming else { return nil }
         let result = decoder.freeze()
         if case .timedOut = result {
             // The last acknowledged queue already reflects edits and removals.
@@ -288,14 +293,46 @@ final class JellyfinMusicSession {
             guard let library, request == turn, playing == nil, !loading,
                   library.pendingAlbum() == album else { discard(reply); return }
             newGeneration()
-            position = album.position
-            paused = true
-            root = grid
+            // Reserve the decoder so stop() also cancels an open still on its worker.
             playing = page
-            canReturn = album.canReturn
             level = volume()
             decoder.openPaused(stream, index: index, count: page.entries.count,
                                position: album.position, volume: level)
+            let epoch = generation
+            confirmingOpen = true
+            // The deadline also covers a state request that never calls back.
+            scheduleOpenTimeout { [weak self] in
+                guard let self, generation == epoch, confirmingOpen else { return }
+                stop()
+            }
+            confirmOpen(album, index: index, root: grid, library: library, epoch: epoch)
+        }
+    }
+
+    /// loadfile is asynchronous. Even a parked track needs a state read before
+    /// it can consume the checkpoint, since it has no regular transport poll.
+    private func confirmOpen(_ album: AlbumReturn, index: Int, root grid: JellyfinDirectory,
+                             library: JellyfinLibrary, epoch: Int) {
+        decoder.send(["op": "state"]) { [weak self, weak library] state in
+            guard let self, let library, generation == epoch, let playing else { return }
+            guard let state, !state.failed, !state.finished, state.broken == nil,
+                  state.index == index, library.pendingAlbum() == album else {
+                stop()
+                return
+            }
+            guard state.paused, state.codec?.isEmpty == false else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak library] in
+                    guard let self, let library, generation == epoch else { return }
+                    confirmOpen(album, index: index, root: grid, library: library, epoch: epoch)
+                }
+                return
+            }
+            confirmingOpen = false
+            position = album.position
+            paused = true
+            root = grid
+            canReturn = album.canReturn
+            let song = playing.entries[index]
             if album.parked { parkedTrack = song } else { track = song }
             library.forgetAlbum()
             if !album.parked { poll(library) }
@@ -366,7 +403,6 @@ final class JellyfinMusicSession {
                 playing = queue
                 starting = nil
                 closedMessage = nil
-                if !library.privateSession { library.forgetAlbum() }
                 awaitingPlayback = !library.privateSession
                 level = volume()
                 track = first
@@ -567,6 +603,7 @@ final class JellyfinMusicSession {
             // failure. Record the album once, after the playback clock moves.
             if awaitingPlayback, !state.paused, let time = state.position, time.isFinite, time > 0 {
                 awaitingPlayback = false
+                if !library.privateSession { library.forgetAlbum() }
                 // Home reopens a recent album through its Music library only.
                 if library.homeAvailable, root.node.collection?.lowercased() == "music",
                    library.libraries.contains(where: { $0 === root.node }) {
