@@ -6,7 +6,9 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::process::Child;
+use std::process::{self, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -509,6 +511,7 @@ fn lock_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+#[cfg(target_os = "macos")]
 fn await_startup(mut child: Child, receipt: &Path, release: &Release) -> Result<()> {
     let expected = format!("{}\n{}\n", release.build, release.source);
     let deadline = Instant::now() + Duration::from_secs(30);

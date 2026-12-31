@@ -20,89 +20,11 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 /// The link the signed updater swaps on every update.
 pub(crate) const MANAGED_IMAGE: &str = "OK-Player.AppImage";
 /// The launcher the installed desktop entry runs.
-pub(crate) const MANAGED_LAUNCHER: &str = "ok-player-launcher";
+pub(crate) use okp_core::signed_update_state::launchers::{
+    INSTALLED as LAUNCHER_SCRIPT, INSTALLED_NAME as MANAGED_LAUNCHER,
+};
 const LOCK_FILE: &str = ".appimage.lock";
 const BUILD_PREFIX: &str = "0.11.0-beta.0.";
-
-/// Runs the managed AppImage the way the in-app updater relaunches it: it marks the run as a
-/// managed install (so updates replace the link, not a file in `Downloads`), falls back to
-/// extract-and-run where FUSE is unavailable, and holds the shared install lock so an update
-/// never swaps the image under a running player.
-const LAUNCHER_SCRIPT: &str = r#"#!/bin/sh
-# OK Player launcher, written by the AppImage's own installer.
-root=${0%/*}
-if [ ! -c /dev/fuse ]; then
-    APPIMAGE_EXTRACT_AND_RUN=1
-    export APPIMAGE_EXTRACT_AND_RUN
-fi
-OKP_MANAGED_APPIMAGE=1
-OKP_SKIP_UPDATE_CHECK=1
-export OKP_MANAGED_APPIMAGE OKP_SKIP_UPDATE_CHECK
-# A build that went in when the player closed has not opened here yet. The updater of the build before tries
-# it, with what is to be opened, and says what is to be done then.
-if [ -d "$root/first-start" ]; then
-  code=0
-  "$root/first-start/okp-updater" first-start "$root" "$@" || code=$?
-  case "$code" in
-    113 | 126 | 127) ;;
-    114)
-      if IFS= read -r OKP_UPDATE_RESTART_ERROR 2>/dev/null <"$root/update-problem"; then
-        export OKP_UPDATE_RESTART_ERROR
-      fi
-      ;;
-    *) exit "$code" ;;
-  esac
-fi
-for flock in /usr/bin/flock /bin/flock; do
-    if [ -x "$flock" ]; then
-        exec "$flock" --shared "$root/.appimage.lock" "$root/OK-Player.AppImage" "$@"
-    fi
-done
-exec "$root/OK-Player.AppImage" "$@"
-"#;
-
-/// The launcher that `scripts/install-linux-appimage.sh` writes.
-const SCRIPT_LAUNCHER: &str = include_str!("../../../../scripts/launch-linux-appimage.sh");
-
-/// The launchers of a managed install: where each is, what this build has for it, and the SHA-256 of
-/// the one that shipped before. Only that one is replaced; any other is the user's own.
-fn launchers(root: &Path, home: &Path) -> [(PathBuf, &'static str, &'static str); 2] {
-    [
-        (
-            root.join(MANAGED_LAUNCHER),
-            LAUNCHER_SCRIPT,
-            "a21ca4cd166de1e6d15d6c85a6c8acf6a7b69f318f797221b88734c9d92441f8",
-        ),
-        (
-            home.join(".local/bin/ok-player"),
-            SCRIPT_LAUNCHER,
-            "f39d3fcb518d49b89306f43326f1ede1f3d672ca2fbc1e8ab42e35f870d7a3f8",
-        ),
-    ]
-}
-
-/// Bring the launchers up to date. Returns whether each start from now on goes through one that tries a new
-/// build that went in at a close.
-pub(crate) fn update_launchers(root: &Path, home: &Path) -> bool {
-    let mut watched = false;
-    for (path, current, before) in launchers(root, home) {
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        if bytes != current.as_bytes() {
-            let is_link = path.is_symlink();
-            if is_link || okp_core::sha256sums::sha256_hex(&bytes) != before {
-                return false;
-            }
-            if let Err(error) = write_atomically(&path, current.as_bytes(), 0o755, true) {
-                eprintln!("Could not bring the launcher up to date: {error}");
-                return false;
-            }
-        }
-        watched = true;
-    }
-    watched
-}
 
 /// One launcher icon in the user's hicolor theme.
 pub(crate) struct LauncherIcon {
@@ -1164,37 +1086,6 @@ mod tests {
         let error = install(&plan, |_| {}).unwrap_err();
         assert!(error.contains("close it and try again"), "{error}");
         assert_eq!(managed_image(&plan.root), ManagedImage::Absent);
-    }
-
-    /// The launchers as they shipped before this build, which leave the first start unwatched.
-    fn before(current: &str) -> String {
-        let begin = current.find("# A build that went in").unwrap();
-        let end = begin + current[begin..].find("\nfi\n").unwrap() + 4;
-        format!("{}{}", &current[..begin], &current[end..])
-    }
-
-    #[test]
-    fn the_launchers_that_shipped_before_are_replaced_and_no_others() {
-        let folder = tempfile::tempdir().unwrap();
-        let (root, home) = (folder.path().join("data"), folder.path().join("home"));
-        let files = launchers(&root, &home);
-        let write = |path: &Path, text: &str| write_atomically(path, text.as_bytes(), 0o755, true);
-        assert!(!update_launchers(&root, &home), "there is none");
-        for (path, current, _) in &files {
-            write(path, &before(current)).unwrap();
-            assert!(update_launchers(&root, &home));
-            assert_eq!(fs::read_to_string(path).unwrap(), *current);
-            assert_ne!(fs::metadata(path).unwrap().mode() & 0o111, 0);
-        }
-        assert!(update_launchers(&root, &home), "both are up to date");
-        // One that the user wrote stays, and starts whatever it likes unwatched.
-        let (path, ..) = &files[1];
-        write(path, "#!/bin/sh\nexec player\n").unwrap();
-        assert!(!update_launchers(&root, &home));
-        assert_eq!(
-            fs::read_to_string(path).unwrap(),
-            "#!/bin/sh\nexec player\n"
-        );
     }
 
     #[test]

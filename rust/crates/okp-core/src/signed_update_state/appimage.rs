@@ -302,10 +302,14 @@ impl AppImageUpdateLifecycle {
             (_, _, Some(_)) if self.start_problem().is_some() => {
                 self.start_problem().cloned().unwrap_or_default()
             }
-            (_, _, Some(offer)) if self.is_candidate() => format!(
-                "Build {} is ready. It opens when you next start OK Player from its launcher.",
-                offer.build
-            ),
+            (_, _, Some(offer))
+                if self.is_candidate() && self.mode == Mode::Background && !self.skipped =>
+            {
+                format!(
+                    "Build {} is ready. It opens when you next start OK Player from its launcher.",
+                    offer.build
+                )
+            }
             (_, _, Some(offer)) if self.waits_for_close().is_some() => format!(
                 "Build {} is ready. It is installed when you close OK Player.",
                 offer.build
@@ -414,6 +418,17 @@ mod tests {
         assert_eq!(updates.at_close(), None);
         let status = updates.view().status;
         assert!(status.contains("from its launcher"), "{status}");
+        // The next start does not open it when the viewer does not want that any more.
+        for mode in [Mode::Ask, Mode::Off] {
+            updates.choose_mode(mode, |_| Ok(()));
+            let status = updates.view().status;
+            assert!(status.starts_with("Available version"), "{status}");
+        }
+        updates.choose_mode(Mode::Background, |_| Ok(()));
+        assert!(updates.view().status.contains("from its launcher"));
+        updates.skip(|_, _| Ok(()));
+        let status = updates.view().status;
+        assert!(status.ends_with("(skipped)"), "{status}");
         check(&mut updates, Some(186));
         assert!(updates.start_download().is_some());
     }

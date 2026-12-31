@@ -870,6 +870,32 @@ mod tests {
             let path = player.state.borrow().settings.path().to_owned();
             assert_eq!(settings::SettingsStore::open_at(path).volume(), 33.0);
             crate::tests::settle_main_loop(20);
+
+            // Nor does it leave an updater behind, as an ordinary close does.
+            for (signal, asked) in [
+                (libc::SIGTERM, &["check", "keep"][..]),
+                (0, &["check", "keep", "switch", "done"]),
+            ] {
+                use crate::signed_appimage::tests as updates;
+                let root = tempfile::tempdir().unwrap();
+                let player = connected();
+                player.state.borrow_mut().signed_appimage =
+                    Some(updates::waits_for_the_close(root.path()));
+                save_volume_setting(&player.state, 33.0);
+                TERMINATION_SIGNAL.store(signal, std::sync::atomic::Ordering::SeqCst);
+                player.window.close();
+                if signal == 0 {
+                    player.answer("Save");
+                }
+                TERMINATION_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+                assert!(!player.window.is_visible());
+                let until = Instant::now() + Duration::from_secs(10);
+                while updates::asked(root.path()).len() < asked.len() && Instant::now() < until {
+                    crate::tests::settle_main_loop(5);
+                }
+                crate::tests::settle_main_loop(20);
+                assert_eq!(updates::asked(root.path()), asked);
+            }
         });
     }
 

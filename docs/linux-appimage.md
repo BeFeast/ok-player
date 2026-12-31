@@ -30,38 +30,43 @@ The choice is in `update-mode`. A profile that had automatic checks switched off
 
 ### How a new build goes in
 
-The link `OK-Player.AppImage` names a build that has opened a window on this computer. It moves to a new
-one only when that has done the same, so whatever ends an update, at whatever step, the next start opens a
-player.
+The player updates itself in a way that leaves the link `OK-Player.AppImage` on a build that has opened a
+window on this computer. It moves to a new one only when that has done the same, so whatever ends such an
+update, at whatever step, the next start opens a player. `ok-player --update` is different: it moves the link
+at once, to a build that nobody has tried here.
 
 1. **At the close.** When the last open player has gone, a helper asks the signed channel once more, reads
-   the choices in Settings, the link and the bytes again, and moves the build to `builds/<number>/`. It is
-   the candidate now: `first-start/` has a note with its SHA-256, and a copy of the updater of the build
-   that is installed. Nothing goes in while another player is open, when the channel does not answer or
-   names another build, when the link no longer names the build of the player that closed, or when the
-   player ends by a signal.
+   the choices in Settings, the launchers, the link and the bytes again, and moves the build to
+   `builds/<number>/`. It is the candidate now: `first-start/` has a note with its SHA-256, and a copy of the
+   updater of the build that is installed. Nothing goes in while another player is open, when the channel
+   does not answer or names another build, when the link no longer names the build of the player that closed,
+   or when the player ends by a signal.
 2. **At the next start** the launcher hands the files to that updater. It checks the bytes and starts the
    candidate from its folder. With the first frame of its window the link moves to it. A window that is
-   minimized paints none, and there it is enough that the player still answers after five seconds.
+   minimized or that the desktop has suspended paints none, and there it is enough that the player still
+   answers after five seconds.
 3. **When it does not open** within a minute, or ends before, the build before opens with the same files
    and a line that says why, and the candidate is refused.
 
 A second click waits for what comes of the first one, and its file opens in the player that is left. A start
-does not count when no display answers, when somebody ends it, or when a player is open already. One that
-nobody saw the end of is tried once more and then refused. A newer build takes the place of the candidate, and
-one that the channel withdraws goes with the next check. A player that is opened past the launcher is the
-build before; Settings says that the new one opens with the next start from the launcher.
+does not count when the player finds no display, when somebody ends it, or when a player is open already and
+gets the files. One that nobody saw the end of, or that ended in order but without a window, is tried once
+more and then refused. A newer build takes the place of the candidate, and one that the channel withdraws goes
+with the next check. A player that is opened past the launcher is the build before; Settings says that the new
+one opens with the next start from the launcher.
 
 The launcher is a file of its own. The ones that shipped before are brought up to date when the player
 starts. With one that you wrote yourself nothing goes in by itself.
 
-`update-verdicts` has what is known of each build here, by its SHA-256. `builds/` keeps the installed build,
-the candidate and the last one between them that was left. Folders are removed only when they have the mark of
-an updater and nothing of somebody else in them.
+`update-verdicts` has what is known of each build here, by its SHA-256. When a new build has opened,
+`builds/` keeps it, the one before and the last one between them that was left. Folders are removed only when
+they have the mark of an updater and nothing of somebody else in them, and never a build whose `release.json`
+says `"local": true`.
 
 **Install & Relaunch** verifies and stages the package beside the managed AppImage and waits for the player
-to exit. The new build is opened from its folder, and the link moves when it has opened. Otherwise the build
-before is opened again.
+to exit. Then the new build has its first start at once, in the same way: with a note, one try at a time, and
+the link that moves when its window is open. Otherwise the build before is opened again. It is also the way
+to a build that was refused or that you went back from.
 
 For a manual update with the player closed, run `ok-player --update beta` or
 `ok-player --update stable`. Both routes share the install lock and verify the

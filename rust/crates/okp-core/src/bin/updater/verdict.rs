@@ -46,6 +46,11 @@ impl Verdict {
         })
     }
 
+    /// It has got through a start without a window, and nothing speaks against one with it.
+    pub fn may_open(self) -> bool {
+        matches!(self, Self::Passed | Self::Opening(_))
+    }
+
     pub fn once_more_in_vain(self) -> Self {
         match self {
             Self::InVain(count) if count + 1 < Self::MOST => Self::InVain(count + 1),
@@ -76,6 +81,8 @@ impl Verdict {
         file.write_all((lines.join("\n") + "\n").as_bytes())?;
         file.sync_all()?;
         fs::rename(new, directory.join(FILE))?;
+        // A candidate can take the whole computer with it, and its count has to be there after that.
+        File::open(directory)?.sync_all()?;
         Ok(())
     }
 }

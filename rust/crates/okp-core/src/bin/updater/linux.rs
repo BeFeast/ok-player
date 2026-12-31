@@ -1,13 +1,14 @@
 use super::*;
 use candidate::Candidate;
 use okp_core::signed_update_state::Mode;
+use okp_core::signed_update_state::{first_window, launchers};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use verdict::Verdict;
 
 #[path = "candidate.rs"]
@@ -15,6 +16,7 @@ mod candidate;
 #[path = "verdict.rs"]
 mod verdict;
 
+use candidate::Outcome;
 pub use candidate::{AS_ALWAYS, first_start, follow_channel};
 
 pub const PLATFORM: Platform = Platform::Linux;
@@ -24,6 +26,7 @@ const WAITING: &str = "waiting";
 const STAGE_PREFIX: &str = ".okp-update-";
 /// The mark of the folders that an updater makes and removes. Whoever works in one holds a lock on it.
 const CLAIM: &str = "claim";
+const MARK: &str = "Made by the updater of OK Player.\n";
 /// In a stage: the folder of a start without a window, what that says, a build, and a link.
 const PROFILE: &str = "profile";
 const SAID: &str = "said";
@@ -85,8 +88,11 @@ pub fn validate_fixture(target: &Path, key: &Path) -> Result<()> {
 pub struct Installation {
     directory: PathBuf,
     target: PathBuf,
+    /// The build that asks, which the link names.
+    running: String,
     previous: PathBuf,
     inode: (u64, u64),
+    fixture: bool,
 }
 
 fn managed_directory(target: &Path, fixture: bool) -> Result<PathBuf> {
@@ -165,6 +171,11 @@ pub fn keep(
             "Build {build} was installed before, and you went back. Choose Install & Relaunch to have it again."
         ));
     }
+    if !has_a_place(&directory, release) {
+        return later(format!(
+            "A build of your own has the number {build}, so the published one is not installed."
+        ));
+    }
     let is_there = is_whole(&place, release)?;
     if !is_there && !has_room_for(&directory, release, fixture)? {
         return later(format!(
@@ -183,12 +194,16 @@ pub fn keep(
         let new = package(&payload, release, staging.path())?;
         // One that nobody installed is of no use any more.
         remove_waiting(&waiting)?;
-        fs::DirBuilder::new().mode(0o700).create(&waiting)?;
-        File::create_new(waiting.join(CLAIM))?;
-        fs::rename(new, &place)?;
-        File::open(&waiting)?.sync_all()?;
+        // It comes with its mark and with the build, or not at all.
+        let whole = staging.path().join(WAITING);
+        fs::DirBuilder::new().mode(0o700).create(&whole)?;
+        drop(claim(&whole)?);
+        fs::rename(new, whole.join(build.to_string()))?;
+        File::open(&whole)?.sync_all()?;
+        fs::rename(whole, &waiting)?;
+        File::open(&directory)?.sync_all()?;
     }
-    if known != Verdict::Passed {
+    if !known.may_open() {
         let image = place.join(&release.filename);
         let now = match starts(&image, release, staging.path(), fixture)? {
             Some(true) => Verdict::Passed,
@@ -222,13 +237,25 @@ fn later(why: String) -> Result<()> {
 }
 
 fn remove_waiting(waiting: &Path) -> Result<()> {
-    remove_ours(waiting, CLAIM, |entry| {
-        is_our_build(&entry.path()).is_some()
-    })
+    remove_ours(
+        waiting,
+        |entry| entry.file_name() == CLAIM && is_mark(&entry.path()),
+        |entry| is_our_build(&entry.path()).is_some(),
+    )
+}
+
+/// The name alone can be that of a file of somebody else.
+fn is_mark(claim: &Path) -> bool {
+    claim.symlink_metadata().is_ok_and(|info| info.is_file())
+        && fs::read(claim).is_ok_and(|text| text == MARK.as_bytes())
 }
 
 /// Discard `folder`, when it has the mark of an updater and nothing in it but that and `ours`.
-fn remove_ours(folder: &Path, mark: &str, ours: impl Fn(&fs::DirEntry) -> bool) -> Result<()> {
+fn remove_ours(
+    folder: &Path,
+    mark: impl Fn(&fs::DirEntry) -> bool,
+    ours: impl Fn(&fs::DirEntry) -> bool,
+) -> Result<()> {
     if folder.symlink_metadata().is_err() {
         return Ok(());
     }
@@ -236,7 +263,7 @@ fn remove_ours(folder: &Path, mark: &str, ours: impl Fn(&fs::DirEntry) -> bool) 
     let mut is_marked = false;
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        if entry.file_name() == mark {
+        if mark(&entry) {
             is_marked = true;
         } else if !ours(&entry) {
             return Err(
@@ -361,10 +388,16 @@ fn starts(image: &Path, release: &Release, stage: &Path, fixture: bool) -> Resul
 }
 
 /// `release` was the next start here before, and now it is an older one: the owner has gone back. The folder
-/// tells it of a build that an earlier updater has installed.
+/// tells it of a build that an earlier updater has installed, of which nothing else is known.
 fn went_back(directory: &Path, release: &Release, known: Verdict) -> bool {
     let place = directory.join("builds").join(release.build.to_string());
-    known == Verdict::Opened || place.symlink_metadata().is_ok()
+    known == Verdict::Opened || known == Verdict::InVain(0) && place.symlink_metadata().is_ok()
+}
+
+/// Whether nothing else has the place of `release` among the builds.
+fn has_a_place(directory: &Path, release: &Release) -> bool {
+    let place = directory.join("builds").join(release.build.to_string());
+    place.symlink_metadata().is_err() || is_whole(&place, release).unwrap_or(false)
 }
 
 fn free_space(path: &Path) -> Result<u64> {
@@ -395,7 +428,9 @@ fn has_room_for(directory: &Path, release: &Release, fixture: bool) -> Result<bo
 
 /// Mark a stage as in use for as long as this process lives.
 pub fn claim(stage: &Path) -> Result<File> {
-    install_lock(&stage.join(CLAIM))
+    let mut claim = install_lock(&stage.join(CLAIM))?;
+    claim.write_all(MARK.as_bytes())?;
+    Ok(claim)
 }
 
 /// Remove the folders of helpers that were ended in the middle.
@@ -413,11 +448,17 @@ pub fn remove_abandoned_stages(target: &Path, fixture: bool) -> Result<()> {
             continue;
         }
         let claim = path.join(CLAIM);
-        if claim.symlink_metadata().is_err() {
+        if !is_mark(&claim) {
             // Ended before it had its mark. This removes nothing but an empty folder, and none that
             // somebody is just making.
             let age = path.metadata()?.modified()?.elapsed().unwrap_or_default();
             if age > Duration::from_secs(24 * 60 * 60) {
+                if claim
+                    .symlink_metadata()
+                    .is_ok_and(|it| it.is_file() && it.len() == 0)
+                {
+                    let _ = fs::remove_file(claim);
+                }
                 let _ = fs::remove_dir(&path);
             }
         } else if lock_file(&claim).is_ok_and(|claim| try_lock(&claim))
@@ -436,7 +477,7 @@ fn remove_stage_of_another(stage: &Path) -> Result<()> {
     let is_ours = |entry: &fs::DirEntry| {
         let name = entry.file_name();
         let name = name.to_str().unwrap_or_default();
-        [PROFILE, SAID, BUILD, LINK, GONE, "started", "first-start"].contains(&name)
+        [PROFILE, SAID, BUILD, LINK, GONE, WAITING, "first-start"].contains(&name)
             || name.starts_with("OK-Player-") && name.ends_with(".AppImage")
     };
     if !entries.iter().all(is_ours) {
@@ -502,7 +543,7 @@ fn as_a_new_start(command: &mut Command) {
         "OWD",
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
-        "OKP_UPDATE_RESTART_RECEIPT",
+        first_window::ANSWER,
         "OKP_UPDATE_RESTART_ERROR",
     ] {
         command.env_remove(name);
@@ -535,6 +576,14 @@ pub fn kept(directory: &Path, release: &Release, stage: &Path) -> Result<Option<
     Ok(okp_core::signed_updates::matches_payload(release, &copy)?.then_some(copy))
 }
 
+/// The launchers that start the player of this installation are to try a build that goes in at a close.
+fn is_watched(directory: &Path) -> bool {
+    launchers::are_current(
+        directory,
+        &PathBuf::from(env::var_os("HOME").unwrap_or_default()),
+    )
+}
+
 /// What a player that closes leaves to the helper.
 pub struct Switch<'a> {
     pub channel: Channel,
@@ -553,7 +602,8 @@ pub fn switch(
     published: impl FnOnce() -> Result<Option<Release>>,
 ) -> Result<()> {
     let directory = managed_directory(asked.target, asked.fixture)?;
-    let has_started = || Verdict::read(&directory, asked.expected) == Verdict::Passed;
+    let known = || Verdict::read(&directory, asked.expected);
+    let has_started = || known().may_open();
     const NOT_YET: &str = "The downloaded build has not started here yet.";
     if !has_started() {
         return Err(NOT_YET.into());
@@ -580,41 +630,35 @@ pub fn switch(
     if !is_wanted(&directory, asked.channel, number_of(&release)?) {
         return Ok(());
     }
+    if !is_watched(&directory) {
+        return Err("The launcher of this installation does not try a new build.".into());
+    }
     if !has_started() {
         return Err(NOT_YET.into());
     }
     if Candidate::waits(&directory, &release.sha256) {
         return Ok(()); // a player that closed at the same time has left it
     }
-    if went_back(&directory, &release, Verdict::Passed) {
-        return Err("This build was installed before, and somebody went back.".into());
-    }
-    let number = release.build.to_string();
-    if !is_whole(&directory.join(WAITING).join(&number), &release)? {
+    let waiting = directory.join(WAITING).join(release.build.to_string());
+    if !is_whole(&waiting, &release)? {
         return Err("The downloaded build is not the published one.".into());
+    }
+    if !has_a_place(&directory, &release) {
+        return Err("Another build has its number.".into());
     }
     // A newer one takes its place, and does not stand beside it.
     candidate::drop_candidate(&directory)?;
     let stage = stage_in(&directory)?;
-    let candidate = Candidate {
-        build: number_of(&release)?,
-        source: release.source.clone(),
-        sha256: release.sha256.clone(),
-        size: release.size,
-        channel: asked.channel.name().to_owned(),
-        previous: asked.running.to_owned(),
-        fixture: asked
-            .fixture
-            .then(|| env::var("OKP_TEST_FIRST_WINDOW_MS").ok()?.parse().ok())
-            .flatten(),
-    };
-    candidate.leave(&directory, stage.path())?;
-    remove_old_builds(&directory, candidate.build, asked.running.parse()?);
+    Candidate::new(&release, asked.channel, asked.running, false, asked.fixture)?.leave(
+        &directory,
+        stage.path(),
+        &waiting,
+    )?;
     Ok(())
 }
 
 /// Keep the new build, the one before, and the last one between them that somebody went back from.
-/// Nobody runs any of the others: this has the lock of every open player.
+/// Nobody runs any of the others: the new one has opened with no other player beside it.
 fn remove_old_builds(directory: &Path, new: u64, before: u64) {
     let builds = directory.join("builds");
     let ours: Vec<u64> = fs::read_dir(&builds)
@@ -645,12 +689,14 @@ fn is_our_build(folder: &Path) -> Option<u64> {
     require_owned_directory(folder).ok()?;
     let known: serde_json::Value =
         serde_json::from_slice(&fs::read(folder.join("release.json")).ok()?).ok()?;
+    // Somebody has built that one and put it there, and no channel has it.
+    let is_local = known["local"] == true;
     let image = link_of(name);
     let image = image.file_name()?;
     let nothing_else = fs::read_dir(folder).ok()?.all(|entry| {
         entry.is_ok_and(|it| it.file_name() == "release.json" || it.file_name() == image)
     });
-    (known["build"] == build && nothing_else).then_some(build)
+    (known["build"] == build && nothing_else && !is_local).then_some(build)
 }
 
 /// Whether the viewer still wants `build` by itself. The files are those of the page in Settings, which
@@ -710,8 +756,10 @@ pub fn installation(target: &Path, build: &str, _: &str, fixture: bool) -> Resul
     Ok(Installation {
         directory,
         target,
+        running: build.to_owned(),
         previous,
         inode,
+        fixture,
     })
 }
 
@@ -725,6 +773,8 @@ impl Installation {
         Ok(payload.to_path_buf())
     }
 
+    /// The player has gone. The new build goes the way of one that went in at a close, only that nobody
+    /// has to click for its first start.
     pub fn apply(
         &self,
         payload: PathBuf,
@@ -732,88 +782,72 @@ impl Installation {
         staging: tempfile::TempDir,
     ) -> Result<()> {
         let stage = staging.path();
-        let lock = install_lock(&self.directory.join(".appimage.lock"))?;
-        let builds = self.directory.join("builds");
-        require_owned_directory(&builds)?;
-        let archived = builds.join(release.build.to_string());
-        let image = archived.join(&release.filename);
-        if archived.exists() {
-            require_owned_directory(&archived)?;
-            image_identity(&image)?;
-            if !okp_core::signed_updates::matches_payload(release, &image)? {
-                return Err("Different bytes already exist for the update build.".into());
-            }
-        } else {
-            fs::rename(package(&payload, release, stage)?, &archived)?;
-            File::open(builds)?.sync_all()?;
+        let directory = &self.directory;
+        let players = install_lock(&directory.join(".appimage.lock"))?;
+        require_owned_directory(&directory.join("builds"))?;
+        if !has_a_place(directory, release) {
+            return Err("Different bytes already exist for the update build.".into());
         }
-        let relative = image.strip_prefix(&self.directory)?;
-        let previous_image = self.directory.join(&self.previous);
         if fs::read_link(&self.target)? != self.previous
-            || image_identity(&previous_image)? != self.inode
+            || image_identity(&directory.join(&self.previous))? != self.inode
         {
             return Err("The managed AppImage changed during the update.".into());
         }
-        // One that waited for a close is not asked for any more.
-        candidate::drop_candidate_but(&self.directory, &release.sha256)?;
-        drop(lock);
-
-        // The link moves only to a build that has opened, so there is nothing to undo.
-        let receipt = stage.join("started");
-        let opened = self
-            .launch(&image, Some(&receipt), None)
-            .and_then(|child| await_startup(child, &receipt, release));
-        if let Err(error) = opened {
-            let _ = Verdict::Refused.write(&self.directory, &release.sha256);
-            return Err(error);
+        let candidate =
+            Candidate::new(release, release.channel, &self.running, true, self.fixture)?;
+        candidate::drop_candidate_but(directory, &release.sha256)?;
+        // A click is a new chance, whatever has come of this build before.
+        Verdict::Passed.write(directory, &release.sha256)?;
+        let claim = candidate.leave(directory, stage, &package(&payload, release, stage)?)?;
+        let command = a_player(&directory.join(candidate.image()));
+        let build = &release.build;
+        match candidate.open(directory, &claim, &players, command)? {
+            Outcome::Opened(_) | Outcome::Ended(_) => Ok(()),
+            Outcome::NotThisTime(why) => Err(format!("Build {build} did not open. {why}").into()),
+            Outcome::Refused(why) => Err(why.into()),
         }
-        let linked = if fs::read_link(&self.target)? == self.previous {
-            point_at(relative, &self.directory, stage)
-                .and_then(|()| Ok(File::open(&self.directory)?.sync_all()?))
-        } else {
-            Err("Another build was chosen for the next start.".into())
-        };
-        // The new one is open, so the one before is not opened again beside it.
-        if let Err(error) = linked {
-            eprintln!("Could not make the new build the next start: {error}");
-        }
-        let _ = Verdict::Opened.write(&self.directory, &release.sha256);
-        Ok(())
     }
 
     pub fn reopen_after_failure(&self, error: &str) -> Result<()> {
         let previous_image = self.directory.join(&self.previous);
-        if fs::read_link(&self.target)? == self.previous
-            && image_identity(&previous_image)? == self.inode
+        if fs::read_link(&self.target)? != self.previous
+            || image_identity(&previous_image)? != self.inode
         {
-            self.launch(&previous_image, None, Some(error))?;
+            return Ok(());
         }
-        Ok(())
-    }
-
-    fn launch(&self, image: &Path, receipt: Option<&Path>, failure: Option<&str>) -> Result<Child> {
-        let lock = self.directory.join(".appimage.lock");
-        let mut command = Command::new("/usr/bin/flock");
+        let players = lock_file(&self.directory.join(".appimage.lock"))?;
+        let mut command = a_player(&previous_image);
         command
             .process_group(0)
-            .args(["--close", "--shared"])
-            .arg(lock)
-            .arg(image)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        as_a_new_start(&mut command);
-        command
-            .env("OKP_MANAGED_APPIMAGE", "1")
-            .env_remove("OKP_SKIP_UPDATE_CHECK");
-        if let Some(path) = receipt {
-            command.env("OKP_UPDATE_RESTART_RECEIPT", path);
+            .env("OKP_UPDATE_RESTART_ERROR", error);
+        let lock = players.as_raw_fd();
+        if unsafe { libc::flock(lock, libc::LOCK_SH) } < 0 {
+            return Err(io::Error::last_os_error().into());
         }
-        if let Some(message) = failure {
-            command.env("OKP_UPDATE_RESTART_ERROR", message);
-        }
-        Ok(command.spawn()?)
+        // The player keeps it as long as it is open.
+        unsafe {
+            command.pre_exec(move || match libc::fcntl(lock, libc::F_SETFD, 0) {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            })
+        };
+        command.spawn()?;
+        Ok(())
     }
+}
+
+/// The start of a player by this updater, and not by the launcher.
+fn a_player(image: &Path) -> Command {
+    let mut command = Command::new(image);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    as_a_new_start(&mut command);
+    command
+        .env("OKP_MANAGED_APPIMAGE", "1")
+        .env_remove("OKP_SKIP_UPDATE_CHECK");
+    command
 }
 
 fn image_identity(path: &Path) -> Result<(u64, u64)> {

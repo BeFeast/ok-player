@@ -41,6 +41,7 @@ use okp_core::settings_navigation::{SETTINGS_RAIL_ORDER, SettingsPage, search_se
 use okp_core::shortcuts::{
     self, ShortcutAction, ShortcutBinding, ShortcutChord, ShortcutModifiers, ShortcutSlot,
 };
+use okp_core::signed_update_state::first_window;
 use okp_core::update_lifecycle::{
     CarriedOffer, InstallEvidence, InstallKind, PackageOwnership, PackageSourceEvidence,
     ReportedVersion, RepositorySetup, UpdateAction, UpdateCapability, UpdateLifecycle,
@@ -2853,6 +2854,10 @@ fn main() -> glib::ExitCode {
     if env::args_os().all(|arg| arg.to_str().is_some()) {
         VelopackApp::build().set_auto_apply_on_startup(false).run();
     }
+    if signed_appimage::lacks_a_display_for_the_updater() {
+        eprintln!("Could not open the player: no display answers");
+        return glib::ExitCode::FAILURE;
+    }
 
     // The old instance can still own the bus name while its window is closed and
     // its workers finish. Keep the launching process (and its own arguments/cwd)
@@ -2920,10 +2925,12 @@ fn run_player_application() -> glib::ExitCode {
     // The primary can also disconnect after registration, during forwarding.
     // Our command-line handler returns only success or retry, never failure.
     if remote && result == glib::ExitCode::FAILURE {
-        RETRY_CLOSING_PRIMARY
-    } else {
-        result
+        return RETRY_CLOSING_PRIMARY;
     }
+    if remote && result == glib::ExitCode::SUCCESS {
+        signed_appimage::tell_updater(first_window::Answer::HandedOver);
+    }
+    result
 }
 
 /// Whether a registration failed because the player that had the name is leaving. It takes

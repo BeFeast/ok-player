@@ -26,4 +26,7 @@ if [ -d "$root/first-start" ]; then
     *) exit "$code" ;;
   esac
 fi
-exec flock --shared "$root/.appimage.lock" "$root/OK-Player.AppImage" "$@"
+if command -v flock >/dev/null; then
+  exec flock --shared "$root/.appimage.lock" "$root/OK-Player.AppImage" "$@"
+fi
+exec "$root/OK-Player.AppImage" "$@"

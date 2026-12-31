@@ -1,5 +1,6 @@
 use super::*;
-use okp_core::signed_update_state::{AppImageUpdateLifecycle, Mode};
+use okp_core::signed_update_state::first_window::{ANSWER, Answer};
+use okp_core::signed_update_state::{AppImageUpdateLifecycle, Mode, launchers};
 use okp_core::signed_updates::{CHECK_INTERVAL, Channel, Platform, Release};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -26,22 +27,56 @@ pub(crate) fn self_check() -> glib::ExitCode {
     }
 }
 
+/// An updater waits for the first window of this player, and tries this build only now. Tell it what a
+/// player that opens none can know of that.
+pub(crate) fn tell_updater(answer: Answer) -> bool {
+    let Some(path) = env::var_os(ANSWER) else {
+        return true;
+    };
+    let told = answer.write(Path::new(&path));
+    if let Err(error) = &told {
+        eprintln!("Could not answer the updater: {error}");
+    }
+    told.is_ok()
+}
+
+/// GTK ends the process itself when it finds no display, and nobody could tell that from a build that
+/// falls. So it is asked first.
+pub(crate) fn lacks_a_display_for_the_updater() -> bool {
+    let lacks = env::var_os(ANSWER).is_some() && gtk::init().is_err();
+    if lacks {
+        tell_updater(Answer::NoDisplay);
+    }
+    lacks
+}
+
 /// The launcher hands its lock over to this process, and it says that a player is open. A browser that
 /// is opened from here would keep it long after that.
 pub(crate) fn keep_install_lock_to_ourselves() {
-    let Ok(open) = std::fs::read_dir("/proc/self/fd") else {
-        return;
-    };
-    for entry in open.flatten() {
-        let is_lock = std::fs::read_link(entry.path()).is_ok_and(|file| {
+    for lock in install_locks() {
+        unsafe { libc::fcntl(lock, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+}
+
+/// An updater holds it for itself until this has opened. When that was ended meanwhile, the next player
+/// would wait for this one to close.
+fn share_install_lock() {
+    for lock in install_locks() {
+        unsafe { libc::flock(lock, libc::LOCK_SH | libc::LOCK_NB) };
+    }
+}
+
+fn install_locks() -> Vec<libc::c_int> {
+    let open = std::fs::read_dir("/proc/self/fd");
+    let open = open.into_iter().flatten().flatten();
+    open.filter(|entry| {
+        std::fs::read_link(entry.path()).is_ok_and(|file| {
             file.file_name()
                 .is_some_and(|name| name == ".appimage.lock")
-        });
-        let number = entry.file_name().to_str().and_then(|it| it.parse().ok());
-        if let Some(number) = number.filter(|_| is_lock) {
-            unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) };
-        }
-    }
+        })
+    })
+    .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+    .collect()
 }
 
 pub(crate) struct AppImageUpdates {
@@ -140,7 +175,7 @@ impl AppImageUpdates {
         });
         self.follow_earlier_switch(state.borrow().settings.auto_check_updates());
         let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
-        let watched = appimage_install::update_launchers(&self.root, &home);
+        let watched = launchers::update(&self.root, &home);
         self.lifecycle.borrow_mut().set_watched(watched);
         let weak = Rc::downgrade(self);
         let notices = Rc::clone(toast);
@@ -532,26 +567,70 @@ impl AppImageUpdates {
         });
     }
 
-    /// Tell the updater that waits for it that this build opens a window: with the first frame that is
-    /// painted. A window that is minimized or on another workspace has none, and there it is enough that
-    /// the player still answers after a while.
+    /// Tell the updater that waits for it that this build opens a window.
     pub(crate) fn confirm_startup(&self, window: &gtk::ApplicationWindow) {
         const ANSWERS: Duration = Duration::from_secs(5);
-        let Some(path) = env::var_os("OKP_UPDATE_RESTART_RECEIPT") else {
+        if env::var_os(ANSWER).is_none() {
             return;
-        };
-        let text = format!("{}\n{}\n", self.build, UPDATE_SOURCE);
-        let confirm = move || {
-            if let Ok(mut receipt) = std::fs::File::create_new(&path) {
-                let _ = receipt.write_all(text.as_bytes());
-            }
-        };
-        if let Some(clock) = window.frame_clock() {
-            let confirm = confirm.clone();
-            clock.connect_after_paint(move |_| confirm());
         }
-        glib::timeout_add_local_once(ANSWERS, confirm);
+        let build = self.build.clone();
+        when_opened(window, ANSWERS, is_out_of_sight, move || {
+            let (build, source) = (build.as_str(), UPDATE_SOURCE);
+            share_install_lock();
+            tell_updater(Answer::Opened { build, source })
+        });
     }
+}
+
+/// Call `opened` with the first frame that `window` paints. One that is out of sight has none, and there it
+/// is enough that the player still answers `after` a while. One that is to be seen and paints nothing has
+/// not opened. When `opened` could not say so, it is called again after a while, and then no more.
+fn when_opened(
+    window: &gtk::ApplicationWindow,
+    after: Duration,
+    is_out_of_sight: impl Fn(&gtk::ApplicationWindow) -> bool + 'static,
+    opened: impl Fn() -> bool + 'static,
+) {
+    let opened = Rc::new(opened);
+    let (painted, done) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+    if let Some(clock) = window.frame_clock() {
+        let (opened, painted, done) = (opened.clone(), painted.clone(), done.clone());
+        let handler = Rc::new(RefCell::new(None));
+        let own = Rc::clone(&handler);
+        // `after-paint` comes with every turn of the clock, and `paint` only with a frame.
+        *handler.borrow_mut() = Some(clock.connect_paint(move |clock| {
+            if let Some(handler) = own.take() {
+                clock.disconnect(handler);
+            }
+            painted.set(true);
+            let (opened, done) = (opened.clone(), done.clone());
+            // The frame is on its way when the clock is through with it.
+            glib::idle_add_local_once(move || done.set(done.get() || opened()));
+        }));
+    }
+    let window = window.downgrade();
+    glib::timeout_add_local(after, move || {
+        let Some(window) = window.upgrade().filter(|_| !done.get()) else {
+            return glib::ControlFlow::Break;
+        };
+        if (painted.get() || is_out_of_sight(&window)) && opened() {
+            done.set(true);
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+/// Minimized, or suspended by the desktop because nobody can see it.
+fn is_out_of_sight(window: &gtk::ApplicationWindow) -> bool {
+    use glib::translate::ToGlibPtr;
+    let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() else {
+        return false;
+    };
+    // Of GTK 4.12, and the bindings are for the one before.
+    const SUSPENDED: gdk::ffi::GdkToplevelState = 1 << 16;
+    let state = unsafe { gdk::ffi::gdk_toplevel_get_state(toplevel.to_glib_none().0) };
+    state & (gdk::ffi::GDK_TOPLEVEL_STATE_MINIMIZED | SUSPENDED) != 0
 }
 
 /// What came of a download for the close.
@@ -643,7 +722,7 @@ fn spawn_detached(command: &Command, root: &Path) -> std::io::Result<Child> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn fake_updater(script: &str) -> Child {
@@ -781,9 +860,89 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
         assert!(!inherits());
     }
 
+    #[test]
+    fn a_player_that_has_opened_does_not_keep_the_next_one_waiting() {
+        use std::os::fd::AsRawFd;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".appimage.lock");
+        let lock = std::fs::File::create(&path).unwrap();
+        // As an updater holds it that tries this build.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let next = std::fs::File::open(&path).unwrap();
+        let locks = |how| unsafe { libc::flock(next.as_raw_fd(), how | libc::LOCK_NB) == 0 };
+        assert!(!locks(libc::LOCK_SH));
+        share_install_lock();
+        assert!(locks(libc::LOCK_SH));
+        assert!(!locks(libc::LOCK_EX), "it is still open");
+    }
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn a_window_has_opened_with_its_first_frame_and_says_so_once() {
+        crate::tests::on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            let said = Rc::new(Cell::new(0));
+            gtk::prelude::WidgetExt::realize(&window);
+            let count = Rc::clone(&said);
+            let after = Duration::from_millis(300);
+            when_opened(
+                &window,
+                after,
+                |_| false,
+                move || {
+                    count.set(count.get() + 1);
+                    count.get() == 2 // the disk is full at the first time
+                },
+            );
+            window.present();
+            assert_eq!(said.get(), 0, "nothing is painted yet");
+            settle(|| said.get() == 1);
+            settle(|| said.get() == 2);
+            for _ in 0..10 {
+                window.queue_draw();
+                crate::tests::settle_main_loop(5);
+            }
+            assert_eq!(said.get(), 2);
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn only_a_window_out_of_sight_opens_without_a_frame() {
+        crate::tests::on_gtk_thread(|| {
+            for out_of_sight in [false, true] {
+                // It is there, and nothing is ever painted.
+                let window = gtk::ApplicationWindow::builder().build();
+                gtk::prelude::WidgetExt::realize(&window);
+                assert!(!is_out_of_sight(&window));
+                let said = Rc::new(Cell::new(false));
+                let opened = Rc::clone(&said);
+                let after = Duration::from_millis(50);
+                when_opened(
+                    &window,
+                    after,
+                    move |_| out_of_sight,
+                    move || {
+                        opened.set(true);
+                        true
+                    },
+                );
+                assert!(!said.get());
+                let until = Instant::now() + Duration::from_millis(400);
+                while Instant::now() < until {
+                    glib::MainContext::default().iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(said.get(), out_of_sight);
+                window.destroy();
+            }
+        });
+    }
+
     /// The updater of the test writes down what it is asked for. It is a program like the real one: the
     /// copy that outlives the player is deleted as soon as it runs, and a script would not be read by then.
-    fn recording_updater(root: &Path) -> Rc<AppImageUpdates> {
+    pub(crate) fn recording_updater(root: &Path) -> Rc<AppImageUpdates> {
         const UPDATER: &str = r##"
 #include <stdio.h>
 #include <string.h>
@@ -825,7 +984,7 @@ int main(int count, char **arguments) {
         ))
     }
 
-    fn asked(root: &Path) -> Vec<String> {
+    pub(crate) fn asked(root: &Path) -> Vec<String> {
         let all = std::fs::read_to_string(root.join("asked")).unwrap_or_default();
         all.lines()
             .map(|line| line.split(' ').next().unwrap_or_default().to_owned())
@@ -856,6 +1015,14 @@ int main(int count, char **arguments) {
             settle(|| asked(root.path()).len() == 4);
             assert_eq!(asked(root.path()), ["check", "keep", "switch", "done"]);
         });
+    }
+
+    /// A player that has found a build, which waits for its close.
+    pub(crate) fn waits_for_the_close(root: &Path) -> Rc<AppImageUpdates> {
+        let updates = recording_updater(root);
+        updates.check(true, None);
+        settle(|| updates.lifecycle.borrow().at_close().is_some());
+        updates
     }
 
     #[test]

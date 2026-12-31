@@ -16,6 +16,10 @@ use std::time::Duration;
 mod appimage;
 #[cfg(feature = "signed-updates")]
 pub use appimage::{AppImageUpdateLifecycle, AppImageUpdateView};
+#[cfg(feature = "signed-updates")]
+pub mod first_window;
+#[cfg(feature = "signed-updates")]
+pub mod launchers;
 
 pub const ORIGIN: &str = "https://updates.befeast.com";
 pub const MAC_FEED_PATH: &str = "ok-player/macos";
