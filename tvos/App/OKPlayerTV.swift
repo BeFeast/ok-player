@@ -78,6 +78,12 @@ struct OKPlayerTV: App {
                 waitingForFirstCard = user != nil
                 libraryButtonFocused = user != nil
             }
+            .onChange(of: session.libraries.isEmpty) { _, empty in
+                if empty && session.user != nil && !showingRemote && !libraries {
+                    waitingForFirstCard = true
+                    libraryButtonFocused = true
+                }
+            }
             .onChange(of: libraryButtonFocused) { _, focused in
                 if !focused { waitingForFirstCard = false }
             }
