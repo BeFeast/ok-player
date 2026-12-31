@@ -687,8 +687,10 @@ fn a_stored_subtitle_is_picked_by_hash_and_restores_its_delay() {
 
     let mut reopened = Player::of(folder.path(), "");
     reopened.now.film = known(&edition.key());
+    reopened.now.stored_pending = true;
     reopened.open(&["fra"]);
     let id = reopened.add(saved.path.to_str().unwrap(), Some("eng"));
+    reopened.now.stored_pending = false;
     reopened.look();
     assert_eq!((reopened.on(), reopened.now.delay), (Some(id), 1.5));
 }
