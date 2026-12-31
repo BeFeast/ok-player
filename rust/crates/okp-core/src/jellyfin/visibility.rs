@@ -616,21 +616,21 @@ impl Visibility {
             }
             return Ok(());
         }
-        Self::probe_parallel(pending, check)
+        Self::probe_parallel(pending, |id, _| check(id))
     }
 
     /// Set listings can each require multiple pages, so share even a small group across workers.
     pub(super) fn probe_parallel(
         pending: &[Uuid],
-        check: impl Fn(Uuid) -> Result<(), Failure> + Sync,
+        check: impl Fn(Uuid, &AtomicBool) -> Result<(), Failure> + Sync,
     ) -> Result<(), Failure> {
+        let failed = AtomicBool::new(false);
         match pending {
             [] => return Ok(()),
-            [only] => return check(*only),
+            [only] => return check(*only, &failed),
             _ => {}
         }
         let check = &check;
-        let failed = AtomicBool::new(false);
         let left = turn_left();
         let late = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -645,7 +645,7 @@ impl Visibility {
                                     if failed.load(Ordering::Acquire) {
                                         break;
                                     }
-                                    if let Err(error) = check(item) {
+                                    if let Err(error) = check(item, failed) {
                                         failed.store(true, Ordering::Release);
                                         return Err(error);
                                     }

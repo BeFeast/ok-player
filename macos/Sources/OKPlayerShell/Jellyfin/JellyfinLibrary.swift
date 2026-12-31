@@ -1601,7 +1601,8 @@ final class JellyfinLibrary {
                 finishAlbumPage(page)
                 return
             }
-            page.append(entries)
+            page.showPage(entries, missing: reply.missing)
+            if reply.missing != nil { finishAlbumPage(page); return }
             page.nextOffset = reply.nextOffset
             if let sortable = reply.sortable { page.sortable = sortable }
             // Starting a playlist reads its remaining pages without scrolling.

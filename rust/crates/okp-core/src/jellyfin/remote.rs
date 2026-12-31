@@ -80,6 +80,7 @@ pub(crate) struct RemoteLibraries {
 pub(crate) struct RemotePage {
     pub(crate) rows: Vec<Value>,
     pub(crate) next: Option<u32>,
+    pub(crate) missing: Option<&'static str>,
 }
 
 impl Jellyfin {
@@ -95,6 +96,7 @@ impl Jellyfin {
                 return Ok(RemotePage {
                     rows: Vec::new(),
                     next: None,
+                    missing: None,
                 });
             }
             // A row over the main films and the shows. Films of other libraries
@@ -321,8 +323,15 @@ impl Jellyfin {
                 .map(|row| (row, Some((root, parent))))
                 .collect();
             me.remember(rows)?;
+            let missing = reply["missing"]
+                .is_string()
+                .then(|| Failure::CollectionsUnavailable.message());
+            if missing.is_some() && entries.is_empty() {
+                return Err(Failure::CollectionsUnavailable);
+            }
             Ok(RemotePage {
                 rows: entries,
+                missing,
                 next: reply["nextOffset"]
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok()),
@@ -421,7 +430,11 @@ impl Jellyfin {
         self.viewing.redact(&mut page);
         let rows = page["items"].as_array().cloned().unwrap_or_default();
         self.remember(rows.iter().cloned().zip(folders).collect())?;
-        Ok(RemotePage { rows, next })
+        Ok(RemotePage {
+            rows,
+            next,
+            missing: None,
+        })
     }
 
     fn remember(&mut self, fresh: Vec<(Value, Option<(Uuid, Uuid)>)>) -> Result<(), Failure> {

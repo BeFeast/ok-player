@@ -43,6 +43,16 @@ final class JellyfinDirectory {
     private var seen: Set<String> = []
     private(set) var files: [String: [JellyfinTitle]] = [:]
 
+    // A retry replaces only the incomplete page, preserving preceding groups and their identities.
+    private var beforePartial: ([JellyfinNode], Set<String>, [String: [JellyfinTitle]])?
+
+    func showPage(_ nodes: [JellyfinNode], missing: String?) {
+        if let previous = beforePartial { (entries, seen, files) = previous }
+        beforePartial = missing == nil ? nil : (entries, seen, files)
+        append(nodes)
+        error = missing
+    }
+
     // The core supplies the grouping key. Preserve the first row's identity
     // and scroll position when another file arrives on a later page.
     func append(_ nodes: [JellyfinNode]) {
@@ -182,6 +192,7 @@ final class JellyfinDirectory {
         entries = []
         seen = []
         files = [:]
+        beforePartial = nil
         nextOffset = 0
         loading = false
         error = nil

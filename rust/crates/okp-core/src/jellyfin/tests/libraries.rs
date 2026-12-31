@@ -1954,7 +1954,7 @@ fn collection_failure_is_local_and_an_album_can_prove_a_set() {
             child(1, 3, "Offline", "BoxSet"),
             child(1, 4, "Works", "BoxSet"),
         ]),
-        (503, vec![]),
+        body("{}"),
         page(vec![child(2, 5, "Quartets", "MusicAlbum")]),
         body(&json!([root(2, "Records", "music")]).to_string()),
     ]);
@@ -1963,6 +1963,7 @@ fn collection_failure_is_local_and_an_album_can_prove_a_set() {
     configure(&mut client, false);
     let sets = children(&mut client, 1, 1, 0);
     assert_eq!(sets["entries"].as_array().unwrap().len(), 1);
+    assert!(sets["missing"].is_string());
     let calls = calls.join().unwrap();
     let kept = sets["entries"][0]["id"].as_str().unwrap();
     assert!(calls[4].line.contains(&format!("parentId={kept}")));
@@ -2071,4 +2072,21 @@ fn empty_folder_list_never_exposes_a_set_of_labelled_films() {
         }
         assert_eq!(calls.join().unwrap().len(), 5);
     }
+}
+
+#[test]
+fn failed_set_members_are_reported_for_retry() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Collections", "boxsets")]),
+        page(vec![child(1, 2, "Unverified", "BoxSet")]),
+        (429, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let reply = children(&mut client, 1, 1, 0);
+    assert_eq!(reply["entries"], json!([]));
+    assert!(reply["missing"].is_string(), "{reply}");
+    calls.join().unwrap();
 }

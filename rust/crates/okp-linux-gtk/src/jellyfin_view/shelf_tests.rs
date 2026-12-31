@@ -2977,6 +2977,40 @@ fn folder_failure_shows_checked_home_rows_and_retry_in_the_window() {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn interrupted_collection_page_offers_retry_without_losing_verified_cards() {
+    on_gtk_thread(|| {
+        let server = Server::start(Vec::new());
+        *server.host.more_views.lock().unwrap() = vec![json!({
+            "Id":MOVIES,"Name":"Collections","Type":"CollectionFolder","CollectionType":"boxsets"
+        })];
+        *server.host.folders.lock().unwrap() = HashMap::from([
+            (
+                MOVIES.to_owned(),
+                vec![
+                    json!({"Id":MUSIC,"Name":"River","Type":"BoxSet","IsFolder":true,"ParentId":MOVIES}),
+                ],
+            ),
+            (MUSIC.to_owned(), vec![film(FILM, "Sea")]),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        server.host.bad_status.store(429, Ordering::SeqCst);
+        let library = &player.library;
+        library.open_root(MOVIES);
+        player.settle();
+        assert!(library.more_button.is_visible());
+        assert_eq!(library.more_button.label().as_deref(), Some("Try again"));
+        assert!(library.status.text().contains("collections"));
+        server.host.bad_status.store(0, Ordering::SeqCst);
+        library.more_button.emit_clicked();
+        player.settle();
+        assert_eq!(library.model.borrow().path[0].entries[0]["title"], "River");
+        assert!(!library.more_button.is_visible());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn failed_individual_folder_probe_leaves_a_working_retry_button() {
     on_gtk_thread(|| {
         let server = Server::start(vec![reported(film(FILM, "River"), 60.0)]);

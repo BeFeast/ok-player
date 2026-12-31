@@ -330,6 +330,12 @@ impl World {
                 parent = hex(FILMS_DISK);
             }
             let folders = self.folders.lock().unwrap().clone();
+            if folders
+                .iter()
+                .any(|row| row["Id"] == parent && row["Throttled"] == true)
+            {
+                return (429, Vec::new(), "");
+            }
             let all = folders.into_iter().chain(films());
             all.filter(|row| row["ParentId"] == parent).collect()
         } else {
@@ -1251,4 +1257,31 @@ fn local_only_history_is_checked_when_folder_discovery_fails() {
     assert!(ids(&history["items"]).contains(&OPEN_FILM), "{history}");
     assert!(on_home(&history["home"]).contains(&OPEN_FILM));
     assert!(fake.asked("/Ancestors") > 0);
+}
+
+#[test]
+fn throttled_collections_stop_after_the_first_wave_of_requests() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    let sets = 0x500..0x520;
+    *fake.world.folders.lock().unwrap() = sets
+        .clone()
+        .map(|id| {
+            json!({"Id":hex(id),"ParentId":hex(FILMS_DISK),"Name":"Unchecked",
+            "Type":"BoxSet","Throttled":true})
+        })
+        .collect();
+    let page = request(
+        &mut client,
+        json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0}),
+    );
+    let requests: usize = sets
+        .map(|id| fake.asked(&format!("parentId={}", hex(id))))
+        .sum();
+    assert!(
+        (1..=4).contains(&requests),
+        "{requests} member lists requested"
+    );
+    assert_eq!(page["entries"], json!([]));
+    assert!(page["missing"].is_string());
 }

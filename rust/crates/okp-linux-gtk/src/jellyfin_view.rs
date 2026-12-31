@@ -378,6 +378,8 @@ struct Folder {
     next: Option<u64>,
     /// The server ignores a search here. Filter all pages on this device.
     filter_locally: bool,
+    /// The partial page stays visible until the same offset is read again.
+    partial: Option<(usize, String)>,
     /// The page at `next` is on its way.
     loading: bool,
     /// The text of the filter here, kept while a folder inside covers this page. That of the page
@@ -771,7 +773,9 @@ impl Model {
     fn filtering_pages(&self) -> bool {
         !self.filter.trim().is_empty()
             && self.path.last().is_some_and(|folder| {
-                folder.filter_locally && folder.next.is_some_and(|next| next > 0)
+                folder.filter_locally
+                    && folder.partial.is_none()
+                    && folder.next.is_some_and(|next| next > 0)
             })
     }
 
@@ -2693,6 +2697,7 @@ impl LibrarySurface {
             entries: Vec::new(),
             next: Some(0),
             filter_locally: false,
+            partial: None,
             loading: false,
             filter: String::new(),
         }];
@@ -2720,6 +2725,7 @@ impl LibrarySurface {
                 return; // it was asked for after the policy
             }
             library.entries.clear();
+            library.partial = None;
             library.next = Some(0);
             library.loading = false;
             model.path.truncate(1);
@@ -3055,11 +3061,20 @@ impl LibrarySurface {
                 if reply["error"].is_null() {
                     let entries = reply["entries"].as_array().cloned().unwrap_or_default();
                     folder.filter_locally = reply["filterLocally"] == true;
+                    if let Some((start, _)) = folder.partial.take() {
+                        folder.entries.truncate(start);
+                    }
+                    folder.partial = reply["missing"]
+                        .as_str()
+                        .map(|why| (folder.entries.len(), why.to_owned()));
                     folder.entries.extend(entries);
-                    folder.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
+                    if folder.partial.is_none() {
+                        folder.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
+                    }
                 }
                 // An album and a folder of videos are queued whole.
                 let more_rows = depth > 0
+                    && folder.partial.is_none()
                     && reply["error"].is_null()
                     && folder
                         .next
@@ -3250,6 +3265,7 @@ impl LibrarySurface {
             entries: Vec::new(),
             next: Some(0),
             filter_locally: false,
+            partial: None,
             loading: false,
             filter: String::new(),
         };
@@ -3424,7 +3440,14 @@ impl LibrarySurface {
         let folder_status = (!in_folder)
             .then(|| self.model.borrow().folder_status)
             .flatten();
-        let retry = folder_status == Some(RETRY_FOLDERS);
+        let incomplete = self.model.borrow().path.last().and_then(|folder| {
+            folder
+                .partial
+                .as_ref()
+                .filter(|_| !folder.loading)
+                .map(|(_, why)| why.clone())
+        });
+        let retry = incomplete.is_some() || folder_status == Some(RETRY_FOLDERS);
         self.more_button
             .set_label(if retry { "Try again" } else { "Load more" });
         self.more_button.set_visible(more || retry);
@@ -3456,7 +3479,8 @@ impl LibrarySurface {
         // The answer of the server replaces "Searching…"; other news of the page stay.
         let replaceable = matches!(self.status.text().as_str(), SEARCHING | NO_MATCH);
         if retry {
-            self.status.set_text(RETRY_FOLDERS);
+            self.status
+                .set_text(incomplete.as_deref().unwrap_or(RETRY_FOLDERS));
             self.status.set_visible(true);
         } else if entries.is_empty() && (replaceable || !self.status.is_visible()) {
             self.status.set_text(if let Some(text) = folder_status {
@@ -6046,6 +6070,7 @@ mod tests {
             entries: vec![json!({"id":"1","title":"Sea"})],
             next: Some(FOLDER_READ_AHEAD + 1),
             filter_locally: true,
+            partial: None,
             loading: false,
             filter: String::new(),
         });
@@ -6074,6 +6099,7 @@ mod tests {
             entries: Vec::new(),
             next: Some(0),
             filter_locally: false,
+            partial: None,
             loading: true,
             filter: String::new(),
         });

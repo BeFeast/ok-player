@@ -3,6 +3,7 @@
 use super::{Catalogue, Failure, PAGE_SIZE, Server, Shelf, Visibility, discover, field, viewing};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 /// Contents read to count what a folder holds. A larger tree gets no numbers.
@@ -369,14 +370,18 @@ fn visible_set(
     set: Uuid,
     seen: &mut HashSet<Uuid>,
     depth: usize,
+    stopped: &AtomicBool,
 ) -> Result<bool, Failure> {
     if depth >= MAX_DEPTH || seen.len() >= MAX_COUNTED || !seen.insert(set) {
-        return Ok(false);
+        return Err(Failure::InvalidReply);
     }
     let parent = set.simple().to_string();
     let mut offset = 0;
     loop {
-        let page = match server.get(
+        if stopped.load(Ordering::Acquire) {
+            return Err(Failure::Unavailable);
+        }
+        let page = server.get(
             "/Items",
             &[
                 ("parentId", &parent),
@@ -389,11 +394,7 @@ fn visible_set(
                 ("enableImages", "false"),
                 ("fields", "Genres,Tags,CustomRating,ParentId"),
             ],
-        ) {
-            Ok(page) => page,
-            Err(Failure::Denied | Failure::NotListed) => return Ok(false),
-            Err(error) => return Err(error),
-        };
+        )?;
         let (members, _, next) = page_rows(&page, offset)?;
         for member in members {
             let Some(child) = id(member) else { continue };
@@ -405,11 +406,10 @@ fn visible_set(
                 continue;
             }
             if member["Type"] == "BoxSet" {
-                match visible_set(server, visibility, child, seen, depth + 1) {
-                    Ok(true) => return Ok(true),
-                    Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
-                    _ => continue,
+                if visible_set(server, visibility, child, seen, depth + 1, stopped)? {
+                    return Ok(true);
                 }
+                continue;
             }
             if !(folder(member)
                 || super::item(member).is_some()
@@ -425,6 +425,9 @@ fn visible_set(
                 && !visibility.folders().hides_some()
             {
                 return Ok(true);
+            }
+            if stopped.load(Ordering::Acquire) {
+                return Err(Failure::Unavailable);
             }
             visibility.prepare_found(server, std::slice::from_ref(member))?;
             if visibility.permits_found(member) {
@@ -891,6 +894,7 @@ impl Libraries {
         // Folder metadata never tells whether the members themselves carry adult labels.
         let check_sets = !visibility.shows_all();
         let sets = std::sync::Mutex::new(HashSet::new());
+        let incomplete = AtomicBool::new(false);
         if check_sets {
             let pending = rows
                 .iter()
@@ -900,18 +904,31 @@ impl Libraries {
                 .filter_map(id)
                 .filter(|child| *child != parent && *child != root)
                 .collect::<Vec<_>>();
-            Visibility::probe_parallel(&pending, |set| {
-                match visible_set(server, visibility, set, &mut HashSet::new(), 0) {
-                    Ok(true) => {
-                        sets.lock().map_err(|_| Failure::Unavailable)?.insert(set);
+            let checked = super::in_turn(server.patience, || {
+                Visibility::probe_parallel(&pending, |set, stopped| {
+                    match visible_set(server, visibility, set, &mut HashSet::new(), 0, stopped) {
+                        Ok(true) => {
+                            sets.lock().map_err(|_| Failure::Unavailable)?.insert(set);
+                        }
+                        Ok(false) => {}
+                        Err(
+                            error @ (Failure::Expired
+                            | Failure::AccountClosed
+                            | Failure::Unavailable
+                            | Failure::RateLimited),
+                        ) => return Err(error),
+                        Err(_) => incomplete.store(true, Ordering::Release),
                     }
-                    Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
-                    // A missing or unreadable set says nothing about its neighbours.
-                    Ok(false) | Err(_) => {}
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                })
+            });
+            match checked {
+                Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
+                Err(_) => incomplete.store(true, Ordering::Release),
+                Ok(()) => {}
+            }
         }
+        let incomplete = incomplete.into_inner();
         let sets = sets.into_inner().map_err(|_| Failure::Unavailable)?;
         let needs_proof = |row: &Value| {
             visibility.restricted()
@@ -1075,7 +1092,9 @@ impl Libraries {
                 .or_insert(grant);
         }
         let mut places = scope.next;
-        places[reader as usize] = next.map(|n| (n, music, sort));
+        // Retry this page, including when it was not the first one.
+        let cursor = if incomplete { Some(offset) } else { next };
+        places[reader as usize] = cursor.map(|n| (n, music, sort));
         let read = if !songs {
             scope.songs
         } else if offset == 0 {
@@ -1093,6 +1112,9 @@ impl Libraries {
         );
         let mut reply =
             json!({"entries":entries, "nextOffset":next, "sortable":!(songs || scope.ordered)});
+        if incomplete {
+            reply["missing"] = Failure::CollectionsUnavailable.message().into();
+        }
         if scope.gathered && !music {
             reply["filterLocally"] = true.into();
         }
