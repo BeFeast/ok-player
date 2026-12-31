@@ -70,7 +70,7 @@ int main(void) {
     const char *receipt = getenv("OKP_UPDATE_RESTART_RECEIPT");
     const char *reopened = getenv("OKP_UPDATE_RESTART_ERROR");
     const char *record = getenv("OKP_TEST_REOPEN_RECORD");
-    if (record && !receipt) {
+    if (record && (!receipt || PUBLISH_RECEIPT)) {
         // The test reads the record as soon as it is there, so it appears whole.
         char part[4096];
         snprintf(part, sizeof part, "%s.part", record);
@@ -204,10 +204,10 @@ int main(void) {
         self.assertEqual(helper.wait(timeout=35), 0, helper.stderr.read())
         self.assertEqual(self.target.readlink(), Path(f"builds/{NEW_BUILD}/{name(NEW_BUILD)}"))
 
-    def install_while_open(self, build):
+    def install_while_open(self, build, publish_startup=True):
         """Another window or a local install moves the managed link under an open player."""
         link = Path(f"builds/{build}/{name(build)}")
-        self.image(build, self.work / link)
+        self.image(build, self.work / link, publish_startup)
         self.target.unlink()
         self.target.symlink_to(link)
         return link
@@ -250,6 +250,41 @@ int main(void) {
                 for path in (self.feed / "ok-player").glob("linux/beta/manifests/*.sig"):
                     path.unlink()
 
+    def confirmed_then_quit(self, release, record, before_quit=lambda: None):
+        player, helper = self.stage(release, reopen_record=record)
+        self.assertEqual(helper.stdout.readline(), "ready\n", "the updater refused")
+        before_quit()
+        helper.stdin.write("relaunch\n")
+        helper.stdin.close()
+        player.terminate()
+        player.wait(timeout=5)
+        self.assertNotEqual(helper.wait(timeout=35), 0)
+        self.assertEqual(self.stages(), [])
+
+    def test_a_build_installed_meanwhile_that_does_not_start_brings_the_open_one_back(self):
+        release = self.release()
+        link = self.install_while_open(NEW_BUILD, publish_startup=False)
+        record = self.work / "opened"
+        self.confirmed_then_quit(release, record)
+        build, error = self.opened(record)
+        self.assertEqual(build, OLD_BUILD)
+        self.assertIn("exited before confirming startup", error)
+        self.assertEqual(self.target.readlink(), link)
+
+    def test_a_build_taken_back_before_the_restart_is_not_reported_as_the_update(self):
+        release = self.release()
+        self.install_while_open(NEW_BUILD)
+        record = self.work / "opened"
+
+        def take_back():
+            self.target.unlink()
+            self.target.symlink_to(self.previous)
+
+        self.confirmed_then_quit(release, record, take_back)
+        build, error = self.opened(record)
+        self.assertEqual(build, OLD_BUILD)
+        self.assertIn("changed during the update", error)
+
     def test_an_offer_newer_than_the_build_installed_meanwhile_is_installed(self):
         release = self.release(build=NEW_BUILD + 1)
         self.install_while_open(NEW_BUILD)
@@ -268,14 +303,8 @@ int main(void) {
     def test_a_build_installed_after_staging_is_opened_and_not_replaced(self):
         release = self.release()
         record = self.work / "opened"
-        player, helper = self.stage(release, reopen_record=record)
-        self.assertEqual(helper.stdout.readline(), "ready\n")
-        link = self.install_while_open(NEW_BUILD + 1)
-        helper.stdin.write("relaunch\n")
-        helper.stdin.close()
-        player.terminate()
-        player.wait(timeout=5)
-        self.assertNotEqual(helper.wait(timeout=35), 0)
+        self.confirmed_then_quit(release, record, lambda: self.install_while_open(NEW_BUILD + 1))
+        link = Path(f"builds/{NEW_BUILD + 1}/{name(NEW_BUILD + 1)}")
         build, error = self.opened(record)
         self.assertEqual(build, NEW_BUILD + 1)
         self.assertIn("changed during the update", error)

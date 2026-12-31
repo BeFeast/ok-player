@@ -61,9 +61,9 @@ pub struct Installation {
     target: PathBuf,
     previous: PathBuf,
     inode: (u64, u64),
-    /// The build on disk when it is not the one the running player came from: another
+    /// The build the open player came from. The link can name another one: a second
     /// window updated it, or a build was installed while the player stayed open.
-    replaced_since_launch: Option<String>,
+    running: String,
 }
 
 pub fn installation(target: &Path, build: &str, _: &str, fixture: bool) -> Result<Installation> {
@@ -81,15 +81,19 @@ pub fn installation(target: &Path, build: &str, _: &str, fixture: bool) -> Resul
     require_owned_directory(&directory)?;
     let target = directory.join(MANAGED_IMAGE);
     let previous = fs::read_link(&target)?;
-    let installed = managed_build(&directory, &previous)?;
+    managed_build(&directory, &previous)?;
     let inode = image_identity(&directory.join(&previous))?;
     Ok(Installation {
         directory,
         target,
         previous,
         inode,
-        replaced_since_launch: (installed != build).then_some(installed),
+        running: build.to_owned(),
     })
+}
+
+fn image_link(build: &str) -> PathBuf {
+    format!("builds/{build}/OK-Player-0.11.0-beta.0.{build}-x86_64.AppImage").into()
 }
 
 /// The build that the managed link names. The link must point at that build's own image.
@@ -101,8 +105,7 @@ fn managed_build(directory: &Path, link: &Path) -> Result<String> {
         .and_then(|name| name.to_str())
         .ok_or("The managed AppImage link does not name an installed build.")?;
     PLATFORM.build(build)?;
-    let expected = format!("builds/{build}/OK-Player-0.11.0-beta.0.{build}-x86_64.AppImage");
-    if link != Path::new(&expected) {
+    if link != image_link(build) {
         return Err("The managed AppImage link does not name an installed build.".into());
     }
     let image = directory.join(link);
@@ -120,20 +123,42 @@ impl Installation {
     /// The offered build, or a newer one, was installed while the player was open.
     /// Nothing is left to download: a restart opens it.
     pub fn only_needs_restart(&self, release: &Release) -> Result<bool> {
-        let Some(installed) = &self.replaced_since_launch else {
-            return Ok(false);
-        };
-        Ok(PLATFORM.build(installed)? >= PLATFORM.build(&release.build.to_string())?)
+        let (installed, _) = self.installed()?;
+        Ok(installed != self.running
+            && PLATFORM.build(&installed)? >= PLATFORM.build(&release.build.to_string())?)
     }
 
-    /// Open the build the managed link names now.
-    pub fn open_installed(&self, failure: Option<&str>) -> Result<()> {
+    /// Open the build that was installed while the player was open. It did not come from
+    /// this updater, so when it does not start, the build that was open comes back.
+    pub fn open_installed(&self, release: &Release, stage: &Path) -> Result<()> {
+        if !self.only_needs_restart(release)? {
+            let error = "The managed AppImage changed during the update.";
+            self.reopen_after_failure(error)?;
+            return Err(error.into());
+        }
+        let receipt = stage.join("started");
+        let opened = self.installed().and_then(|(build, image)| {
+            let child = self.launch(&image, Some(&receipt), None)?;
+            await_receipt(child, &receipt, |text| {
+                text.ends_with('\n') && text.lines().next() == Some(build.as_str())
+            })
+        });
+        if let Err(error) = opened {
+            let running = self.directory.join(image_link(&self.running));
+            image_identity(&running)?;
+            self.launch(&running, None, Some(&error.to_string()))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The build the managed link names now, and its image.
+    fn installed(&self) -> Result<(String, PathBuf)> {
         let link = fs::read_link(&self.target)?;
-        managed_build(&self.directory, &link)?;
+        let build = managed_build(&self.directory, &link)?;
         let image = self.directory.join(link);
         image_identity(&image)?;
-        self.launch(&image, None, failure)?;
-        Ok(())
+        Ok((build, image))
     }
 
     pub fn prepare(&self, payload: &Path, _: &Release) -> Result<PathBuf> {
@@ -216,7 +241,9 @@ impl Installation {
 
     /// The player has quit, so whatever build is installed now has to open again.
     pub fn reopen_after_failure(&self, error: &str) -> Result<()> {
-        self.open_installed(Some(error))
+        let (_, image) = self.installed()?;
+        self.launch(&image, None, Some(error))?;
+        Ok(())
     }
 
     fn launch(&self, image: &Path, receipt: Option<&Path>, failure: Option<&str>) -> Result<Child> {
