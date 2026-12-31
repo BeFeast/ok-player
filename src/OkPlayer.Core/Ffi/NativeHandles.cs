@@ -145,3 +145,14 @@ internal sealed class KaraokeHandle : SafeHandleZeroOrMinusOneIsInvalid
         return true;
     }
 }
+
+internal sealed class PlayheadHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public PlayheadHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_playhead_free(handle);
+        return true;
+    }
+}

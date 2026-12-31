@@ -1867,6 +1867,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+mod seek_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::mpsc;
 

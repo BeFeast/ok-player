@@ -6,6 +6,8 @@
 //! Add media-specific helpers to a future `okp-media` crate only once the first one lands —
 //! this crate stays engine- and media-free.
 
+pub mod seek;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};

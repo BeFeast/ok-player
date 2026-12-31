@@ -28,15 +28,28 @@ public partial class PlayerViewModel : ObservableObject
     /// <summary>True while the user is scrubbing — suppresses time-pos echo so the thumb doesn't fight the drag.</summary>
     public bool IsScrubbing
     {
-        get => _scrubbing;
+        get => _dragOpen == Opens.Current;
         set
         {
-            _scrubbing = value;
+            if (!value && !IsScrubbing)
+                return; // capture belonged to an earlier open
+            _dragOpen = value ? Opens.Current : null;
+            var (ended, resume) = _place.Drag(value, IsPaused);
             if (!value && _place.Settled is double at)
-                Position = at; // capture lost or cancelled, even when paused
+                Position = at;
+            if (ended)
+                EndReached?.Invoke();
+            else if (resume)
+                Play(); // keep-open paused at the edge, but the viewer dragged back
         }
     }
-    private bool _scrubbing;
+    private int? _dragOpen;
+
+    public void ScrubTo(double fraction)
+    {
+        if (IsScrubbing)
+            SeekToFraction(fraction);
+    }
 
     /// <summary>Emitted for transient OSD toasts (volume, mute, speed, screenshot, seek readout, errors).</summary>
     public event System.Action<string>? ToastRequested;
@@ -275,6 +288,8 @@ public partial class PlayerViewModel : ObservableObject
 
     public void OnOpening(string location, FilmLook? look)
     {
+        _place.Dispose();
+        _dragOpen = null;
         _place = new(location);
         ServerTexts = new(look);
         Position = 0;
@@ -302,6 +317,7 @@ public partial class PlayerViewModel : ObservableObject
     /// signalled by the eof-reached property, since keep-open suppresses the end-file event at EOF. The
     /// view uses it to auto-advance the folder playlist; the last frame is otherwise held.</summary>
     public event Action? EndReached;
+    public event Action? StoppedShort;
 
     /// <summary>Raised (on the UI thread) when a file has loaded and its tracks are listed.</summary>
     public event Action? Loaded;
@@ -356,7 +372,7 @@ public partial class PlayerViewModel : ObservableObject
         bool? eof = engine.GetPropertyBool("eof-reached");
         _dispatcher?.TryEnqueue(() =>
         {
-            if (open == Opens.Current && HasMedia && _place.Observe(at, seeking, eof, restart, IsScrubbing))
+            if (open == Opens.Current && HasMedia && _place.Observe(at, seeking, eof, restart, Duration, IsPaused))
                 Position = at;
         });
     }
@@ -392,13 +408,27 @@ public partial class PlayerViewModel : ObservableObject
             return;
         }
         int open = Opens.Current;
+        if (name == "eof-reached" && value is true)
+        {
+            long read = _engine?.GetPropertyLong("stream-pos") ?? -1;
+            long size = _engine?.GetPropertyLong("file-size") ?? -1;
+            d.TryEnqueue(() =>
+            {
+                if (open != Opens.Current || !HasMedia)
+                    return;
+                if (_place.Ended(Duration, read, size))
+                    EndReached?.Invoke();
+                else if (!IsScrubbing)
+                    StoppedShort?.Invoke();
+            });
+            return;
+        }
         d.TryEnqueue(() =>
         {
             switch (name)
             {
                 case "duration": if (value is double du && open == Opens.Current) Duration = du; break; // else of the file before
                 case "pause": if (value is bool pa) IsPaused = pa; break;
-                case "eof-reached": if (open == Opens.Current && value is true && _place.Ended(Duration)) EndReached?.Invoke(); break; // natural EOF (keep-open)
                 case "volume": if (value is double vo) Volume = vo; break;
                 case "mute": if (value is bool mu) IsMuted = mu; break;
                 case "speed": if (value is double sp) Speed = sp; break;
@@ -863,6 +893,8 @@ public partial class PlayerViewModel : ObservableObject
         HasMedia = false;
         MediaTitle = string.Empty;
         _nfoTitle = null; // drop the closed file's curated title so a late media-title can't write it back
+        _place.Dispose();
+        _dragOpen = null;
         _place = new("");
         ServerTexts = new();
         Position = 0;

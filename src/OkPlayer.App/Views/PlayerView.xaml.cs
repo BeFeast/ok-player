@@ -231,6 +231,7 @@ public sealed partial class PlayerView : UserControl
         _history.Cleared += OnHistoryCleared;
         _history.Removed += OnEntriesRemoved;
         _history.Removed += OnHistoryRemoved;
+        Vm.StoppedShort += OnStoppedShort;
         Vm.EndReached += OnEndReached; // auto-advance the folder playlist when a file plays out
         Vm.Loaded += OnFileLoaded;
         Vm.LoadFailed += OnLoadFailed; // tear down the loading spinner if an open fails (e.g. a dead URL)
@@ -280,6 +281,7 @@ public sealed partial class PlayerView : UserControl
         App.Updates.Restarting -= SaveBeforeRestart;
         Vm.PropertyChanged -= OnVmPropertyChanged;
         Vm.ToastRequested -= ShowToast;
+        Vm.StoppedShort -= OnStoppedShort;
         Vm.EndReached -= OnEndReached;
         Vm.Loaded -= OnFileLoaded;
         Vm.LoadFailed -= OnLoadFailed;
@@ -728,7 +730,7 @@ public sealed partial class PlayerView : UserControl
 
     private void OnSeekRequested(double fraction)
     {
-        Vm.SeekToFraction(fraction);
+        Vm.ScrubTo(fraction);
         RevealChrome();
     }
 
@@ -3417,20 +3419,12 @@ public sealed partial class PlayerView : UserControl
 
     private void OnEndReached()
     {
-        // Only act on a genuine end-of-file. A queued eof-reached can arrive after a manual hop (PageDown /
-        // opening another file) loaded a fresh file at position 0 — that stale event must neither skip a file
-        // nor mark anything watched. A real EOF leaves position at (≈) duration.
-        bool atRealEof = Vm.Duration > 0 && Vm.Position >= Vm.Duration - 1.0;
-        _jellyfin?.ReachedEnd(); // it asks the same about its own film
-        if (atRealEof)
-        {
-            _reachedEnd = true;
-            SaveProgress(); // latch Finished now — before any auto-advance swaps the current file out
-        }
-        if (atRealEof)
-            MoveOn();
-        else
-            OnStoppedShort();
+        // The clock has confirmed the end, even if a seek already put the thumb
+        // there and no further Position change will notify the account.
+        _jellyfin?.ReachedEnd(Vm.PlayedPosition, Vm.Duration, !Vm.IsPaused);
+        _reachedEnd = true;
+        SaveProgress();
+        MoveOn();
     }
 
     /// <summary>What is loaded has ended: play what follows it in the queue.</summary>

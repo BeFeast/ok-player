@@ -76,20 +76,26 @@ public sealed class SeekPlaceTests
         var queue = new Playlist(["first.flac", "second.flac"], "first.flac", sort: false) { Repeat = repeat };
         var song = new SeekPlace(queue.Current!, _clock);
         song.Observe(42, false, false);
+        song.Drag(true);
         song.Asked(1, 60);
         song.Rejected(1, true);
         song.Diagnostic("http: transfer failed"); // an unrelated network read cannot stop a local file
-        song.Observe(60, false, true, restart: true, scrubbing: true);
-        Assert.Equal(expected, song.Ended(60) ? queue.AutoAdvanceOver(_ => false) : null);
+        song.Observe(60, false, true, restart: true, duration: 60);
+        Assert.False(song.Ended(60));
+        song.Asked(2, 60); // release sends the final target first
+        Assert.Equal(expected, song.Drag(false).Ended ? queue.AutoAdvanceOver(_ => false) : null);
+        Assert.False(song.Ended(60)); // the last seek can report the end again
         Assert.Equal(60, song.Played);
     }
 
     [Fact]
     public void A_cancelled_drag_needs_no_final_seek_to_resume_the_clock()
     {
+        _place.Drag(true);
         _place.Asked(1, 90);
         _place.Rejected(1, true);
-        Assert.False(_place.Observe(88, false, false, restart: true, scrubbing: true));
+        Assert.False(_place.Observe(88, false, false, restart: true));
+        Assert.False(_place.Drag(false).Ended);
         Assert.Equal(88, _place.Settled);
         _clock.Milliseconds = 5000;
         Assert.True(_place.Observe(93, false, false));
@@ -97,16 +103,71 @@ public sealed class SeekPlaceTests
         Assert.Equal(93, _place.Leaving);
     }
 
-    [Fact]
-    public void A_reconnected_film_ends_even_if_the_clock_reports_eof_first()
+    [Theory]
+    [InlineData(true, 35)]
+    [InlineData(false, 35)]
+    [InlineData(false, 59.5)]
+    public void Holding_the_edge_and_dragging_back_never_finishes_the_song(bool paused, double target)
     {
+        var song = new SeekPlace("first.flac", _clock);
+        song.Observe(42, false, false, duration: 60);
+        song.Drag(true, paused);
+        song.Asked(1, 60);
+        song.Rejected(1, true);
+        Assert.False(song.Ended(60));
+        song.Asked(2, target);
+        song.Rejected(2, true);
+        Assert.False(song.Observe(target, false, false, restart: true, paused: true));
+        song.Asked(3, target);
+        Assert.Equal((false, !paused), song.Drag(false));
+        song.Rejected(3, true);
+        Assert.True(song.Observe(target, false, false, restart: true));
+        Assert.Equal(target, song.Played);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Cached_steps_cannot_clear_a_break_or_make_the_tail_count(bool sawEnd)
+    {
+        _place.Observe(180, false, false, duration: 600);
         _place.Diagnostic("http: transfer failed");
-        Assert.False(_place.Ended(60));
+        foreach (double at in new[] { 180.1, 180.2, 180.3 })
+            _place.Observe(at, false, false);
+        Assert.Equal(180.3, _place.Played);
+        if (sawEnd)
+            Assert.False(_place.Ended(600, 300000, 1000000));
+        foreach (double at in new[] { 598.0, 598.1, 598.2, 599.9 })
+            Assert.False(_place.Observe(at, false, false));
+        Assert.False(_place.Ended(600, 999999, 1000000)); // the last picture itself came
+        Assert.Equal(180.3, _place.Played);
+        Assert.Equal(180.3, _place.Leaving);
+    }
+
+    [Theory]
+    [InlineData(300000, false)]
+    [InlineData(999999, true)]
+    public void A_reconnected_film_ends_only_when_the_reader_also_reaches_the_end(long read, bool complete)
+    {
+        _place.Observe(59.5, false, false, duration: 60);
+        _place.Diagnostic("http: transfer failed");
         _place.Observe(59.6, false, false);
         _place.Observe(59.7, false, false);
         Assert.True(_place.Observe(59.8, false, false));
         _place.Observe(60, false, true);
-        Assert.True(_place.Ended(60));
+        Assert.Equal(complete, _place.Ended(60, read, 1000000));
+    }
+
+    [Fact]
+    public void A_seek_to_the_edge_after_a_break_cannot_authorize_the_tail()
+    {
+        _place.Diagnostic("http: transfer failed");
+        _place.Asked(1, 600);
+        _place.Rejected(1, true);
+        foreach (double at in new[] { 598.0, 598.1, 598.2, 599.9 })
+            Assert.False(_place.Observe(at, false, false, restart: true, duration: 600));
+        Assert.False(_place.Ended(600, 999999, 1000000));
+        Assert.Equal(42, _place.Leaving);
     }
 
     [Fact]

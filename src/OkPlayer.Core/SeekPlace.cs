@@ -1,129 +1,91 @@
+using System.Runtime.InteropServices;
 using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.Core;
 
-/// <summary>Correlate seek replies with observations from a single libmpv open.
-/// The shared core decides which clock readings and pending targets count.</summary>
-public sealed class SeekPlace(string location, TimeProvider? clock = null)
+internal enum ClockAction : byte { Query, Seek, Reply, Sample, Diagnostic, End, Drag }
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ClockEvent
 {
-    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
-    private readonly byte[] _source = System.Text.Encoding.UTF8.GetBytes(location + "\0");
-    private bool _native = OkpCore.TryLoad(out _);
-    private ulong? _pending;
-    private bool _accepted, _seeking, _lost, _readerLost, _failed, _repeat;
-    private double _target, _played, _last = -1;
-    private long _asked, _sampled;
-    private int _steps;
+    public ulong Millis, Id;
+    public double Position, Duration;
+    public long Read, Size;
+    public ClockAction Kind;
+    public byte Opening, Accepted, Seeking, Eof, Restart, Paused, Dragging;
+}
 
-    public double Played => Place(false);
-    public double Leaving => Place(true);
-    public double? Settled => _pending is null ? _played : null;
+[StructLayout(LayoutKind.Sequential)]
+internal struct ClockReply
+{
+    public double Played, Leaving;
+    public byte Pending, Show, Ended, Rejected, Resume;
+}
 
-    private unsafe double Place(bool leaving)
+/// <summary>One open reader. Forward events in UI order to the shared playback clock.</summary>
+public sealed class SeekPlace : IDisposable
+{
+    private readonly TimeProvider _clock;
+    private readonly long _opened;
+    private readonly PlayheadHandle? _handle;
+    private ClockReply _last;
+
+    public unsafe SeekPlace(string location, TimeProvider? clock = null)
     {
-        if (_pending is null || !_native)
-            return _played;
-        long elapsed = leaving && !_failed && !_lost ? (long)_clock.GetElapsedTime(_asked).TotalMilliseconds : -1;
-        fixed (byte* source = _source)
-            try { return NativeMethods.okp_seek_place(source, _played, _target, elapsed, (byte)(_repeat ? 1 : 0)); }
-            catch (EntryPointNotFoundException) { _native = false; return _played; }
-    }
-
-    public void Asked(ulong id, double target, bool resume = false, bool repeat = false)
-    {
-        _pending = id;
-        _accepted = _seeking = _failed = false;
-        _repeat = repeat;
-        _target = target;
-        _asked = _clock.GetTimestamp();
-        _last = -1;
-        _steps = 0;
-        // The first picture at zero is not the place the viewer opened the film at.
-        if (resume || repeat)
-            _played = target;
-    }
-
-    public bool Rejected(ulong id, bool success)
-    {
-        if (id != _pending)
-            return false;
-        _accepted = success;
-        if (!success)
-            _pending = null;
-        return !success;
-    }
-
-    public void Diagnostic(string message) => CheckConnection(System.Text.Encoding.UTF8.GetBytes(message + "\0"));
-
-    private unsafe void CheckConnection(byte[]? diagnostic = null)
-    {
-        if (!_native)
-            return;
-        fixed (byte* source = _source)
-        fixed (byte* text = diagnostic)
-            try
-            {
-                bool lost = NativeMethods.okp_seek_lost(source, text) != 0;
-                // A reader can still report the same break after playback has resumed.
-                if (lost && !_readerLost && !_lost)
-                {
-                    _lost = true;
-                    _last = -1;
-                    _steps = 0;
-                }
-                if (diagnostic is null)
-                    _readerLost = lost;
-            }
-            catch (EntryPointNotFoundException) { _native = false; }
-    }
-
-    /// <summary>False ends must neither mark a film watched nor trigger auto-advance.</summary>
-    public bool Ended(double duration)
-    {
-        CheckConnection();
-        // A seek to the end need never produce a settled sample. A short stop
-        // still goes to the view, which distinguishes it from a watched film.
-        if (!_lost && _pending is not null && duration > 0 && _target >= duration - 1)
+        _clock = clock ?? TimeProvider.System;
+        _opened = _clock.GetTimestamp();
+        if (OkpCore.TryLoad(out _))
         {
-            _played = _target;
-            _pending = null;
+            fixed (byte* source = System.Text.Encoding.UTF8.GetBytes(location + "\0"))
+                try { _handle = NativeMethods.okp_playhead_new(source); }
+                catch (EntryPointNotFoundException) { } // older library
         }
-        _failed = _pending is not null;
-        return !_lost;
     }
 
-    /// <summary>Record playback even during a drag. Return whether to move the thumb now.</summary>
-    public bool Observe(double at, bool seeking, bool? eof, bool restart = false, bool scrubbing = false)
+    public void Dispose() => _handle?.Dispose();
+
+    private static byte Flag(bool value) => (byte)(value ? 1 : 0);
+
+    private unsafe ClockReply Send(ClockEvent input, byte[]? message = null)
     {
-        if (_pending is not null && !_accepted)
-            return false;
-        // A restart can be the first observation after the command. Keep following
-        // its clock even when a lost connection requires more than one step.
-        _seeking |= seeking || restart;
-        if (eof == true)
-            _failed = _pending is not null;
-        if (_pending is not null && !_seeking && !_failed)
-            return false; // a command reply alone does not mean the picture has arrived
-        int steps = seeking || eof != false ? -1 : 2;
-        CheckConnection();
-        if (_native)
+        if (_handle is null || _handle.IsInvalid)
         {
-            try
-            {
-                steps = NativeMethods.okp_seek_sample((byte)(seeking ? 1 : 0), (byte)(eof == false ? 0 : 1),
-                    _last, at, (ulong)_clock.GetElapsedTime(_sampled).TotalMilliseconds, (uint)_steps);
-            }
-            catch (EntryPointNotFoundException) { _native = false; }
+            // Without the core only mirror the engine. Never persist a speculative target.
+            if (input.Kind == ClockAction.Sample && input.Seeking == 0 && input.Eof == 0)
+                return _last = new() { Played = input.Position, Leaving = input.Position, Show = 1 };
+            return new() { Leaving = _last.Played, Ended = Flag(input.Kind == ClockAction.End) };
         }
-        if (_last != at || steps <= 0)
-            _sampled = _clock.GetTimestamp();
-        _last = steps < 0 ? -1 : at;
-        _steps = Math.Max(0, steps);
-        if (steps < 0 || ((_lost || _failed) && steps < 2))
-            return false;
-        _pending = null;
-        _played = at;
-        _failed = _lost = false;
-        return !scrubbing;
+        input.Millis = (ulong)_clock.GetElapsedTime(_opened).TotalMilliseconds;
+        fixed (byte* text = message)
+            return _last = NativeMethods.okp_playhead_event(_handle, input, text);
     }
+
+    public double Played => _last.Played;
+    public double Leaving => Send(new()).Leaving;
+    public double? Settled => _last.Pending == 0 ? _last.Played : null;
+
+    public void Asked(ulong id, double target, bool resume = false, bool repeat = false) =>
+        Send(new() { Kind = ClockAction.Seek, Id = id, Position = target, Opening = Flag(resume || repeat) });
+
+    public bool Rejected(ulong id, bool success) =>
+        Send(new() { Kind = ClockAction.Reply, Id = id, Accepted = Flag(success) }).Rejected != 0;
+
+    public void Diagnostic(string message) =>
+        Send(new() { Kind = ClockAction.Diagnostic }, System.Text.Encoding.UTF8.GetBytes(message + "\0"));
+
+    public bool Ended(double duration, long read = -1, long size = -1) =>
+        Send(new() { Kind = ClockAction.End, Duration = duration, Read = read, Size = size }).Ended != 0;
+
+    public (bool Ended, bool Resume) Drag(bool dragging, bool paused = false)
+    {
+        var reply = Send(new() { Kind = ClockAction.Drag, Dragging = Flag(dragging), Paused = Flag(paused) });
+        return (reply.Ended != 0, reply.Resume != 0);
+    }
+
+    public bool Observe(double at, bool seeking, bool? eof, bool restart = false, double duration = 0, bool paused = false) =>
+        Send(new()
+        {
+            Kind = ClockAction.Sample, Position = at, Duration = duration, Seeking = Flag(seeking),
+            Eof = eof is bool end ? Flag(end) : (byte)2, Restart = Flag(restart), Paused = Flag(paused),
+        }).Show != 0;
 }

@@ -284,6 +284,25 @@ public sealed class JellyfinViewingTests : IDisposable
     }
 
     [Fact]
+    public async Task A_seek_straight_to_the_end_reports_the_end_even_without_another_clock_tick()
+    {
+        var player = await StartAsync();
+        await player.SetSyncAsync(true, player.ConsentScope);
+        var film = await OpenAsync(player);
+        using var clock = new SeekPlace(film.Stream);
+        clock.Observe(1800, false, false, duration: Length);
+        clock.Asked(1, Length);
+        player.Observe(clock.Played, Length, playing: true);
+        Assert.Equal(1800, clock.Played);
+        clock.Rejected(1, true);
+        Assert.True(clock.Ended(Length));
+        player.ReachedEnd(clock.Played, Length, playing: false);
+        player.Shutdown(Limit);
+        var report = JsonDocument.Parse(Assert.Single(Reports).Body).RootElement;
+        Assert.Equal((long)(Length * 10_000_000), report.GetProperty("PositionTicks").GetInt64());
+    }
+
+    [Fact]
     public async Task Only_a_film_seen_to_its_end_starts_over()
     {
         var player = await StartAsync();

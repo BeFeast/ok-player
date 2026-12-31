@@ -8,6 +8,8 @@
 //! declarations by cbindgen at build time.
 
 mod c_text;
+mod playhead;
+pub use playhead::*;
 
 #[cfg(feature = "live-mpv")]
 mod history_poster;
@@ -91,79 +93,6 @@ use okp_core::playlist::PlaylistItem;
 #[unsafe(no_mangle)]
 pub extern "C" fn okp_core_abi_version() -> u32 {
     1
-}
-
-/// Place during a pending seek. Negative played means the film is still opening.
-/// Negative elapsed_ms means a periodic save or a failed request, without a grace period.
-///
-/// # Safety
-/// location must point to a nul-terminated UTF-8 string or be null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn okp_seek_place(
-    location: *const c_char,
-    played: f64,
-    target: f64,
-    elapsed_ms: i64,
-    starts_again: u8,
-) -> f64 {
-    use okp_core::seek_place::{SeekUnderWay, is_on_disk, place_before_seek};
-    let source = (!location.is_null())
-        .then(|| unsafe { CStr::from_ptr(location) }.to_str().ok())
-        .flatten();
-    let recent = u64::try_from(elapsed_ms)
-        .is_ok_and(|ms| SeekUnderWay::within_wait(std::time::Duration::from_millis(ms)));
-    let gone = !source.is_some_and(is_on_disk)
-        && (!recent || source.is_some_and(okp_core::jellyfin::broke_off));
-    place_before_seek(gone, starts_again != 0, (played >= 0.0).then_some(played)).unwrap_or(target)
-}
-
-/// Whether a diagnostic signals a read failure or the Jellyfin reader has broken off.
-///
-/// # Safety
-/// Both arguments must be nul-terminated UTF-8 strings or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn okp_seek_lost(location: *const c_char, message: *const c_char) -> u8 {
-    let text = |ptr: *const c_char| {
-        (!ptr.is_null())
-            .then(|| unsafe { CStr::from_ptr(ptr) }.to_str().ok())
-            .flatten()
-    };
-    let source = text(location);
-    u8::from(
-        !source.is_some_and(okp_core::seek_place::is_on_disk)
-            && (text(message).is_some_and(okp_core::web_stream::is_lost_connection)
-                || source.is_some_and(okp_core::jellyfin::broke_off)),
-    )
-}
-
-/// Count successive steps after a lost connection. Negative means the clock is not settled.
-/// Zero and one are tentative, two means the film is playing again.
-#[unsafe(no_mangle)]
-pub extern "C" fn okp_seek_sample(
-    seeking: u8,
-    eof: u8,
-    last: f64,
-    at: f64,
-    elapsed_ms: u64,
-    steps: u32,
-) -> i32 {
-    use okp_core::seek_place::{is_settled, may_report, playing_step};
-    if !is_settled(seeking != 0, (eof == 0).then_some("no")) {
-        return -1;
-    }
-    let next =
-        if last >= 0.0 && playing_step(last, at, std::time::Duration::from_millis(elapsed_ms)) {
-            steps.saturating_add(1)
-        } else if last == at && elapsed_ms <= 500 {
-            steps
-        } else {
-            0
-        };
-    if may_report(true, next) {
-        2
-    } else {
-        i32::from(next == 1)
-    }
 }
 
 /// Release an owned string returned by this library. Null is ignored.

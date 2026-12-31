@@ -69,3 +69,324 @@ pub fn playing_step(last: f64, at: f64, elapsed: Duration) -> bool {
 pub fn may_report(doubtful: bool, steps: u32) -> bool {
     !doubtful || steps > 1
 }
+
+/// A reading of the engine for a single open. Unknown EOF means the file is closing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reading {
+    pub at: f64,
+    pub duration: f64,
+    pub seeking: bool,
+    pub eof: Option<bool>,
+    pub paused: bool,
+    pub restart: bool,
+}
+
+struct Request {
+    id: u64,
+    target: f64,
+    accepted: bool,
+    moving: bool,
+    failed: bool,
+}
+
+/// A run of consecutive, small steps. An isolated picture after a failed read
+/// must not become the place to resume or evidence that a reader recovered.
+#[derive(Default)]
+struct Run {
+    clock: Option<(Instant, f64)>,
+    since: Option<Instant>,
+    steps: u32,
+}
+
+impl Run {
+    fn update(&mut self, now: Instant, at: f64) {
+        if let Some((then, last)) = self.clock {
+            let elapsed = now.saturating_duration_since(then);
+            if at == last && elapsed <= Duration::from_millis(500) {
+                return;
+            }
+            if playing_step(last, at, elapsed) {
+                self.since.get_or_insert(then);
+                self.steps = self.steps.saturating_add(1);
+            } else {
+                *self = Self::default();
+            }
+        }
+        self.clock = Some((now, at));
+    }
+
+    fn interval(&self) -> Option<(Instant, Instant)> {
+        self.since.zip(self.clock.map(|(last, _)| last))
+    }
+}
+
+/// What a viewer can have reached, as opposed to a last picture that libmpv
+/// finds on its own. The target lasts until a second of settled observations.
+#[derive(Default)]
+struct Course {
+    last: Option<f64>,
+    heading: Option<f64>,
+    sought: Option<Instant>,
+}
+
+impl Course {
+    fn near(&self, at: f64, length: f64) -> bool {
+        let short = length / 10.0;
+        let near = |from| (-short.min(15.0)..=short.min(5.0)).contains(&(at - from));
+        // During a break an unanswered seek to the very end cannot vouch
+        // for the last picture libmpv fetches on its own.
+        near(self.last.unwrap_or(0.0))
+            || self
+                .heading
+                .is_some_and(|target| target < length - 1.0 && near(target))
+    }
+}
+
+/// One open reader. All time arguments are on the same monotonic clock as
+/// Jellyfin's reads. Commands have serial numbers because an earlier restart
+/// can arrive after another seek has already been submitted.
+pub struct PlaybackClock {
+    location: String,
+    length: f64,
+    played: f64,
+    request: Option<Request>,
+    course: Course,
+    run: Run,
+    web_lost: bool,
+    false_end: bool,
+    dragging: bool,
+    resume_drag: bool,
+    resume_after_end: bool,
+    held_end: bool,
+    finished: bool,
+}
+
+impl PlaybackClock {
+    #[must_use]
+    pub fn new(location: String) -> Self {
+        Self {
+            location,
+            length: f64::INFINITY,
+            played: 0.0,
+            request: None,
+            course: Course::default(),
+            run: Run::default(),
+            web_lost: false,
+            false_end: false,
+            dragging: false,
+            resume_drag: false,
+            resume_after_end: false,
+            held_end: false,
+            finished: false,
+        }
+    }
+
+    fn broken(&self) -> bool {
+        self.web_lost || crate::jellyfin::broke_off(&self.location)
+    }
+
+    pub fn diagnostic(&mut self, message: &str) {
+        if crate::web_stream::is_web_address(&self.location)
+            && crate::web_stream::is_lost_connection(message)
+        {
+            self.web_lost = true;
+            self.run = Run::default();
+        }
+    }
+
+    fn duration(&mut self, duration: f64) {
+        if duration.is_finite() && duration > 0.0 {
+            self.length = duration;
+        }
+    }
+
+    pub fn ask(&mut self, id: u64, target: f64, opening: bool, now: Instant) {
+        if !target.is_finite() {
+            return;
+        }
+        // Even half a second back cancels a held end. The EOF tolerance is not a drag threshold.
+        if target < self.length {
+            self.resume_after_end |= self.held_end && self.resume_drag;
+            self.held_end = false;
+            self.finished = false;
+        }
+        self.request = Some(Request {
+            id,
+            target,
+            accepted: false,
+            moving: false,
+            failed: false,
+        });
+        self.course.sought = Some(now);
+        self.course.heading = Some(target);
+        self.run = Run::default();
+        self.false_end = false;
+        // Resume and Repeat One begin here, even before a first picture.
+        if opening {
+            self.played = target;
+            self.course.last = Some(target);
+        }
+    }
+
+    /// True if the displayed target must be withdrawn.
+    pub fn reply(&mut self, id: u64, accepted: bool) -> bool {
+        let Some(request) = self.request.as_mut().filter(|r| r.id == id) else {
+            return false;
+        };
+        request.accepted = accepted;
+        if !accepted {
+            self.request = None;
+            self.course.heading = None;
+            self.held_end = false;
+        }
+        !accepted
+    }
+
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.request.is_some()
+    }
+
+    #[must_use]
+    pub fn place(&self, now: Instant, leaving: bool) -> f64 {
+        let Some(request) = &self.request else {
+            return self.played;
+        };
+        let recent = self
+            .course
+            .sought
+            .is_some_and(|at| SeekUnderWay::since(at).is_place_on_leaving(now));
+        let gone =
+            !is_on_disk(&self.location) && (!leaving || !recent || request.failed || self.broken());
+        place_before_seek(gone, false, Some(self.played)).unwrap_or(request.target)
+    }
+
+    /// True when the new place should also move the visible thumb.
+    pub fn observe(&mut self, reading: Reading, now: Instant) -> bool {
+        let Reading {
+            at,
+            duration,
+            seeking,
+            eof,
+            restart,
+            paused,
+        } = reading;
+        self.duration(duration);
+        if !at.is_finite() || at < 0.0 {
+            return false;
+        }
+        if let Some(r) = &mut self.request {
+            if !r.accepted {
+                return false;
+            }
+            r.moving |= seeking || restart;
+            r.failed |= eof == Some(true);
+            if !r.moving && !r.failed {
+                return false;
+            }
+        }
+        let broken = self.broken();
+        if seeking || eof != Some(false) {
+            self.run = Run::default();
+            if eof == Some(true) && crate::jellyfin::broke_off(&self.location) {
+                self.false_end = true;
+            }
+            // A search for a last picture is not a seek of the viewer.
+            if seeking
+                && self.request.is_some()
+                && at < self.length - 1.0
+                && (!broken || self.course.near(at, self.length))
+            {
+                self.course.last = Some(at);
+            }
+            return false;
+        }
+        if paused {
+            self.run = Run::default();
+        } else {
+            self.run.update(now, at);
+        }
+        if self.false_end && broken {
+            return false;
+        }
+        let on_course = !broken || self.course.near(at, self.length);
+        if on_course {
+            self.course.last = Some(at);
+        }
+        if self
+            .course
+            .sought
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+        {
+            self.course.heading = None;
+        }
+        let tail = at > self.length - (self.length / 10.0).min(15.0);
+        let plays = self.run.interval().filter(|_| on_course || !tail);
+        crate::jellyfin::goes_on(&self.location, self.course.sought, plays);
+        let doubtful = self.broken() || self.request.as_ref().is_some_and(|r| r.failed);
+        if !may_report(doubtful, if on_course { self.run.steps } else { 0 }) {
+            return false;
+        }
+        self.played = at;
+        self.request = None;
+        if at < self.length - 1.0 {
+            self.finished = false;
+            self.held_end = false;
+        }
+        !self.dragging
+    }
+
+    /// The end can precede the last picture or follow it. The web reader must
+    /// show that the stream reached its tail as well as playing there. Cached
+    /// clock steps by themselves say nothing about a failed connection.
+    pub fn end(&mut self, duration: f64, read: i64, size: i64) -> bool {
+        self.duration(duration);
+        let near = self.length - 1.0;
+        let arrived = self.played >= near;
+        let web_complete =
+            arrived && size > 0 && read > 0 && size.saturating_sub(read) <= (size / 50).max(65_536);
+        if crate::jellyfin::broke_off(&self.location) || (self.web_lost && !web_complete) {
+            self.false_end = true;
+            self.held_end = false;
+            return false;
+        }
+        if let Some(r) = &mut self.request {
+            if r.target < near {
+                r.failed = true;
+                return false;
+            }
+        } else if !arrived {
+            return false;
+        }
+        self.web_lost = false; // at the end only, with both clock and byte evidence
+        if self.dragging {
+            self.held_end = true;
+            return false;
+        }
+        self.finish()
+    }
+
+    fn finish(&mut self) -> bool {
+        if self.finished || self.false_end {
+            return false;
+        }
+        self.played = self.length;
+        self.finished = true;
+        self.request = None;
+        self.held_end = false;
+        true
+    }
+
+    /// Release sends a final seek before ending the drag. It can only consume
+    /// a held end if the viewer has not moved away from the edge.
+    pub fn drag(&mut self, dragging: bool, paused: bool) -> (bool, bool) {
+        self.dragging = dragging;
+        if dragging {
+            self.resume_drag = !paused;
+            return (false, false);
+        }
+        let resume = std::mem::take(&mut self.resume_after_end);
+        let ended = self.held_end && !self.broken() && self.finish();
+        (ended, resume && !ended)
+    }
+}

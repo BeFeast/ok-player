@@ -192,6 +192,13 @@ public sealed partial class JellyfinService
             Observe(last.Position, last.Duration, playing);
     }
 
+    /// <summary>A confirmed end may be the first observation at the target of a seek.</summary>
+    public void ReachedEnd(double position, double duration, bool playing)
+    {
+        Observe(position, duration, playing);
+        ReachedEnd();
+    }
+
     /// <summary>The engine has nothing more to play. That is the end of the film only when the playhead is there:
     /// a broken connection looks the same.</summary>
     public void ReachedEnd()
