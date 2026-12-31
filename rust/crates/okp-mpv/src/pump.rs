@@ -1175,6 +1175,16 @@ fn is_last_load(shared: &PumpShared, entry: Option<i64>) -> bool {
     entry.is_none_or(|id| shared.entry_floor.load(Ordering::Acquire) <= id)
 }
 
+/// How long the server says the open file is, in bytes. The only place that asks libmpv for it.
+fn file_size(reader: &RawReader) -> Option<i64> {
+    named_size(reader.get_i64("file-size").ok().flatten())
+}
+
+/// A size that was lost with the connection, or never named, is none. libmpv 0.41 calls it 0.
+fn named_size(size: Option<i64>) -> Option<i64> {
+    size.filter(|bytes| *bytes > 0)
+}
+
 /// Whether the file that the snapshot tells of has not been closed.
 fn is_still_open(shared: &PumpShared, duration: Option<f64>) -> bool {
     let reader = shared.reader;
@@ -1195,7 +1205,7 @@ fn look_at_held_end(shared: &PumpShared) {
     let read = number("stream-pos");
     let playback = reader.playback_state().unwrap_or_default();
     let (clock, duration) = (playback.time_pos, playback.duration);
-    let size = number("file-size");
+    let size = file_size(&reader);
     {
         let mut snapshot = lock(&shared.snapshot);
         let searched = snapshot.web.searches(clock, duration);
@@ -1927,8 +1937,8 @@ fn recompute(shared: &Arc<PumpShared>, flags: RecomputeFlags, loaded: Option<i64
         playback_diagnostics.on_disk = location.is_some_and(is_on_disk);
         location.is_some_and(is_web_address)
     };
-    let [read, size] = ["stream-pos", "file-size"]
-        .map(|name| web.then(|| reader.get_i64(name).ok().flatten()).flatten());
+    let read = web.then(|| reader.get_i64("stream-pos").ok().flatten());
+    let (read, size) = (read.flatten(), web.then(|| file_size(&reader)).flatten());
     // A file that has just been closed has no size either, and that says nothing.
     let sized = web && (size.is_some() || is_still_open(shared, playback.duration));
     let subtitle_scale = reader.subtitle_scale().unwrap_or(1.0);
@@ -2378,6 +2388,18 @@ mod tests {
             assert_eq!(snapshot.web.end(), end);
             snapshot.ends_web(true, Some(600.0));
             assert_eq!((snapshot.web_end, snapshot.place), (end, place));
+        }
+    }
+
+    #[test]
+    fn a_size_of_nothing_is_no_size() {
+        for (told, size) in [
+            (None, None),
+            (Some(0), None),
+            (Some(-1), None),
+            (Some(9), Some(9)),
+        ] {
+            assert_eq!(named_size(told), size, "{told:?}");
         }
     }
 
