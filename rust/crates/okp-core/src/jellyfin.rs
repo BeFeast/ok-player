@@ -2,6 +2,7 @@
 //! session. Only an explicit credential request can return a secure-store
 //! grant. Secrets stay out of normal replies, history and persistent settings.
 
+mod copies;
 mod credential;
 mod direct;
 mod discover;

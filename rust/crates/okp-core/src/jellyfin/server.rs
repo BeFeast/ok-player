@@ -2,6 +2,7 @@
 //! No redirect or server-provided URL may move an authenticated request to
 //! another origin.
 
+use super::copies::FilmCopy;
 use super::tv_subtitles::Subtitles;
 use super::visibility::Visibility;
 use serde_json::Value;
@@ -694,43 +695,59 @@ impl Server {
             item.simple(),
             format.query
         );
-        let reader = Arc::clone(self);
+        let (reader, first) = (Arc::clone(self), session.clone());
         // Another copy of the film is another session with files of its own. The server deletes those
         // of a session a while after its end, also what the same one has written since.
-        let current = Arc::new(Mutex::new(Arc::new(session.clone())));
+        let asks = move |copy: &Arc<FilmCopy>| {
+            let (reader, copy) = (Arc::clone(&reader), Arc::clone(copy));
+            let session = session.clone();
+            move |path: &str, range: Option<&str>| {
+                let path = path.replace(&session, &copy.session);
+                // The header too: the server begins a copy for it as well.
+                if !path.contains("/hls1/main/") {
+                    return reader.tv_resource(&path, range);
+                }
+                let answer = copy.ask(|| reader.tv_resource(&path, range));
+                answer.unwrap_or(Err(Failure::Unavailable))
+            }
+        };
+        let first = Arc::new(FilmCopy::new(first));
+        let get = asks(&first);
+        let current = Arc::new(Mutex::new(first));
         let end = {
             let owner = Arc::clone(self);
             // Scope cancellation to this player even when a new session on the same device has
             // already started.
-            move |session: &str| {
-                let _ = owner
-                    .agent()
-                    .delete(format!("{}/Videos/ActiveEncodings", owner.base))
-                    .header("Authorization", owner.auth.clone())
-                    .query("deviceId", device.to_string())
-                    .query("playSessionId", session)
-                    .call();
+            move |copy: &FilmCopy| {
+                copy.end(|| {
+                    let answer = owner
+                        .agent()
+                        .delete(format!("{}/Videos/ActiveEncodings", owner.base))
+                        .header("Authorization", owner.auth.clone())
+                        .query("deviceId", device.to_string())
+                        .query("playSessionId", &copy.session)
+                        .call();
+                    match answer {
+                        Ok(_) => true,
+                        // Something in between can answer for a server that is away.
+                        Err(ureq::Error::StatusCode(status)) => status < 500,
+                        Err(_) => false,
+                    }
+                });
             }
         };
-        let (asked, stopped, ended) = (Arc::clone(&current), Arc::clone(&current), end.clone());
+        let (stopped, ended) = (Arc::clone(&current), end.clone());
         let anew: super::tv_proxy::Anew = Box::new(move || {
-            let next = Arc::new(Uuid::new_v4().simple().to_string());
+            let next = Arc::new(FilmCopy::new(Uuid::new_v4().simple().to_string()));
+            let get: Arc<super::tv_proxy::Get> = Arc::new(asks(&next));
             let before = std::mem::replace(&mut *current.lock().unwrap(), next);
+            before.close(); // what waits for it is decided again, and not sent there
             let ended = ended.clone();
             // The part that is waited for does not wait for this as well.
-            std::thread::Builder::new()
+            let end = std::thread::Builder::new()
                 .name("tv-hls-end".into())
-                .spawn(move || {
-                    ended(&before);
-                    // A part that was asked of this session and still waits makes the server begin a
-                    // copy there again, and nobody else would end that one.
-                    let since = Instant::now();
-                    while Arc::strong_count(&before) > 1 && since.elapsed().as_secs() < 60 {
-                        std::thread::sleep(Duration::from_millis(300));
-                        ended(&before);
-                    }
-                })
-                .ok()
+                .spawn(move || ended(&before));
+            (get, end.ok())
         });
         super::tv_proxy::Proxy::start(
             self.origin(),
@@ -742,13 +759,7 @@ impl Server {
                 anew: format.copies_video.then_some(anew),
             },
             subtitles,
-            move |path, range| {
-                let of = Arc::clone(&asked.lock().unwrap());
-                let path = path.replace(&session, &of);
-                // Held as long as a part is asked for, see above.
-                let _held = super::tv_parts::number(&path).map(|_| of);
-                reader.tv_resource(&path, range)
-            },
+            get,
             move || {
                 let session = Arc::clone(&stopped.lock().unwrap());
                 end(&session);

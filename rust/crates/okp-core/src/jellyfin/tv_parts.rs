@@ -131,7 +131,7 @@ impl Parts {
     }
 
     /// The address of another part than the one that `path` names.
-    fn address(&self, path: &str, part: usize) -> Option<String> {
+    pub(super) fn address(&self, path: &str, part: usize) -> Option<String> {
         let (before, rest) = path.split_once("hls1/main/")?;
         let (_, rest) = rest.split_once('.')?;
         let (kind, query) = rest.split_once('?').unwrap_or((rest, ""));
