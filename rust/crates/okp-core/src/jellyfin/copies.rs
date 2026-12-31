@@ -37,9 +37,14 @@ impl FilmCopy {
         (!self.over.load(Ordering::Acquire)).then(request)
     }
 
+    /// Nothing more is asked of it from here on.
+    pub(super) fn close(&self) {
+        self.over.store(true, Ordering::Release);
+    }
+
     /// Returns once the server has ended the copy. `tell` asks it to, and says whether it has heard.
     pub(super) fn end(&self, tell: impl Fn() -> bool) {
-        self.over.store(true, Ordering::Release);
+        self.close();
         let since = Instant::now();
         while !self.is_free() && since.elapsed() < MOST {
             tell();
@@ -102,6 +107,15 @@ mod tests {
         });
         assert_eq!(server.starts.load(Ordering::Acquire), 1);
         assert!(!server.runs.load(Ordering::Acquire));
+        assert!(copy.ask(|| ()).is_none());
+    }
+
+    /// The word to the server comes from another thread, which may be late.
+    #[test]
+    fn a_closed_copy_is_asked_for_nothing_before_the_server_hears_of_it() {
+        let copy = FilmCopy::new(String::new());
+        assert!(copy.ask(|| ()).is_some());
+        copy.close();
         assert!(copy.ask(|| ()).is_none());
     }
 

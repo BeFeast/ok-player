@@ -727,7 +727,12 @@ impl Server {
                         .query("deviceId", device.to_string())
                         .query("playSessionId", &copy.session)
                         .call();
-                    matches!(answer, Ok(_) | Err(ureq::Error::StatusCode(_)))
+                    match answer {
+                        Ok(_) => true,
+                        // Something in between can answer for a server that is away.
+                        Err(ureq::Error::StatusCode(status)) => status < 500,
+                        Err(_) => false,
+                    }
                 });
             }
         };
@@ -736,6 +741,7 @@ impl Server {
             let next = Arc::new(FilmCopy::new(Uuid::new_v4().simple().to_string()));
             let get: Arc<super::tv_proxy::Get> = Arc::new(asks(&next));
             let before = std::mem::replace(&mut *current.lock().unwrap(), next);
+            before.close(); // what waits for it is decided again, and not sent there
             let ended = ended.clone();
             // The part that is waited for does not wait for this as well.
             let end = std::thread::Builder::new()

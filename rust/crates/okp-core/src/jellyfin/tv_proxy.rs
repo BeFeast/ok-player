@@ -666,6 +666,14 @@ struct Attempt {
     get: Arc<Get>,
 }
 
+impl Attempt {
+    /// It waits as long as it takes, and begins no other copy.
+    fn patient_if(mut self, is_last: bool) -> Self {
+        self.patience = self.patience.filter(|_| !is_last);
+        self
+    }
+}
+
 #[allow(clippy::large_enum_variant)] // it is taken apart at once
 enum Answer {
     Came(Result<Response<ureq::Body>, Failure>),
@@ -761,7 +769,9 @@ impl Session {
         // Again for each copy that is begun meanwhile, for this part or for one beside it.
         let since = Instant::now();
         let mut next = self.first_attempt(part, begins, far);
-        for tries in 1..=TRIES {
+        // How often it has failed, and how often its copy was replaced.
+        let (mut failed, mut replaced) = (0, 0);
+        loop {
             let attempt = next.take();
             let Some(attempt) = attempt.or_else(|| self.attempt(part, begins, far)) else {
                 break;
@@ -787,7 +797,8 @@ impl Session {
                     }
                     Answer::Came(Err(_)) | Answer::Ended => false,
                     Answer::Anew(attempt) => {
-                        next = Some(attempt);
+                        replaced += 1;
+                        next = Some(attempt.patient_if(replaced >= TRIES));
                         continue;
                     }
                 },
@@ -798,7 +809,8 @@ impl Session {
                     Answer::Came(response) => answer = Some(response),
                     Answer::Ended => {}
                     Answer::Anew(attempt) => {
-                        next = Some(attempt);
+                        replaced += 1;
+                        next = Some(attempt.patient_if(replaced >= TRIES));
                         continue;
                     }
                 }
@@ -816,7 +828,8 @@ impl Session {
                 }
                 let is_wanted = asking.wants_again(part) && !self.done.load(Ordering::Acquire);
                 let can_begin = self.anew.is_some() || earlier.is_some();
-                if tries < TRIES && can_begin && is_wanted && since.elapsed() < TRIES_LAST {
+                failed += 1;
+                if failed < TRIES && can_begin && is_wanted && since.elapsed() < TRIES_LAST {
                     // It keeps its place. The server may not have begun yet, and the next one in
                     // line would begin the copy further on.
                     drop(asking);
@@ -836,15 +849,9 @@ impl Session {
             if has_come && earlier.is_none() {
                 return answer.unwrap_or(Err(Failure::Unavailable));
             }
-            if !asking.wants_again(part) {
+            replaced += 1;
+            if replaced > TRIES || !asking.wants_again(part) {
                 break;
-            }
-        }
-        // A copy that was begun for this part, and it is not asked for any more.
-        if let Some(attempt) = next {
-            let mut asking = self.asking.lock().unwrap();
-            if asking.restarts == attempt.restarts {
-                self.lose(&mut asking);
             }
         }
         Err(Failure::Unavailable)
@@ -2577,6 +2584,17 @@ mod tests {
             assert!(wanted.join().unwrap(), "the player hears nothing of it");
         });
         assert_eq!(film.asked(), ["39", "39", "40"]);
+    }
+
+    /// Failures and new copies are counted apart: the last try may be the one that begins a copy.
+    #[test]
+    fn a_copy_that_was_begun_after_failures_is_asked_for_its_part() {
+        let film = Copying::start(even_keys(), 0.0, 4, Duration::ZERO);
+        assert!(film.plays(0) && film.plays(1) && film.plays(2));
+        film.asked();
+        film.fails.store(TRIES - 1, Ordering::Release);
+        assert!(film.plays(20));
+        assert_eq!(film.asked(), ["20", "20", "20", "20", "anew", "20"]);
     }
 
     /// Where the server has begun is not known then, and what waits may be in any order.
