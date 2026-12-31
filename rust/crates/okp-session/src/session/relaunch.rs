@@ -99,6 +99,9 @@ pub(super) struct Relaunch {
     left_unread: Vec<PathBuf>,
     // The saved queue being read is one around such a page.
     reads_page: bool,
+    // The disk has such a queue, and this launch has not shown it: it is still being read, could not
+    // be, or came when something else waited already.
+    page_unshown: bool,
     // Up Next around the page as a private session found it. It comes back, and the page waits
     // again, once nothing of that session is open.
     public_queue: Option<KeptQueue>,
@@ -177,7 +180,7 @@ impl Relaunch {
     /// A slow read of a queue around a YouTube page. The test sends what it found.
     #[cfg(test)]
     pub(super) fn start_reading_page(&mut self) -> mpsc::Sender<Read> {
-        self.reads_page = true;
+        (self.reads_page, self.page_unshown) = (true, true);
         self.start_read()
     }
 
@@ -228,6 +231,7 @@ impl Relaunch {
     /// for that must not come back on the next launch.
     pub(super) fn replaced(&mut self, public: bool) {
         self.restoring = None;
+        self.page_unshown &= !public;
         if !public {
             self.cancel_but_page();
         } else if self.waiting.is_some() || self.waited.is_some() {
@@ -254,6 +258,27 @@ impl Relaunch {
                 let _ = queue_resume::forget_play_next(profile);
             }
         }
+    }
+
+    /// What waited for Play is gone, and its document with it. A saved queue that this launch has not
+    /// shown is another one, and stays on the disk.
+    fn clear_page(&self) {
+        let slots: &[Slot] = if self.page_unshown {
+            &[]
+        } else if self.has_unshown() {
+            &[Slot::YouTube]
+        } else {
+            &SLOTS
+        };
+        self.clear(slots);
+    }
+
+    /// The disk has a queue that this launch has not shown. Only what plays replaces it.
+    fn has_unshown(&self) -> bool {
+        self.unshown.is_some()
+            || self.waited.is_some()
+            || self.waiting.is_some()
+            || self.page_unshown
     }
 
     /// Something may open, but nothing does yet: a link may be refused or only add to Up Next,
@@ -320,6 +345,7 @@ impl Relaunch {
         self.restoring = None;
         self.unshown = None;
         self.waited = None;
+        self.page_unshown = false;
         self.clear(&SLOTS);
     }
 }
@@ -370,6 +396,7 @@ impl State {
                             row.clone_from(front);
                         }
                         self.relaunch.public_queue = Some(queue);
+                        self.playlist.films_stay_behind();
                     } else {
                         self.films_wait_aside();
                     }
@@ -532,7 +559,7 @@ impl State {
             let Ok(Some(stored)) = queue_resume::waiting(profile, Slot::YouTube) else {
                 return DispatchResult::NoOp {};
             };
-            self.relaunch.reads_page = true;
+            (self.relaunch.reads_page, self.relaunch.page_unshown) = (true, true);
             Box::new(move || stored.read())
         } else {
             let (document, stored) = match queue_resume::claim(profile) {
@@ -572,6 +599,8 @@ impl State {
         self.history.can_resume()
             && self.machine.machine().snapshot().source.is_none()
             && !self.playlist.is_reading()
+            // Something waits for Play already, and nothing opens over it by itself.
+            && self.relaunch.page.is_none()
     }
 
     pub(super) fn poll_relaunch(&mut self, engine: &dyn Engine) {
@@ -595,6 +624,7 @@ impl State {
         let mut left = std::mem::take(&mut self.relaunch.left_unread).into_iter();
         match result {
             Ok(Read::Stale) => {
+                self.relaunch.page_unshown = false;
                 if let Some(document) = self.relaunch.unshown.take() {
                     let _ = document.take_away();
                 }
@@ -657,6 +687,7 @@ impl State {
 
     /// Show the queue around a YouTube page. Nothing opens, and YouTube is asked for nothing.
     fn show_page(&mut self, queue: ResumeQueue) {
+        self.relaunch.page_unshown = false;
         let (rows, position) = (queue.unavailable_jellyfin_rows(), queue.position);
         let known = !queue.play_next_rows().is_empty();
         self.playlist.restored(queue, rows, &self.history);
@@ -797,6 +828,10 @@ impl State {
     /// wait for Play as a YouTube page does: Up Next and Home show them, and a quit keeps them.
     /// Those of a private session wait until it ends, and are written nowhere.
     pub(super) fn films_wait(&mut self) {
+        // What a private session itself had in front has played or gone.
+        if self.relaunch.public_queue.is_none() && self.playlist.list().is_empty() {
+            self.relaunch.page = None;
+        }
         if self.relaunch.page.is_some() || !self.playlist.list().is_empty() {
             return;
         }
@@ -894,10 +929,7 @@ impl State {
         if !queue.forget_films(&self.playlist.films_named()) {
             self.relaunch.public_queue = None;
             self.relaunch.page = None;
-            // A saved queue that this launch has not shown is another one, and stays on the disk.
-            let unshown = self.relaunch.unshown.is_some() || self.relaunch.waited.is_some();
-            let slots: &[Slot] = if unshown { &[Slot::YouTube] } else { &SLOTS };
-            self.relaunch.clear(slots);
+            self.relaunch.clear_page();
             return;
         }
         let front = queue.list().current().cloned();
@@ -956,7 +988,7 @@ impl State {
         } else {
             self.relaunch.page = None;
             if !self.history.is_private() {
-                self.relaunch.clear(&SLOTS);
+                self.relaunch.clear_page();
             }
         }
     }
@@ -990,8 +1022,8 @@ impl State {
             && public
             && core.snapshot().source.as_ref() == Some(row)
         {
-            self.relaunch.page = None;
-            self.relaunch.clear(&SLOTS);
+            // A saved queue that was not shown is replaced, as by any other open.
+            self.relaunch.discard();
         }
     }
 
@@ -1750,9 +1782,13 @@ impl Session {
             let mut state = lock(&self.shared.state);
             let forgotten = state.relaunch.forgotten;
             let waiting = state.relaunch.waiting.clone().filter(|_| !forgotten);
-            let page = state.capture_page();
+            // Not over a queue on the disk that this launch has not shown.
+            // One that waits for its account is saved again below.
+            let relaunch = &state.relaunch;
+            let unshown =
+                relaunch.unshown.is_some() || relaunch.waited.is_some() || relaunch.page_unshown;
+            let page = state.capture_page().filter(|_| !unshown);
             let films = state.capture_films();
-            let unshown = state.relaunch.unshown.is_some() || state.relaunch.waited.is_some();
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
             // A queue that still waits for Jellyfin authorization is saved
@@ -1772,7 +1808,7 @@ impl Session {
                     .then(|| state.capture_unopened_page())
                     .flatten()
             });
-            // Not over a queue on the disk that this launch has not shown.
+            // They are no reason to give that queue up either.
             let films = films.filter(|_| capture.is_none() && !unshown && !queue_incomplete);
             let (waits, capture) = (waits || films.is_some(), capture.or(films));
             // A replacement owns the final rename. Leave any pending document

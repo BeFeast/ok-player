@@ -2224,6 +2224,13 @@ impl SessionPlaylist {
         }
     }
 
+    /// A private session begins, and these rows stay in sight. Those without their account follow nothing
+    /// that is opened in it. The others lose their marks when it puts the queue back.
+    pub(crate) fn films_stay_behind(&mut self) {
+        self.added
+            .retain(|url, _| !okp_core::jellyfin::is_resume_placeholder(url));
+    }
+
     /// None of them is played any more.
     pub(crate) fn forget_waiting(&mut self) {
         self.closed();
