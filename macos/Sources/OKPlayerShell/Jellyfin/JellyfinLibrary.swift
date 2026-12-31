@@ -685,18 +685,29 @@ final class JellyfinLibrary {
         return .init(account: preferenceProfile, item: item, edition: edition)
     }
 
-    /// The viewer signed out of this account, and nothing of it stays here. Not when it has only expired.
-    @ObservationIgnored var accountSignedOut: ((String) -> Void)?
-    /// The account that was here last. A sign-in can be forgotten while its server is away.
-    /// Also after a launch that did not reach the server.
-    private var lastProfile: String? {
-        get { sortStore?.lastProfile ?? knownProfile }
-        set {
-            knownProfile = newValue
-            sortStore?.lastProfile = newValue
-        }
-    }
+    /// The viewer signed out of this account, and nothing of it stays here. Not when it has only expired. False
+    /// when its files could not even be marked for removal.
+    @ObservationIgnored var accountSignedOut: ((String) -> Bool)?
+    /// The account that is here, or was until its sign-in ended.
     @ObservationIgnored private var knownProfile: String?
+
+    /// Whose sign-in the Keychain has. It can be forgotten in a launch that did not reach its server, and it need
+    /// not be the account that was used last.
+    private func keychainHas(_ profile: String?) { sortStore?.savedProfile = profile }
+
+    private func leaves(_ account: String) {
+        guard accountSignedOut?(account) == false else { return }
+        sortStore?.leftProfiles.append(account)
+        sessionNotice = "Signed out. The subtitles kept for this account could not be removed yet. The next launch tries again."
+    }
+
+    /// Those of an earlier launch that could not be marked then.
+    func removeLeftAccounts() {
+        guard let sortStore, let accountSignedOut else { return }
+        let left = sortStore.leftProfiles
+        guard !left.isEmpty else { return }
+        sortStore.leftProfiles = left.filter { !accountSignedOut($0) }
+    }
 
     func subtitleChoicesRemain() { problem = "The saved subtitle choices could not be removed." }
 
@@ -986,6 +997,7 @@ final class JellyfinLibrary {
         sessionStore.forget { [weak self, generation = sessionGeneration] success in
             guard let self else { return }
             defer { signInWriteCompleted() }
+            if success { keychainHas(nil) }
             guard generation == sessionGeneration, !privateSession, !success else { return }
             sessionNotice = "Couldn’t remove the old Jellyfin sign-in from Keychain."
         }
@@ -1005,6 +1017,7 @@ final class JellyfinLibrary {
             defer { signInWriteCompleted() }
             guard generation == sessionGeneration, !privateSession else { return }
             usingSavedLogin = success
+            if success { keychainHas(knownProfile) }
             if !success { sessionNotice = "Signed in for this session only. Couldn’t save the Jellyfin sign-in in Keychain." }
         }
         send(["action": "credential"]) { [weak self] reply in
@@ -1100,7 +1113,12 @@ final class JellyfinLibrary {
 
     private func policyApplied(_ reply: JellyfinReply, showsAdult: Bool, roots: Set<String>) {
         preferenceProfile = privateSession ? nil : reply.preferenceProfile
-        if let preferenceProfile { lastProfile = preferenceProfile }
+        if let preferenceProfile {
+            knownProfile = preferenceProfile
+            // Before this account keeps anything new.
+            if sortStore?.leftProfiles.contains(preferenceProfile) == true { removeLeftAccounts() }
+            if restoring { keychainHas(preferenceProfile) }
+        }
         viewingAvailable = !privateSession && reply.viewing == true
         playlistProfile = viewingAvailable ? reply.playlistProfile : nil
         viewingWritable = viewingAvailable && reply.writable == true
@@ -2543,11 +2561,11 @@ final class JellyfinLibrary {
         }
         // "Forget sign-in" while the server is away: the account that would have come back does not.
         if discard, user == nil { accountEnds += 1 }
-        let left = discard && byViewer ? lastProfile : nil
+        let left = !discard || !byViewer ? nil : user != nil ? knownProfile : sortStore?.savedProfile ?? knownProfile
         reset()
         if let left {
-            lastProfile = nil
-            accountSignedOut?(left)
+            knownProfile = nil
+            leaves(left)
         }
         if discard { forgetSignIn() }
         send(["action": "logout"]) { _ in }

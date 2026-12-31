@@ -4813,6 +4813,18 @@ impl LibrarySurface {
         }
     }
 
+    /// As before the sign-in has come back: nobody knows the account.
+    #[cfg(test)]
+    pub(crate) fn hide_account(&self) -> (Option<String>, Option<String>) {
+        (self.account.take(), self.model.borrow_mut().user.take())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_account(&self, (account, user): (Option<String>, Option<String>)) {
+        self.model.borrow_mut().user = user;
+        *self.account.borrow_mut() = account;
+    }
+
     /// Whose subtitle choices those for the open film are.
     pub(crate) fn subtitle_film(&self, open: &SubtitleListing) -> SubtitleFilm {
         let (Some(item), Some(edition)) = (&open.item, &open.edition) else {

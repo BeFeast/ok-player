@@ -78,11 +78,12 @@ extension PlayerApp {
         }
         jellyfinLibrary.accountSignedOut = { [weak self] account in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self else { return false }
                 self.jellyfinStoredSubtitles.forget()
-                self.jellyfinSubtitleMemory.removeStored(account: account)
+                return self.jellyfinSubtitleMemory.removeStored(account: account)
             }
         }
+        jellyfinLibrary.removeLeftAccounts()
         jellyfinLibrary.viewingChanged = { [weak self] in
             guard let self, !shuttingDown else { return }
             // A film can play before its account is known.

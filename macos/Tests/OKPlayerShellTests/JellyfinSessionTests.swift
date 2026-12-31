@@ -31,6 +31,18 @@ private final class MemorySignIn: JellyfinSessionStore {
     }
 }
 
+/// It gives the saved sign-in out, and neither removes it nor saves another one.
+private final class KeychainThatRefuses: JellyfinSessionStore {
+    let session: JellyfinSavedSession
+    var refuses = false
+
+    init(_ session: JellyfinSavedSession) { self.session = session }
+
+    func read(_ completion: @escaping (Result<JellyfinSavedSession?, Error>) -> Void) { completion(.success(session)) }
+    func save(_ session: JellyfinSavedSession, completion: @escaping (Bool) -> Void) { completion(!refuses) }
+    func forget(_ completion: @escaping (Bool) -> Void) { completion(!refuses) }
+}
+
 final class JellyfinSessionTests: XCTestCase {
     private let saved = JellyfinSavedSession(server: "https://video.example.org/base", credential: "opaque-grant")
 
@@ -177,41 +189,69 @@ final class JellyfinSessionTests: XCTestCase {
         let name = "stored-subtitles-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
-        func library(expires: Bool = false, away: Bool = false) -> JellyfinLibrary {
+        var left: [String] = []
+        var removes = true
+        func library(_ account: String, expires: Bool = false, away: Bool = false) -> JellyfinLibrary {
             var policies = 0
-            let library = JellyfinLibrary { request, reply in
+            let library = JellyfinLibrary { [saved] request, reply in
                 switch request["action"] as? String {
                 case "login", "restore": reply(away ? JellyfinReply(error: "Unavailable") : JellyfinReply(user: "Viewer"))
+                case "credential": reply(JellyfinReply(server: saved.server, credential: saved.credential))
                 case "visibility":
                     policies += 1
                     reply(expires && policies > 1 ? JellyfinReply(error: "Expired", expired: true)
-                        : JellyfinReply(preferenceProfile: "account"))
+                        : JellyfinReply(preferenceProfile: account))
                 default: reply(JellyfinReply(items: []))
                 }
             }
             library.sortStore = JellyfinSortStore(defaults: defaults)
+            library.accountSignedOut = { left.append($0); return removes }
             return library
         }
-        var left: [String] = []
+        func signIn(_ library: JellyfinLibrary) {
+            library.server = saved.server
+            library.username = "Viewer"
+            library.connect(password: "fixture-password")
+            XCTAssertEqual(library.user, "Viewer")
+        }
 
-        let expired = library(expires: true)
-        expired.accountSignedOut = { left.append($0) }
-        expired.server = saved.server
-        expired.username = "Viewer"
-        expired.connect(password: "fixture-password")
-        XCTAssertEqual(expired.user, "Viewer")
+        let expired = library("anna", expires: true)
+        signIn(expired)
         expired.setShowAdult(true)
         XCTAssertNil(expired.user, "it has ended")
         XCTAssertEqual(left, [])
 
-        let away = library(away: true)
-        away.accountSignedOut = { left.append($0) }
-        away.configureSignInStore(MemorySignIn(saved))
+        // The Keychain has the sign-in of Anna, and is locked when Boris signs in. His is not saved.
+        let keychain = MemorySignIn(saved)
+        library("anna").configureSignInStore(keychain)
+        let locked = KeychainThatRefuses(saved)
+        let boris = library("boris")
+        boris.configureSignInStore(locked)
+        locked.refuses = true
+        boris.signOut()
+        left = []
+        JellyfinSortStore(defaults: defaults).savedProfile = "anna"
+        signIn(boris)
+        XCTAssertEqual(JellyfinSortStore(defaults: defaults).savedProfile, "anna")
+
+        let away = library("anna", away: true)
+        away.configureSignInStore(locked)
         XCTAssertNil(away.user)
         away.signOut()
-        XCTAssertEqual(left, ["account"], "the viewer forgot the sign-in")
-        away.signOut()
-        XCTAssertEqual(left, ["account"])
+        XCTAssertEqual(left, ["anna"], "that sign-in was forgotten, and not the one of the last account")
+
+        // The disk is full. The next launch tries again.
+        left = []
+        removes = false
+        let full = library("carla")
+        signIn(full)
+        full.signOut()
+        XCTAssertNotNil(full.sessionNotice)
+        XCTAssertEqual(JellyfinSortStore(defaults: defaults).leftProfiles, ["carla"])
+        removes = true
+        library("nobody").removeLeftAccounts()
+        XCTAssertEqual(left, ["carla", "carla"])
+        XCTAssertEqual(JellyfinSortStore(defaults: defaults).leftProfiles, [])
     }
 
     func testLockedStoreAndOfflineServerRetainGrantButRevocationForgetsIt() {
