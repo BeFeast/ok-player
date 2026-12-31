@@ -287,7 +287,10 @@ impl RemoteCatalogue {
         wide: bool,
     ) -> Result<Vec<u8>, ApiError> {
         let plan = self.jellyfin(host, |client| client.plan_picture(item, wide))?;
-        let data = in_turn(TURN, || plan.fetch()).ok_or_else(no_picture)?;
+        let data = in_turn(TURN, || plan.fetch()).map_err(|reason| match reason {
+            RemoteFailure::Unavailable(message) => unavailable(message),
+            _ => no_picture(),
+        })?;
         self.jellyfin(host, |client| client.finish_picture(item, &plan, data))
             .map_err(|error| match error.status {
                 404 => no_picture(),

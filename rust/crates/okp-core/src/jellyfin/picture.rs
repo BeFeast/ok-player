@@ -46,6 +46,7 @@ impl Drop for Permit<'_> {
 
 #[derive(PartialEq)]
 struct Version {
+    source: Option<String>,
     kind: &'static str,
     tag: Option<String>,
     photo: bool,
@@ -67,6 +68,9 @@ impl Version {
         };
         let field = if wide { "backdropTag" } else { "artworkTag" };
         Self {
+            source: row
+                .and_then(|r| r["coverSource"].as_str())
+                .map(str::to_owned),
             kind,
             tag: row.and_then(|r| r[field].as_str()).map(str::to_owned),
             photo: row.is_some_and(|r| r["kind"] == "Photo"),
@@ -127,24 +131,32 @@ impl Picture {
             && self.version == Version::of(catalogue, &self.id, self.wide)
     }
 
-    pub(crate) fn fetch(&self) -> Option<Download> {
+    pub(crate) fn fetch(&self) -> Result<Download, super::remote::RemoteFailure> {
+        use super::remote::RemoteFailure;
+
         let _permit = if self.wide {
             BACKDROPS.take()
         } else {
             COVERS.take()
         };
-        if self.server.stopped() || !Arc::ptr_eq(&self.server.visibility().ok()?, &self.policy) {
-            return None;
+        if self.server.stopped() || !Arc::ptr_eq(&self.server.visibility()?, &self.policy) {
+            return Err(RemoteFailure::Unknown);
         }
         let path = self
             .cache
             .as_ref()
             .and_then(|cache| cache.path(&self.id, self.version.tag.as_deref()?).ok());
         if let Some(bytes) = path.as_deref().and_then(posters::read) {
-            return Some(Download { bytes, write: None });
+            return Ok(Download { bytes, write: None });
         }
-        let bytes = download_artwork(&self.server, &self.id, self.version.kind, self.wide).ok()?;
-        Some(Download { bytes, write: path })
+        let source = self.version.source.as_deref().unwrap_or(&self.id);
+        let bytes = download_artwork(&self.server, source, self.version.kind, self.wide).map_err(
+            |error| match error {
+                Failure::Unavailable | Failure::RateLimited => RemoteFailure::from(error),
+                _ => RemoteFailure::Unknown,
+            },
+        )?;
+        Ok(Download { bytes, write: path })
     }
 }
 
@@ -204,12 +216,14 @@ impl Jellyfin {
         }
         drop(session);
         let downloads = if let [one] = plans.as_slice() {
-            vec![one.fetch()]
+            vec![one.fetch().ok()]
         } else {
             std::thread::scope(|scope| {
                 let workers: Vec<_> = plans
                     .iter()
-                    .map(|plan| std::thread::Builder::new().spawn_scoped(scope, || plan.fetch()))
+                    .map(|plan| {
+                        std::thread::Builder::new().spawn_scoped(scope, || plan.fetch().ok())
+                    })
                     .collect();
                 workers
                     .into_iter()

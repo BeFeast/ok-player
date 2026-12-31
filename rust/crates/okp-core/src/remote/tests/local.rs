@@ -84,6 +84,13 @@ impl Server {
                 }
                 reader.read_exact(&mut vec![0; length]).unwrap();
                 asked.lock().unwrap().push(line.trim().to_owned());
+                if line.contains("/Images/") && image_delay.load(Ordering::Relaxed) == u64::MAX {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
                 if line.contains("/Images/") && image_delay.load(Ordering::Relaxed) > 0 {
                     let wait = image_delay.load(Ordering::Relaxed);
                     let active = active.clone();
@@ -1520,6 +1527,16 @@ fn picture_wait_keeps_other_covers_when_one_title_leaves_the_shelf() {
         assert!(result["images"][hex(FILM)].is_null());
         assert!(result["images"][hex(OTHER_FILM)].is_string(), "{result}");
     });
+}
+
+#[test]
+fn picture_wait_reports_a_server_outage_instead_of_a_missing_poster() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = pictured(u64::MAX);
+    let (phone, _) = Phone::new(&server, folder.path(), &[1], false);
+    let page = phone.browse("jellyfin.movies");
+    let response = phone.answer(&json!({"artwork":{"path":page["items"][0]["artwork"]}}));
+    assert_eq!(response["error"]["code"], "unavailable", "{response}");
 }
 
 #[test]

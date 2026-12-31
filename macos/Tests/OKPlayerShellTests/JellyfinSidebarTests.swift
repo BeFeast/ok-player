@@ -131,4 +131,57 @@ final class JellyfinSidebarTests: XCTestCase {
         XCTAssertTrue(library.navigator.favorites.isEmpty)
         XCTAssertNil(library.navigator.firstMatch)
     }
+
+    /// A reload gives each library a new object under the same id and in the same place. SwiftUI reports a
+    /// control only when it has changed, so the row must say whose it is.
+    @MainActor
+    func testARowInTheSamePlaceAfterAReloadBelongsToTheNewLibrary() throws {
+        _ = NSApplication.shared
+        var nodes = try roots()
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "logout": reply(JellyfinReply())
+            case "children": reply(JellyfinReply(entries: []))
+            case "visibility", "refresh", "libraries": reply(JellyfinReply(libraries: nodes))
+            default: reply(JellyfinReply(items: []))
+            }
+        }
+        library.connect(password: "fixture")
+        var controls: [String: HistoryControl] = [:]
+        library.directoryControls = { controls = $0 }
+        defer { library.directoryControls = nil }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 660),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: JellyfinView(library: library, close: {}, play: { _, _ in }))
+        host.sizingOptions = []
+        window.contentView = host
+        func settle() {
+            let deadline = Date().addingTimeInterval(0.22)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while Date() < deadline
+        }
+        settle()
+        let old = library.libraries[0]
+        let before = try XCTUnwrap(controls["root:r0"])
+        XCTAssertEqual(before.owner, ObjectIdentifier(old))
+        nodes = try roots()
+        library.refresh()
+        settle()
+        let new = library.libraries[0]
+        XCTAssertTrue(new === nodes[0])
+        let after = try XCTUnwrap(controls["root:r0"])
+        XCTAssertEqual(after.frame, before.frame)
+        XCTAssertEqual(after.owner, ObjectIdentifier(new))
+        before.activate?()
+        XCTAssertNil(library.directory, "a library that is gone is not opened")
+        after.activate?()
+        XCTAssertTrue(library.directory?.node === new)
+        library.signOut()
+    }
 }

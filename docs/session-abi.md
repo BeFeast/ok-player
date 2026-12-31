@@ -139,9 +139,16 @@ A position before the start of the media (a negative `resume_from` or absolute
 
 The snapshot carries `status`, `source`, `time_pos`, `duration`, `volume`,
 `mute`, `speed`, `subtitle_delay`, `tracks`, `chapters`, `end_reason`, `title`,
-`video` (`width`, `height`, `display_aspect`), `buffering`, `cache_ahead` and
-`seeking`. While `seeking` is true, `time_pos` is where the player is going and
-not yet a place: a server can still refuse it, so a shell does not keep it.
+`video` (`width`, `height`, `display_aspect`), `buffering`, `cache_ahead`,
+`seeking`, `presented` and `picture_kept`. While `seeking` is true, `time_pos` is where the
+player is going and not yet a place: a server can still refuse it, so a shell
+does not keep it. `presented` is true once the engine has shown the first frame
+of this source or begun its sound. Before that, a surface can still hold the
+picture of the source before, so a shell does not show it. It stays true through
+a seek and a pause. `picture_kept` says that the picture from before is of this
+same source, opened again right behind itself, as Repeat does. A shell that
+shows it may go on until `presented`. Another source in between, `close` and a
+switch of the private session end it.
 
 The golden documents in `rust/crates/okp-session/fixtures/` (the playlist's
 are the `playlist-*.json` ones) pin every shape and every enum value. Change

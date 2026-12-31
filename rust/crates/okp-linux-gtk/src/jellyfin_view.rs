@@ -385,6 +385,7 @@ struct Folder {
     filter_locally: bool,
     /// A page waiting for member checks does not own the next-page cursor.
     partial: std::collections::BTreeMap<u64, String>,
+    reload_folder: bool,
     /// The page at `next` is on its way.
     loading: bool,
     /// The text of the filter here, kept while a folder inside covers this page. That of the page
@@ -2735,6 +2736,7 @@ impl LibrarySurface {
             next: Some(0),
             filter_locally: false,
             partial: Default::default(),
+            reload_folder: false,
             loading: false,
             filter: String::new(),
             since: None,
@@ -2764,6 +2766,7 @@ impl LibrarySurface {
             }
             library.entries.clear();
             library.partial.clear();
+            library.reload_folder = false;
             library.next = Some(0);
             library.loading = false;
             model.path.truncate(1);
@@ -3028,12 +3031,21 @@ impl LibrarySurface {
         self.read_folder_page(None);
     }
 
-    fn read_folder_page(&self, retry: Option<u64>) {
+    fn read_folder_page(&self, mut retry: Option<u64>) {
         let (request, id, offset) = {
             let mut model = self.model.borrow_mut();
             let Some(folder) = model.path.last_mut().filter(|folder| !folder.loading) else {
                 return;
             };
+            if folder.reload_folder
+                && retry.is_some_and(|offset| folder.partial.contains_key(&offset))
+            {
+                folder.entries.clear();
+                folder.partial.clear();
+                folder.reload_folder = false;
+                folder.next = Some(0);
+                retry = None;
+            }
             let Some(offset) = retry.or(folder.next) else {
                 return;
             };
@@ -3089,6 +3101,7 @@ impl LibrarySurface {
                     let entries = reply["entries"].as_array().cloned().unwrap_or_default();
                     folder.partial.remove(&offset);
                     if let Some(why) = reply["missing"].as_str() {
+                        folder.reload_folder |= reply["reloadFolder"] == true;
                         folder.partial.insert(offset, why.to_owned());
                     }
                     if retry.is_none() {
@@ -3293,6 +3306,7 @@ impl LibrarySurface {
             next: Some(0),
             filter_locally: false,
             partial: Default::default(),
+            reload_folder: false,
             loading: false,
             filter: String::new(),
             since: None,
@@ -3479,8 +3493,11 @@ impl LibrarySurface {
         }
         let incomplete = self.model.borrow().path.last().and_then(|folder| {
             for (&offset, why) in &folder.partial {
-                let button =
-                    gtk::Button::with_label(&format!("Try again from item {}", offset + 1));
+                let button = if folder.reload_folder {
+                    gtk::Button::with_label("Reload folder")
+                } else {
+                    gtk::Button::with_label(&format!("Try again from item {}", offset + 1))
+                };
                 button.set_tooltip_text(Some(why));
                 button.add_css_class("okp-library-secondary-btn");
                 let me = self.me.borrow().clone();
@@ -3500,6 +3517,9 @@ impl LibrarySurface {
                     }
                 });
                 self.retry_pages.append(&button);
+                if folder.reload_folder {
+                    break;
+                }
             }
             folder
                 .partial
@@ -6145,6 +6165,7 @@ mod tests {
             next: Some(FOLDER_READ_AHEAD + 1),
             filter_locally: true,
             partial: Default::default(),
+            reload_folder: false,
             loading: false,
             filter: String::new(),
             since: None,
@@ -6175,6 +6196,7 @@ mod tests {
             next: Some(0),
             filter_locally: false,
             partial: Default::default(),
+            reload_folder: false,
             loading: true,
             filter: String::new(),
             since: None,

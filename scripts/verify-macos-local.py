@@ -1445,10 +1445,12 @@ def media_information_fixtures(ffmpeg, video, provenance):
 
 
 def track_fixtures(ffmpeg, video, provenance):
-    # Saturated bars keep neutral-white subtitle glyphs independently measurable.
+    # Saturated bars keep neutral-white subtitle glyphs independently measurable. They follow the colour
+    # wheel: where two of them meet the picture mixes them, and yellow beside blue gave a line that was
+    # nearly white (#1938).
     bars = ",".join(f"drawbox=x={320 * column}:y=0:w=320:h=1080:color={color}:t=fill"
-                    for column, color in enumerate(("0xff1900", "0x00da00", "0xffeb00", "0x1414f8",
-                                                    "0xff00ff", "0x00deec")))
+                    for column, color in enumerate(("0xff1900", "0xffeb00", "0x00da00", "0x00deec",
+                                                    "0x1414f8", "0xff00ff")))
     sources = ["-f", "lavfi", "-i", f"color=c=black:s=1920x1080:r=24:d=18,{bars}"]
     subtitles = []
     for name, text in (("embedded-en", "EMBEDDED EN line one"), ("embedded-ru", "RU"),
@@ -2019,8 +2021,8 @@ def lrclib_fixture(folder):
 
         def do_GET(self):
             parsed = urlsplit(self.path)
-            if parsed.path == "/control/release-slow":
-                slow_gate.set()
+            if parsed.path in {"/control/release-slow", "/control/hold-slow"}:
+                slow_gate.set() if parsed.path.endswith("release-slow") else slow_gate.clear()
                 self.send_response(204)
                 self.end_headers()
                 return
@@ -2634,7 +2636,11 @@ def run_process(executable, scenario, video, profile, output, folder, appearance
                 return {**result, "status": "error", "error": "LRCLIB requests lacked the required OK Player User-Agent"}
             def count(path, track):
                 return sum(1 for req in requests if req["path"] == path and req["query"].get("track_name") == track)
-            if (count("/api/get", "Midnight Echo") != 1
+            # Cancelled, cancelled by the next track, cancelled by Private Session, and asked again after it.
+            # Without Cancel the first of them is still in flight at the next track.
+            if (count("/api/get", "Slow Signal") != (3 if negative_control else 4)
+                    or count("/api/search", "Slow Signal") != 0
+                    or count("/api/get", "Midnight Echo") != 1
                     or count("/api/search", "Midnight Echo") != 0
                     or count("/api/get", "Harbor Drift") != 1
                     or count("/api/search", "Harbor Drift") != 1

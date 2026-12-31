@@ -456,6 +456,40 @@ fn page_rows(page: &Value, offset: u32) -> Result<(&[Value], u32, Option<u32>), 
     Ok((rows, end, next))
 }
 
+enum SetCheck {
+    Empty,
+    Visible(Option<(Uuid, String, u64)>),
+}
+
+impl SetCheck {
+    // Reuse the member already checked for display. This grants neither
+    // playback nor a separate artwork request for the member.
+    fn visible(row: &Value, id: Uuid, policy: &Visibility, generation: u64) -> Self {
+        let cover = field(&row["ImageTags"], "Primary")
+            .ok()
+            .filter(|_| row["Type"] == "Movie" && policy.permits_poster(row))
+            .map(|tag| {
+                (
+                    id,
+                    crate::sha256sums::sha256_hex(format!("{id}:{tag}").as_bytes()),
+                    generation,
+                )
+            });
+        Self::Visible(cover)
+    }
+
+    fn cover(&self, node: &mut Value) {
+        if node["artwork"] != true
+            && let Self::Visible(Some((id, tag, generation))) = self
+        {
+            node["artwork"] = true.into();
+            node["artworkTag"] = tag.clone().into();
+            node["coverSource"] = id.simple().to_string().into();
+            node["coverGeneration"] = (*generation).into();
+        }
+    }
+}
+
 /// A BoxSet has no physical library of its own. Read its members by page, without
 /// issuing grants, and stop at the first title whose ancestry permits display.
 fn visible_set(
@@ -465,7 +499,7 @@ fn visible_set(
     seen: &mut HashSet<Uuid>,
     depth: usize,
     stopped: &AtomicBool,
-) -> Result<bool, Failure> {
+) -> Result<SetCheck, Failure> {
     if depth >= MAX_DEPTH || seen.len() >= MAX_COUNTED || !seen.insert(set) {
         return Err(Failure::InvalidReply);
     }
@@ -474,6 +508,7 @@ fn visible_set(
     // A member that could not be checked at all leaves the set itself
     // unchecked, not empty, unless another member proves it visible.
     let mut unchecked = false;
+    let mut playlist = false;
     loop {
         if stopped.load(Ordering::Acquire) {
             return Err(Failure::Unavailable);
@@ -486,11 +521,14 @@ fn visible_set(
             ("limit", &PAGE_SIZE.to_string()),
             ("enableTotalRecordCount", "true"),
             ("enableUserData", "false"),
-            ("enableImages", "false"),
+            ("enableImages", "true"),
+            ("enableImageTypes", "Primary"),
+            ("imageTypeLimit", "1"),
             ("fields", "Genres,Tags,CustomRating,ParentId"),
         ])?;
         let (members, _, next) = page_rows(&page, offset)?;
         for member in members {
+            let generation = visibility.folders().set();
             let Some(child) = id(member) else { continue };
             if child == set && member["Type"] == "BoxSet" {
                 return Err(Failure::InvalidReply);
@@ -502,9 +540,16 @@ fn visible_set(
             {
                 continue;
             }
+            if member["Type"] == "Playlist" {
+                // A playlist has no physical ancestry. Keep looking for a movie cover.
+                playlist = true;
+                continue;
+            }
             if member["Type"] == "BoxSet" {
-                if visible_set(server, visibility, child, seen, depth + 1, stopped)? {
-                    return Ok(true);
+                if let proof @ SetCheck::Visible(_) =
+                    visible_set(server, visibility, child, seen, depth + 1, stopped)?
+                {
+                    return Ok(proof);
                 }
                 continue;
             }
@@ -521,14 +566,14 @@ fn visible_set(
                 && visibility.folders().set() > 0
                 && !visibility.folders().hides_some()
             {
-                return Ok(true);
+                return Ok(SetCheck::visible(member, child, visibility, generation));
             }
             if stopped.load(Ordering::Acquire) {
                 return Err(Failure::Unavailable);
             }
             visibility.prepare_found(server, std::slice::from_ref(member))?;
             if visibility.permits_found(member) {
-                return Ok(true);
+                return Ok(SetCheck::visible(member, child, visibility, generation));
             }
             if visibility.ancestry_unchecked(child) {
                 unchecked = true;
@@ -536,10 +581,12 @@ fn visible_set(
             }
         }
         let Some(start) = next else {
-            return if unchecked {
+            return if playlist {
+                Ok(SetCheck::Visible(None))
+            } else if unchecked {
                 Err(Failure::AncestryRefused)
             } else {
-                Ok(false)
+                Ok(SetCheck::Empty)
             };
         };
         offset = start;
@@ -552,7 +599,7 @@ fn check_sets(
     server: &Server,
     visibility: &Visibility,
     ids: &[Uuid],
-) -> Result<HashMap<Uuid, bool>, Failure> {
+) -> Result<HashMap<Uuid, SetCheck>, Failure> {
     let answers = std::sync::Mutex::new(HashMap::new());
     let checked = super::in_turn(server.patience, || {
         Visibility::probe_parallel(
@@ -952,11 +999,14 @@ impl Libraries {
                 continue;
             }
             match checked.get(id) {
-                Some(true) => {
+                Some(proof @ SetCheck::Visible(_)) => {
                     grants.push(*id);
-                    entries.push(node.clone());
+                    let mut node = node.clone();
+                    proof.cover(&mut node);
+                    visibility.folders().prove(*id);
+                    entries.push(node);
                 }
-                Some(false) => {}
+                Some(SetCheck::Empty) => {}
                 None => remaining.push((*id, node.clone())),
             }
         }
@@ -1151,6 +1201,34 @@ impl Libraries {
                             && visibility.not_denied(p))
                 })
         };
+        let folders = visibility.folders();
+        let virtual_list =
+            |row: &Value| matches!(row["Type"].as_str(), Some("BoxSet" | "Playlist"));
+        let mut unchecked = HashSet::new();
+        if !music && folders.waiting() {
+            let start = std::time::Instant::now();
+            folders.wait_in_flight(server, std::time::Duration::from_secs(2));
+            if folders.waiting() {
+                let pending = rows.iter().filter(|row| {
+                    in_scope(row)
+                        && visibility.permits_child(row)
+                        && !virtual_list(row)
+                        && id(row).is_some_and(|child| child != parent && child != root)
+                });
+                let left = std::time::Duration::from_secs(5).saturating_sub(start.elapsed());
+                match super::in_turn(left, || visibility.verify_children(server, pending)) {
+                    Ok(missing) => unchecked = missing,
+                    Err(Failure::Unavailable | Failure::RateLimited) if folders.waiting() => {
+                        return Err(Failure::FoldersUnavailable);
+                    }
+                    Err(Failure::Unavailable | Failure::RateLimited) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let hidden = |row: &Value| {
+            !((music || virtual_list(row)) && folders.waiting()) && folders.hides_row(row)
+        };
         // Folder metadata never tells whether the members themselves carry adult labels.
         let check_members = !visibility.shows_all();
         let mut requested = HashSet::new();
@@ -1159,6 +1237,7 @@ impl Libraries {
             .filter(|row| {
                 check_members
                     && row["Type"] == "BoxSet"
+                    && !hidden(row)
                     && in_scope(row)
                     && visibility.permits_child(row)
             })
@@ -1169,7 +1248,7 @@ impl Libraries {
         let mut missing = Vec::new();
         let needs_proof = |row: &Value| {
             visibility.restricted()
-                && row["Type"] != "BoxSet"
+                && !virtual_list(row)
                 && (scope.virtual_parent
                     || row["LocationType"] == "Virtual"
                     || display_parent(row) != Some(parent))
@@ -1183,6 +1262,7 @@ impl Libraries {
             rows.iter().filter(|row| {
                 in_scope(row)
                     && needs_proof(row)
+                    && !id(row).is_some_and(|child| unchecked.contains(&child))
                     && id(row).is_some_and(|child| child != parent && child != root)
             }),
         )?;
@@ -1198,7 +1278,7 @@ impl Libraries {
             && scope.virtual_parent
             && !visibility.restricted()
             && !visibility.shows_all();
-        if gathers {
+        if gathers && !folders.waiting() {
             visibility.prepare_found(server, rows)?;
         }
         let mut entries = Vec::new();
@@ -1213,14 +1293,18 @@ impl Libraries {
             if child == parent
                 || child == root
                 || !visibility.permits_child(row)
-                || (gathers && row["Type"] != "BoxSet" && !visibility.permits_found(row))
+                || hidden(row)
+                || unchecked.contains(&child)
+                || (gathers && !virtual_list(row) && !visibility.permits_found(row))
                 || !in_scope(row)
                 || (needs_proof(row)
                     && !visibility
                         .proven_root(child)
                         .is_some_and(|matched| matched == root || aggregate))
                 || !seen.insert(child)
-                || (check_members && row["Type"] == "BoxSet" && sets.get(&child) == Some(&false))
+                || (check_members
+                    && row["Type"] == "BoxSet"
+                    && matches!(sets.get(&child), Some(SetCheck::Empty)))
             {
                 continue;
             }
@@ -1236,6 +1320,12 @@ impl Libraries {
                 if check_members && row["Type"] == "BoxSet" && !sets.contains_key(&child) {
                     missing.push((child, node));
                     continue;
+                }
+                if row["Type"] == "BoxSet"
+                    && let Some(proof) = sets.get(&child)
+                {
+                    proof.cover(&mut node);
+                    folders.prove(child);
                 }
                 if let Some(&count) = counts.get(&child) {
                     node["itemCount"] = count.into();
@@ -1382,6 +1472,11 @@ impl Libraries {
         let mut reply =
             json!({"entries":entries, "nextOffset":next, "sortable":!(songs || scope.ordered)});
         describe_missing(&mut reply, missing.len());
+        if !unchecked.is_empty() {
+            reply["missing"] =
+                "Some items could not be checked. Reload this folder to try again.".into();
+            reply["reloadFolder"] = true.into();
+        }
         if reader == Reader::Viewer && !music {
             if offset == 0 {
                 self.pending.retain(|&(r, p, _), _| (r, p) != key);

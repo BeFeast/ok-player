@@ -117,8 +117,15 @@ pub fn run() -> Result<()> {
     #[cfg(target_os = "macos")]
     let _claim = adapter::claim(staging.path())?;
     drop(preparing);
-    let payload = feed.stage(&release, staging.path())?;
-    let prepared = old.prepare(&payload, &release)?;
+    #[cfg(target_os = "linux")]
+    let only_restart = old.only_needs_restart(&release)?;
+    #[cfg(not(target_os = "linux"))]
+    let only_restart = false;
+    let prepared = if only_restart {
+        PathBuf::new()
+    } else {
+        old.prepare(&feed.stage(&release, staging.path())?, &release)?
+    };
     // From here the player's commands decide; closing stdin no longer aborts at once.
     *staging_guard.lock().unwrap_or_else(PoisonError::into_inner) =
         Stage::Staged(staging.path().to_owned(), release.build.to_string());
@@ -207,6 +214,10 @@ pub fn run() -> Result<()> {
     }
     if !adapter::wait_for_exit(&player)? {
         return Err("OK Player did not quit in time. The update was left untouched.".into());
+    }
+    #[cfg(target_os = "linux")]
+    if only_restart {
+        return old.open_installed(&release, staging.path());
     }
     if let Err(error) = old.apply(prepared, &release, staging) {
         old.reopen_after_failure(&error.to_string())?;
@@ -449,11 +460,15 @@ fn install_lock(path: &Path) -> Result<File> {
     Err("Another OK Player process is using the installation.".into())
 }
 
-fn await_startup(mut child: Child, receipt: &Path, release: &Release) -> Result<()> {
+fn await_startup(child: Child, receipt: &Path, release: &Release) -> Result<()> {
     let expected = format!("{}\n{}\n", release.build, release.source);
+    await_receipt(child, receipt, |text| text == expected)
+}
+
+fn await_receipt(mut child: Child, receipt: &Path, expected: impl Fn(&str) -> bool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        if fs::read_to_string(receipt).is_ok_and(|value| value == expected) {
+        if fs::read_to_string(receipt).is_ok_and(|value| expected(&value)) {
             return Ok(());
         }
         if child.try_wait()?.is_some() {

@@ -13,6 +13,29 @@ extension VerifyRun {
               snapshot.source == source, snapshot.status == .paused else {
             throw VerifyError("Jellyfin did not keep the paused movie in the corner")
         }
+        try await waitForPicture("the paused movie in the corner of the library")
+    }
+
+    /// A film is seen from its own first frame, and that comes when the engine and the layer are ready for it.
+    /// `swaps` says nothing of it: it counts the frames as well that a layer does not keep yet.
+    /// How long it took goes into the report: a viewer sees nothing for that time.
+    func waitForPicture(_ step: String) async throws {
+        let start = ProcessInfo.processInfo.systemUptime
+        do {
+            try await wait(step) { self.app.video?.isSeen == true }
+            interactionChecks.append(["name": "picture", "step": step,
+                                      "waited_ms": Int((ProcessInfo.processInfo.systemUptime - start) * 1000)])
+        } catch let error as VerifyError {
+            throw VerifyError("\(error.localizedDescription) \(pictureState)", blocked: error.blocked)
+        }
+    }
+
+    /// Late or never: `presented` is the word of the engine, `drawn` that of the layer.
+    private var pictureState: String {
+        guard let video = app.video else { return "no video view" }
+        return "status=\(snapshot.status.rawValue) presented=\(snapshot.presented) size=\(snapshot.video != nil) " +
+            "hasVideo=\(video.hasVideo) drawn=\(video.showsFrame) layerHidden=\(video.videoLayer.isHidden) " +
+            "opacity=\(video.videoLayer.opacity) frame=\(video.frame.size) swaps=\(swaps)"
     }
 
     func returnFromJellyfinWithCommandJ(_ window: NSWindow, to source: MediaSource) async throws {
@@ -35,17 +58,29 @@ extension VerifyRun {
               app.osc.seekDetails?.sourceGeneration == generation, app.jellyfinLibrary.user == "Viewer" else {
             throw VerifyError("Command-J lost the paused movie or signed-in session")
         }
-        guard movieVisibleWithoutWelcome, !app.osc.isHiddenOrHasHiddenAncestor else {
-            throw VerifyError("Command-J did not restore the movie and player controls")
+        try await waitForPicture("Command-J restored the picture of the movie")
+        let wrong = whatCoversTheMovie + (app.osc.isHiddenOrHasHiddenAncestor ? ["the player controls are hidden"] : [])
+        guard wrong.isEmpty else {
+            throw VerifyError("Command-J did not restore the movie and player controls: \(wrong.joined(separator: ", "))")
         }
         let name = source.isJellyfinStream ? "jellyfin-toggle-direct-play" : "jellyfin-toggle-search"
         interactionChecks.append(["name": name, "status": snapshot.status.rawValue, "welcome": app.history.showsWelcome])
     }
 
-    private var movieVisibleWithoutWelcome: Bool {
-        !app.history.showsWelcome && app.history.welcomeView.isHidden && app.history.shelfView.isHidden &&
-            app.history.firstRun.isHidden && app.history.historyPane.isHidden && !app.isBrowsingLibrary &&
-            app.video?.isHiddenOrHasHiddenAncestor == false && app.video?.videoLayer.isHidden == false
+    /// What is wrong when the movie is not to be seen alone, by name.
+    private var whatCoversTheMovie: [String] {
+        let history = app.history
+        let checks: [(isWrong: Bool, name: String)] = [
+            (history.showsWelcome, "Welcome is shown"),
+            (!history.welcomeView.isHidden, "the Welcome view is there"),
+            (!history.shelfView.isHidden, "the shelf is there"),
+            (!history.firstRun.isHidden, "the first-run card is there"),
+            (!history.historyPane.isHidden, "the History pane is there"),
+            (app.isBrowsingLibrary, "the library is open"),
+            (app.video?.isHiddenOrHasHiddenAncestor != false, "the video view is hidden"),
+            (app.video?.isSeen != true, "the picture is not seen (\(pictureState))"),
+        ]
+        return checks.filter { $0.isWrong }.map { $0.name }
     }
 
     /// Reproduce switching sources through an idle shelf in a fullscreen Space.
@@ -75,7 +110,7 @@ extension VerifyRun {
         }
         do {
             try await wait("local movie before fullscreen") {
-                isFixture(self.snapshot.source) && self.app.video?.hasVideo == true && self.swaps > before
+                isFixture(self.snapshot.source) && self.app.video?.isSeen == true && self.swaps > before
             }
         } catch {
             throw VerifyError("Local movie before fullscreen: status=\(snapshot.status.rawValue) " +
@@ -121,8 +156,11 @@ extension VerifyRun {
         try await wait("Escape restored the movie window") { exited && !controller.window.isInFullscreen }
         try await Task.sleep(nanoseconds: 350_000_000)
         window.contentView?.layoutSubtreeIfNeeded()
-        guard snapshot.source == movie, snapshot.status == .paused, movieVisibleWithoutWelcome
-        else { throw VerifyError("Movie and idle surfaces overlapped after Escape") }
+        let wrong = whatCoversTheMovie
+        guard snapshot.source == movie, snapshot.status == .paused, wrong.isEmpty else {
+            throw VerifyError("Movie and idle surfaces overlapped after Escape: status=\(snapshot.status.rawValue) " +
+                              "sameMovie=\(snapshot.source == movie) \(wrong.joined(separator: ", "))")
+        }
         try await captureMovieSurface(window, "jellyfin-return")
     }
 

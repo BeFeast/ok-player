@@ -450,6 +450,60 @@ fn a_refused_film_keeps_no_other_from_opening_after_a_quit() {
     ));
 }
 
+/// The film in front is hidden by the rules of the viewer. The one behind it is of a profile that nobody
+/// has signed in with yet. Play can open neither, and both go on waiting.
+#[test]
+fn play_past_a_refused_film_changes_nothing_when_the_next_one_waits_for_its_account() {
+    for quit in [false, true] {
+        let player = Player::new();
+        let (session, _) = player.starts(true);
+        player.adds(&session, SECOND);
+        player.adds(&session, LABELLED);
+        quits(session);
+        let root = player.root.path();
+        let viewers = root.join("queue-resume-viewers.json");
+        let of: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&fs::read_to_string(&viewers).unwrap()).unwrap();
+        let profile = of.into_keys().next().unwrap();
+        fs::remove_file(&viewers).unwrap();
+        let text = fs::read_to_string(video_document(root)).unwrap();
+        let (front, second) = text.split_at(text.rfind(&profile).unwrap());
+        let second = second.replacen(&profile, &"8".repeat(64), 1);
+        fs::write(video_document(root), format!("{front}{second}")).unwrap();
+        player.library.lock().unwrap().adult = false;
+        player.library.lock().unwrap().policy(false);
+
+        let (session, engine) = player.starts(true);
+        let waits_behind_a_refused_one = || {
+            let rows = playlist(&session).items;
+            let front = rows.first().map(|it| it.source.to_item());
+            let second = rows.get(1).map(|it| it.source.location.clone());
+            front.is_some_and(|it| crate::playlist::is_refused(&it))
+                && second.is_some_and(|it| okp_core::jellyfin::is_resume_placeholder(&it))
+        };
+        assert!(wait_for(waits_behind_a_refused_one));
+        assert!(waits(&session));
+        session.drain_events();
+        let before = playlist(&session);
+        assert_eq!(before.items.len(), 2);
+
+        let result = session.dispatch(&Command::TogglePause {});
+        assert_eq!(playlist(&session), before, "{result:?}");
+        assert_eq!(result, DispatchResult::NoOp {});
+        assert!(!opened(&engine));
+        let said = format!("{:?}", session.drain_events());
+        assert!(said.contains("waits for its sign-in"), "{said}");
+        assert!(!said.contains("Skipped"), "{said}");
+        if quit {
+            quits(session);
+            let text = fs::read_to_string(video_document(root)).unwrap();
+            let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(saved["paths"].as_array().unwrap().len(), 2, "{text}");
+            assert_eq!(saved["index"], 0);
+        }
+    }
+}
+
 /// The saved queue names a profile that nobody has signed in with in this run. Only the file beside it
 /// can say whose it is.
 #[test]

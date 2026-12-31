@@ -64,6 +64,13 @@ fn waits_for_account(stream: &str) -> bool {
     okp_core::jellyfin::is_resume_placeholder(stream)
 }
 
+/// The same for a row that is not known to be another viewer's.
+fn waits_for_own_account(row: &PlaylistItem) -> bool {
+    row.url().is_some_and(|url| {
+        waits_for_account(url) && !okp_core::jellyfin::is_row_of_another_viewer(url)
+    })
+}
+
 fn authorize(
     authorizer: &JellyfinAuthorizer,
     refs: &[queue_resume::JellyfinRef],
@@ -1603,6 +1610,9 @@ impl State {
         let Some(open) = next.and_then(|index| self.playlist.jump(index)) else {
             return self.play_page(engine, position); // it says why it does not open
         };
+        if waits_for_own_account(open.item()) {
+            return self.goes_on_waiting(); // with the page in front, which is refused
+        }
         let place = self.place_of(open.item());
         self.relaunch.page = Some((open.item().clone(), place));
         self.user_open_serial = self.user_open_serial.wrapping_add(1);
@@ -1622,6 +1632,9 @@ impl State {
         let Some(open) = index.and_then(|index| self.playlist.jump(index)) else {
             return DispatchResult::NoOp {};
         };
+        if self.keeps_waiting(open.item()) {
+            return self.goes_on_waiting();
+        }
         self.user_open_serial = self.user_open_serial.wrapping_add(1);
         // A film of the library has its place in the library, not in the queue.
         let place = match open.item() {
@@ -1636,6 +1649,24 @@ impl State {
             let _ = engine.forward(&Command::SetPaused { paused: false }, 0);
         }
         result
+    }
+
+    /// Whether `row` cannot open yet, while the film in front waits for the same: the server has not
+    /// answered, or its account is not signed in. An open would fail for sure, and take the place and
+    /// the queue with it. The film opens when the rows get their addresses, which are asked for again.
+    pub(super) fn keeps_waiting(&self, row: &PlaylistItem) -> bool {
+        let page = self.relaunch.page.as_ref();
+        let front_waits = page.is_some_and(|(page, _)| waits_for_own_account(page));
+        (front_waits || self.relaunch.waiting.is_some()) && waits_for_own_account(row)
+    }
+
+    /// The answer to Play then: nothing changes, and the rows are asked for again.
+    pub(super) fn goes_on_waiting(&mut self) -> DispatchResult {
+        self.relaunch.asks_again = true;
+        self.queue.push(Event::Notice {
+            text: "This Jellyfin title waits for its sign-in and server".to_owned(),
+        });
+        DispatchResult::NoOp {}
     }
 
     pub(super) fn page_place(&self) -> Option<f64> {

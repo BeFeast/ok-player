@@ -385,31 +385,80 @@ extension VerifyRun {
                     panel.syncedRowButtons.first?.line.text == "Sidecar always wins over cache"
             }
 
-            // 3) Private Session suppresses online lookup completely (zero network requests).
+            // 3) Private Session on the playing track: the lookup in flight is cancelled at once, its late
+            //    answer is dropped, and nothing new is asked.
+            try await triggerLoopbackControl(baseURL.appendingPathComponent("control/hold-slow"))
+            app.application(NSApp, open: [options.fixture])
+            try await wait("slow track is open again with the lookup button") {
+                self.snapshot.source?.location == self.options.fixture.path &&
+                    (self.snapshot.status == .playing || self.snapshot.status == .paused) &&
+                    music.isActive && lyrics.isShown &&
+                    panel.displayedSource?.location == self.options.fixture.path &&
+                    panel.displayedState == .missing && panel.displayed.canLookupOnline && !panel.lookupButton.isHidden
+            }
+            _ = client.dispatch(.setPaused(paused: false))
+            try await wait("slow track is playing again") { self.snapshot.status == .playing }
+            panel.lookupButton.performClick(nil)
+            try await wait("slow lookup in flight before Private Session") {
+                panel.displayedState == .loading && panel.displayed.lookupInFlight && !panel.cancelButton.isHidden
+            }
+            guard let start = snapshot.timePos else { throw VerifyError("No clock before Private Session") }
+            func hidesLookup() -> Bool {
+                client.store.privateSession && snapshot.source?.location == options.fixture.path && lyrics.isShown &&
+                    controls.lyricsShown && !panel.isHidden && panel.displayedState == .missing &&
+                    panel.displayed.privateSession && !panel.displayed.canLookupOnline &&
+                    !panel.displayed.lookupInFlight && panel.lookupButton.isHidden && panel.cancelButton.isHidden &&
+                    panel.syncedRowButtons.isEmpty && panel.plainRowLabels.isEmpty
+            }
+            let changed = ProcessInfo.processInfo.systemUptime
             _ = client.dispatch(.history(action: .setPrivate(enabled: true)))
-            try await wait("Private Session closed the previous track and Lyrics") {
-                client.store.privateSession && self.snapshot.source == nil && self.app.history.showsWelcome &&
-                    !lyrics.isShown && panel.isHidden && panel.displayedState == .unavailable
-            }
-            app.application(NSApp, open: [miss])
-            try await wait("private track opened in Compact Music") {
-                self.snapshot.source?.location == miss.path && music.isActive && lyrics.canToggle &&
-                    (self.snapshot.status == .playing || self.snapshot.status == .paused)
-            }
-            controls.lyrics.performClick(nil)
-            try await wait("private session hides online lookup control") {
-                self.snapshot.source?.location == miss.path && lyrics.isShown && controls.lyricsShown &&
-                    !panel.isHidden && panel.displayedSource?.location == miss.path &&
-                    panel.displayedState == .missing &&
-                    panel.displayed.privateSession &&
-                    !panel.displayed.canLookupOnline &&
-                    panel.lookupButton.isHidden
-            }
+            try await wait("Private Session cancelled the lookup of the playing track") { hidesLookup() }
+            let hiddenAfter = ProcessInfo.processInfo.systemUptime - changed
+            if hiddenAfter > 0.5 { recordLyricsFailure("lyrics_lookup:private_session_delay") }
             let rejected = lyrics.requestOnlineLookup()
             if case .rejected(let reason, _) = rejected, reason == .unavailable {
                 interactionChecks.append(["name": "lyrics-private-lookup", "rejection": reason.rawValue,
-                                          "panel_visible": lyrics.isShown, "lookup_hidden": panel.lookupButton.isHidden])
+                                          "panel_visible": lyrics.isShown, "lookup_hidden": panel.lookupButton.isHidden,
+                                          "hidden_after": hiddenAfter])
             } else {
+                recordLyricsFailure("lyrics_lookup:private_session_block")
+            }
+            try await triggerLoopbackControl(baseURL.appendingPathComponent("control/release-slow"))
+            try await Task.sleep(nanoseconds: 400_000_000)
+            if !hidesLookup() || cachesLyrics("Late stale slow track lyrics") {
+                recordLyricsFailure("lyrics_lookup:private_late_answer")
+            }
+            guard snapshot.status == .playing, let now = snapshot.timePos, now > start, now < start + 8 else {
+                throw VerifyError("Private Session interrupted the playing track")
+            }
+
+            // 4) The same track, public again: the lookup is offered and answers.
+            _ = client.dispatch(.history(action: .setPrivate(enabled: false)))
+            try await wait("the lookup is offered again after Private Session") {
+                !client.store.privateSession && self.snapshot.source?.location == self.options.fixture.path &&
+                    self.snapshot.status == .playing && panel.displayedState == .missing &&
+                    !panel.displayed.privateSession && panel.displayed.canLookupOnline && !panel.lookupButton.isHidden
+            }
+            panel.lookupButton.performClick(nil)
+            try await wait("the lookup after Private Session answers") {
+                panel.displayedState == .synced && panel.displayedOrigin == .lrclibExact &&
+                    panel.syncedRowButtons.first?.line.text == "Late stale slow track lyrics"
+            }
+            guard cachesLyrics("Late stale slow track lyrics") else {
+                throw VerifyError("The cache check does not find lyrics that were just saved")
+            }
+
+            // 5) A track opened inside Private Session has no online lookup either.
+            _ = client.dispatch(.history(action: .setPrivate(enabled: true)))
+            app.application(NSApp, open: [miss])
+            try await wait("private session hides online lookup control") {
+                client.store.privateSession && self.snapshot.source?.location == miss.path && music.isActive &&
+                    lyrics.isShown && controls.lyricsShown && !panel.isHidden &&
+                    panel.displayedSource?.location == miss.path && panel.displayedState == .missing &&
+                    panel.displayed.privateSession && !panel.displayed.canLookupOnline &&
+                    panel.lookupButton.isHidden
+            }
+            if case .rejected(let reason, _) = lyrics.requestOnlineLookup(), reason == .unavailable {} else {
                 recordLyricsFailure("lyrics_lookup:private_session_block")
             }
 
@@ -420,21 +469,34 @@ extension VerifyRun {
             try await captureLyrics(name, expected: expected, window: window, video: video, prefix: "lyrics_lookup")
 
         case .closeMedia:
-            try await performWindowStep(step)
-            if lyrics.isShown || !panel.isHidden || panel.displayedState != .unavailable ||
-                !panel.syncedRowButtons.isEmpty || !panel.plainRowLabels.isEmpty {
-                recordLyricsFailure("lyrics_lookup:close_cleanup")
+            // File > Close Media on the private track. The public track comes back paused when that
+            // session ends, and is closed as well.
+            for isPrivate in [true, false] {
+                try await performWindowStep(step)
+                if lyrics.isShown || !panel.isHidden || panel.displayedState != .unavailable ||
+                    !panel.syncedRowButtons.isEmpty || !panel.plainRowLabels.isEmpty {
+                    recordLyricsFailure("lyrics_lookup:close_cleanup")
+                }
+                guard isPrivate else { break }
+                _ = client.dispatch(.history(action: .setPrivate(enabled: false)))
+                try await wait("the public track is back, paused") {
+                    !client.store.privateSession && self.snapshot.status == .paused &&
+                        self.snapshot.source?.location == self.options.fixture.path
+                }
             }
-            // Leaving Private Session also closes media. Exercise File > Close
-            // Media on the active private track before restoring normal mode.
-            _ = client.dispatch(.history(action: .setPrivate(enabled: false)))
-            try await wait("normal session restored after Close Media") {
+            try await wait("normal session after Close Media") {
                 !client.store.privateSession && self.snapshot.source == nil && self.app.history.showsWelcome
             }
 
         default:
             throw VerifyError("Unsupported Lyrics Lookup step \(step.action.rawValue)")
         }
+    }
+
+    private func cachesLyrics(_ line: String) -> Bool {
+        let cache = options.profile.appendingPathComponent("cache")
+        let files = FileManager.default.enumerator(at: cache, includingPropertiesForKeys: nil)
+        return files?.contains { ($0 as? URL).flatMap { try? Data(contentsOf: $0) }?.range(of: Data(line.utf8)) != nil } ?? false
     }
 
     private func triggerLoopbackControl(_ url: URL) async throws {

@@ -110,6 +110,154 @@ fn films_behind_a_film_that_closes_come_back_after_a_private_session() {
     }
 }
 
+fn opens(engine: &FakeState) -> usize {
+    let commands = engine.forwarded();
+    let opens = commands
+        .iter()
+        .filter(|it| matches!(it, Command::Open { .. }));
+    opens.count()
+}
+
+/// What a viewer does to start the film at `index` of the queue that waits, or to pass it.
+fn plays(session: &Session, index: usize) -> Vec<Command> {
+    let row = playlist(session).items[index].source.clone();
+    vec![
+        Command::TogglePause {},
+        Command::SetPaused { paused: false },
+        Command::Playlist {
+            action: PlaylistAction::Jump { index },
+        },
+        Command::Open {
+            source: row.clone(),
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        },
+        Command::History {
+            action: HistoryAction::Open {
+                source: row,
+                resume_from: None,
+            },
+        },
+        Command::Playlist {
+            action: PlaylistAction::Next {},
+        },
+    ]
+}
+
+/// #1890: the server says nothing when the private session ends. The film waits for it, and Play, which
+/// comes first, opens nothing: not the place nor the queue may go with an open that has to fail.
+#[test]
+fn play_before_the_server_answers_keeps_the_film_at_its_place() {
+    for quit in [false, true] {
+        for command in 0..6 {
+            let said = format!("quit: {quit}, command {command}");
+            let player = Player::new();
+            let (session, engine) = plays_a_film(&player);
+            let rows = titles(&session);
+            mac_private(&player, &session, true);
+            session.dispatch(&private(false));
+            player.library.lock().unwrap().fails(503);
+            assert!(
+                wait_for(|| playlist(&session).waiting_at == Some(77)),
+                "{said}"
+            );
+            let before = opens(&engine);
+            let command = plays(&session, 0).swap_remove(command);
+            let result = session.dispatch(&command);
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(opens(&engine), before, "{said}: {result:?}");
+            assert_eq!(result, DispatchResult::NoOp {}, "{said}");
+            assert_eq!(playlist(&session).waiting_at, Some(77), "{said}");
+            assert_eq!(playlist(&session).items.len(), 2, "{said}");
+            if quit {
+                quits(session);
+                let text = fs::read_to_string(shared(player.root.path())).unwrap();
+                let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(saved["position"], 77.0, "{said}");
+                player.library.lock().unwrap().fails(0);
+                let (session, engine) = player.starts(true);
+                assert_back(&session, &engine, &rows, 0);
+            } else {
+                player.library.lock().unwrap().fails(0);
+                assert_back(&session, &engine, &rows, 0);
+            }
+        }
+    }
+}
+
+/// The same after an ordinary quit: the next start does not reach the server. With a file in the queue
+/// Up Next shows the rows meanwhile.
+#[test]
+fn play_after_a_start_without_the_server_keeps_the_film_at_its_place() {
+    for with_a_file in [false, true] {
+        for quit in [false, true] {
+            let said = format!("file: {with_a_file}, quit: {quit}");
+            let player = Player::new();
+            let (session, engine) = player.starts(true);
+            if with_a_file {
+                player.opens_a_file(&session, &engine);
+            }
+            player.adds(&session, SECOND);
+            player.adds(&session, FILM);
+            let index = usize::from(with_a_file);
+            session.dispatch(&plays(&session, index).swap_remove(2));
+            report_loaded(&session, &engine);
+            let rows = titles(&session);
+            assert_eq!(rows[index], "Film", "{said}");
+            quits(session);
+
+            player.library.lock().unwrap().fails(503);
+            let (session, engine) = player.starts(true);
+            assert!(
+                wait_for(|| lock(&session.shared.state).relaunch.holding()),
+                "{said}"
+            );
+            thread::sleep(Duration::from_millis(100));
+            let shown = playlist(&session).items.len();
+            assert_eq!(shown, if with_a_file { 3 } else { 0 }, "{said}");
+            let mut commands = vec![Command::TogglePause {}];
+            if with_a_file {
+                // The row is not a page here, so nothing on the screen opens its address.
+                commands = plays(&session, index);
+                commands.retain(|it| !matches!(it, Command::Open { .. } | Command::History { .. }));
+                assert_eq!(commands.len(), 4);
+            }
+            for command in commands {
+                let result = session.dispatch(&command);
+                thread::sleep(Duration::from_millis(20));
+                assert_eq!(opens(&engine), 0, "{said}: {command:?} {result:?}");
+            }
+            if quit {
+                quits(session);
+                player.library.lock().unwrap().fails(0);
+                let (session, engine) = player.starts(true);
+                assert_back(&session, &engine, &rows, index);
+            } else {
+                // As the shell does it once the sign-in is back.
+                player.library.lock().unwrap().fails(0);
+                player.signs_in(&session);
+                if !with_a_file {
+                    assert_back(&session, &engine, &rows, index);
+                    continue;
+                }
+                // The rows that were shown get their addresses, and a click opens the film as any row.
+                let ready = || {
+                    let row = playlist(&session).items[index].source.location.clone();
+                    !okp_core::jellyfin::is_resume_placeholder(&row)
+                };
+                assert!(wait_for(ready), "{said}");
+                assert_eq!(playlist(&session).current_index, Some(index), "{said}");
+                let result = session.dispatch(&plays(&session, index).swap_remove(2));
+                assert!(
+                    matches!(result, DispatchResult::Accepted { .. }),
+                    "{said}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn private_switches_keep_the_middle_file_and_every_row_in_order() {
     for mixed in [false, true] {
