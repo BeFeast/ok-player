@@ -873,6 +873,51 @@ mod tests {
     }
 
     #[test]
+    fn active_index_tolerates_one_sample_of_seek_rounding_on_all_18_lines() {
+        let lrc: String = (1..=18)
+            .map(|second| format!("[00:{second:02}]Line {second}\n"))
+            .collect();
+        let lines = parse(Some(&lrc)).lines;
+        assert_eq!(lines.len(), 18);
+        for (index, line) in lines.iter().enumerate() {
+            assert_eq!(
+                active_index(&lines, line.time_seconds - 1.0 / 44_100.0),
+                Some(index)
+            );
+            assert_eq!(
+                active_index(&lines, line.time_seconds - 0.002),
+                index.checked_sub(1)
+            );
+        }
+    }
+
+    #[test]
+    fn active_index_selects_the_last_eligible_line_for_close_or_equal_times() {
+        let mut lines = parse(Some("[00:01]First\n[00:02]Second\n[00:03]Third")).lines;
+        lines[1].time_seconds = 1.0005;
+        lines[2].time_seconds = lines[1].time_seconds;
+        assert_eq!(active_index(&lines, 1.0), Some(2));
+    }
+
+    #[test]
+    fn active_lyrics_stay_inactive_at_negative_positions() {
+        let doc = parse(Some("[00:00]<00:00>First <00:01>word"));
+        assert_eq!(active_index(&doc.lines, -0.0005), None);
+        assert_eq!(active_word_index(&doc.lines[0].words, -0.0005), None);
+        assert_eq!(stage_index(&doc.lines, -0.0005), None);
+    }
+
+    #[test]
+    fn first_karaoke_word_tolerates_one_sample_of_seek_rounding() {
+        let doc = parse(Some("[00:01]<00:01>First <00:02>word"));
+        let position = 1.0 - 1.0 / 44_100.0;
+        assert_eq!(active_word_index(&doc.lines[0].words, position), Some(0));
+        let cues = stage_cues(&doc, position);
+        assert_eq!(cues[0].line_index, Some(0));
+        assert_eq!(cues[0].word, Some(WordRange { location: 0, length: 5 }));
+    }
+
+    #[test]
     fn active_index_on_empty_or_negative_is_none() {
         assert_eq!(active_index(&[], 10.0), None);
         assert_eq!(active_index(&sheet(), -5.0), None);
