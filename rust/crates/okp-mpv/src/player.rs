@@ -6585,9 +6585,19 @@ mod tests {
         assert!(
             Command::new("ffmpeg")
                 .args([
-                    "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
                     "sine=frequency=440:sample_rate=44100:duration=30",
-                    "-c:a", "libmp3lame", "-b:a", "64k", "-fflags", "+bitexact",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "64k",
+                    "-fflags",
+                    "+bitexact",
                 ])
                 .arg(&audio)
                 .status()
@@ -6635,7 +6645,10 @@ mod tests {
                 mismatches.push((index, target, position, active));
             }
         }
-        assert!(mismatches.is_empty(), "(row, target, time-pos, active): {mismatches:?}");
+        assert!(
+            mismatches.is_empty(),
+            "(row, target, time-pos, active): {mismatches:?}"
+        );
     }
 
     /// The server's file goes to libmpv as it is, so what a damaged cue does there matters.
