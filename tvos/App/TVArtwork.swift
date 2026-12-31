@@ -54,7 +54,9 @@ struct TVPicture: View {
     let id: String
     var wide = false
     var enabled = true
+    var fallbackID: String?
     @State private var image: UIImage?
+    @State private var softened = false
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
@@ -62,6 +64,7 @@ struct TVPicture: View {
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
                     .frame(width: bounds.size.width, height: bounds.size.height).clipped()
+                    .blur(radius: softened ? 20 : 0)
                     .accessibilityHidden(true)
             }
         }
@@ -71,9 +74,16 @@ struct TVPicture: View {
             } else { image = nil }
             var next = enabled ? await artwork.image(id, wide: wide) : nil
             guard !Task.isCancelled else { return }
-            if wide && next == nil && enabled { next = await artwork.image(id, wide: false) }
+            let needsStill = wide && next == nil && enabled
+            if needsStill { next = await artwork.image(id, wide: false) }
+            if next == nil, let fallbackID, !Task.isCancelled {
+                next = await artwork.image(fallbackID, wide: false)
+            }
             guard !Task.isCancelled else { return }
-            withAnimation(reduced ? nil : .easeOut(duration: 0.22)) { image = next }
+            withAnimation(reduced ? nil : .easeOut(duration: 0.22)) {
+                softened = needsStill
+                image = next
+            }
         }
     }
 }
