@@ -61,6 +61,14 @@ final class StatusOverlay: NSView {
     var onForget: ((MediaSource) -> String?)?
     var onClose: ((MediaSource) -> String?)?
     let messageLabel = NSTextField(wrappingLabelWithString: "")
+    /// A premiere or a live stream that has not begun, on the card in place of an error.
+    private(set) var upcoming: UpcomingStream?
+    private var upcomingDetails = UpcomingStream.Details()
+    private var upcomingTask: Task<Void, Never>?
+    private var upcomingTimer: Timer?
+    private var nextTry = Date.distantPast
+    let poster = NSImageView()
+    private var openPageButton: NSButton?
     let buttonRow = NSStackView()
     private(set) var display = StatusDisplay.clear
     /// The card's buttons, in the order the session gave them.
@@ -108,6 +116,7 @@ final class StatusOverlay: NSView {
         }
         let wasProgressHidden = progressPanel.isHidden
         self.display = display
+        endUpcoming()
         switch display {
         case .clear:
             progressPanel.isHidden = true
@@ -122,6 +131,7 @@ final class StatusOverlay: NSView {
             progressPanel.isHidden = false
             cardPanel.isHidden = true
         case .failure(let card):
+            upcoming = UpcomingStream(card)
             showCard(title: card.title, message: card.message, detail: card.detail, actions: card.actions)
         case .shellFailure(let message):
             showCard(title: StatusRules.shellFailureTitle, message: message, detail: nil, actions: [])
@@ -181,8 +191,10 @@ final class StatusOverlay: NSView {
     private func showCard(title: String, message: String, detail: String?, actions: [FailureActionView]) {
         titleLabel.stringValue = title
         messageLabel.stringValue = message
+        showUpcoming()
         let local = localFailure
         sourceLabel.stringValue = local?.location ?? detail?.components(separatedBy: .newlines).dropFirst().first ?? ""
+        if upcoming != nil { sourceLabel.stringValue = "" }
         sourceLabel.toolTip = sourceLabel.stringValue
         pathScroll.isHidden = sourceLabel.stringValue.isEmpty
         // A mouse-up from the previous card must never target its replacement.
@@ -195,11 +207,20 @@ final class StatusOverlay: NSView {
             closeButton.isHidden = true
         }
         for (_, button) in buttons { button.removeFromSuperview() }
+        openPageButton?.removeFromSuperview()
+        openPageButton = nil
+        if upcoming != nil {
+            let open = AccentButton(label: "Open on YouTube", target: self, action: #selector(openPage))
+            buttonRow.addArrangedSubview(open)
+            openPageButton = open
+        }
+        let actions = upcoming == nil ? actions : actions.filter { $0.action == .retry || $0.action == .openAnother }
         buttons = actions.enumerated().map { index, view -> (action: FailureAction, button: NSButton) in
             // The first action is the card's primary one (Retry).
-            let button: NSButton = index == 0
-                ? AccentButton(label: view.label, target: self, action: #selector(pressed(_:)))
-                : NSButton(title: view.label, target: self, action: #selector(pressed(_:)))
+            let label = upcoming != nil && view.action == .retry ? "Check again" : view.label
+            let button: NSButton = index == 0 && upcoming == nil
+                ? AccentButton(label: label, target: self, action: #selector(pressed(_:)))
+                : NSButton(title: label, target: self, action: #selector(pressed(_:)))
             button.tag = index
             if view.action == .copyDetails {
                 button.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
@@ -222,6 +243,62 @@ final class StatusOverlay: NSView {
         cardPanel.isHidden = false
         updateCardLayout()
         pathScroll.contentView.scroll(to: .zero)
+    }
+
+    // MARK: A stream that has not begun
+
+    private func endUpcoming() {
+        upcomingTask?.cancel()
+        upcomingTimer?.invalidate()
+        (upcoming, upcomingTask, upcomingTimer) = (nil, nil, nil)
+        upcomingDetails = .init()
+        poster.image = nil
+        poster.isHidden = true
+    }
+
+    private func showUpcoming() {
+        let symbol = upcoming == nil ? "exclamationmark.circle" : "calendar.badge.clock"
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: upcoming == nil ? "Error" : "Scheduled")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold))
+        iconView.contentTintColor = upcoming == nil ? .systemOrange : .controlAccentColor
+        guard let upcoming else { return }
+        titleLabel.stringValue = upcoming.heading
+        messageLabel.stringValue = upcoming.text(upcomingDetails)
+        let session = thumbnailSession
+        upcomingTask = Task { @MainActor [weak self] in
+            let details = await upcoming.details(session)
+            guard !Task.isCancelled, let self, self.upcoming == upcoming else { return }
+            self.upcomingDetails = details
+            self.messageLabel.stringValue = upcoming.text(details)
+            for size in ["maxresdefault", "mqdefault"] {
+                let url = URL(string: "https://i.ytimg.com/vi/\(upcoming.video)/\(size).jpg")!
+                guard let (data, response) = try? await session.data(for: URLRequest(url: url, timeoutInterval: 8)),
+                      (response as? HTTPURLResponse)?.statusCode == 200, let image = NSImage(data: data) else { continue }
+                guard !Task.isCancelled, self.upcoming == upcoming else { return }
+                self.poster.image = image
+                self.updateCardLayout()
+                return
+            }
+        }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.upcomingTick() }
+        upcomingTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func upcomingTick() {
+        guard let upcoming, let start = upcomingDetails.start, case .failure(let card) = display else { return }
+        let text = upcoming.text(upcomingDetails)
+        if messageLabel.stringValue != text { messageLabel.stringValue = text }
+        let now = Date()
+        // YouTube can be late. It is asked once a minute from the scheduled time on.
+        guard now >= start, now >= nextTry, isCurrentFailure(card) else { return }
+        nextTry = now.addingTimeInterval(60)
+        onAction?(.retry, card)
+    }
+
+    @objc private func openPage() {
+        guard let upcoming else { return }
+        NSWorkspace.shared.open(upcoming.page)
     }
 
     private var localFailure: MediaSource? {
@@ -267,6 +344,8 @@ final class StatusOverlay: NSView {
     }
 
     private func updateCardLayout() {
+        let hidesPoster = poster.image == nil || bounds.height < 520
+        if poster.isHidden != hidesPoster { poster.isHidden = hidesPoster }
         let placement = FailureCardPlacement.layout(width: bounds.width,
                                                     panelVisible: queuePanel != nil && !cardPanel.isHidden)
         let offset: CGFloat
@@ -465,7 +544,19 @@ final class StatusOverlay: NSView {
         heading.orientation = .horizontal
         heading.alignment = .centerY
         heading.spacing = 8
-        for view in [heading, messageLabel, pathScroll, buttonRow] { column.addArrangedSubview(view) }
+        poster.imageScaling = .scaleProportionallyUpOrDown
+        poster.wantsLayer = true
+        poster.layer?.cornerRadius = 10
+        poster.layer?.cornerCurve = .continuous
+        poster.layer?.masksToBounds = true
+        poster.setAccessibilityElement(false)
+        poster.isHidden = true
+        for axis in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
+            poster.setContentCompressionResistancePriority(.init(1), for: axis)
+            poster.setContentHuggingPriority(.init(1), for: axis)
+        }
+        for view in [poster, heading, messageLabel, pathScroll, buttonRow] { column.addArrangedSubview(view) }
+        column.setCustomSpacing(12, after: poster)
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 6
@@ -481,6 +572,8 @@ final class StatusOverlay: NSView {
         NSLayoutConstraint.activate(padding + [
             preferredWidth, pathHeight,
             heading.widthAnchor.constraint(equalTo: column.widthAnchor),
+            poster.widthAnchor.constraint(equalTo: column.widthAnchor),
+            poster.heightAnchor.constraint(equalTo: poster.widthAnchor, multiplier: 9.0 / 16.0),
             column.leadingAnchor.constraint(equalTo: cardPanel.leadingAnchor, constant: 20),
             column.trailingAnchor.constraint(equalTo: cardPanel.trailingAnchor, constant: -20),
             messageLabel.widthAnchor.constraint(equalTo: column.widthAnchor),
