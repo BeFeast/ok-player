@@ -1,4 +1,5 @@
 mod ffi;
+mod ffmpeg_log;
 #[cfg(debug_assertions)]
 mod guard;
 mod player;

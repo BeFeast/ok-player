@@ -94,6 +94,9 @@ enum Command: Codable, Equatable {
     case setSpeed(speed: Double)
     /// `id: nil` turns that kind of track off.
     case selectTrack(kind: TrackKind, id: Int64?)
+    /// Read these subtitles of the open YouTube video, one of the query `captions`, and select them
+    /// once their text is there.
+    case selectCaption(language: String, automatic: Bool)
     case setSubtitleDelay(seconds: Double)
     /// Run a command of the registry (`Query.commandRegistry`) by its id.
     case invokeCommand(id: String)
@@ -281,6 +284,8 @@ enum Query: Codable, Equatable {
     case screenshotSettings
     /// Scoped subtitle defaults, live primary/secondary tracks, delay/size, style, and capabilities.
     case subtitleSettings
+    /// The subtitles that YouTube has for the open video and that are no track yet.
+    case captions
     case sceneSelection
     case jellyfinSubtitlePlayback(atEngine: Bool)
     /// The primary subtitle and the delay, asked of the engine itself, which waits a moment at most.
@@ -342,6 +347,7 @@ enum QueryResult: Codable, Equatable {
     case advancedSettings(settings: AdvancedSettingsView)
     case screenshotSettings(settings: ScreenshotSettingsView)
     case subtitleSettings(settings: SubtitleSettingsView)
+    case captions(captions: [CaptionOffer])
     /// `subtitleCarried`: the subtitle that is on, or Off, was picked in an earlier row of the queue.
     /// `subtitleRun`: the same as long as the language may go on from one opening to the next.
     case sceneSelection(path: String?, trackId: Int64?, sourceGeneration: UInt64, subtitleCarried: Bool, subtitleRun: UInt64)
@@ -591,6 +597,8 @@ enum Event: Codable, Equatable {
     case clipExportChanged
     /// Subtitle defaults, secondary track, or style applicability changed; query `subtitle_settings` again.
     case subtitlesChanged
+    /// The subtitles that YouTube offers, or the state of one, changed; query `captions` again.
+    case captionsChanged
     case videoSettingsChanged
     /// Asynchronous Save Video progress, destination retry, completion, cancellation, or failure.
     case saveVideo(event: SaveVideoEvent)
