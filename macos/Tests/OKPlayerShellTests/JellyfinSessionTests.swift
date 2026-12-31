@@ -191,7 +191,7 @@ final class JellyfinSessionTests: XCTestCase {
                 let action = request["action"] as? String ?? ""
                 actions.append(action)
                 switch action {
-                case "restore": if let answer { reply(answer) } else { silent.append(reply) }
+                case "restore": if let answer = self.answer { reply(answer) } else { silent.append(reply) }
                 case "login": reply(login)
                 case "connect": reply(JellyfinReply(code: "012345"))
                 case "visibility": reply(policy)
