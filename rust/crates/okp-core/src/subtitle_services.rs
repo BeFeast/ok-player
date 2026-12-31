@@ -1039,46 +1039,95 @@ impl Segment {
         Some(name)
     }
 
+    /// Paragraph text without `audio_event` annotations.
+    fn speech_text(&self) -> String {
+        let Some(words) = &self.words else {
+            return plain(&self.text);
+        };
+        let mut rest = self.text.as_str();
+        let mut kept = String::with_capacity(self.text.len());
+        for word in words {
+            let token = word.text.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let is_event = word.kind.as_deref() == Some("audio_event");
+            if let Some(at) = rest.find(token) {
+                if is_event {
+                    kept.push_str(&rest[..at]);
+                } else {
+                    kept.push_str(&rest[..at + token.len()]);
+                }
+                rest = &rest[at + token.len()..];
+            } else if is_event && let Some(at) = kept.find(token) {
+                kept.replace_range(at..at + token.len(), " ");
+            }
+        }
+        kept.push_str(rest);
+        plain(&kept)
+    }
+
     /// The words of this paragraph for the cutter. The spaces between them are
     /// only in the text of the paragraph.
-    fn timed_words(&self, offset: f64) -> Vec<TimedWord> {
+    fn timed_words(
+        &self,
+        offset: f64,
+        mut prev_char: Option<char>,
+    ) -> (Vec<TimedWord>, Option<char>) {
         let mut rest = self.text.as_str();
-        self.words
+        let mut first_speech = true;
+        let words = self
+            .words
             .iter()
             .flatten()
-            .enumerate()
-            .map(|(i, word)| {
-                let text = word.text.trim();
-                let space_before = match rest.find(text) {
+            .map(|word| {
+                let raw = word.text.trim();
+                let is_event = word.kind.as_deref() == Some("audio_event");
+                let gap_has_space = match (!raw.is_empty()).then(|| rest.find(raw)).flatten() {
                     Some(at) => {
                         let gap = &rest[..at];
-                        rest = &rest[at + text.len()..];
-                        i == 0 || gap.contains(char::is_whitespace)
+                        rest = &rest[at + raw.len()..];
+                        Some(gap.contains(char::is_whitespace))
                     }
-                    None => true,
+                    None => None,
                 };
+                let text = plain(raw);
+                let cjk_join =
+                    prev_char.is_some_and(is_cjk) && text.chars().next().is_some_and(is_cjk);
+                let space_before = if is_event || text.is_empty() {
+                    false
+                } else if first_speech {
+                    first_speech = false;
+                    gap_has_space == Some(true) || !cjk_join
+                } else {
+                    gap_has_space.unwrap_or(!cjk_join)
+                };
+                if !is_event && !text.is_empty() {
+                    prev_char = text.chars().last();
+                }
                 TimedWord {
-                    text: plain(text),
+                    text,
                     space_before,
                     time: word
                         .start
                         .zip(word.end)
                         .map(|(start, end)| (start + offset, end + offset)),
                     speaker: self.speaker_id().map(str::to_owned),
-                    kind: if word.kind.as_deref() == Some("audio_event") {
+                    kind: if is_event {
                         TokenKind::Event
                     } else {
                         TokenKind::Word
                     },
                 }
             })
-            .collect()
+            .collect();
+        (words, prev_char)
     }
 
     /// The whole paragraph as one cue, for a transcript without word times. A
     /// sentence break does not tell us when the next word was spoken.
     fn paragraph(&self, offset: f64) -> Option<cue_lines::Cue> {
-        let text = plain(&self.text);
+        let text = self.speech_text();
         let speaker = plain(self.speaker.as_deref().unwrap_or_default());
         (!text.is_empty()).then(|| cue_lines::Cue {
             start: self.start + offset,
@@ -1092,6 +1141,31 @@ impl Segment {
     }
 }
 
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2E80}'..='\u{2EFF}'
+            | '\u{2F00}'..='\u{2FDF}'
+            | '\u{3001}'..='\u{303F}'
+            | '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{3100}'..='\u{312F}'
+            | '\u{31A0}'..='\u{31BF}'
+            | '\u{31C0}'..='\u{31EF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF01}'..='\u{FF0F}'
+            | '\u{FF1A}'..='\u{FF20}'
+            | '\u{FF3B}'..='\u{FF40}'
+            | '\u{FF5B}'..='\u{FF65}'
+            | '\u{20000}'..='\u{2FA1F}'
+            | '\u{30000}'..='\u{323AF}'
+    )
+}
+
 /// Short cues where the words have times, whole paragraphs where they do not.
 fn cues(segments: &[Segment], offset: f64) -> Result<Vec<cue_lines::Cue>> {
     let mut cues = Vec::new();
@@ -1102,8 +1176,10 @@ fn cues(segments: &[Segment], offset: f64) -> Result<Vec<cue_lines::Cue>> {
         Ok(())
     };
     let mut last_start = None;
+    let mut last_char = None;
     for segment in segments {
-        let words = segment.timed_words(offset);
+        let speech_text = segment.speech_text();
+        let (words, next_char) = segment.timed_words(offset, last_char);
         let mut speech = 0;
         let mut timed = 0;
         let mut previous = last_start;
@@ -1121,12 +1197,13 @@ fn cues(segments: &[Segment], offset: f64) -> Result<Vec<cue_lines::Cue>> {
                 timed += 1;
             }
         }
-        if speech == 0 && words.iter().any(|w| w.kind == TokenKind::Event) {
+        if speech == 0 && speech_text.is_empty() && words.iter().any(|w| w.kind == TokenKind::Event)
+        {
             continue;
         }
         // Some exports omit untimed words altogether. A minority of anchors
         // cannot represent the timing of the whole paragraph.
-        let total = speech.max(segment.text.split_whitespace().count());
+        let total = speech.max(speech_text.split_whitespace().count());
         if ordered && timed > 0 && timed * 2 >= total {
             run.extend(
                 words
@@ -1134,10 +1211,12 @@ fn cues(segments: &[Segment], offset: f64) -> Result<Vec<cue_lines::Cue>> {
                     .filter(|word| word.kind == TokenKind::Event || !word.text.is_empty()),
             );
             last_start = previous;
+            last_char = next_char;
         } else {
             flush(&mut run, &mut cues)?;
             cues.extend(segment.paragraph(offset));
             last_start = None;
+            last_char = None;
         }
     }
     flush(&mut run, &mut cues)?;
@@ -2194,6 +2273,200 @@ mod tests {
         let export = json!({"transcript_id":7, "segments":[with_words(words, "Hello")]});
         let track = convert(export.to_string().as_bytes(), None, 0.0).unwrap();
         assert_eq!(srt::parse(Some(&track))[0].text, "speaker_0: Hello");
+    }
+
+    #[test]
+    fn event_only_timestamps_render_speech_as_paragraph_without_event_text_in_mixed_files() {
+        // Standalone segment with timestamps ONLY on audio_event, speech in segment.text.
+        let single = transcript_track(json!([{
+            "start": 1.0,
+            "end": 9.5,
+            "speaker": null,
+            "text": "(music) Quiet opening line",
+            "words": [{"start": 1.0, "end": 1.5, "type": "audio_event", "text": "(music)"}]
+        }]));
+        let single_cues = srt::parse(Some(&single));
+        assert_eq!(single_cues.len(), 1, "{single}");
+        assert_eq!(
+            (single_cues[0].start_seconds, single_cues[0].end_seconds),
+            (1.0, 9.5)
+        );
+        assert_eq!(single_cues[0].text, "Quiet opening line");
+
+        // Mixed file: timed segments before and after stay cut into short cues, while
+        // event-only-timed segments render speech as full paragraphs without event text.
+        let timed_segment = |from: f64, speaker: &str, sentence: &str| {
+            let words: Vec<_> = sentence
+                .split(' ')
+                .enumerate()
+                .map(|(i, w)| {
+                    let s = from + i as f64 * 0.45;
+                    json!({"start": s, "end": s + 0.35, "text": w, "type": "word"})
+                })
+                .collect();
+            let end = from + words.len() as f64 * 0.45;
+            json!({"start":from, "end":end, "speaker":speaker, "text":sentence, "words":words})
+        };
+
+        let before = "We arrived at the station early in the morning, and we waited on the platform until the train doors finally opened.";
+        let after = "After the break everyone returned to their seats, and the speaker answered three more questions from the back row.";
+        let track = transcript_track(json!([
+            timed_segment(0.0, "speaker_0", before),
+            {
+                "start": 14.0,
+                "end": 25.0,
+                "speaker": "speaker_0",
+                "text": "(laughter) Welcome back to the second part of our evening talk.",
+                "words": [
+                    {"start": 14.2, "end": 14.8, "type": "audio_event", "text": "(laughter)"}
+                ]
+            },
+            {
+                "start": 26.0,
+                "end": 36.0,
+                "speaker": "speaker_1",
+                "text": "Thank you [applause] all.",
+                "words": [
+                    {"start": 26.1, "end": 26.5, "type": "audio_event", "text": "[applause]"},
+                    {"start": null, "end": null, "type": "word", "text": "Thank"},
+                    {"start": null, "end": null, "type": "word", "text": "you"},
+                    {"start": null, "end": null, "type": "word", "text": "all."}
+                ]
+            },
+            timed_segment(37.0, "speaker_1", after),
+        ]));
+        let cues = srt::parse(Some(&track));
+        assert!(!track.contains("laughter"), "{track}");
+        assert!(!track.contains("applause"), "{track}");
+
+        let p1 = cues
+            .iter()
+            .find(|c| (c.start_seconds - 14.0).abs() < 1e-6)
+            .expect("event-only segment rendered as paragraph");
+        assert_eq!(p1.end_seconds, 25.0);
+        assert_eq!(
+            p1.text,
+            "speaker_0: Welcome back to the second part of our evening talk."
+        );
+
+        let p2 = cues
+            .iter()
+            .find(|c| (c.start_seconds - 26.0).abs() < 1e-6)
+            .expect("untimed speech with timed event rendered as paragraph");
+        assert_eq!(p2.end_seconds, 36.0);
+        assert_eq!(p2.text, "speaker_1: Thank you all.");
+
+        let before_cues: Vec<_> = cues.iter().filter(|c| c.end_seconds <= 14.0).collect();
+        let after_cues: Vec<_> = cues.iter().filter(|c| c.start_seconds >= 37.0).collect();
+        assert!(
+            before_cues.len() >= 2,
+            "neighbor before stays short: {before_cues:?}"
+        );
+        assert!(
+            after_cues.len() >= 2,
+            "neighbor after stays short: {after_cues:?}"
+        );
+        assert!(
+            before_cues
+                .iter()
+                .chain(after_cues.iter())
+                .all(|c| c.end_seconds - c.start_seconds <= 7.001),
+            "{cues:?}"
+        );
+    }
+
+    #[test]
+    fn cjk_segments_join_without_extra_spaces_while_latin_and_hebrew_keep_theirs() {
+        let zh = transcript_track(json!([
+            {"start": 0.0, "end": 0.6, "speaker": "speaker_0", "text": "今天天气", "words": [
+                {"start": 0.0, "end": 0.3, "text": "今天"},
+                {"start": 0.3, "end": 0.6, "text": "天气"}
+            ]},
+            {"start": 0.7, "end": 1.3, "speaker": "speaker_0", "text": "真不错", "words": [
+                {"start": 0.7, "end": 1.0, "text": "真"},
+                {"start": 1.0, "end": 1.3, "text": "不错"}
+            ]}
+        ]));
+        assert_eq!(srt::parse(Some(&zh))[0].text, "今天天气真不错");
+
+        let ja = transcript_track(json!([
+            spoken(0.0, "今日は", "speaker_0"),
+            spoken(0.5, "いい天気。", "speaker_0")
+        ]));
+        assert_eq!(srt::parse(Some(&ja))[0].text, "今日はいい天気。");
+
+        let en = transcript_track(json!([
+            spoken(0.0, "Good", "speaker_0"),
+            spoken(0.5, "morning", "speaker_0")
+        ]));
+        assert_eq!(srt::parse(Some(&en))[0].text, "Good morning");
+
+        let he = transcript_track(json!([
+            spoken(0.0, "בוקר", "speaker_0"),
+            spoken(0.5, "טוב", "speaker_0")
+        ]));
+        assert_eq!(srt::parse(Some(&he))[0].text, "בוקר טוב");
+    }
+
+    #[test]
+    fn every_source_word_is_preserved_in_order_across_mixed_segments() {
+        let segments = json!([
+            spoken(0.0, "Good", "speaker_0"),
+            spoken(0.5, "morning", "speaker_0"),
+            {
+                "start": 2.0,
+                "end": 11.0,
+                "speaker": "speaker_0",
+                "text": "(cough) שלום לכל האורחים שהגיעו הבוקר",
+                "words": [
+                    {"start": 2.1, "end": 2.4, "type": "audio_event", "text": "(cough)"}
+                ]
+            },
+            spoken(12.0, "שלום", "speaker_1"),
+            spoken(12.5, "עולם", "speaker_1"),
+            {"start": 15.0, "end": 15.6, "speaker": "speaker_1", "text": "今天", "words": [
+                {"start": 15.0, "end": 15.3, "text": "今"},
+                {"start": 15.3, "end": 15.6, "text": "天"}
+            ]},
+            {"start": 15.7, "end": 16.3, "speaker": "speaker_1", "text": "出发", "words": [
+                {"start": 15.7, "end": 16.0, "text": "出"},
+                {"start": 16.0, "end": 16.3, "text": "发"}
+            ]},
+            {
+                "start": 17.0,
+                "end": 18.0,
+                "speaker": "speaker_0",
+                "text": "Wait here",
+                "words": [
+                    {"start": 17.0, "end": 17.4, "type": "word", "text": "Wait"},
+                    {"start": null, "end": null, "type": "word", "text": "here"}
+                ]
+            }
+        ]);
+        let track = transcript_track(segments);
+        let cues = srt::parse(Some(&track));
+        assert!(!track.contains("cough"), "{track}");
+        let texts: Vec<_> = cues
+            .iter()
+            .flat_map(|c| c.lines.lines())
+            .map(|line| {
+                line.strip_prefix("- ")
+                    .or_else(|| line.strip_prefix("speaker_0: "))
+                    .or_else(|| line.strip_prefix("speaker_1: "))
+                    .unwrap_or(line)
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Good morning",
+                "שלום לכל האורחים שהגיעו הבוקר",
+                "שלום עולם",
+                "今天出发",
+                "Wait here",
+            ],
+            "no word is lost or moved: {track}"
+        );
     }
 
     #[test]
