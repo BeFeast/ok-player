@@ -3,7 +3,9 @@
 //! PlaybackInfo supplies stream indices. Never follow a Path or DeliveryUrl.
 
 use super::{Failure, Server};
-use crate::srt;
+use crate::subtitle_kind::{SubtitleKind, kind_of};
+use crate::track_label::{self, ServerSubtitleRow};
+use crate::{srt, subtitle_format};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -14,6 +16,8 @@ use uuid::Uuid;
 pub(super) struct Track {
     pub(super) index: i32,
     pub(super) language: String,
+    /// What the viewer reads for it in every list.
+    pub(super) name: String,
     #[serde(skip_serializing_if = "is_false")]
     forced: bool,
     #[serde(rename = "hearingImpaired", skip_serializing_if = "is_false")]
@@ -63,7 +67,73 @@ pub(super) enum Chosen {
     },
 }
 
+/// The code of the language. Anything else that the server says there is not for the viewer.
+fn language(row: &Value) -> Option<&str> {
+    let code = row["Language"].as_str()?;
+    let is_code = (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphabetic());
+    is_code.then_some(code)
+}
+
+/// The title that the server has for a track, if it can be shown. It takes some from the name of a
+/// file, and that is not for the viewer to read.
+fn shown_title(row: &Value) -> Option<&str> {
+    let title = row["Title"].as_str()?.trim();
+    let lower = title.to_lowercase();
+    let path = row["Path"].as_str().unwrap_or_default().to_lowercase();
+    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let is_file = [
+        "srt", "ass", "ssa", "vtt", "sub", "sup", "idx", "mkv", "mp4",
+    ]
+    .iter()
+    .any(|kind| lower.ends_with(&format!(".{kind}")));
+    let is_shown = !title.is_empty()
+        && title.chars().count() <= 60
+        && !title.contains(['/', '\\'])
+        && !title.chars().any(char::is_control)
+        && !is_file
+        && lower != file
+        && lower != stem;
+    is_shown.then_some(title)
+}
+
+/// What the viewer reads for each subtitle of the film, inside it or beside it, by its number. With
+/// the format where it says something of the look.
+pub(super) fn names(streams: &Value) -> HashMap<i32, (String, Option<&'static str>)> {
+    let rows: Vec<_> = streams
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["Type"] == "Subtitle")
+        .filter_map(|row| {
+            let codec = row["Codec"].as_str();
+            let format = match codec {
+                Some(codec) if is_styled(codec) => Some("ASS"),
+                codec => subtitle_format::image_format_name(codec),
+            };
+            let flags = SubtitleKind {
+                forced: row["IsForced"] == true,
+                hearing_impaired: row["IsHearingImpaired"] == true,
+            };
+            Some(ServerSubtitleRow {
+                index: i32::try_from(row["Index"].as_u64()?).ok()?,
+                language: language(row),
+                kind: kind_of(flags, shown_title(row)),
+                format,
+                title: shown_title(row),
+                external: row["IsExternal"] == true,
+            })
+        })
+        .collect();
+    let names = track_label::server_subtitle_names(&rows);
+    let named = rows.iter().zip(names);
+    named
+        .map(|(row, name)| (row.index, (name, row.format)))
+        .collect()
+}
+
 pub(super) fn tracks(streams: &Value) -> Vec<Track> {
+    let names = names(streams);
     let Some(streams) = streams.as_array() else {
         return vec![];
     };
@@ -88,16 +158,11 @@ pub(super) fn tracks(streams: &Value) -> Vec<Track> {
             {
                 return None;
             }
-            let language = row["Language"]
-                .as_str()
-                .filter(|s| {
-                    (2..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic())
-                })
-                .unwrap_or("und")
-                .to_ascii_lowercase();
+            let language = language(row).unwrap_or("und").to_ascii_lowercase();
             Some(Track {
                 index,
                 language,
+                name: names.get(&index).map(|it| it.0.clone())?,
                 forced: row["IsForced"] == true,
                 hearing_impaired: row["IsHearingImpaired"] == true,
                 styled: is_styled(codec),
@@ -240,6 +305,23 @@ pub fn page_subtitle_language(path: &str) -> Option<&str> {
         .or_else(|| stem.strip_suffix(".ass"))?
         .rsplit_once('.')?;
     Some(language)
+}
+
+/// The title for the engine of a subtitle that opened with its film from the page of it.
+#[must_use]
+pub fn page_subtitle_title(path: &str) -> String {
+    let sources = sources();
+    let mut open = sources.values().flatten();
+    let name = open.find_map(|source| match &source.chosen {
+        Some(Chosen::File {
+            path: it, index, ..
+        }) if it == path => {
+            let mut tracks = source.tracks.iter();
+            tracks.find(|track| track.index == *index)
+        }
+        _ => None,
+    });
+    super::subtitle_loader::server_subtitle_title(name.map(|track| track.name.as_str()))
 }
 
 /// None lists tracks without I/O. Only a viewer-selected Jellyfin stream index

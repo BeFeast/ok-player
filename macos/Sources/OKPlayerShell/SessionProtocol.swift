@@ -477,6 +477,9 @@ struct Track: Codable, Equatable {
 
     /// Of the tracks of one language the lowest goes first, as with `JellyfinSubtitleTrack`.
     var rank: Int { forced ? 2 : hearingImpaired ? 1 : 0 }
+
+    /// A subtitle file of the server that the film is from. The core gives it such a title.
+    var isFromServer: Bool { external && (title == "Jellyfin" || title?.hasPrefix("Jellyfin · ") == true) }
 }
 
 struct Chapter: Codable, Equatable {

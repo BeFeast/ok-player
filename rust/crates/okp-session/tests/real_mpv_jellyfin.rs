@@ -930,7 +930,7 @@ fn exercise_playback(preselect: bool) {
         let QueryResult::Tracks { tracks } = session.query(&Query::Tracks {}) else {
             panic!("no tracks");
         };
-        assert_eq!(tracks.subtitles[1].label, "English · Jellyfin");
+        assert_eq!(tracks.subtitles[1].label, "English");
         assert!(tracks.subtitles[1].selected);
         let information = session.query(&Query::MediaInformation {
             app_build: "test".to_owned(),
@@ -1044,6 +1044,7 @@ fn check_jellyfin_subtitle_selection(session: &Session, root: &Path) {
                 action: SubtitleAction::PreloadJellyfin {
                     path: path.clone(),
                     language: language.to_owned(),
+                    name: Some("English · SDH".to_owned()),
                     source_generation,
                     kept: false,
                     location: None,
@@ -1062,7 +1063,7 @@ fn check_jellyfin_subtitle_selection(session: &Session, root: &Path) {
     let first = preload("eng");
     assert!(wait_for(|| rows().len() == 2));
     assert!(rows()[0].selected, "Off must remain selected");
-    assert!(rows()[1].label.contains("Jellyfin"));
+    assert_eq!(rows()[1].label, "English · SDH");
     assert!(matches!(
         session.dispatch(&Command::AddSubtitle {
             path: first.clone()
@@ -1118,6 +1119,7 @@ fn check_jellyfin_subtitle_selection(session: &Session, root: &Path) {
         let action = SubtitleAction::PreloadJellyfin {
             path: path.to_str().unwrap().to_owned(),
             language: "jpn".to_owned(),
+            name: None,
             source_generation,
             kept: false,
             location: None,

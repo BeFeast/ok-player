@@ -57,6 +57,9 @@ pub enum SubtitleAction {
     PreloadJellyfin {
         path: String,
         language: String,
+        /// What the film lists it under, for the menus.
+        #[serde(default)]
+        name: Option<String>,
         source_generation: u64,
         /// The viewer had it in this film before the film opened again at the same address, so it
         /// comes back also when files are not loaded by themselves.

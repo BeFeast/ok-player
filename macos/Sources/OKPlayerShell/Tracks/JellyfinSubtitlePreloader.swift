@@ -56,7 +56,7 @@ final class JellyfinSubtitlePreloader {
         guard opening != nil, opening != generation else { opening = generation; return }
         for file in files.sidecars(at: source) {
             guard FileManager.default.fileExists(atPath: file.url.path) else { files.forget(file.index); continue }
-            let action = SubtitleAction.preloadJellyfin(path: file.url.path, language: file.language,
+            let action = SubtitleAction.preloadJellyfin(path: file.url.path, language: file.language, name: file.name,
                                                        sourceGeneration: generation, kept: true, location: source)
             guard submit(.subtitles(action: action)) else { return }
         }
@@ -87,7 +87,7 @@ final class JellyfinSubtitlePreloader {
                 }
                 // Get Subtitles can explicitly select this track during either await.
                 guard files.file(for: track.index, at: source) == nil else { continue }
-                let action = SubtitleAction.preloadJellyfin(path: file.url.path, language: track.language,
+                let action = SubtitleAction.preloadJellyfin(path: file.url.path, language: track.language, name: track.name,
                                                            sourceGeneration: generation, location: source)
                 guard submit(.subtitles(action: action)) else { return }
                 files.keep(file, index: track.index, at: source)

@@ -717,7 +717,9 @@ impl RawReader {
             .as_deref()
             .and_then(okp_core::jellyfin::page_subtitle_language)
         {
-            return Ok([Some("Jellyfin".to_owned()), Some(language.to_owned())]);
+            let title =
+                okp_core::jellyfin::page_subtitle_title(file.as_deref().unwrap_or_default());
+            return Ok([Some(title), Some(language.to_owned())]);
         }
         Ok([
             self.get_string(&format!("{prefix}/title"))?,
@@ -2740,8 +2742,13 @@ impl Mpv {
 
     /// Add a subtitle file of the server that the film is from. Unlike a file the viewer adds, it
     /// neither turns subtitles on nor replaces the one that is on.
-    pub fn add_server_subtitle(&self, path: &str, language: &str) -> Result<(), MpvError> {
-        let title = okp_core::jellyfin::SUBTITLE_TITLE;
+    /// `title`: of [`okp_core::jellyfin::server_subtitle_title`].
+    pub fn add_server_subtitle(
+        &self,
+        path: &str,
+        title: &str,
+        language: &str,
+    ) -> Result<(), MpvError> {
         self.command_async_with_userdata(&["sub-add", path, "auto", title, language], 0)
     }
 
