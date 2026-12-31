@@ -296,7 +296,7 @@ final class StatusOverlay: NSView {
 
     func upcomingTick() {
         guard let upcoming, let start = upcomingDetails.start, case .failure(let card) = display else { return }
-        let now = now()
+        let now = self.now()
         let text = upcoming.text(upcomingDetails, now: now)
         if messageLabel.stringValue != text { messageLabel.stringValue = text }
         // YouTube can be late. It is asked once a minute from the scheduled time on.
