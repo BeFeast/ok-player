@@ -1156,8 +1156,33 @@ impl Libraries {
         // Prove this page individually while the initial folder index is unavailable.
         let folders = visibility.folders();
         if folders.waiting() {
-            visibility.prove_short(server, rows)?;
+            folders.wait_in_flight(server, std::time::Duration::from_secs(2));
         }
+        if folders.waiting() {
+            // Never probe a UserView as its own child. Collection membership is
+            // checked separately below. One page has at most PAGE_SIZE titles.
+            let pending: Vec<_> = rows
+                .iter()
+                .filter(|row| {
+                    in_scope(row)
+                        && visibility.permits_child(row)
+                        && row["Type"] != "BoxSet"
+                        && id(row).is_some_and(|child| child != parent && child != root)
+                })
+                .cloned()
+                .collect();
+            visibility.prove_short(server, &pending)?;
+            for row in &pending {
+                if folders.waiting()
+                    && id(row)
+                        .is_some_and(|child| visibility.cached_ancestry(child, row, 0).is_none())
+                {
+                    return Err(Failure::FoldersUnavailable);
+                }
+            }
+        }
+        let hidden =
+            |row: &Value| !(row["Type"] == "BoxSet" && folders.waiting()) && folders.hides_row(row);
         // Folder metadata never tells whether the members themselves carry adult labels.
         let check_members = !visibility.shows_all();
         let mut requested = HashSet::new();
@@ -1166,7 +1191,7 @@ impl Libraries {
             .filter(|row| {
                 check_members
                     && row["Type"] == "BoxSet"
-                    && !folders.hides_row(row)
+                    && !hidden(row)
                     && in_scope(row)
                     && visibility.permits_child(row)
             })
@@ -1221,7 +1246,7 @@ impl Libraries {
             if child == parent
                 || child == root
                 || !visibility.permits_child(row)
-                || folders.hides_row(row)
+                || hidden(row)
                 || (gathers && row["Type"] != "BoxSet" && !visibility.permits_found(row))
                 || !in_scope(row)
                 || (needs_proof(row)

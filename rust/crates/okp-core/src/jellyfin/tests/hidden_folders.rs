@@ -258,10 +258,20 @@ impl World {
             let user = json!({"Id":Uuid::from_u128(33),"Policy":{"EnableAllFolders":true}});
             return (200, user.to_string().into_bytes(), "");
         } else if path.starts_with("/UserViews") {
-            vec![
+            let mut roots = vec![
                 library(LIBRARY, "Films", "movies"),
                 library(SHOWS, "Shows", "tvshows"),
-            ]
+            ];
+            if self
+                .folders
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|row| row["Type"] == "MusicAlbum")
+            {
+                roots.push(library(0xa3, "Music", "music"));
+            }
+            roots
         } else if path.contains(FOLDERS) {
             let number = |name| query(name).unwrap().parse().unwrap();
             return self.folder_list(number("startIndex"), number("limit"));
@@ -1219,7 +1229,10 @@ fn phone_can_use_the_video_it_browsed_before_folder_discovery() {
         assert!(client.remote_artwork(film).is_ok());
         assert!(client.remote_adopt(film).is_ok());
         assert!(plays(&mut client, OPEN_FILM));
-        assert_eq!(fake.asked("/Ancestors"), 1);
+        // One check for the library's storage directory and one for the film's folder.
+        assert_eq!(fake.asked(&format!("{}/Ancestors", hex(TRIPS))), 1);
+        assert_eq!(fake.asked(&format!("{}/Ancestors", hex(OPEN_FILM))), 1);
+        assert_eq!(fake.asked("/Ancestors"), 2);
     }
 }
 
@@ -1406,4 +1419,136 @@ fn flattened_library_waits_for_folder_evidence() {
 #[test]
 fn flattened_library_proves_ancestry_on_503() {
     flattened_library(DEEP, List::Unavailable);
+}
+
+#[test]
+fn flattened_library_checks_each_page_without_losing_the_server_cursor() {
+    for (list, late) in [
+        (List::Waits, false),
+        (List::Unavailable, false),
+        (List::Waits, true),
+    ] {
+        let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+        fake.lists(list);
+        let mut films = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..100 {
+            let parent = 0x900 + i;
+            let hidden = i % 11 == 0;
+            let mut row = film(0x700 + i, parent);
+            row["AtRoot"] = true.into();
+            films.push(row);
+            let above = if hidden { BEACH } else { TRIPS };
+            fake.world
+                .folders
+                .lock()
+                .unwrap()
+                .push(folder(parent, above, "A directory"));
+            if !hidden {
+                expected.push(0x700 + i);
+            }
+        }
+        *fake.world.films.lock().unwrap() = films;
+        let mut client = fake.client(&dir);
+        if list == List::Waits {
+            assert_eq!(folders(&mut client)["folders"], "loading");
+        } else {
+            assert_eq!(settled(&mut client)["folders"], "later");
+        }
+        thread::scope(|scope| {
+            if late {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(200));
+                    fake.lists(List::Answers);
+                });
+            }
+            let mut seen = Vec::new();
+            for offset in [0, 36, 72] {
+                let page = request(
+                    &mut client,
+                    json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":offset}),
+                );
+                assert!(page["error"].is_null(), "{page}");
+                seen.extend(ids(&page["entries"]).into_iter().filter(|id| *id >= 0x700));
+                assert_eq!(
+                    page["nextOffset"].as_u64(),
+                    (offset < 72).then_some(offset + 36)
+                );
+            }
+            assert_eq!(seen, expected);
+            if late {
+                assert_eq!(fake.asked("/Ancestors"), 0);
+            }
+        });
+    }
+}
+
+#[test]
+fn flattened_library_checks_sets_by_members_after_503() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    let set = 0x500;
+    fake.world
+        .folders
+        .lock()
+        .unwrap()
+        .push(json!({"Id":hex(set),"ParentId":hex(FILMS_DISK),"Type":"BoxSet","Name":"Set"}));
+    fake.world.films.lock().unwrap().push(film(0x501, set));
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let page = request(
+        &mut client,
+        json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0}),
+    );
+    assert!(ids(&page["entries"]).contains(&set), "{page}");
+}
+
+#[test]
+fn flattened_library_never_probes_another_allowed_root_as_a_child() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    fake.world
+        .folders
+        .lock()
+        .unwrap()
+        .push(folder(SHOWS, FILMS_DISK, "Shows"));
+    let mut client = fake.client(&dir);
+    let answer = request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[],
+        "allowed_libraries":[hex(LIBRARY),hex(SHOWS)],"check_folders":true}),
+    );
+    assert!(answer["error"].is_null(), "{answer}");
+    settled(&mut client);
+    let page = request(
+        &mut client,
+        json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0}),
+    );
+    assert!(!ids(&page["entries"]).contains(&SHOWS));
+    assert_eq!(fake.asked(&format!("{}/Ancestors", hex(SHOWS))), 0);
+    let shows = request(
+        &mut client,
+        json!({"action":"children","root":hex(SHOWS),"parent":hex(SHOWS),"offset":0}),
+    );
+    assert!(shows["entries"].is_array(), "{shows}");
+}
+
+#[test]
+fn flattened_library_can_open_a_music_album_after_503() {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(List::Unavailable);
+    let music = 0xa3;
+    let album = 0x600;
+    fake.world
+        .folders
+        .lock()
+        .unwrap()
+        .push(json!({"Id":hex(album),"ParentId":hex(music),"Type":"MusicAlbum","Name":"First"}));
+    let mut client = fake.client(&dir);
+    settled(&mut client);
+    let page = request(
+        &mut client,
+        json!({"action":"children","root":hex(music),"parent":hex(music),"offset":0,"music":true}),
+    );
+    assert_eq!(ids(&page["entries"]), [album], "{page}");
 }
