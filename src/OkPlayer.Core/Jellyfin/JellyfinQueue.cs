@@ -15,7 +15,7 @@ public sealed record JellyfinReopened(JellyfinPlayback? Playback, string? Proble
 }
 
 /// <summary>
-/// The Jellyfin titles of the player's queue. The queue holds their locations, which name nothing and open once; this
+/// The Jellyfin titles of the player's queue. The queue holds their locations, which name nothing outside the account; this
 /// knows what they are and gets a new location for the same title and edition. In memory only. Call it from the UI
 /// thread.
 /// </summary>

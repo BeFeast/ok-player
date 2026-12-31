@@ -3,15 +3,14 @@ using System.Text.RegularExpressions;
 namespace OkPlayer.Core.Jellyfin;
 
 /// <summary>A title ready for the player.</summary>
-/// <param name="Stream">An <c>okpjellyfin://</c> location inside the shared core, not a web address. That of a film opens
-/// once, see <see cref="OpensAgain"/>. The core serves its bytes through a custom libmpv protocol. It grants access, so
+/// <param name="Stream">An <c>okpjellyfin://</c> location inside the shared core. Reopening a film requires a fresh server grant. The core serves its bytes through a custom libmpv protocol. It grants access, so
 /// never log it.</param>
 /// <param name="Start">Where to start, in seconds.</param>
 public sealed record JellyfinPlayback(string Stream, string Title, double Start)
 {
     private const string Scheme = "okpjellyfin://";
 
-    /// <summary>What was asked for, to ask for it again: the location of a film opens once.</summary>
+    /// <summary>The film to request again when the player needs a new location.</summary>
     public JellyfinVideo? Video { get; init; }
 
     /// <summary>The edition that was chosen, or null for a title with a single one.</summary>

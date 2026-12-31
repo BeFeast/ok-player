@@ -3085,7 +3085,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (_playlist is not { Count: > 0 })
             return;
-        // An address from Jellyfin opens once and only here, so it is no use in a file.
+        // An address from Jellyfin belongs to this account session, so it is no use in a file.
         var saved = _playlist.Items.Where(path => !OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(path)).ToList();
         if (saved.Count > 0)
             SavePlaylistRequested?.Invoke(this, OkPlayer.Core.M3u.Write(saved));

@@ -71,7 +71,7 @@ public sealed class ThumbnailService : IDisposable
             TeardownEngine();
             PruneCache(); // bound the cache; do NOT wipe it — entries are now keyed per file and reused across loads
             if (OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(path))
-                return false; // it opens only once, and that is for the player
+                return false; // a preview must not ask the server for another playback grant
 
             var mpv = new MpvContext();
             mpv.SetOption("vo", "null");                 // decode only, no window

@@ -55,6 +55,8 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
         "/Users/AuthenticateByName" => HttpAnswer.Json(
             $$$"""{"User":{"Name":"Ada","Id":"{{{Film}}}"},"AccessToken":"{{{Token}}}","ServerId":"{{{Film}}}"}"""),
         "/Sessions/Logout" => HttpAnswer.Json("", 204),
+        $"/Items/{Film}/Ancestors" => HttpAnswer.Json(
+            """[{"Id":"00000000000000000000000000000001","Name":"Films","Type":"CollectionFolder"}]"""),
         $"/Items/{Film}/PlaybackInfo" => HttpAnswer.Json(
             """{"MediaSources":[{"Id":"edition1","Protocol":"File","SupportsDirectPlay":true,"Container":"wav"}]}"""),
         var target when target.StartsWith("/Videos/") => HttpAnswer.Part(call, File),
@@ -178,7 +180,7 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
     }
 
     [LibmpvFact]
-    public async Task A_location_opens_once_and_the_log_can_be_kept_clean_of_it()
+    public async Task A_film_reopens_with_a_fresh_grant_and_the_log_can_be_kept_clean_of_it()
     {
         var playback = await PlayAsync();
         var ticket = playback.Stream["okpjellyfin://".Length..].Split('/')[0];
@@ -187,10 +189,15 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
         engine.Open(playback.Stream);
         engine.Until(() => engine.Loaded == 1, "the film loads");
 
+        int before = _server.Calls.Count;
         engine.Open(playback.Stream);
-        engine.Until(() => engine.Errors.Count == 1, "the second open fails");
+        engine.Until(() => engine.Loaded == 2 || !engine.Errors.IsEmpty, "the film reopens");
 
-        Assert.Equal(1, engine.Loaded);
+        Assert.Empty(engine.Errors);
+        Assert.Equal(2, engine.Loaded);
+        var again = _server.Calls.Skip(before).ToList();
+        Assert.Contains(again, call => call.Target == $"/Items/{Film}/PlaybackInfo");
+        Assert.Contains(again, call => call.Target.StartsWith("/Videos/") && call.Authorization.Contains(Token));
         Assert.Contains(engine.Log, line => line.Contains(ticket)); // libmpv does quote it
         Assert.DoesNotContain(engine.Log, line => JellyfinPlayback.Redact(line).Contains(ticket));
         Assert.DoesNotContain(_log, line => line.Contains(ticket));
