@@ -110,6 +110,7 @@ extension PlayerApp {
                 .appendingPathComponent("Contents/Helpers/okp-jellyfin-keychain").path) else { return }
         jellyfinLibrary.observePlayback(client.store.snapshot, privateSession: client.store.privateSession)
         jellyfinLibrary.configureSignInStore(JellyfinKeychainStore(directory: directory, bundleID: id))
+        jellyfinLibrary.followNetwork()
     }
 
     @MainActor func attachLibrary(to root: NSView) {
