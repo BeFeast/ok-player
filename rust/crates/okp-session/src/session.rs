@@ -9021,6 +9021,12 @@ impl State {
         if matches!(outcome, CommandOutcome::Accepted { .. }) {
             self.history_dispatched(&command, engine_result.is_ok(), intent, engine);
         }
+        if let CommandOutcome::Accepted { request_id } = outcome
+            && matches!(*command, Command::AddSubtitle { .. })
+            && let Some(added) = &mut self.file_delays.added
+        {
+            added.request_id = Some(request_id);
+        }
         if matches!(*command, Command::Open { .. }) {
             // For a load that did not come: the next one may be another film.
             engine.expect_subtitles(None);
@@ -9906,20 +9912,28 @@ impl State {
     /// The file that was added is there, or it does not come: then the delay that was asked for meanwhile is
     /// of what is on.
     fn look_for_added_file(&mut self, now: Instant) {
-        let Some((path, delay, at)) = &self.file_delays.added else {
+        let Some(added) = &self.file_delays.added else {
             return;
         };
-        let is_there = self.tracks.subtitle_from(path).is_some();
-        if !is_there && now.saturating_duration_since(*at) < ADDED_FILE_COMES {
+        let is_there = self.tracks.subtitle_from(&added.path).is_some();
+        if !is_there && now < added.until {
             return;
         }
-        let delay = delay.filter(|_| !is_there);
+        let delay = added.delay.filter(|_| !is_there);
         self.file_delays.added = None;
         if let Some(seconds) = delay {
             let keep = self.with_file_delays(|rules, shown| rules.moved(seconds, shown));
             if let Some(keep) = keep {
                 self.history.record_choice(keep, now);
             }
+        }
+    }
+
+    /// The engine has refused a command. The file of an earlier one says nothing of the last.
+    fn added_file_refused(&mut self, request_id: u64) {
+        let added = self.file_delays.added.as_mut();
+        if let Some(added) = added.filter(|it| it.request_id == Some(request_id)) {
+            added.until = Instant::now();
         }
     }
 
@@ -9941,13 +9955,18 @@ impl State {
             Command::AddSubtitle { path } => {
                 self.file_delays.chosen = true;
                 let is_there = self.tracks.subtitle_from(path).is_some();
-                self.file_delays.added = (!is_there).then(|| (path.clone(), None, Instant::now()));
+                self.file_delays.added = (!is_there).then(|| AddedFile {
+                    path: path.clone(),
+                    delay: None,
+                    until: Instant::now() + ADDED_FILE_COMES,
+                    request_id: None,
+                });
             }
             Command::SetSubtitleDelay { seconds } => {
                 self.look_for_added_file(Instant::now());
-                let added = self.file_delays.added.as_mut().map(|(path, delay, _)| {
-                    *delay = Some(*seconds);
-                    path.clone()
+                let added = self.file_delays.added.as_mut().map(|added| {
+                    added.delay = Some(*seconds);
+                    added.path.clone()
                 });
                 let keep = self.with_file_delays(|rules, shown| match &added {
                     Some(path) => rules.moved_for_added(path, *seconds, shown),
@@ -10738,6 +10757,7 @@ impl State {
                         self.observed_paused = None;
                     }
                     self.dialogue.failed(request_id);
+                    self.added_file_refused(request_id);
                     if self
                         .pending_subtitles
                         .as_ref()
@@ -11212,6 +11232,15 @@ fn page_names_tracks(source: &PlaylistItem) -> (bool, bool) {
         .map_or((false, false), okp_core::jellyfin::names_tracks)
 }
 
+/// A file that the viewer added last, until the engine has it.
+struct AddedFile {
+    path: String,
+    /// The delay that was asked for meanwhile.
+    delay: Option<f64>,
+    until: Instant,
+    request_id: Option<u64>,
+}
+
 /// How long the engine may read a file that was added. A drive can be slow.
 const ADDED_FILE_COMES: Duration = Duration::from_secs(10);
 
@@ -11223,8 +11252,7 @@ struct FileDelays {
     rules: FileSubtitleDelays,
     /// The first subtitle that the engine was asked for, until it tells of it.
     asked: Option<(Option<i64>, Instant)>,
-    /// A file that the viewer added, until the engine has it, and the delay that was asked for meanwhile.
-    added: Option<(String, Option<f64>, Instant)>,
+    added: Option<AddedFile>,
     /// The viewer has asked for another one, and it is not seen yet.
     chosen: bool,
 }

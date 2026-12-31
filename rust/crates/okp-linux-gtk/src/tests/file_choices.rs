@@ -666,6 +666,58 @@ fn delayed_subtitle_cannot_replace_a_track_or_off() {
     }
 }
 
+/// #1880. The viewer moves a file that is still being read. When something else was chosen meanwhile, or the
+/// file cannot be read, the delay is of what is on.
+#[test]
+fn a_delay_while_a_file_is_read_is_of_that_file_unless_it_does_not_come_on() {
+    for case in ["comes", "picks", "fails"] {
+        let player = Player::new();
+        player.queue(&[0]);
+        assert!(pick_track(&player.state, TrackSlot::Subtitle, Some(1)));
+        adjust_subtitle_delay(&player.state, 1.0);
+        let looks = || {
+            player.engine_has_answered();
+            for _ in 0..3 {
+                refresh_history(&player.state);
+            }
+        };
+        looks();
+        let delay_of = |id| {
+            assert!(pick_track(&player.state, TrackSlot::Subtitle, Some(id)));
+            looks();
+            crate::file_choices::subtitle_delay(&player.state.borrow())
+        };
+        let writer = player.delayed_subtitle();
+        if case == "picks" {
+            assert!(pick_track(&player.state, TrackSlot::Subtitle, Some(2)));
+            looks();
+        }
+        let is_on = crate::file_choices::subtitle_delay(&player.state.borrow());
+        adjust_subtitle_delay(&player.state, 0.25 - is_on);
+        if case == "fails" {
+            let request = player.state.borrow().subtitle_commands.back().unwrap().id;
+            assert_eq!(
+                complete_subtitle_import(&mut player.state.borrow_mut(), request, -13),
+                Some(false)
+            );
+            looks();
+            assert_eq!((delay_of(2), delay_of(1)), (0.0, 0.25), "{case}");
+            drop(writer);
+            continue;
+        }
+        player.finish_subtitles(writer, 1);
+        looks();
+        let added = player.number_of("slow.srt").unwrap();
+        let expected = if case == "comes" {
+            (0.25, 1.0, 0.0)
+        } else {
+            (0.0, 1.0, 0.25)
+        };
+        let has = (delay_of(added), delay_of(1), delay_of(2));
+        assert_eq!(has, expected, "{case}: the file, the first and the second");
+    }
+}
+
 #[test]
 fn only_the_last_subtitle_choice_returns_with_a_local_film() {
     for off in [false, true] {

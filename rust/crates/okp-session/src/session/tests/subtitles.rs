@@ -986,13 +986,111 @@ fn a_delay_right_after_a_file_was_added_is_of_that_file() {
                 assert_eq!(handle.forwarded().last(), Some(&delay(0.25)), "{said}");
             } else if on.is_some() {
                 let mut state = lock(&session.shared.state);
-                let (_, _, at) = state.file_delays.added.as_mut().unwrap();
-                *at = Instant::now() - 2 * super::super::ADDED_FILE_COMES;
+                state.file_delays.added.as_mut().unwrap().until = Instant::now();
                 drop(state);
                 handle.publish(|_| {}, vec![]);
                 session.dispatch(&primary_command(None));
                 session.dispatch(&primary_command(Some(1)));
                 assert_eq!(handle.forwarded().last(), Some(&delay(0.25)), "{said}");
+            }
+        }
+    }
+}
+
+/// #1880. The wait for an added file ends with another choice, with another film, and as soon as the engine
+/// refuses the file. It is told of the last file only.
+#[test]
+fn the_wait_for_an_added_file_ends_with_what_comes_between() {
+    let delay = |seconds| Command::SetSubtitleDelay { seconds };
+    for case in [
+        "picks",
+        "off",
+        "another film",
+        "closed",
+        "refused",
+        "first refused",
+    ] {
+        let dir = unique_temp_dir("okp-session-delay-between");
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("1\n00:00:01,000 --> 00:00:02,000\n{name}\n")).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (extra, last) = (file("extra.srt"), file("last.srt"));
+        let (session, handle) = session_with_profile(dir.path());
+        let inside = |on| {
+            vec![
+                mpv_sub(1, "en", "subrip", false, None, on == 1),
+                mpv_sub(2, "he", "subrip", false, None, on == 2),
+            ]
+        };
+        load_file(&session, &handle, "/media/test.mkv", inside(1));
+        session.dispatch(&delay(1.0));
+        let add = |path: &String| {
+            let reply = session.dispatch(&Command::AddSubtitle { path: path.clone() });
+            let DispatchResult::Accepted { request_id } = reply else {
+                panic!("{case}: {reply:?}");
+            };
+            request_id
+        };
+        let refuse = |request_id| {
+            let error = MpvEvent::CommandReply {
+                request_id,
+                error: -12,
+            };
+            handle.publish(|_| {}, vec![error]);
+            sub_settings(&session);
+        };
+        let request = add(&extra);
+        // What the subtitle `id` gets when it comes on.
+        let gives = |id: i64, seconds: f64| {
+            session.dispatch(&primary_command(None));
+            session.dispatch(&primary_command(Some(id)));
+            assert_eq!(sub_settings(&session).delay.value, seconds, "{case}, {id}");
+        };
+        match case {
+            "picks" => {
+                session.dispatch(&primary_command(Some(2)));
+                session.dispatch(&delay(0.25));
+                gives(1, 1.0);
+                gives(2, 0.25);
+            }
+            "off" => {
+                session.dispatch(&primary_command(None));
+                session.dispatch(&delay(0.25));
+                let mut tracks = inside(0);
+                tracks.push(mpv_sub(3, "und", "subrip", true, Some(&extra), false));
+                handle.publish(|obs| obs.tracks = tracks, vec![]);
+                gives(3, 0.0);
+                gives(1, 1.0);
+            }
+            "another film" | "closed" => {
+                if case == "closed" {
+                    session.dispatch(&Command::Close {});
+                }
+                load_file(&session, &handle, "/media/Other.mkv", inside(1));
+                session.dispatch(&delay(0.25));
+                gives(2, 0.0);
+                gives(1, 0.25);
+                assert!(lock(&session.shared.state).file_delays.added.is_none());
+            }
+            "refused" => {
+                session.dispatch(&delay(0.25));
+                refuse(request);
+                gives(2, 0.0);
+                gives(1, 0.25);
+            }
+            _ => {
+                session.dispatch(&delay(0.5));
+                add(&last);
+                session.dispatch(&delay(0.25));
+                refuse(request);
+                let mut tracks = inside(0);
+                tracks.push(mpv_sub(3, "und", "subrip", true, Some(&last), true));
+                handle.publish(|obs| obs.tracks = tracks, vec![]);
+                assert_eq!(sub_settings(&session).delay.value, 0.25, "{case}");
+                gives(1, 1.0);
+                gives(3, 0.25);
             }
         }
     }
