@@ -27,8 +27,15 @@ Closing the video retires the URL and requests cleanup for that play session.
 When the app leaves the screen or the Apple TV sleeps, the stream is given back. On
 return the same video opens at the same place, paused. That lasts as long as tvOS keeps
 the app in memory; after a new launch the library is shown.
+
+The place in a film is kept on this Apple TV, by the same rules of the core as on an
+iPhone: per account and file, not for a film that was seen to its end, and not in a private
+session. Jellyfin is not told. **Resume** asks the server for its place as well, and the later
+of the two counts. tvOS may empty the caches, the only place where an app can write files, so a
+copy of the document is kept in the settings of the app and put back at the next launch. A
+sign-out removes both.
 The player skips optional Jellyfin Trickplay thumbnail playlists when opening
-the video. This alpha does not report playback to Jellyfin History, save a resume point,
+the video. This alpha does not report playback to Jellyfin History,
 download media for offline use or play audio-only albums.
 
 ### Copied and encoded video
@@ -61,7 +68,8 @@ episodes and controls what plays here
 top of the app and turn the switch on. It is off by default, and the server runs only
 while the app is on screen. Pairing shows a code of six letters over the whole screen.
 
-- A choice replaces what plays. **Resume** starts at the point the phone's list shows.
+- A choice replaces what plays. **Resume** starts at the last place that the server or
+  this Apple TV knows, and at the point of the phone's list if neither answers.
 - There is no YouTube here, and the TV keeps its own volume. The app reports that in
   `capabilities`, and answers such a command with the unchanged state.
 - tvOS lets an app write files only to its caches, which it may empty. A copy of the

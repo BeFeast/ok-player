@@ -20,14 +20,18 @@ struct OKPlayerTV: App {
     private let connection: TVConnection
 
     init() {
-        let connection = TVConnection()
+        let connection = TVConnection(keepsPlaces: true)
         self.connection = connection
         let config = Bundle.main.url(forResource: "Server", withExtension: "plist")
             .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
         _session = State(initialValue: TVSession(store: TVKeychain(), address: config?["Server"] ?? "",
-                                               recordPlayback: TVReceipt.record,
+                                               device: TVDevice(places: Self.places()), recordPlayback: TVReceipt.record,
                                                send: connection.send))
+    }
+
+    private static func places() -> TVPlaces {
+        TVPlaces(directory: URL.cachesDirectory.appending(path: "Places", directoryHint: .isDirectory), copy: TVDefaultsPlaceCopy())
     }
 
     var body: some Scene {

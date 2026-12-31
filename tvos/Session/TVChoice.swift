@@ -59,8 +59,9 @@ extension TVSession {
 
     /// Play a row that was chosen by its id, on a phone or in a list of this device. It replaces
     /// what plays.
-    /// `resumes`: open at the place the core keeps, on a device that keeps places.
-    func playChosen(_ id: String, from start: Double, resumes: Bool = false,
+    /// `resumes`: open at the last place the core finds, here or on the server. `start` is the one a
+    /// list showed, in the file `edition` if that is known.
+    func playChosen(_ id: String, from start: Double, resumes: Bool = false, edition: String? = nil,
                     wanted: () -> Bool, failed: (String) -> Void) async {
         guard user != nil else { failed("Sign in to Jellyfin on the \(device.name)."); return }
         let before = opens
@@ -71,7 +72,8 @@ extension TVSession {
             failed("This list is out of date. Open it again.")
             return
         }
-        present(row.item, from: start.isFinite ? max(0, start) : 0, resumes: resumes, asked: asked)
+        present(row.item, from: start.isFinite ? max(0, start) : 0, resumes: resumes, edition: edition,
+                asked: asked)
     }
 
     var standing: TVStanding {
