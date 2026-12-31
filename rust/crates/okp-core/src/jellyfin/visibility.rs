@@ -365,6 +365,7 @@ impl Visibility {
         if roots != 1 {
             return Err(Failure::InvalidReply);
         }
+        self.clear_unchecked(item);
         if self.restricted() {
             let root = self.public_ancestry(item, reply);
             if overwrite {
@@ -902,5 +903,43 @@ impl Visibility {
             }
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_ancestry_overwrite_clears_unchecked_mark() {
+        let root = Uuid::from_u128(1);
+        let item = Uuid::from_u128(2);
+        let visibility = Visibility {
+            choices: Some(Vec::new()),
+            physical: HashSet::from([root]),
+            ..Default::default()
+        };
+        assert!(visibility.restricted());
+
+        visibility.mark_unchecked(item);
+        assert!(visibility.ancestry_unchecked(item));
+
+        let row = json!({
+            "Id": item.simple().to_string(),
+            "Type": "Movie",
+            "ParentId": root.simple().to_string(),
+        });
+        let reply = json!([{
+            "Id": root.simple().to_string(),
+            "Type": "CollectionFolder",
+            "Name": "Movies",
+            "CollectionType": "movies",
+        }]);
+
+        let allowed = visibility
+            .record_ancestry(item, &row, 0, &reply, true)
+            .expect("valid ancestry reply");
+        assert!(allowed);
+        assert!(!visibility.ancestry_unchecked(item));
     }
 }
