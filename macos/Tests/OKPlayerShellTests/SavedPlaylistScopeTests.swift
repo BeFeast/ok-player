@@ -537,7 +537,7 @@ final class SavedPlaylistScopeTests: XCTestCase {
         for _ in 0..<500 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
         let queue = try SavedPlaylistQueue(playlist: PlaylistState(items: titles.map {
             PlaylistEntry(source: MediaSource(kind: .url, location: url), title: $0)
-        }), jellyfin: [], queued: 0)
+        }), jellyfin: [])
         XCTAssertEqual(queue.entries.map(\.label), ["Normal", "YouTube video 2", "YouTube video 3", "YouTube video 4", "YouTube video 5"])
         let saved = try await store.load()
         XCTAssertEqual(saved.first?.content, .snapshot(entries: [original] + queue.entries))
