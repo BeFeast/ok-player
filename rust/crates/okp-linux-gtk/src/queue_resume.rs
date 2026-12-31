@@ -10,6 +10,7 @@
 
 use super::*;
 use okp_core::history::HistoryMarks;
+use okp_core::media_lanes::MediaLane;
 use okp_core::queue_handoff::same_row;
 use okp_session::queue_handoff::{FrontQueue, JellyfinRows};
 
@@ -88,6 +89,14 @@ fn follow_place(state: &mut PlayerState) {
     }
     // The next look takes back the target of a seek that its server does not answer.
     let position = state.mpv.as_ref().and_then(place_to_keep);
+    if let Some(position) = position
+        && state
+            .mpv
+            .as_ref()
+            .is_some_and(|mpv| !mpv.observed_playback_state().paused)
+    {
+        state.queue_resume.local_played(&row, position);
+    }
     let Some(position) = position.filter(|at| *at > 0.0) else {
         return;
     };
@@ -799,35 +808,56 @@ pub(crate) fn hold_for_private(state: &mut PlayerState) {
 
 /// Retire a replacement under its original history policy.
 pub(crate) fn prepare_private_return(shared: &Rc<RefCell<PlayerState>>) {
-    if !shared.borrow().queue_resume.returns_local() {
-        return;
+    if shared.borrow().queue_resume.returns_local() {
+        crate::playlist_ops::choose(shared);
+        save_current_progress(shared);
+        if let Some(mpv) = shared.borrow().mpv.as_ref() {
+            let _ = mpv.stop();
+        }
+        crate::playlist_ops::clear_loaded_media_state(shared);
+        let mut state = shared.borrow_mut();
+        state.queue_resume.leaves();
+        state.playlist.forget_waiting();
     }
-    crate::playlist_ops::choose(shared);
-    save_current_progress(shared);
-    if let Some(mpv) = shared.borrow().mpv.as_ref() {
-        let _ = mpv.stop();
-    }
-    crate::playlist_ops::clear_loaded_media_state(shared);
     let mut state = shared.borrow_mut();
-    state.queue_resume.leaves();
-    state.playlist.forget_waiting();
-    // A previously parked public album may have acquired private additions. It
-    // remains a separate private queue. Only drop media parked by the guest.
+    // A public album can acquire private rows without changing who started it.
     if state
         .lanes
         .parked()
-        .is_some_and(|lane| lane.private || state.remote.parks_unnamed())
+        .is_some_and(|parked| parked.lane == MediaLane::Music && parked.queue.opened_private())
     {
         crate::music_lane::drop_parked_rows(&mut state, |_| true);
     }
 }
 
 pub(crate) fn reopen_after_private(shared: &Rc<RefCell<PlayerState>>) {
-    let queue = shared.borrow_mut().queue_resume.take_public_local();
-    if let Some(queue) = queue {
+    let jellyfin = shared.borrow_mut().queue_resume.take_public_jellyfin();
+    if let Some(queue) = jellyfin {
         shared.borrow_mut().remote.nothing_private_is_open();
         reopen_queue(shared, queue);
+        return;
     }
+    let Some(queue) = shared.borrow_mut().queue_resume.take_public_local() else {
+        return;
+    };
+    shared.borrow_mut().remote.nothing_private_is_open();
+    if queue.reopen {
+        if let Some(current) = queue.playlist.current() {
+            if !load_restored(shared, current, queue.position, false) {
+                return;
+            }
+        }
+        shared.borrow_mut().lanes.started(MediaLane::Video, None);
+    } else {
+        let mut state = shared.borrow_mut();
+        let playhead = state.mpv.as_ref().and_then(place_to_keep);
+        state.queue_resume.local_playhead_at_return(playhead);
+    }
+    shared
+        .borrow_mut()
+        .playlist
+        .restore_public_local(queue.playlist);
+    ask_library(shared);
 }
 
 /// The private session was switched. What only waits is put away whole while it lasts: see
@@ -1492,6 +1522,9 @@ pub(crate) fn save_queue_for_next_start(
 /// The viewer removed `source` from History: a queue that holds it is not kept.
 pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
     state.queue_resume.forget_saved(source); // the player may be closing
+    if let PlaylistItem::Local(path) = source {
+        state.queue_resume.forget_public_local_file(path);
+    }
     forget_queues(state, |queue| {
         queue.may_gain_rows() || okp_core::queue_resume::contains_source(queue.list(), source)
     });
@@ -1615,7 +1648,7 @@ pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPl
         .as_ref()
         .is_none_or(|away| forgets(&away.queue))
     {
-        state.queue_resume.discard_held();
+        state.queue_resume.discard_held_waiting();
         if let Some(away) = &mut state.put_away {
             away.aside.queue.keep_from_next_start();
         }

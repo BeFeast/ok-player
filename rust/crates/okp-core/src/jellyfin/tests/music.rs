@@ -742,7 +742,7 @@ fn restore_album(active: usize, middle: &str) {
     side.set_private(true);
     side.replaces();
     side.set_private(false);
-    let queue = side.take_public_local().unwrap();
+    let queue = side.take_public_jellyfin().unwrap();
     assert_eq!(queue.lane(), crate::media_lanes::MediaLane::Music);
     assert_eq!(queue.position, 12.0);
     let sources = queue

@@ -161,6 +161,10 @@ struct Current {
     choices: Preferences,
     /// A private session has begun since it opened. What is chosen from then on is told to nobody.
     passed_private: bool,
+    /// A public local video may keep recording if this very open survives the switch.
+    resume_public_history: bool,
+    /// The clock at the private boundary. Wait for public playback before sampling again.
+    private_exit_playhead: Option<Option<f64>>,
     /// The length the engine has told before that.
     duration: Option<f64>,
     /// The remembered position it was opened at, announced once it has loaded.
@@ -705,6 +709,8 @@ impl SessionHistory {
             was_removed: false,
             choices,
             passed_private: self.private_session,
+            resume_public_history: false,
+            private_exit_playhead: None,
             duration: None,
             resumed_at,
             file_choices: remembered.clone(),
@@ -1118,6 +1124,17 @@ impl SessionHistory {
         }
         match status {
             PlaybackStatus::Playing | PlaybackStatus::Paused => {
+                if let Some(at_exit) = current.private_exit_playhead {
+                    if status != PlaybackStatus::Playing
+                        || arriving.is_some()
+                        || time_pos.is_none_or(|position| {
+                            !position.is_finite() || Some(position) == at_exit
+                        })
+                    {
+                        return followed;
+                    }
+                    current.private_exit_playhead = None;
+                }
                 if let (Some(position), Some(duration)) = (time_pos, duration)
                     && position.is_finite()
                     && duration.is_finite()
@@ -1217,7 +1234,11 @@ impl SessionHistory {
     fn save_progress(&mut self, queue: &mut Coalescer, now: Instant) {
         if let Some(current) = self.current.as_mut() {
             current.last_saved = now;
-            if current.loaded && !current.awaiting_play && !current.ended {
+            if current.loaded
+                && !current.awaiting_play
+                && !current.ended
+                && current.private_exit_playhead.is_none()
+            {
                 if let Some((position, _)) = current.sample
                     && current.preview.protects(position)
                 {

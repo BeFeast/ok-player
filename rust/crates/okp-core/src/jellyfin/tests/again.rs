@@ -1114,7 +1114,7 @@ fn private_jellyfin_video_returns_only_after_displacement() {
                 .unwrap()
         } else {
             side.set_private(false);
-            let queue = side.take_public_local();
+            let queue = side.take_public_jellyfin();
             assert!(!path.exists());
             queue
         };
