@@ -1161,7 +1161,7 @@ unsafe extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
 fn pump_loop(shared: &Arc<PumpShared>) {
     // Populate the snapshot once so observed reads return real data promptly.
     let mut imports = SubtitleImports::default();
-    let mut unsettled = !recompute(shared, RecomputeFlags::all(), None, &imports);
+    let mut looks_again = !recompute(shared, RecomputeFlags::all(), None, &imports);
 
     // The playlist entry libmpv started most recently. Its `FileLoaded` can
     // arrive in a later pass than its `StartFile`.
@@ -1201,9 +1201,9 @@ fn pump_loop(shared: &Arc<PumpShared>) {
         renderer = lifecycle.renderer;
         // Refresh the snapshot *before* the lifecycle events become visible, so
         // a shell handler that reacts to `FileLoaded` already sees fresh tracks.
-        flags.tracks |= unsettled;
-        unsettled = !recompute(shared, flags, loaded, &imports);
-        if unsettled {
+        flags.tracks |= looks_again;
+        looks_again = !recompute(shared, flags, loaded, &imports);
+        if looks_again {
             *lock(&shared.wake) = true; // no event needs to come for the next look
         }
         if !lifecycle.events.is_empty() {
@@ -2180,7 +2180,7 @@ fn recompute(
         || reader.secondary_subtitle_id().unwrap_or_default(),
         read_tracks,
     );
-    let settled = subtitles.is_some() || !flags.tracks;
+    let is_whole = subtitles.is_some() || !flags.tracks;
     let audio_metadata = flags
         .audio_metadata
         .then(|| reader.audio_metadata().ok().flatten());
@@ -2300,7 +2300,7 @@ fn recompute(
     if inspect {
         shared.inspect_statistics.store(false, Ordering::Release);
     }
-    settled
+    is_whole
 }
 
 unsafe fn audio_device_entries(
