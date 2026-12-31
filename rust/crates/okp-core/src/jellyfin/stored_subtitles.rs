@@ -1,7 +1,7 @@
 //! User-imported subtitles for one Jellyfin edition.
 
 use super::SubtitleChoices;
-use super::subtitle_choices::{LOCK_TRIES, lock, now, persist_films, read_store};
+use super::subtitle_choices::{LOCK_TRIES, lock, now, persist_bounded, persist_films, read_store};
 use crate::sha256sums::sha256_hex;
 use crate::subtitle_sidecars::Language;
 use crate::track_label::subtitle_language;
@@ -170,6 +170,17 @@ fn busy(path: &Path) -> bool {
     File::open(path.join(".open")).is_ok_and(|file| file.try_lock().is_err())
 }
 
+pub(super) fn edition_is_open(file: &Path, key: &str) -> bool {
+    digest_name(key) && busy(&root(file).join(key))
+}
+
+pub(super) fn remove_evicted_edition(file: &Path, key: &str) -> io::Result<()> {
+    if digest_name(key) {
+        absent_ok(fs::remove_dir_all(root(file).join(key)))?;
+    }
+    Ok(())
+}
+
 /// Shared with legacy selection and delay writes through the same index and lock.
 impl SubtitleChoices {
     /// Discard orphaned payloads left by an interrupted write or by an older player.
@@ -260,7 +271,19 @@ impl SubtitleChoices {
         language: &str,
         private: bool,
     ) -> io::Result<Option<StoredSubtitle>> {
-        self.store_with_budget(open, path, origin, language, private, MAX_TOTAL_BYTES)
+        self.store_subtitle_while(open, path, origin, language, || !private)
+    }
+
+    /// Check the opening again after the source read and after waiting for the index lock.
+    pub fn store_subtitle_while(
+        &self,
+        open: &OpenSubtitleEdition,
+        path: &Path,
+        origin: SubtitleOrigin,
+        language: &str,
+        current: impl Fn() -> bool,
+    ) -> io::Result<Option<StoredSubtitle>> {
+        self.store_with_budget(open, path, origin, language, current, MAX_TOTAL_BYTES)
     }
 
     fn store_with_budget(
@@ -269,10 +292,10 @@ impl SubtitleChoices {
         path: &Path,
         origin: SubtitleOrigin,
         language: &str,
-        private: bool,
+        current: impl Fn() -> bool,
         budget: u64,
     ) -> io::Result<Option<StoredSubtitle>> {
-        let Some(file) = self.file.as_deref().filter(|_| !private) else {
+        let Some(file) = self.file.as_deref().filter(|_| current()) else {
             return Ok(None);
         };
         if root(file) != open.root {
@@ -294,7 +317,7 @@ impl SubtitleChoices {
         let _lock = lock(file, LOCK_TRIES)?;
         let key = open.edition.key();
         let folder = open.root.join(&key);
-        if lease(&folder.join(".open")).is_none_or(|info| info.token != open.token) {
+        if !current() || lease(&folder.join(".open")).is_none_or(|info| info.token != open.token) {
             return Ok(None);
         }
         let id = sha256_hex(&bytes);
@@ -369,12 +392,12 @@ impl SubtitleChoices {
             entry["files"] = json!(files);
             evictions.push(open.root.join(film).join(old.name()));
         }
-        if total > budget {
+        if total > budget || !current() {
             return Ok(None);
         }
         // Commit the index before deleting anything. If interrupted, reconciliation removes
         // unreferenced files and an opening discards entries whose payload never arrived.
-        persist_films(file, &films)?;
+        persist_bounded(file, &mut films, |film| film == key)?;
         for path in evictions {
             absent_ok(fs::remove_file(path))?;
         }

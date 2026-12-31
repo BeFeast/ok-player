@@ -64,19 +64,53 @@ fn record_trash_answer(
     }
 }
 
+struct HistoryRemoval {
+    removed: bool,
+    subtitle_error: Option<std::io::Error>,
+}
+
+impl HistoryRemoval {
+    fn message(&self) -> &'static str {
+        if self.subtitle_error.is_some() {
+            "Item is out of History, but saved subtitles could not be removed"
+        } else if self.removed {
+            "Removed from history"
+        } else {
+            "Already removed from history"
+        }
+    }
+}
+
 /// Remove `source` from History together with its poster and its place in a saved queue.
-fn forget_history_source(state: &mut PlayerState, source: &PlaylistItem) -> std::io::Result<bool> {
+fn forget_history_source(
+    state: &mut PlayerState,
+    source: &PlaylistItem,
+) -> std::io::Result<HistoryRemoval> {
     let active = current_history_source(state).as_ref() == Some(source);
     let removed = state.history.remove_source_persisted(source, active)?;
+    let mut subtitle_error = None;
     if let PlaylistItem::Url(location) = source
         && okp_core::jellyfin::is_direct_play(location)
-        && let Some(library) = state.library.upgrade()
-        && let Some(reply) = okp_core::jellyfin::subtitles(location, None)
-        && let Some(item) = reply["item"].as_str()
     {
-        library.remove_stored_subtitles(state, item)?;
-        if active {
-            state.server_film.suppress_stored(state.source_generation);
+        let edition = state
+            .server_film
+            .subtitle_identity(location)
+            .cloned()
+            .or_else(|| {
+                let library = state.library.upgrade()?;
+                let reply = okp_core::jellyfin::subtitles(location, None)?;
+                library.subtitle_edition(&okp_core::jellyfin::SubtitleListing::from_reply(&reply))
+            });
+        if let Some(edition) = edition {
+            if active {
+                state.server_film.suppress_stored(state.source_generation);
+            }
+            subtitle_error = state
+                .server_film
+                .memory
+                .choices
+                .remove_subtitle_editions(&edition.account, Some(&edition.item))
+                .err();
         }
     }
     if removed && active {
@@ -95,7 +129,10 @@ fn forget_history_source(state: &mut PlayerState, source: &PlaylistItem) -> std:
     if state.playlist.looks_for() == Some(source) {
         state.playlist.stop_opening(); // it would come back into History
     }
-    Ok(removed)
+    Ok(HistoryRemoval {
+        removed,
+        subtitle_error,
+    })
 }
 
 pub(crate) fn remove_history_source(
@@ -107,7 +144,10 @@ pub(crate) fn remove_history_source(
     let outcome = forget_history_source(&mut state.borrow_mut(), source);
 
     match outcome {
-        Ok(true) => {
+        Ok(outcome) => {
+            if let Some(error) = &outcome.subtitle_error {
+                eprintln!("Failed to remove saved subtitles after History removal: {error}");
+            }
             surface.mark_stale();
             if let Some(window) = surface
                 .widget()
@@ -116,12 +156,7 @@ pub(crate) fn remove_history_source(
             {
                 surface.refresh(&window, state, Rc::clone(status_toast));
             }
-            status_toast.show("Removed from history");
-        }
-        Ok(false) => {
-            // Nothing changed now: the page still listed what was already gone.
-            surface.mark_stale();
-            status_toast.show("Already removed from history");
+            status_toast.show(outcome.message());
         }
         Err(error) => {
             eprintln!("Failed to persist History removal: {error}");
@@ -539,7 +574,7 @@ pub(crate) mod tests {
         let film = PlaylistItem::Local(PathBuf::from("/media/film.mkv"));
         type Forget = fn(&mut PlayerState, &PlaylistItem);
         let ways: [Forget; 2] = [
-            |state, film| assert!(forget_history_source(state, film).unwrap()),
+            |state, film| assert!(forget_history_source(state, film).unwrap().removed),
             |state, _| assert_eq!(clear_history_state(state).unwrap(), 1),
         ];
         for forget in ways {
@@ -698,6 +733,72 @@ pub(crate) mod tests {
         assert!(history.is_source_suppressed(&source));
     }
 
+    fn expired_jellyfin_subtitle(folder: &Path) -> (PlayerState, PlaylistItem, PathBuf) {
+        use okp_core::jellyfin::{SubtitleChoices, SubtitleEdition, SubtitleOrigin};
+
+        let location = "okpjellyfin://expired/Film.mkv";
+        assert!(okp_core::jellyfin::subtitles(location, None).is_none());
+        let source = PlaylistItem::Url(location.into());
+        // Current builds don't track Direct Play in History. Seed a row left by an
+        // older build so the removal path has a persisted entry to remove.
+        let history_path = folder.join("history.json");
+        let mut history = okp_core::history::History::default();
+        history.files.insert(
+            source.history_key(),
+            okp_core::history::FileEntry::default(),
+        );
+        fs::write(&history_path, serde_json::to_vec(&history).unwrap()).unwrap();
+        let mut state = PlayerState {
+            history: history::HistoryStore::open_test(history_path),
+            ..PlayerState::default()
+        };
+        let edition = SubtitleEdition {
+            account: "profile".into(),
+            item: "film".into(),
+            edition: "cut".into(),
+        };
+        state.server_film.remember_identity(location, &edition);
+        let store = SubtitleChoices::at(folder.join("jellyfin-subtitles.json"));
+        let (open, _) = store
+            .open_subtitle_edition(&edition, false)
+            .unwrap()
+            .unwrap();
+        let input = folder.join("local.srt");
+        fs::write(&input, b"1\n00:00:00,000 --> 00:00:04,000\nHello\n").unwrap();
+        let stored = store
+            .store_subtitle(&open, &input, SubtitleOrigin::Added, "", false)
+            .unwrap()
+            .unwrap()
+            .path;
+        state.server_film.memory.choices = store;
+        (state, source, stored)
+    }
+
+    #[test]
+    fn forgetting_an_expired_jellyfin_location_also_removes_its_stored_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut state, source, stored) = expired_jellyfin_subtitle(folder.path());
+        let removal = forget_history_source(&mut state, &source).unwrap();
+        assert!(removal.subtitle_error.is_none());
+        assert!(!stored.exists());
+    }
+
+    #[test]
+    fn forgetting_history_reports_subtitle_cleanup_failure_separately() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut state, source, stored) = expired_jellyfin_subtitle(folder.path());
+        fs::write(folder.path().join("jellyfin-subtitles.json"), b"{broken").unwrap();
+        let removal = forget_history_source(&mut state, &source).unwrap();
+        assert!(state.history.search("").is_empty());
+        assert!(removal.removed);
+        assert!(removal.subtitle_error.is_some());
+        assert_eq!(
+            removal.message(),
+            "Item is out of History, but saved subtitles could not be removed"
+        );
+        assert!(stored.exists());
+    }
+
     #[test]
     fn local_and_online_posters_leave_with_their_entries() {
         let root = tempfile::tempdir().expect("temporary history directory");
@@ -731,7 +832,7 @@ pub(crate) mod tests {
             ))),
             ..PlayerState::default()
         };
-        assert!(forget_history_source(&mut state, &local).unwrap());
+        assert!(forget_history_source(&mut state, &local).unwrap().removed);
         // A thread asks for the file, which may be on a volume that does not answer.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while own.iter().any(|file| file.exists()) {
@@ -912,7 +1013,7 @@ pub(crate) mod tests {
     fn a_forgotten_film_takes_its_place_and_its_queue_with_it() {
         type Forget = fn(&mut PlayerState, &PlaylistItem);
         let ways: [Forget; 2] = [
-            |state, film| assert!(forget_history_source(state, film).unwrap()),
+            |state, film| assert!(forget_history_source(state, film).unwrap().removed),
             |state, _| assert_eq!(clear_history_state(state).unwrap(), 1),
         ];
         for forget in ways {
@@ -1299,7 +1400,11 @@ pub(crate) mod tests {
         type Act<'a> = &'a dyn Fn(&Rc<RefCell<PlayerState>>);
         let third: Act = &|state| load_media_path(state, "/media/share/third.mkv".into());
         let removed: Act = &|state| {
-            assert!(forget_history_source(&mut state.borrow_mut(), &film).unwrap());
+            assert!(
+                forget_history_source(&mut state.borrow_mut(), &film)
+                    .unwrap()
+                    .removed
+            );
         };
         let cleared: Act = &|state| {
             clear_history_state(&mut state.borrow_mut()).unwrap();

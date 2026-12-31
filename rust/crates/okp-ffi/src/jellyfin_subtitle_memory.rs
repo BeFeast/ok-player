@@ -10,12 +10,32 @@ use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub struct OkpJellyfinSubtitleMemory {
+    state: Mutex<MemoryState>,
+    store: SubtitleChoices,
+    opening: Mutex<Option<StorageOpening>>,
+}
+
+struct StorageOpening {
+    opening: u64,
+    film: String,
+    cancelled: Arc<AtomicBool>,
+    lease: Option<Arc<OpenSubtitleEdition>>,
+}
+
+impl Drop for StorageOpening {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+struct MemoryState {
     memory: SubtitleMemory,
     last: Option<Playing>,
     declined: Vec<BridgeAction>,
-    stored: Option<(u64, OpenSubtitleEdition)>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -70,6 +90,8 @@ struct Observation {
     loads: SubtitleLoads,
     served: Vec<(i32, String)>,
     waiting: Vec<i32>,
+    #[serde(default)]
+    stored_pending: bool,
     failed: Vec<i32>,
     listing: Option<Value>,
 }
@@ -88,6 +110,7 @@ impl Observation {
                 other: engine.other,
                 served: self.served,
                 waiting: self.waiting,
+                stored_pending: self.stored_pending,
                 listing: self.listing.as_ref().map(SubtitleListing::from_reply),
                 loads: self.loads,
                 failed: self.failed,
@@ -165,6 +188,116 @@ enum Request {
 }
 
 impl OkpJellyfinSubtitleMemory {
+    fn request(&self, request: Request) -> Value {
+        match request {
+            Request::OpenStored {
+                film,
+                opening,
+                private_session,
+            } => {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                {
+                    let mut active = self.opening.lock().unwrap();
+                    *active = (!private_session).then(|| StorageOpening {
+                        opening,
+                        film: film.key(),
+                        cancelled: cancelled.clone(),
+                        lease: None,
+                    });
+                }
+                match self.store.open_subtitle_edition(&film, private_session) {
+                    Ok(Some((open, files))) => {
+                        let mut active = self.opening.lock().unwrap();
+                        if let Some(active) = active
+                            .as_mut()
+                            .filter(|active| Arc::ptr_eq(&active.cancelled, &cancelled))
+                        {
+                            active.lease = Some(Arc::new(open));
+                            json!({"files": files})
+                        } else {
+                            json!({"files": []})
+                        }
+                    }
+                    Ok(None) => json!({"files": []}),
+                    Err(error) => json!({"error": error.to_string()}),
+                }
+            }
+            Request::StoreExternal {
+                opening,
+                path,
+                origin,
+                language,
+                private_session,
+            } => {
+                let active = self
+                    .opening
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|active| active.opening == opening && !private_session)
+                    .and_then(|active| {
+                        Some((active.lease.as_ref()?.clone(), active.cancelled.clone()))
+                    });
+                let Some((open, cancelled)) = active else {
+                    return json!({"file": null});
+                };
+                match self
+                    .store
+                    .store_subtitle_while(&open, &path, origin, &language, || {
+                        !cancelled.load(Ordering::Acquire)
+                    }) {
+                    Ok(file) => json!({"file": file}),
+                    Err(error) => json!({"error": error.to_string()}),
+                }
+            }
+            Request::CloseStored { opening } => {
+                let mut active = self.opening.lock().unwrap();
+                if active
+                    .as_ref()
+                    .is_some_and(|active| active.opening == opening)
+                {
+                    *active = None;
+                }
+                json!(true)
+            }
+            Request::RemoveStored { account, item } => {
+                match self
+                    .store
+                    .storage_handle()
+                    .remove_subtitle_editions(&account, item.as_deref())
+                {
+                    Ok(()) => json!(true),
+                    Err(error) => json!({"error": error.to_string()}),
+                }
+            }
+            Request::ReconcileStored { private_session } => {
+                match self.store.reconcile_stored_subtitles(private_session) {
+                    Ok(()) => json!(true),
+                    Err(error) => json!({"error": error.to_string()}),
+                }
+            }
+            request => {
+                match &request {
+                    Request::Observe { now, .. } => {
+                        let mut active = self.opening.lock().unwrap();
+                        if active.as_ref().is_some_and(|active| {
+                            now.playback.private_session
+                                || now.playback.opening != active.opening
+                                || matches!(&now.film, SubtitleFilm::Known(key) if *key != active.film)
+                        }) {
+                            *active = None;
+                        }
+                    }
+                    Request::Clear => *self.opening.lock().unwrap() = None,
+                    _ => {}
+                }
+                self.state.lock().unwrap().request(request)
+            }
+        }
+    }
+}
+
+impl MemoryState {
     fn request(&mut self, request: Request) -> Value {
         let memory = &mut self.memory;
         match request {
@@ -173,9 +306,6 @@ impl OkpJellyfinSubtitleMemory {
                 request,
                 timed,
             } => {
-                if now.playback.private_session {
-                    self.stored = None;
-                }
                 let (run, now) = now.playing();
                 memory.enters_run(run, &now);
                 let still_current = self.last.as_ref().filter(|last| {
@@ -247,71 +377,13 @@ impl OkpJellyfinSubtitleMemory {
             }
             Request::Clear => {
                 self.declined.clear();
-                self.stored = None;
                 json!(memory.clear_now().is_ok())
             }
-            Request::ReconcileStored { private_session } => {
-                match memory.choices.reconcile_stored_subtitles(private_session) {
-                    Ok(()) => json!(true),
-                    Err(error) => json!({"error": error.to_string()}),
-                }
-            }
-            Request::OpenStored {
-                film,
-                opening,
-                private_session,
-            } => {
-                self.stored = None;
-                match memory.choices.open_subtitle_edition(&film, private_session) {
-                    Ok(Some((open, files))) => {
-                        self.stored = Some((opening, open));
-                        json!({"files": files})
-                    }
-                    Ok(None) => json!({"files": []}),
-                    Err(error) => json!({"error": error.to_string()}),
-                }
-            }
-            Request::StoreExternal {
-                opening,
-                path,
-                origin,
-                language,
-                private_session,
-            } => {
-                let Some((_, open)) = self
-                    .stored
-                    .as_ref()
-                    .filter(|(active, _)| *active == opening)
-                else {
-                    return json!({"file": null});
-                };
-                match memory
-                    .choices
-                    .store_subtitle(open, &path, origin, &language, private_session)
-                {
-                    Ok(file) => json!({"file": file}),
-                    Err(error) => json!({"error": error.to_string()}),
-                }
-            }
-            Request::CloseStored { opening } => {
-                if self
-                    .stored
-                    .as_ref()
-                    .is_some_and(|(active, _)| *active == opening)
-                {
-                    self.stored = None;
-                }
-                json!(true)
-            }
-            Request::RemoveStored { account, item } => {
-                match memory
-                    .choices
-                    .remove_subtitle_editions(&account, item.as_deref())
-                {
-                    Ok(()) => json!(true),
-                    Err(error) => json!({"error": error.to_string()}),
-                }
-            }
+            Request::ReconcileStored { .. }
+            | Request::OpenStored { .. }
+            | Request::StoreExternal { .. }
+            | Request::CloseStored { .. }
+            | Request::RemoveStored { .. } => unreachable!("storage requests bypass playback"),
             Request::Choice { key } => memory
                 .remembered(&SubtitleFilm::Known(key))
                 .map_or(Value::Null, |choice| choice.to_json()),
@@ -337,7 +409,7 @@ pub unsafe extern "C" fn okp_jellyfin_subtitle_memory_new(
     path: *const c_char,
     legacy: bool,
 ) -> *mut OkpJellyfinSubtitleMemory {
-    let choices = if path.is_null() {
+    let mut choices = if path.is_null() {
         SubtitleChoices::default()
     } else {
         let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
@@ -350,11 +422,16 @@ pub unsafe extern "C" fn okp_jellyfin_subtitle_memory_new(
             SubtitleChoices::at(path)
         }
     };
+    let store = choices.storage_handle();
+    choices.avoid_waiting_for_index();
     Box::into_raw(Box::new(OkpJellyfinSubtitleMemory {
-        memory: SubtitleMemory::new(choices),
-        last: None,
-        declined: Vec::new(),
-        stored: None,
+        state: Mutex::new(MemoryState {
+            memory: SubtitleMemory::new(choices),
+            last: None,
+            declined: Vec::new(),
+        }),
+        store,
+        opening: Mutex::new(None),
     }))
 }
 
@@ -372,15 +449,19 @@ pub unsafe extern "C" fn okp_jellyfin_subtitle_memory_free(handle: *mut OkpJelly
 /// Return an owned JSON response. Null means the request could not be decoded. Release any
 /// returned string with `okp_string_free`.
 ///
+/// `open_stored` and `store_external` wait for disk I/O. Call them off the main
+/// thread. They release the opening mutex before waiting and never take the
+/// playback mutex. `observe` can run concurrently on the same handle.
+///
 /// # Safety
-/// `handle` must be null or live and exclusively held for this call. `request` must be null
+/// `handle` must be null or remain live until all calls complete. `request` must be null
 /// or a valid NUL-terminated string for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn okp_jellyfin_subtitle_memory_request(
     handle: *mut OkpJellyfinSubtitleMemory,
     request: *const c_char,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
         return ptr::null_mut();
     };
     if request.is_null() {
@@ -467,6 +548,57 @@ mod tests {
                 "listing": {"tracks":[{"index":7,"language":"rus"}]},
             }
         })
+    }
+
+    #[test]
+    fn observe_on_the_same_handle_does_not_wait_for_a_storage_operation() {
+        let folder = tempfile::tempdir().unwrap();
+        let index_path = folder.path().join("index.json");
+        let index = CString::new(index_path.to_str().unwrap()).unwrap();
+        let memory = Memory(unsafe { okp_jellyfin_subtitle_memory_new(index.as_ptr(), false) });
+        let locked = std::fs::File::create(index_path.with_extension("json.lock")).unwrap();
+        locked.try_lock().unwrap();
+        let request = CString::new(
+            json!({
+                "operation":"open_stored", "opening":1, "private_session":false,
+                "film":{"account":"a", "item":"i", "edition":"e"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::thread::scope(|threads| {
+            // Keep Memory alive on this stack while the other thread calls the shared handle.
+            let address = memory.0.expose_provenance();
+            let work = threads.spawn(move || unsafe {
+                let reply = okp_jellyfin_subtitle_memory_request(
+                    std::ptr::with_exposed_provenance_mut(address),
+                    request.as_ptr(),
+                );
+                assert!(!reply.is_null());
+                crate::okp_string_free(reply);
+            });
+            let handle = unsafe { &*memory.0 };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while handle.opening.lock().unwrap().is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the worker never opened"
+                );
+                std::thread::yield_now();
+            }
+            let mut wire = observe();
+            wire["now"]["playback"]["private_session"] = json!(true);
+            let observation = memory.ask(&wire);
+            assert!(observation["actions"].is_array());
+            assert!(
+                !work.is_finished(),
+                "observation waited for the storage call"
+            );
+            drop(locked);
+            work.join().unwrap();
+            assert!(handle.opening.lock().unwrap().is_none());
+        });
     }
 
     #[test]

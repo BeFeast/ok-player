@@ -45,9 +45,14 @@ impl Subtitle {
     #[must_use]
     pub fn added(file: &str) -> Self {
         let mut text = Vec::new();
-        let read = std::fs::File::open(file)
-            .and_then(|it| it.take(LARGEST_ADDED + 1).read_to_end(&mut text));
-        if read.is_err() || text.len() as u64 > LARGEST_ADDED {
+        let regular = std::fs::metadata(file)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= LARGEST_ADDED);
+        if !regular
+            || std::fs::File::open(file)
+                .and_then(|it| it.take(LARGEST_ADDED + 1).read_to_end(&mut text))
+                .is_err()
+            || text.len() as u64 > LARGEST_ADDED
+        {
             text = file.as_bytes().to_vec();
         }
         Self::Kept(crate::sha256sums::sha256_hex(&text))

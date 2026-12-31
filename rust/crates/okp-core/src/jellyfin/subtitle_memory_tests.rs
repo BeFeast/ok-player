@@ -71,6 +71,7 @@ impl Player {
                 other: None,
                 served: vec![],
                 waiting: vec![],
+                stored_pending: false,
                 listing: None,
                 loads: Loads::Yes,
                 failed: vec![],
@@ -2125,4 +2126,45 @@ fn after_off_no_file_of_the_server_comes_on() {
     player.arrive(HEBREW);
     player.arrive(RUSSIAN);
     assert_eq!(player.on(), None);
+}
+
+#[test]
+fn a_kept_subtitle_rejected_by_the_engine_falls_back_to_settings() {
+    use crate::jellyfin::{SubtitleEdition, SubtitleOrigin};
+
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("broken.srt");
+    std::fs::write(&source, b"not a subtitle").unwrap();
+    let edition = SubtitleEdition {
+        account: "profile".into(),
+        item: "film".into(),
+        edition: "cut".into(),
+    };
+    let key = edition.key();
+    let mut choices = SubtitleChoices::at(folder.path().join("index.json"));
+    let (open, _) = choices
+        .open_subtitle_edition(&edition, false)
+        .unwrap()
+        .unwrap();
+    let saved = choices
+        .store_subtitle(&open, &source, SubtitleOrigin::Added, "", false)
+        .unwrap()
+        .unwrap();
+    assert!(choices.has_stored_subtitle(&key, &saved.id));
+    choices.keep_pick(Place::First, &key, Pick::Kept { id: saved.id }, 0);
+
+    let mut player = Player::new("ru");
+    player.memory = SubtitleMemory::new(choices);
+    player.now.film = known(&key);
+    player.now.stored_pending = true;
+    player.open(&["eng"]);
+    player.arrive(RUSSIAN);
+    assert_eq!(player.now.selected, Some(1), "wait for the original choice");
+    player.now.stored_pending = false;
+    player.look();
+    assert_eq!(
+        player.now.selected,
+        Some(2),
+        "use the Settings language after the failed load"
+    );
 }
