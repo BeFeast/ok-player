@@ -171,8 +171,8 @@ pub(super) fn open(uri: &str) -> Option<Original> {
             source.server.clone(),
         )
     };
-    let reply = server
-        .upgrade()?
+    let account = server.upgrade()?;
+    let reply = account
         .media_range(item, &version, MediaRoute::Sidecar(index), 0, 0, None)
         .ok()?;
     let length = content_length(&reply, 0, 0).ok()?;
@@ -182,7 +182,7 @@ pub(super) fn open(uri: &str) -> Option<Original> {
     let validator = reply.headers().get("ETag")?.clone();
     read_body(reply, 1).ok()?;
     let audio = AudioRange { parent, index };
-    audio.active().then_some(Original {
+    (audio.active() && !account.stopped()).then_some(Original {
         server,
         item,
         version,

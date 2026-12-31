@@ -726,11 +726,15 @@ fn start_native_mpv(
         dmabuf_override.as_deref(),
     );
     match vaapi {
-        crate::vaapi_probe::VaapiProbe::Usable { node, major, minor } if use_dmabuf => eprintln!(
+        crate::vaapi_probe::VaapiProbe::Usable {
+            node, major, minor, ..
+        } if use_dmabuf => eprintln!(
             "Wayland DMA-BUF video output: VA-API {major}.{minor} on {}",
             node.display()
         ),
-        crate::vaapi_probe::VaapiProbe::Usable { node, major, minor } => eprintln!(
+        crate::vaapi_probe::VaapiProbe::Usable {
+            node, major, minor, ..
+        } => eprintln!(
             "Wayland DMA-BUF video output disabled for this compositor (VA-API {major}.{minor} on {}); using the native Wayland/EGL OpenGL render API",
             node.display()
         ),
@@ -1873,7 +1877,12 @@ pub(crate) fn enforce_hwdec_policy(
         let Some(guard) = state.hwdec_guard.as_mut() else {
             return;
         };
-        guard.observe(sample, diagnostics.hwdec_current.as_deref())
+        let hwdec = diagnostics.hwdec_current;
+        let demotion = guard.observe(sample, hwdec.as_deref());
+        if demotion.is_none() && crate::av1_choice::leaves(&mut state, hwdec.as_deref()) {
+            return;
+        }
+        demotion
     };
 
     let Some(demotion) = demotion else {

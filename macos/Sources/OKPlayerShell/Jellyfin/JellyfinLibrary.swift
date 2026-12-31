@@ -192,6 +192,20 @@ struct JellyfinHintCache {
     }
 }
 
+/// The sign-outs as the core has numbered them. A sign-in says after which one it was asked for: one that
+/// was asked for before the last is over before it begins.
+struct JellyfinSignOuts {
+    private var last: UInt64 = 0
+
+    /// The request as the core wants it. `signOut` is called when it leaves the account.
+    mutating func passes(_ request: [String: Any], signOut: () -> UInt64) -> [String: Any] {
+        let action = request["action"] as? String ?? ""
+        if ["logout", "disconnect", "connect", "login"].contains(action) { last = signOut() }
+        guard ["connect", "login", "restore"].contains(action) else { return request }
+        return request.merging(["after": last]) { _, new in new }
+    }
+}
+
 /// What the library needs of the core. The tests of the wiring put their own in its place.
 protocol JellyfinClient: AnyObject {
     func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void)
@@ -208,6 +222,7 @@ private final class JellyfinConnection: JellyfinClient {
     private let handle = okp_jellyfin_new()
     private let lock = NSLock()
     private var viewingEpoch = 0
+    private var signOuts = JellyfinSignOuts()
 
     deinit { if let handle { okp_jellyfin_free(handle) } }
 
@@ -235,7 +250,15 @@ private final class JellyfinConnection: JellyfinClient {
         if let handle { okp_remote_set_jellyfin(server, handle) }
     }
 
+    /// What the last account gave out ends here, not when the queue comes to this request: the server
+    /// may say nothing for long.
+    private func leavesAccount(_ request: [String: Any]) -> [String: Any] {
+        guard let handle else { return request }
+        return lock.withLock { signOuts.passes(request) { okp_jellyfin_sign_out(handle) } }
+    }
+
     func send(_ request: [String: Any], reply: @escaping (JellyfinReply) -> Void) {
+        let request = leavesAccount(request)
         let sample = request["action"] as? String == "observe"
         let epoch = lock.withLock { viewingEpoch }
         queue.async { [self] in

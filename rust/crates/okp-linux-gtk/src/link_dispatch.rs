@@ -2142,4 +2142,84 @@ mod tests {
                 .contains(&toast(Reason::RelativePath.message()))
         );
     }
+
+    #[test]
+    fn a_file_behind_a_private_link_starts_anew_and_stays_out_of_history_after_the_session() {
+        main_context!(context);
+        for (known_before, via_mpris) in [(false, false), (true, false), (true, true)] {
+            let probe = GatedProbe::new(false);
+            let player = Player::running(probe);
+            let target = player.clip("private", "target.mkv");
+            let film = player.clip("films", "film.mkv");
+            let source = local(&film);
+            if known_before {
+                let mut state = player.state.borrow_mut();
+                state.history.record_source_with_title(
+                    &source,
+                    120.0,
+                    600.0,
+                    false,
+                    false,
+                    okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+                );
+                state.history.record_source_preferences(
+                    &source,
+                    history::PlaybackPreferences {
+                        subtitle_enabled: Some(true),
+                        subtitle_track_id: Some(2),
+                        ..history::PlaybackPreferences::default()
+                    },
+                    false,
+                );
+                let _ = state.history.poll_events();
+            }
+
+            set_private_session(&mut player.state.borrow_mut(), true);
+            player.forward_link(&path_link("open", &target, ""));
+            if via_mpris {
+                crate::mpris::route_mpris_open_uri(&player.state, local_file_uri(&film));
+            } else {
+                player.forward(&[film.to_str().unwrap()]);
+            }
+            set_private_session(&mut player.state.borrow_mut(), false);
+            probe.open();
+            settle(&context, &player.delivery);
+            settle_playlist(&player.state);
+
+            assert_eq!(player.current_file(), Some(film.clone()));
+            let mut state = player.state.borrow_mut();
+            assert!(state.playlist.is_private());
+            assert!(names_nothing(&state));
+            assert!(state.remote.is_unnamed(state.source_generation));
+            assert!(!state.history.records(&source));
+            assert_eq!(
+                state.pending_resume, None,
+                "known_before={known_before}, via_mpris={via_mpris}"
+            );
+            let followed = state.history.refresh(okp_session::history::EngineReport {
+                loaded: true,
+                status: okp_core::player::PlaybackStatus::Playing,
+                duration: Some(600.0),
+                ..okp_session::history::EngineReport::default()
+            });
+            assert_eq!(followed.apply, None);
+            assert!(
+                !state.history.poll_events().iter().any(|event| matches!(
+                    event,
+                    okp_session::history::HistoryEvent::Resumed { .. }
+                ))
+            );
+            let _ = state.history.refresh(okp_session::history::EngineReport {
+                loaded: false,
+                status: okp_core::player::PlaybackStatus::Paused,
+                time_pos: Some(240.0),
+                duration: Some(600.0),
+                ..okp_session::history::EngineReport::default()
+            });
+            assert_eq!(
+                state.history.resume_position_for_source(&source),
+                known_before.then_some(120.0)
+            );
+        }
+    }
 }

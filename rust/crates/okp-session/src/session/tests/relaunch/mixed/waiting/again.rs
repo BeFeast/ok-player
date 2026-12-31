@@ -60,7 +60,8 @@ fn films_behind_the_video_are_authorized_again_after_a_private_session() {
     open_file(&session, file(root, "private.wav"));
     // The shell signs out for the private session.
     session.set_jellyfin_authorizer(None);
-    assert!(!playable(&before));
+    // The worker that has asked for the rows lets go of the client a moment after its answer.
+    assert!(wait_for(|| !playable(&before)));
     end_private(&session);
     assert_waits(&session);
     session.set_jellyfin_authorizer(Some(saved.signed_in(&address)));

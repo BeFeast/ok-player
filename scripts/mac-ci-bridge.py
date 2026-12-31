@@ -35,12 +35,14 @@ jobs that passed. A missing token is a failure too: nothing was built.
 """
 import argparse
 import calendar
+import email.utils
 import hashlib
 import http.client
 import importlib.util
 import io
 import json
 import os
+import plistlib
 import re
 import signal
 import subprocess
@@ -91,6 +93,10 @@ MACOS_PATHS = (
 )
 # Branches that verify one scenario (scripts/verify-macos).
 SINGLE_REF_PREFIX = "mac-ci/verify/"
+BETA_MAIN_PREFIX = "mac-ci/main-from-"
+BETA_CHANNEL = "Beta"
+BETA_BUILD_VERSION = re.compile(r"^[1-9][0-9]*\.(?:0|[1-9][0-9]*)$")
+TEST_BUILD = 1_000_000
 WORKFLOW_PATH = ".github/workflows/macos-player-preview.yml"
 APP_ARCHIVE = "ok-player-macos-arm64.zip"
 CHECKSUMS = "SHA256SUMS.txt"
@@ -127,8 +133,30 @@ DEFAULT_STALL_TIMEOUT_MINUTES = 55
 # to ask for the build for well over an hour. The count only stops a run that GitHub
 # refuses at once every time.
 MAX_ALLOCATION_RERUNS = 5
-# How long the bridge asks again when GitHub does not answer what it needs to go on.
-UNREADABLE_SECONDS = 300
+# Consecutive transient network/5xx outage budget while waiting on a GitHub run,
+# with exponential backoff capped at MAX_BACKOFF_SECONDS. HTTP 401/403/404 fail immediately.
+DEFAULT_OUTAGE_TIMEOUT_MINUTES = 60
+OUTAGE_TIMEOUT_SECONDS = DEFAULT_OUTAGE_TIMEOUT_MINUTES * 60
+BRIEF_REFUSAL_SECONDS = 300
+UNREADABLE_SECONDS = BRIEF_REFUSAL_SECONDS
+MAX_BACKOFF_SECONDS = 300
+FATAL_HTTP_CODES = (401, 403, 404)
+_HTTP_STATUS_RE = re.compile(r"\banswered (\d{3})\b")
+_GIT_NETWORK_ERRORS = (
+    "could not resolve host",
+    "unable to access",
+    "failed to connect",
+    "connection timed out",
+    "connection reset",
+    "the remote end hung up unexpectedly",
+    "early eof",
+    "ssl_connect",
+    "gnutls",
+    "network is unreachable",
+    "temporary failure in name resolution",
+    "http 500", "http 502", "http 503", "http 504",
+    "returned error: 500", "returned error: 502", "returned error: 503", "returned error: 504",
+)
 SHARD_RERUN_MINUTES = 30
 BUILD_RERUN_MINUTES = 65
 QUEUED_STATUSES = ("queued", "waiting", "pending", "requested")
@@ -387,7 +415,78 @@ def head_label(sha):
 
 
 class BridgeError(Exception):
-    pass
+    def __init__(self, message, *, transient=False, status_code=None, retry_after=None):
+        super().__init__(message)
+        self.transient = bool(transient)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def _error_status_code(error):
+    code = getattr(error, "status_code", None)
+    if code is not None:
+        return code
+    match = _HTTP_STATUS_RE.search(str(error))
+    return int(match.group(1)) if match else None
+
+
+def is_transient_error(error):
+    """True only for actual transient outages: network errors, 5xx, 429, rate-limit 403, network git errors."""
+    if getattr(error, "transient", False):
+        return True
+    code = _error_status_code(error)
+    if code is not None and (code >= 500 or code == 429):
+        return True
+    return False
+
+
+def is_briefly_tolerable_refusal(error):
+    """Ordinary HTTP 401/403/404 tolerated briefly while waiting on an already-known run."""
+    if is_transient_error(error):
+        return False
+    return _error_status_code(error) in FATAL_HTTP_CODES
+
+
+def _header(headers, name):
+    if not headers:
+        return None
+    target = name.lower()
+    if hasattr(headers, "items"):
+        for key, value in headers.items():
+            if str(key).lower() == target:
+                return str(value).strip()
+    return None
+
+
+def _http_error_body(error):
+    if getattr(error, "fp", None) is None:
+        return ""
+    try:
+        raw = error.read()
+        return raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    except Exception:
+        return ""
+
+
+def _parse_retry_after(headers):
+    retry_after = _header(headers, "Retry-After")
+    if retry_after is not None:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            try:
+                dt = email.utils.parsedate_to_datetime(retry_after)
+                return max(0.0, dt.timestamp() - time.time())
+            except (TypeError, ValueError):
+                pass
+    if _header(headers, "X-RateLimit-Remaining") == "0":
+        reset = _header(headers, "X-RateLimit-Reset")
+        if reset is not None:
+            try:
+                return max(0.0, float(reset) - time.time())
+            except ValueError:
+                pass
+    return None
 
 
 class GitHub:
@@ -412,13 +511,47 @@ class GitHub:
                 with urllib.request.urlopen(request, timeout=120) as response:
                     return response.read()
             except urllib.error.HTTPError as error:
-                if error.code < 500 or attempt == 3:
-                    raise BridgeError(f"GitHub {method} {url} answered {error.code}") from None
+                try:
+                    body_text = _http_error_body(error)
+                    retry_after = _parse_retry_after(error.headers)
+                    remaining = _header(error.headers, "X-RateLimit-Remaining")
+                    code = error.code
+                finally:
+                    error.close()
+                is_rate_limit = code == 429 or (
+                    code == 403 and (
+                        retry_after is not None
+                        or remaining == "0"
+                        or "rate limit" in body_text.lower()
+                    )
+                )
+                if is_rate_limit:
+                    raise BridgeError(
+                        f"GitHub {method} {url} answered {code}",
+                        transient=True,
+                        status_code=code,
+                        retry_after=retry_after,
+                    ) from None
+                if code in FATAL_HTTP_CODES or code < 500:
+                    raise BridgeError(
+                        f"GitHub {method} {url} answered {code}",
+                        transient=False,
+                        status_code=code,
+                    ) from None
+                if attempt == 3:
+                    raise BridgeError(
+                        f"GitHub {method} {url} answered {code}",
+                        transient=True,
+                        status_code=code,
+                    ) from None
             except (OSError, http.client.HTTPException) as error:
                 # URLError covers a failed connect. A connection that breaks while the
                 # answer is read raises the bare socket or HTTP error instead.
                 if attempt == 3:
-                    raise BridgeError(f"GitHub {method} {url} failed: {error}") from None
+                    raise BridgeError(
+                        f"GitHub {method} {url} failed: {error}",
+                        transient=True,
+                    ) from None
             time.sleep(5 * (attempt + 1))
         raise AssertionError("unreachable")
 
@@ -503,7 +636,10 @@ class GitRemote:
     def _git(self, *args, check=True):
         result = subprocess.run(["git", "-C", self.repo, *self.auth, *args], capture_output=True, text=True)
         if check and result.returncode != 0:
-            raise BridgeError(f"git {args[0]} failed: {result.stderr.strip()}")
+            stderr = result.stderr.strip()
+            low = stderr.lower()
+            is_net = any(marker in low for marker in _GIT_NETWORK_ERRORS)
+            raise BridgeError(f"git {args[0]} failed: {stderr}", transient=is_net)
         return result
 
     def sha_of(self, ref):
@@ -672,39 +808,255 @@ def release(args, lines=sys.stdin, sleep=time.sleep, utcnow=time.time):
     return 1
 
 
+def _matches_ref_and_sha(run, ref, sha):
+    """Whether a GitHub workflow run belongs to the exact (ref/base, sha) bridge push."""
+    if run.get("head_sha") != sha:
+        return False
+    if run.get("head_branch") != ref:
+        return False
+    event = run.get("event")
+    if event is not None and event != "push":
+        return False
+    return True
+
+
+def _select_artifacts(available, run, build_only):
+    """Choose the artifacts to download for a run; returns (artifacts, units, published)."""
+    # The whole evidence is eight times the size of the build, and the check waits for
+    # it for minutes. A run that passed has judged it, so the build is enough: the app
+    # every shard verified, its checksum and the window snapshots. It may be older than
+    # the last attempt, which keeps a build that passed; the newest one is what ran.
+    # Who asked for a single scenario wants its verdict, which is in the evidence.
+    build = [a for a in available if a.get("name", "").startswith(BUILD_PREFIX)][-1:] if build_only else []
+    # A rerun of failed jobs leaves the earlier attempt's artifact under the same name.
+    # Only the time tells them apart: artifact ids do not grow with it. In GitHub run
+    # 51423648583 the second attempt's artifact has the lower id.
+    published = [a for a in available if a.get("name", "").startswith(ARTIFACT_PREFIX)]
+    started = run.get("run_started_at") or ""
+    newest = {a["name"]: a for a in published if (a.get("created_at") or started) >= started}
+    # With the build go the logs of the unit tests, which other Macs may have run.
+    units = [a for a in available if re.match(rf"{UNIT_PREFIX}\d+-passed-", a.get("name", ""))]
+    artifacts = build + units if build else list(newest.values())
+    return artifacts, units, published
+
+
+def _is_beta_ref(ref, sha):
+    """True when `ref` is the bridge branch for a first-parent main (Beta) build of `sha`."""
+    return ref == f"{BETA_MAIN_PREFIX}{sha}"
+
+
+def _parse_version_txt(text):
+    fields = {}
+    for token in text.split():
+        if "=" in token:
+            key, value = token.split("=", 1)
+            fields[key] = value
+    return fields
+
+
+def verify_beta_artifact(bundle, names, archive_bytes, *, expected_sha, expected_run_number=None):
+    """Verify SHA, build number, and Beta channel for a Beta build artifact."""
+    errors = []
+    if "source-sha.txt" not in names:
+        errors.append("Beta verification failed: source-sha.txt is missing.")
+    else:
+        recorded_sha = bundle.read(names["source-sha.txt"]).decode("utf-8", "replace").strip()
+        if recorded_sha != expected_sha:
+            errors.append(f"Beta verification failed: source-sha.txt is {recorded_sha}, expected {expected_sha}.")
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as app_zip:
+            info = plistlib.loads(app_zip.read("OK Player.app/Contents/Info.plist"))
+    except (KeyError, OSError, zipfile.BadZipFile, plistlib.InvalidFileException) as error:
+        errors.append(f"Beta verification failed: cannot read OK Player.app/Contents/Info.plist ({error}).")
+        return errors
+
+    bundle_sha = info.get("OKPSourceSHA")
+    if bundle_sha != expected_sha:
+        errors.append(
+            f"Beta verification failed: Info.plist OKPSourceSHA is {bundle_sha!r}, expected {expected_sha!r}."
+        )
+
+    channel = info.get("OKPReleaseChannel")
+    if channel != BETA_CHANNEL:
+        errors.append(
+            f"Beta verification failed: Info.plist OKPReleaseChannel is {channel!r}, expected {BETA_CHANNEL!r}."
+        )
+    if "OKPTestBase" in info or "OKPTestRepairs" in info:
+        errors.append("Beta verification failed: Info.plist carries test-build markers (OKPTestBase/OKPTestRepairs).")
+
+    build = info.get("CFBundleVersion")
+    if not isinstance(build, str) or not BETA_BUILD_VERSION.fullmatch(build):
+        errors.append(f"Beta verification failed: invalid CFBundleVersion {build!r}.")
+    else:
+        run_part = int(build.split(".")[1])
+        if run_part >= TEST_BUILD:
+            errors.append(f"Beta verification failed: CFBundleVersion {build!r} is a test build number.")
+        elif expected_run_number is not None and int(expected_run_number) > 0 and run_part != int(expected_run_number):
+            errors.append(
+                f"Beta verification failed: CFBundleVersion {build!r} run number {run_part} "
+                f"does not match GitHub run_number {expected_run_number}."
+            )
+
+    if "version.txt" in names:
+        vfields = _parse_version_txt(bundle.read(names["version.txt"]).decode("utf-8", "replace"))
+        if "OKPSourceSHA" in vfields and vfields["OKPSourceSHA"] != expected_sha:
+            errors.append(
+                f"Beta verification failed: version.txt OKPSourceSHA is {vfields['OKPSourceSHA']!r}, "
+                f"expected {expected_sha!r}."
+            )
+        if "CFBundleVersion" in vfields and isinstance(build, str) and vfields["CFBundleVersion"] != build:
+            errors.append(
+                f"Beta verification failed: version.txt CFBundleVersion is {vfields['CFBundleVersion']!r}, "
+                f"Info.plist has {build!r}."
+            )
+        if "OKPReleaseChannel" in vfields and vfields["OKPReleaseChannel"] != BETA_CHANNEL:
+            errors.append(
+                f"Beta verification failed: version.txt OKPReleaseChannel is {vfields['OKPReleaseChannel']!r}, "
+                f"expected {BETA_CHANNEL!r}."
+            )
+        if "OKPTestBase" in vfields or "OKPTestRepairs" in vfields:
+            errors.append("Beta verification failed: version.txt carries test-build markers.")
+
+    return errors
+
+
+def _cancelled_without_failure(run, jobs):
+    """True when a completed run ended cancelled without any actual build or test failure."""
+    if run.get("status") != "completed" or run.get("conclusion") != "cancelled":
+        return False
+    for job in jobs:
+        if spare_helper(job):
+            continue
+        if job.get("conclusion") in ("failure", "timed_out"):
+            return False
+        if any(step.get("conclusion") in ("failure", "timed_out") for step in (job.get("steps") or [])):
+            return False
+    return True
+
+
 class Bridge:
     def __init__(self, github, remote, out=print, sleep=time.sleep, clock=time.monotonic,
-                 poll_seconds=30, start_timeout=300, forgejo=None, tell_guard=lambda **facts: None):
+                 poll_seconds=30, start_timeout=300, forgejo=None, tell_guard=lambda **facts: None,
+                 outage_timeout_seconds=OUTAGE_TIMEOUT_SECONDS, max_backoff_seconds=MAX_BACKOFF_SECONDS,
+                 brief_refusal_seconds=BRIEF_REFUSAL_SECONDS):
         self.github, self.remote, self.out = github, remote, out
         self.sleep, self.clock, self.poll_seconds = sleep, clock, poll_seconds
         self.start_timeout, self.forgejo = start_timeout, forgejo
         self.tell_guard = tell_guard
+        self.outage_timeout_seconds = outage_timeout_seconds
+        self.max_backoff_seconds = max_backoff_seconds
+        self.brief_refusal_seconds = brief_refusal_seconds
+
+    def _backoff_seconds(self, failures):
+        base = max(1, self.poll_seconds)
+        return min(self.max_backoff_seconds, base * (2 ** max(0, failures - 1)))
+
+    def _find_adoptable_run(self, ref, sha, existing_runs, *, build_only, deadline=None):
+        """Find an already-green or already-running GitHub run for exact (ref, sha).
+
+        Returns (run, jobs) or (None, None).
+        """
+        matching = [run for run in existing_runs if _matches_ref_and_sha(run, ref, sha)]
+        matching.sort(key=lambda item: item.get("id") or 0, reverse=True)
+
+        # First check completed runs: decide by Aggregate macOS build and verification
+        # (and Build job), because a green run can have workflow conclusion=cancelled
+        # when extra helper jobs were cancelled.
+        for candidate in matching:
+            if candidate.get("status") != "completed":
+                continue
+            jobs = self._patiently(
+                lambda rid=candidate["id"]: self.github.jobs(rid),
+                f"jobs of existing run {candidate['id']}",
+                deadline=deadline,
+                allow_brief_refusal=False,
+            )
+            if not verified(candidate, jobs):
+                continue
+            available = sorted(
+                (a for a in self._patiently(
+                    lambda rid=candidate["id"]: self.github.artifacts(rid),
+                    f"artifacts of existing run {candidate['id']}",
+                    deadline=deadline,
+                    allow_brief_refusal=False,
+                ) if not a.get("expired")),
+                key=lambda a: a.get("created_at") or "",
+            )
+            selected, units, _ = _select_artifacts(available, candidate, build_only)
+            if any(a not in units for a in selected):
+                return candidate, jobs
+
+        # Otherwise adopt the newest still-running/queued run unless its aggregate job
+        # already finished with failure.
+        for candidate in matching:
+            if candidate.get("status") == "completed":
+                continue
+            jobs = self._patiently(
+                lambda rid=candidate["id"]: self.github.jobs(rid),
+                f"jobs of existing run {candidate['id']}", deadline=deadline,
+            )
+            aggregate = aggregate_job(candidate, jobs or [])
+            if aggregate and aggregate.get("conclusion") == "failure":
+                continue
+            return candidate, jobs
+
+        return None, None
 
     def run(self, sha, ref, timeout_seconds, download_dir=None, *,
-            max_timeout_seconds=None, stall_timeout_seconds=None):
+            max_timeout_seconds=None, stall_timeout_seconds=None, beta=None):
         """Build `sha` through the bridge branch `ref`; return (passed, report lines)."""
         run_id, known, finished, report = None, None, False, [f"### macOS build of {sha}"]
+        transient_failure = False
+        is_beta = _is_beta_ref(ref, sha) if beta is None else bool(beta)
+        build_only_if_passed = not ref.startswith(SINGLE_REF_PREFIX)
+        wall_clock = timeout_seconds if max_timeout_seconds is None else max_timeout_seconds
+        wall_deadline = self.clock() + wall_clock
         self._status(sha, "pending", "Waiting for the GitHub-hosted macOS build")
         try:
-            known = {run["id"] for run in self.github.runs(ref, sha)}
-            self.tell_guard(ref=ref, known=sorted(known))
-            if self.remote.sha_of(ref) == sha:
-                # A push that changes nothing starts no workflow run.
-                self.remote.delete(ref)
-            self.remote.push(sha, ref)
-            self.out(f"Pushed {head_label(sha)} to the bridge branch {ref}.")
-            run = self._wait_for_new_run(ref, sha, known)
-            run_id = run["id"]
-            self.tell_guard(run_id=run_id)
-            self.out(f"GitHub run: {run['html_url']}")
-            report.append(f"GitHub run: {run['html_url']}")
-            self._status(sha, "pending", "GitHub-hosted macOS build running", run["html_url"])
-            started, reruns = self.clock(), 0
-            wall_clock = timeout_seconds if max_timeout_seconds is None else max_timeout_seconds
+            existing_runs = self._patiently(
+                lambda: self.github.runs(ref, sha), "existing runs",
+                deadline=wall_deadline, allow_brief_refusal=False,
+            )
+            adopted, adopted_jobs = self._find_adoptable_run(
+                ref, sha, existing_runs, build_only=build_only_if_passed, deadline=wall_deadline,
+            )
+            adopted_run = adopted is not None
+            fresh_fallback_used = False
+            if adopted is not None:
+                run = adopted
+                run_id = run["id"]
+                if run.get("status") != "completed":
+                    adopted_jobs = None
+                self.tell_guard(ref=ref, known=[], run_id=run_id)
+                self.out(f"Adopted existing GitHub run {run_id} ({run.get('status')}): {run['html_url']}")
+                report.append(f"GitHub run: {run['html_url']}")
+                self._status(sha, "pending", "Adopted existing GitHub-hosted macOS build", run["html_url"])
+            else:
+                known = {item["id"] for item in existing_runs}
+                self.tell_guard(ref=ref, known=sorted(known))
+                if self.remote.sha_of(ref) == sha:
+                    # A push that changes nothing starts no workflow run.
+                    self.remote.delete(ref)
+                self.remote.push(sha, ref)
+                self.out(f"Pushed {head_label(sha)} to the bridge branch {ref}.")
+                run = self._wait_for_new_run(
+                    ref, sha, known,
+                    deadline=min(self.clock() + self.start_timeout, wall_deadline),
+                )
+                run_id = run["id"]
+                self.tell_guard(run_id=run_id)
+                self.out(f"GitHub run: {run['html_url']}")
+                report.append(f"GitHub run: {run['html_url']}")
+                self._status(sha, "pending", "GitHub-hosted macOS build running", run["html_url"])
+                adopted_jobs = None
+            reruns = 0
             while True:
+                remaining_wall = max(0.0, wall_deadline - self.clock())
                 run, deadline_reason, jobs = self._wait_for_completion(
-                    run, timeout_seconds,
-                    max_timeout_seconds=wall_clock - (self.clock() - started),
+                    run,
+                    min(timeout_seconds, remaining_wall) if fresh_fallback_used else timeout_seconds,
+                    max_timeout_seconds=remaining_wall,
                     stall_timeout_seconds=stall_timeout_seconds,
                 )
                 if run.get("head_sha") and run["head_sha"] != sha:
@@ -721,7 +1073,13 @@ class Bridge:
                     # red for want of a helper: decide by the list that ended the wait, and
                     # never take one that cannot be read for an empty one.
                     if completed:
-                        jobs = self._patiently(lambda: self.github.jobs(run_id), "the run's jobs")
+                        if adopted_jobs is not None:
+                            jobs, adopted_jobs = adopted_jobs, None
+                        else:
+                            jobs = self._patiently(
+                                lambda: self.github.jobs(run_id), "the run's jobs",
+                                deadline=wall_deadline, allow_brief_refusal=True,
+                            )
                     jobs = jobs or []
                     if verified(run, jobs):
                         passed, conclusion = True, "success (every check is done; not every Mac was needed)"
@@ -731,17 +1089,48 @@ class Bridge:
                         diagnosis = diagnose(jobs, self._annotations(jobs), sha,
                                              deadline=deadline_reason is not None,
                                              deadline_reason=deadline_reason)
-                left = wall_clock - (self.clock() - started)
+                left = wall_deadline - self.clock()
                 if (diagnosis and diagnosis.kind == "runner_allocation"
                         and reruns < MAX_ALLOCATION_RERUNS
                         and left >= rerun_minutes(jobs) * 60):
-                    again = self._rerun_failed(run)
+                    again = self._rerun_failed(run, deadline=wall_deadline)
                     if again:
-                        run, reruns = again, reruns + 1
+                        run, reruns, adopted_jobs = again, reruns + 1, None
                         line = f"GitHub had no runner for a job; its failed jobs run again ({reruns})."
                         report.append(line)
                         self.out(line)
                         continue
+                if (not passed and adopted_run and not fresh_fallback_used
+                        and _cancelled_without_failure(run, jobs) and left > 0):
+                    old_run_id = run_id
+                    fresh_fallback_used = True
+                    adopted_run = False
+                    adopted_jobs = None
+                    reruns = 0
+                    line = f"Adopted GitHub run {old_run_id} was cancelled; starting a fresh build."
+                    self.out(line)
+                    report.append(line)
+                    existing_now = self._patiently(
+                        lambda: self.github.runs(ref, sha), "existing runs",
+                        deadline=wall_deadline, allow_brief_refusal=False,
+                    )
+                    known = {item["id"] for item in existing_now} | {old_run_id}
+                    run_id = None
+                    self.tell_guard(ref=ref, known=sorted(known), run_id=None)
+                    if self.remote.sha_of(ref) == sha:
+                        self.remote.delete(ref)
+                    self.remote.push(sha, ref)
+                    self.out(f"Pushed {head_label(sha)} to the bridge branch {ref}.")
+                    run = self._wait_for_new_run(
+                        ref, sha, known,
+                        deadline=min(self.clock() + self.start_timeout, wall_deadline),
+                    )
+                    run_id = run["id"]
+                    self.tell_guard(run_id=run_id)
+                    self.out(f"GitHub run: {run['html_url']}")
+                    report.append(f"GitHub run: {run['html_url']}")
+                    self._status(sha, "pending", "GitHub-hosted macOS build running", run["html_url"])
+                    continue
                 break
             finished = completed
             report.append(f"Conclusion: {conclusion}")
@@ -755,8 +1144,12 @@ class Bridge:
                 finished = True
             if diagnosis and deadline_reason is None:
                 self._print_failure(jobs, diagnosis.quiet_jobs)
-            app_ok, lines = self._collect(run, download_dir, diagnosis, expected_sha=sha,
-                                          build_only=passed and not ref.startswith(SINGLE_REF_PREFIX))
+            app_ok, lines = self._collect(
+                run, download_dir, diagnosis, expected_sha=sha,
+                build_only=passed and build_only_if_passed,
+                beta=is_beta and passed,
+                deadline=wall_deadline,
+            )
             report += lines
             if passed and not app_ok:
                 report.append("The run passed but its artifact has no verified app archive.")
@@ -767,14 +1160,15 @@ class Bridge:
             self._status(sha, "success" if passed else "failure", description, run["html_url"])
             return passed, report
         except BridgeError as error:
+            transient_failure = is_transient_error(error)
             report.append(f"Bridge error: {error}")
             self.out(f"error: {error}")
             self._status(sha, "error", f"macOS bridge error: {error}")
             return False, report
         finally:
-            if run_id is not None and not finished:
+            if run_id is not None and not finished and not transient_failure:
                 self._cancel(run_id)
-            elif run_id is None and known is not None:
+            elif run_id is None and known is not None and not transient_failure:
                 self._cancel_unseen(ref, sha, known)
             self.tell_guard(done=True)
             try:
@@ -808,38 +1202,88 @@ class Bridge:
         except BridgeError as error:
             self.out(f"warning: could not look for a started run: {error}")
 
-    def _rerun_failed(self, run):
+    def _rerun_failed(self, run, *, deadline=None):
         """Have GitHub run the failed jobs again; the new attempt, or None if none started."""
+        next_wait = 10.0
+        last_error = None
         try:
             self.github.rerun_failed(run["id"])
         except BridgeError as error:
             # GitHub may have taken the request all the same, so look for the attempt.
             self.out(f"warning: the request to rerun the failed jobs failed: {error}")
+            if is_transient_error(error):
+                last_error = error
+            if error.retry_after:
+                next_wait = max(next_wait, float(error.retry_after))
         for _ in range(6):
-            self.sleep(10)
+            if deadline is not None:
+                remaining = deadline - self.clock()
+                if remaining <= 0 or next_wait >= remaining:
+                    if last_error is not None and is_transient_error(last_error):
+                        raise last_error
+                    raise BridgeError(
+                        f"rate-limited while waiting for rerun of GitHub run {run['id']}",
+                        transient=True,
+                    )
+            self.sleep(next_wait)
+            next_wait = 10.0
             try:
                 fresh = self.github.run(run["id"])
             except BridgeError as error:
+                if not (is_transient_error(error) or is_briefly_tolerable_refusal(error)):
+                    raise
                 self.out(f"warning: could not read the run: {error}")
+                last_error = error
+                if error.retry_after:
+                    next_wait = max(10.0, float(error.retry_after))
                 continue
+            last_error = None
             if (fresh.get("run_attempt") or 1) > (run.get("run_attempt") or 1):
                 return fresh
+        # An earlier observation of the old attempt says nothing about a
+        # rerun that may have started while the last read was failing.
+        if last_error is not None:
+            if is_transient_error(last_error):
+                raise last_error
+            return None
         self.out("warning: saw no new attempt of the failed jobs.")
         # One may still start unseen; nobody would read its result.
         self._cancel(run["id"])
         return None
 
-    def _wait_for_new_run(self, ref, sha, known):
-        deadline = self.clock() + self.start_timeout
+    def _wait_for_new_run(self, ref, sha, known, *, deadline=None):
+        if deadline is None:
+            deadline = self.clock() + self.start_timeout
+        failures = 0
         while True:
-            fresh = [run for run in self.github.runs(ref, sha)
+            try:
+                runs = self.github.runs(ref, sha)
+                failures = 0
+            except BridgeError as error:
+                if not is_transient_error(error):
+                    raise
+                now = self.clock()
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise
+                failures += 1
+                min_wait = max(0.0, float(error.retry_after or 0.0))
+                if min_wait > 0 and min_wait >= remaining:
+                    raise
+                delay = min(max(self._backoff_seconds(failures), min_wait), remaining)
+                self.out(f"warning: could not list runs while waiting for a new run: {error} "
+                         f"(retrying in {int(delay)}s)")
+                if delay > 0:
+                    self.sleep(delay)
+                continue
+            fresh = [run for run in runs
                      if run["id"] not in known
                      and (not run.get("head_sha") or run.get("head_sha") == sha)]
             if fresh:
                 return max(fresh, key=lambda run: run["id"])
             if self.clock() >= deadline:
                 raise BridgeError(f"no {WORKFLOW_PATH} run started for {ref} at {head_label(sha)}")
-            self.sleep(10)
+            self.sleep(min(10, max(0.0, deadline - self.clock())))
 
     def _wait_for_completion(self, run, timeout_seconds, max_timeout_seconds=None,
                              stall_timeout_seconds=None):
@@ -849,17 +1293,34 @@ class Bridge:
             stall_timeout_seconds = min(max_timeout_seconds, DEFAULT_STALL_TIMEOUT_MINUTES * 60)
 
         start_time = self.clock()
-        last_time = start_time
+        deadline = start_time + max_timeout_seconds
+        last_time = None
         active_elapsed = 0.0
-        last_progress_time = start_time
+        stall_elapsed = 0.0
         last_fingerprint = None
         last_state = None
         last_summary = None
-        settled_polls, told_to_end, unreadable_since = 0, False, None
+        settled_polls, told_to_end = 0, False
+        initial, run_id = run, run["id"]
+
+        def poll():
+            nonlocal initial, last_time
+            # A readable run alone cannot end a jobs outage. Retry both as one
+            # observation so a completed run can still be discovered on recovery.
+            try:
+                current = initial if initial is not None else self.github.run(run_id)
+                initial = None
+                jobs = [] if current.get("status") == "completed" else self.github.jobs(run_id)
+                return current, jobs
+            except BridgeError:
+                last_time = None  # Neither active time nor stall time includes this gap.
+                raise
 
         while True:
+            run, jobs = self._patiently(poll, "the run and its jobs", deadline=deadline,
+                                        allow_brief_refusal=True)
             now = self.clock()
-            dt = max(0.0, now - last_time)
+            dt = 0.0 if last_time is None else max(0.0, now - last_time)
             last_time = now
             state = run.get("status")
             if state != last_state:
@@ -868,8 +1329,7 @@ class Bridge:
             if state == "completed":
                 return run, None, []
 
-            jobs = self._poll_jobs(run["id"])
-            aggregate = aggregate_job(run, jobs or [])
+            aggregate = aggregate_job(run, jobs)
             if aggregate:
                 # The verdict is there. What is left is a helper that ends in a moment, or one
                 # that would wait up to 20 minutes for a Mac to find nothing to do.
@@ -881,24 +1341,21 @@ class Bridge:
                     # Red already. GitHub reruns failed jobs only once the run has ended.
                     self._cancel(run["id"])
                     told_to_end = True
-            if jobs is not None:
-                if has_active_job(run, jobs):
-                    active_elapsed += dt
-                fingerprint = (state, jobs_progress_fingerprint(jobs))
-                if last_fingerprint is None or fingerprint != last_fingerprint:
-                    last_fingerprint = fingerprint
-                    last_progress_time = now
-                summary = _jobs_status_summary(jobs)
-                if summary and summary != last_summary:
-                    self.out(f"GitHub run {run['id']} jobs: {summary}")
-                    last_summary = summary
+            if has_active_job(run, jobs):
+                active_elapsed += dt
+            fingerprint = (state, jobs_progress_fingerprint(jobs))
+            if fingerprint != last_fingerprint:
+                last_fingerprint = fingerprint
+                stall_elapsed = 0.0
             else:
-                if has_active_job(run, ()):
-                    active_elapsed += dt
+                stall_elapsed += dt
+            summary = _jobs_status_summary(jobs)
+            if summary and summary != last_summary:
+                self.out(f"GitHub run {run['id']} jobs: {summary}")
+                last_summary = summary
 
             total_elapsed = now - start_time
-            stall_elapsed = now - last_progress_time
-            if total_elapsed >= max_timeout_seconds:
+            if now >= deadline:
                 reason = (f"total wall-clock limit reached "
                           f"({int(total_elapsed // 60)}m / {int(max_timeout_seconds // 60)}m)")
                 return run, reason, jobs
@@ -911,34 +1368,62 @@ class Bridge:
                           f"{int(stall_elapsed // 60)}m (stall limit {int(stall_timeout_seconds // 60)}m)")
                 return run, reason, jobs
 
-            self.sleep(self.poll_seconds)
-            try:
-                run, unreadable_since = self.github.run(run["id"]), None
-            except BridgeError as error:
-                # Go on with what is known, so that the limits above still count.
-                unreadable_since = unreadable_since or self.clock()
-                if self.clock() - unreadable_since >= UNREADABLE_SECONDS:
-                    raise
-                self.out(f"warning: could not read the run: {error}")
+            caps = [self.poll_seconds, max(0.0, deadline - self.clock())]
+            if has_active_job(run, jobs):
+                caps.append(timeout_seconds - active_elapsed)
+            self.sleep(min(caps))
 
-    def _patiently(self, read, what):
-        """What `read` returns, asked for again while GitHub refuses; BridgeError after five minutes."""
-        started = self.clock()
+    def _patiently(self, read, what, *, deadline=None, allow_brief_refusal=False):
+        """What `read` returns, retried with growing backoff on transient errors."""
+        outage_started, failures = None, 0
+        refusal_started = None
         while True:
+            poll_started = self.clock()
             try:
                 return read()
             except BridgeError as error:
-                if self.clock() - started >= UNREADABLE_SECONDS:
+                now = self.clock()
+                if is_transient_error(error):
+                    if outage_started is None:
+                        outage_started = poll_started
+                    failures += 1
+                    refusal_started = None
+                    if now - outage_started >= self.outage_timeout_seconds:
+                        raise
+                    if deadline is not None and now >= deadline:
+                        raise
+                    min_wait = max(0.0, float(error.retry_after or 0.0))
+                    delay = max(self._backoff_seconds(failures), min_wait)
+                    remaining_outage = max(0.0, self.outage_timeout_seconds - (now - outage_started))
+                    caps = [delay, remaining_outage]
+                    if deadline is not None:
+                        caps.append(max(0.0, deadline - now))
+                    sleep_for = min(caps)
+                    self.out(f"warning: could not read {what}: {error} (retrying in {int(sleep_for)}s)")
+                    if sleep_for > 0:
+                        self.sleep(sleep_for)
+                    # A truncated wait must not cause a request before Retry-After
+                    # or turn an unreachable run into a normal timeout cancellation.
+                    if sleep_for < min_wait or (deadline is not None and self.clock() >= deadline):
+                        raise
+                elif allow_brief_refusal and is_briefly_tolerable_refusal(error):
+                    outage_started, failures = None, 0
+                    if refusal_started is None:
+                        refusal_started = poll_started
+                    if now - refusal_started >= self.brief_refusal_seconds:
+                        raise
+                    if deadline is not None and now >= deadline:
+                        raise
+                    remaining_refusal = max(0.0, self.brief_refusal_seconds - (now - refusal_started))
+                    caps = [self.poll_seconds, remaining_refusal]
+                    if deadline is not None:
+                        caps.append(max(0.0, deadline - now))
+                    sleep_for = min(caps)
+                    self.out(f"warning: could not read {what}: {error}")
+                    if sleep_for > 0:
+                        self.sleep(sleep_for)
+                else:
                     raise
-                self.out(f"warning: could not read {what}: {error}")
-            self.sleep(self.poll_seconds)
-
-    def _poll_jobs(self, run_id):
-        try:
-            return self.github.jobs(run_id)
-        except BridgeError as error:
-            self.out(f"warning: could not read the run's jobs: {error}")
-            return None
 
     def _annotations(self, jobs):
         """Check-run annotations of the jobs that ran no step, keyed by job id."""
@@ -967,26 +1452,18 @@ class Bridge:
         except BridgeError as error:
             self.out(f"warning: could not read the failed job log: {error}")
 
-    def _collect(self, run, download_dir, diagnosis=None, expected_sha=None, build_only=False):
+    def _collect(self, run, download_dir, diagnosis=None, expected_sha=None, build_only=False,
+                 beta=False, deadline=None):
         """Download the run's artifact; return (app archive verified, report lines)."""
-        lines, verified = [], False
-        available = sorted((a for a in self.github.artifacts(run["id"]) if not a.get("expired")),
-                           key=lambda a: a.get("created_at") or "")
-        # The whole evidence is eight times the size of the build, and the check waits for
-        # it for minutes. A run that passed has judged it, so the build is enough: the app
-        # every shard verified, its checksum and the window snapshots. It may be older than
-        # the last attempt, which keeps a build that passed; the newest one is what ran.
-        # Who asked for a single scenario wants its verdict, which is in the evidence.
-        build = [a for a in available if a.get("name", "").startswith(BUILD_PREFIX)][-1:] if build_only else []
-        # A rerun of failed jobs leaves the earlier attempt's artifact under the same name.
-        # Only the time tells them apart: artifact ids do not grow with it. In GitHub run
-        # 51423648583 the second attempt's artifact has the lower id.
-        published = [a for a in available if a.get("name", "").startswith(ARTIFACT_PREFIX)]
-        started = run.get("run_started_at") or ""
-        newest = {a["name"]: a for a in published if (a.get("created_at") or started) >= started}
-        # With the build go the logs of the unit tests, which other Macs may have run.
-        units = [a for a in available if re.match(rf"{UNIT_PREFIX}\d+-passed-", a.get("name", ""))]
-        artifacts = build + units if build else list(newest.values())
+        lines, archive_ok = [], False
+        available = sorted(
+            (a for a in self._patiently(
+                lambda: self.github.artifacts(run["id"]), "the run's artifacts",
+                deadline=deadline, allow_brief_refusal=True,
+            ) if not a.get("expired")),
+            key=lambda a: a.get("created_at") or "",
+        )
+        artifacts, units, published = _select_artifacts(available, run, build_only)
         if published and not artifacts:
             return False, ["The run's last attempt published no macOS artifact; "
                            "the one of an earlier attempt does not count."]
@@ -996,7 +1473,12 @@ class Bridge:
             return False, ["The run published no macOS artifact."]
         target = Path(download_dir) if download_dir else None
         for artifact in artifacts:
-            with zipfile.ZipFile(io.BytesIO(self.github.download(artifact["archive_download_url"]))) as bundle:
+            payload = self._patiently(
+                lambda url=artifact["archive_download_url"]: self.github.download(url),
+                f"artifact {artifact.get('name', 'archive')}",
+                deadline=deadline, allow_brief_refusal=True,
+            )
+            with zipfile.ZipFile(io.BytesIO(payload)) as bundle:
                 names = {Path(name).name: name for name in bundle.namelist()}
                 if target:
                     target.mkdir(parents=True, exist_ok=True)
@@ -1008,11 +1490,22 @@ class Bridge:
                         lines.append(f"source-sha.txt is {recorded_sha}, expected {expected_sha}.")
                         sha_mismatch = True
                 if artifact not in units and APP_ARCHIVE in names and CHECKSUMS in names:
-                    digest = hashlib.sha256(bundle.read(names[APP_ARCHIVE])).hexdigest()
+                    archive_bytes = bundle.read(names[APP_ARCHIVE])
+                    digest = hashlib.sha256(archive_bytes).hexdigest()
                     listed = checksum_for(bundle.read(names[CHECKSUMS]).decode(), APP_ARCHIVE)
                     if listed == digest and not sha_mismatch:
-                        verified = True
-                        lines.append(f"{APP_ARCHIVE} SHA-256: `{digest}`")
+                        beta_errors = []
+                        if beta:
+                            beta_errors = verify_beta_artifact(
+                                bundle, names, archive_bytes,
+                                expected_sha=expected_sha,
+                                expected_run_number=run.get("run_number"),
+                            )
+                        if beta_errors:
+                            lines.extend(beta_errors)
+                        else:
+                            archive_ok = True
+                            lines.append(f"{APP_ARCHIVE} SHA-256: `{digest}`")
                     elif listed != digest:
                         lines.append(f"{APP_ARCHIVE} SHA-256 {digest} does not match {CHECKSUMS} ({listed}).")
                 for extra in ("version.txt", "signing.txt"):
@@ -1021,7 +1514,7 @@ class Bridge:
                         lines.append(f"{extra}: {' '.join(text.split())}")
         if target:
             lines.append(f"Downloaded to {target}")
-        return verified, lines
+        return archive_ok, lines
 
 
 def checksum_for(text, name):
@@ -1090,6 +1583,7 @@ def run(args):
         args.sha, ref, args.timeout_minutes * 60, args.download_dir,
         max_timeout_seconds=max_timeout_minutes * 60,
         stall_timeout_seconds=args.stall_timeout_minutes * 60,
+        beta=True if args.beta else None,
     )
     write_summary(args.summary, report)
     print("\n".join(report))
@@ -1142,6 +1636,9 @@ def main(argv):
                             help=f"post the result as the '{STATUS_CONTEXT}' commit status")
     run_parser.add_argument("--forgejo-api", help="Forgejo API base URL, ending in /api/v1")
     run_parser.add_argument("--forgejo-repo", default="BeFeast/ok-player")
+    run_parser.add_argument("--beta", action="store_true",
+                            help="enforce Beta SHA, build number, and channel checks on the artifact "
+                                 "(enabled automatically for mac-ci/main-from-<sha>)")
     release_parser = commands.add_parser("release", help="started by run: cancel its GitHub run if it is killed")
     release_parser.add_argument("--sha", required=True)
     for command in (scope_parser, run_parser, release_parser):

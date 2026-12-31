@@ -1,6 +1,8 @@
 //! The shell serializes requests for each client on a background queue.
 
-use okp_core::jellyfin::{Jellyfin, Places, ReportCancellation, ScenePermission, mpv_stream};
+use okp_core::jellyfin::{
+    Jellyfin, Places, ReportCancellation, ScenePermission, SignOut, mpv_stream,
+};
 use okp_core::remote::LocalLibrary;
 use okp_core::seek_preview::{PREVIEW_THUMB_HEIGHT, PREVIEW_THUMB_WIDTH};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -15,6 +17,7 @@ pub struct OkpJellyfin {
     reports: ReportCancellation,
     places: Places,
     scenes: ScenePermission,
+    sign_out: SignOut,
     library: LocalLibrary,
 }
 
@@ -23,12 +26,13 @@ pub struct OkpJellyfin {
 pub extern "C" fn okp_jellyfin_new() -> *mut OkpJellyfin {
     let client = Jellyfin::default();
     let (reports, places) = (client.report_cancellation(), client.places());
-    let scenes = client.scene_permission();
+    let (scenes, sign_out) = (client.scene_permission(), client.sign_out());
     let client = Arc::new(Mutex::new(client));
     Box::into_raw(Box::new(OkpJellyfin {
         reports,
         places,
         scenes,
+        sign_out,
         library: LocalLibrary::new(&client),
         client,
     }))
@@ -44,6 +48,18 @@ pub unsafe extern "C" fn okp_jellyfin_cancel_reports(client: *const OkpJellyfin)
     if let Some(client) = unsafe { client.as_ref() } {
         client.reports.cancel();
     }
+}
+
+/// The viewer leaves the account: what it has given out opens nothing from now on, whatever the client
+/// waits for. The request that leaves it, `logout`, `disconnect`, `connect` or `login`, follows. Add the number
+/// that this returns as `after` to every `connect`, `login` and `restore` that is made later. Not for a
+/// shell that uses `okp_jellyfin_ahead`: that does all of this. This does not wait for a request.
+///
+/// # Safety
+/// `client` must be null or a live handle. May overlap `okp_jellyfin_request`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_sign_out(client: *const OkpJellyfin) -> u64 {
+    unsafe { client.as_ref() }.map_or(0, |client| client.sign_out.now())
 }
 
 /// Let this client work out who is on screen, or stop it at once: the download
@@ -109,8 +125,8 @@ pub unsafe extern "C" fn okp_jellyfin_outlives_policy(location: *const c_char) -
 ///
 /// # Safety
 /// `client` must be null or a live handle. Serialize requests for each client.
-/// Only `okp_jellyfin_cancel_reports`, `okp_jellyfin_allow_scenes` and `okp_jellyfin_ahead` may
-/// overlap this call.
+/// Only `okp_jellyfin_cancel_reports`, `okp_jellyfin_sign_out`, `okp_jellyfin_allow_scenes` and
+/// `okp_jellyfin_ahead` may overlap this call.
 /// `request_json` must be null or a valid nul-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn okp_jellyfin_request(
@@ -472,6 +488,7 @@ mod tests {
         unsafe {
             okp_jellyfin_cancel_reports(ptr::null());
             okp_jellyfin_allow_scenes(ptr::null(), false);
+            assert_eq!(okp_jellyfin_sign_out(ptr::null()), 0);
             let client = &*handle;
             std::thread::scope(|scope| {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -479,6 +496,7 @@ mod tests {
                 scope.spawn(move || {
                     okp_jellyfin_cancel_reports(client);
                     okp_jellyfin_allow_scenes(client, false);
+                    assert_eq!(okp_jellyfin_sign_out(client), 1);
                     tx.send(()).unwrap();
                 });
                 let cancelled = rx.recv_timeout(std::time::Duration::from_secs(3));

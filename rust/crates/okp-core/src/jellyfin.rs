@@ -22,6 +22,7 @@ mod queue;
 pub(crate) mod remote;
 mod scenes;
 pub use scenes::{local_scene_movie, scene_at};
+pub use sign_out::SignOut;
 #[cfg(feature = "faces")]
 mod scout;
 #[cfg(not(feature = "faces"))]
@@ -29,6 +30,7 @@ mod scout;
 mod scout;
 pub use scout::people_on_screen;
 mod server;
+mod sign_out;
 mod subtitle_audio;
 mod subtitle_choices;
 mod subtitle_loader;
@@ -383,15 +385,19 @@ enum Session {
 
 impl Action {
     /// A request, and the number [`Places::ahead`] gave it, if it did.
-    fn read(request: &[u8]) -> Result<(Self, Option<u64>), Failure> {
+    /// And the last sign-out before it was made, as [`SignOut::now`] has numbered it.
+    fn read(request: &[u8]) -> Result<(Self, Option<u64>, Option<u64>), Failure> {
         let mut request: Value =
             serde_json::from_slice(request).map_err(|_| Failure::InvalidRequest)?;
-        let ask = request.as_object_mut().and_then(|all| all.remove("ask"));
-        let ask = ask
-            .map(|ask| ask.as_u64().ok_or(Failure::InvalidRequest))
-            .transpose()?;
+        let mut number = |name: &str| {
+            let number = request.as_object_mut().and_then(|all| all.remove(name));
+            number
+                .map(|number| number.as_u64().ok_or(Failure::InvalidRequest))
+                .transpose()
+        };
+        let (ask, after) = (number("ask")?, number("after")?);
         let action = serde_json::from_value(request).map_err(|_| Failure::InvalidRequest)?;
-        Ok((action, ask))
+        Ok((action, ask, after))
     }
 
     /// No place may be written ahead of a request that decides whose it is, whether it is kept,
@@ -520,6 +526,8 @@ pub struct Jellyfin {
     page_preview: Option<trickplay::PreviewLease>,
     scout: Option<scout::Scout>,
     scenes: focus::ScenePermission,
+    /// That of the request that is being answered.
+    term: sign_out::Term,
     remote: remote::Remote,
     /// The stream for which the server said last that the account is outside its hours.
     out_of_hours: Option<(String, Instant)>,
@@ -534,6 +542,11 @@ impl Jellyfin {
     /// The handle remains valid across logins for the lifetime of this client.
     pub fn report_cancellation(&self) -> ReportCancellation {
         self.viewing.places.reports()
+    }
+
+    /// How a shell ends what an account has given out without waiting for its turn.
+    pub fn sign_out(&self) -> SignOut {
+        self.viewing.places.sign_out()
     }
 
     /// Stays valid across sign-ins too, and needs no turn among the requests.
@@ -627,13 +640,17 @@ impl Jellyfin {
     /// The small JSON envelope is shared by every shell. Never forward raw
     /// server errors, which can contain the request URL or credentials.
     pub fn request(&mut self, request: &[u8]) -> Value {
-        let (action, ask) = match Action::read(request) {
-            Ok((action, ask)) => (Ok(action), ask),
-            Err(error) => (Err(error), None),
+        let (action, ask, after) = match Action::read(request) {
+            Ok((action, ask, after)) => (Ok(action), ask, after),
+            Err(error) => (Err(error), None, None),
         };
+        self.term = self.viewing.places.term(ask, after);
         let polling = matches!(action, Ok(Action::Poll));
         let reply = match action.and_then(|action| self.dispatch(action, ask)) {
             Ok(response) => response,
+            // The viewer has signed out, and that is why. The account stays until `logout`, which tells
+            // the server, and saves what it has to save before that.
+            Err(error) if error.expired() && self.is_left() => refusal(&Failure::Unavailable),
             Err(error) => {
                 // Retryable polls return the current code. A terminal failure
                 // must discard the secret and link together, even before expiry.
@@ -666,7 +683,8 @@ impl Jellyfin {
                 route,
             } => {
                 self.logout();
-                let server = Server::for_pairing(&server, allow_lan_http)?.with_route(route);
+                let mut server = Server::for_pairing(&server, allow_lan_http)?.with_route(route);
+                server.term = self.term.clone();
                 server.lan.restore(hint.as_deref());
                 let reply = server.post("/QuickConnect/Initiate", None)?;
                 let code = PairingCode::new(&server, field(&reply, "Code")?)?;
@@ -730,7 +748,8 @@ impl Jellyfin {
                 route,
             } => {
                 self.logout();
-                let server = Server::new(&server)?.with_route(route);
+                let mut server = Server::new(&server)?.with_route(route);
+                server.term = self.term.clone();
                 server.lan.restore(hint.as_deref());
                 if username.trim().is_empty() {
                     return Err(Failure::InvalidRequest);
@@ -752,8 +771,9 @@ impl Jellyfin {
                 if !matches!(self.session, Session::SignedOut) {
                     return Err(Failure::InvalidRequest);
                 }
-                let (server, grant, login) =
+                let (mut server, grant, login) =
                     credential::Credential::restore(&server, &credential, route, hint.as_deref())?;
+                server.term = self.term.clone();
                 self.activate(server, &login, Some(grant), Scope::AwaitingPolicy)
             }
             Action::Disconnect => {
@@ -1695,6 +1715,11 @@ impl Jellyfin {
         self.scope = scope;
         self.session = Session::Ready(Arc::new(server));
         Ok(reply)
+    }
+
+    /// The viewer has signed out, and `logout` has not had its turn.
+    fn is_left(&self) -> bool {
+        matches!(&self.session, Session::Ready(server) if server.term.is_over())
     }
 
     fn logout(&mut self) {

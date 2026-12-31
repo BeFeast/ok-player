@@ -248,6 +248,8 @@ fn serve_film_with(data: Vec<u8>, container: &'static str, streams: Value) -> (S
                     } else if line.contains("PlaybackInfo") {
                         json!({"MediaSources":[{"Id":EDITION,"Protocol":"File",
                             "SupportsDirectPlay":true,"Container":container,"MediaStreams":streams}]})
+                    } else if line.contains("/Ancestors") {
+                        json!([{"Id":"00000000000000000000000000000001","Name":"Movies","Type":"CollectionFolder"}])
                     } else {
                         json!({"Items":[{"Id":MOVIE,"Name":"By the Sea","Type":"Movie"}]})
                     };
