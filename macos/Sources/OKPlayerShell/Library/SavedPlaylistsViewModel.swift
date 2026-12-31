@@ -114,6 +114,16 @@ extension SavedPlaylistSource {
 }
 
 extension SavedPlaylist {
+    /// The core binds Jellyfin labels to an account and content filter. Once
+    /// scoped, the entire copy (including its name) is hidden outside that scope.
+    static func jellyfinAdditionWarning(to playlist: SavedPlaylist?) -> String? {
+        if let playlist, case .snapshot(let entries) = playlist.content,
+           entries.contains(where: { if case .jellyfin = $0.source { return true }; return false }) {
+            return nil
+        }
+        return "This playlist will be visible only with the current Jellyfin account and content settings."
+    }
+
     var playlistSources: [String] {
         switch content {
         case .original: return ["YouTube"]

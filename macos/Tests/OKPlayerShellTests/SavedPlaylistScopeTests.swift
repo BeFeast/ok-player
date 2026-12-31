@@ -4,6 +4,23 @@ import XCTest
 
 final class SavedPlaylistScopeTests: XCTestCase {
     @MainActor
+    func testAddingJellyfinWarnsBeforeAVisibleLocalCopyBecomesScoped() {
+        let local = SavedPlaylistEntry(label: "Local clip", source: .local(path: "/Videos/Clip.mp4"))
+        let clip = SavedPlaylistEntry(label: "YouTube clip", source: .youtube(url: "https://www.youtube.com/watch?v=fixture0001"))
+        let film = SavedPlaylistEntry(label: "Hidden film", source: .jellyfin(profile: Fixture.adult, item: UUID(), edition: "cut"))
+        let id = UUID()
+        let portable = SavedPlaylist(id: id, label: "Evening", content: .snapshot(entries: [local, clip]))
+        let scoped = SavedPlaylist(id: id, label: "Evening", content: .snapshot(entries: [local, clip, film]))
+        XCTAssertEqual(SavedPlaylist.jellyfinAdditionWarning(to: portable),
+                       "This playlist will be visible only with the current Jellyfin account and content settings.")
+        XCTAssertNil(SavedPlaylist.jellyfinAdditionWarning(to: scoped))
+        for profile in [nil, "other-account", "other-filter"] {
+            XCTAssertEqual(SavedPlaylistController.visible([portable, scoped], profile: profile), [portable])
+        }
+        XCTAssertEqual(SavedPlaylistController.visible([scoped], profile: Fixture.adult), [scoped])
+    }
+
+    @MainActor
     func testSignOutPurgesPriorAndUpcomingEditionsWithoutRestartingLocalPlayback() throws {
         let fixture = try Fixture()
         defer { fixture.close() }

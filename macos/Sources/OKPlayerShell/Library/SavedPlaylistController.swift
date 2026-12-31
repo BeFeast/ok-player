@@ -189,8 +189,10 @@ final class SavedPlaylistController {
               app?.client?.store.privateSession == false else { return }
         let alert = NSAlert()
         alert.messageText = "New Playlist"
-        alert.informativeText = page.picked.count == 1 ? "Add 1 video. The file stays where it is."
+        let summary = page.picked.count == 1 ? "Add 1 video. The file stays where it is."
             : "Add \(page.picked.count) videos. The files stay where they are."
+        alert.informativeText = [summary, SavedPlaylist.jellyfinAdditionWarning(to: nil)]
+            .compactMap { $0 }.joined(separator: "\n\n")
         let field = Self.nameField(page.node.title)
         alert.accessoryView = field
         alert.addButton(withTitle: "Create")

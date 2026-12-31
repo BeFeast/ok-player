@@ -133,6 +133,7 @@ struct JellyfinDirectoryView: View {
     let width: CGFloat
     let playingInCorner: Bool
     var playlists: SavedPlaylistsModel? = nil
+    @State private var scopeChange: SavedPlaylist?
 
     /// Private Session has no playlists, and a folder of folders has nothing to add until a search
     /// finds something.
@@ -207,6 +208,14 @@ struct JellyfinDirectoryView: View {
         .padding(.horizontal, width < 665 ? 14 : 24).padding(.top, 6)
         .disabled(page.photo != nil)
         .accessibilityHidden(page.photo != nil)
+        .alert("Change playlist visibility?", isPresented: Binding(
+            get: { scopeChange != nil }, set: { if !$0 { scopeChange = nil } }
+        ), presenting: scopeChange) { playlist in
+            Button("Add Videos") { playlists?.add(page, playlist) }
+            Button("Cancel", role: .cancel) {}
+        } message: { playlist in
+            Text(SavedPlaylist.jellyfinAdditionWarning(to: playlist) ?? "")
+        }
         .overlay {
             if let photo = page.photo {
                 VStack(spacing: 12) {
@@ -271,7 +280,10 @@ struct JellyfinDirectoryView: View {
                 if !playlists.copies.isEmpty {
                     Divider()
                     ForEach(playlists.copies) { playlist in
-                        Button(playlist.label) { playlists.add(page, playlist) }
+                        Button(playlist.label) {
+                            if SavedPlaylist.jellyfinAdditionWarning(to: playlist) != nil { scopeChange = playlist }
+                            else { playlists.add(page, playlist) }
+                        }
                     }
                 }
             } label: {
