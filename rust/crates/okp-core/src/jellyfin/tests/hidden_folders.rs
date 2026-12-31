@@ -330,6 +330,13 @@ impl World {
                 parent = hex(FILMS_DISK);
             }
             let folders = self.folders.lock().unwrap().clone();
+            if let Some(status) = folders
+                .iter()
+                .find(|row| row["Id"] == parent)
+                .and_then(|row| row["MemberFailure"].as_u64())
+            {
+                return (status as u16, Vec::new(), "");
+            }
             if folders
                 .iter()
                 .any(|row| row["Id"] == parent && row["Throttled"] == true)
@@ -1284,4 +1291,69 @@ fn throttled_collections_stop_after_the_first_wave_of_requests() {
     );
     assert_eq!(page["entries"], json!([]));
     assert!(page["missing"].is_string());
+}
+
+#[test]
+fn forty_sets_continue_past_a_broken_collection_without_retry_support() {
+    for status in [500, 403, 0] {
+        forty_sets(status, false);
+    }
+}
+
+#[test]
+fn retry_checks_only_missing_sets_after_loading_the_next_page() {
+    forty_sets(500, true);
+}
+
+fn forty_sets(status: u16, retry: bool) {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    let mut client = fake.client(&dir);
+    fake.unmark_all();
+    settled(&mut client);
+    let sets = 0x500..0x528;
+    let broken = 0x501;
+    let node = |id, parent| {
+        json!({"Id":hex(id),"ParentId":hex(parent),"Name":format!("Set {id}"),
+        "Type":"BoxSet","ImageTags":{"Primary":"cover"}})
+    };
+    *fake.world.folders.lock().unwrap() = sets.clone().map(|id| node(id, FILMS_DISK)).collect();
+    *fake.world.films.lock().unwrap() = sets.clone().map(|id| film(id + 0x100, id)).collect();
+    if status == 0 {
+        let mut films = fake.world.films.lock().unwrap();
+        films[1] = node(0x900, broken);
+        films.push(node(broken, 0x900));
+    } else {
+        fake.world.folders.lock().unwrap()[1]["MemberFailure"] = status.into();
+    }
+    let page = |offset| json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":offset});
+    let first = request(&mut client, page(0));
+    assert_eq!(first["nextOffset"], 36, "{first}");
+    let second = request(&mut client, page(36));
+    assert_eq!(ids(&second["entries"]), (0x524..0x528).collect::<Vec<_>>());
+    assert!(second["nextOffset"].is_null());
+    assert_eq!(ids(&first["entries"]).len(), 35);
+    assert!(!ids(&first["entries"]).contains(&broken));
+    assert_eq!(first["missingCount"], 1);
+    if !retry {
+        return;
+    }
+    let mut again = page(0);
+    again["retry"] = true.into();
+    let still = request(&mut client, again.clone());
+    assert_eq!(still["entries"], json!([]));
+    assert_eq!(still["missingCount"], 1);
+    fake.world.folders.lock().unwrap()[1]["MemberFailure"] = Value::Null;
+    let recovered = request(&mut client, again);
+    assert_eq!(ids(&recovered["entries"]), [broken]);
+    assert_eq!(recovered["entries"][0]["folderIndex"], 1);
+    assert!(recovered["missing"].is_null());
+    assert!(client.catalogue.allows_artwork(&hex(broken)));
+    assert!(client.catalogue.allows_artwork(&hex(0x527)));
+    for id in sets {
+        assert_eq!(
+            fake.asked(&format!("parentId={}", hex(id))),
+            if id == broken { 3 } else { 1 }
+        );
+    }
+    assert_eq!(fake.asked(&format!("parentId={}", hex(LIBRARY))), 2);
 }

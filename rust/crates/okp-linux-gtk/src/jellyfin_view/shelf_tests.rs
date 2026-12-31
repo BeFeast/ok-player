@@ -2998,14 +2998,19 @@ fn interrupted_collection_page_offers_retry_without_losing_verified_cards() {
         let library = &player.library;
         library.open_root(MOVIES);
         player.settle();
-        assert!(library.more_button.is_visible());
-        assert_eq!(library.more_button.label().as_deref(), Some("Try again"));
-        assert!(library.status.text().contains("collections"));
+        assert!(library.retry_pages.is_visible());
+        assert!(library.status.text().contains("collection"));
         server.host.bad_status.store(0, Ordering::SeqCst);
-        library.more_button.emit_clicked();
+        library
+            .retry_pages
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
         player.settle();
         assert_eq!(library.model.borrow().path[0].entries[0]["title"], "River");
-        assert!(!library.more_button.is_visible());
+        assert!(!library.retry_pages.is_visible());
     });
 }
 
@@ -3038,5 +3043,69 @@ fn failed_individual_folder_probe_leaves_a_working_retry_button() {
         library.more_button.emit_clicked();
         player.until("folders known", || library.model.borrow().hidden_set > 0);
         assert_eq!(player.on_home(), [(FILM.to_owned(), 60)]);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn forty_collections_can_continue_and_retry_without_reviving_a_refused_row() {
+    on_gtk_thread(|| {
+        for broken in [1, 37] {
+            let server = Server::start(Vec::new());
+            *server.host.more_views.lock().unwrap() = vec![json!({
+                "Id":MOVIES,"Name":"Collections","Type":"CollectionFolder","CollectionType":"boxsets"
+            })];
+            let mut children = HashMap::new();
+            let mut sets = Vec::new();
+            for n in 0..40 {
+                let id = if n == broken {
+                    MUSIC.to_owned()
+                } else {
+                    format!("{:032x}", 0x500 + n)
+                };
+                sets.push(json!({"Id":id,"Name":format!("Set {n}"),"Type":"BoxSet","IsFolder":true,"ParentId":MOVIES}));
+                children.insert(id, vec![film(FILM, "Sea")]);
+            }
+            children.insert(MOVIES.to_owned(), sets);
+            *server.host.folders.lock().unwrap() = children;
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::start(&server, folder.path());
+            server.host.bad_status.store(500, Ordering::SeqCst);
+            let library = &player.library;
+            library.open_root(MOVIES);
+            player.settle();
+            assert_eq!(library.more_button.label().as_deref(), Some("Load more"));
+            library.more_button.emit_clicked();
+            player.settle();
+            let entries = || library.model.borrow().path[0].entries.clone();
+            assert_eq!(entries().len(), 39);
+            let refused = entries()[0].clone();
+            server
+                .host
+                .refused
+                .lock()
+                .unwrap()
+                .insert(refused["id"].as_str().unwrap().to_owned());
+            library.open_folder(&refused);
+            player.settle();
+            assert_eq!(entries().len(), 38);
+            server.host.bad_status.store(0, Ordering::SeqCst);
+            let retry = library
+                .retry_pages
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap();
+            retry.emit_clicked();
+            player.settle();
+            let titles: Vec<_> = entries()
+                .iter()
+                .map(|row| row["title"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                titles,
+                (1..40).map(|n| format!("Set {n}")).collect::<Vec<_>>()
+            );
+        }
     });
 }

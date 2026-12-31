@@ -128,8 +128,16 @@ impl Listed {
     }
 }
 
+struct PendingSets {
+    sort: Option<Sort>,
+    bytes: usize,
+    // Projected metadata only. No listing or artwork grant until a member is proved.
+    nodes: Vec<(Uuid, Value)>,
+}
+
 #[derive(Default)]
 pub(super) struct Libraries {
+    pending: HashMap<(Uuid, Uuid, u32), PendingSets>,
     folders: HashMap<(Uuid, Uuid), Folder>,
     /// The folders that each folder lists, all under the library that comes first.
     inside: HashMap<(Uuid, Uuid), HashMap<Listing, Listed>>,
@@ -147,6 +155,8 @@ pub(super) struct Page {
     #[serde(default)]
     offset: u32,
     #[serde(default)]
+    retry: bool,
+    #[serde(default)]
     music: bool,
     #[serde(default)]
     sort: Option<Sort>,
@@ -161,7 +171,7 @@ impl Page {
     }
 
     pub(super) fn begins(&self) -> bool {
-        self.offset == 0
+        !self.retry && self.offset == 0
     }
 }
 
@@ -381,7 +391,7 @@ fn visible_set(
         if stopped.load(Ordering::Acquire) {
             return Err(Failure::Unavailable);
         }
-        let page = server.get(
+        let page = server.check_resource(
             "/Items",
             &[
                 ("parentId", &parent),
@@ -398,6 +408,9 @@ fn visible_set(
         let (members, _, next) = page_rows(&page, offset)?;
         for member in members {
             let Some(child) = id(member) else { continue };
+            if child == set && member["Type"] == "BoxSet" {
+                return Err(Failure::InvalidReply);
+            }
             if child == set
                 || !visibility.permits_child(member)
                 || field(member, "Name").is_err()
@@ -436,6 +449,51 @@ fn visible_set(
         }
         let Some(start) = next else { return Ok(false) };
         offset = start;
+    }
+}
+
+/// Missing answers stay distinct from negative ones. A broken resource affects
+/// just that set. An outage stops the page while keeping completed proofs.
+fn check_sets(
+    server: &Server,
+    visibility: &Visibility,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, bool>, Failure> {
+    let answers = std::sync::Mutex::new(HashMap::new());
+    let checked = super::in_turn(server.patience, || {
+        Visibility::probe_parallel(ids, |set, stopped| {
+            match visible_set(server, visibility, set, &mut HashSet::new(), 0, stopped) {
+                Ok(show) => {
+                    answers
+                        .lock()
+                        .map_err(|_| Failure::Unavailable)?
+                        .insert(set, show);
+                }
+                Err(
+                    error @ (Failure::Expired
+                    | Failure::AccountClosed
+                    | Failure::Unavailable
+                    | Failure::RateLimited),
+                ) => return Err(error),
+                Err(_) => {}
+            }
+            Ok(())
+        })
+    });
+    if let Err(error @ (Failure::Expired | Failure::AccountClosed)) = checked {
+        return Err(error);
+    }
+    answers.into_inner().map_err(|_| Failure::Unavailable)
+}
+
+fn describe_missing(reply: &mut Value, count: usize) {
+    if count > 0 {
+        reply["missingCount"] = count.into();
+        reply["missing"] = if count == 1 {
+            "Could not check 1 collection. Try again.".into()
+        } else {
+            format!("Could not check {count} collections. Try again.").into()
+        };
     }
 }
 
@@ -522,6 +580,7 @@ impl Libraries {
     pub(super) fn load(&mut self, visibility: &Visibility) -> Value {
         self.folders.clear();
         self.inside.clear();
+        self.pending.clear();
         let mut roots = Vec::new();
         for row in visibility.roots() {
             let (Some(root), Some(node)) = (id(row), entry(row, true)) else {
@@ -560,6 +619,9 @@ impl Libraries {
     /// [`super::Jellyfin::close_refused`].
     pub(super) fn refuse(&mut self, parent: Uuid, policy: &Visibility) {
         policy.forget_root(parent);
+        for page in self.pending.values_mut() {
+            page.nodes.retain(|(id, _)| *id != parent);
+        }
         if self.folders.contains_key(&(parent, parent)) {
             self.shut.insert(parent);
         }
@@ -643,6 +705,8 @@ impl Libraries {
             stays
         });
         self.inside.retain(|key, _| !closed.contains(key));
+        self.pending
+            .retain(|&(library, folder, _), _| !closed.contains(&(library, folder)));
         if let Some(library) = self.folders.get_mut(&(root, parent)) {
             library.next = [None; READERS];
         }
@@ -675,6 +739,7 @@ impl Libraries {
             root,
             parent,
             offset,
+            retry: false,
             music: false,
             sort,
             reader: Reader::Phone,
@@ -751,6 +816,79 @@ impl Libraries {
         Ok(found)
     }
 
+    fn retry_sets(
+        &mut self,
+        server: &Server,
+        visibility: &Visibility,
+        catalogue: &mut Catalogue,
+        key: (Uuid, Uuid, u32),
+        sort: Option<Sort>,
+    ) -> Result<Value, Failure> {
+        let (root, parent, _) = key;
+        let page = self
+            .pending
+            .get(&key)
+            .filter(|page| page.sort == sort)
+            .ok_or(Failure::InvalidRequest)?;
+        let ids: Vec<_> = page
+            .nodes
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| visibility.not_denied(*id))
+            .collect();
+        let checked = check_sets(server, visibility, &ids)?;
+        let mut entries = Vec::new();
+        let mut grants = Vec::new();
+        let mut remaining = Vec::new();
+        for (id, node) in &page.nodes {
+            if !visibility.not_denied(*id) {
+                continue;
+            }
+            match checked.get(id) {
+                Some(true) => {
+                    grants.push(*id);
+                    entries.push(node.clone());
+                }
+                Some(false) => {}
+                None => remaining.push((*id, node.clone())),
+            }
+        }
+        if self.folders.len() + grants.len() > MAX_FOLDERS {
+            return Err(Failure::InvalidReply);
+        }
+        catalogue.add_set_covers(key, &entries)?;
+        let ordered = self.folders[&(root, parent)].ordered;
+        let listed = self
+            .inside
+            .entry((root, parent))
+            .or_default()
+            .entry(Listing::Read(Reader::Viewer, false))
+            .or_default();
+        for child in grants {
+            listed.now.insert(child);
+            self.folders.entry((root, child)).or_insert(Folder {
+                virtual_parent: true,
+                mixed_sources: true,
+                music: false,
+                ordered,
+                gathered: true,
+                next: [None; READERS],
+                songs: 0,
+            });
+        }
+        let next =
+            self.folders[&(root, parent)].next[Reader::Viewer as usize].map(|cursor| cursor.0);
+        let mut reply = json!({"entries":entries,"nextOffset":next});
+        describe_missing(&mut reply, remaining.len());
+        if remaining.is_empty() {
+            self.pending.remove(&key);
+        } else if let Some(page) = self.pending.get_mut(&key) {
+            // Retain the original byte reservation until the page is complete.
+            page.nodes = remaining;
+        }
+        Ok(reply)
+    }
+
     pub(super) fn children(
         &mut self,
         server: &Server,
@@ -761,6 +899,7 @@ impl Libraries {
             root,
             parent,
             offset,
+            retry,
             music,
             sort,
             reader,
@@ -781,6 +920,12 @@ impl Libraries {
         } else {
             sort
         };
+        if retry {
+            if reader != Reader::Viewer || music || !visibility.not_denied(parent) {
+                return Err(Failure::InvalidRequest);
+            }
+            return self.retry_sets(server, visibility, catalogue, (root, parent, offset), sort);
+        }
         // A page continues only the cursor issued for the same order. A reply
         // for an order the shell has since replaced cannot extend its list.
         if !visibility.not_denied(parent)
@@ -892,44 +1037,21 @@ impl Libraries {
                 })
         };
         // Folder metadata never tells whether the members themselves carry adult labels.
-        let check_sets = !visibility.shows_all();
-        let sets = std::sync::Mutex::new(HashSet::new());
-        let incomplete = AtomicBool::new(false);
-        if check_sets {
-            let pending = rows
-                .iter()
-                .filter(|row| {
-                    row["Type"] == "BoxSet" && in_scope(row) && visibility.permits_child(row)
-                })
-                .filter_map(id)
-                .filter(|child| *child != parent && *child != root)
-                .collect::<Vec<_>>();
-            let checked = super::in_turn(server.patience, || {
-                Visibility::probe_parallel(&pending, |set, stopped| {
-                    match visible_set(server, visibility, set, &mut HashSet::new(), 0, stopped) {
-                        Ok(true) => {
-                            sets.lock().map_err(|_| Failure::Unavailable)?.insert(set);
-                        }
-                        Ok(false) => {}
-                        Err(
-                            error @ (Failure::Expired
-                            | Failure::AccountClosed
-                            | Failure::Unavailable
-                            | Failure::RateLimited),
-                        ) => return Err(error),
-                        Err(_) => incomplete.store(true, Ordering::Release),
-                    }
-                    Ok(())
-                })
-            });
-            match checked {
-                Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
-                Err(_) => incomplete.store(true, Ordering::Release),
-                Ok(()) => {}
-            }
-        }
-        let incomplete = incomplete.into_inner();
-        let sets = sets.into_inner().map_err(|_| Failure::Unavailable)?;
+        let check_members = !visibility.shows_all();
+        let mut requested = HashSet::new();
+        let pending: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                check_members
+                    && row["Type"] == "BoxSet"
+                    && in_scope(row)
+                    && visibility.permits_child(row)
+            })
+            .filter_map(id)
+            .filter(|child| *child != parent && *child != root && requested.insert(*child))
+            .collect();
+        let sets = check_sets(server, visibility, &pending)?;
+        let mut missing = Vec::new();
         let needs_proof = |row: &Value| {
             visibility.restricted()
                 && row["Type"] != "BoxSet"
@@ -971,7 +1093,7 @@ impl Libraries {
         let mut tracks = Vec::new();
         let mut grants = Vec::new();
         let mut seen = HashSet::new();
-        for row in rows {
+        for (index, row) in rows.iter().enumerate() {
             let Some(child) = id(row) else { continue };
             if child == parent
                 || child == root
@@ -983,7 +1105,7 @@ impl Libraries {
                         .proven_root(child)
                         .is_some_and(|matched| matched == root || aggregate))
                 || !seen.insert(child)
-                || (check_sets && row["Type"] == "BoxSet" && !sets.contains(&child))
+                || (check_members && row["Type"] == "BoxSet" && sets.get(&child) == Some(&false))
             {
                 continue;
             }
@@ -991,8 +1113,15 @@ impl Libraries {
             let Some(mut node) = entry(row, is_folder) else {
                 continue;
             };
+            if !music && reader == Reader::Viewer {
+                node["folderIndex"] = (offset + index as u32).into();
+            }
             if is_folder {
                 super::posters::project_artwork(row, &mut node);
+                if check_members && row["Type"] == "BoxSet" && !sets.contains_key(&child) {
+                    missing.push((child, node));
+                    continue;
+                }
                 if let Some(&count) = counts.get(&child) {
                     node["itemCount"] = count.into();
                     node["videosOnly"] = videos_only.into();
@@ -1048,6 +1177,23 @@ impl Libraries {
             }
             entries.push(node);
         }
+        let pending_bytes = if reader == Reader::Viewer && !music && !missing.is_empty() {
+            let bytes = serde_json::to_vec(&missing)
+                .map_err(|_| Failure::InvalidReply)?
+                .len();
+            let retained: usize = self
+                .pending
+                .iter()
+                .filter(|((r, p, _), _)| offset != 0 || (*r, *p) != key)
+                .map(|(_, page)| page.bytes)
+                .sum();
+            if bytes + retained > discover::MAX_METADATA_BYTES {
+                return Err(Failure::InvalidReply);
+            }
+            bytes
+        } else {
+            0
+        };
         if self.folders.len() + grants.len() > MAX_FOLDERS {
             return Err(Failure::InvalidReply);
         }
@@ -1092,9 +1238,7 @@ impl Libraries {
                 .or_insert(grant);
         }
         let mut places = scope.next;
-        // Retry this page, including when it was not the first one.
-        let cursor = if incomplete { Some(offset) } else { next };
-        places[reader as usize] = cursor.map(|n| (n, music, sort));
+        places[reader as usize] = next.map(|n| (n, music, sort));
         let read = if !songs {
             scope.songs
         } else if offset == 0 {
@@ -1112,8 +1256,21 @@ impl Libraries {
         );
         let mut reply =
             json!({"entries":entries, "nextOffset":next, "sortable":!(songs || scope.ordered)});
-        if incomplete {
-            reply["missing"] = Failure::CollectionsUnavailable.message().into();
+        describe_missing(&mut reply, missing.len());
+        if reader == Reader::Viewer && !music {
+            if offset == 0 {
+                self.pending.retain(|&(r, p, _), _| (r, p) != key);
+            }
+            if !missing.is_empty() {
+                self.pending.insert(
+                    (root, parent, offset),
+                    PendingSets {
+                        sort,
+                        nodes: missing,
+                        bytes: pending_bytes,
+                    },
+                );
+            }
         }
         if scope.gathered && !music {
             reply["filterLocally"] = true.into();

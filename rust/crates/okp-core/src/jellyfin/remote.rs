@@ -80,7 +80,7 @@ pub(crate) struct RemoteLibraries {
 pub(crate) struct RemotePage {
     pub(crate) rows: Vec<Value>,
     pub(crate) next: Option<u32>,
-    pub(crate) missing: Option<&'static str>,
+    pub(crate) missing: Option<String>,
 }
 
 impl Jellyfin {
@@ -323,10 +323,8 @@ impl Jellyfin {
                 .map(|row| (row, Some((root, parent))))
                 .collect();
             me.remember(rows)?;
-            let missing = reply["missing"]
-                .is_string()
-                .then(|| Failure::CollectionsUnavailable.message());
-            if missing.is_some() && entries.is_empty() {
+            let missing = reply["missing"].as_str().map(str::to_owned);
+            if missing.is_some() && entries.is_empty() && reply["nextOffset"].is_null() {
                 return Err(Failure::CollectionsUnavailable);
             }
             Ok(RemotePage {

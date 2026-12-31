@@ -1512,13 +1512,14 @@ final class JellyfinLibrary {
         else { folders.removeLast() }
     }
 
-    func loadMore(_ page: JellyfinDirectory) {
+    func loadMore(_ page: JellyfinDirectory, retry: Int? = nil) {
         guard let root = folders.first, user != nil, !applyingVisibility else { return }
         let grid = musicGrid
         let album = albumPages[ObjectIdentifier(page.node)] === page &&
             grid?.holds(page.node) == true
         guard directory === page || grid === page || album else { return }
-        fetchChildren(page, in: root)
+        if let retry, page.missingPages[retry] == nil { return }
+        fetchChildren(page, in: root, retry: retry)
     }
 
     /// The page that the last search was for. The core knows what that one found, and no other.
@@ -1568,12 +1569,13 @@ final class JellyfinLibrary {
         }
     }
 
-    private func fetchChildren(_ page: JellyfinDirectory, in root: JellyfinDirectory) {
-        guard !page.loading, let offset = page.nextOffset else { return }
+    private func fetchChildren(_ page: JellyfinDirectory, in root: JellyfinDirectory, retry: Int? = nil) {
+        guard !page.loading, let offset = retry ?? page.nextOffset else { return }
         let album = albumPages[ObjectIdentifier(page.node)] === page
         page.loading = true
         page.error = nil
         var request: [String: Any] = ["action": "children", "root": root.node.id, "parent": page.node.id, "offset": offset]
+        if retry != nil { request["retry"] = true }
         if isMusic(root.node) { request["music"] = true }
         // Album tracks always arrive in Disc -> Track order.
         if !album, let sort = page.sort { request["sort"] = sort.rawValue }
@@ -1601,8 +1603,8 @@ final class JellyfinLibrary {
                 finishAlbumPage(page)
                 return
             }
-            page.showPage(entries, missing: reply.missing)
-            if reply.missing != nil { finishAlbumPage(page); return }
+            page.showPage(entries, offset: offset, retry: retry != nil, missing: reply.missing)
+            if retry != nil { return }
             page.nextOffset = reply.nextOffset
             if let sortable = reply.sortable { page.sortable = sortable }
             // Starting a playlist reads its remaining pages without scrolling.

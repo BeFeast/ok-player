@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub(super) const MAX_MOVIES: usize = 8192;
-const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Shelf {
@@ -518,6 +518,43 @@ impl Catalogue {
         viewing: &Viewing,
     ) -> Result<Value, Failure> {
         self.update_with_identities(shelf, reply, HashMap::new(), viewing)
+    }
+
+    /// A retry adds artwork to a previously issued page. It must not renew
+    /// any old row or remove later pages, even when the offset is zero.
+    pub(super) fn add_set_covers(
+        &mut self,
+        (root, parent, offset): (uuid::Uuid, uuid::Uuid, u32),
+        nodes: &[Value],
+    ) -> Result<(), Failure> {
+        let covers: Vec<_> = nodes
+            .iter()
+            .filter(|node| node["artwork"] == true)
+            .cloned()
+            .collect();
+        if covers.is_empty() {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&covers)
+            .map_err(|_| Failure::InvalidReply)?
+            .len();
+        if bytes + self.pages.values().map(|page| page.bytes).sum::<usize>() > MAX_METADATA_BYTES {
+            return Err(Failure::InvalidReply);
+        }
+        self.generation += 1;
+        let page = self
+            .pages
+            .entry(Shelf::Children(root, parent, offset))
+            .or_insert_with(|| Page {
+                generation: self.generation,
+                rows: Vec::new(),
+                identities: HashMap::new(),
+                bytes: 0,
+                complete: true,
+            });
+        page.bytes += bytes;
+        page.rows.extend(covers);
+        Ok(())
     }
 
     pub(super) fn update_with_identities(

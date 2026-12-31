@@ -378,6 +378,11 @@ struct JellyfinDirectoryView: View {
 
     private func status(empty: Bool) -> some View {
         VStack(spacing: 8) {
+            ForEach(page.missingPages.keys.sorted(), id: \.self) { offset in
+                Text(page.missingPages[offset] ?? "").foregroundStyle(PaletteRole.danger.swiftUI)
+                Button("Try Again from Item \(offset + 1)") { library.loadMore(page, retry: offset) }
+                    .disabled(page.loading)
+            }
             if page.loading || wanted != nil || page.currentFound?.searching == true {
                 ProgressView().controlSize(.small).padding()
             } else if let error = page.error {
@@ -390,7 +395,7 @@ struct JellyfinDirectoryView: View {
                 }.padding()
             } else if page.nextOffset != nil {
                 Button("Load More") { library.loadMore(page) }.padding()
-            } else if empty {
+            } else if empty && page.missingPages.isEmpty {
                 if page.entries.isEmpty {
                     ContentUnavailableView("This folder is empty", systemImage: "folder")
                         .historyBounds("directory.empty")

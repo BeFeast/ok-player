@@ -378,8 +378,8 @@ struct Folder {
     next: Option<u64>,
     /// The server ignores a search here. Filter all pages on this device.
     filter_locally: bool,
-    /// The partial page stays visible until the same offset is read again.
-    partial: Option<(usize, String)>,
+    /// A page waiting for member checks does not own the next-page cursor.
+    partial: std::collections::BTreeMap<u64, String>,
     /// The page at `next` is on its way.
     loading: bool,
     /// The text of the filter here, kept while a folder inside covers this page. That of the page
@@ -773,9 +773,7 @@ impl Model {
     fn filtering_pages(&self) -> bool {
         !self.filter.trim().is_empty()
             && self.path.last().is_some_and(|folder| {
-                folder.filter_locally
-                    && folder.partial.is_none()
-                    && folder.next.is_some_and(|next| next > 0)
+                folder.filter_locally && folder.next.is_some_and(|next| next > 0)
             })
     }
 
@@ -932,6 +930,7 @@ pub(crate) struct LibrarySurface {
     on_open_music: RefCell<Option<Rc<dyn Fn()>>>,
     on_open_file: RefCell<Option<Rc<dyn Fn()>>>,
     more_button: gtk::Button,
+    retry_pages: gtk::Box,
     grid: gtk::FlowBox,
     filtered_page: RefCell<Option<FilteredPage>>,
     status: gtk::Label,
@@ -1142,6 +1141,10 @@ impl LibrarySurface {
         grid.set_row_spacing(18);
         let grid_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
         grid_box.append(&grid);
+        let retry_pages = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        retry_pages.set_halign(gtk::Align::Center);
+        retry_pages.set_visible(false);
+        grid_box.append(&retry_pages);
         let more_button = gtk::Button::with_label("Load more");
         more_button.add_css_class("okp-library-secondary-btn");
         more_button.set_has_frame(false);
@@ -1221,6 +1224,7 @@ impl LibrarySurface {
             on_open_music: RefCell::new(None),
             on_open_file: RefCell::new(None),
             more_button,
+            retry_pages,
             grid,
             filtered_page: RefCell::default(),
             status,
@@ -2697,7 +2701,7 @@ impl LibrarySurface {
             entries: Vec::new(),
             next: Some(0),
             filter_locally: false,
-            partial: None,
+            partial: Default::default(),
             loading: false,
             filter: String::new(),
         }];
@@ -2725,7 +2729,7 @@ impl LibrarySurface {
                 return; // it was asked for after the policy
             }
             library.entries.clear();
-            library.partial = None;
+            library.partial.clear();
             library.next = Some(0);
             library.loading = false;
             model.path.truncate(1);
@@ -3017,15 +3021,27 @@ impl LibrarySurface {
     }
 
     fn load_more(&self) {
+        self.read_folder_page(None);
+    }
+
+    fn read_folder_page(&self, retry: Option<u64>) {
         let (request, id, offset) = {
             let mut model = self.model.borrow_mut();
             let Some(folder) = model.path.last_mut().filter(|folder| !folder.loading) else {
                 return;
             };
-            let Some(offset) = folder.next else { return };
+            let Some(offset) = retry.or(folder.next) else {
+                return;
+            };
+            if retry.is_some() && !folder.partial.contains_key(&offset) {
+                return;
+            }
             let mut request = json!({
                 "action":"children","root":folder.root,"parent":folder.id,"offset":offset,
             });
+            if retry.is_some() {
+                request["retry"] = true.into();
+            }
             if folder.music {
                 request["music"] = Value::Bool(true);
             }
@@ -3048,10 +3064,14 @@ impl LibrarySurface {
             // The page belongs to its folder, also when the viewer has opened something inside it.
             let (on_screen, more_rows) = {
                 let mut model = me.model.borrow_mut();
-                let depth = model
-                    .path
-                    .iter()
-                    .position(|folder| folder.id == id && folder.next == Some(offset));
+                let depth = model.path.iter().position(|folder| {
+                    folder.id == id
+                        && if retry.is_some() {
+                            folder.partial.contains_key(&offset)
+                        } else {
+                            folder.next == Some(offset)
+                        }
+                });
                 let Some(depth) = depth else {
                     return;
                 };
@@ -3060,21 +3080,36 @@ impl LibrarySurface {
                 folder.loading = false;
                 if reply["error"].is_null() {
                     let entries = reply["entries"].as_array().cloned().unwrap_or_default();
-                    folder.filter_locally = reply["filterLocally"] == true;
-                    if let Some((start, _)) = folder.partial.take() {
-                        folder.entries.truncate(start);
+                    folder.partial.remove(&offset);
+                    if let Some(why) = reply["missing"].as_str() {
+                        folder.partial.insert(offset, why.to_owned());
                     }
-                    folder.partial = reply["missing"]
-                        .as_str()
-                        .map(|why| (folder.entries.len(), why.to_owned()));
-                    folder.entries.extend(entries);
-                    if folder.partial.is_none() {
+                    if retry.is_none() {
+                        folder.filter_locally = reply["filterLocally"] == true;
                         folder.next = reply["nextOffset"].as_u64().filter(|next| *next > offset);
+                    }
+                    for node in entries {
+                        if node["kind"] == "BoxSet"
+                            && folder.entries.iter().any(|row| row["id"] == node["id"])
+                        {
+                            continue;
+                        }
+                        if retry.is_some() {
+                            let Some(index) = node["folderIndex"].as_u64() else {
+                                continue;
+                            };
+                            let at = folder
+                                .entries
+                                .partition_point(|row| row["folderIndex"].as_u64() < Some(index));
+                            folder.entries.insert(at, node);
+                        } else {
+                            folder.entries.push(node);
+                        }
                     }
                 }
                 // An album and a folder of videos are queued whole.
                 let more_rows = depth > 0
-                    && folder.partial.is_none()
+                    && retry.is_none()
                     && reply["error"].is_null()
                     && folder
                         .next
@@ -3223,6 +3258,7 @@ impl LibrarySurface {
         }
         self.status.set_visible(loading);
         self.more_button.set_sensitive(!loading);
+        self.retry_pages.set_sensitive(!loading);
     }
 
     /// The page that comes has `text` in its filter. The caller draws the page.
@@ -3265,7 +3301,7 @@ impl LibrarySurface {
             entries: Vec::new(),
             next: Some(0),
             filter_locally: false,
-            partial: None,
+            partial: Default::default(),
             loading: false,
             filter: String::new(),
         };
@@ -3440,14 +3476,43 @@ impl LibrarySurface {
         let folder_status = (!in_folder)
             .then(|| self.model.borrow().folder_status)
             .flatten();
+        while let Some(child) = self.retry_pages.first_child() {
+            self.retry_pages.remove(&child);
+        }
         let incomplete = self.model.borrow().path.last().and_then(|folder| {
+            for (&offset, why) in &folder.partial {
+                let button =
+                    gtk::Button::with_label(&format!("Try again from item {}", offset + 1));
+                button.set_tooltip_text(Some(why));
+                button.add_css_class("okp-library-secondary-btn");
+                let me = self.me.borrow().clone();
+                let root = folder.root.clone();
+                let id = folder.id.clone();
+                button.connect_clicked(move |_| {
+                    if let Some(me) = me.upgrade()
+                        && me
+                            .model
+                            .borrow()
+                            .path
+                            .last()
+                            .is_some_and(|open| open.root == root && open.id == id)
+                        && !me.policy_goes_first(&root)
+                    {
+                        me.read_folder_page(Some(offset));
+                    }
+                });
+                self.retry_pages.append(&button);
+            }
             folder
                 .partial
-                .as_ref()
+                .values()
+                .next()
                 .filter(|_| !folder.loading)
-                .map(|(_, why)| why.clone())
+                .cloned()
         });
-        let retry = incomplete.is_some() || folder_status == Some(RETRY_FOLDERS);
+        self.retry_pages
+            .set_visible(self.retry_pages.first_child().is_some());
+        let retry = folder_status == Some(RETRY_FOLDERS);
         self.more_button
             .set_label(if retry { "Try again" } else { "Load more" });
         self.more_button.set_visible(more || retry);
@@ -3478,7 +3543,7 @@ impl LibrarySurface {
         };
         // The answer of the server replaces "Searching…"; other news of the page stay.
         let replaceable = matches!(self.status.text().as_str(), SEARCHING | NO_MATCH);
-        if retry {
+        if retry || incomplete.is_some() {
             self.status
                 .set_text(incomplete.as_deref().unwrap_or(RETRY_FOLDERS));
             self.status.set_visible(true);
@@ -6070,7 +6135,7 @@ mod tests {
             entries: vec![json!({"id":"1","title":"Sea"})],
             next: Some(FOLDER_READ_AHEAD + 1),
             filter_locally: true,
-            partial: None,
+            partial: Default::default(),
             loading: false,
             filter: String::new(),
         });
@@ -6099,7 +6164,7 @@ mod tests {
             entries: Vec::new(),
             next: Some(0),
             filter_locally: false,
-            partial: None,
+            partial: Default::default(),
             loading: true,
             filter: String::new(),
         });
