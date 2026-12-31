@@ -17,10 +17,10 @@ final class SavedPlaylistQueueTests: XCTestCase {
         let transient = MediaSource(kind: .url, location: "okpjellyfin://ephemeral/Jellyfin.mkv")
         var current = PlaylistState(originalUrl: page, items: [
             clip, PlaylistEntry(source: file, title: "Song"), PlaylistEntry(source: transient, title: "Jellyfin"),
-            clip
+            clip, PlaylistEntry(source: MediaSource(kind: .url, location: "okpjellyfin://added/Jellyfin.mkv"), title: "Finale")
         ], currentIndex: 2, shuffle: true)
         let concert = pin("Concert"), tail = pin("Finale")
-        let captured = try SavedPlaylistQueue(playlist: current, jellyfin: [concert, tail], queued: 1)
+        let captured = try SavedPlaylistQueue(playlist: current, jellyfin: [concert, tail])
         current.items.removeAll()
         XCTAssertEqual(captured.originalURL, page)
         XCTAssertEqual(captured.entries.map(\.label), ["Opening", "Song", "Concert", "Opening", "Finale"])
@@ -61,10 +61,10 @@ final class SavedPlaylistQueueTests: XCTestCase {
         for url in ["https://cdn.example.org/video?sig=private", "okpjellyfin://expired/Jellyfin.mkv",
                     "https://youtube.com.example.org/watch?v=fixture0001", "https://guest@youtube.com/watch?v=fixture0001"] {
             let row = PlaylistEntry(source: MediaSource(kind: .url, location: url), title: "Unsupported")
-            XCTAssertThrowsError(try SavedPlaylistQueue(playlist: PlaylistState(items: [clip, row]), jellyfin: [], queued: 0))
+            XCTAssertThrowsError(try SavedPlaylistQueue(playlist: PlaylistState(items: [clip, row]), jellyfin: []))
         }
-        XCTAssertThrowsError(try SavedPlaylistQueue(playlist: PlaylistState(items: [clip], scanning: true), jellyfin: [], queued: 0))
-        XCTAssertThrowsError(try SavedPlaylistQueue(playlist: PlaylistState(), jellyfin: [], queued: 0))
+        XCTAssertThrowsError(try SavedPlaylistQueue(playlist: PlaylistState(items: [clip], scanning: true), jellyfin: []))
+        XCTAssertThrowsError(try SavedPlaylistQueue(playlist: PlaylistState(), jellyfin: []))
     }
 
     @MainActor

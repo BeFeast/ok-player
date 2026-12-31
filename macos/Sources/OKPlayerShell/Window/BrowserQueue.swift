@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// The session owns the active playlist. An authenticated edition stays in
-/// the library until it is due, so no transient stream URL enters that list.
+/// The queue of the session, films of the library among its rows.
 struct BrowserQueue: View {
     let chrome: BrowserChrome
     let library: JellyfinLibrary
@@ -18,7 +17,7 @@ struct BrowserQueue: View {
             HStack {
                 Text("Up Next").font(.headline)
                 Spacer()
-                if !chrome.isPrivate, chrome.playing || !library.queued.isEmpty {
+                if !chrome.isPrivate, chrome.playing || playlist.canRemoveWaiting {
                     Button {
                         chrome.queueShown = false
                         chrome.saveQueue()
@@ -33,19 +32,29 @@ struct BrowserQueue: View {
                 }
             }
             Divider()
-            if let waiting = playlist.waiting {
-                Button(action: chrome.playWaiting) {
-                    HStack {
-                        Label(waiting.title, systemImage: "play.fill").lineLimit(1)
-                        Spacer()
-                        Text(waiting.clock).monospacedDigit().foregroundStyle(.secondary)
-                    }.frame(height: 26).contentShape(Rectangle())
+            if let waiting = playlist.waiting, let index = playlist.currentIndex {
+                let showsPlace = playlist.items[index].source.isYouTubeVideoPage || waiting.place > 0
+                HStack {
+                    Button(action: chrome.playWaiting) {
+                        HStack {
+                            Label(waiting.title, systemImage: "play.fill").lineLimit(1)
+                            Spacer()
+                            if showsPlace {
+                                Text(waiting.clock).monospacedDigit().foregroundStyle(.secondary)
+                            }
+                        }.frame(height: 26).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Play " + waiting.title)
+                    .accessibilityLabel("Play " + waiting.title + (showsPlace ? " from " + waiting.clock : ""))
+                    .historyBounds("queue.waiting", action: chrome.playWaiting)
+                    if playlist.canRemoveWaiting {
+                        let entry = playlist.items[index]
+                        removeButton(waiting.title) { chrome.removeQueued(index, entry) }
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("Play " + waiting.title).accessibilityLabel("Play " + waiting.title + " from " + waiting.clock)
-                .historyBounds("queue.waiting", action: chrome.playWaiting)
             }
-            if upcoming.isEmpty && library.queued.isEmpty {
+            if upcoming.isEmpty {
                 if playlist.waiting == nil {
                     Text("Choose Play Next on a cover to add a video.").foregroundStyle(.secondary)
                 }
@@ -53,19 +62,17 @@ struct BrowserQueue: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(upcoming, id: \.offset) { index, entry in
-                            let title = entry.source.isJellyfinStream ? "Jellyfin" : entry.source.playbackTitle(entry.title)
-                            row(title, "play.rectangle") {
+                            let title = entry.source.playbackTitle(entry.title)
+                            let unnamed = entry.source.isJellyfinStream && title == "OK Player"
+                            row(unnamed ? "Jellyfin title" : title, "play.rectangle") {
                                 chrome.removeQueued(index, entry)
                             }
                         }
-                        ForEach(library.queued) { item in
-                            row(item.title, "rectangle.stack") { library.unqueue(item) }
-                        }
                     }
-                }.frame(height: min(236, CGFloat(upcoming.count + library.queued.count) * 38))
-                if !chrome.playing && !library.queued.isEmpty && playlist.waiting == nil {
-                    Button("Play Queue", action: chrome.playQueued).buttonStyle(.borderedProminent)
-                }
+                }.frame(height: min(236, CGFloat(upcoming.count) * 38))
+            }
+            if playlist.canRemoveWaiting {
+                Button("Play Queue", action: chrome.playWaiting).buttonStyle(.borderedProminent)
             }
         }.padding(16).frame(width: 320)
     }
@@ -74,8 +81,12 @@ struct BrowserQueue: View {
         HStack {
             Label(title, systemImage: image).lineLimit(1)
             Spacer()
-            Button(action: remove) { Image(systemName: "xmark.circle") }
-                .help("Remove from queue").accessibilityLabel("Remove " + title)
+            removeButton(title, remove)
         }.frame(height: 26)
+    }
+
+    private func removeButton(_ title: String, _ remove: @escaping () -> Void) -> some View {
+        Button(action: remove) { Image(systemName: "xmark.circle") }
+            .help("Remove from queue").accessibilityLabel("Remove " + title)
     }
 }

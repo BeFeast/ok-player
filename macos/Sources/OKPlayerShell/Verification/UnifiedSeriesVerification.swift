@@ -33,7 +33,7 @@ extension VerifyRun {
         }
         func finish(_ number: Int, returningTo section: PlayerSection) async throws {
             guard let duration = snapshot.duration, duration >= 24, library.nextEpisode == nil,
-                  library.queued.isEmpty, !library.syncEnabled else {
+                  !library.syncEnabled else {
                 throw VerifyError("Unexpected episode duration, pre-existing offer, queue or sync setting")
             }
             let opens = app.navigation.openCount
@@ -54,7 +54,7 @@ extension VerifyRun {
             }
             try await Task.sleep(for: .milliseconds(750))
             guard snapshot.source == nil, app.navigation.openCount == opens, client.store.playlist.items.isEmpty,
-                  library.queued.isEmpty, !library.busy, (number == 4) == (library.nextEpisode != nil) else {
+                  !library.busy, (number == 4) == (library.nextEpisode != nil) else {
                 throw VerifyError("An episode opened or entered the queue without an explicit choice")
             }
         }

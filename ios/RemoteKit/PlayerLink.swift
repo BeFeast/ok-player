@@ -103,9 +103,11 @@ public final class PlayerLink {
             case .wrongPlayer where protection == .protected: return Advice(text: problem.title, canPair: false)
             default: break
             }
+        // The lists from before stay, and nothing in them would open.
+        case .needsPairing: return Advice(text: RemoteProblem.pairAgain(player?.name ?? "The player").title, canPair: true)
         default: break
         }
-        guard let player, phase != .needsPairing, case .open(let canPair)? = protection else { return nil }
+        guard let player, case .open(let canPair)? = protection else { return nil }
         return Advice(text: canPair == false ? "Not protected. Update OK Player on \(player.name)." : "Not protected", canPair: canPair == true)
     }
     public var volume: Int { volumeDraft ?? Int((state?.volume ?? 0).rounded()) }

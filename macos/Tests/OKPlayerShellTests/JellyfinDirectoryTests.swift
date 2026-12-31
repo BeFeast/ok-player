@@ -100,7 +100,7 @@ final class JellyfinDirectoryTests: XCTestCase {
         page.pick(deep, through: false, in: page.shown)
         page.filter = "side"
         XCTAssertEqual(page.shown.map(\.id), ["below"], "what was found is about the text before")
-        XCTAssertEqual(page.pickedVideos.map(\.id), ["deep"])
+        XCTAssertEqual(page.playlistPicks.map(\.id), ["deep"])
     }
 
     /// ok-player#1761

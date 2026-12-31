@@ -17,6 +17,7 @@ pub mod chapter_math;
 pub mod clip_export;
 pub mod command_field;
 pub mod companion_window;
+pub mod cue_lines;
 pub mod description_text;
 pub mod desktop_theme;
 pub mod drive;

@@ -559,7 +559,8 @@ fn a_playhead_the_core_cannot_take_is_no_sample() {
         Some(Playhead {
             position: 10.0,
             duration: 10.0,
-            playing: false
+            playing: false,
+            seeking: None,
         })
     );
     assert_eq!(retention_days(-3), 0);
@@ -644,4 +645,113 @@ fn the_viewer_is_told_that_a_film_is_let_go_also_after_an_outage() {
         notices[1],
         "Your place in this film is not kept from here on."
     );
+}
+
+#[test]
+fn a_seek_counts_only_on_leaving_the_film_while_the_server_can_still_answer() {
+    use okp_mpv::SeekUnderWay;
+    let server = Server::start();
+    for (leave, expected) in [
+        ("close", 1900.0),
+        ("switch", 1900.0),
+        ("quit", 1900.0),
+        ("late", 400.0),
+        ("broken", 410.0),
+        ("failed read", 400.0),
+        ("arrived", 1899.0),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        player.poll(Some(&stream), 400.0, true, false);
+        player.poll(Some(&stream), 400.0, false, false);
+        if leave == "failed read" {
+            // The fixture answers only the initial probe. A later range fails before
+            // the engine has exhausted its buffer and called cut_short.
+            let mut reader = okp_core::jellyfin::DirectStream::open(&stream).unwrap();
+            assert!(reader.seek_to(1_048_576));
+            assert!(reader.read_chunk(4096).is_err());
+            assert!(okp_core::jellyfin::broke_off(&stream));
+        }
+        let mut since = Instant::now();
+        if leave == "late" {
+            since -= SeekUnderWay::ANSWERS_WITHIN;
+        }
+        let target = Playhead::from_clock(
+            Some(1900.0),
+            Some(7200.0),
+            false,
+            Some(SeekUnderWay::since(since)),
+        );
+        player.on_loop(|| player.viewing.follow(Some(&stream), target, false));
+        player.settle();
+        assert_eq!(
+            player
+                .viewing
+                .tracking
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .last
+                .unwrap()
+                .position,
+            400.0
+        );
+        match leave {
+            "quit" => player
+                .on_loop(|| player.viewing.finish())
+                .unwrap()
+                .join()
+                .unwrap(),
+            "switch" => player.poll(Some("other"), 0.0, false, false),
+            _ => {
+                if leave == "broken" {
+                    player.on_loop(|| player.viewing.cut_short(&stream, 410.0));
+                } else if leave == "arrived" {
+                    player.poll(Some(&stream), 1899.0, false, false);
+                }
+                player.poll(None, 0.0, false, false);
+            }
+        }
+        drop(player);
+        let again = Player::start(&server, folder.path(), false);
+        assert_eq!(again.play(false).1, expected, "{leave}");
+    }
+}
+
+#[test]
+fn a_hung_request_cannot_cost_the_place_at_quit() {
+    let server = Server::start();
+    for (earlier, closed) in [(false, false), (true, false), (true, true)] {
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        if earlier {
+            player.poll(Some(&stream), 1800.0, true, false);
+        }
+        let hangs = player.client.lock().unwrap();
+        let worker = player.on_loop(|| {
+            player.viewing.follow(
+                Some(&stream),
+                Playhead::new(Some(1900.0), Some(7200.0), true),
+                false,
+            );
+            if closed {
+                player.viewing.stop(false);
+            }
+            player.viewing.finish().unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let finished = worker.is_finished();
+        let fresh = Player::start(&server, folder.path(), false);
+        let place = fresh.play(false).1;
+        drop(hangs);
+        worker.join().unwrap();
+        player.settle();
+        assert_eq!(place, 1900.0, "earlier checkpoint: {earlier}");
+        assert!(finished, "closing waited for the network");
+    }
 }

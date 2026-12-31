@@ -126,7 +126,7 @@ extension JellyfinView {
                 .help("Play the trailer from YouTube")
         }
         Button { library.queueNext(item) } label: {
-            Label(library.queued.first?.id == item.id ? "Up next" : "Play Next", systemImage: "text.insert").moviePill()
+            Label(library.isUpNext(item) ? "Up next" : "Play Next", systemImage: "text.insert").moviePill()
         }.disabled(library.busy || (library.multipleSources && library.chosen == nil))
         if library.busy { ProgressView().controlSize(.small) }
     }
