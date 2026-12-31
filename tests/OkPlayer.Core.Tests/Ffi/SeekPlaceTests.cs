@@ -128,6 +128,24 @@ public sealed class SeekPlaceTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public void A_late_end_after_a_fast_sweep_restores_the_original_pause(bool paused)
+    {
+        using var song = new SeekPlace("first.flac", _clock);
+        song.Observe(42, false, false, duration: 60);
+        song.Drag(true, paused);
+        song.Asked(1, 60);
+        song.Asked(2, 35);
+        Assert.False(song.Ended(60)); // the edge seek reached EOF after the pointer moved
+        song.Asked(3, 35);
+        Assert.Equal((false, !paused), song.Drag(false, paused: true));
+        song.Rejected(3, true);
+        Assert.True(song.Observe(35, false, false, restart: true, paused: paused));
+        Assert.Equal(35, song.Played);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public void Cached_steps_cannot_clear_a_break_or_make_the_tail_count(bool sawEnd)
     {
         _place.Observe(180, false, false, duration: 600);

@@ -206,7 +206,10 @@ impl PlaybackClock {
         }
         // Even half a second back cancels a held end. The EOF tolerance is not a drag threshold.
         if target < self.length {
-            self.resume_after_end |= self.held_end && self.resume_drag;
+            // The pointer can already be on its way back when keep-open's EOF arrives.
+            let crossed = self.course.heading.is_some_and(|at| at >= self.length);
+            self.resume_after_end |=
+                self.dragging && self.resume_drag && (self.held_end || crossed);
             self.held_end = false;
             self.finished = false;
         }
@@ -341,6 +344,15 @@ impl PlaybackClock {
     /// clock steps by themselves say nothing about a failed connection.
     pub fn end(&mut self, duration: f64, read: i64, size: i64) -> bool {
         self.duration(duration);
+        if self.dragging
+            && self
+                .request
+                .as_ref()
+                .is_some_and(|r| r.target < self.length)
+        {
+            self.resume_after_end |= self.resume_drag;
+            return false;
+        }
         let near = self.length - 1.0;
         let arrived = self.played >= near;
         let web_complete =
