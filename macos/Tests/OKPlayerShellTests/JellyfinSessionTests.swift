@@ -181,6 +181,8 @@ final class JellyfinSessionTests: XCTestCase {
         var actions: [String] = []
         private(set) var waits: [(delay: TimeInterval, work: () -> Void)] = []
         var home = JellyfinHome(continuing: [], recent: [])
+        var login = JellyfinReply(user: "Guest")
+        var policy = JellyfinReply()
 
         init(_ store: MemorySignIn, answer: JellyfinReply = JellyfinReply(error: "Unavailable")) {
             self.store = store
@@ -190,8 +192,9 @@ final class JellyfinSessionTests: XCTestCase {
                 actions.append(action)
                 switch action {
                 case "restore": if let answer { reply(answer) } else { silent.append(reply) }
-                case "login": reply(JellyfinReply(user: "Guest"))
-                case "visibility": reply(JellyfinReply())
+                case "login": reply(login)
+                case "connect": reply(JellyfinReply(code: "012345"))
+                case "visibility": reply(policy)
                 case "recent": reply(JellyfinReply(home: home))
                 default: reply(JellyfinReply(items: []))
                 }
@@ -267,6 +270,67 @@ final class JellyfinSessionTests: XCTestCase {
         away.pass()
         XCTAssertEqual(away.library.user, "Guest")
         XCTAssertEqual(away.library.server, "https://other.example.org")
+    }
+
+    /// The try that hangs gives way in the core, and nobody signs the saved account out on its server.
+    func testWhatTheViewerDoesEndsATryThatHangs() {
+        let signsIn = { (library: JellyfinLibrary) in library.connect(password: "fixture") }
+        for (act, then) in [(signsIn, "login"), ({ $0.connect() }, "connect"), ({ $0.retryRestore() }, "restore")] {
+            let away = Away(MemorySignIn(saved))
+            away.answer = nil
+            away.pass()
+            XCTAssertEqual(away.silent.count, 1)
+            let before = away.actions.count
+            act(away.library)
+            XCTAssertEqual(Array(away.actions[before...].prefix(2)), ["disconnect", then])
+            // It comes through all the same.
+            away.silent[0](JellyfinReply(user: "Viewer"))
+            XCTAssertNotEqual(away.library.user, "Viewer", then)
+            XCTAssertFalse(away.actions.contains("logout"))
+        }
+        // Nothing hangs: nothing is ended.
+        let away = Away(MemorySignIn(saved))
+        away.pass()
+        signsIn(away.library)
+        XCTAssertFalse(away.actions.contains("disconnect"))
+    }
+
+    func testASignInElsewhereThatFailsLeavesTheSavedOneWaiting() {
+        let wrong = JellyfinReply(error: "Wrong password")
+        let ways: [(String, (Away) -> Void)] = [
+            ("password", { $0.login = wrong; $0.library.connect(password: "fixture") }),
+            ("expired", { $0.login = JellyfinReply(error: "Over", expired: true); $0.library.connect(password: "fixture") }),
+            ("policy", { $0.policy = wrong; $0.library.connect(password: "fixture") }),
+            ("code", { $0.library.connect(); $0.library.signOut() }),
+        ]
+        for (name, act) in ways {
+            let store = MemorySignIn(saved)
+            let away = Away(store)
+            away.answer = nil
+            away.pass()
+            act(away)
+            XCTAssertNil(away.library.user, name)
+            XCTAssertNotNil(store.session, "\(name): Keychain is left alone")
+            XCTAssertTrue(away.library.canRetryRestore, name)
+            away.silent[0](JellyfinReply(error: "Unavailable"))
+            (away.answer, away.policy) = (JellyfinReply(user: "Viewer"), JellyfinReply())
+            away.library.server = "https://typo.example.org"
+            for _ in 0..<3 { away.pass() }
+            XCTAssertEqual(away.library.user, "Viewer", name)
+            XCTAssertEqual(away.library.server, saved.server, name)
+        }
+    }
+
+    func testTheSavedSignInIsNotTriedOnceTheViewerIsInElsewhere() {
+        let away = Away(MemorySignIn(saved))
+        away.library.connect(password: "fixture")
+        XCTAssertEqual(away.library.user, "Guest")
+        let tries = away.tries
+        away.answer = JellyfinReply(user: "Viewer")
+        away.library.networkChanged()
+        for _ in 0..<5 { away.pass() }
+        XCTAssertEqual(away.tries, tries)
+        XCTAssertEqual(away.library.user, "Guest")
     }
 
     func testNothingIsTriedWhereTheViewerHasToDecide() {
