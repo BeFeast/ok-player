@@ -499,3 +499,71 @@ fn a_cleared_history_removes_the_files_later_when_the_disk_refuses_now() {
     profile.choices.reconcile_stored_subtitles(false).unwrap();
     assert_eq!(all_files(&profile), 0);
 }
+
+/// Sign-out on a thread that may not wait, and the player is closed right after it.
+#[test]
+fn a_removal_is_on_the_disk_before_anybody_waits() {
+    let profile = Profile::new();
+    let file = profile.choices.file.clone().unwrap();
+    profile.save(&profile.open(&film("a", "cut")).0);
+    let held = lock(&file, LOCK_TRIES).unwrap();
+    let since = Instant::now();
+    profile
+        .choices
+        .remove_subtitle_editions_soon("account", None)
+        .unwrap();
+    assert!(since.elapsed() < Duration::from_millis(100));
+    assert!(has_removals(&file));
+    drop(held);
+    while all_files(&profile) > 0 {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The history of a host that clears it in one call. The choices could not go, and that is told.
+#[test]
+fn a_history_that_is_cleared_beside_a_busy_store_costs_the_files_later() {
+    let mut profile = Profile::new();
+    let file = profile.choices.file.clone().unwrap();
+    profile.save(&profile.open(&film("a", "cut")).0);
+    let held = lock(&file, LOCK_TRIES).unwrap();
+    let mut memory = super::super::SubtitleMemory::new(std::mem::take(&mut profile.choices));
+    assert!(memory.clear_now().is_err());
+    profile.choices = SubtitleChoices::at(file);
+    assert_eq!(all_files(&profile), 1);
+    drop(held);
+    let since = Instant::now();
+    while all_files(&profile) > 0 {
+        assert!(since.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A player ended while it wrote a wish. What is left of that is no wish, and goes after a while.
+#[test]
+fn half_a_removal_stops_nobody() {
+    let profile = Profile::new();
+    let file = profile.choices.file.clone().unwrap();
+    let edition = film("a", "cut");
+    let kept = profile.save(&profile.open(&edition).0);
+    let half = removals(&file).join(".tmpAbCdEf");
+    private_dir(&removals(&file)).unwrap();
+    fs::write(&half, b"{\"films\":{\"acc").unwrap();
+    assert!(
+        profile
+            .choices
+            .has_stored_subtitle(&edition.key(), &kept.id)
+    );
+    assert_eq!(profile.open(&edition).1.len(), 1);
+    assert!(half.exists(), "another player may be writing it");
+    let old = std::time::SystemTime::now() - 2 * BROKEN_OFF;
+    File::options()
+        .write(true)
+        .open(&half)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(profile.open(&edition).1.len(), 1);
+    assert!(!half.exists());
+}
