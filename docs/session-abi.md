@@ -1491,7 +1491,10 @@ opt-out. A failed disk write cannot guarantee revocation after relaunch.
 answers `queueStream`, the address of a row. Give that to the session with the
 `queue` action and `play_next`: it stands right after what plays, and moves when
 the same film is added again. With nothing open it waits for Play, as a YouTube
-page does (`waiting_at`), and a quit keeps it so. An address like this comes only
+page does (`waiting_at`), and a quit keeps it so. Play on a title whose server does
+not answer opens nothing yet: the playlist says `play_asked`, and the title plays by
+itself once it has its address, for a minute from the press. A pause, a close, any
+other open, a sign-out and a private session end that. An address like this comes only
 from the library in the same process. A link or a phone cannot name one.
 
 The row opens again and again, and each time the server is asked for the film
