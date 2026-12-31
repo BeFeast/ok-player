@@ -36,6 +36,7 @@ fn hex(n: u128) -> String {
 enum List {
     Answers,
     Fails,
+    Unavailable,
     /// It does not know this question.
     Missing,
     /// It says that there are more, and has no more.
@@ -344,7 +345,10 @@ impl World {
                 return (429, Vec::new(), "");
             }
             let all = folders.into_iter().chain(films());
-            all.filter(|row| row["ParentId"] == parent).collect()
+            all.filter(|row| {
+                row["ParentId"] == parent || (parent == hex(FILMS_DISK) && row["AtRoot"] == true)
+            })
+            .collect()
         } else {
             return (404, Vec::new(), "");
         };
@@ -375,6 +379,7 @@ impl World {
         };
         match *list {
             List::Fails => (500, Vec::new(), ""),
+            List::Unavailable => (503, Vec::new(), ""),
             List::Missing => (404, Vec::new(), ""),
             List::Garbles => (200, br#"{"Items":[{"Name":"Beach"}]"#.to_vec(), ""),
             List::Swells if limit > 100 => (200, vec![b' '; 2 * 1024 * 1024 + 1], ""),
@@ -1356,4 +1361,49 @@ fn forty_sets(status: u16, retry: bool) {
         );
     }
     assert_eq!(fake.asked(&format!("parentId={}", hex(LIBRARY))), 2);
+}
+
+fn flattened_library(parent: u128, list: List) {
+    let (fake, dir) = (Fake::new(), tempfile::tempdir().unwrap());
+    fake.lists(list);
+    let mut hidden = film(HIDDEN_FILM, parent);
+    hidden["AtRoot"] = true.into();
+    let mut open = film(OPEN_FILM, TRIPS);
+    open["AtRoot"] = true.into();
+    *fake.world.films.lock().unwrap() = vec![hidden, open];
+    let mut client = fake.client(&dir);
+    if list == List::Waits {
+        assert_eq!(folders(&mut client)["folders"], "loading");
+    } else {
+        settled(&mut client);
+    }
+    let root = json!({"action":"children","root":hex(LIBRARY),"parent":hex(LIBRARY),"offset":0});
+    let page = request(&mut client, root.clone());
+    assert!(!page.to_string().contains(&hex(HIDDEN_FILM)), "{page}");
+    let hidden = Uuid::from_u128(HIDDEN_FILM);
+    assert!(client.remote_artwork(hidden).is_err());
+    assert!(client.remote_adopt(hidden).is_err());
+    assert_eq!(fake.asked(&format!("{}/Images/", hex(HIDDEN_FILM))), 0);
+    fake.lists(List::Answers);
+    settled(&mut client);
+    let again = request(&mut client, root);
+    assert!(ids(&again["entries"]).contains(&OPEN_FILM), "{again}");
+    assert!(!again.to_string().contains(&hex(HIDDEN_FILM)));
+}
+
+#[test]
+fn flattened_library_checks_a_movies_parent() {
+    flattened_library(BEACH, List::Answers);
+}
+#[test]
+fn flattened_library_checks_a_movies_grandparents() {
+    flattened_library(DEEP, List::Answers);
+}
+#[test]
+fn flattened_library_waits_for_folder_evidence() {
+    flattened_library(DEEP, List::Waits);
+}
+#[test]
+fn flattened_library_proves_ancestry_on_503() {
+    flattened_library(DEEP, List::Unavailable);
 }
