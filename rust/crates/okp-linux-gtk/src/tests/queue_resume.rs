@@ -456,6 +456,109 @@ fn private_local_queue_drops_only_the_album_started_by_the_guest_before_a_remote
 }
 
 #[test]
+fn late_private_album_start_is_not_kept_in_the_return_pill() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    run.private(true);
+    run.private(false);
+    // This is the same delayed-open path used by the Jellyfin album callback.
+    assert!(crate::playlist_ops::opens_late_after(
+        &run.state,
+        true,
+        || {
+            crate::music_lane::start_lane(
+                &run.state,
+                MediaLane::Music,
+                vec![folder.item(3)],
+                0,
+                0.0,
+            )
+        }
+    ));
+    assert!(run.state.borrow().playlist.opened_private());
+    take_file_loaded(&run);
+    run.until_loaded();
+    run.private(true);
+    assert!(crate::music_lane::start_lane(
+        &run.state,
+        MediaLane::Video,
+        vec![folder.item(4)],
+        0,
+        0.0,
+    ));
+    assert_eq!(
+        run.state.borrow().lanes.parked_lane(),
+        Some(MediaLane::Music)
+    );
+    run.private(false);
+    assert_ne!(
+        run.state.borrow().lanes.parked_lane(),
+        Some(MediaLane::Music)
+    );
+}
+
+#[test]
+fn private_local_held_eof_does_not_finish_public_history() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    let item = folder.item(1);
+    {
+        let mut state = run.state.borrow_mut();
+        state.playlist.set_auto_advance(false);
+        state
+            .mpv
+            .as_ref()
+            .unwrap()
+            .command_async_with_userdata(&["set", "keep-open", "always"], 0)
+            .unwrap();
+    }
+    seek_absolute(&run.state, 37.0);
+    run.until("the public playhead", |run| run.position() >= 37.0);
+    run.private(true);
+    let saved = run
+        .state
+        .borrow()
+        .history
+        .resume_position_for_source(&item)
+        .expect("public History saved at private entry");
+
+    seek_absolute(&run.state, 119.0);
+    run.until("libmpv holds the file at EOF", |run| {
+        run.state
+            .borrow()
+            .mpv
+            .as_ref()
+            .unwrap()
+            .observed_end()
+            .is_some()
+            && run.playback().paused
+    });
+    // Exercise the history transition even if it has seen the private EOF.
+    finish_current_progress(&run.state, None, None, Some(120.0));
+    let generation = run.state.borrow().source_generation;
+    run.private(false);
+    assert_eq!(run.state.borrow().source_generation, generation);
+
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        run.poll();
+        let state = run.state.borrow();
+        let mpv = state.mpv.as_ref().unwrap();
+        assert!(mpv.observed_end().is_some());
+        assert!(!mpv.take_lifecycle_events().iter().any(|event| matches!(
+            event,
+            MpvEvent::EndFile {
+                reason: EndFileReason::Eof,
+                ..
+            }
+        )));
+        assert_eq!(state.history.resume_position_for_source(&item), Some(saved));
+        drop(state);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn private_local_queue_returns_paused_after_close() {
     let folder = Folder::new();
     let run = folder.playing();

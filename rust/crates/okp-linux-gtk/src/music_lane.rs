@@ -262,7 +262,7 @@ pub(crate) fn start_lane(
         let mut state = state.borrow_mut();
         let list = okp_core::playlist::Playlist::from_items(items, Some(&current), false);
         let mut queue = SessionPlaylist::from(list);
-        queue.new_queue_opened(state.private_session);
+        queue.new_queue_opened(state.private_session || state.opening_from_private);
         if let Some(library) = state.library.upgrade() {
             library.fill_queue(&state, lane, &mut queue);
         }

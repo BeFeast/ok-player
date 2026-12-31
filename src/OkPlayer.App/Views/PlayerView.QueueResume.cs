@@ -392,7 +392,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             if (!_queueResume.ContinuesLocal && _history.KeptPlace is { } kept)
                 position = kept; // what comes back starts from the place in the queue, not the one in History
             else if (_currentPath is { } page && IsYouTube(page))
-                position = _resume.ForNextStart(_youTubeVideo, Vm.HasMedia, Vm.Position, Vm.Duration, _reachedEnd,
+                position = _resume.ForNextStart(_youTubeVideo, Vm.HasMedia, Vm.Position, Vm.Duration, _queueResume.ReachedEnd,
                     _history.Get(page)?.Position, _openedBeforeHistory);
             else if (_resume.Exact is > 0)
                 position = _resume.Exact;

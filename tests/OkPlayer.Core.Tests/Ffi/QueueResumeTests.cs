@@ -114,6 +114,52 @@ public sealed class QueueResumeTests : IDisposable
         Assert.False(Saved);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_uninterrupted_video_keeps_its_public_completion_on_return(bool alreadyFinished)
+    {
+        using var player = Start();
+        var queue = Queue();
+        player.ReachedEnd = alreadyFinished;
+        Assert.True(player.HoldLocal(Playing(queue), resume: false));
+        player.PrivateChanged(true);
+
+        // The restored state belongs to the start of the session.
+        player.ReachedEnd = !alreadyFinished;
+        Assert.True(player.PrivateChanged(false)!.ContinuesLocal);
+        Assert.Equal(alreadyFinished, player.ReachedEnd);
+    }
+
+    [Fact]
+    public void A_guest_video_latches_eof_even_during_private_playback()
+    {
+        using var player = Start();
+        player.PrivateChanged(true);
+        player.NaturalEnd(_files[2], MediaLane.Video);
+        Assert.True(player.ReachedEnd);
+    }
+
+    [Theory]
+    [InlineData(2, true)]  // Last row.
+    [InlineData(1, false)] // Auto-advance disabled, even with another row.
+    public void Private_local_eof_requests_a_paused_reload_without_advancing(int index, bool autoAdvance)
+    {
+        using var player = Start();
+        var queue = new Playlist(_files, _files[index], sort: false);
+        Assert.True(player.HoldLocal(new FrontQueue(queue, queue.Current, 37, autoAdvance), resume: false));
+        player.PrivateChanged(true);
+
+        player.NaturalEnd(queue.Current, MediaLane.Video);
+        Assert.True(player.ReturnsLocal);
+        var back = player.PrivateChanged(false);
+        Assert.NotNull(back);
+        Assert.False(back.ContinuesLocal);
+        Assert.Equal(index, back.Playlist.CurrentIndex);
+        Assert.Equal(37.0, back.Position);
+        Assert.Equal(autoAdvance, back.AutoAdvance);
+    }
+
     [Fact]
     public void Private_local_queue_is_public_again_and_can_be_saved()
     {

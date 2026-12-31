@@ -59,6 +59,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     private readonly HashSet<string> _left = new(StringComparer.OrdinalIgnoreCase); // see FileLeft
     private bool _holds;    // the core holds the document of what was put away, if there is one
     private bool _notedLocalPlay;
+    private bool _publicReachedEnd;
     private bool _across;   // see OpensAcross
 
     /// <summary>For tests without the library.</summary>
@@ -194,6 +195,8 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
             return null;
         (_withheld, _guest) = (false, false);
         ContinuesLocal = reply.ContinuesLocal;
+        if (ContinuesLocal)
+            ReachedEnd = _publicReachedEnd;
         _notedLocalPlay = false;
         return new ResumedQueue(
             Playlist.Restore(queue.Items, queue.Index, queue.Order, queue.Repeat), reply.Position, queue.AutoAdvance,
@@ -206,6 +209,18 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         ContinuesLocal = false;
         Ask(new QueueLeaves());
+    }
+
+    /// <summary>The current file played to a natural end. Reset when another file opens.</summary>
+    public bool ReachedEnd { get; set; }
+
+    /// <summary>The engine reached a genuine EOF for the current source.</summary>
+    public void NaturalEnd(string? source, MediaLane lane)
+    {
+        ReachedEnd = true;
+        if (_private && lane == MediaLane.Video && source is not null
+            && !source.Contains("://", StringComparison.Ordinal))
+            Cancel();
     }
 
     /// <summary>The local video is continuing from before the private session.</summary>
@@ -345,7 +360,10 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
             || path.Contains("://", StringComparison.Ordinal) || Document(front) is not { } queue)
             return false;
         double? position = front.Position is { } at && double.IsFinite(at) ? at : null;
-        return Ask(new HoldQueue(queue, position, resume))?.HeldLocal == true;
+        if (Ask(new HoldQueue(queue, position, resume))?.HeldLocal != true)
+            return false;
+        _publicReachedEnd = ReachedEnd;
+        return true;
     }
 
     /// <summary>The private session was switched. What is in front was played in it, or is seen in it now.</summary>
