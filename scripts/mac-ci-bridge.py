@@ -1093,7 +1093,7 @@ class Bridge:
                 if (diagnosis and diagnosis.kind == "runner_allocation"
                         and reruns < MAX_ALLOCATION_RERUNS
                         and left >= rerun_minutes(jobs) * 60):
-                    again = self._rerun_failed(run)
+                    again = self._rerun_failed(run, deadline=wall_deadline)
                     if again:
                         run, reruns, adopted_jobs = again, reruns + 1, None
                         line = f"GitHub had no runner for a job; its failed jobs run again ({reruns})."
@@ -1202,16 +1202,31 @@ class Bridge:
         except BridgeError as error:
             self.out(f"warning: could not look for a started run: {error}")
 
-    def _rerun_failed(self, run):
+    def _rerun_failed(self, run, *, deadline=None):
         """Have GitHub run the failed jobs again; the new attempt, or None if none started."""
+        next_wait = 10.0
+        last_error = None
         try:
             self.github.rerun_failed(run["id"])
         except BridgeError as error:
             # GitHub may have taken the request all the same, so look for the attempt.
             self.out(f"warning: the request to rerun the failed jobs failed: {error}")
-        last_error = None
+            if is_transient_error(error):
+                last_error = error
+            if error.retry_after:
+                next_wait = max(next_wait, float(error.retry_after))
         for _ in range(6):
-            self.sleep(10)
+            if deadline is not None:
+                remaining = deadline - self.clock()
+                if remaining <= 0 or next_wait >= remaining:
+                    if last_error is not None and is_transient_error(last_error):
+                        raise last_error
+                    raise BridgeError(
+                        f"rate-limited while waiting for rerun of GitHub run {run['id']}",
+                        transient=True,
+                    )
+            self.sleep(next_wait)
+            next_wait = 10.0
             try:
                 fresh = self.github.run(run["id"])
             except BridgeError as error:
@@ -1219,6 +1234,8 @@ class Bridge:
                     raise
                 self.out(f"warning: could not read the run: {error}")
                 last_error = error
+                if error.retry_after:
+                    next_wait = max(10.0, float(error.retry_after))
                 continue
             last_error = None
             if (fresh.get("run_attempt") or 1) > (run.get("run_attempt") or 1):
@@ -1246,11 +1263,14 @@ class Bridge:
                 if not is_transient_error(error):
                     raise
                 now = self.clock()
-                if now >= deadline:
+                remaining = deadline - now
+                if remaining <= 0:
                     raise
                 failures += 1
                 min_wait = max(0.0, float(error.retry_after or 0.0))
-                delay = min(max(self._backoff_seconds(failures), min_wait), max(0.0, deadline - now))
+                if min_wait > 0 and min_wait >= remaining:
+                    raise
+                delay = min(max(self._backoff_seconds(failures), min_wait), remaining)
                 self.out(f"warning: could not list runs while waiting for a new run: {error} "
                          f"(retrying in {int(delay)}s)")
                 if delay > 0:

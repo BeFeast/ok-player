@@ -2533,5 +2533,58 @@ class BetaArtifactVerificationTests(unittest.TestCase):
         self.assertTrue(any("does not match" in line for line in report), report)
 
 
+
+class RetryAfterWaitAndRerunTests(unittest.TestCase):
+    def test_wait_for_new_run_does_not_retry_before_retry_after_when_deadline_shorter(self):
+        clock = Clock()
+        calls = []
+
+        class RateLimitedRunsGitHub(FakeGitHub):
+            def runs(self, ref, sha):
+                calls.append(clock())
+                raise bridge.BridgeError(
+                    "GitHub rate limited (429)",
+                    status_code=429,
+                    transient=True,
+                    retry_after=600,
+                )
+
+        github = RateLimitedRunsGitHub([])
+        subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None, sleep=clock.sleep,
+                                clock=clock, poll_seconds=30, start_timeout=120)
+        with self.assertRaises(bridge.BridgeError) as ctx:
+            subject._wait_for_new_run("mac-ci/test", SHA, set(), deadline=120)
+        self.assertTrue(ctx.exception.transient)
+        self.assertEqual(calls, [0.0])
+        self.assertEqual(clock(), 0.0)
+
+    def test_rerun_failed_honors_retry_after_header(self):
+        clock = Clock()
+        run_calls = []
+
+        class RateLimitedRerunGitHub(FakeGitHub):
+            def rerun_failed(self, run_id):
+                pass
+
+            def run(self, run_id):
+                run_calls.append(clock())
+                if len(run_calls) == 1:
+                    raise bridge.BridgeError(
+                        "GitHub rate limited (429)",
+                        status_code=429,
+                        transient=True,
+                        retry_after=600,
+                    )
+                return {"id": run_id, "run_attempt": 2, "status": "in_progress"}
+
+        github = RateLimitedRerunGitHub([])
+        subject = bridge.Bridge(github, FakeRemote(), out=lambda _: None, sleep=clock.sleep,
+                                clock=clock, poll_seconds=30, start_timeout=120)
+        fresh = subject._rerun_failed({"id": 77, "run_attempt": 1}, deadline=1200)
+        self.assertIsNotNone(fresh)
+        self.assertEqual(fresh["run_attempt"], 2)
+        self.assertEqual(run_calls, [10.0, 610.0])
+
+
 if __name__ == "__main__":
     unittest.main()
