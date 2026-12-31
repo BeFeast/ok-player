@@ -58,7 +58,21 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
         $"/Items/{Film}/Ancestors" => HttpAnswer.Json(
             """[{"Id":"00000000000000000000000000000001","Name":"Films","Type":"CollectionFolder"}]"""),
         $"/Items/{Film}/PlaybackInfo" => HttpAnswer.Json(
-            """{"MediaSources":[{"Id":"edition1","Protocol":"File","SupportsDirectPlay":true,"Container":"wav"}]}"""),
+            """
+            {"MediaSources":[{"Id":"edition1","Protocol":"File","SupportsDirectPlay":true,"Container":"wav","MediaStreams":[
+              {"Type":"Subtitle","Index":2,"IsExternal":true,"Language":"rus","Codec":"srt","IsForced":true},
+              {"Type":"Subtitle","Index":3,"IsExternal":true,"Language":"rus","Codec":"webvtt","IsHearingImpaired":true},
+              {"Type":"Subtitle","Index":4,"IsExternal":true,"Language":"deu","Codec":"ass"}]}]}
+            """),
+        var target when target.EndsWith("Stream.srt") => HttpAnswer.Json("1\n00:00:01,000 --> 00:00:45,000\nSample\n"),
+        var target when target.EndsWith("Stream.ass") => HttpAnswer.Json(
+            """
+            [Script Info]
+            ScriptType: v4.00+
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:01.00,0:00:45.00,Default,,0,0,0,,Server text
+            """),
         var target when target.StartsWith("/Videos/") => HttpAnswer.Part(call, File),
         var target when target.Contains("Views") => HttpAnswer.Json("""{"Items":[]}"""),
         var target when target.Contains("Items") => HttpAnswer.Json(
@@ -152,6 +166,33 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
 
         opens = true;
         Assert.True(JellyfinPlayback.IsStream((await browser.PlayAsync(film))?.Playback?.Stream));
+    }
+
+    [LibmpvFact]
+    public async Task Server_tracks_are_local_to_list_and_keep_their_identity_across_a_reopen()
+    {
+        var playback = await PlayAsync();
+        using var engine = new Engine();
+        Assert.True(engine.AddProtocol(out _));
+        engine.Open(playback.Stream);
+        engine.Until(() => engine.Loaded == 1, "the film loads");
+        var tracks = JellyfinMedia.SubtitleTracks(playback.Stream)!;
+        Assert.Equal(["Русский · Jellyfin · Forced", "Русский · Jellyfin · SDH", "German · Jellyfin"],
+            tracks.Select(track => track.Label));
+        Assert.DoesNotContain(_server.Calls, call => call.Target.Contains("/Subtitles/"));
+        foreach (var track in tracks)
+        {
+            var text = JellyfinMedia.SubtitleAsWritten(playback.Stream, track.Index);
+            Assert.NotNull(text);
+            if (track.Index == 4)
+                Assert.Contains("Dialogue:", text);
+            engine.Mpv.CommandAsync("sub-add", "memory://" + text, "auto", track.EngineTitle, track.Language);
+        }
+        engine.Until(() => engine.Mpv.GetPropertyLong("track-list/count") == 4, "all three subtitles load");
+        Assert.Equal(tracks[2].EngineTitle, engine.Mpv.GetPropertyString("track-list/3/title"));
+        engine.Open(playback.Stream);
+        engine.Until(() => engine.Loaded == 2, "the film reopens");
+        Assert.Equal(tracks.Select(t => t.Key), JellyfinMedia.SubtitleTracks(playback.Stream)!.Select(t => t.Key));
     }
 
     [LibmpvFact]

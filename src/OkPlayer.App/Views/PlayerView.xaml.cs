@@ -1771,6 +1771,8 @@ public sealed partial class PlayerView : UserControl
         _jellyfinShelf?.PrivateChanged();
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
         _jellyfinWindow?.PrivateChanged();
+        if (!_history.Private && Vm.HasMedia && _currentPath is { } film && JellyfinPlayback.IsStream(film))
+            _ = LoadJellyfinSubtitlesAsync(film, _opens.Current);
         _youTubeWindow?.PrivateChanged(_history.Private);
         YouTubeSignInPrivateChanged();
         PlaylistsPrivateChanged();
@@ -2051,7 +2053,7 @@ public sealed partial class PlayerView : UserControl
         RevealChrome();
     }
 
-    private void OnSubtitleOffClick(object sender, RoutedEventArgs e) { _filmTracks.ChoseSubtitle(-1, Texts); Vm.SetSubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
+    private void OnSubtitleOffClick(object sender, RoutedEventArgs e) { _filmTracks.ChoseSubtitle(-1, Texts); Vm.ServerTexts.Choose(null, false); Vm.SetSubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
 
     /// <summary>Raised when the user asks to load an external subtitle file; the owning window shows the
     /// picker (it holds the HWND) and calls <see cref="AddSubtitle"/> back.</summary>
@@ -2091,6 +2093,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (string.IsNullOrEmpty(path))
             return;
+        Vm.ServerTexts.Choose(null, false);
         _filmTracks.AddsSubtitle();
         if (Video.AddSubtitle(path))
             _filmTracks.Asked(path);
@@ -2144,20 +2147,22 @@ public sealed partial class PlayerView : UserControl
         if (sender is FrameworkElement { DataContext: TrackInfo track })
         {
             _filmTracks.ChoseSubtitle(track.Id, Texts);
-            Vm.SelectSubtitle(track);
+            if (!ChooseServerSubtitle(track, second: false))
+                Vm.SelectSubtitle(track);
         }
         SubtitleFlyout.Hide();   // picking a track dismisses the switcher (the Delay/Size steppers don't)
         RevealChrome();
     }
 
-    private void OnSecondarySubtitleOffClick(object sender, RoutedEventArgs e) { _filmTracks.ChoseSubtitle(-1, Texts, second: true); Vm.SetSecondarySubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
+    private void OnSecondarySubtitleOffClick(object sender, RoutedEventArgs e) { _filmTracks.ChoseSubtitle(-1, Texts, second: true); Vm.ServerTexts.Choose(null, true); Vm.SetSecondarySubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
 
     private void OnSecondarySubtitleTrackClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: TrackInfo track })
         {
             _filmTracks.ChoseSubtitle(track.Id, Texts, second: true);
-            Vm.SelectSecondarySubtitle(track);
+            if (!ChooseServerSubtitle(track, second: true))
+                Vm.SelectSecondarySubtitle(track);
         }
         SubtitleFlyout.Hide();
         RevealChrome();
@@ -2824,7 +2829,7 @@ public sealed partial class PlayerView : UserControl
                 _awaitingPlay = false;
                 Vm.Play();         // the pause was for the entry that came back, not for this file
             }
-            Vm.OnOpening(pathOrUrl);        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
+            Vm.OnOpening(pathOrUrl, look);        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             bool fromPrivate = _queueResume.OpensFromPrivate(pathOrUrl, _queueStep, _playlist, front: _currentPath,
                 returning: _returning is not null, _returning?.ReturnsPrivate ?? _history.IsFromPrivate(pathOrUrl));
             _currentPath = pathOrUrl;

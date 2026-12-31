@@ -5,6 +5,8 @@ using System.Linq;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.UI.Dispatching;
 using OkPlayer.Core;
+using OkPlayer.Core.Ffi;
+using OkPlayer.Core.Jellyfin;
 using OkPlayer.Mpv;
 using OkPlayer.Mpv.Interop;
 
@@ -261,9 +263,10 @@ public partial class PlayerViewModel : ObservableObject
             MediaTitle = t;
     }
 
-    public void OnOpening(string location)
+    public void OnOpening(string location, FilmLook? look)
     {
         _place = new(location);
+        ServerTexts = new(look);
         Position = 0;
         Duration = 0;
         // Clear the outgoing file's video dimensions. mpv reports dwidth/dheight only when a video track is
@@ -437,9 +440,9 @@ public partial class PlayerViewModel : ObservableObject
                 bool isPrimary = selected && !isSecondary; // 'selected' covers an auto/default pick; exclude the secondary track
                 if (isPrimary) anyPrimary = true;
                 string? file = external ? e.GetPropertyString($"track-list/{i}/external-filename") : null;
-                if (file?.StartsWith("memory://", System.StringComparison.Ordinal) == true)
-                    file = null; // inline server text is never a file to remember or reopen
-                string ext = external ? $"   {Glyph(0x00B7)} EXT" : string.Empty;
+                if (external && title?.Split('|', 2) is [var key, var label] && ServerSubtitles.IsKey(key))
+                    (file, baseName) = (key, label); // never retain the inline text itself
+                string ext = external && !ServerSubtitles.IsKey(file) ? $"   {Glyph(0x00B7)} EXT" : string.Empty;
                 subs.Add(new TrackInfo { Id = id, Selected = isPrimary, External = external, Language = lang, Default = byDefault, File = file, Label = Check(isPrimary) + baseName + ext });
                 secondarySubs.Add(new TrackInfo { Id = id, Selected = isSecondary, External = external, Language = lang, Default = byDefault, File = file, Label = Check(isSecondary) + baseName + ext });
             }
@@ -592,7 +595,8 @@ public partial class PlayerViewModel : ObservableObject
         SecondarySubtitleOff = secondaryOff;
         // Cache the current primary-sub / audio selection for the save path (history remembers it per file).
         // -1 == off/none; otherwise the selected track's id. Read from the freshly-built lists, no mpv call.
-        CurrentSubtitleId = subOff ? -1 : (int?)(subs.FirstOrDefault(t => t.Selected)?.Id) ?? -1;
+        var selected = subs.FirstOrDefault(t => t.Selected);
+        CurrentSubtitleId = ServerSubtitles.IsKey(selected?.File) ? null : (int?)selected?.Id ?? -1;
         // Karaoke is no choice among the tracks of the file: what was chosen before it stays.
         if (!stemPlays)
             CurrentAudioId = (int?)(auds.FirstOrDefault(t => t.Selected)?.Id) ?? -1;
@@ -600,7 +604,25 @@ public partial class PlayerViewModel : ObservableObject
         // learning language); below that, hide the secondary picker to keep the flyout calm — UNLESS a
         // secondary is already active (mpv can carry secondary-sid into a 1-track file), so the user always
         // keeps an Off control to clear it.
-        CanUseSecondarySubtitle = subs.Count >= 2 || !secondaryOff;
+        ShowServerRows();
+        SetTracks(ServerTexts.Arrived(subs.Select(track => track.Track)));
+    }
+
+    public ServerSubtitles ServerTexts { get; private set; } = new();
+
+    // A listed file can be chosen even before its text is requested. Negative row
+    // numbers never go to the engine. The real track replaces its row on sub-add.
+    public void ShowServerRows()
+    {
+        foreach (var track in ServerTexts.Tracks)
+        {
+            if (SubtitleTracks.Any(row => row.File == track.Key))
+                continue;
+            var row = new TrackInfo { Id = -2L - track.Index, Label = track.Label, File = track.Key, External = true };
+            SubtitleTracks.Add(row);
+            SecondarySubtitleTracks.Add(row);
+        }
+        CanUseSecondarySubtitle = SubtitleTracks.Count >= 2 || !SecondarySubtitleOff;
     }
 
     private List<ChapterInfo> _fileChapters = new();
@@ -729,7 +751,8 @@ public partial class PlayerViewModel : ObservableObject
             SubtitleFiles = [.. subtitleFiles],
         };
 
-        string? Added(TrackInfo? track) => track?.File is { } file && subtitleFiles.Contains(file) ? file : null;
+        string? Added(TrackInfo? track) => track?.File is { } file &&
+            (ServerSubtitles.IsKey(file) || subtitleFiles.Contains(file)) ? file : null;
     }
 
     /// <summary>The same film is loaded once more. Call it when the defaults are set.</summary>
@@ -884,9 +907,9 @@ public partial class PlayerViewModel : ObservableObject
     // in memory and leave both subtitle selections alone.
     private const ulong ServerSubtitleReply = 5;
 
-    public void AddServerSubtitle(string text, string language)
+    public void AddServerSubtitle(string text, JellyfinSubtitleTrack track)
     {
-        try { _engine?.CommandAsync(ServerSubtitleReply, "sub-add", "memory://" + text, "auto", "Jellyfin " + language, language); }
+        try { _engine?.CommandAsync(ServerSubtitleReply, "sub-add", "memory://" + text, "auto", track.EngineTitle, track.Language); }
         catch (MpvException) { } // an unreadable track does not prevent loading the others
     }
 

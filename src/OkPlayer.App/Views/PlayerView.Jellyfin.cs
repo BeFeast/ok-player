@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using OkPlayer.App.Services;
+using OkPlayer.App.ViewModels;
 using OkPlayer.Core;
 using OkPlayer.Core.Ffi;
 using OkPlayer.Core.Jellyfin;
@@ -192,27 +193,50 @@ public sealed partial class PlayerView
 
     // The shared core knows the edition only once its reader is open. A late answer,
     // even for the same address, must never attach to the next open.
-    private async Task LoadJellyfinSubtitlesAsync(string location, int open)
+    private async Task LoadJellyfinSubtitlesAsync(string location, int open, JellyfinSubtitleTrack? chosen = null)
     {
+        var files = Vm.ServerTexts;
         bool Current() => !_viewUnloaded && Vm.HasMedia && _opens.Current == open && _currentPath == location;
         try
         {
-            var tracks = await Task.Run(() => JellyfinMedia.SubtitleTracks(location));
-            if (tracks is null)
-                return;
-            foreach (var track in tracks)
+            if (chosen is null)
+            {
+                var tracks = await Task.Run(() => JellyfinMedia.SubtitleTracks(location));
+                if (tracks is null || !Current())
+                    return;
+                files.Tracks = tracks;
+                Vm.ShowServerRows();
+            }
+            foreach (var track in files.Tracks)
             {
                 if (!Current())
                     return;
+                if (chosen is not null && track.Key != chosen.Key)
+                    continue;
+                if (!files.Request(track, _history.Private, byHand: chosen is not null))
+                    continue;
                 string? text = await Task.Run(() => JellyfinMedia.SubtitleAsWritten(location, track.Index));
                 if (!Current())
                     return;
                 if (!string.IsNullOrEmpty(text))
-                    Vm.AddServerSubtitle(text, track.Language);
+                    Vm.AddServerSubtitle(text, track);
+                else
+                    files.Failed(track.Key);
             }
         }
         catch (OkpCoreException) { } // optional tracks must not interrupt the film
         catch (EntryPointNotFoundException) { } // older shared library
+    }
+
+    private bool ChooseServerSubtitle(TrackInfo row, bool second)
+    {
+        var file = Vm.ServerTexts.Tracks.FirstOrDefault(track => track.Key == row.File);
+        Vm.ServerTexts.Choose(row.Id < 0 ? file?.Key : null, second);
+        if (row.Id >= 0)
+            return false;
+        if (file is not null && _currentPath is { } location)
+            _ = LoadJellyfinSubtitlesAsync(location, _opens.Current, file);
+        return true;
     }
 
     /// <summary>Open a title of the queue again. What plays now goes on until the server has answered, and when it

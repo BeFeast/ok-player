@@ -853,7 +853,7 @@ function Open-Switcher([ValidateSet('Audio', 'Subtitles')][string]$Kind) {
 }
 function Get-SecondSubtitles([string]$Choose) { # the list below the first one
   Open-Switcher 'Subtitles'
-  $tracks = @(Find-All '' 'Button' | Where-Object { $_.Current.Name -match "^($([char]0x2713)\s+)?(eng|fra|und|Track \d+)\b|EXT$|^Off$" })
+  $tracks = @(Find-All '' 'Button' | Where-Object { $_.Current.Name -match "^($([char]0x2713)\s+)?(eng|fra|und|Track \d+)\b|EXT$| · Jellyfin|^Off$" })
   $at = [array]::LastIndexOf(@($tracks | ForEach-Object { $_.Current.Name }), 'Off')
   Assert ($at -gt 0) 'There is no list of the second subtitles.'
   $tracks = @($tracks | Select-Object -Skip ($at + 1))
@@ -895,7 +895,7 @@ function Read-Messages([double]$Seconds) { # every one that is shown meanwhile
 function Get-Tracks([ValidateSet('Audio', 'Subtitles')][string]$Kind, [string]$Choose) {
   Open-Switcher $Kind
   $mark = [char]0x2713
-  $tracks = @(Find-All '' 'Button' | Where-Object { $_.Current.Name -match "^($mark\s+)?(eng|fra|und|Track \d+)\b|EXT$|^Off$" })
+  $tracks = @(Find-All '' 'Button' | Where-Object { $_.Current.Name -match "^($mark\s+)?(eng|fra|und|Track \d+)\b|EXT$| · Jellyfin|^Off$" })
   if ($Kind -eq 'Subtitles') { # the list of the second subtitles has the same rows
     $tracks = @($tracks | Select-Object -Skip 1)
     $second = [array]::IndexOf(@($tracks | ForEach-Object { $_.Current.Name }), 'Off')
@@ -961,8 +961,8 @@ function New-JellyfinServer([switch]$Playable, [switch]$Refusing, [switch]$Subti
   if ($Playable) {
     $streams = @(@{ Type = 'Video'; Index = 0; Height = 720; Codec = 'h264' }, @{ Type = 'Audio'; Index = 1; Codec = 'aac'; IsExternal = $false })
     if ($Subtitles) {
-      $streams += @{ Type = 'Subtitle'; Index = 2; Codec = 'subrip'; Language = 'ita'; IsExternal = $true }
-      $streams += @{ Type = 'Subtitle'; Index = 3; Codec = 'webvtt'; Language = 'spa'; IsExternal = $true }
+      $streams += @{ Type = 'Subtitle'; Index = 2; Codec = 'subrip'; Language = 'rus'; IsExternal = $true; IsForced = $true }
+      $streams += @{ Type = 'Subtitle'; Index = 3; Codec = 'webvtt'; Language = 'rus'; IsExternal = $true; IsHearingImpaired = $true }
       $streams += @{ Type = 'Subtitle'; Index = 4; Codec = 'ass'; Language = 'deu'; IsExternal = $true }
       $server.Bytes('/Subtitles/[23]/0/Stream.srt', 'text/plain', [Text.Encoding]::UTF8.GetBytes("1`n00:00:01,000 --> 00:09:00,000`nServer text`n"))
       $ass = @'
@@ -7348,6 +7348,24 @@ Scenario 'jellyfin-external-subtitles' -Group 'chosen-jellyfin-tracks' {
   if (-not $StandIn) { Skip 'Jellyfin external subtitles' $NoStandIn; return }
   $server = New-JellyfinServer -Playable -Subtitles
   try {
+    Step 'a private session asks only for the chosen text' {
+      New-Profile
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      $window = Open-JellyfinSignedIn $server
+      Find 'Harbour Bell*' 'ListItem' $window -Seconds 15 | Out-Null
+      Switch-PrivateTo $true
+      Open-Row 'Harbour Bell' $window
+      Find 'Harbour Bell*' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Close-Window $window
+      Wait-For 'the local listing' { (Get-Tracks 'Subtitles') -match 'Русский · Jellyfin · SDH' } 15 | Out-Null
+      Assert (-not ($server.Calls.ToArray() -match '/Subtitles/')) 'A subtitle was fetched without a choice.'
+      Get-Tracks 'Subtitles' 'Русский · Jellyfin · SDH'
+      Wait-For 'the chosen text' { (Get-Tracks 'Subtitles') -match "$([char]0x2713)\s+Русский · Jellyfin · SDH" } 15 | Out-Null
+      $reads = @($server.Calls.ToArray() -match '/Subtitles/')
+      Assert ($reads.Count -eq 1 -and $reads[0] -match '/Subtitles/3/') 'The server was asked for other tracks.'
+      Stop-Player
+    }
     Step 'the film lists SRT, WebVTT and styled ASS without replacing a viewer choice' {
       New-Profile
       Start-Player
@@ -7362,12 +7380,12 @@ Scenario 'jellyfin-external-subtitles' -Group 'chosen-jellyfin-tracks' {
       Wait-For 'the ASS request' { $server.Calls.ToArray() -match '/Subtitles/4/0/Stream.ass' } 15 | Out-Null
       Wait-For 'all three subtitle tracks' {
         $names = Get-Tracks 'Subtitles'
-        $names -match 'Jellyfin ita' -and $names -match 'Jellyfin spa' -and $names -match 'Jellyfin deu'
+        $names -match 'Русский · Jellyfin · Forced' -and $names -match 'Русский · Jellyfin · SDH' -and $names -match 'German · Jellyfin'
       } 15 | Out-Null
       $mark = [char]0x2713
       Assert ((Get-Tracks 'Subtitles') -match "$mark\s+fra") 'The selected track changed.'
-      Get-Tracks 'Subtitles' 'Jellyfin deu'
-      Assert ((Get-Tracks 'Subtitles') -match "$mark\s+Jellyfin deu") 'The ASS track was not selected.'
+      Get-Tracks 'Subtitles' 'German · Jellyfin'
+      Assert ((Get-Tracks 'Subtitles') -match "$mark\s+German · Jellyfin") 'The ASS track was not selected.'
     }
   } finally { $server.Dispose() }
 }

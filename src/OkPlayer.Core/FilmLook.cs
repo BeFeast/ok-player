@@ -336,7 +336,8 @@ public sealed class FilmTracks
         _again.Clear();
     }
 
-    private bool IsAdded(MediaTrack track) => track.File is { } file && _files.Contains(file);
+    private bool IsAdded(MediaTrack track) =>
+        Jellyfin.ServerSubtitles.IsKey(track.File) || (track.File is { } file && _files.Contains(file));
 
     private IReadOnlyList<MediaTrack> Listed(IEnumerable<MediaTrack> tracks) =>
         [.. tracks.Where(track => !IsAdded(track)).Select(track => track with { File = null })]; // each episode has its own

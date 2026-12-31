@@ -123,7 +123,22 @@ internal sealed record JellyfinFailure(string? Error = null, bool Expired = fals
 
 /// <summary>An external text track.</summary>
 /// <param name="Language">Two or three letters, or <c>und</c>.</param>
-public sealed record JellyfinSubtitleTrack(int Index, string Language);
+public sealed record JellyfinSubtitleTrack(int Index, string Language, bool Forced = false, bool HearingImpaired = false)
+{
+    // The same edition can have several files in one language. Never identify them by
+    // the order in which they happened to arrive at the engine.
+    [JsonIgnore] internal string? Identity { get; init; }
+    [JsonIgnore] public string Key => Identity ?? string.Empty;
+
+    [JsonIgnore] public string EngineTitle => Key + "|" + Label;
+    [JsonIgnore] public string Label => (Language switch
+    {
+        "rus" or "ru" => "Русский", "heb" or "he" => "עברית", "eng" or "en" => "English",
+        "deu" or "ger" or "de" => "German", "fra" or "fre" or "fr" => "French",
+        "spa" or "es" => "Spanish", "ita" or "it" => "Italian", "jpn" or "ja" => "Japanese",
+        "und" => $"Track {Index}", _ => Language.ToUpperInvariant(),
+    }) + " · Jellyfin" + (Forced ? " · Forced" : "") + (HearingImpaired ? " · SDH" : "");
+}
 
 public sealed record FilmActor(string Name, string? Role = null);
 
@@ -168,7 +183,7 @@ public static class JellyfinMedia
         {
             using var reply = NativeMethods.okp_jellyfin_subtitles(text, -1);
             return reply.IsInvalid ? null
-                : CoreJson.Decode(reply.Read(), JellyfinJson.Default.JellyfinSubtitleTracks).Tracks;
+                : CoreJson.Decode(reply.Read(), JellyfinJson.Default.JellyfinSubtitleTracks).Identified();
         }
     }
 
@@ -307,7 +322,11 @@ public static class ReferenceFilm
     }
 }
 
-internal sealed record JellyfinSubtitleTracks(IReadOnlyList<JellyfinSubtitleTrack> Tracks);
+internal sealed record JellyfinSubtitleTracks(IReadOnlyList<JellyfinSubtitleTrack> Tracks, string? Item = null, string? Edition = null)
+{
+    public IReadOnlyList<JellyfinSubtitleTrack> Identified() =>
+        [.. Tracks.Select(track => track with { Identity = $"jellyfin-subtitle:{Item}:{Edition}:{track.Index}" })];
+}
 
 internal sealed record JellyfinSubtitleText(string Srt);
 
