@@ -1744,6 +1744,7 @@ impl Mpv {
     }
 
     fn create_uninitialized_handle() -> Result<Self, MpvError> {
+        crate::ffmpeg_log::keep();
         let handle = NonNull::new(unsafe { ffi::mpv_create() }).ok_or(MpvError::NullHandle)?;
         let this = Self {
             handle,
@@ -1865,16 +1866,8 @@ impl Mpv {
                 }
             }
         }
-        // The open trace also wants libmpv's verbose stream and network lines.
-        let level = if okp_core::open_trace::enabled() {
-            "v"
-        } else {
-            "warn"
-        };
-        let warning_level = CString::new(level).expect("static log level has no nul");
-        check(unsafe {
-            ffi::mpv_request_log_messages(self.handle.as_ptr(), warning_level.as_ptr())
-        })?;
+        let level = crate::ffmpeg_log::level();
+        check(unsafe { ffi::mpv_request_log_messages(self.handle.as_ptr(), level.as_ptr()) })?;
 
         Ok(self)
     }

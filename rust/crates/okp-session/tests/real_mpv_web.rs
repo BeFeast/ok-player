@@ -447,6 +447,23 @@ fn an_address_that_breaks_off_says_so_and_goes_on_there() {
     }
 }
 
+/// ffmpeg has one log in a process, and libmpv gives it to the engine that was there first. That can be
+/// one that takes long to close, or one that makes a picture.
+#[test]
+fn a_break_is_told_beside_an_engine_that_was_there_first() {
+    let _lock = engine_lock();
+    let mut first = Web::plays(vec![whole(200)], RepeatMode::Off);
+    let mut web = Web::plays(vec![breaks_at(200, 60), whole(3)], RepeatMode::Off);
+    web.seek(57.0);
+    web.until("a card", |web| !web.failures.is_empty());
+    assert_eq!(web.failures, [WEB_BROKE_OFF]);
+    assert_eq!(web.row(), 0);
+    // That line is not of the first one, which comes to its end.
+    first.seek(198.0);
+    first.until("its end", Web::ended);
+    assert_eq!(first.failures, [] as [&str; 0]);
+}
+
 /// A server that is back in time costs nothing, and what is whole is an end, whatever way it came.
 #[test]
 fn a_whole_address_ends_and_the_next_one_follows_at_once() {

@@ -20,7 +20,7 @@ use std::ptr::{self, NonNull};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ use libc::{c_char, c_void};
 use okp_core::web_stream::{LastSeen, WebEnd, is_lost_connection, is_web_address};
 
 use crate::ffi;
+use crate::ffmpeg_log;
 use crate::player::{
     AbLoopState, AudioDevice, AudioMetadata, Chapter, EndFileReason, EntryEvent, MediaInfo,
     MpvEvent, PlaybackDiagnostics, PlaybackState, RawReader, SoftwareRotation, Track,
@@ -525,6 +526,8 @@ struct PumpShared {
     events: Mutex<Vec<EntryEvent>>,
     wayland_presentation_feedback: Mutex<Vec<WaylandPresentationFeedback>>,
     diagnostic_messages: Mutex<VecDeque<String>>,
+    /// Lines of ffmpeg that this pump has not looked at, with their level.
+    ffmpeg_lines: Mutex<Vec<(libc::c_int, String)>>,
     media_source: Mutex<Option<PathBuf>>,
     /// Set from the request until the sample is there: another request meanwhile adds none.
     inspect_statistics: AtomicBool,
@@ -567,6 +570,23 @@ struct PumpShared {
     /// Opt-in open trace only: when picture and sound start moving after the
     /// latest playback restart.
     onset: Mutex<OnsetTrace>,
+}
+
+impl PumpShared {
+    fn wake(&self) {
+        *lock(&self.wake) = true;
+        self.condvar.notify_one();
+    }
+}
+
+impl ffmpeg_log::Listener for PumpShared {
+    fn hears(&self, level: libc::c_int, line: &str) {
+        lock(&self.ffmpeg_lines).push((level, line.to_owned()));
+    }
+
+    fn wakes(&self) {
+        self.wake();
+    }
 }
 
 /// The engine owes an answer until this is dropped, also when the question panics.
@@ -632,6 +652,7 @@ impl EventPump {
             events: Mutex::new(Vec::new()),
             wayland_presentation_feedback: Mutex::new(Vec::new()),
             diagnostic_messages: Mutex::new(VecDeque::new()),
+            ffmpeg_lines: Mutex::new(Vec::new()),
             media_source: Mutex::new(None),
             inspect_statistics: AtomicBool::new(false),
             last_duration: Mutex::new(None),
@@ -659,6 +680,8 @@ impl EventPump {
             onset: Mutex::new(OnsetTrace::default()),
         });
 
+        let listener: Weak<PumpShared> = Arc::downgrade(&shared);
+        ffmpeg_log::listen(listener);
         for (name, format) in OBSERVED_PROPERTIES {
             if !observe_audio_devices && matches!(*name, "audio-device-list" | "audio-device") {
                 continue;
@@ -1064,8 +1087,7 @@ unsafe extern "C" fn wakeup_trampoline(ctx: *mut c_void) {
     let Some(shared) = (unsafe { (ctx as *const PumpShared).as_ref() }) else {
         return;
     };
-    *lock(&shared.wake) = true;
-    shared.condvar.notify_one();
+    shared.wake();
 }
 
 fn pump_loop(shared: &Arc<PumpShared>) {
@@ -1228,8 +1250,14 @@ fn look_at_held_end(shared: &PumpShared) {
     let playback = reader.playback_state().unwrap_or_default();
     let (clock, duration) = (playback.time_pos, playback.duration);
     let size = file_size(&reader);
+    // The pass that is under way may have read the log before the connection was lost.
+    ffmpeg_log::read();
+    let lost = lock(&shared.ffmpeg_lines)
+        .iter()
+        .any(|(_, line)| is_lost_connection(line));
     {
         let mut snapshot = lock(&shared.snapshot);
+        snapshot.web.lost |= lost;
         let searched = snapshot.web.searches(clock, duration);
         snapshot.web.held(read, size, duration, searched);
         snapshot.hold = Hold::LetGo {
@@ -1334,6 +1362,61 @@ fn entry_id(id: i64) -> Option<i64> {
     (id > 0).then_some(id)
 }
 
+/// A line of the log, of this engine or of ffmpeg.
+fn tells(shared: &PumpShared, level: libc::c_int, message: String, lifecycle: &mut Lifecycle) {
+    if okp_core::open_trace::enabled() {
+        okp_core::open_trace::mark(&format!("mpv log[{level}] {message}"));
+        // Below warnings only the trace wants the line.
+        if level > MPV_LOG_LEVEL_WARN {
+            return;
+        }
+    }
+    if is_lost_connection(&message) {
+        lock(&shared.snapshot).loses_connection();
+    }
+    {
+        let mut messages = lock(&shared.diagnostic_messages);
+        if messages.len() == 24 {
+            messages.pop_front();
+        }
+        messages.push_back(message.clone());
+    }
+    if okp_core::playback_failure::is_mpv_external_file_failure(&message) {
+        lifecycle.push(MpvEvent::ExternalFileFailed {
+            path: shared.reader.path(),
+            diagnostic_messages: lock(&shared.diagnostic_messages).iter().cloned().collect(),
+        });
+    }
+    if okp_core::playback_failure::is_audio_graph_failure(&message) {
+        lifecycle.push(MpvEvent::AudioGraphFailed {
+            message: message.clone(),
+        });
+    }
+    if okp_core::playback_failure::is_mpv_codec_failure(&message)
+        && !shared.decoder_warning_reported.swap(true, Ordering::AcqRel)
+    {
+        // Diagnostic only - the engine has not reported a
+        // failed source here, so the shell must not stop
+        // playback on it. Bind the warning to the engine source
+        // while still on the pump thread: the GTK drain may run
+        // after the user has already opened another source.
+        let path = shared.reader.path();
+        lifecycle.push(MpvEvent::DecoderWarning {
+            path,
+            diagnostic_messages: lock(&shared.diagnostic_messages).iter().cloned().collect(),
+        });
+    }
+}
+
+/// What ffmpeg has said up to now.
+fn read_ffmpeg(shared: &PumpShared, lifecycle: &mut Lifecycle) {
+    ffmpeg_log::read();
+    let lines = std::mem::take(&mut *lock(&shared.ffmpeg_lines));
+    for (level, line) in lines {
+        tells(shared, level, line, lifecycle);
+    }
+}
+
 fn drain_events(
     shared: &Arc<PumpShared>,
     started: Option<i64>,
@@ -1356,7 +1439,10 @@ fn drain_events(
         };
 
         match event.event_id {
-            ffi::MPV_EVENT_NONE => break,
+            ffi::MPV_EVENT_NONE => {
+                read_ffmpeg(shared, &mut lifecycle);
+                break;
+            }
             ffi::MPV_EVENT_HOOK => crate::sidecar_subtitles::handle_hook(
                 &shared.reader,
                 event,
@@ -1372,62 +1458,13 @@ fn drain_events(
                     lock(&shared.wayland_presentation_feedback).push(feedback);
                     continue;
                 }
-                if okp_core::open_trace::enabled()
-                    && let Some(message) = log_message(event)
-                {
-                    let level = unsafe { event.data.cast::<ffi::mpv_event_log_message>().as_ref() }
-                        .map_or(0, |entry| entry.log_level);
-                    okp_core::open_trace::mark(&format!("mpv log[{level}] {message}"));
-                    // Below warnings only the trace wants the line.
-                    if level > MPV_LOG_LEVEL_WARN {
-                        continue;
-                    }
-                }
-                if let Some(message) = log_message(event) {
-                    if is_lost_connection(&message) {
-                        lock(&shared.snapshot).loses_connection();
-                    }
-                    {
-                        let mut messages = lock(&shared.diagnostic_messages);
-                        if messages.len() == 24 {
-                            messages.pop_front();
-                        }
-                        messages.push_back(message.clone());
-                    }
-                    if okp_core::playback_failure::is_mpv_external_file_failure(&message) {
-                        lifecycle.push(MpvEvent::ExternalFileFailed {
-                            path: shared.reader.path(),
-                            diagnostic_messages: lock(&shared.diagnostic_messages)
-                                .iter()
-                                .cloned()
-                                .collect(),
-                        });
-                    }
-                    if okp_core::playback_failure::is_audio_graph_failure(&message) {
-                        lifecycle.push(MpvEvent::AudioGraphFailed {
-                            message: message.clone(),
-                        });
-                    }
-                    if okp_core::playback_failure::is_mpv_codec_failure(&message)
-                        && !shared.decoder_warning_reported.swap(true, Ordering::AcqRel)
-                    {
-                        // Diagnostic only - the engine has not reported a
-                        // failed source here, so the shell must not stop
-                        // playback on it. Bind the warning to the engine source
-                        // while still on the pump thread: the GTK drain may run
-                        // after the user has already opened another source.
-                        let path = shared.reader.path();
-                        lifecycle.push(MpvEvent::DecoderWarning {
-                            path,
-                            diagnostic_messages: lock(&shared.diagnostic_messages)
-                                .iter()
-                                .cloned()
-                                .collect(),
-                        });
-                    }
+                if let Some((level, message)) = log_message(event) {
+                    tells(shared, level, message, &mut lifecycle);
                 }
             }
             ffi::MPV_EVENT_START_FILE => {
+                // That is of the file before.
+                read_ffmpeg(shared, &mut lifecycle);
                 lifecycle.loaded = None;
                 lifecycle.renderer.left_on_screen = lifecycle.renderer.now;
                 {
@@ -1530,6 +1567,7 @@ fn drain_events(
                 flags.media_info = true;
             }
             ffi::MPV_EVENT_END_FILE => {
+                read_ffmpeg(shared, &mut lifecycle);
                 let end_file = unsafe { event.data.cast::<ffi::mpv_event_end_file>().as_ref() };
                 let reason = end_file.map_or(EndFileReason::Unknown(event.error), |end_file| {
                     end_file_reason(end_file.reason, end_file.error)
@@ -1765,7 +1803,8 @@ fn monotonic_absolute_ns() -> u64 {
 /// libmpv's `MPV_LOG_LEVEL_WARN`; larger numbers are less severe.
 const MPV_LOG_LEVEL_WARN: libc::c_int = 30;
 
-fn log_message(event: &ffi::mpv_event) -> Option<String> {
+/// The level of a line, and the line.
+pub(crate) fn log_message(event: &ffi::mpv_event) -> Option<(libc::c_int, String)> {
     let message = unsafe { event.data.cast::<ffi::mpv_event_log_message>().as_ref() }?;
     let prefix = c_string(message.prefix);
     let text = c_string(message.text);
@@ -1777,7 +1816,8 @@ fn log_message(event: &ffi::mpv_event) -> Option<String> {
     } else {
         format!("{prefix}: {text}")
     };
-    Some(combined.trim().chars().take(512).collect())
+    let line = combined.trim().chars().take(512).collect();
+    Some((message.log_level, line))
 }
 
 fn c_string(pointer: *const libc::c_char) -> String {
