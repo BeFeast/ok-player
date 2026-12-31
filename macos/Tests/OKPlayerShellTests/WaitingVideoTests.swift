@@ -13,8 +13,9 @@ final class WaitingVideoTests: XCTestCase {
     }
 
     func testTheWaitingVideoHasATitleAndAPlaceButNeverAnAddress() {
-        XCTAssertEqual(queue().waiting, WaitingVideo(title: "Fixture YouTube", place: 77))
+        XCTAssertEqual(queue().waiting, WaitingVideo(title: "Fixture YouTube", place: 77, heading: "You stopped in a YouTube video"))
         XCTAssertEqual(queue().waiting?.clock, "1:17")
+        XCTAssertEqual(queue(waitingAt: 0).waiting?.heading, "Up next")
         XCTAssertEqual(queue(waitingAt: 0).waiting?.clock, "0:00")
         XCTAssertEqual(queue(title: "https://www.youtube.com/watch?v=fixture0001").waiting?.title, "YouTube video")
         XCTAssertNil(queue(waitingAt: nil).waiting)
@@ -27,12 +28,17 @@ final class WaitingVideoTests: XCTestCase {
         func waits(_ title: String) -> PlaylistState {
             PlaylistState(items: [PlaylistEntry(source: film, title: title)], currentIndex: 0, waitingAt: 0)
         }
+        XCTAssertEqual(waits("The Sea").waiting?.heading, "Up next")
+        var resumed = waits("The Sea")
+        resumed.waitingAt = 33
+        XCTAssertEqual(resumed.waiting?.heading, "Resume a Jellyfin title")
         XCTAssertEqual(waits("The Sea").waiting?.title, "The Sea")
         XCTAssertEqual(waits("").waiting?.title, "Jellyfin title")
         XCTAssertTrue(waits("The Sea").canRemoveWaiting)
         XCTAssertEqual(waits("The Sea").next, film)
         XCTAssertTrue(queue().canRemoveWaiting, "a page of YouTube as well")
         let file = PlaylistEntry(source: MediaSource(kind: .local, location: "/Films/Harbour.mkv"), title: "Harbour.mkv")
+        XCTAssertEqual(PlaylistState(items: [file], currentIndex: 0, waitingAt: 40).waiting?.heading, "Resume playback")
         XCTAssertTrue(PlaylistState(items: [file], currentIndex: 0, waitingAt: 40).canRemoveWaiting, "it was behind a film")
         XCTAssertEqual(queue(waitingAt: nil).next?.location, "/tmp/0.mkv")
         XCTAssertNil(queue(waitingAt: nil, after: 0).next)
