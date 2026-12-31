@@ -64,6 +64,255 @@ public sealed class QueueResumeTests : IDisposable
         return null;
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_private_replacement_returns_the_public_queue_even_without_disk_resume(bool resume)
+    {
+        using var player = Start(resume: resume);
+        var original = Queue();
+        Assert.True(player.HoldLocal(Playing(original), resume));
+        if (resume)
+            Assert.True(SpinWait.SpinUntil(() => Saved, Limit));
+        else
+            Assert.False(Saved);
+        player.PrivateChanged(true);
+        player.Cancel();
+        player.QueueOpened(privateSession: true);
+        var guest = new Playlist([_files[2]], _files[2], sort: false);
+        Assert.False(player.HoldLocal(Playing(guest), resume));
+        player.Cancel();
+        var back = player.PrivateChanged(false);
+        Assert.NotNull(back);
+        Assert.Equal(original.Items, back.Playlist.Items);
+        Assert.Equal(1, back.Playlist.CurrentIndex);
+        Assert.Equal(77.5, back.Position);
+        Assert.False(player.Guest);
+        Assert.False(player.Withheld);
+        Assert.False(Saved);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Private_toggle_only_requests_a_reload_if_the_video_closed(bool closed)
+    {
+        using var player = Start();
+        var original = Queue();
+        Assert.True(player.HoldLocal(Playing(original), resume: true));
+        Assert.Null(player.PrivateChanged(true));
+        Assert.True(SpinWait.SpinUntil(() => Saved, Limit));
+        Assert.False(player.ReturnsLocal);
+        if (closed)
+            player.Cancel();
+        Assert.Equal(closed, player.ReturnsLocal);
+        var back = player.PrivateChanged(false);
+        Assert.False(player.ReturnsLocal);
+        Assert.NotNull(back);
+        Assert.Equal(!closed, back.ContinuesLocal);
+        Assert.Equal(original.Items, back.Playlist.Items);
+        Assert.False(Saved);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_uninterrupted_video_keeps_its_public_completion_on_return(bool alreadyFinished)
+    {
+        using var player = Start();
+        var queue = Queue();
+        player.ReachedEnd = alreadyFinished;
+        Assert.True(player.HoldLocal(Playing(queue), resume: false));
+        player.PrivateChanged(true);
+
+        // The restored state belongs to the start of the session.
+        player.ReachedEnd = !alreadyFinished;
+        Assert.True(player.PrivateChanged(false)!.ContinuesLocal);
+        Assert.Equal(alreadyFinished, player.ReachedEnd);
+    }
+
+    [Fact]
+    public void A_guest_video_latches_eof_even_during_private_playback()
+    {
+        using var player = Start();
+        player.PrivateChanged(true);
+        player.NaturalEnd(_files[2], MediaLane.Video);
+        Assert.True(player.ReachedEnd);
+    }
+
+    [Theory]
+    [InlineData(2, true)]  // Last row.
+    [InlineData(1, false)] // Auto-advance disabled, even with another row.
+    public void Private_local_eof_requests_a_paused_reload_without_advancing(int index, bool autoAdvance)
+    {
+        using var player = Start();
+        var queue = new Playlist(_files, _files[index], sort: false);
+        Assert.True(player.HoldLocal(new FrontQueue(queue, queue.Current, 37, autoAdvance), resume: false));
+        player.PrivateChanged(true);
+
+        player.NaturalEnd(queue.Current, MediaLane.Video);
+        Assert.True(player.ReturnsLocal);
+        var back = player.PrivateChanged(false);
+        Assert.NotNull(back);
+        Assert.False(back.ContinuesLocal);
+        Assert.Equal(index, back.Playlist.CurrentIndex);
+        Assert.Equal(37.0, back.Position);
+        Assert.Equal(autoAdvance, back.AutoAdvance);
+    }
+
+    [Fact]
+    public void Private_local_queue_is_public_again_and_can_be_saved()
+    {
+        var player = Start();
+        var original = Queue();
+        var saved = new OkPlayer.Core.Playlists.PrivateQueues();
+        Assert.True(player.HoldLocal(Playing(original), resume: true));
+        player.PrivateChanged(true);
+        Assert.False(player.ReturnsLocal);
+        var returned = player.PrivateChanged(false);
+        var front = returned?.Playlist ?? original;
+        saved.PrivateChanged(false, front, player.Guest, parked: null);
+        Assert.False(saved.Holds(front));
+        Assert.False(player.Withheld);
+        Quit(player, Playing(front));
+        using var next = Start();
+        Assert.Equal(original.Items, Taken(next)!.Playlist.Items);
+    }
+
+    [Fact]
+    public void Private_local_up_next_edits_restore_public_rows_and_modes()
+    {
+        using var player = Start();
+        var front = Playlist.Restore(_files, 1, [1, 2, 0], RepeatMode.All);
+        Assert.True(player.HoldLocal(Playing(front) with { AutoAdvance = false }, resume: true));
+        player.PrivateChanged(true);
+        Assert.True(front.RemoveMedia(_files[0]));
+        front.Repeat = RepeatMode.Off;
+        front.Shuffle = false;
+        Assert.False(player.ReturnsLocal);
+        var back = player.PrivateChanged(false);
+        Assert.NotNull(back);
+        Assert.Equal(_files, back.Playlist.Items);
+        Assert.Equal(RepeatMode.All, back.Playlist.Repeat);
+        Assert.Equal(new[] { 1, 2, 0 }, back.Playlist.ShuffledOrder);
+        Assert.False(back.AutoAdvance);
+    }
+
+    [Fact]
+    public void Private_local_history_edits_only_remove_matching_rows()
+    {
+        using var player = Start();
+        var original = Queue();
+        Assert.True(player.HoldLocal(Playing(original), resume: true));
+        player.PrivateChanged(true);
+        Assert.True(SpinWait.SpinUntil(() => Saved, Limit));
+        player.HistoryRemoved([Path.Combine(_profile, "unrelated.mkv")], original);
+        Assert.True(Saved);
+        player.HistoryRemoved([_files[2]], original);
+        player.Cancel();
+        Assert.Equal(_files[..2], player.PrivateChanged(false)!.Playlist.Items);
+    }
+
+    [Theory]
+    [InlineData(false, 77.5)]
+    [InlineData(true, 101)]
+    public void Private_local_place_is_public_only_after_playing_again(bool plays, double expected)
+    {
+        var player = Start();
+        var original = Queue();
+        Assert.True(player.HoldLocal(Playing(original), resume: true));
+        player.PrivateChanged(true);
+        player.PrivateChanged(false);
+        if (plays)
+            player.LocalPlayed(_files[1], 101);
+        Quit(player, Playing(original) with { Position = 101 });
+        using var next = Start();
+        Assert.Equal(expected, Taken(next)!.Position);
+    }
+
+    [Fact]
+    public void Private_local_quit_checkpoint_loses_a_file_trashed_after_quit()
+    {
+        using var player = Start();
+        var original = Queue();
+        Assert.True(player.HoldLocal(Playing(original), resume: true));
+        player.PrivateChanged(true);
+        player.Quit(Playing(original), privateSession: true, resume: true, Limit);
+        player.FileLeft(_files[2]);
+        player.Finish();
+        using var next = Start();
+        Assert.Equal(_files[..2], Taken(next)!.Playlist.Items);
+    }
+
+    [Fact]
+    public void Private_local_history_restores_recording_without_saving_private_playback()
+    {
+        string path = _files[0];
+        var history = new HistoryService(Path.Combine(_profile, "history.json"));
+        history.Opened(path, byViewer: true);
+        history.Loaded();
+        history.Record(path, 37, 120, subtitleId: 1, audioId: 2);
+        Assert.True(history.AddBookmark(path, 30));
+        Assert.True(history.PreparePrivateLocal(path));
+        history.Private = true;
+        history.Record(path, 0, 120, finished: true, subtitleId: 8, audioId: 9);
+        Assert.False(history.RemoveBookmark(path, 30));
+        Assert.False(history.AddBookmark(path, 65));
+        Assert.Equal("Private session — bookmark not saved",
+            HistoryFormat.NotAddedLabel(history.Private, history.IsRemoved(path), history.IsFromPrivate(path), "bookmark"));
+        history.Private = false;
+        history.ResumePublicLocal(subtitle: 8, audio: 9, position: 65);
+        history.PublicPlaybackAdvanced(path, 65);
+        history.Record(path, 65, 120, subtitleId: 8, audioId: 9);
+
+        var beforePlay = history.Get(path)!;
+        Assert.Equal((37d, false, (int?)1, (int?)2), (beforePlay.Position, beforePlay.Finished, beforePlay.SubtitleId, beforePlay.AudioId));
+        Assert.Equal([30d], history.GetBookmarks(path));
+        Assert.True(history.AddBookmark(path, 65));
+        history.PublicPlaybackAdvanced(path, 70);
+        history.Record(path, 70, 120, subtitleId: 3, audioId: 9);
+        Assert.Equal(70d, history.Get(path)!.Position);
+        Assert.Equal(3, history.Get(path)!.SubtitleId);
+        Assert.Equal(2, history.Get(path)!.AudioId);
+        history.Record(path, 0, 120, finished: true, subtitleId: 3, audioId: 4);
+        Assert.True(history.Get(path)!.Finished);
+        Assert.Equal(4, history.Get(path)!.AudioId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Private_local_history_does_not_release_a_guest_or_removed_file(bool guest)
+    {
+        string path = _files[0];
+        var history = new HistoryService(Path.Combine(_profile, "history.json"));
+        history.Private = guest;
+        history.Opened(path, byViewer: true);
+        history.Loaded();
+        if (!guest)
+            history.Record(path, 37, 120);
+        Assert.Equal(!guest, history.PreparePrivateLocal(path));
+        history.Private = true;
+        if (!guest)
+            Assert.Equal(HistoryEditResult.Done, history.Remove(path));
+        history.Private = false;
+        history.ResumePublicLocal(subtitle: null, audio: null);
+        Assert.False(history.Records(path));
+        Assert.False(history.AddBookmark(path, 65));
+    }
+
+    [Fact]
+    public void Clear_history_in_private_drops_the_public_copy_and_checkpoint()
+    {
+        using var player = Start();
+        Assert.True(player.HoldLocal(Playing(Queue()), resume: true));
+        player.PrivateChanged(true);
+        Assert.True(SpinWait.SpinUntil(() => Saved, Limit));
+        player.HistoryCleared();
+        Assert.False(Saved);
+        Assert.Null(player.PrivateChanged(false));
+    }
+
     [Fact]
     public void The_next_start_has_the_same_queue_entry_order_and_place_once()
     {

@@ -78,6 +78,16 @@ impl HistoryStore {
         self.0.set_private(enabled);
     }
 
+    pub fn prepare_private_local(&mut self, source: &PlaylistItem) -> bool {
+        self.0.prepare_private_local(source)
+    }
+
+    pub fn resume_public_local(&mut self, playhead: Option<f64>, choices: PlaybackPreferences) {
+        if self.0.resume_public_local(playhead) {
+            self.0.keep_choice_baseline(choices);
+        }
+    }
+
     /// Get ready to open `source`; see [`ShellHistory::prepare`].
     pub fn prepare(
         &mut self,

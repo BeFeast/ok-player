@@ -12,7 +12,7 @@ namespace OkPlayer.Core.Ffi;
 /// Play. A start asks YouTube for nothing.</param>
 public sealed record ResumedQueue(
     Playlist Playlist, double Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video, bool Waits = false,
-    bool WaitsForPlay = false);
+    bool WaitsForPlay = false, bool ContinuesLocal = false);
 
 /// <summary>An entry of the queue has another location.</summary>
 public sealed record QueueRowChange(string Row, string Stream)
@@ -44,7 +44,7 @@ public sealed record FrontQueue(
 /// Up Next across a restart of the player. What is kept, what is dropped and the document are the shared core's
 /// (<c>okp_core::queue_handoff</c>); this passes it the shell's queue and knows whether that queue may come back.
 /// Without a usable core nothing is kept and nothing comes back. Call it from one thread. Only
-/// <see cref="Finish"/> waits.
+/// <see cref="Finish"/> waits for the writer.
 /// </summary>
 /// <param name="configDirectory">The absolute directory of the settings and the history.</param>
 /// <param name="log">Told once why the core cannot be used.</param>
@@ -58,6 +58,8 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     private bool _guest;    // see Guest
     private readonly HashSet<string> _left = new(StringComparer.OrdinalIgnoreCase); // see FileLeft
     private bool _holds;    // the core holds the document of what was put away, if there is one
+    private bool _notedLocalPlay;
+    private bool _publicReachedEnd;
     private bool _across;   // see OpensAcross
 
     /// <summary>For tests without the library.</summary>
@@ -184,17 +186,54 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>The saved queue, once, when it has been read and the player is ready.</summary>
     public ResumedQueue? Take()
     {
-        if (!Reading || Ask(new TakeResumedQueue()) is not { Queue: { } queue } reply)
+        return Reading ? Restore(Ask(new TakeResumedQueue())) : null;
+    }
+
+    private ResumedQueue? Restore(QueueResumeReply? reply)
+    {
+        if (reply?.Queue is not { } queue)
             return null;
         (_withheld, _guest) = (false, false);
+        ContinuesLocal = reply.ContinuesLocal;
+        if (ContinuesLocal)
+            ReachedEnd = _publicReachedEnd;
+        _notedLocalPlay = false;
         return new ResumedQueue(
             Playlist.Restore(queue.Items, queue.Index, queue.Order, queue.Repeat), reply.Position, queue.AutoAdvance,
-            queue.Lane, reply.Waits, reply.WaitsForPlay);
+            queue.Lane, reply.Waits, reply.WaitsForPlay, reply.ContinuesLocal);
     }
 
     /// <summary>What is in front is closed, or something else opens: the saved queue does not come back now, and a title that
     /// waits does not start. A queue that nobody has seen stays on disk until <see cref="QueueOpened"/>.</summary>
-    public void Cancel() => Ask(new QueueLeaves());
+    public void Cancel()
+    {
+        ContinuesLocal = false;
+        Ask(new QueueLeaves());
+    }
+
+    /// <summary>The current file played to a natural end. Reset when another file opens.</summary>
+    public bool ReachedEnd { get; set; }
+
+    /// <summary>The engine reached a genuine EOF for the current source.</summary>
+    public void NaturalEnd(string? source, MediaLane lane)
+    {
+        ReachedEnd = true;
+        if (_private && lane == MediaLane.Video && source is not null
+            && !source.Contains("://", StringComparison.Ordinal))
+            Cancel();
+    }
+
+    /// <summary>The local video is continuing from before the private session.</summary>
+    public bool ContinuesLocal { get; private set; }
+
+    /// <summary>The uninterrupted local video advanced during public playback.</summary>
+    public void LocalPlayed(string row, double position)
+    {
+        if (!ContinuesLocal || _notedLocalPlay || _private || !double.IsFinite(position))
+            return;
+        _notedLocalPlay = true;
+        Ask(new LocalQueuePlayed(row, position));
+    }
 
     /// <summary>Something was chosen that may open nothing. A queue still being read does not come back now. One that
     /// waits for its Jellyfin account stays on disk until something opens.</summary>
@@ -308,16 +347,39 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         _guest |= switches != PrivateSwitches;
     }
 
+    /// <summary>Only a displaced public queue needs the guest source retired before leaving private mode.</summary>
+    public bool ReturnsLocal { get; private set; }
+
+    /// <summary>Capture the public queue in memory while the video keeps playing.
+    /// With resume enabled, the core can write a checkpoint in the background.</summary>
+    /// <returns>True when the core captured the queue, even if the disk write is still pending.</returns>
+    public bool HoldLocal(FrontQueue front, bool resume)
+    {
+        if (_private || _guest || _withheld || _across || PutAway is not null
+            || front.Lane != MediaLane.Video || front.Source is not { } path
+            || path.Contains("://", StringComparison.Ordinal) || Document(front) is not { } queue)
+            return false;
+        double? position = front.Position is { } at && double.IsFinite(at) ? at : null;
+        if (Ask(new HoldQueue(queue, position, resume))?.HeldLocal != true)
+            return false;
+        _publicReachedEnd = ReachedEnd;
+        return true;
+    }
+
     /// <summary>The private session was switched. What is in front was played in it, or is seen in it now.</summary>
     /// <param name="waiting">When it begins, a copy of the queue that only waits, in front or under a song. Nothing of it was
     /// played: it is put away whole.</param>
-    public void PrivateChanged(bool privateSession, ParkedLane? waiting = null)
+    public ResumedQueue? PrivateChanged(bool privateSession, ParkedLane? waiting = null)
     {
         PrivateSwitches++;
         if (privateSession)
             Hold(waiting);
         (_private, _withheld, _guest) = (privateSession, true, true);
-        Ask(new SetQueuePrivate(privateSession));
+        var reply = Ask(new SetQueuePrivate(privateSession));
+        if (privateSession || reply?.Queue is null)
+            return null;
+        (_holds, _across) = (false, false);
+        return Restore(reply);
     }
 
     /// <summary>The viewer cleared History.</summary>
@@ -325,6 +387,8 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         _withheld = true;
         DiscardKept();
+        ContinuesLocal = false;
+        Ask(new DiscardHeldQueue());
         ForgetPutAway(fromStart: true);
     }
 
@@ -345,7 +409,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         if (!_holds)
             return;
-        Ask(new DiscardHeldQueue());
+        Ask(new DiscardHeldWaitingQueue());
         if (PutAway is not { } away)
             return;
         PutAway = away.Copy(fromStart ? 0 : away.Position);
@@ -357,14 +421,16 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <param name="queue">The queue in front, or null when it is not known yet.</param>
     public void HistoryRemoved(IReadOnlyCollection<string> paths, Playlist? queue)
     {
-        bool trashed = paths.Count > 0 && paths.All(_left.Contains);
-        if (trashed)
+        var removed = paths.Where(path => !_left.Contains(path)).ToArray();
+        if (removed.Length == 0)
             return; // FileLeft has done what a file in the Recycle Bin costs
-        bool held = MayHold(queue, paths);
+        foreach (string path in removed.Where(path => !path.Contains("://", StringComparison.Ordinal)))
+            Ask(new ForgetLocalQueueFile(path));
+        bool held = MayHold(queue, removed);
         _withheld |= held;
         Ask(held ? new DiscardKeptQueue() : new DiscardUnreadQueue());
-        if (MayHold(PutAway?.Queue, paths)) // one that was not shown yet may hold anything
-            ForgetPutAway(fromStart: PutAway is { } away && paths.Contains(away.Source, StringComparer.OrdinalIgnoreCase));
+        if (MayHold(PutAway?.Queue, removed)) // one that was not shown yet may hold anything
+            ForgetPutAway(fromStart: PutAway is { } away && removed.Contains(away.Source, StringComparer.OrdinalIgnoreCase));
     }
 
     internal static bool MayHold(Playlist? queue, IReadOnlyCollection<string> paths) =>
@@ -426,6 +492,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         {
             string answer = _core?.Invoke(Encoding.UTF8.GetString(json, 0, json.Length - 1)) ?? Request(json);
             var reply = CoreJson.Decode(answer, QueueResumeJson.Default.QueueResumeReply);
+            ReturnsLocal = reply.ReturnsLocal;
             Reading = reply.Reading;
             return reply;
         }
@@ -464,6 +531,8 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(DiscardUnreadQueue), "discardUnread")]
 [JsonDerivedType(typeof(LeaveUnreadQueue), "leaveUnread")]
 [JsonDerivedType(typeof(FileLeftQueue), "fileLeft")]
+[JsonDerivedType(typeof(ForgetLocalQueueFile), "forgetLocalFile")]
+[JsonDerivedType(typeof(LocalQueuePlayed), "localPlayed")]
 [JsonDerivedType(typeof(FilmOpened), "openedFilm")]
 [JsonDerivedType(typeof(DiscardKeptQueue), "discardKept")]
 [JsonDerivedType(typeof(SetQueueAside), "setAside")]
@@ -472,6 +541,7 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(GiveQueueBack), "giveBack")]
 [JsonDerivedType(typeof(LetQueueGo), "letGo")]
 [JsonDerivedType(typeof(DiscardHeldQueue), "discardHeld")]
+[JsonDerivedType(typeof(DiscardHeldWaitingQueue), "discardHeldWaiting")]
 [JsonDerivedType(typeof(PageOpens), "pageOpens")]
 [JsonDerivedType(typeof(PagePlays), "pagePlays")]
 [JsonDerivedType(typeof(RestoreQueueRow), "restoring")]
@@ -497,6 +567,10 @@ internal sealed record LeaveUnreadQueue : QueueResumeRequest;
 
 internal sealed record FileLeftQueue(string Path) : QueueResumeRequest;
 
+internal sealed record ForgetLocalQueueFile(string Path) : QueueResumeRequest;
+
+internal sealed record LocalQueuePlayed(string Row, double Position) : QueueResumeRequest;
+
 internal sealed record FilmOpened(string Stream) : QueueResumeRequest;
 
 internal sealed record DiscardKeptQueue : QueueResumeRequest;
@@ -509,13 +583,16 @@ internal sealed record PagePlays : QueueResumeRequest;
 
 internal sealed record SetQueuePrivate(bool Private) : QueueResumeRequest;
 
-internal sealed record HoldQueue : QueueResumeRequest;
+internal sealed record HoldQueue(QueueDocument? Queue = null, double? Position = null, bool Resume = false)
+    : QueueResumeRequest;
 
 internal sealed record GiveQueueBack(string Row, double Position, bool Parked) : QueueResumeRequest;
 
 internal sealed record LetQueueGo : QueueResumeRequest;
 
 internal sealed record DiscardHeldQueue : QueueResumeRequest;
+
+internal sealed record DiscardHeldWaitingQueue : QueueResumeRequest;
 
 internal sealed record RestoreQueueRow(string Row, double Position) : QueueResumeRequest;
 
@@ -537,7 +614,7 @@ internal sealed record FinishQueueResume : QueueResumeRequest;
 internal sealed record QueueResumeReply(
     QueueDocument? Queue, double Position, bool Reading, bool Waits = false,
     IReadOnlyList<PlaylistSource>? Sources = null, IReadOnlyList<QueueRowChange>? Rows = null, double? Start = null,
-    bool WaitsForPlay = false);
+    bool WaitsForPlay = false, bool HeldLocal = false, bool ReturnsLocal = false, bool ContinuesLocal = false);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

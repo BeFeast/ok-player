@@ -36,7 +36,7 @@ public sealed partial class PlayerView
             };
         if (!MediaActive || _currentPath is not { } path)
             return null;
-        bool ended = _reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
+        bool ended = _queueResume.ReachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
         if (ended && !evenAtTheEnd && _playlist?.PeekNext is null)
             return null;
         string? title = Vm.HasMedia ? Vm.MediaTitle : null;
@@ -189,7 +189,7 @@ public sealed partial class PlayerView
         else
             Vm.Play();
         _awaitingPlay = parked.AwaitingPlay;
-        _reachedEnd = parked.Ended; // it was watched, and stays so
+        _queueResume.ReachedEnd = parked.Ended; // it was watched, and stays so
         Focus(FocusState.Programmatic); // the button that was pressed is gone
     }
 
@@ -220,7 +220,7 @@ public sealed partial class PlayerView
         if (closed.Position is > 0)
             _resume.Exact = closed.Position;
         _awaitingPlay = closed.AwaitingPlay;
-        _reachedEnd = closed.Ended;
+        _queueResume.ReachedEnd = closed.Ended;
         return true;
     }
 

@@ -119,6 +119,53 @@ public sealed class HistoryService
         }
     }
 
+    private string? _returnToPublicHistory;
+    private bool _waitForPublicPlayback;
+    private double? _privateExitPosition;
+    private int? _privateSubtitle;
+    private int? _privateAudio;
+
+    /// <summary>Remember the public local video before the private switch marks its current open.</summary>
+    public bool PreparePrivateLocal(string path)
+    {
+        lock (_lock)
+        {
+            string key = Key(path);
+            if (_private || path.Contains("://", StringComparison.Ordinal)
+                || !MediaPathComparer.Instance.Equals(_playing, key) || !Records(path))
+                return false;
+            _returnToPublicHistory = key;
+            return true;
+        }
+    }
+
+    /// <summary>Restore writability for the same open, leaving its public place and tracks in History.</summary>
+    public void ResumePublicLocal(int? subtitle, int? audio, double? position = null)
+    {
+        lock (_lock)
+        {
+            if (!_private && _returnToPublicHistory is { } key
+                && MediaPathComparer.Instance.Equals(_playing, key)
+                && !_removedWhilePlaying.Contains(key))
+            {
+                _openedInPrivate.Remove(key);
+                _waitForPublicPlayback = true;
+                _privateExitPosition = position;
+                (_privateSubtitle, _privateAudio) = (subtitle, audio);
+            }
+            _returnToPublicHistory = null;
+        }
+    }
+
+    /// <summary>The local playhead moved while playback was public.</summary>
+    public void PublicPlaybackAdvanced(string path, double position)
+    {
+        lock (_lock)
+            if (_waitForPublicPlayback && !_private && double.IsFinite(position) && position != _privateExitPosition
+                && MediaPathComparer.Instance.Equals(_playing, Key(path)))
+                _waitForPublicPlayback = false;
+    }
+
     private volatile bool _private;
 
     /// <summary>Raised after records are removed or moved out-of-band (<see cref="Clear"/>,
@@ -292,6 +339,9 @@ public sealed class HistoryService
         lock (_lock)
         {
             string key = Key(path);
+            _returnToPublicHistory = null;
+            _waitForPublicPlayback = false;
+            (_privateSubtitle, _privateAudio) = (null, null);
             _foundPlaying &= again && MediaPathComparer.Instance.Equals(key, _playing);
             if (!again)
                 _kept.Remove(key);
@@ -380,6 +430,9 @@ public sealed class HistoryService
         lock (_lock)
         {
             _playing = null;
+            _returnToPublicHistory = null;
+            _waitForPublicPlayback = false;
+            (_privateSubtitle, _privateAudio) = (null, null);
             _foundPlaying = false;
         }
     }
@@ -571,18 +624,28 @@ public sealed class HistoryService
         {
             FileRecord r = GetOrCreate(path);
             string key = Key(path);
-            if (finished || atEnd || position >= r.Position)
-                _kept.Remove(key);
-            if (!_kept.Contains(key) && !(_foundPlaying && MediaPathComparer.Instance.Equals(_playing, key)))
-                (r.Position, r.Finished) = (position, finished);
+            bool playing = MediaPathComparer.Instance.Equals(_playing, key);
+            if (!playing || !_waitForPublicPlayback || finished)
+            {
+                if (finished || atEnd || position >= r.Position)
+                    _kept.Remove(key);
+                if (!_kept.Contains(key) && !(_foundPlaying && playing))
+                    (r.Position, r.Finished) = (position, finished);
+            }
             if (duration > 0)
                 r.Duration = duration;
             r.Title = VideoAt(path) is null ? Path.GetFileNameWithoutExtension(path) : title ?? r.Title ?? UntitledVideo;
             r.LastOpenedUtc = DateTime.UtcNow.ToString("o");
-            if (subtitleId.HasValue)
+            if (subtitleId.HasValue && (!playing || subtitleId != _privateSubtitle))
+            {
                 r.SubtitleId = subtitleId;
-            if (audioId.HasValue)
+                if (playing) _privateSubtitle = null;
+            }
+            if (audioId.HasValue && (!playing || audioId != _privateAudio))
+            {
                 r.AudioId = audioId;
+                if (playing) _privateAudio = null;
+            }
         }
         Save();
     }
@@ -667,7 +730,7 @@ public sealed class HistoryService
     }
 
     /// <summary>False when that could not be saved; the bookmark is still there then.</summary>
-    public bool RemoveBookmark(string path, double time) => RemoveMarks(path, r => r.Bookmarks, b => Math.Abs(b - time) < 0.01);
+    public bool RemoveBookmark(string path, double time) => !Private && RemoveMarks(path, r => r.Bookmarks, b => Math.Abs(b - time) < 0.01);
 
     private bool RemoveMarks<T>(string path, Func<FileRecord, List<T>> marksOf, Predicate<T> goes)
     {
