@@ -77,6 +77,9 @@ public sealed record FilmLook
     public string? SubtitleFile { get; init; }
     public string? SecondSubtitleFile { get; init; }
 
+    // In memory only, for a private return to the same edition without another download.
+    internal IReadOnlyDictionary<string, string>? ServerText { get; init; }
+
     /// <summary>The files the viewer has added, in that order.</summary>
     public IReadOnlyList<string> SubtitleFiles { get; init; } = [];
 

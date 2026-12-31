@@ -213,6 +213,11 @@ public sealed partial class PlayerView
                     return;
                 if (chosen is not null && track.Key != chosen.Key)
                     continue;
+                if (_history.Private && files.Reuse(track) is { } kept)
+                {
+                    Vm.AddServerSubtitle(kept, track);
+                    continue;
+                }
                 if (!files.Request(track, _history.Private, byHand: chosen is not null))
                     continue;
                 string? text = await Task.Run(() => JellyfinMedia.SubtitleAsWritten(location, track.Index));

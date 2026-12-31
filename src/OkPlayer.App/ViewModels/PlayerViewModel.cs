@@ -751,7 +751,7 @@ public partial class PlayerViewModel : ObservableObject
     public FilmLook Look(IReadOnlyList<string> subtitleFiles, OkPlayer.App.Services.AppSettings settings)
     {
         TrackInfo? second = SecondarySubtitleTracks.FirstOrDefault(track => track.Selected);
-        return new()
+        return ServerTexts.KeepChosen(new FilmLook
         {
             Speed = FilmLook.Changed(Speed, settings.DefaultSpeed), SubtitleScale = FilmLook.Changed(SubScale, settings.SubtitleScale),
             Rotation = _videoRotate, Aspect = _aspectOverride, Fill = _fillScreen,
@@ -759,7 +759,7 @@ public partial class PlayerViewModel : ObservableObject
             Audio = CurrentAudioId, Subtitle = CurrentSubtitleId, SecondSubtitle = (int?)second?.Id ?? -1,
             SubtitleFile = Added(SubtitleTracks.FirstOrDefault(track => track.Selected)), SecondSubtitleFile = Added(second),
             SubtitleFiles = [.. subtitleFiles],
-        };
+        });
 
         string? Added(TrackInfo? track) => track?.File is { } file &&
             (ServerSubtitles.IsKey(file) || subtitleFiles.Contains(file)) ? file : null;
@@ -864,6 +864,7 @@ public partial class PlayerViewModel : ObservableObject
         MediaTitle = string.Empty;
         _nfoTitle = null; // drop the closed file's curated title so a late media-title can't write it back
         _place = new("");
+        ServerTexts = new();
         Position = 0;
         Duration = 0;
         CurrentChapterIndex = -1;
@@ -919,8 +920,12 @@ public partial class PlayerViewModel : ObservableObject
 
     public void AddServerSubtitle(string text, JellyfinSubtitleTrack track)
     {
-        try { _engine?.CommandAsync(ServerSubtitleReply, "sub-add", "memory://" + text, "auto", track.EngineTitle, track.Language); }
-        catch (MpvException) { } // an unreadable track does not prevent loading the others
+        try
+        {
+            _engine?.CommandAsync(ServerSubtitleReply, "sub-add", "memory://" + text, "auto", track.EngineTitle, track.Language);
+            ServerTexts.Loaded(track.Key, text);
+        }
+        catch (MpvException) { ServerTexts.Failed(track.Key); } // an unreadable track does not prevent loading the others
     }
 
     private void OnVmCommandReply(ulong id, bool success)

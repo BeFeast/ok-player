@@ -20,6 +20,23 @@ public sealed class ServerSubtitlesTests
     }
 
     [Fact]
+    public void A_private_return_reuses_only_the_chosen_text_of_the_same_edition()
+    {
+        var before = new ServerSubtitles();
+        before.Loaded(Files[0].Key, "first text");
+        before.Loaded(Files[1].Key, "second text");
+        var look = before.KeepChosen(new FilmLook { SecondSubtitleFile = Files[1].Key });
+        var back = new ServerSubtitles(look);
+        Assert.Null(back.Reuse(Files[0]));
+        Assert.Null(back.Reuse(Files[1] with { Identity = "jellyfin-subtitle:film:other:6" }));
+        Assert.Equal("second text", back.Reuse(Files[1]));
+        Assert.False(back.Request(Files[1], inPrivate: true, byHand: false));
+        Assert.Equal(7, back.Arrived([new(7, File: Files[1].Key)]).SecondSubtitle);
+        Assert.Null(back.Reuse(Files[1]));
+        Assert.DoesNotContain("second text", look.ToString());
+    }
+
+    [Fact]
     public void A_local_file_cannot_take_the_returning_server_tracks_number()
     {
         var look = new FilmLook { Subtitle = 3, SubtitleFile = Files[1].Key, SubtitleFiles = ["mine.srt"] };
